@@ -8656,6 +8656,30 @@ fn file_change_rename_points_at_the_destination_and_keeps_the_source() {
     assert_eq!(changes[0].kind, ChangeKind::Updated);
 }
 
+#[test]
+fn an_added_or_deleted_file_given_as_its_content_becomes_its_patch() {
+    let item = json!({"id":"0","type":"fileChange","status":"completed","changes":[
+        {"path":"src/fresh.rs","kind":{"type":"add"},"diff":"fn fresh() {}\n\n@@ not a hunk\n"},
+        {"path":"src/gone.rs","kind":{"type":"delete"},"diff":"gone"},
+        {"path":"src/kept.rs","kind":{"type":"add"},"diff":"@@ -0,0 +1 @@\n+kept\n"},
+        {"path":"src/empty.rs","kind":{"type":"add"},"diff":""}
+    ]});
+    let items = parse_item(&item, true, "turn").unwrap();
+    let ItemContent::Changes { changes, .. } = &items[0].content else {
+        panic!("A Codex fileChange is a change");
+    };
+    let diffs: Vec<&str> = changes.iter().map(|change| change.diff.as_str()).collect();
+    assert_eq!(
+        diffs,
+        [
+            "@@ -0,0 +1,3 @@\n+fn fresh() {}\n+\n+@@ not a hunk\n",
+            "@@ -1,1 +0,0 @@\n-gone\n",
+            "@@ -0,0 +1 @@\n+kept\n",
+            "",
+        ]
+    );
+}
+
 fn only_tool(value: Value, done: bool) -> (String, String, String, ToolStatus) {
     match &parse_item(&value, done, "turn").unwrap()[..] {
         [

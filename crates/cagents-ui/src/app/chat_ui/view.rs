@@ -441,7 +441,7 @@ const MESSAGE_ACTION_FOOTER: f32 = MESSAGE_ACTION_HEIGHT + step::GAP_XS;
 /// What one row of the timeline draws: its line box and the padding above
 /// and below it. Rows are [`step::GAP_XS`] apart, so this plus that gap is
 /// the timeline's pitch.
-const TIMELINE_ROW: f32 = design::LINE_TRANSCRIPT + 2.0 * step::GAP_XS;
+pub(super) const TIMELINE_ROW: f32 = design::LINE_TRANSCRIPT + 2.0 * step::GAP_XS;
 
 /// How tall a row is taken to be until it is first measured, so a long
 /// transcript scrolls without the rows below a mounted one jumping: one
@@ -648,6 +648,8 @@ enum TurnPart {
     Prompt(usize),
     /// The strip that folds the exchange's steps.
     Steps,
+    /// A card for each file the exchange's steps edited, after its strip.
+    Edits,
     /// A message to, or launch of, another agent, at this position of the
     /// exchange's prose.
     Card(usize),
@@ -7918,7 +7920,7 @@ impl Runtime {
                 .iter()
                 .map(|placed| (placed.index, placed.slot))
                 .collect(),
-            TurnPart::Steps => Vec::new(),
+            TurnPart::Steps | TurnPart::Edits => Vec::new(),
         }
     }
 
@@ -7946,6 +7948,7 @@ impl Runtime {
                 .map(|placed| placed.index)
                 .min()
                 .unwrap_or(usize::MAX),
+            TurnPart::Edits => self.turn_edits_first(turn),
         }
     }
 
@@ -8086,6 +8089,7 @@ impl Runtime {
                     );
                     (None, 0.0)
                 }
+                TurnPart::Edits => (None, 0.0),
                 TurnPart::Prompt(index) => {
                     let item = &items[index];
                     aliases.push(scroll::item_id(&item.id));
@@ -8131,8 +8135,9 @@ impl Runtime {
                 _ if rows == 0 && !turn.prompt.is_empty() => Rhythm::Opening,
                 TurnPart::Prompt(_) => Rhythm::Block,
                 TurnPart::Steps | TurnPart::Card(_) => Rhythm::Line,
-                // Pictures are read as a whole, as one image is.
-                TurnPart::Gallery { .. } => Rhythm::Block,
+                // Pictures are read as a whole, as one image is, and the
+                // cards of what changed as one block of them.
+                TurnPart::Gallery { .. } | TurnPart::Edits => Rhythm::Block,
                 TurnPart::Prose(prose) => {
                     let placed = &turn.prose[prose];
                     self.prose_layout
@@ -8148,6 +8153,7 @@ impl Runtime {
             let estimate = match (part, item) {
                 // Its tiles' room is known before any picture arrives.
                 (TurnPart::Gallery { .. }, _) => self.gallery_estimate(turn, part, content_width),
+                (TurnPart::Edits, _) => self.turn_edits_estimate(turn),
                 // A card draws a row for each step its command took.
                 (TurnPart::Card(_), Some(_)) => {
                     let rows = cached
@@ -8375,6 +8381,9 @@ impl Runtime {
         } else {
             steps().for_each(|item| visit(Placement::Unplaced(item)));
         }
+        if self.turn_has_edits(turn) {
+            visit(Placement::Row(TurnPart::Edits, None));
+        }
         let mut position = 0;
         while let Some(placed) = turn.prose.get(position) {
             let len = gallery(&mut turn.prose[position..].iter().map(|placed| placed.index));
@@ -8417,6 +8426,7 @@ impl Runtime {
         let mut key = crate::fingerprint::hasher();
         match part {
             TurnPart::Steps => (1u8, &turn.key).hash(&mut key),
+            TurnPart::Edits => (5u8, &turn.key).hash(&mut key),
             TurnPart::Prompt(index) | TurnPart::Card(index) | TurnPart::Prose(index) => {
                 let (kind, index) = match part {
                     TurnPart::Prompt(_) => (2u8, index),
@@ -8527,6 +8537,11 @@ impl Runtime {
                 self.prose_continues(placed.index, placed.slot)
                     .hash(&mut hasher);
                 self.hash_turn_item(placed.index, cached, Some(placed.slot), now, &mut hasher)
+            }
+            TurnPart::Edits => {
+                4u8.hash(&mut hasher);
+                self.hash_turn_edits(turn, &mut hasher);
+                false
             }
             TurnPart::Gallery { .. } => {
                 3u8.hash(&mut hasher);
@@ -8934,6 +8949,7 @@ impl Runtime {
                 };
                 scroll::item(&item.id, body)
             }
+            TurnPart::Edits => self.turn_edits_view(turn),
             TurnPart::Gallery { prompt, .. } => {
                 let pictures = self.turn_gallery(turn, part);
                 let gallery = self.gallery_view(&pictures, prompt);

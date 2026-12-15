@@ -130,3 +130,87 @@ fn hunk(
     }
     write(' ', &before[shown - before_start..]);
 }
+
+/// The lines `patch`'s hunks add and remove.
+///
+/// Only unified hunk lines count, and every hunk must hold exactly the lines
+/// its header declares: an empty or opaque patch, or one whose hunks don't
+/// add up, has unknown counts, while a recognizable hunk that edits nothing
+/// has known zero counts.
+pub fn counts(patch: &str) -> Option<(u64, u64)> {
+    fn range(text: &str) -> Option<u64> {
+        let (start, count) = text.split_once(',').unwrap_or((text, "1"));
+        start.parse::<u64>().ok()?;
+        count.parse().ok()
+    }
+    let mut remaining = (0_u64, 0_u64);
+    let mut recognized = false;
+    let (mut added, mut deleted) = (0, 0);
+    for line in patch.lines() {
+        if let Some(header) = line.strip_prefix("@@ -") {
+            if remaining != (0, 0) {
+                return None;
+            }
+            let (old, new) = header.split_once(" +")?;
+            let new = new.split_once(" @@")?.0;
+            remaining = (range(old)?, range(new)?);
+            recognized = true;
+        } else if remaining != (0, 0) {
+            // An unchanged blank line whose leading space an editor or a
+            // transport trimmed is still that context line.
+            match line.as_bytes().first().unwrap_or(&b' ') {
+                b'+' => {
+                    remaining.1 = remaining.1.checked_sub(1)?;
+                    added += 1;
+                }
+                b'-' => {
+                    remaining.0 = remaining.0.checked_sub(1)?;
+                    deleted += 1;
+                }
+                b' ' => {
+                    remaining.0 = remaining.0.checked_sub(1)?;
+                    remaining.1 = remaining.1.checked_sub(1)?;
+                }
+                b'\\' => {} // \ No newline at end of file
+                _ => return None,
+            }
+        } else if (line.starts_with('+') && !line.starts_with("+++ "))
+            || (line.starts_with('-') && !line.starts_with("--- "))
+        {
+            // Declared hunk lengths must account for every edit line. File
+            // headers outside hunks are metadata; extra edits are malformed.
+            return None;
+        }
+    }
+    (recognized && remaining == (0, 0)).then_some((added, deleted))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::counts;
+
+    #[test]
+    fn counts_literal_header_like_source_and_rejects_partial_hunks() {
+        assert_eq!(
+            counts("@@ -1,2 +1,2 @@\n--- marker\n-old\n+++ marker\n+new\n"),
+            Some((2, 2))
+        );
+        assert_eq!(counts("@@ -0,0 +1,0 @@\n"), Some((0, 0)));
+        assert_eq!(counts("@@ -1 +1 @@\n-old\n"), None);
+        assert_eq!(counts("@@ gibberish\n+new\n"), None);
+        assert_eq!(counts("opaque provider patch"), None);
+        assert_eq!(counts("@@ -0,0 +1,0 @@\n+unaccounted\n"), None);
+        assert_eq!(counts("@@ -1 +1 @@\n-old\n+new\n+extra\n"), None);
+        assert_eq!(
+            counts(
+                "@@ -1 +1 @@\n-old\n+new\n\\ No newline at end of file\n--- a/b.rs\n+++ b/b.rs\n@@ -0,0 +1 @@\n+another\n"
+            ),
+            Some((2, 1))
+        );
+    }
+
+    #[test]
+    fn a_blank_context_line_trimmed_of_its_space_still_counts_as_context() {
+        assert_eq!(counts("@@ -1,3 +1,3 @@\n a\n\n-b\n+c\n"), Some((1, 1)));
+    }
+}

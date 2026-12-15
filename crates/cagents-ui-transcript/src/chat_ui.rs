@@ -7,6 +7,7 @@ pub mod attachment_tile;
 pub mod clipboard_image;
 pub mod draft_choice;
 pub mod draft_images;
+pub mod edit_card;
 pub mod find;
 pub mod fold;
 pub mod hover;

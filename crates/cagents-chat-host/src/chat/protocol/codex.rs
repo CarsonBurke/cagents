@@ -6830,16 +6830,38 @@ fn file_changes(value: &Value) -> Result<Vec<FileChange>, String> {
             // the session.
             _ => (original.to_owned(), ChangeKind::Updated),
         };
+        // Reporting an absent patch as an empty one would render a real
+        // edit as a change that touched nothing.
+        let diff = string(change, "diff")?;
+        let diff = match kind {
+            ChangeKind::Added => content_patch("", diff),
+            ChangeKind::Deleted => content_patch(diff, ""),
+            _ => diff.into(),
+        };
         changes.push(FileChange {
             lines: crate::chat::LineOrigin::File,
             path,
             kind,
-            // Reporting an absent patch as an empty one would render a real
-            // edit as a change that touched nothing.
-            diff: string(change, "diff")?.into(),
+            diff,
         });
     }
     Ok(changes)
+}
+/// The patch a file added or deleted with `before` or `after` as its content.
+///
+/// Codex gives an added or deleted file's content where an update gives its
+/// patch, and a patch is what every reader of a change expects, so content
+/// becomes the one hunk that adds or removes all of it. A change already
+/// given as hunks that add up is kept as it is.
+fn content_patch(before: &str, after: &str) -> String {
+    let given = if before.is_empty() { after } else { before };
+    if given.is_empty()
+        || (given.starts_with("@@ ") && crate::unified_diff::counts(given).is_some())
+    {
+        return given.to_owned();
+    }
+    // Listed whole rather than compared, as only one side has lines.
+    crate::unified_diff::unified(before, after, "", 0)
 }
 /// The lines a file change added and removed, as `+line` and `-line`. A
 /// patch is read from its hunks; a change Codex gives as the file's content,
