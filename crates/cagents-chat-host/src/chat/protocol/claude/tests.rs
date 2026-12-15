@@ -19749,3 +19749,48 @@ fn the_conversations_to_do_list_is_its_plan_and_a_subagents_is_not() {
         .unwrap();
     assert!(plans(&other).is_empty());
 }
+
+/// A queued message whose attachment no longer fits beside those already
+/// waiting sends it by path instead of being refused.
+#[test]
+fn a_queued_attachment_past_the_retained_room_goes_by_path() {
+    let mut adapter = Claude {
+        ready: true,
+        activity: busy_activity(),
+        async_input: true,
+        ..Default::default()
+    };
+    let room = |adapter: &Claude| MAX_PAYLOAD - adapter.retained_bytes();
+    while room(&adapter) > MAX_TEXT + 512 * 1024 {
+        adapter
+            .send_prompt("x".repeat(MAX_TEXT), vec![], PromptMode::Queue)
+            .unwrap();
+    }
+    let filler = room(&adapter) - 200 * 1024;
+    adapter
+        .send_prompt("x".repeat(filler), vec![], PromptMode::Queue)
+        .unwrap();
+    assert!(room(&adapter) < 200 * 1024);
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("notes.txt");
+    std::fs::write(&path, "n".repeat(150 * 1024)).unwrap();
+    let queued = adapter
+        .send_prompt(
+            "Read it".into(),
+            vec![crate::chat::Attachment::file(path.clone())],
+            PromptMode::Queue,
+        )
+        .unwrap();
+    let content = queued.writes[0]["message"]["content"].as_array().unwrap();
+    assert_eq!(content[1]["type"], "text");
+    assert_eq!(
+        content[1]["text"],
+        crate::chat::protocol::file_references::caption(&path).unwrap()
+    );
+    assert!(
+        adapter
+            .attached_files
+            .iter()
+            .any(|attached| *attached == path)
+    );
+}

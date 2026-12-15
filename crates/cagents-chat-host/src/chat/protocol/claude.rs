@@ -66,6 +66,10 @@ const MAX_INLINE_PDF: u64 = 10 * 1024 * 1024;
 /// The largest text file sent inline; a longer one the agent reads by path.
 const MAX_INLINE_TEXT: u64 = 256 * 1024;
 const MAX_PAYLOAD: usize = 30 * 1024 * 1024;
+/// Room kept beside a prompt's content for the frame that carries it, so
+/// attachments put inline never push the serialized frame past
+/// [`MAX_PAYLOAD`].
+const FRAME_ROOM: usize = 64 * 1024;
 /// The most images and documents one prompt carries inline; any more go by
 /// their paths. Claude's API takes 100 in a request (600 with a 1M context),
 /// counting those earlier in the conversation, and holds every image in a
@@ -2838,6 +2842,14 @@ impl Claude {
     }
     /// Writes a prompt; `courier` marks one the courier steered in, and `id`
     /// is the ID to give it in place of a new random one.
+    /// Bytes of queued messages Claude Code has yet to take.
+    fn retained_bytes(&self) -> usize {
+        self.submissions
+            .values()
+            .map(|submission| submission.deferred_bytes)
+            .sum()
+    }
+
     fn submit_prompt(
         &mut self,
         text: String,
@@ -2875,6 +2887,15 @@ impl Claude {
         let mut payload_size = encoded_len(&content)?;
         let mut by_path = Vec::new();
         let mut inline_media = 0;
+        // A queued message shares the retained input limit with those
+        // already waiting, so what goes inline must fit beside them; the
+        // rest goes by path rather than refusing the message.
+        let inline_budget = if mode == PromptMode::Send {
+            MAX_PAYLOAD
+        } else {
+            MAX_PAYLOAD.saturating_sub(self.retained_bytes())
+        }
+        .saturating_sub(FRAME_ROOM);
         for attachment in super::image_references::ordered(&text, &attachments)? {
             let attachment = crate::chat::attachment_assets::resolve(attachment)?;
             let path = super::file_references::absolute(&self.cwd, &attachment.path);
@@ -2904,7 +2925,7 @@ impl Claude {
                     if payload_size
                         .saturating_add(encoded_len(&block)? + 1)
                         .saturating_add(marker_size)
-                        < MAX_PAYLOAD =>
+                        < inline_budget =>
                 {
                     inline_media += 1;
                     block
@@ -2948,12 +2969,7 @@ impl Claude {
         }
         let deferred_bytes = if mode != PromptMode::Send {
             let bytes = encoded_len(&frame)?;
-            let retained: usize = self
-                .submissions
-                .values()
-                .map(|submission| submission.deferred_bytes)
-                .sum();
-            if bytes > MAX_PAYLOAD.saturating_sub(retained) {
+            if bytes > MAX_PAYLOAD.saturating_sub(self.retained_bytes()) {
                 return Err("Claude queued messages exceed the 30 MiB retained input limit; wait for delivery or remove a queued message".into());
             }
             bytes
