@@ -283,7 +283,7 @@ fn disk(path: &std::ffi::CStr) -> Option<Disk> {
     clippy::useless_conversion,
     reason = "the field widths differ by platform"
 )]
-fn block_counts(path: &std::ffi::CStr) -> Option<(u64, u64, u64, u64)> {
+pub(crate) fn block_counts(path: &std::ffi::CStr) -> Option<(u64, u64, u64, u64)> {
     let mut stat = std::mem::MaybeUninit::<libc::statvfs>::zeroed();
     // SAFETY: the path is NUL-terminated and statvfs fills the buffer.
     if unsafe { libc::statvfs(path.as_ptr(), stat.as_mut_ptr()) } != 0 {
@@ -302,7 +302,7 @@ fn block_counts(path: &std::ffi::CStr) -> Option<(u64, u64, u64, u64)> {
 /// Darwin's `statvfs` reports 32-bit block counts, which a large volume
 /// overflows; `statfs` counts in 64 bits.
 #[cfg(all(feature = "host", target_os = "macos"))]
-fn block_counts(path: &std::ffi::CStr) -> Option<(u64, u64, u64, u64)> {
+pub(crate) fn block_counts(path: &std::ffi::CStr) -> Option<(u64, u64, u64, u64)> {
     let mut stat = std::mem::MaybeUninit::<libc::statfs>::zeroed();
     // SAFETY: the path is NUL-terminated and statfs fills the buffer.
     if unsafe { libc::statfs(path.as_ptr(), stat.as_mut_ptr()) } != 0 {

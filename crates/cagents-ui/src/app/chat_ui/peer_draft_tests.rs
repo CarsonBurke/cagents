@@ -742,11 +742,10 @@ fn a_file_choice_holds_the_draft_until_it_ends_and_then_attaches() {
     assert!(peer.app.chat_ui.retiring.is_empty());
 }
 
-/// Files past the attachment limit of the conversation another window
-/// started are refused when the choice ends, though the draft that chose them
-/// is gone by then.
+/// Any number of files chosen for a draft another window started are
+/// staged for the conversation it attached to, with nothing to refuse.
 #[test]
-fn a_refused_file_choice_is_told_after_the_draft_attaches_elsewhere() {
+fn a_file_choice_ending_after_the_draft_attaches_elsewhere_is_not_refused() {
     let mut peer = peer();
     let ticket = {
         let Some(CardRuntime::Chat(runtime)) = peer.app.cards.get_mut(&peer.card) else {
@@ -761,21 +760,43 @@ fn a_refused_file_choice_is_told_after_the_draft_attaches_elsewhere() {
         peer.card,
         CardKind::Chat(accepted.clone()),
     ));
-    let notes = super::tests::chosen_files(peer._directory.path(), 9);
+    let notes = super::tests::chosen_files(peer._directory.path(), 30);
     peer.app.status = None;
 
     drop(
         peer.app
-            .handle_chat_ui(Action::Attached(ticket, Ok(Some(notes)))),
+            .handle_chat_ui(Action::Attached(ticket, Ok(Some(notes.clone())))),
+    );
+
+    assert!(peer.app.status.is_none(), "{:?}", peer.app.status);
+    assert!(
+        peer.app.chat_is_draft(peer.card),
+        "staging the files holds the draft"
+    );
+    let (ticket, staged) = {
+        let Some(CardRuntime::Chat(runtime)) = peer.app.cards.get_mut(&peer.card) else {
+            panic!("expected a chat runtime");
+        };
+        let ticket = attachment_inserts::Work::from_pending(
+            runtime
+                .attachment_inserts
+                .admission
+                .pending_files()
+                .expect("the files are staged"),
+        );
+        (
+            ticket,
+            notes.iter().map(Attachment::file).collect::<Vec<_>>(),
+        )
+    };
+    drop(
+        peer.app
+            .handle_chat_ui(Action::AttachmentsPrepared(ticket, Ok(staged.clone()))),
     );
 
     assert!(peer.app.chat_start_matches(peer.card, &accepted));
-    let notice = peer.app.status.as_ref().expect("the refusal is told");
-    assert_eq!(notice.severity, NoticeSeverity::Warning);
-    assert_eq!(
-        notice.message,
-        "This chat has reached its attachment limit."
-    );
+    assert!(peer.app.status.is_none(), "{:?}", peer.app.status);
+    assert_eq!(peer.app.chat_ui.draft_attachments[&peer.card], staged);
 }
 
 #[test]
@@ -1671,7 +1692,6 @@ fn a_file_chosen_while_another_window_sends_comes_along() {
     );
     drop(peer.app.handle_chat_ui(Action::AttachmentsPrepared(
         ticket,
-        false,
         Ok(vec![Attachment::file(FILE)]),
     )));
     assert!(peer.app.chat_start_matches(peer.card, &accepted));

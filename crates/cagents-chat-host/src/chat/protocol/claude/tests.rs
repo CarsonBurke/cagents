@@ -4147,8 +4147,10 @@ fn queued_input_is_visible_immediately_but_enters_transcript_only_on_delivery() 
         matches!(&items[0].content, ItemContent::Text { text: delivered, .. } if delivered == &text)
     );
     assert!(
-        matches!(&items[1].content, ItemContent::Image { description, .. } if description.contains("notes.txt"))
+        matches!(&items[1].content, ItemContent::Image { description, .. } if description == "notes.txt")
     );
+    // The chip of a document sent inline opens the file it came from.
+    assert_eq!(items[1].content.attached_file(), attachment.to_str());
     assert!(adapter.queued.is_empty());
     // Replays upsert the same stable identities, and repeated lifecycle
     // notifications cannot publish the deferred input a second time.
@@ -13617,8 +13619,12 @@ fn a_file_claude_takes_inline_goes_inline_and_any_other_by_its_path() {
     assert_eq!(block["type"], "document");
     assert_eq!(block["source"]["media_type"], "text/plain");
     assert_eq!(block["source"]["data"].as_str(), Some(text.as_str()));
-    let pdf = inline(attachment_block(&file("paper.pdf", b"%PDF-1.7\n", 0)).unwrap());
+    // A document's title is its path, for the agent and the transcript.
+    assert_eq!(block["title"].as_str(), notes.to_str());
+    let paper = file("paper.pdf", b"%PDF-1.7\n", 0);
+    let pdf = inline(attachment_block(&paper).unwrap());
     assert_eq!(pdf["source"]["media_type"], "application/pdf");
+    assert_eq!(pdf["title"].as_str(), paper.to_str());
     let png = inline(
         attachment_block(&file(
             "shot.png",
@@ -13783,6 +13789,49 @@ fn attachments_past_the_prompt_limit_go_by_their_paths() {
             .iter()
             .any(|path| path.ends_with("paper-3.pdf"))
     );
+}
+
+/// A prompt takes any number of files. Past the images and documents one
+/// prompt carries inline, the rest go by their paths, in order.
+#[test]
+fn any_number_of_attachments_go_inline_up_to_the_media_limit_then_by_path() {
+    let directory = tempfile::tempdir().unwrap();
+    let count = MAX_INLINE_MEDIA + 15;
+    let attachments = (0..count)
+        .map(|index| {
+            let path = directory.path().join(format!("note-{index}.txt"));
+            std::fs::write(&path, format!("note {index}")).unwrap();
+            crate::chat::Attachment::file(path)
+        })
+        .collect::<Vec<_>>();
+    let mut adapter = Claude {
+        ready: true,
+        ..Default::default()
+    };
+    let submitted = adapter
+        .send_prompt("Read them all".into(), attachments, PromptMode::Send)
+        .unwrap();
+    let content = submitted.writes[0]["message"]["content"]
+        .as_array()
+        .unwrap();
+    assert_eq!(content.len(), 1 + count);
+    let kinds = content
+        .iter()
+        .skip(1)
+        .map(|block| block["type"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert!(
+        kinds[..MAX_INLINE_MEDIA]
+            .iter()
+            .all(|kind| *kind == "document")
+    );
+    assert!(kinds[MAX_INLINE_MEDIA..].iter().all(|kind| *kind == "text"));
+    let last = directory.path().join(format!("note-{}.txt", count - 1));
+    assert_eq!(
+        content[count]["text"],
+        crate::chat::protocol::file_references::caption(&last).unwrap()
+    );
+    assert!(adapter.attached_files.iter().any(|path| *path == last));
 }
 
 /// A root compaction invalidates the context figure. Its summary marks the
@@ -19705,4 +19754,157 @@ fn the_conversations_to_do_list_is_its_plan_and_a_subagents_is_not() {
         ))
         .unwrap();
     assert!(plans(&other).is_empty());
+}
+
+/// A queued message whose attachment no longer fits beside those already
+/// waiting sends it by path instead of being refused.
+#[test]
+fn a_queued_attachment_past_the_retained_room_goes_by_path() {
+    let mut adapter = Claude {
+        ready: true,
+        activity: busy_activity(),
+        async_input: true,
+        ..Default::default()
+    };
+    let room = |adapter: &Claude| MAX_PAYLOAD - adapter.retained_bytes();
+    while room(&adapter) > MAX_TEXT + 512 * 1024 {
+        adapter
+            .send_prompt("x".repeat(MAX_TEXT), vec![], PromptMode::Queue)
+            .unwrap();
+    }
+    let filler = room(&adapter) - 200 * 1024;
+    adapter
+        .send_prompt("x".repeat(filler), vec![], PromptMode::Queue)
+        .unwrap();
+    assert!(room(&adapter) < 200 * 1024);
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("notes.txt");
+    std::fs::write(&path, "n".repeat(150 * 1024)).unwrap();
+    let queued = adapter
+        .send_prompt(
+            "Read it".into(),
+            vec![crate::chat::Attachment::file(path.clone())],
+            PromptMode::Queue,
+        )
+        .unwrap();
+    let content = queued.writes[0]["message"]["content"].as_array().unwrap();
+    assert_eq!(content[1]["type"], "text");
+    assert_eq!(
+        content[1]["text"],
+        crate::chat::protocol::file_references::caption(&path).unwrap()
+    );
+    assert!(
+        adapter
+            .attached_files
+            .iter()
+            .any(|attached| *attached == path)
+    );
+}
+
+/// A path longer than Claude takes as a document's title gives the title
+/// the file's name instead, so the request stays valid.
+#[test]
+fn a_document_in_a_deep_folder_is_titled_with_its_name() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut deep = directory.path().to_path_buf();
+    while deep.as_os_str().len() <= MAX_DOCUMENT_TITLE {
+        deep.push("a".repeat(100));
+    }
+    std::fs::create_dir_all(&deep).unwrap();
+    let path = deep.join("notes.txt");
+    std::fs::write(&path, "notes").unwrap();
+    let block = inline(attachment_block(&path).unwrap());
+    assert_eq!(block["title"], "notes.txt");
+}
+
+/// However many files a prompt hands over by path, the agent may read
+/// every one without asking.
+#[test]
+fn every_file_of_a_large_prompt_keeps_its_read_grant() {
+    let directory = tempfile::tempdir().unwrap();
+    let count = MAX_ATTACHED_FILES + 44;
+    let paths = (0..count)
+        .map(|index| {
+            let path = directory.path().join(format!("data-{index}.xlsx"));
+            std::fs::write(&path, b"PK\x03\x04\x14\x00").unwrap();
+            path
+        })
+        .collect::<Vec<_>>();
+    let mut adapter = Claude {
+        ready: true,
+        ..Default::default()
+    };
+    adapter
+        .send_prompt(
+            "Read them all".into(),
+            paths
+                .iter()
+                .cloned()
+                .map(crate::chat::Attachment::file)
+                .collect(),
+            PromptMode::Send,
+        )
+        .unwrap();
+    assert_eq!(adapter.attached_files.len(), count);
+    assert!(
+        paths
+            .iter()
+            .all(|path| adapter.attached_files.contains(path))
+    );
+}
+
+/// An image larger than Claude's API takes in a request of many images is
+/// scaled to fit inline, so a conversation of any number of images stays
+/// valid; one past what the API takes at all goes by its path.
+#[test]
+fn a_large_image_is_scaled_to_fit_inline() {
+    let directory = tempfile::tempdir().unwrap();
+    let wide = directory.path().join("wide.png");
+    image::RgbaImage::new(INLINE_IMAGE_SIDE * 2, 10)
+        .save(&wide)
+        .unwrap();
+    let block = inline(attachment_block(&wide).unwrap());
+    assert_eq!(block["type"], "image");
+    let data = STANDARD
+        .decode(block["source"]["data"].as_str().unwrap())
+        .unwrap();
+    let scaled = image::load_from_memory(&data).unwrap();
+    assert_eq!((scaled.width(), scaled.height()), (INLINE_IMAGE_SIDE, 5));
+    let huge = directory.path().join("huge.png");
+    image::GrayImage::new(MAX_IMAGE_SIDE + 1, 1)
+        .save(&huge)
+        .unwrap();
+    assert!(matches!(attachment_block(&huge), Ok(Route::Path)));
+}
+
+/// A phone photo stored sideways, with an EXIF orientation that turns it
+/// upright, arrives upright once scaled to fit.
+#[test]
+fn a_scaled_photo_is_turned_upright_as_its_orientation_says() {
+    use image::ImageEncoder as _;
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("portrait.jpg");
+    // Stored landscape; orientation 6 turns it a quarter clockwise.
+    let stored = image::RgbImage::new(INLINE_IMAGE_SIDE * 2, 100);
+    let mut encoder = image::codecs::jpeg::JpegEncoder::new(std::fs::File::create(&path).unwrap());
+    encoder
+        .set_exif_metadata(vec![
+            0x49, 0x49, 0x2a, 0x00, 0x08, 0x00, 0x00, 0x00, 0x01, 0x00, 0x12, 0x01, 0x03, 0x00,
+            0x01, 0x00, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ])
+        .unwrap();
+    encoder
+        .write_image(
+            stored.as_raw(),
+            stored.width(),
+            stored.height(),
+            image::ExtendedColorType::Rgb8,
+        )
+        .unwrap();
+    let block = inline(attachment_block(&path).unwrap());
+    let data = STANDARD
+        .decode(block["source"]["data"].as_str().unwrap())
+        .unwrap();
+    let scaled = image::load_from_memory(&data).unwrap();
+    assert_eq!((scaled.width(), scaled.height()), (50, INLINE_IMAGE_SIDE));
 }
