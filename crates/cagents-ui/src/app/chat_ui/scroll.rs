@@ -2610,7 +2610,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
                 );
                 if virtual_viewport.changed {
                     tree.state.downcast_mut::<ReaderState>().needs_layout = true;
-                    cagents_ui_kit::retained_subtree::invalidate_operate_layout();
+                    operation::invalidate_layout();
                 }
             }
         }

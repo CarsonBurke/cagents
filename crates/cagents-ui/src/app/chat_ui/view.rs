@@ -643,6 +643,42 @@ pub(super) fn transcript_subtree_layout_builds() -> usize {
     TRANSCRIPT_SUBTREE_LAYOUT_BUILDS.with(std::cell::Cell::get)
 }
 
+/// Compares two `Rc` allocations by pointer identity while keeping the
+/// allocation strongly pinned so ABA reuse is structurally impossible.
+struct RcIdentity<T: ?Sized>(std::rc::Rc<T>);
+
+impl<T: ?Sized> Clone for RcIdentity<T> {
+    fn clone(&self) -> Self {
+        Self(std::rc::Rc::clone(&self.0))
+    }
+}
+
+impl<T: ?Sized> PartialEq for RcIdentity<T> {
+    fn eq(&self, other: &Self) -> bool {
+        std::rc::Rc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl<T: ?Sized> Eq for RcIdentity<T> {}
+
+/// Compares two `Arc` allocations by pointer identity while keeping the
+/// allocation strongly pinned so ABA reuse is structurally impossible.
+struct ArcIdentity<T: ?Sized>(Arc<T>);
+
+impl<T: ?Sized> Clone for ArcIdentity<T> {
+    fn clone(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
+}
+
+impl<T: ?Sized> PartialEq for ArcIdentity<T> {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl<T: ?Sized> Eq for ArcIdentity<T> {}
+
 /// Dependency key for the retained chat transcript subtree.
 ///
 /// While this key compares equal across frames, `RetainedSubtree` skips
@@ -650,10 +686,10 @@ pub(super) fn transcript_subtree_layout_builds() -> usize {
 /// named states (`Tree::take_all_named()`), and running `Anchored::layout` /
 /// `virtualized::Column::layout`.
 ///
-/// Pointer fields (`descriptors_ptr`, `aliases_ptr`, `selection_catalog_ptr`,
-/// `selection_bookmark_ptr`) are immune to ABA reuse because the retained
-/// `'static` shell stored inside `RetainedSubtree::State` holds strong `Rc`/
-/// `Arc` references to those exact allocations until the key changes.
+/// Reference-counted inputs (`descriptors`, `aliases`, `selection_catalog`,
+/// `selection_bookmark`) compare by pointer identity via [`RcIdentity`] /
+/// [`ArcIdentity`], keeping strong references pinned in the key so allocator
+/// ABA reuse is structurally impossible.
 #[derive(Clone, PartialEq, Eq)]
 enum TranscriptSubtreeKey {
     Hidden,
@@ -664,12 +700,12 @@ enum TranscriptSubtreeKey {
 struct MainTranscriptKey {
     target: Target,
     stamp: virtualized::DescriptorStamp,
-    descriptors_ptr: usize,
+    descriptors: RcIdentity<Vec<virtualized::Descriptor>>,
     theme_hash: u64,
     has_header_above: bool,
     transcript_clearance_bits: u32,
     follow_end: bool,
-    aliases_ptr: usize,
+    aliases: RcIdentity<scroll::Aliases>,
     restoration_pending: bool,
     preparing_hash: u64,
     find_intent_epoch: u64,
@@ -681,11 +717,66 @@ struct MainTranscriptKey {
     history_window_layout: Option<HistoryLayout>,
     history_awaiting_navigation: bool,
     scroll_memory_revision: u64,
-    selection_catalog_ptr: usize,
+    selection_catalog: Option<ArcIdentity<selection::Catalog>>,
     selection_document: find_navigation::DocumentEpoch,
     selection_building: bool,
-    selection_bookmark_ptr: usize,
+    selection_bookmark: RcIdentity<std::cell::RefCell<selection::Bookmark>>,
     transitioning: bool,
+}
+
+/// Shared wrapper inputs for the retained main transcript shell so both the
+/// `'static` retained tree and its frame-scoped layout companion construct the
+/// exact same 7-layer widget hierarchy without duplicating wrapper state.
+struct MainTranscriptShell {
+    target: Target,
+    padding: iced::Padding,
+    follow_end: bool,
+    aliases: std::rc::Rc<scroll::Aliases>,
+    observed_scroll: scroll::Observations,
+    scroll_memory: scroll::Memory,
+    restoration_pending: bool,
+    preparing: HashSet<Cow<'static, str>>,
+    find_intent: Option<find_navigation::Intent>,
+    history: scroll::History<'static>,
+    catalog: Option<Arc<selection::Catalog>>,
+    request_context: Option<selection::RequestContext>,
+    bookmark: std::rc::Rc<std::cell::RefCell<selection::Bookmark>>,
+}
+
+impl MainTranscriptShell {
+    fn wrap<'a>(&self, column: Element<'a, Message>) -> Element<'a, Message> {
+        let transcript = widget::container(
+            widget::container(column)
+                .padding(self.padding)
+                .width(Length::Fill)
+                .max_width(super::layout::READING_COLUMN),
+        )
+        .center_x(Length::Fill);
+        crate::ui_memory::gate(crate::context_tree::keep(
+            (self.target, None::<String>),
+            selection::transcript_virtualized(
+                scroll::transcript_observed_with_aliases(
+                    transcript,
+                    self.target,
+                    None,
+                    Vec::new(),
+                    self.follow_end,
+                    self.aliases.clone(),
+                    self.observed_scroll.clone(),
+                    self.scroll_memory.clone(),
+                    self.restoration_pending,
+                    self.preparing.clone(),
+                    self.find_intent.clone(),
+                    self.history.clone(),
+                ),
+                self.target,
+                None,
+                self.catalog.clone(),
+                self.request_context,
+                self.bookmark.clone(),
+            ),
+        ))
+    }
 }
 
 fn transcript_theme_hash(
@@ -5393,12 +5484,12 @@ impl Runtime {
                     let key = TranscriptSubtreeKey::Main(Box::new(MainTranscriptKey {
                         target,
                         stamp: built.stamp,
-                        descriptors_ptr: std::rc::Rc::as_ptr(&built.descriptors) as usize,
+                        descriptors: RcIdentity(std::rc::Rc::clone(&built.descriptors)),
                         theme_hash,
                         has_header_above: has_above,
                         transcript_clearance_bits: transcript_clearance.to_bits(),
                         follow_end,
-                        aliases_ptr: std::rc::Rc::as_ptr(&aliases) as usize,
+                        aliases: RcIdentity(std::rc::Rc::clone(&aliases)),
                         restoration_pending,
                         preparing_hash,
                         find_intent_epoch,
@@ -5410,38 +5501,40 @@ impl Runtime {
                         history_window_layout,
                         history_awaiting_navigation,
                         scroll_memory_revision,
-                        selection_catalog_ptr: catalog
-                            .as_ref()
-                            .map_or(0, |cat| Arc::as_ptr(cat) as usize),
+                        selection_catalog: catalog.as_ref().map(|cat| ArcIdentity(Arc::clone(cat))),
                         selection_document: self.find_navigation.document_epoch(),
                         selection_building: self.selection_document.borrow().building.is_some(),
-                        selection_bookmark_ptr: std::rc::Rc::as_ptr(&bookmark) as usize,
+                        selection_bookmark: RcIdentity(std::rc::Rc::clone(&bookmark)),
                         transitioning,
                     }));
                     let descriptors = built.descriptors;
+                    let descriptors_for_layout = std::rc::Rc::clone(&descriptors);
                     let builds = built.builds;
                     let stamp = built.stamp;
-                    let history_for_retained = scroll::History {
-                        pages: history_pages,
-                        pivot: history_pivot,
-                        unloaded,
-                        landing: history_landing.map(Cow::Owned),
-                        earlier_failure: history_earlier_failure,
-                        window_layout: history_window_layout,
-                        awaiting_navigation: history_awaiting_navigation,
-                    };
-                    let history_for_layout = history_for_retained.clone();
-                    let preparing_for_layout = preparing_owned.clone();
-                    let aliases_for_layout = aliases.clone();
-                    let catalog_for_layout = catalog.clone();
-                    let bookmark_for_layout = bookmark.clone();
-                    let descriptors_for_layout = descriptors.clone();
-                    let find_intent = Some(self.find_navigation.guard());
-                    let find_intent_for_layout = find_intent.clone();
-                    let observed_scroll = self.observed_scroll.clone();
-                    let scroll_memory = self.scroll_memory.clone();
-                    let observed_scroll_for_layout = observed_scroll.clone();
-                    let scroll_memory_for_layout = scroll_memory.clone();
+                    let shell = std::rc::Rc::new(MainTranscriptShell {
+                        target,
+                        padding,
+                        follow_end,
+                        aliases,
+                        observed_scroll: self.observed_scroll.clone(),
+                        scroll_memory: self.scroll_memory.clone(),
+                        restoration_pending,
+                        preparing: preparing_owned,
+                        find_intent: Some(self.find_navigation.guard()),
+                        history: scroll::History {
+                            pages: history_pages,
+                            pivot: history_pivot,
+                            unloaded,
+                            landing: history_landing.map(Cow::Owned),
+                            earlier_failure: history_earlier_failure,
+                            window_layout: history_window_layout,
+                            awaiting_navigation: history_awaiting_navigation,
+                        },
+                        catalog,
+                        request_context,
+                        bookmark,
+                    });
+                    let shell_for_layout = std::rc::Rc::clone(&shell);
                     let reset_controls_for_layout = std::rc::Rc::new(reset_controls);
                     // Switching to a subagent and back puts the transcript's own
                     // tree back instead of rebuilding every row of it (#7496).
@@ -5456,37 +5549,7 @@ impl Runtime {
                                 stamp,
                                 Default::default(),
                             );
-                            let transcript = widget::container(
-                                widget::container(column)
-                                    .padding(padding)
-                                    .width(Length::Fill)
-                                    .max_width(super::layout::READING_COLUMN),
-                            )
-                            .center_x(Length::Fill);
-                            crate::ui_memory::gate(crate::context_tree::keep(
-                                (target, None::<String>),
-                                selection::transcript_virtualized(
-                                    scroll::transcript_observed_with_aliases(
-                                        transcript,
-                                        target,
-                                        None,
-                                        Vec::new(),
-                                        follow_end,
-                                        aliases.clone(),
-                                        observed_scroll.clone(),
-                                        scroll_memory.clone(),
-                                        restoration_pending,
-                                        preparing_owned.clone(),
-                                        find_intent.clone(),
-                                        history_for_retained.clone(),
-                                    ),
-                                    target,
-                                    None,
-                                    catalog.clone(),
-                                    request_context,
-                                    bookmark.clone(),
-                                ),
-                            ))
+                            shell.wrap(column)
                         },
                         move || {
                             #[cfg(test)]
@@ -5508,37 +5571,7 @@ impl Runtime {
                                     )
                                 },
                             );
-                            let transcript = widget::container(
-                                widget::container(column)
-                                    .padding(padding)
-                                    .width(Length::Fill)
-                                    .max_width(super::layout::READING_COLUMN),
-                            )
-                            .center_x(Length::Fill);
-                            crate::ui_memory::gate(crate::context_tree::keep(
-                                (target, None::<String>),
-                                selection::transcript_virtualized(
-                                    scroll::transcript_observed_with_aliases(
-                                        transcript,
-                                        target,
-                                        None,
-                                        Vec::new(),
-                                        follow_end,
-                                        aliases_for_layout.clone(),
-                                        observed_scroll_for_layout.clone(),
-                                        scroll_memory_for_layout.clone(),
-                                        restoration_pending,
-                                        preparing_for_layout.clone(),
-                                        find_intent_for_layout.clone(),
-                                        history_for_layout.clone(),
-                                    ),
-                                    target,
-                                    None,
-                                    catalog_for_layout.clone(),
-                                    request_context,
-                                    bookmark_for_layout.clone(),
-                                ),
-                            ))
+                            shell_for_layout.wrap(column)
                         },
                     )
                 }

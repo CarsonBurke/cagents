@@ -161,6 +161,16 @@ impl<'a, Message> Shell<'a, Message> {
         }
     }
 
+    /// Runs `f` and reports whether `f` invalidated layout, preserving any
+    /// earlier layout invalidation on `self`.
+    pub fn track_layout_invalidation(&mut self, f: impl FnOnce(&mut Self)) -> bool {
+        let earlier = std::mem::replace(&mut self.is_layout_invalid, false);
+        f(self);
+        let invalidated = self.is_layout_invalid;
+        self.is_layout_invalid |= earlier;
+        invalidated
+    }
+
     /// Returns whether the widgets of the current application have been
     /// invalidated.
     #[must_use]

@@ -2429,16 +2429,11 @@ fn widget_id_counts(element: &mut Element<'_, Message>) -> HashMap<String, usize
     use cosmic::iced::advanced::widget::Tree;
     use iced_accessibility::id::Internal;
 
-    fn tally(tree: &mut Tree, out: &mut HashMap<String, usize>) {
+    fn tally(tree: &Tree, out: &mut HashMap<String, usize>) {
         if let Some(widget::Id(Internal::Custom(_, name))) = &tree.id {
             *out.entry(name.to_string()).or_default() += 1;
         }
-        // A retained pane keeps its widgets in a hidden tree rather than in
-        // `children`; they are mounted all the same.
-        if let Some(inner) = cagents_ui_kit::retained_subtree::mounted_tree_mut(tree) {
-            tally(inner, out);
-        }
-        for child in &mut tree.children {
+        for child in &tree.children {
             tally(child, out);
         }
     }
@@ -2456,7 +2451,7 @@ fn widget_id_counts(element: &mut Element<'_, Message>) -> HashMap<String, usize
             cosmic::iced::Size::new(1600.0, 1200.0),
         ),
     );
-    tally(&mut tree, &mut counts);
+    tally(&tree, &mut counts);
     counts
 }
 

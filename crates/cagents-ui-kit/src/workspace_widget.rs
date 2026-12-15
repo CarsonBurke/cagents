@@ -2362,6 +2362,9 @@ struct VirtualStripState {
 // reclaim those states before being parked outside the traversed child tree;
 // otherwise the next frame drops them and remounting downcasts State::None.
 pub(crate) fn reclaim_named_states(tree: &mut Tree) {
+    if tree.isolated_named {
+        return;
+    }
     if let Some(widget::Id(iced_accessibility::id::Internal::Custom(_, name))) = &tree.id
         && let Some((state, children)) = tree::NAMED.with(|named| named.borrow_mut().remove(name))
     {
