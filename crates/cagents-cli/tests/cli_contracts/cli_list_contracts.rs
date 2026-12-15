@@ -1287,10 +1287,10 @@ fn session_listings_report_compact_rows_and_selected_fields() {
     );
 }
 
-/// The built-in Permission reviewer is an ordinary automation: its
-/// sessions list like any other automation's, without `--all`.
+/// The CLI lists every session the daemon sends, a built-in automation's
+/// like any other; the daemon decides which sessions only `--all` shows.
 #[test]
-fn session_listings_show_a_builtin_automation_like_any_other() {
+fn session_listings_show_every_session_the_daemon_sends() {
     let default: serde_json::Value =
         serde_json::from_str(&output(Listing::AutomationSessions, true, true)).unwrap();
     assert_eq!(

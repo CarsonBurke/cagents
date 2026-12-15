@@ -99,7 +99,13 @@ pub(super) fn sessions_with_placement(
     authority: &Authority,
     scope: Scope,
 ) -> Result<crate::agent_execution::directory::SessionsWithPlacement, String> {
+    // Only `ls --all` asks for every project by name; a narrower request the
+    // daemon widened still leaves prompt answerers out.
+    let everything = scope == Scope::All;
     let mut listing = list(host, authority, Wanted::Scope(scope), false, true)?;
+    if !everything {
+        leave_out_prompt_answerers(host, &mut listing.sessions)?;
+    }
     let placement = std::mem::take(&mut listing.placement);
     Ok(crate::agent_execution::directory::SessionsWithPlacement {
         context: listing_context(listing),
@@ -144,6 +150,7 @@ pub(super) fn channel(
     let Wanted::Channel(Some(channel)) = listing.served else {
         unreachable!("a channel read serves one channel");
     };
+    leave_out_prompt_answerers(host, &mut listing.sessions)?;
     // How recently each session worked is what a reader picking up a
     // channel's work needs first; it costs a file lookup per session, so only
     // the small channel listing pays for it.
@@ -162,6 +169,22 @@ pub(super) fn channel(
         caller: listing.caller,
         sessions: listing.sessions,
     })
+}
+
+/// Drops other sessions run by an automation that answers permission
+/// prompts. Each quotes the requests of the sessions it answers for, so a
+/// listing of the person's work shows them only when asked for everything.
+fn leave_out_prompt_answerers(host: &SharedHost, sessions: &mut Vec<Member>) -> Result<(), String> {
+    let answering = registry(host)?
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .prompt_answering_automations()?;
+    sessions.retain(|member| {
+        !member.session.delegation.as_ref().is_some_and(|delegation| {
+            matches!(delegation.owner, Owner::Automation(id) if answering.contains(&id))
+        })
+    });
+    Ok(())
 }
 
 #[cfg(test)]

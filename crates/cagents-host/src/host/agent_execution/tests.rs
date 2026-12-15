@@ -6458,6 +6458,124 @@ fn queued_mail_wakes_when_parent_settles_with_a_running_background_child() {
     close(&host, &Authority::default(), accepted.agent.id).unwrap();
 }
 
+/// An automation that answers permission prompts quotes the requests it
+/// answers, so its sessions list only when the person asks for every one.
+#[test]
+fn a_prompt_answering_automations_sessions_list_only_when_everything_is_asked_for() {
+    use crate::agent_execution::directory::Scope;
+    if isolated("a_prompt_answering_automations_sessions_list_only_when_everything_is_asked_for")
+        .is_some()
+    {
+        return;
+    }
+    let (host, request, path) = fixture();
+    let project = path.parent().unwrap().join("project");
+    let Destination::New(spec) = request.destination.clone() else {
+        unreachable!()
+    };
+    let user = submit(&host, &Authority::default(), request.clone()).unwrap();
+    settled(&host, user.run.id);
+    let automation = crate::host::automations::service::create(
+        &host,
+        crate::automations::Definition {
+            name: "Prompt answering fixture".into(),
+            prompt: request.prompt.clone(),
+            agent: spec,
+            when: crate::automations::When::Schedule(crate::automations::Schedule {
+                pattern: crate::automations::SchedulePattern::Daily { hour: 3, minute: 0 },
+                timezone: "UTC".into(),
+            }),
+            builtin: None,
+            visibility: None,
+            session_mode: crate::automations::SessionMode::Reuse,
+            precheck: None,
+        },
+    )
+    .unwrap();
+    let accepted = registry(&host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .claim_automation(
+            automation.id,
+            automation.execution_revision,
+            None,
+            crate::automations::Trigger::Manual {
+                request: uuid::Uuid::new_v4(),
+            },
+            None,
+            true,
+            None,
+            now(),
+        )
+        .unwrap()
+        .accepted
+        .unwrap();
+    dispatch_accepted(&host, accepted.clone()).unwrap();
+    settled(&host, accepted.run.id);
+    // Only Codex may answer prompts, so the fixture's run becomes a prompt
+    // answerer's in its stored definition rather than through validation.
+    {
+        let registry = registry(&host).unwrap();
+        let registry = registry.lock().unwrap();
+        let mut answering = registry.automation(automation.id).unwrap();
+        answering.definition.when = crate::automations::When::PermissionPrompt {
+            scope: crate::automations::PromptScope::Project,
+        };
+        registry
+            .fixture_connection()
+            .execute(
+                "UPDATE automations SET record=?2 WHERE id=?1",
+                rusqlite::params![
+                    automation.id.to_string(),
+                    serde_json::to_string(&answering).unwrap()
+                ],
+            )
+            .unwrap();
+    }
+    let session = |agent| {
+        registry(&host)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .agent(agent)
+            .unwrap()
+            .session
+            .unwrap()
+            .id()
+    };
+    let (ordinary, answering) = (session(user.agent.id), session(accepted.agent.id));
+    let listed = |scope| {
+        let Reply::SessionsWithPlacement(listing) = process(
+            &host,
+            Authority::default(),
+            Operation::SessionsWithPlacement(scope),
+        )
+        .unwrap() else {
+            panic!("sessions reply");
+        };
+        listing
+            .context
+            .sessions
+            .sessions
+            .iter()
+            .map(|member| member.session.id)
+            .collect::<Vec<_>>()
+    };
+    for scope in [
+        Scope::Containing(project.clone()),
+        Scope::Project(project.clone()),
+    ] {
+        let listed = listed(scope);
+        assert!(listed.contains(&ordinary));
+        assert!(!listed.contains(&answering));
+    }
+    let everything = listed(Scope::All);
+    assert!(everything.contains(&ordinary));
+    assert!(everything.contains(&answering));
+    close(&host, &Authority::default(), user.agent.id).unwrap();
+}
+
 #[test]
 fn a_usage_limited_session_lists_its_limit_and_holds_its_messages() {
     use crate::agent_execution::mailbox::{Outgoing, State as Delivery, To};

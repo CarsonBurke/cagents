@@ -177,17 +177,20 @@ pub(super) fn list(arguments: SessionsArgs) -> Result<CommandOutput, AppError> {
         (Scope::Containing(current_directory()?), "ls".to_owned())
     };
     let selected = &arguments.fields.fields;
-    let (directory, placement) = if selected.is_empty() {
-        let listing = request(
-            Operation::SessionsWithPlacement(scope),
-            |reply| match reply {
-                Reply::SessionsWithPlacement(listing) => Some(listing),
-                _ => None,
-            },
-        )?;
-        (listing.context.into_sessions(), listing.placement)
+    // The daemon leaves sessions only `--all` shows out of this read.
+    let listing = request(
+        Operation::SessionsWithPlacement(scope),
+        |reply| match reply {
+            Reply::SessionsWithPlacement(listing) => Some(listing),
+            _ => None,
+        },
+    )?;
+    let directory = listing.context.into_sessions();
+    // Selected fields report no pane placement.
+    let placement = if selected.is_empty() {
+        listing.placement
     } else {
-        (read(scope)?, BTreeMap::new())
+        BTreeMap::new()
     };
     // The daemon widens a directory outside every open project to all of them.
     let widened = containing && directory.scope == Scope::All;
