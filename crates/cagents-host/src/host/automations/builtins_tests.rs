@@ -424,12 +424,31 @@ fn a_reviewer_conversation_an_update_handed_over_is_recorded_as_closed_on_purpos
             .proves_retired(&source, &serving)
     );
 
-    crate::host::state::record_retired_upgrade_chat(
-        &host,
-        source.id,
-        Retirement::LegacyPermissionReviewer,
-    )
-    .unwrap();
+    let record = || {
+        crate::host::state::record_retired_upgrade_chat(
+            &host,
+            source.id,
+            Retirement::LegacyPermissionReviewer,
+        )
+        .unwrap()
+    };
+    // One that could not be closed after all has its record withdrawn.
+    record();
+    assert!(
+        store
+            .recovered_chats()
+            .unwrap()
+            .proves_retired(&source, &serving)
+    );
+    crate::host::state::forget_retired_upgrade_chat(&host, source.id);
+    assert!(
+        !store
+            .recovered_chats()
+            .unwrap()
+            .proves_retired(&source, &serving)
+    );
+
+    record();
     // Closing forgets its recovered entry, as for any conversation.
     crate::host::state::retire_recovered_upgrade_chat(&host, source.id);
     let lineage = store.recovered_chats().unwrap();

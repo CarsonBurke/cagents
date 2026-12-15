@@ -282,19 +282,25 @@ fn close_legacy_agents(host: &SharedHost, agents: &[AgentId]) {
         id: PERMISSION_REVIEWER_ID,
     };
     for agent in agents {
-        if let Err(error) = record_legacy_chat(host, *agent) {
-            tracing::warn!(%error, %agent, "a Permission reviewer session from before stays open until its closing can be recorded");
-            continue;
-        }
+        let recorded = match record_legacy_chat(host, *agent) {
+            Ok(recorded) => recorded,
+            Err(error) => {
+                tracing::warn!(%error, %agent, "a Permission reviewer session from before stays open until its closing can be recorded");
+                continue;
+            }
+        };
         if let Err(error) = agent_execution::close_owned(host, &origin, *agent, None) {
             tracing::debug!(%error, %agent, "a Permission reviewer session from before stays open");
+            if let Some(chat) = recorded {
+                crate::host::state::forget_retired_upgrade_chat(host, chat);
+            }
         }
     }
 }
 
-/// Records that `agent`'s conversation, if it has an open one, is about to
-/// be closed as the Permission reviewer's.
-fn record_legacy_chat(host: &SharedHost, agent: AgentId) -> Result<(), String> {
+/// Records that `agent`'s conversation, if it has one, is about to be closed
+/// as the Permission reviewer's, and returns it.
+fn record_legacy_chat(host: &SharedHost, agent: AgentId) -> Result<Option<TerminalId>, String> {
     let registry = agent_execution::registry(host)?;
     let agent = match registry
         .lock()
@@ -303,16 +309,17 @@ fn record_legacy_chat(host: &SharedHost, agent: AgentId) -> Result<(), String> {
     {
         Ok(agent) => agent,
         // Closing one that can't be read fails the same way.
-        Err(_) => return Ok(()),
+        Err(_) => return Ok(None),
     };
-    match agent.session {
-        Some(HostedSession::Chat(chat)) => crate::host::state::record_retired_upgrade_chat(
-            host,
-            chat.id,
-            Retirement::LegacyPermissionReviewer,
-        ),
-        _ => Ok(()),
-    }
+    let Some(HostedSession::Chat(chat)) = agent.session else {
+        return Ok(None);
+    };
+    crate::host::state::record_retired_upgrade_chat(
+        host,
+        chat.id,
+        Retirement::LegacyPermissionReviewer,
+    )?;
+    Ok(Some(chat.id))
 }
 
 #[cfg(test)]

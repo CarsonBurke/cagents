@@ -1031,6 +1031,8 @@ fn compare_with_retained_exits(
         } else if same.len() != 1
             || !(same_owner_chat_matches(expected, same[0], proof)
                 || lineage.proves(expected, same[0], proof)
+                // Listed by a read taken just before its daemon closed it.
+                || lineage.proves_retired_listed(expected, same[0], proof)
                 || prepared.is_some_and(|view| view.proves_chat(expected, same[0])))
         {
             changed.push(expected.id);
@@ -2470,20 +2472,42 @@ mod tests {
             (directory, store)
         };
 
+        let reviewer_retired = |store: &Store, serving: &HostSessionProof| {
+            store
+                .record_retired(reviewer.id, serving, Retirement::LegacyPermissionReviewer)
+                .unwrap()
+        };
+
         // Recorded, then closed: the update completes with the rest listed.
         let (_directory, store) = fresh();
         let entries = issue(&store, &serving);
+        let both: Vec<_> = entries
+            .iter()
+            .map(|entry| entry.replacement.clone())
+            .collect();
         let listed = vec![entries[0].replacement.clone()];
-        assert!(
-            store
-                .record_retired(reviewer.id, Retirement::LegacyPermissionReviewer)
-                .unwrap()
-        );
+        assert!(reviewer_retired(&store, &serving));
         store.retire_recovered(reviewer.id).unwrap();
         let lineage = store.recovered_chats().unwrap();
         assert!(matches!(
             compare_with_lineage(&expected, &serving, &[], &listed, &lineage),
             Outcome::Usable { chats: 1, .. }
+        ));
+        // Listed by a read just before the close, whose lineage was read just
+        // after it, it is accounted for by the record of exactly that chat.
+        assert!(matches!(
+            compare_with_lineage(&expected, &serving, &[], &both, &lineage),
+            Outcome::Usable { chats: 2, .. }
+        ));
+        let mut altered = both.clone();
+        altered[1]
+            .launch
+            .recipe
+            .arguments
+            .push("--different".into());
+        assert!(matches!(
+            compare_with_lineage(&expected, &serving, &[], &altered, &lineage),
+            Outcome::Unverified { changed, .. } if changed == [reviewer.id]
         ));
         // The record accounts for the closed chat only: an ordinary chat
         // that went missing beside it still fails.
@@ -2504,35 +2528,36 @@ mod tests {
             ));
         }
 
-        // The same chat closed without the record is reported missing.
-        let (_directory, store) = fresh();
-        let entries = issue(&store, &serving);
-        let listed = vec![entries[0].replacement.clone()];
-        store.retire_recovered(reviewer.id).unwrap();
-        let lineage = store.recovered_chats().unwrap();
-        assert!(matches!(
-            compare_with_lineage(&expected, &serving, &[], &listed, &lineage),
-            Outcome::Unverified { missing, .. } if missing == [reviewer.id]
-        ));
-        // A chat no update handed over has nothing to record, and a record
-        // can't be made once its lineage is gone.
-        assert!(
-            !store
-                .record_retired(reviewer.id, Retirement::LegacyPermissionReviewer)
-                .unwrap()
-        );
+        // The same chat closed without the record is reported missing, as is
+        // one whose record was withdrawn when it could not be closed.
+        for withdrawn in [false, true] {
+            let (_directory, store) = fresh();
+            let entries = issue(&store, &serving);
+            let listed = vec![entries[0].replacement.clone()];
+            if withdrawn {
+                assert!(reviewer_retired(&store, &serving));
+                store.forget_retired(reviewer.id).unwrap();
+            }
+            store.retire_recovered(reviewer.id).unwrap();
+            let lineage = store.recovered_chats().unwrap();
+            assert!(matches!(
+                compare_with_lineage(&expected, &serving, &[], &listed, &lineage),
+                Outcome::Unverified { missing, .. } if missing == [reviewer.id]
+            ));
+            // A record can't be made once its lineage is gone.
+            assert!(!reviewer_retired(&store, &serving));
+        }
 
-        // A record from an earlier daemon proves nothing to the one serving,
-        // and is dropped when the serving daemon records its own.
+        // Only the serving daemon's own handovers are recorded, and its
+        // records survive whatever else it closes.
         let (_directory, store) = fresh();
         let mut earlier = serving.clone();
         earlier.host_incarnation = "earlier".into();
         issue(&store, &earlier);
-        assert!(
-            store
-                .record_retired(reviewer.id, Retirement::LegacyPermissionReviewer)
-                .unwrap()
-        );
+        assert!(!reviewer_retired(&store, &serving));
+        // An earlier daemon's record proves nothing to the one serving, and
+        // is dropped when the serving daemon records its own.
+        assert!(reviewer_retired(&store, &earlier));
         store.retire_recovered(reviewer.id).unwrap();
         let entries = issue(&store, &serving);
         let listed = vec![entries[0].replacement.clone()];
@@ -2542,12 +2567,15 @@ mod tests {
             Outcome::Unverified { missing, .. } if missing == [reviewer.id]
         ));
         issue(&store, &serving);
+        assert!(reviewer_retired(&store, &serving));
         assert!(
-            store
-                .record_retired(ordinary.id, Retirement::LegacyPermissionReviewer)
+            !store
+                .record_retired(ordinary.id, &earlier, Retirement::LegacyPermissionReviewer)
                 .unwrap()
         );
-        assert_eq!(store.recovered_chats().unwrap().retired_count(), 1);
+        let lineage = store.recovered_chats().unwrap();
+        assert_eq!(lineage.retired_count(), 1);
+        assert!(lineage.proves_retired(&reviewer, &serving));
     }
 
     /// A daemon that answered only that it stayed busy is serving: its
