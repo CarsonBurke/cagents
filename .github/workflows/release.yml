@@ -213,6 +213,7 @@ jobs:
         env:
           CAGENTS_RELEASE_CACHE: ${{ env.CAGENTS_WORK_ROOT }}/release-cache
           CAGENTS_RELEASE_SMOKE_CACHE: ${{ env.CAGENTS_WORK_ROOT }}/smoke-cache
+          CAGENTS_SMOKE_WORK_DIR: ${{ env.CAGENTS_WORK_ROOT }}/tmp
           CAGENTS_RELEASE_SCCACHE_BIN: ${{ env.CAGENTS_WORK_ROOT }}/sccache-bin/sccache
           CAGENTS_RELEASE_SCCACHE_DIR: ${{ env.CAGENTS_WORK_ROOT }}/sccache
           CAGENTS_RELEASE_SCCACHE_SIZE: 2G
@@ -542,7 +543,7 @@ jobs:
         if: github.ref_type == 'tag'
         run: git fetch --no-tags --force origin "+$GITHUB_REF:$GITHUB_REF"
       - name: Prepare the runner for the offline smoke install
-        run: .github/release-runner-setup
+        run: .github/release-runner-setup --smoke-only
       - name: Restore the smoke runtime cache
         id: smoke-cache
         continue-on-error: true
@@ -559,6 +560,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           CAGENTS_RELEASE_SMOKE_CACHE: ${{ env.CAGENTS_WORK_ROOT }}/smoke-cache
+          CAGENTS_SMOKE_WORK_DIR: ${{ env.CAGENTS_WORK_ROOT }}/tmp
           SMOKE_CACHE_OUTCOME: ${{ steps.smoke-cache.outcome }}
           SMOKE_CACHE_HIT: ${{ steps.smoke-cache.outputs.cache-hit }}
           TMPDIR: ${{ env.CAGENTS_WORK_ROOT }}/tmp
