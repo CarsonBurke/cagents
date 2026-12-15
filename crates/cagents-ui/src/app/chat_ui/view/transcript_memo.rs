@@ -111,6 +111,7 @@ struct GlobalKey {
     provider_compacting: bool,
     has_incidents: bool,
     reset_controls_hash: Option<u64>,
+    notice_context_hash: u64,
     schedule_stops_hash: u64,
 }
 
@@ -127,7 +128,13 @@ struct PrefixKey {
 
 #[derive(Clone, PartialEq, Eq)]
 struct SuffixKey {
-    unknown_outcome: Option<(bool, bool, Option<String>)>,
+    unknown_outcome: Option<(
+        bool,
+        bool,
+        Option<String>,
+        Option<(String, String)>,
+        Option<String>,
+    )>,
     closing_caption: Option<(String, String)>,
     unloaded_after_bits: u32,
     queued_hash: Option<u64>,
@@ -377,7 +384,21 @@ impl Runtime {
         let mut key = crate::fingerprint::hasher();
         ("notice", &incident.key).hash(&mut key);
         let mut revision = crate::fingerprint::hasher();
-        (self.failure_ui.revision, open, card).hash(&mut revision);
+        let failure_copy_feedback = self.copy_feedback.as_ref().and_then(|feedback| {
+            matches!(&feedback.key, text_copy::CopyKey::Failure(key) if key == &incident.key)
+                .then_some(feedback.refusal.as_deref())
+        });
+        (
+            self.failure_ui.revision,
+            open,
+            card,
+            failure_copy_feedback,
+            self.start_blocked.as_ref().map(std::mem::discriminant),
+            std::mem::discriminant(&self.update_wait),
+            self.is_draft(),
+            reset_controls.map(crate::app::account_ui::resets::Controls::fingerprint),
+        )
+            .hash(&mut revision);
         let estimate = match (card, open) {
             (true, _) => 120.0,
             (false, true) => 140.0,
@@ -740,19 +761,43 @@ impl Runtime {
         unloaded: Unloaded,
         transitioning: bool,
     ) -> (SuffixKey, Vec<LogicalRowSpec>) {
+        fn hash_local_prompt(prompt: &super::prompt::LocalPrompt, hasher: &mut impl Hasher) {
+            prompt.source.id.hash(hasher);
+            prompt.presentation.revision.hash(hasher);
+            prompt.presentation.prepared.is_some().hash(hasher);
+            prompt.attachments.len().hash(hasher);
+            for attachment in &prompt.attachments {
+                attachment.path.hash(hasher);
+                attachment.reference.is_some().hash(hasher);
+                if let Some(reference) = &attachment.reference {
+                    (
+                        reference.id,
+                        reference.number,
+                        reference.device,
+                        &reference.name,
+                        &reference.sha256,
+                        &reference.extension,
+                    )
+                        .hash(hasher);
+                }
+            }
+        }
         let mut specs = Vec::new();
+        let closing_caption_raw = self.closing_caption();
         let unknown_outcome = (self.finished_outcome() == TurnOutcome::Unknown
-            && self.closing_caption().is_some()
+            && closing_caption_raw.is_some()
             && self.finished_stamp.is_some())
         .then(|| {
             (
                 self.composer_is_untouched(),
                 self.snapshot.unknown_turn_stopped_by_reader,
                 self.finished_stamp.as_ref().map(|stamp| stamp.when.clone()),
+                closing_caption_raw.clone(),
+                schedule::again(&self.snapshot.schedule, chat::now_ms().unwrap_or_default()),
             )
         });
         let closing_caption = if unknown_outcome.is_none() && self.closing_answer().is_none() {
-            self.closing_caption()
+            closing_caption_raw
         } else {
             None
         };
@@ -794,7 +839,7 @@ impl Runtime {
         }
         let queued_hash = self.queued.as_ref().map(|queued| {
             let mut hasher = crate::fingerprint::hasher();
-            (Arc::as_ptr(&queued.prompt.source) as usize).hash(&mut hasher);
+            hash_local_prompt(&queued.prompt, &mut hasher);
             queued
                 .admission
                 .as_ref()
@@ -805,12 +850,6 @@ impl Runtime {
             self.commands
                 .iter()
                 .any(|pending| pending.queued == Some(super::QueuedStep::Prompt))
-                .hash(&mut hasher);
-            queued
-                .prompt
-                .presentation
-                .prepared
-                .is_some()
                 .hash(&mut hasher);
             self.thumbnails.version().hash(&mut hasher);
             hasher.finish()
@@ -834,14 +873,7 @@ impl Runtime {
             .iter()
             .filter(|unconfirmed| unconfirmed.outgoing.in_transcript())
         {
-            (Arc::as_ptr(&unconfirmed.outgoing.prompt.source) as usize).hash(&mut local_hasher);
-            unconfirmed
-                .outgoing
-                .prompt
-                .presentation
-                .prepared
-                .is_some()
-                .hash(&mut local_hasher);
+            hash_local_prompt(&unconfirmed.outgoing.prompt, &mut local_hasher);
             self.can_retry(unconfirmed).hash(&mut local_hasher);
             specs.push(LogicalRowSpec {
                 key: 0,
@@ -860,13 +892,7 @@ impl Runtime {
             .accepted()
             .filter(|outgoing| outgoing.in_transcript())
         {
-            (Arc::as_ptr(&outgoing.prompt.source) as usize).hash(&mut local_hasher);
-            outgoing
-                .prompt
-                .presentation
-                .prepared
-                .is_some()
-                .hash(&mut local_hasher);
+            hash_local_prompt(&outgoing.prompt, &mut local_hasher);
             specs.push(LogicalRowSpec {
                 key: 0,
                 revision: 0,
@@ -884,13 +910,7 @@ impl Runtime {
             .unsent()
             .filter(|outgoing| outgoing.in_transcript())
         {
-            (Arc::as_ptr(&outgoing.prompt.source) as usize).hash(&mut local_hasher);
-            outgoing
-                .prompt
-                .presentation
-                .prepared
-                .is_some()
-                .hash(&mut local_hasher);
+            hash_local_prompt(&outgoing.prompt, &mut local_hasher);
             specs.push(LogicalRowSpec {
                 key: 0,
                 revision: 0,
@@ -913,11 +933,19 @@ impl Runtime {
                 let helpers = self.helpers_shown();
                 helpers.hash(&mut hasher);
                 self.agents_beside.get().hash(&mut hasher);
+                self.work_shown(None).hash(&mut hasher);
+                activity_label(&self.snapshot).hash(&mut hasher);
                 if !helpers {
                     let failed = self.snapshot.subagent_activity().failed;
                     failed.len().hash(&mut hasher);
                     for agent in &failed {
-                        (&agent.id, &agent.description, &agent.detail).hash(&mut hasher);
+                        (&agent.id, &agent.kind, &agent.description, &agent.detail)
+                            .hash(&mut hasher);
+                    }
+                    if !failed.is_empty() {
+                        self.conversation_status_with_failures(transitioning, false)
+                            .1
+                            .hash(&mut hasher);
                     }
                 }
                 (glyph, label, hasher.finish())
@@ -974,6 +1002,15 @@ impl Runtime {
         let reset_controls_hash = has_incidents
             .then(|| reset_controls.map(crate::app::account_ui::resets::Controls::fingerprint))
             .flatten();
+        let notice_context_hash = if has_incidents {
+            hash_value(&(
+                self.start_blocked.as_ref().map(std::mem::discriminant),
+                std::mem::discriminant(&self.update_wait),
+                self.is_draft(),
+            ))
+        } else {
+            0
+        };
         let schedule_stops_hash = if self.schedule_stops.is_empty() {
             0
         } else {
@@ -1000,6 +1037,7 @@ impl Runtime {
             provider_compacting: self.provider_compacting(),
             has_incidents,
             reset_controls_hash,
+            notice_context_hash,
             schedule_stops_hash,
         };
 
@@ -1077,8 +1115,7 @@ impl Runtime {
         };
 
         // O(1) steady-state fast path: nothing affecting the main transcript changed.
-        if !has_incidents
-            && memo.key.as_ref() == Some(&key)
+        if memo.key.as_ref() == Some(&key)
             && memo.snapshot_pin.as_ptr() == Arc::as_ptr(&self.snapshot)
             && memo.prose_layout_pin.as_ptr() == Arc::as_ptr(&self.prose_layout)
             && memo.agent_addresses_pin.as_ptr() == Arc::as_ptr(&self.agent_addresses)
@@ -1314,7 +1351,7 @@ impl Runtime {
             }
             if prev_key.copy_feedback_hash != key.copy_feedback_hash {
                 for (turn_index, turn) in memo.turns.iter().enumerate() {
-                    if turn.had_copy_feedback {
+                    if turn.had_copy_feedback || (has_incidents && turn.has_notices) {
                         mark(&mut dirty_turns, turn_index);
                     }
                 }
@@ -1375,13 +1412,6 @@ impl Runtime {
             if prev_key.edit_previews_version != key.edit_previews_version {
                 for (turn_index, turn) in memo.turns.iter().enumerate() {
                     if turn.has_edits {
-                        mark(&mut dirty_turns, turn_index);
-                    }
-                }
-            }
-            if has_incidents {
-                for (turn_index, turn) in memo.turns.iter().enumerate() {
-                    if turn.has_notices {
                         mark(&mut dirty_turns, turn_index);
                     }
                 }
@@ -1472,28 +1502,17 @@ impl Runtime {
                     ));
                 }
                 if can_patch {
-                    let descs = Rc::make_mut(&mut memo.descriptors);
-                    let builds = Rc::make_mut(&mut memo.builds);
                     let mut shape_same = true;
                     let mut any_changed = false;
                     let mut dirty_min = usize::MAX;
                     let mut dirty_max = 0usize;
-                    for ((turn_index, mut entry), (_, tmp_descs, tmp_builds, out_r, out_f)) in
-                        updated_turns.iter().cloned().zip(candidate_slices)
+                    for ((turn_index, _), (_, tmp_descs, _, _, _)) in
+                        updated_turns.iter().zip(&candidate_slices)
                     {
-                        let old = &memo.turns[turn_index];
-                        let range = old.flat_range.clone();
-                        entry.flat_range = range.clone();
-                        entry.in_rhythm = old.in_rhythm;
-                        entry.in_footer = old.in_footer;
-                        entry.out_rhythm = out_r;
-                        entry.out_footer = out_f;
-                        for (offset, (new_desc, new_build)) in
-                            tmp_descs.into_iter().zip(tmp_builds).enumerate()
-                        {
-                            let flat_idx = range.start + offset;
-                            let old_desc = &descs[flat_idx];
-                            if !old_desc.same_shape(&new_desc) {
+                        let range = &memo.turns[*turn_index].flat_range;
+                        for (offset, new_desc) in tmp_descs.iter().enumerate() {
+                            let old_desc = &memo.descriptors[range.start + offset];
+                            if !old_desc.same_shape(new_desc) {
                                 shape_same = false;
                                 any_changed = true;
                             } else if old_desc.revision != new_desc.revision
@@ -1501,14 +1520,32 @@ impl Runtime {
                             {
                                 any_changed = true;
                             }
-                            descs[flat_idx] = new_desc;
-                            builds[flat_idx] = new_build;
                         }
                         dirty_min = dirty_min.min(range.start);
                         dirty_max = dirty_max.max(range.end);
-                        memo.turns[turn_index] = entry;
                     }
                     if any_changed {
+                        let descs = Rc::make_mut(&mut memo.descriptors);
+                        let builds = Rc::make_mut(&mut memo.builds);
+                        for ((turn_index, mut entry), (_, tmp_descs, tmp_builds, out_r, out_f)) in
+                            updated_turns.iter().cloned().zip(candidate_slices)
+                        {
+                            let old = &memo.turns[turn_index];
+                            let range = old.flat_range.clone();
+                            entry.flat_range = range.clone();
+                            entry.in_rhythm = old.in_rhythm;
+                            entry.in_footer = old.in_footer;
+                            entry.out_rhythm = out_r;
+                            entry.out_footer = out_f;
+                            for (offset, (new_desc, new_build)) in
+                                tmp_descs.into_iter().zip(tmp_builds).enumerate()
+                            {
+                                let flat_idx = range.start + offset;
+                                descs[flat_idx] = new_desc;
+                                builds[flat_idx] = new_build;
+                            }
+                            memo.turns[turn_index] = entry;
+                        }
                         if shape_same && memo.stamp.shape != 0 {
                             let prev = memo.stamp.revision;
                             memo.stamp.revision = virtualized::next_revision();
@@ -1519,6 +1556,18 @@ impl Runtime {
                                 revision: virtualized::next_revision(),
                                 transition: None,
                             };
+                        }
+                    } else {
+                        for ((turn_index, mut entry), (_, _, _, out_r, out_f)) in
+                            updated_turns.iter().cloned().zip(candidate_slices)
+                        {
+                            let old = &memo.turns[turn_index];
+                            entry.flat_range = old.flat_range.clone();
+                            entry.in_rhythm = old.in_rhythm;
+                            entry.in_footer = old.in_footer;
+                            entry.out_rhythm = out_r;
+                            entry.out_footer = out_f;
+                            memo.turns[turn_index] = entry;
                         }
                     }
                     if turns_stamp_changed {
@@ -2954,6 +3003,477 @@ mod tests {
         assert!(
             probe.found,
             "operate() must reach chat-transcript scrollable inside RetainedSubtree"
+        );
+    }
+
+    #[test]
+    fn retained_transcript_preserves_scroll_and_subtree_when_toggling_find_changes_and_plan() {
+        use iced::{Event, Point, Rectangle, mouse};
+
+        let items = seeded_turns(30);
+        let (mut runtime, _handle) = frame_cost::live_runtime(&items);
+        let shortcuts = crate::settings::KeyboardShortcuts::default();
+        let renderer = crate::app::tests::headless_renderer();
+        let limits = layout::Limits::new(iced::Size::ZERO, iced::Size::new(720.0, 520.0));
+        let viewport = Rectangle::with_size(iced::Size::new(720.0, 520.0));
+
+        let mut tree = Tree::empty();
+        let render = |runtime: &Runtime, tree: &mut Tree| -> layout::Node {
+            let mut elem = super::super::tests::view_with(runtime, &shortcuts, 720.0);
+            if matches!(tree.state, iced::advanced::widget::tree::State::None)
+                && tree.children.is_empty()
+            {
+                *tree = Tree::new(&elem);
+            } else {
+                tree.diff(elem.as_widget_mut());
+            }
+            elem.as_widget_mut().layout(tree, &renderer, &limits)
+        };
+
+        let node = render(&runtime, &mut tree);
+
+        // Scroll up off the bottom so Scrollable holds a non-bottom offset.
+        {
+            let mut elem = super::super::tests::view_with(&runtime, &shortcuts, 720.0);
+            let mut clipboard = iced::advanced::clipboard::Null;
+            let mut messages = Vec::new();
+            let mut shell = iced::advanced::Shell::new(&mut messages);
+            let event = Event::Mouse(mouse::Event::WheelScrolled {
+                delta: mouse::ScrollDelta::Pixels { x: 0.0, y: 240.0 },
+            });
+            elem.as_widget_mut().update(
+                &mut tree,
+                &event,
+                iced::advanced::Layout::new(&node),
+                mouse::Cursor::Available(Point::new(360.0, 220.0)),
+                &renderer,
+                &mut clipboard,
+                &mut shell,
+                &viewport,
+            );
+            if shell.is_layout_invalid() {
+                let _ = elem.as_widget_mut().layout(&mut tree, &renderer, &limits);
+            }
+        }
+        let scrolled_before = runtime.observed_scroll.borrow()[&None];
+        assert!(
+            !scrolled_before.at_bottom(),
+            "wheel scroll must move transcript off bottom before toggling chrome"
+        );
+        let saved_top = scrolled_before.from_top;
+
+        // Open Find, Changes, and Plan above the transcript, then close them.
+        // Because the transcript stays pinned at fixed sibling slot 1, its
+        // RetainedSubtree / Scrollable state must never be destroyed or reset.
+        runtime.find = Some(String::new());
+        let _ = render(&runtime, &mut tree);
+        let after_find_open = runtime.observed_scroll.borrow()[&None];
+        assert!(
+            !after_find_open.at_bottom(),
+            "opening Find must not destroy RetainedSubtree or reset scroll to bottom"
+        );
+        assert!(
+            (after_find_open.from_top - saved_top).abs() < 60.0,
+            "opening Find must preserve scroll offset (before={saved_top}, after={})",
+            after_find_open.from_top
+        );
+
+        runtime.changes.open = true;
+        Arc::make_mut(&mut runtime.snapshot).plan = vec![chat::PlanStep {
+            text: "Verify fixed transcript slot".into(),
+            status: chat::PlanState::Active,
+        }];
+        let _ = render(&runtime, &mut tree);
+        assert!(
+            !runtime.observed_scroll.borrow()[&None].at_bottom(),
+            "opening Changes and Plan must not reset scroll to bottom"
+        );
+
+        runtime.find = None;
+        runtime.changes.open = false;
+        Arc::make_mut(&mut runtime.snapshot).plan.clear();
+        let _ = render(&runtime, &mut tree);
+        let after_close = runtime.observed_scroll.borrow()[&None];
+        assert!(
+            !after_close.at_bottom(),
+            "closing Find/Changes/Plan must preserve scroll position"
+        );
+        assert!(
+            (after_close.from_top - saved_top).abs() < 60.0,
+            "closing Find/Changes/Plan must stay near original scroll offset (before={saved_top}, after={})",
+            after_close.from_top
+        );
+    }
+
+    #[test]
+    fn retained_transcript_invalidates_when_local_prompt_flow_completes() {
+        let items = seeded_turns(2);
+        let (mut runtime, _handle) = frame_cost::live_runtime(&items);
+        let shortcuts = crate::settings::KeyboardShortcuts::default();
+        let renderer = crate::app::tests::headless_renderer();
+        let limits = layout::Limits::new(iced::Size::ZERO, iced::Size::new(720.0, 520.0));
+
+        // Seed a >2048-byte prepared LocalPrompt in `queued` so `local_prompt_view`
+        // renders it through `selectable_prose::flow_source`.
+        let long_text = "Queued long local prompt line for flow layout testing.\n".repeat(60);
+        assert!(long_text.len() > 2048);
+        let queued = Queued {
+            automatic_account: false,
+            prompt: prompt::LocalPrompt::new(long_text.clone(), Vec::new()),
+            resolved_text: long_text,
+            model: None,
+            expected_permission: None,
+            device_draft_recipe: None,
+            draft: runtime.session.clone(),
+            shared_source: None,
+            chosen: (None, None),
+            since: None,
+            rechecking: false,
+            admission: None,
+        };
+        let source = queued.prompt.source.clone();
+        runtime.queued = Some(queued);
+        let (run, ready) = preparation::local_reply_for_test(&mut runtime);
+        let prepared = runtime
+            .preparation
+            .accept_local(runtime.target, run, &source, ready)
+            .expect("prepare long local prompt");
+        prepared.install_local(&mut runtime.queued.as_mut().unwrap().prompt.presentation);
+
+        let mut tree = {
+            let mut elem = super::super::tests::view_with(&runtime, &shortcuts, 720.0);
+            let mut tree = Tree::new(&elem);
+            let _ = elem.as_widget_mut().layout(&mut tree, &renderer, &limits);
+            tree
+        };
+
+        // Steady frame skips rebuild.
+        let steady_before = super::transcript_subtree_retained_builds();
+        {
+            let mut elem = super::super::tests::view_with(&runtime, &shortcuts, 720.0);
+            tree.diff(elem.as_widget_mut());
+            let _ = elem.as_widget_mut().layout(&mut tree, &renderer, &limits);
+        }
+        assert_eq!(super::transcript_subtree_retained_builds(), steady_before);
+
+        // Verify the >2048-byte local prompt registered a real flow_layout
+        // entry and that completing it (as Action::FlowReady does via
+        // `local.presentation.flow.find(request.id)` -> `presentation.revision += 1`)
+        // invalidates RetainedSubtree.
+        {
+            let queued = runtime.queued.as_mut().unwrap();
+            assert!(
+                queued.prompt.presentation.flow.complete_fixture(),
+                "rendering >2048-byte local prompt must register and complete a flow entry"
+            );
+            queued.prompt.presentation.revision =
+                queued.prompt.presentation.revision.wrapping_add(1);
+        }
+
+        let before_retained = super::transcript_subtree_retained_builds();
+        let before_layout = super::transcript_subtree_layout_builds();
+        {
+            let mut elem = super::super::tests::view_with(&runtime, &shortcuts, 720.0);
+            tree.diff(elem.as_widget_mut());
+            let _ = elem.as_widget_mut().layout(&mut tree, &renderer, &limits);
+        }
+        assert_eq!(
+            super::transcript_subtree_retained_builds() - before_retained,
+            1,
+            "LocalPrompt flow completion must invalidate RetainedSubtree"
+        );
+        assert_eq!(super::transcript_subtree_layout_builds() - before_layout, 1);
+    }
+
+    #[test]
+    fn retained_transcript_invalidates_on_failure_copy_feedback_and_reset_controls_while_hitting_fast_path_when_idle()
+     {
+        let items = seeded_turns(4);
+        let (mut runtime, handle) = frame_cost::live_runtime(&items);
+        publish_runtime(&mut runtime, &handle, |snapshot| {
+            snapshot.error = Some("429 Too Many Requests: rate limit reached".into());
+        });
+        assert!(
+            !runtime.failure_ui.incidents.is_empty(),
+            "publishing a provider error must create a failure incident"
+        );
+        let incident_key = runtime.failure_ui.incidents[0].key.clone();
+
+        let shortcuts = crate::settings::KeyboardShortcuts::default();
+        let renderer = crate::app::tests::headless_renderer();
+        let limits = layout::Limits::new(iced::Size::ZERO, iced::Size::new(720.0, 520.0));
+
+        fn view_with_resets<'a>(
+            runtime: &'a Runtime,
+            shortcuts: &crate::settings::KeyboardShortcuts,
+            resets: Option<crate::app::account_ui::resets::Controls>,
+        ) -> Element<'a, Message> {
+            runtime.view_with_resets(
+                None,
+                false,
+                true,
+                crate::settings::AccountUsageDisplay::default(),
+                shortcuts,
+                720.0,
+                520.0,
+                0.0,
+                Place {
+                    branch: None,
+                    works_in: None,
+                },
+                true,
+                None,
+                vec![],
+                resets,
+                true,
+                None,
+                false,
+                false,
+                None,
+                true,
+                None,
+                None,
+                vec![],
+                1.0,
+            )
+        }
+
+        let controls_a = crate::app::account_ui::resets::Controls::test_fixture(None, 1.0, None);
+        let mut tree = {
+            let mut elem = view_with_resets(&runtime, &shortcuts, Some(controls_a.clone()));
+            let mut tree = Tree::new(&elem);
+            let _ = elem.as_widget_mut().layout(&mut tree, &renderer, &limits);
+            tree
+        };
+
+        // Idle frames and composer typing MUST hit the O(1) fast path even when
+        // `has_incidents == true`.
+        let retained_before = super::transcript_subtree_retained_builds();
+        let layout_before = super::transcript_subtree_layout_builds();
+        let anchored_before = scroll::anchored_layouts();
+        let fast_before = runtime.transcript_memo.borrow().fast_hits;
+        runtime
+            .composer
+            .perform(iced::widget::text_editor::Action::Edit(
+                iced::widget::text_editor::Edit::Insert('x'),
+            ));
+        {
+            let mut elem = view_with_resets(&runtime, &shortcuts, Some(controls_a.clone()));
+            tree.diff(elem.as_widget_mut());
+            let _ = elem.as_widget_mut().layout(&mut tree, &renderer, &limits);
+        }
+        assert_eq!(
+            super::transcript_subtree_retained_builds(),
+            retained_before,
+            "idle frame with incidents must not rebuild RetainedSubtree"
+        );
+        assert_eq!(super::transcript_subtree_layout_builds(), layout_before);
+        assert_eq!(scroll::anchored_layouts(), anchored_before);
+        assert!(
+            runtime.transcript_memo.borrow().fast_hits > fast_before,
+            "has_incidents == true must hit TranscriptMemo O(1) fast path when unchanged"
+        );
+
+        // CopyKey::Failure feedback set and cleared must invalidate RetainedSubtree.
+        let before = super::transcript_subtree_retained_builds();
+        let _ = runtime.tell_copy(text_copy::CopyKey::Failure(incident_key), None);
+        {
+            let mut elem = view_with_resets(&runtime, &shortcuts, Some(controls_a.clone()));
+            tree.diff(elem.as_widget_mut());
+            let _ = elem.as_widget_mut().layout(&mut tree, &renderer, &limits);
+        }
+        assert_eq!(
+            super::transcript_subtree_retained_builds() - before,
+            1,
+            "CopyKey::Failure feedback must invalidate RetainedSubtree"
+        );
+
+        let before = super::transcript_subtree_retained_builds();
+        runtime.copy_feedback = None;
+        {
+            let mut elem = view_with_resets(&runtime, &shortcuts, Some(controls_a.clone()));
+            tree.diff(elem.as_widget_mut());
+            let _ = elem.as_widget_mut().layout(&mut tree, &renderer, &limits);
+        }
+        assert_eq!(
+            super::transcript_subtree_retained_builds() - before,
+            1,
+            "clearing CopyKey::Failure feedback must invalidate RetainedSubtree"
+        );
+
+        // Controls confirmation/window/feedback changes must change
+        // Controls::fingerprint() and invalidate RetainedSubtree.
+        let controls_confirm =
+            crate::app::account_ui::resets::Controls::test_fixture(Some("chat"), 1.0, None);
+        assert_ne!(controls_a.fingerprint(), controls_confirm.fingerprint());
+        let before = super::transcript_subtree_retained_builds();
+        {
+            let mut elem = view_with_resets(&runtime, &shortcuts, Some(controls_confirm.clone()));
+            tree.diff(elem.as_widget_mut());
+            let _ = elem.as_widget_mut().layout(&mut tree, &renderer, &limits);
+        }
+        assert_eq!(
+            super::transcript_subtree_retained_builds() - before,
+            1,
+            "reset Controls confirmation must invalidate RetainedSubtree"
+        );
+
+        let controls_feedback = crate::app::account_ui::resets::Controls::test_fixture(
+            None,
+            0.25,
+            Some(crate::account::resets::ConsumeStatus::Reset),
+        );
+        assert_ne!(
+            controls_confirm.fingerprint(),
+            controls_feedback.fingerprint()
+        );
+        let before = super::transcript_subtree_retained_builds();
+        {
+            let mut elem = view_with_resets(&runtime, &shortcuts, Some(controls_feedback));
+            tree.diff(elem.as_widget_mut());
+            let _ = elem.as_widget_mut().layout(&mut tree, &renderer, &limits);
+        }
+        assert_eq!(
+            super::transcript_subtree_retained_builds() - before,
+            1,
+            "reset Controls window/feedback change must invalidate RetainedSubtree"
+        );
+    }
+
+    #[test]
+    fn retained_transcript_invalidates_on_local_prompt_swap() {
+        let items = seeded_turns(2);
+        let (mut runtime, _handle) = frame_cost::live_runtime(&items);
+        let shortcuts = crate::settings::KeyboardShortcuts::default();
+        let renderer = crate::app::tests::headless_renderer();
+        let limits = layout::Limits::new(iced::Size::ZERO, iced::Size::new(720.0, 520.0));
+
+        let make_queued = |runtime: &Runtime, text: &str| Queued {
+            automatic_account: false,
+            prompt: prompt::LocalPrompt::new(text.into(), Vec::new()),
+            resolved_text: text.into(),
+            model: None,
+            expected_permission: None,
+            device_draft_recipe: None,
+            draft: runtime.session.clone(),
+            shared_source: None,
+            chosen: (None, None),
+            since: None,
+            rechecking: false,
+            admission: None,
+        };
+
+        runtime.queued = Some(make_queued(&runtime, "First queued prompt"));
+        let mut tree = {
+            let mut elem = super::super::tests::view_with(&runtime, &shortcuts, 720.0);
+            let mut tree = Tree::new(&elem);
+            let _ = elem.as_widget_mut().layout(&mut tree, &renderer, &limits);
+            tree
+        };
+
+        // Replacing queued LocalPrompt with a freshly allocated LocalPrompt
+        // has a distinct monotonic LocalSource::id (immune to Arc address ABA)
+        // and must invalidate RetainedSubtree.
+        let before = super::transcript_subtree_retained_builds();
+        runtime.queued = None;
+        runtime.queued = Some(make_queued(&runtime, "Second queued prompt"));
+        {
+            let mut elem = super::super::tests::view_with(&runtime, &shortcuts, 720.0);
+            tree.diff(elem.as_widget_mut());
+            let _ = elem.as_widget_mut().layout(&mut tree, &renderer, &limits);
+        }
+        assert_eq!(
+            super::transcript_subtree_retained_builds() - before,
+            1,
+            "replacing queued LocalPrompt must invalidate RetainedSubtree"
+        );
+    }
+
+    #[test]
+    fn retained_transcript_smooth_wheel_glide_mounts_newly_visible_rows_across_redraws() {
+        use iced::{Event, Point, Rectangle, mouse, window};
+        use std::time::{Duration, Instant};
+
+        let items = seeded_turns(40);
+        let (runtime, _handle) = frame_cost::live_runtime(&items);
+        let shortcuts = crate::settings::KeyboardShortcuts::default();
+        let renderer = crate::app::tests::headless_renderer();
+        let limits = layout::Limits::new(iced::Size::ZERO, iced::Size::new(720.0, 400.0));
+        let viewport = Rectangle::with_size(iced::Size::new(720.0, 400.0));
+
+        let mut elem = super::super::tests::view_with(&runtime, &shortcuts, 720.0);
+        let mut tree = Tree::new(&elem);
+        let mut node = elem.as_widget_mut().layout(&mut tree, &renderer, &limits);
+
+        let visible_prose =
+            |elem: &mut Element<'_, Message>, tree: &mut Tree, node: &layout::Node| {
+                let mut probe = super::super::test_support::Prose::default();
+                elem.as_widget_mut().operate(
+                    tree,
+                    iced::advanced::Layout::new(node),
+                    &renderer,
+                    &mut probe,
+                );
+                probe.0
+            };
+
+        let initial_prose = visible_prose(&mut elem, &mut tree, &node);
+        assert!(
+            initial_prose
+                .iter()
+                .any(|t| t.contains("Answer for turn 39")),
+            "initial bottom viewport should mount tail turn 39"
+        );
+        assert!(
+            !initial_prose
+                .iter()
+                .any(|t| t.contains("Answer for turn 20")),
+            "turn 20 should start outside bottom overscan"
+        );
+
+        // Start a smooth wheel glide (#8043) upward using ScrollDelta::Lines and
+        // advance it across RedrawRequested animation frames until it crosses
+        // the overscan window and mounts earlier turns.
+        let mut clipboard = iced::advanced::clipboard::Null;
+        let mut now = Instant::now();
+        let mut relayouts = 0usize;
+        for step in 0..24 {
+            let event = if step % 3 == 0 {
+                Event::Mouse(mouse::Event::WheelScrolled {
+                    delta: mouse::ScrollDelta::Lines { x: 0.0, y: 12.0 },
+                })
+            } else {
+                now += Duration::from_millis(32);
+                Event::Window(window::Event::RedrawRequested(now))
+            };
+            let mut messages = Vec::new();
+            let mut shell = iced::advanced::Shell::new(&mut messages);
+            elem.as_widget_mut().update(
+                &mut tree,
+                &event,
+                iced::advanced::Layout::new(&node),
+                mouse::Cursor::Available(Point::new(360.0, 200.0)),
+                &renderer,
+                &mut clipboard,
+                &mut shell,
+                &viewport,
+            );
+            if shell.is_layout_invalid() {
+                relayouts += 1;
+                node = elem.as_widget_mut().layout(&mut tree, &renderer, &limits);
+            }
+        }
+        assert!(
+            relayouts > 0,
+            "smooth wheel glide crossing overscan must invalidate RetainedSubtree layout"
+        );
+        let after_prose = visible_prose(&mut elem, &mut tree, &node);
+        assert!(
+            after_prose
+                .iter()
+                .any(|t| (0..=28).any(|i| t.contains(&format!("Answer for turn {i}")))),
+            "smooth wheel glide must mount earlier turns inside RetainedSubtree, saw: {:?}",
+            after_prose.iter().take(6).collect::<Vec<_>>()
         );
     }
 }

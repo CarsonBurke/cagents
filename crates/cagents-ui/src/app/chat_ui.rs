@@ -21100,6 +21100,21 @@ impl Cagents {
                             cached.flow_revision = cached.revision;
                         }
                     }
+                    let bump_local = |local: &mut prompt::LocalPrompt| {
+                        if local.presentation.flow.find(request.id).is_some() {
+                            local.presentation.revision =
+                                local.presentation.revision.wrapping_add(1);
+                        }
+                    };
+                    if let Some(queued) = runtime.queued.as_mut() {
+                        bump_local(&mut queued.prompt);
+                    }
+                    for outgoing in runtime.commands.outgoing_mut() {
+                        bump_local(&mut outgoing.prompt);
+                    }
+                    for unconfirmed in runtime.commands.unconfirmed_mut() {
+                        bump_local(&mut unconfirmed.outgoing.prompt);
+                    }
                 }
                 return self.resume_current_find(target, true);
             }

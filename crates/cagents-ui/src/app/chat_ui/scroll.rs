@@ -402,6 +402,7 @@ impl Memory {
     pub(super) fn save_window(&self, context: Option<&str>, rows: &[&str]) {
         const HEIGHT: f32 = 100.0;
         let mut anchor = self.0.borrow_mut();
+        anchor.revision = anchor.revision.wrapping_add(1);
         let index = anchor.context_index(context);
         let saved = &mut anchor.contexts[index];
         saved.geometry = Some(Geometry {

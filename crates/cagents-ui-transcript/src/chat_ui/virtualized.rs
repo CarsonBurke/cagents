@@ -1701,7 +1701,9 @@ impl<'a, Message: 'static> Widget<Message, cosmic::Theme, cosmic::Renderer>
                 {
                     let node = elem.as_widget_mut().layout(child, renderer, &child_limits);
                     let height = self.axis.main(node.size());
-                    state.offsets.set(index, height);
+                    if index < state.offsets.len() {
+                        state.offsets.set(index, height);
+                    }
                     nodes.push(node);
                 }
             }

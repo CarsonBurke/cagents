@@ -5290,7 +5290,9 @@ impl Runtime {
         // of pane laid over it. The gap the pane keeps between its blocks
         // moves inside the viewport instead: it is the room the first and
         // last rows rest at, and scrolled content passes through it.
-        let transcript_index = content.len();
+        let above = content;
+        let has_above = !above.is_empty();
+        let mut content: Vec<Element<'_, Message>> = Vec::new();
         #[cfg(test)]
         TRANSCRIPT_ROWS.with(|rows| {
             let count = main_transcript
@@ -5300,7 +5302,7 @@ impl Runtime {
         });
         let transcript_layer = if show_transcript {
             let padding = iced::Padding::new(step::GAP_M)
-                .top(step::GAP_M + if transcript_index > 0 { space::S } else { 0.0 })
+                .top(step::GAP_M + if has_above { space::S } else { 0.0 })
                 .bottom(step::GAP_M + step::GAP_S)
                 .right(step::GAP_M.max(transcript_clearance));
             let catalog = self.ready_selection_catalog();
@@ -5401,7 +5403,7 @@ impl Runtime {
                         stamp: built.stamp,
                         descriptors_ptr: std::rc::Rc::as_ptr(&built.descriptors) as usize,
                         theme_hash,
-                        has_header_above: transcript_index > 0,
+                        has_header_above: has_above,
                         transcript_clearance_bits: transcript_clearance.to_bits(),
                         follow_end,
                         aliases_ptr: std::rc::Rc::as_ptr(&aliases) as usize,
@@ -5652,7 +5654,7 @@ impl Runtime {
         // and nothing kept in them is built again.
         let header: Element<'_, Message> = match self.subagent_header(content_width, available) {
             Some(header) => {
-                let first = transcript_index == 0;
+                let first = !has_above;
                 widget::container(
                     widget::container(header)
                         .padding(
@@ -5672,11 +5674,13 @@ impl Runtime {
             }
             None => widget::Space::new().into(),
         };
-        content.push(
-            widget::column![header, transcript_layer]
-                .height(Length::Fill)
-                .into(),
-        );
+        // Keep the retained transcript subtree pinned at fixed sibling slot 1
+        // so opening or closing optional chrome above it (Find, Changes, Plan,
+        // Title, or Markdown errors) never shifts its tree index and wipes its
+        // scroll, selection, or measured row heights.
+        let transcript_slot: Element<'_, Message> = widget::column![header, transcript_layer]
+            .height(Length::Fill)
+            .into();
         // A draft starting for its first message says so on the message
         // itself.
         // A resume says so on its own control, beside what it is resuming.
@@ -5971,44 +5975,55 @@ impl Runtime {
                     .into(),
             );
         }
-        // Keep the named composer in a fixed sibling slot as provider controls,
-        // requests, and attachments arrive. The pinned Iced child reconciler
-        // finds named siblings but does not move their trees to new indices.
+        // Keep the named composer and retained transcript in fixed sibling
+        // slots as above-transcript chrome, provider controls, requests, and
+        // attachments arrive. The pinned Iced child reconciler finds named
+        // siblings but does not move their trees to new indices.
         // Only the transcript layer spans the pane; everything around it
         // keeps the reading column.
-        let transcript_last = content.len() == transcript_index + 1;
-        let mut content = vec![
-            widget::column::with_children(content.into_iter().enumerate().map(|(index, child)| {
-                if index == transcript_index {
-                    child
+        let transcript_last = content.is_empty();
+        let above_slot: Element<'_, Message> =
+            widget::column::with_children(above.into_iter().enumerate().map(|(index, child)| {
+                let mut padding = iced::Padding::from([0.0, step::GAP_M]).top(if index == 0 {
+                    step::GAP_M
                 } else {
-                    widget::container(child)
-                        .padding({
-                            let padding =
-                                iced::Padding::from([0.0, step::GAP_M]).top(if index == 0 {
-                                    step::GAP_M
-                                } else if index == transcript_index + 1 {
-                                    // Against the transcript's edge: its own
-                                    // padding keeps the rows clear of this.
-                                    0.0
-                                } else {
-                                    space::S
-                                });
-                            // The first block sits beside the pane toggle.
-                            if index == 0 {
-                                padding.right(step::GAP_M.max(transcript_clearance))
-                            } else {
-                                padding
-                            }
-                        })
-                        .width(Length::Fill)
-                        .max_width(super::layout::READING_COLUMN)
-                        .into()
+                    space::S
+                });
+                // The first block sits beside the pane toggle.
+                if index == 0 {
+                    padding = padding.right(step::GAP_M.max(transcript_clearance));
                 }
+                widget::container(child)
+                    .padding(padding)
+                    .width(Length::Fill)
+                    .max_width(super::layout::READING_COLUMN)
+                    .into()
             }))
             .align_x(Alignment::Center)
-            .height(Length::Fill)
-            .into(),
+            .width(Length::Fill)
+            .into();
+        let below_slot: Element<'_, Message> =
+            widget::column::with_children(content.into_iter().enumerate().map(|(index, child)| {
+                widget::container(child)
+                    .padding(iced::Padding::from([0.0, step::GAP_M]).top(if index == 0 {
+                        // Against the transcript's edge: its own
+                        // padding keeps the rows clear of this.
+                        0.0
+                    } else {
+                        space::S
+                    }))
+                    .width(Length::Fill)
+                    .max_width(super::layout::READING_COLUMN)
+                    .into()
+            }))
+            .align_x(Alignment::Center)
+            .width(Length::Fill)
+            .into();
+        let mut content = vec![
+            widget::column![above_slot, transcript_slot, below_slot]
+                .align_x(Alignment::Center)
+                .height(Length::Fill)
+                .into(),
         ];
         let has_draft = self.composer_has_draft();
         let modes = self.submit_modes();

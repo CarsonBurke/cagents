@@ -965,6 +965,10 @@ impl Commands {
         &self.unconfirmed
     }
 
+    pub(super) fn unconfirmed_mut(&mut self) -> &mut [Unconfirmed] {
+        &mut self.unconfirmed
+    }
+
     /// The unconfirmed message sent under `key`.
     pub(super) fn find_unconfirmed(&self, key: chat::DeliveryKey) -> Option<&Unconfirmed> {
         self.unconfirmed
