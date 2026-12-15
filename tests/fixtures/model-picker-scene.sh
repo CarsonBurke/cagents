@@ -73,7 +73,7 @@ trap '"$ne" shot failed-step >/dev/null 2>&1 || true' ERR
 # Claude conversations started from here on offer fast mode.
 "$ne" env sh -c 'touch "$HOME/.claude/fixture-fast-mode"'
 dismiss_inspector
-"$ne" cli project open "$CAGENTS_EVIDENCE_TASK/fixture/project" >/dev/null
+"$ne" cli project open "$CAGENTS_EVIDENCE_TASK/fixture/home/project" >/dev/null
 "$ne" drive wait project --timeout 30
 
 # A conversation under way on Claude, which also lists Claude's models for

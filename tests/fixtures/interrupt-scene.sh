@@ -71,7 +71,7 @@ place() {
 # patterns name short runs.
 converse() {
     "$ne" cli --json agent spawn --provider claude --model haiku --surface chat \
-        --repository "$fixture/project" --prompt "$1" >/dev/null || log "spawn failed: $1"
+        --repository "$fixture/home/project" --prompt "$1" >/dev/null || log "spawn failed: $1"
     for _ in $(seq 20); do
         sleep 3
         "$ne" drive hover 1,1 >/dev/null 2>&1
@@ -107,7 +107,7 @@ mkdir -p "$config"
 # Every first turn ends by itself shortly after its answer, unless a frame
 # holds it.
 printf '1\n' >"$config/fixture-first-turn-seconds"
-"$ne" cli project open "$fixture/project" >/dev/null 2>&1 || log "project open failed"
+"$ne" cli project open "$fixture/home/project" >/dev/null 2>&1 || log "project open failed"
 sleep 2
 
 # A call still running when the person stops the turn.

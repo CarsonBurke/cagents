@@ -11,7 +11,7 @@ mkdir -p "$config"
 printf '1\n' >"$config/fixture-first-turn-seconds"
 printf 'Fixture reply.\n' >"$config/fixture-reply.md"
 rm -f "$config/fixture-run-once"
-evidence cli project open "$fx/project"
+evidence cli project open "$fx/home/project"
 sleep 3
 evidence drive click main
 sleep 5
@@ -25,7 +25,7 @@ fixture = Path(os.environ['CAGENTS_EVIDENCE_FIXTURE']).resolve()
 root = Path(os.environ['XDG_DATA_HOME']).resolve() / 'cagents-development'
 assert root.is_relative_to(fixture), 'requires a private fixture'
 db = sqlite3.connect(f'file:{root / "workspace-model.sqlite3"}?mode=ro', uri=True)
-project = fixture / 'project'
+project = (fixture / 'project').resolve()
 ready, = db.execute('SELECT EXISTS(SELECT 1 FROM view_scopes WHERE repository=? AND worktree=?)',
                     (str(project / '.git'), str(project))).fetchone()
 raise SystemExit(0 if ready else 1)
@@ -39,7 +39,7 @@ if ! worktree_ready; then
 fi
 spawn() {
     evidence cli --json agent spawn --provider claude --model haiku --surface chat \
-        --project "$fx/project" --worktree "$fx/project" "$@"
+        --project "$fx/home/project" --worktree "$fx/home/project" "$@"
 }
 for name in lead retry jitter; do
     spawn --name "$name" "Review the $name task" >/dev/null

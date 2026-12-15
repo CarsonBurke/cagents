@@ -142,10 +142,10 @@ if [ "$scene" = runs ]; then
     reply='Every agent|agent knows|is green again'
 fi
 # A fresh fixture has no project open yet; opening one again is harmless.
-"$ne" cli project open "$fixture/project" >/dev/null 2>&1 || log "project open failed"
+"$ne" cli project open "$fixture/home/project" >/dev/null 2>&1 || log "project open failed"
 sleep 2
 "$ne" cli --json agent spawn --provider claude --model haiku --surface chat \
-    --repository "$fixture/project" --prompt "$prompt" >/dev/null ||
+    --repository "$fixture/home/project" --prompt "$prompt" >/dev/null ||
     log "spawn failed"
 # The conversation opens from its channel's row in the sidebar once its turn
 # has answered.

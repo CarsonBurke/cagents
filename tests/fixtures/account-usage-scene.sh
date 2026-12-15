@@ -113,7 +113,7 @@ open_codex_draft() { # with the project's own new-chat button
     dismiss_inspector
 }
 
-"$ne" cli project open "$fixture/project" >/dev/null
+"$ne" cli project open "$fixture/home/project" >/dev/null
 for theme in ${THEMES:-light dark}; do
     relaunch "$theme"
     open_codex_draft

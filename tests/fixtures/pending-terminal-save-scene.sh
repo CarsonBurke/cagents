@@ -3,7 +3,7 @@
 set -eu
 
 evidence cli daemon protocol-version
-evidence cli project open '{fixture}/project'
+evidence cli project open '{fixture}/home/project'
 # Let the newly registered worktree settle, then activate its workspace.
 # The draft's empty state proves terminal creation will use the fixture scope.
 evidence drive click main --settle 2
@@ -47,7 +47,7 @@ root=pathlib.Path(os.environ["CAGENTS_EVIDENCE_FIXTURE"])
 db=next(pathlib.Path(os.environ["XDG_DATA_HOME"]).rglob("workspace-model.sqlite3"))
 workers=[json.loads(x) for x in (root/"home/terminal-workers.jsonl").read_text().splitlines()]
 assert len(workers)==1, workers
-assert workers[0]["cwd"]==str(root/"project"), workers
+assert workers[0]["cwd"]==str((root/"project").resolve()), workers
 panes=[list(row) for row in sqlite3.connect(db).execute("select id,resource,pending_terminal_start from panes where kind=\"terminal\"").fetchall()]
 assert len(panes)==1 and panes[0][2]==1, panes
 proof={"panes":panes,"workers":workers}

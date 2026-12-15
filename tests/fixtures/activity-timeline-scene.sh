@@ -36,7 +36,7 @@ width=${WIDTH:-1200}
 label=dark
 
 # Never create a provider directory except inside an existing evidence fixture.
-[ -d "$fixture/bin" ] && [ -d "$fixture/project/.git" ] && [ -d "$config" ] || {
+[ -d "$fixture/bin" ] && [ -d "$fixture/home/project/.git" ] && [ -d "$config" ] || {
     printf '%s\n' 'activity-timeline-scene: start native-evidence first' >&2
     exit 2
 }
@@ -161,13 +161,13 @@ relaunched=
 
 relaunch dark
 rm -f "$config/fixture-release.activity-hold"
-/usr/bin/python3 "$here/activity-timeline-scene/frames.py" "$config/fixture-frames.jsonl.next" "$fixture/project"
+/usr/bin/python3 "$here/activity-timeline-scene/frames.py" "$config/fixture-frames.jsonl.next" "$fixture/home/project"
 mv "$config/fixture-frames.jsonl.next" "$config/fixture-frames.jsonl"
-evidence cli project open "$fixture/project" >/dev/null
-channel=$(evidence cli --json channel spawn --repository "$fixture/project" --title "$title" |
+evidence cli project open "$fixture/home/project" >/dev/null
+channel=$(evidence cli --json channel spawn --repository "$fixture/home/project" --title "$title" |
     /usr/bin/python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["channel"]["id"])')
 evidence cli --json agent spawn --provider claude --model haiku --surface chat \
-    --repository "$fixture/project" --channel "$channel" \
+    --repository "$fixture/home/project" --channel "$channel" \
     --prompt 'Make charts available across all reports posted to Discord.' >/dev/null
 open_channel
 

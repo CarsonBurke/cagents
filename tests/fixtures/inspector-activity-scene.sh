@@ -98,10 +98,10 @@ EOF
 printf '%s\n' "Three checks are still running; the soak test failed." >"$config/fixture-reply.md"
 printf '%s\n' 1 >"$config/fixture-first-turn-seconds"
 
-"$ne" cli project open "$fixture/project" >/dev/null 2>&1 || log "project open failed"
+"$ne" cli project open "$fixture/home/project" >/dev/null 2>&1 || log "project open failed"
 sleep 2
 "$ne" cli --json agent spawn --provider claude --model haiku --surface chat \
-    --repository "$fixture/project" --prompt 'Run the release checks in the background.' \
+    --repository "$fixture/home/project" --prompt 'Run the release checks in the background.' \
     >/dev/null || log "spawn failed"
 # The conversation opens from its channel's row in the sidebar once its turn
 # has answered.

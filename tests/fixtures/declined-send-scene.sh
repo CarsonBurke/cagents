@@ -18,8 +18,8 @@ case $scene in wide|narrow) ;; *) exit 2 ;; esac
 here=$(cd "$(dirname "$0")" && pwd)
 ne=$here/../../scripts/native-evidence
 : "${CAGENTS_EVIDENCE_TASK:?name the native-evidence task}"
-project=$CAGENTS_EVIDENCE_TASK/fixture/project
-[ -z "${CAGENTS_EVIDENCE_REMOTE:-}" ] || project='{fixture}/project'
+project=$CAGENTS_EVIDENCE_TASK/fixture/home/project
+[ -z "${CAGENTS_EVIDENCE_REMOTE:-}" ] || project='{fixture}/home/project'
 
 point=move
 if "$ne" drive --help 2>&1 | rg '^ +hover ' >/dev/null; then point=hover; fi

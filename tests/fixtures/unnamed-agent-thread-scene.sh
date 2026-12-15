@@ -46,12 +46,12 @@ case "$scene" in
 seed)
     # The peer saves the thread's rollout, so a later peer can resume it.
     evidence env sh -c 'mkdir -p "$HOME/.codex" && touch "$HOME/.codex/fixture-rollouts"'
-    evidence cli project open "$fixture/project" >/dev/null
-    evidence cli --json channel spawn --repository "$fixture/project" --title 'Design review' >"$scene_state/channel.json"
+    evidence cli project open "$fixture/home/project" >/dev/null
+    evidence cli --json channel spawn --repository "$fixture/home/project" --title 'Design review' >"$scene_state/channel.json"
     channel=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["data"]["channel"]["id"])' "$scene_state/channel.json")
     # The channel stays closed, so no window learns the agent's thread.
     evidence cli --json agent spawn --provider codex --surface chat \
-        --repository "$fixture/project" --channel "$channel" --wait --timeout 120 \
+        --repository "$fixture/home/project" --channel "$channel" --wait --timeout 120 \
         'Review the fixture design.' >"$scene_state/agent.json"
     ;;
 forget|forget-pane)

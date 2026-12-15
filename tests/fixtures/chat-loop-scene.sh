@@ -185,10 +185,10 @@ if [ "${CAGENTS_LOOP_LATE:-}" = 1 ]; then
 EOF
     reply "The release build is still running."
     printf '%s\n' 1 >"$config/fixture-first-turn-seconds"
-    "$ne" cli project open "$fixture/project" >/dev/null 2>&1 || log "project open failed"
+    "$ne" cli project open "$fixture/home/project" >/dev/null 2>&1 || log "project open failed"
     sleep 2
     "$ne" cli --json agent spawn --provider claude --model haiku --surface chat \
-        --repository "$fixture/project" --prompt 'Keep an eye on the release build.' \
+        --repository "$fixture/home/project" --prompt 'Keep an eye on the release build.' \
         >/dev/null || log "spawn failed"
     open_conversation 'Open channel Keep an eye' 'release build is still running' || exit 1
     set_at=$(date +%s)
@@ -225,10 +225,10 @@ if [ "${CAGENTS_LOOP_MISSED:-}" = 1 ]; then
 EOF
     reply "The release build is still running."
     printf '%s\n' 1 >"$config/fixture-first-turn-seconds"
-    "$ne" cli project open "$fixture/project" >/dev/null 2>&1 || log "project open failed"
+    "$ne" cli project open "$fixture/home/project" >/dev/null 2>&1 || log "project open failed"
     sleep 2
     "$ne" cli --json agent spawn --provider claude --model haiku --surface chat \
-        --repository "$fixture/project" --prompt 'Keep an eye on the release build.' \
+        --repository "$fixture/home/project" --prompt 'Keep an eye on the release build.' \
         >/dev/null || log "spawn failed"
     open_conversation 'Open channel Keep an eye' 'release build is still running' || exit 1
     set_at=$(date +%s)
@@ -278,7 +278,7 @@ if [ "${1:-}" = worktrees ]; then
         exit 2
     fi
     printf '%s\n' 1 >"$config/fixture-first-turn-seconds"
-    "$ne" cli project open "$fixture/project" >/dev/null 2>&1 || log "project open failed"
+    "$ne" cli project open "$fixture/home/project" >/dev/null 2>&1 || log "project open failed"
     sleep 2
     press 'Show checkouts'
     wait_for 'Open worktree' 10
@@ -333,10 +333,10 @@ reply "I'll check the CI run every 10 minutes and fix what fails."
 # The fixture holds a conversation's first turn until this many seconds pass.
 printf '%s\n' 1 >"$config/fixture-first-turn-seconds"
 
-"$ne" cli project open "$fixture/project" >/dev/null 2>&1 || log "project open failed"
+"$ne" cli project open "$fixture/home/project" >/dev/null 2>&1 || log "project open failed"
 sleep 2
 "$ne" cli --json agent spawn --provider claude --model haiku --surface chat \
-    --repository "$fixture/project" --prompt 'Check CI every 10 minutes and fix what fails.' \
+    --repository "$fixture/home/project" --prompt 'Check CI every 10 minutes and fix what fails.' \
     >/dev/null || log "spawn failed"
 open_conversation 'Open channel Check CI' 'check the CI run|the CI run every' || exit 1
 
@@ -400,7 +400,7 @@ fi
 rm -f "$config/fixture-frames.jsonl"
 reply "The release notes are drafted."
 "$ne" cli --json agent spawn --provider claude --model haiku --surface chat \
-    --repository "$fixture/project" --prompt 'Draft the release notes.' \
+    --repository "$fixture/home/project" --prompt 'Draft the release notes.' \
     >/dev/null || log "second spawn failed"
 for _ in $(seq 20); do
     sleep 4
