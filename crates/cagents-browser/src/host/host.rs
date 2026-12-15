@@ -2514,9 +2514,10 @@ fn paint(
         Err(message) => {
             state.frames.abandon(copy.index, copy.damage);
             state.copy_failures = state.copy_failures.saturating_add(1);
-            // One failed copy may be a passing hiccup. A copy the GPU didn't
-            // finish within a second, or copies that keep failing, mean its
-            // frames can't be relied on: the pane goes on in software.
+            // One failed copy may be a passing hiccup, as is one that timed
+            // out but has finished since. A copy the GPU is still running,
+            // or copies that keep failing, mean its frames can't be relied
+            // on: the pane goes on in software.
             let settled = blitter.settle();
             if !settled || state.copy_failures >= MAX_COPY_FAILURES {
                 give_up(
