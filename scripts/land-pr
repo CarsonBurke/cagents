@@ -552,7 +552,7 @@ OUTSIDE_CARGO = {"docs", "website", "mobile", ".github"}
 # the root package's own: build scripts include build/ and run scripts. Only
 # lanes that do not build the root package need these; tests/land_pr.py checks
 # them against every include! and build-script `join("scripts/...")`.
-EXTRA_READS = {"build/": {"cagents-cli", "cagents-dictate", "cagents-host", "cagents-ui", "ceditor"},
+EXTRA_READS = {"build/": {"cagents-browser", "cagents-cli", "cagents-dictate", "cagents-host", "cagents-ui", "ceditor"},
                "scripts/cef-dist": {"cef-dll-sys"}}
 # A sentinel report older than this says too little about main to refuse on.
 SENTINEL_MAX_AGE = 24 * 60 * 60
