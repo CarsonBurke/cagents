@@ -41,7 +41,8 @@ pub(super) enum LoadReason {
     /// one.
     Navigate,
     /// The card returns to one of its entries the engine does not hold, with
-    /// no document it was reached from.
+    /// no document it was reached from. A later navigation while this load
+    /// still waits replaces it with [`LoadReason::Navigate`].
     Revisit,
 }
 
@@ -124,8 +125,8 @@ impl NavigationState {
         self.url = url;
     }
 
-    /// Why the card loads `url`, when it waits for the engine's load in
-    /// flight and the engine has yet to be asked for it.
+    /// Why the card will load `url`, if `url` waits behind the engine's load
+    /// in flight; `None` once the engine has been asked for it.
     pub(super) fn unsent_load(&self, url: &Url) -> Option<LoadReason> {
         self.pending
             .as_ref()
@@ -286,7 +287,7 @@ impl NavigationState {
             Some(pending) => {
                 // What the engine holds in front of the committed page is the
                 // card's history only when the load continued the window and
-                // The engine kept the window's entries up to it.
+                // the engine kept the window's entries up to it.
                 self.window_start = current;
                 if let Some(start) = pending.window_start
                     && let Some(kept) = current.checked_sub(start)

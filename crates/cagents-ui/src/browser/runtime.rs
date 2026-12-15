@@ -1041,7 +1041,8 @@ fn read_document_cookies(servo: &servo::Servo, request: CookieRequest) {
 }
 
 /// Servo opens a page the card navigates to with the destination's cookie
-/// site, and an entry it revisits with an opaque one, as no document led to it.
+/// site. An entry the card revisits has no document that led to it, so Servo
+/// opens it with an opaque one.
 impl From<LoadReason> for InitialCookieSite {
     fn from(reason: LoadReason) -> Self {
         match reason {
