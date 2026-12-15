@@ -106,6 +106,7 @@ where
                 prev_dnd_destination_rectangles_count: 0,
                 viewport_version: 0,
                 redraw_requested: false,
+                input_pending: false,
                 resize_enabled: false,
                 visibility: crate::visibility::Visibility::default(),
                 on_resize_border: false,
@@ -139,6 +140,13 @@ where
     pub fn request_due_redraws(&mut self, now: Instant) {
         for window in self.entries.values_mut() {
             window.request_due_redraw(now);
+        }
+    }
+
+    /// Notes that every window's input has been handled.
+    pub fn input_handled(&mut self) {
+        for window in self.entries.values_mut() {
+            window.input_handled();
         }
     }
 
@@ -244,6 +252,9 @@ where
     preedit: Option<Preedit<P::Renderer>>,
     ime_state: Option<(Rectangle, input_method::Purpose)>,
     pub(crate) redraw_requested: bool,
+    /// Whether the window received input that has not been handled yet, so
+    /// that a frame requested meanwhile shows input.
+    input_pending: bool,
     pub resize_enabled: bool,
     /// Whether the platform reports that the window can be seen, and whether
     /// it has presented, which together decide whether it draws a frame.
@@ -279,8 +290,7 @@ where
                 self.needs_draw = true;
 
                 if !self.redraw_requested {
-                    self.redraw_requested = true;
-                    self.raw.request_redraw();
+                    self.redraw_requested = self.ask_for_frame();
                 }
                 self.redraw_at = None;
             }
@@ -295,7 +305,37 @@ where
     /// Requests a frame that draws the window's widgets.
     pub fn request_draw(&mut self) {
         self.needs_draw = true;
-        self.raw.request_redraw();
+        self.request_frame();
+    }
+
+    /// Requests a frame. Where the display paces the window's frames, it
+    /// starts at once if it is the first since the display's last refresh,
+    /// or the first for input; otherwise at the next refresh. See
+    /// `frame_pacing`.
+    pub fn request_frame(&mut self) {
+        let _ = self.ask_for_frame();
+    }
+
+    /// Requests a frame, and returns whether the platform was asked for it
+    /// at once.
+    fn ask_for_frame(&mut self) -> bool {
+        self.frame_pacing.request_redraw(
+            self.raw.as_ref(),
+            Instant::now(),
+            self.input_pending,
+        )
+    }
+
+    /// Notes that the window received input, so that the frame that shows
+    /// it is drawn for input until the input has been handled.
+    pub fn note_input(&mut self) {
+        self.input_pending = true;
+    }
+
+    /// Notes that the window's input has been handled, and any frame it
+    /// needs requested.
+    pub fn input_handled(&mut self) {
+        self.input_pending = false;
     }
 
     /// When the next timed redraw or animation frame is due, if any.
@@ -317,7 +357,7 @@ where
 
         if self.animation_at.is_some_and(|at| at <= now) {
             self.animation_at = None;
-            self.raw.request_redraw();
+            self.request_frame();
         }
     }
 
@@ -345,8 +385,8 @@ where
         self.frame_pacing.display_may_have_changed();
     }
 
-    /// Notes that a frame has started, which satisfies an animation frame
-    /// still waiting for the display.
+    /// Notes that a frame has started, which satisfies a frame still waiting
+    /// for the display.
     pub fn frame_started(&mut self) {
         self.frame_pacing.frame_started(Instant::now());
     }

@@ -89,7 +89,7 @@ objc = "0.2"
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSResponder", "NSView", "objc2-quartz-core"] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSObjCRuntime", "NSObject", "NSRunLoop", "NSString"] }
-objc2-quartz-core = { version = "0.3", default-features = false, features = ["std", "CADisplayLink"] }
+objc2-quartz-core = { version = "0.3", default-features = false, features = ["std", "CABase", "CADisplayLink", "objc2-core-foundation"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 winapi = { version = "0.3" }

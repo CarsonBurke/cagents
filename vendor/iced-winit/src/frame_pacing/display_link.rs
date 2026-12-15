@@ -1,9 +1,11 @@
 //! A window's display link on macOS 14 and later.
 //!
 //! [`DisplayLink`] holds a `CADisplayLink` from the window's content view,
-//! which follows the display the view is on. It stays paused until an
-//! animation asks for a frame, then requests one redraw at the next display
-//! refresh and pauses again, so an idle window takes no display callbacks.
+//! which follows the display the view is on. A redraw the window's
+//! [`RefreshGate`] holds back unpauses it, and the next refresh requests the
+//! redraw. Each frame also unpauses it for one refresh, so that the gate
+//! learns when the display refreshes. It pauses again at a refresh with
+//! nothing to draw, so an idle window takes no display callbacks.
 
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
@@ -14,13 +16,20 @@ use objc2::{
 };
 use objc2_app_kit::NSView;
 use objc2_foundation::{NSObjectProtocol, NSRunLoop, NSRunLoopCommonModes};
-use objc2_quartz_core::CADisplayLink;
+use objc2_quartz_core::{CACurrentMediaTime, CADisplayLink};
 
+use super::RefreshGate;
+
+use std::cell::{Cell, RefCell};
 use std::sync::{Arc, Weak};
+use std::time::{Duration, Instant};
 
-/// What a display callback redraws.
+/// What a display callback redraws, and when the display refreshes.
 struct TickIvars {
     window: Weak<dyn winit::window::Window>,
+    gate: RefCell<RefreshGate>,
+    /// Whether a redraw waits for the next refresh.
+    pending: Cell<bool>,
 }
 
 define_class!(
@@ -35,11 +44,30 @@ define_class!(
     unsafe impl NSObjectProtocol for Tick {}
 
     impl Tick {
-        /// One display refresh after an animation asked for a frame.
+        /// A display refresh while the window draws.
         #[unsafe(method(tick:))]
         fn tick(&self, link: &CADisplayLink) {
-            link.setPaused(true);
-            if let Some(window) = self.ivars().window.upgrade() {
+            let ivars = self.ivars();
+            // The link's timestamps are in media time; the refresh it
+            // reports has passed.
+            let since = (CACurrentMediaTime() - link.timestamp()).max(0.0);
+            let refreshed = Instant::now()
+                .checked_sub(Duration::from_secs_f64(since))
+                .unwrap_or_else(Instant::now);
+            let interval = link.targetTimestamp() - link.timestamp();
+            let interval = if interval > 0.0 {
+                interval
+            } else {
+                link.duration()
+            };
+            ivars.gate.borrow_mut().refreshed(
+                refreshed,
+                Duration::try_from_secs_f64(interval).unwrap_or_default(),
+            );
+
+            if !ivars.pending.replace(false) {
+                link.setPaused(true);
+            } else if let Some(window) = ivars.window.upgrade() {
                 window.request_redraw();
             }
         }
@@ -51,15 +79,20 @@ impl Tick {
         mtm: MainThreadMarker,
         window: Weak<dyn winit::window::Window>,
     ) -> Retained<Self> {
-        let this = Self::alloc(mtm).set_ivars(TickIvars { window });
+        let this = Self::alloc(mtm).set_ivars(TickIvars {
+            window,
+            gate: RefCell::default(),
+            pending: Cell::new(false),
+        });
         // SAFETY: `NSObject`'s designated initializer.
         unsafe { msg_send![super(this), init] }
     }
 }
 
-/// A display link that redraws one window at its display's next refresh.
+/// A display link that paces one window's frames to its display.
 pub struct DisplayLink {
     link: Retained<CADisplayLink>,
+    tick: Retained<Tick>,
 }
 
 impl DisplayLink {
@@ -95,17 +128,34 @@ impl DisplayLink {
             );
         }
 
-        Some(Self { link })
+        Some(Self { link, tick })
     }
 
-    /// Redraws the window at the display's next refresh.
-    pub fn request_frame(&self) {
+    /// Asks for a frame that redraws the window, for input when
+    /// `for_input`: at once if the gate admits it, otherwise at the
+    /// display's next refresh. Returns whether it was asked for at once.
+    pub fn request_redraw(&self, now: Instant, for_input: bool) -> bool {
+        let ivars = self.tick.ivars();
+        if ivars.gate.borrow_mut().admit(now, for_input) {
+            if let Some(window) = ivars.window.upgrade() {
+                window.request_redraw();
+            }
+            true
+        } else {
+            ivars.pending.set(true);
+            self.link.setPaused(false);
+            false
+        }
+    }
+
+    /// Notes that a frame started at `now`, which satisfies a redraw still
+    /// waiting for the display. The link runs until the next refresh, which
+    /// tells the gate when this frame can have been shown.
+    pub fn frame_started(&self, now: Instant) {
+        let ivars = self.tick.ivars();
+        ivars.gate.borrow_mut().frame_started(now);
+        ivars.pending.set(false);
         self.link.setPaused(false);
-    }
-
-    /// Drops a frame requested but not yet due.
-    pub fn cancel(&self) {
-        self.link.setPaused(true);
     }
 }
 

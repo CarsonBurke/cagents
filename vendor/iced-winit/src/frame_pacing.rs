@@ -1,4 +1,4 @@
-//! Paces a window's every-frame animations to its display.
+//! Paces a window's frames to its display.
 //!
 //! An animation that asks for every display frame (`AnimationRequest::
 //! EveryFrame`) requests its next redraw as soon as a frame is presented.
@@ -17,6 +17,13 @@
 //!   redraw at the display's next refresh.
 //! - Every other platform, including X11, Windows and earlier macOS,
 //!   schedules the redraw on a grid of the display's refresh intervals.
+//!
+//! On macOS the display link paces every other redraw too: timed widget
+//! redraws, application updates such as streamed content, and input. A window
+//! whose surface does not wait for the display would otherwise present
+//! several frames in one refresh, unevenly spaced, of which the display shows
+//! only the last. [`RefreshGate`] admits at most one frame per refresh, and
+//! one more for input, so that input still presents at the next refresh.
 
 #[cfg(target_os = "macos")]
 mod display_link;
@@ -73,7 +80,7 @@ impl FramePacing {
             }
             #[cfg(target_os = "macos")]
             Self::DisplayLink(link) => {
-                link.request_frame();
+                let _ = link.request_redraw(now, false);
                 None
             }
             Self::Deadline(deadline) => {
@@ -82,13 +89,32 @@ impl FramePacing {
         }
     }
 
-    /// Notes that a frame started at `now`, which satisfies an animation
-    /// frame still waiting for the display.
+    /// Asks for a frame that redraws the window, for input when
+    /// `for_input`. Returns whether the platform was asked for it at once;
+    /// otherwise the display link asks at the display's next refresh.
+    pub(crate) fn request_redraw(
+        &mut self,
+        window: &dyn winit::window::Window,
+        now: Instant,
+        for_input: bool,
+    ) -> bool {
+        match self {
+            #[cfg(target_os = "macos")]
+            Self::DisplayLink(link) => link.request_redraw(now, for_input),
+            Self::Platform | Self::Deadline(_) => {
+                window.request_redraw();
+                true
+            }
+        }
+    }
+
+    /// Notes that a frame started at `now`, which satisfies a frame still
+    /// waiting for the display.
     pub(crate) fn frame_started(&mut self, now: Instant) {
         match self {
             Self::Platform => {}
             #[cfg(target_os = "macos")]
-            Self::DisplayLink(link) => link.cancel(),
+            Self::DisplayLink(link) => link.frame_started(now),
             Self::Deadline(deadline) => deadline.frame_started(now),
         }
     }
@@ -156,6 +182,80 @@ impl Deadline {
     /// another display or its display may refresh at another rate.
     pub fn display_may_have_changed(&mut self) {
         self.interval = None;
+    }
+}
+
+/// Admits at most one frame per display refresh, and one more for input.
+///
+/// A frame may start at once if none has started since the display last
+/// refreshed. A frame for input may also start if no other frame for input
+/// has, so that input shows at the next refresh even after an animation or
+/// content frame was drawn early in the same refresh. Any other frame waits
+/// for the next refresh.
+///
+/// The refreshes are those the display link reported, extrapolated by their
+/// interval. Until it reports one, or if it stops, frames are admitted one
+/// refresh interval apart.
+#[derive(Debug, Default)]
+pub struct RefreshGate {
+    /// When the display last refreshed, as reported, and its interval.
+    refresh: Option<(Instant, Duration)>,
+    /// When the last frame started.
+    started: Option<Instant>,
+    /// When the last frame for input started.
+    input_started: Option<Instant>,
+    /// Whether the frame asked of the platform is for input.
+    requested_for_input: bool,
+}
+
+impl RefreshGate {
+    /// Notes that the display refreshed at `at`, and refreshes every
+    /// `interval`.
+    pub fn refreshed(&mut self, at: Instant, interval: Duration) {
+        if !interval.is_zero() {
+            self.refresh = Some((at, interval));
+        }
+    }
+
+    /// Notes that a frame started at `now`.
+    pub fn frame_started(&mut self, now: Instant) {
+        self.started = Some(now);
+        if std::mem::take(&mut self.requested_for_input) {
+            self.input_started = Some(now);
+        }
+    }
+
+    /// Whether a frame asked for at `now`, for input when `for_input`, may
+    /// start at once rather than at the next refresh.
+    pub fn admit(&mut self, now: Instant, for_input: bool) -> bool {
+        let interval = self
+            .refresh
+            .map_or(DEFAULT_REFRESH_INTERVAL, |(_, interval)| interval);
+        let latest = self.latest_refresh(now);
+        // Whether the display has refreshed since a frame started then.
+        let refreshed_since = |started: Option<Instant>| {
+            started.is_none_or(|started| {
+                latest.is_some_and(|refresh| started < refresh)
+                    || now >= started + interval
+            })
+        };
+        if refreshed_since(self.started) {
+            self.requested_for_input |= for_input;
+            true
+        } else if for_input && refreshed_since(self.input_started) {
+            self.requested_for_input = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// The last refresh at or before `now`.
+    fn latest_refresh(&self, now: Instant) -> Option<Instant> {
+        let (at, interval) = self.refresh?;
+        let elapsed = now.checked_duration_since(at)?;
+        let refreshes = elapsed.as_nanos() / interval.as_nanos();
+        Some(at + interval.saturating_mul(refreshes.try_into().ok()?))
     }
 }
 

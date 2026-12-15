@@ -1209,7 +1209,7 @@ async fn run_instance<P>(
             }
             Event::NewEvents(event::StartCause::Init) => {
                 for (_id, window) in window_manager.iter_mut() {
-                    window.raw.request_redraw();
+                    window.request_frame();
                 }
             }
             Event::NewEvents(event::StartCause::ResumeTimeReached {
@@ -1404,7 +1404,7 @@ async fn run_instance<P>(
                                     continue;
                                 }
 
-                                window.raw.request_redraw();
+                                window.request_frame();
                             }
 
                             let Some(next_compositor) = compositor.as_mut() else {
@@ -1554,7 +1554,7 @@ async fn run_instance<P>(
                                 );
                             }
 
-                            window.raw.request_redraw();
+                            window.request_frame();
                         }
                         _ => {
                             present_span.finish();
@@ -1566,7 +1566,7 @@ async fn run_instance<P>(
 
                             // Try rendering all windows again next frame.
                             for (_id, window) in window_manager.iter_mut() {
-                                window.raw.request_redraw();
+                                window.request_frame();
                             }
                         }
                     },
@@ -1595,6 +1595,9 @@ async fn run_instance<P>(
                 else {
                     continue;
                 };
+                // A frame requested until this input is handled shows it,
+                // and presents at the display's next refresh.
+                window.note_input();
                 // Initiates a drag resize window state when found.
                 if let Some(func) = window.drag_resize_window_func.as_mut() {
                     match func(window.raw.as_ref(), &event) {
@@ -1607,7 +1610,7 @@ async fn run_instance<P>(
                 }
                 match event {
                     winit::event::WindowEvent::SurfaceResized(_) => {
-                        window.raw.request_redraw();
+                        window.request_frame();
                     }
                     winit::event::WindowEvent::Occluded(occluded) => {
                         if window.visibility.set_occluded(occluded) {
@@ -1635,7 +1638,10 @@ async fn run_instance<P>(
                         runtime::window::Action::Close(id)
                     ));
                 } else {
-                    window.state.update(&program, window.raw.as_ref(), &event);
+                    if window.state.update(&program, window.raw.as_ref(), &event)
+                    {
+                        window.request_draw();
+                    }
 
                     // A move or scale change can put the window on another
                     // display; a display reconfigured while the window was
@@ -1709,6 +1715,7 @@ async fn run_instance<P>(
                 let skip = events.is_empty() && messages.is_empty();
 
                 if skip && window_manager.is_idle() {
+                    window_manager.input_handled();
                     continue;
                 }
 
@@ -1797,7 +1804,7 @@ async fn run_instance<P>(
                             window.raw.set_min_surface_size(Some(s));
                             window.raw.set_max_surface_size(Some(s));
 
-                            window.state.update(
+                            let _ = window.state.update(
                                 &program,
                                 window.raw.as_ref(),
                                 &WindowEvent::SurfaceResized(
@@ -1921,11 +1928,12 @@ async fn run_instance<P>(
                     });
 
                     for (_id, window) in window_manager.iter_mut() {
-                        window.raw.request_redraw();
+                        window.request_frame();
                     }
                 }
 
                 window_manager.request_due_redraws(Instant::now());
+                window_manager.input_handled();
                 if let Some(redraw_at) = window_manager.redraw_at() {
                     let _ = control_sender.start_send(Control::ChangeFlow(
                         ControlFlow::WaitUntil(redraw_at),
@@ -2029,7 +2037,7 @@ async fn run_instance<P>(
                                         target,
                                     ),
                                 );
-                                window.raw.request_redraw();
+                                window.request_frame();
                             }
                         }
                     }
@@ -2859,7 +2867,7 @@ where
                         );
                     }
 
-                    window.raw.request_redraw();
+                    window.request_frame();
                 }
             }
             window::Action::EnableBlur(id) => {
@@ -2915,11 +2923,13 @@ where
                 };
 
                 for (_id, window) in window_manager.iter_mut() {
-                    window.state.update(
+                    if window.state.update(
                         program,
                         window.raw.as_ref(),
                         &winit::event::WindowEvent::ThemeChanged(theme),
-                    );
+                    ) {
+                        window.request_draw();
+                    }
                 }
             }
         },
@@ -2988,7 +2998,7 @@ where
                     ),
                 );
 
-                window.raw.request_redraw();
+                window.request_frame();
             }
         }
         Action::Exit => {

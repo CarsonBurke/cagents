@@ -2,7 +2,7 @@ use std::num::{NonZeroIsize, NonZeroU32};
 use std::ptr::NonNull;
 use std::time::{Duration, Instant};
 
-use iced_winit::frame_pacing::{Deadline, paces_redraw_requests};
+use iced_winit::frame_pacing::{Deadline, RefreshGate, paces_redraw_requests};
 use iced_winit::winit::raw_window_handle::{
     AndroidNdkWindowHandle, AppKitWindowHandle, DrmWindowHandle, RawWindowHandle,
     WaylandWindowHandle, WebCanvasWindowHandle, Win32WindowHandle, XcbWindowHandle,
@@ -119,4 +119,79 @@ fn a_deadline_looks_up_the_refresh_interval_until_the_display_changes() {
         deadline.next_frame(presented, || HZ_60),
         now + hz_120 + HZ_60
     );
+}
+
+// On macOS timed redraws, content updates and input drew between the
+// display link's animation frames, so a spinner presented about 68 unevenly
+// spaced frames a second to a 60 Hz display, most of which it never showed.
+// A frame starts at once only if none has since the display's last refresh;
+// the rest wait for the next refresh.
+#[test]
+fn the_gate_admits_one_frame_per_refresh() {
+    let mut gate = RefreshGate::default();
+    let refresh = Instant::now();
+    let ms = Duration::from_millis;
+
+    // Nothing has drawn yet.
+    assert!(gate.admit(refresh + ms(1), false));
+    gate.frame_started(refresh + ms(1));
+    gate.refreshed(refresh, HZ_60);
+
+    // A timed redraw or streamed content in the same refresh waits.
+    assert!(!gate.admit(refresh + ms(5), false));
+    assert!(!gate.admit(refresh + ms(16), false));
+
+    // After the next refresh, which the gate extrapolates while the display
+    // link is paused, the next frame may start.
+    assert!(gate.admit(refresh + HZ_60 + ms(1), false));
+    gate.frame_started(refresh + HZ_60 + ms(1));
+    assert!(!gate.admit(refresh + HZ_60 + ms(3), false));
+    assert!(gate.admit(refresh + HZ_60 * 4 + ms(3), false));
+}
+
+// An input frame must present at the next refresh, not one later, even when
+// an animation or content frame already drew early in this refresh. It may
+// start once per refresh on top of the paced frame.
+#[test]
+fn the_gate_admits_one_more_frame_per_refresh_for_input() {
+    let mut gate = RefreshGate::default();
+    let refresh = Instant::now();
+    let ms = Duration::from_millis;
+    gate.refreshed(refresh, HZ_60);
+
+    // The spinner's frame at this refresh.
+    assert!(gate.admit(refresh + ms(1), false));
+    gate.frame_started(refresh + ms(1));
+
+    // A key press later in the refresh draws at once.
+    assert!(gate.admit(refresh + ms(8), true));
+    gate.frame_started(refresh + ms(8));
+
+    // Neither more input nor content draws again before the next refresh.
+    assert!(!gate.admit(refresh + ms(12), true));
+    assert!(!gate.admit(refresh + ms(12), false));
+
+    // At the next refresh, the paced frame and an input frame may start.
+    assert!(gate.admit(refresh + HZ_60 + ms(1), false));
+    gate.frame_started(refresh + HZ_60 + ms(1));
+    assert!(gate.admit(refresh + HZ_60 + ms(2), true));
+}
+
+// Until the display link reports a refresh, or if it stops, the gate still
+// admits frames one refresh interval apart rather than holding them.
+#[test]
+fn without_refreshes_the_gate_admits_frames_an_interval_apart() {
+    let mut gate = RefreshGate::default();
+    let start = Instant::now();
+    let ms = Duration::from_millis;
+
+    gate.frame_started(start);
+    assert!(!gate.admit(start + ms(10), false));
+    assert!(gate.admit(start + HZ_60, false));
+
+    // A refresh reported long ago still bounds frames by its interval.
+    let hz_120 = Duration::from_micros(8_333);
+    gate.refreshed(start - ms(500), hz_120);
+    gate.frame_started(start + ms(100));
+    assert!(gate.admit(start + ms(100) + hz_120, false));
 }
