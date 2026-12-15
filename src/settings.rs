@@ -177,8 +177,9 @@ impl AppTheme {
 /// the 4.5:1 its text needs and the 3:1 of a focus ring or a gauge.
 #[cfg(feature = "ui")]
 pub const DEFAULT_ACCENT_ON_DARK: (u8, u8, u8) = (0xA7, 0xBA, 0xFF);
-/// The same blue on a light surface, at the lightness of COSMIC's own light
-/// accent: 5.6:1 on the window, 6.7:1 on a pane and 5.4:1 on a selected row
+/// The same hue on a light surface, `oklch(0.44 0.13 272)`: a little lighter
+/// than COSMIC's light accent, and fuller, so it reads as the same blue and
+/// not a slate. 5.6:1 on the window, 6.7:1 on a pane and 5.4:1 on a selected row
 /// there, and 8:1 for white text on a button it fills.
 #[cfg(feature = "ui")]
 pub const DEFAULT_ACCENT_ON_LIGHT: (u8, u8, u8) = (0x3B, 0x4A, 0x99);
