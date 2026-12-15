@@ -1458,13 +1458,18 @@ class PermissionReviewer(unittest.TestCase):
             db.execute('INSERT INTO config VALUES (0, ?)', (json.dumps(config),))
             db.executemany('INSERT INTO opt_outs VALUES (?)', [(session,) for session in opt_outs])
 
-    def model_store(self, opt_outs):
+    def model_store(self, opt_outs=(), agents=()):
+        """NEW's store, or OLD's without the opt-out table; AGENTS are (id, closed)."""
+        (self.data/'workspace-model.sqlite3').unlink(missing_ok=True)
         with closing(sqlite3.connect(self.data/'workspace-model.sqlite3')) as db, db:
+            db.execute('CREATE TABLE agents(id TEXT PRIMARY KEY, closed INTEGER NOT NULL)')
+            db.executemany('INSERT INTO agents VALUES (?, ?)', agents)
             db.execute('CREATE TABLE automation_prompt_opt_outs(session TEXT PRIMARY KEY)')
             db.executemany('INSERT INTO automation_prompt_opt_outs VALUES (?)', [(session,) for session in opt_outs])
 
     def test_the_seed_turns_the_reviewer_on_and_has_it_decide_before_the_update(self):
         self.legacy_store()
+        self.model_store(agents=[(self.REVIEWER, 0), ('retired', 1)])
         decision = {'id': 'decision', 'session': self.SESSION, 'outcome': 'Approved'}
         spawned = []
         def spawn(name, argv, project=None):
@@ -1493,6 +1498,7 @@ class PermissionReviewer(unittest.TestCase):
                                         '--reuse-minutes', '45'], ['permission-reviewer', 'enable']])
         self.assertIn(['permission-reviewer', 'session', self.SESSION, 'off'], spawned)
         self.assertIn(self.reviewer.PROMPT, spawned[3])
+        self.assertNotIn('retried', evidence)
         self.assertEqual(evidence['opt_outs'], [self.SESSION])
         self.assertEqual(evidence['reviewers'], [{'agent': self.REVIEWER, 'open': True,
                                                   'session': 'reviewer-chat', 'channel': 'reviewer-channel'}])
@@ -1502,6 +1508,35 @@ class PermissionReviewer(unittest.TestCase):
         with patch.object(self.reviewer.time, 'sleep'):
             evidence = self.reviewer.seed(rehearsal, spawn, '/alpha')
         self.assertIn('no open reviewer agent', ' '.join(evidence['errors']))
+
+    def test_a_request_left_for_the_person_is_retried_once_in_a_new_chat(self):
+        self.legacy_store()
+        self.model_store(agents=[(self.REVIEWER, 0)])
+        names = []
+        def spawn(name, argv, project=None):
+            if '--name' in argv:
+                names.append(argv[argv.index('--name')+1])
+            response = {'data': {'channel': {'id': 'channel'}, 'agent': {'id': names[-1] if names else ''}}}
+            return {'state': name, 'exit': 0, 'response': response}
+        def cli(*argv, **_kwargs):
+            agent = names[-1]
+            if argv[:2] == ('agent', 'status'):
+                return 0, {'data': {'agent': {'session': {'Chat': {'id': f'{argv[2]}-chat'}}},
+                                    'run': {'state': 'Succeeded' if agent.endswith('again') else 'Waiting'}}}
+            if argv[:2] == ('permission-reviewer', 'history'):
+                return 0, {'data': [{'id': 'decision', 'session': argv[3], 'outcome': 'Approved'}]
+                           if agent.endswith('again') else []}
+            if argv == ('sessions', '--all'):
+                return 0, {'data': {'sessions': [{'id': 'reviewer-chat', 'agent': self.REVIEWER, 'state': 'idle'}]}}
+            return 0, {'data': {'left': [{'session': 'codex-reviewed-chat', 'request_id': 'r'}],
+                                'enabled': True, 'ttl_ms': 45*60_000, 'disabled_sessions': ['codex-reviewed-again-chat'],
+                                'recent': [{'id': 'decision'}]}}
+        with patch.object(self.reviewer.time, 'sleep'):
+            evidence = self.reviewer.seed(SimpleNamespace(root=self.root, cli=cli), spawn, '/alpha')
+        self.assertEqual(names, ['codex-reviewed', 'codex-reviewed-again'])
+        self.assertEqual(evidence['errors'], [])
+        self.assertTrue(evidence['attempts'][0]['left'])
+        self.assertIn('retried with codex-reviewed-again', evidence['retried'])
 
     def test_a_reviewer_that_never_decides_fails_the_seed(self):
         def spawn(name, argv, project=None):
@@ -1525,7 +1560,7 @@ class PermissionReviewer(unittest.TestCase):
 
     def verify(self, *, enabled=True, reuse=45, closed=True, decisions=('decision',), opt_outs=(SESSION,)):
         self.saved()
-        self.model_store(opt_outs)
+        self.model_store(opt_outs, [] if closed is None else [(self.REVIEWER, int(closed))])
         automation = {'enabled': enabled, 'definition': {'reuse_minutes': reuse,
                                                          'builtin': {'key': 'permission-reviewer', 'version': 2}}}
         def cli(*argv, **_kwargs):
@@ -1534,12 +1569,7 @@ class PermissionReviewer(unittest.TestCase):
                 return 0, {'data': {'automation': automation}}
             if argv[1:3] == ('automation', 'decisions'):
                 return 0, {'data': {'decisions': [{'id': value} for value in decisions]}}
-            self.assertEqual(argv, ('--no-start', 'sessions', '--all'))
-            if closed is None:
-                return 1, {'ok': False}
-            return 0, {'data': {'sessions': [{'id': 'other', 'agent': 'other', 'state': 'idle'}]
-                                + ([] if closed else [{'id': 'reviewer-chat', 'agent': self.REVIEWER,
-                                                       'state': 'idle'}])}}
+            self.fail(f'unexpected command {argv}')
         ticks = iter(range(0, 1000, 10))
         with patch.object(self.reviewer.time, 'sleep'), \
                 patch.object(self.reviewer.time, 'monotonic', side_effect=lambda: next(ticks)):
@@ -1551,11 +1581,10 @@ class PermissionReviewer(unittest.TestCase):
                 ('off', {'enabled': False}, 'is off on NEW'),
                 ('reuse time', {'reuse': 30}, 'for 30 min'),
                 ('still open', {'closed': False}, 'still open on NEW'),
-                ('unreadable', {'closed': None}, 'could not be read'),
+                ('missing', {'closed': None}, 'does not say whether'),
                 ('decision', {'decisions': ()}, 'decision decision is not among'),
                 ('opt-out', {'opt_outs': ()}, 'opt-outs did not carry over')):
             with self.subTest(label=label):
-                (self.data/'workspace-model.sqlite3').unlink()
                 errors = self.verify(**change)
                 self.assertEqual(len(errors), 1, errors)
                 self.assertIn(message, errors[0])

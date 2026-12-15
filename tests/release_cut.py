@@ -757,7 +757,7 @@ class ReleaseCut(unittest.TestCase):
         self.tool(self.bin / "git", r"""#!/bin/bash
 # Only the published tag's reads fail; release first reads main to compare its tooling.
 if [[ ${3:-} == "${FIXTURE_GIT_FAIL:-never}" && ( $3 != cat-file || ${4:-} == blob )
-      && ( $3 != ls-remote || " $* " == *" refs/tags/"* ) ]]; then
+      && ( $3 != ls-remote || " $* " == *" refs/tags/"* ) && ${!#} == *"${FIXTURE_GIT_FAIL_PATH:-}" ]]; then
     echo 'fixture Git failure' >&2
     exit 1
 fi
@@ -765,18 +765,22 @@ exec /usr/bin/git "$@"
 """)
         (self.root / "published").write_text("v0.2.5\n")
         passed = self.host / ".cache/cagents-release-rehearsal/passed-0.2.6.txt"
-        for operation, error in (("ls-remote", "read"),
-                                 ("fetch", "fetch"),
-                                 ("ls-tree", "inspect the Permission reviewer in"),
-                                 ("cat-file", "read rehearsal capabilities in")):
-            with self.subTest(git_failure=operation):
+        for operation, path, error in (("ls-remote", "", "read"),
+                                       ("fetch", "", "fetch"),
+                                       ("ls-tree", "permission_review.rs", "inspect the Permission reviewer in"),
+                                       ("ls-tree", "release-rehearsal-capabilities.txt",
+                                        "inspect rehearsal capabilities in"),
+                                       ("cat-file", "", "read rehearsal capabilities in")):
+            with self.subTest(git_failure=operation, path=path):
                 self.env["FIXTURE_GIT_FAIL"] = operation
+                self.env["FIXTURE_GIT_FAIL_PATH"] = path
                 result = self.release("rehearse", "0.2.6")
                 self.assertNotEqual(result.returncode, 0, result.stdout)
                 self.assertIn(f"cannot {error} published source tag v0.2.5", result.stderr)
                 self.assertFalse(passed.exists())
                 self.assertEqual(self.log("rehearse.log"), [])
         self.env.pop("FIXTURE_GIT_FAIL")
+        self.env.pop("FIXTURE_GIT_FAIL_PATH")
         for version, supported in (("0.2.2", False), ("0.2.4", False), ("0.2.5", True)):
             with self.subTest(version=version):
                 (self.root / "published").write_text(f"v{version}\n")

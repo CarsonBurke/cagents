@@ -54,9 +54,8 @@ def chat_session(agent):
 
 def reviewer_sessions(rehearsal, *args):
     """The live conversations of agents, by agent, from `sessions --all`, or
-    None when it can't be read. The person can't read an automation's agent
-    with `agent status` ("This caller does not own the agent"), but every
-    conversation is listed, its agent's beside it."""
+    None when it can't be read: where the reviewer's agents talk, which the
+    comparison lets them stop doing."""
     _, listing = rehearsal.cli(*args, 'sessions', '--all', check=False)
     rows = (data(listing) or {}).get('sessions')
     if not isinstance(rows, list):
@@ -82,9 +81,51 @@ def legacy_store(root):
             'opt_outs': opt_outs}
 
 
+def agents_closed(root, agents):
+    """Each agent's `closed` flag in the daemon's own store, or None where it
+    has no row: the person can't read an automation's agent with `agent
+    status`, and a conversation missing from `sessions --all` need not be
+    closed."""
+    with read_only(root/MODEL_STORE) as db:
+        flags = dict(db.execute(f'SELECT id, closed FROM agents WHERE id IN ({",".join("?"*len(agents))})',
+                                list(agents)).fetchall()) if agents else {}
+    return {agent: None if agent not in flags else bool(flags[agent]) for agent in agents}
+
+
 def carried_opt_outs(root):
     with read_only(root/MODEL_STORE) as db:
         return sorted(session for session, in db.execute('SELECT session FROM automation_prompt_opt_outs'))
+
+
+def review(rehearsal, spawn, name, channel_id, timeout):
+    """Open the Codex chat NAME, whose request to run the tests waits, and wait
+    for OLD's reviewer to approve it, or to leave it for the person."""
+    chat = spawn(f'permission-reviewer-chat-{name}', ['agent', 'spawn', '--provider', 'codex', '--surface', 'chat',
+                                                    '--name', name, '--channel', channel_id, PROMPT], 'alpha')
+    agent_id = ((data(chat['response']) or {}).get('agent') or {}).get('id')
+    reviewed = {'name': name, 'agent': agent_id, 'channel': channel_id, 'session': None, 'state': None,
+                'decision': None, 'left': False}
+    deadline = time.monotonic()+timeout
+    while agent_id and time.monotonic() < deadline:
+        _, status = rehearsal.cli('agent', 'status', agent_id, check=False)
+        status = data(status) or {}
+        session = reviewed['session'] = chat_session(status.get('agent'))
+        state = reviewed['state'] = str((status.get('run') or {}).get('state') or '').lower()
+        if session:
+            _, history = rehearsal.cli('permission-reviewer', 'history', '--session', session, check=False)
+            reviewed['decision'] = next((row for row in data(history) or [] if isinstance(row, dict)
+                                         and row.get('session') == session and row.get('outcome') == 'Approved'), None)
+            if reviewed['decision'] and state == 'succeeded':
+                return reviewed
+            _, overview = rehearsal.cli('permission-reviewer', 'status', check=False)
+            if not reviewed['decision'] and any(isinstance(row, dict) and row.get('session') == session
+                                                for row in (data(overview) or {}).get('left') or []):
+                reviewed['left'] = True
+                return reviewed
+        time.sleep(1)
+    if reviewed['state'] != 'succeeded':
+        reviewed['decision'] = None
+    return reviewed
 
 
 def seed(rehearsal, spawn, alpha, *, timeout=120):
@@ -99,39 +140,34 @@ def seed(rehearsal, spawn, alpha, *, timeout=120):
         if spawn(name, argv)['exit']:
             errors.append(f'{name}: OLD refused `cagents {" ".join(argv)}`')
             return evidence
-    # It answers only prompts that arrive after it first looks, which it does
-    # as soon as it is turned on.
-    time.sleep(2)
     placed = spawn('permission-reviewer-channel', ['channel', 'spawn', '--repository', alpha, '--title', CHANNEL])
     channel_id = ((data(placed['response']) or {}).get('channel') or {}).get('id')
-    chat = spawn('permission-reviewer-chat', ['agent', 'spawn', '--provider', 'codex', '--surface', 'chat',
-                                              '--name', AGENT, *(['--channel', channel_id] if channel_id else []),
-                                              PROMPT], 'alpha')
-    agent_id = ((data(chat['response']) or {}).get('agent') or {}).get('id')
-    evidence['reviewed'] = {'agent': agent_id, 'channel': channel_id}
-    if not agent_id or not channel_id:
-        errors.append(f'{AGENT}: the chat whose prompt the Permission reviewer answers did not open')
+    if not channel_id:
+        errors.append(f'the {CHANNEL} channel did not open')
         return evidence
-    session = decision = state = None
-    deadline = time.monotonic()+timeout
-    while time.monotonic() < deadline:
-        _, status = rehearsal.cli('agent', 'status', agent_id, check=False)
-        status = data(status) or {}
-        session = chat_session(status.get('agent'))
-        state = str((status.get('run') or {}).get('state') or '').lower()
-        if session:
-            _, history = rehearsal.cli('permission-reviewer', 'history', '--session', session, check=False)
-            decisions = data(history)
-            decision = next((row for row in decisions or [] if isinstance(row, dict)
-                             and row.get('session') == session and row.get('outcome') == 'Approved'), None)
-            if decision and state == 'succeeded':
-                break
-        time.sleep(1)
-    evidence['reviewed'].update(session=session, state=state)
-    evidence['decision'] = decision
-    if not decision or state != 'succeeded':
-        errors.append(f'the Permission reviewer did not approve {AGENT}\'s request to run the tests within '
-                      f'{timeout} s (its run is {state or "unknown"}); see logs/codex-provider.jsonl')
+    # It answers only prompts that arrive after it first looks once turned
+    # on, and says nothing when it has; a prompt already waiting then is left
+    # for the person. A chat whose prompt it left is retried once.
+    attempts = []
+    for name in (AGENT, AGENT+'-again'):
+        reviewed = review(rehearsal, spawn, name, channel_id, timeout)
+        attempts.append(reviewed)
+        if reviewed['decision']:
+            break
+    evidence['attempts'] = attempts
+    evidence['reviewed'] = reviewed
+    evidence['decision'] = decision = reviewed['decision']
+    session = reviewed['session']
+    if len(attempts) > 1:
+        first = attempts[0]
+        evidence['retried'] = (f'the Permission reviewer did not approve {AGENT}\'s request'
+                               + (', which it left for the person' if first['left'] else '')
+                               + f'; the seed retried with {reviewed["name"]}')
+    if not decision:
+        errors.append(f'the Permission reviewer did not approve {reviewed["name"]}\'s request to run the tests '
+                      f'within {timeout} s (its run is {reviewed["state"] or "unknown"}'
+                      + (', and the request was left for the person' if reviewed['left'] else '')
+                      + '); see logs/codex-provider.jsonl')
         return evidence
     # Off for that chat from now on: the opt-out the built-in must keep.
     if spawn('permission-reviewer-session-off', ['permission-reviewer', 'session', session, 'off'])['exit']:
@@ -144,7 +180,7 @@ def seed(rehearsal, spawn, alpha, *, timeout=120):
             or session not in (status.get('disabled_sessions') or [])
             or decision['id'] not in {row.get('id') for row in status.get('recent') or []}):
         errors.append('OLD\'s `permission-reviewer status` does not show it on, with a reuse time of '
-                      f'{REUSE_MINUTES} min, off for {AGENT} and with its decision')
+                      f'{REUSE_MINUTES} min, off for {reviewed["name"]} and with its decision')
     try:
         legacy = legacy_store(rehearsal.root)
     except (OSError, sqlite3.Error, ValueError) as error:
@@ -154,7 +190,12 @@ def seed(rehearsal, spawn, alpha, *, timeout=120):
     if not legacy['opt_outs']:
         errors.append('OLD\'s Permission reviewer store keeps no per-session opt-out')
     live = reviewer_sessions(rehearsal) or {}
-    reviewers = [{'agent': agent, 'open': agent in live, 'session': (live.get(agent) or {}).get('id'),
+    try:
+        closed = agents_closed(rehearsal.root, legacy['agents'])
+    except (OSError, sqlite3.Error) as error:
+        errors.append(f'cannot read OLD\'s agents: {error}')
+        closed = {}
+    reviewers = [{'agent': agent, 'open': closed.get(agent) is False, 'session': (live.get(agent) or {}).get('id'),
                   'channel': (live.get(agent) or {}).get('channel')} for agent in legacy['agents']]
     evidence['reviewers'] = reviewers
     # The update must meet a reviewer agent still open for it to close.
@@ -175,8 +216,10 @@ def verify(rehearsal, *, timeout=90):
     while True:
         _, shown = rehearsal.cli('--no-start', 'automation', 'show', AUTOMATION, check=False)
         automation = (data(shown) or {}).get('automation')
-        live = reviewer_sessions(rehearsal, '--no-start')
-        closed = {agent: None if live is None else agent not in live for agent in reviewers}
+        try:
+            closed = agents_closed(rehearsal.root, reviewers)
+        except (OSError, sqlite3.Error):
+            closed = dict.fromkeys(reviewers)
         if (automation and automation.get('enabled') and all(closed.values())) or time.monotonic() >= deadline:
             break
         time.sleep(1)
@@ -196,7 +239,8 @@ def verify(rehearsal, *, timeout=90):
         errors.append('the Permission reviewer agents from before the update are still open on NEW: '
                       + ', '.join(still_open))
     if None in closed.values():
-        errors.append('NEW\'s `sessions --all` could not be read to check the Permission reviewer agents were closed')
+        errors.append('NEW\'s store does not say whether the Permission reviewer agents were closed: '
+                      + ', '.join(sorted(agent for agent, value in closed.items() if value is None)))
     _, listed = rehearsal.cli('--no-start', 'automation', 'decisions', '--automation', AUTOMATION,
                               '--limit', '200', check=False)
     decisions = (data(listed) or {}).get('decisions') or []

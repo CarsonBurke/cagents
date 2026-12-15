@@ -3120,6 +3120,9 @@ class Rehearsal:
                 (self.root/'records/after/permission-reviewer.json').write_text(
                     json.dumps(evidence,indent=2,sort_keys=True)+'\n')
                 self.errors += errors
+                retried = json.loads((self.root/reviewer.EVIDENCE).read_text()).get('retried')
+                if retried:
+                    self.notes.append(retried)
                 if not errors:
                     self.notes.append('The built-in Permission reviewer carried over the reviewer, on, with its reuse '
                                       'time, decision and opt-out, and closed its agents: '
