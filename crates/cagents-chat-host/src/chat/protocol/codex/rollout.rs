@@ -4,7 +4,9 @@
 //! saw it, including history a forked or resumed thread replays before its
 //! first turn. Codex's own harness context travels among the user messages
 //! and is left out. Tool calls come from the richer `item_completed` turn
-//! items, which carry exit codes and edited paths. A raw call is kept unless
+//! items, which carry exit codes and each edit's patch; a rollout written
+//! before Codex recorded those items gives an edit's patch in its
+//! `patch_apply_end` event instead. A raw call is kept unless
 //! an item in the same turn records that invocation's work, so calls no item
 //! describes stay visible beside the richer items. Turns written before Codex
 //! recorded turn items keep all their raw calls. One rollout can hold both:
@@ -13,7 +15,7 @@
 
 use std::{
     borrow::Cow,
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs::{File, Metadata},
     io::{BufRead, BufReader, Read},
     ops::Range,
@@ -587,6 +589,7 @@ impl IdentityRecord<'_> {
             RecordKind::Message | RecordKind::AgentMessage => payload.id,
             RecordKind::Item => payload.item.and_then(|item| item.id),
             RecordKind::RawCall
+            | RecordKind::PatchApplied
             | RecordKind::Aborted
             | RecordKind::Error
             | RecordKind::Compacted => None,
@@ -635,6 +638,7 @@ enum RecordKind {
     RawCall,
     RawOutput,
     Item,
+    PatchApplied,
     Aborted,
     Error,
     Compacted,
@@ -652,6 +656,7 @@ impl RecordKind {
                 Self::RawOutput
             }
             (Some("event_msg"), Some("item_completed")) => Self::Item,
+            (Some("event_msg"), Some("patch_apply_end")) => Self::PatchApplied,
             (Some("event_msg"), Some("turn_aborted")) => Self::Aborted,
             (Some("event_msg"), Some("error")) => Self::Error,
             (Some("compacted"), _) => Self::Compacted,
@@ -840,12 +845,31 @@ fn parse_from(reader: impl Read, first_line: usize) -> Vec<Item> {
             RecordKind::RawOutput => turn.output(payload),
             RecordKind::Item => {
                 turn.record(&payload["item"]);
+                let explicit = payload["item"]["id"].as_str().filter(|id| !id.is_empty());
+                if payload["item"]["type"] == "FileChange" && !turn.edited(explicit) {
+                    continue;
+                }
                 if let Some(entry) = turn_item(&payload["item"]) {
-                    let id = payload["item"]["id"]
-                        .as_str()
-                        .filter(|id| !id.is_empty())
-                        .map_or_else(line_id, str::to_owned);
+                    let id = explicit.map_or_else(line_id, str::to_owned);
                     items.push(item(id, entry));
+                }
+            }
+            // A Codex that recorded no turn items for edits recorded each
+            // applied patch as this event, under its call's ID.
+            RecordKind::PatchApplied => {
+                let call = payload["call_id"].as_str().filter(|id| !id.is_empty());
+                turn.record(&serde_json::json!({"type": "FileChange", "id": call}));
+                if turn.edited(call) {
+                    let status = match payload["status"].as_str() {
+                        Some(_) => item_status(payload),
+                        None if payload["success"] == false => ToolStatus::Failed,
+                        None => ToolStatus::Succeeded,
+                    };
+                    let changes = recorded_changes(&payload["changes"]);
+                    items.push(item(
+                        line_id(),
+                        (Role::Assistant, ItemContent::Changes { changes, status }),
+                    ));
                 }
             }
             // The person stopped the turn: the same quiet marker a live stop
@@ -919,6 +943,10 @@ fn parse_from(reader: impl Read, first_line: usize) -> Vec<Item> {
 struct RawTurn {
     calls: Vec<RawCall>,
     call_ids: HashMap<String, usize>,
+    /// The calls whose edits this turn has shown. Codex records an edit once,
+    /// as a turn item or as an event, but showing it twice would count it
+    /// twice.
+    edits: HashSet<String>,
 }
 
 struct RawCall {
@@ -946,6 +974,11 @@ impl RawCall {
 }
 
 impl RawTurn {
+    /// Whether the edit `call` made is new to this turn, noting it if so.
+    fn edited(&mut self, call: Option<&str>) -> bool {
+        call.is_none_or(|call| self.edits.insert(call.to_owned()))
+    }
+
     fn output(&mut self, payload: &Value) {
         let Some(index) = payload["call_id"]
             .as_str()
@@ -1017,6 +1050,7 @@ impl RawTurn {
     /// Ends this turn, keeping each raw call no turn item describes.
     fn finish(&mut self, kept: &mut Vec<(usize, Item)>) {
         self.call_ids.clear();
+        self.edits.clear();
         kept.extend(
             std::mem::take(&mut self.calls)
                 .into_iter()
@@ -1127,13 +1161,60 @@ fn superseded_by(raw_name: &str) -> Option<Recorded> {
     }
 }
 
-fn turn_item(item: &Value) -> Option<(Role, ItemContent)> {
-    let status = || match item["status"].as_str() {
+fn item_status(item: &Value) -> ToolStatus {
+    match item["status"].as_str() {
         Some("failed") => ToolStatus::Failed,
         Some("declined") => ToolStatus::Denied,
         Some("in_progress" | "inProgress") => ToolStatus::Running,
         _ => ToolStatus::Succeeded,
+    }
+}
+
+/// The edits a `FileChange` item or a `patch_apply_end` event records, keyed
+/// by the path Codex read. An update gives its patch, and names where it
+/// moved the file, if it did; an added or deleted file gives its content,
+/// which becomes the patch adding or removing it, as a live change's does.
+fn recorded_changes(changes: &Value) -> Vec<FileChange> {
+    let Some(changes) = changes.as_object() else {
+        return Vec::new();
     };
+    changes
+        .iter()
+        .map(|(path, change)| {
+            let text = |key: &str| change[key].as_str().unwrap_or_default();
+            let (path, kind, diff) = match change["type"].as_str() {
+                Some("add") => (
+                    path.clone(),
+                    ChangeKind::Added,
+                    super::content_patch("", text("content")),
+                ),
+                Some("delete") => (
+                    path.clone(),
+                    ChangeKind::Deleted,
+                    super::content_patch(text("content"), ""),
+                ),
+                _ => {
+                    let (path, kind) = match change["move_path"].as_str() {
+                        Some(moved) if !moved.is_empty() => {
+                            (moved.to_owned(), ChangeKind::Renamed { from: path.clone() })
+                        }
+                        _ => (path.clone(), ChangeKind::Updated),
+                    };
+                    (path, kind, text("unified_diff").to_owned())
+                }
+            };
+            FileChange {
+                lines: crate::chat::LineOrigin::File,
+                path,
+                kind,
+                diff,
+            }
+        })
+        .collect()
+}
+
+fn turn_item(item: &Value) -> Option<(Role, ItemContent)> {
+    let status = || item_status(item);
     let content = match item["type"].as_str()? {
         // Messages are read from the response items, which also hold the
         // history a forked thread replays.
@@ -1155,26 +1236,7 @@ fn turn_item(item: &Value) -> Option<(Role, ItemContent)> {
             output: bounded(item["aggregated_output"].as_str().unwrap_or_default()),
         },
         "FileChange" => ItemContent::Changes {
-            changes: item["changes"]
-                .as_object()
-                .map(|changes| {
-                    changes
-                        .iter()
-                        .map(|(path, change)| FileChange {
-                            lines: crate::chat::LineOrigin::File,
-                            path: path.clone(),
-                            kind: match change["type"].as_str() {
-                                Some("add") => ChangeKind::Added,
-                                Some("delete") => ChangeKind::Deleted,
-                                _ => ChangeKind::Updated,
-                            },
-                            // A compact transcript names the paths; the diff
-                            // stays in the provider's history.
-                            diff: String::new(),
-                        })
-                        .collect()
-                })
-                .unwrap_or_default(),
+            changes: recorded_changes(&item["changes"]),
             status: status(),
         },
         "McpToolCall" => ItemContent::Tool {
@@ -1585,6 +1647,126 @@ mod tests {
         ] {
             assert!(!serialized.contains(hidden), "{hidden} leaked");
         }
+    }
+
+    #[test]
+    fn reopened_edits_carry_their_patches() {
+        let started = json!({"type":"event_msg","payload":{"type":"task_started"}});
+        let apply = |call: &str| json!({"type":"response_item","payload":{"type":"custom_tool_call","call_id":call,"name":"apply_patch","input":"*** Begin Patch"}});
+        let rollout = lines(&[
+            started.clone(),
+            apply("edit"),
+            completed(
+                json!({"type":"FileChange","id":"edit","status":"completed","changes":{
+                    "/repo/src/auth.rs":{"type":"update","unified_diff":"@@ -1 +1 @@\n-a\n+b\n","move_path":null},
+                    "/repo/src/old.rs":{"type":"update","unified_diff":"@@ -2 +2 @@\n-c\n+d\n","move_path":"/repo/src/new.rs"},
+                    "/repo/src/fresh.rs":{"type":"add","content":"fn fresh() {}\n"},
+                    "/repo/fix.patch":{"type":"add","content":"@@ -1 +1 @@\n-a\n+b\n"},
+                    "/repo/src/gone.rs":{"type":"delete","content":"gone"}
+                }}),
+            ),
+            // A Codex that recorded no turn items for edits recorded each
+            // applied patch as an event, under its call's ID.
+            started.clone(),
+            apply("older"),
+            json!({"type":"event_msg","payload":{"type":"patch_apply_end","call_id":"older","turn_id":"t","stdout":"","stderr":"","success":true,"status":"completed","changes":{
+                "/repo/README.md":{"type":"update","unified_diff":"@@ -1 +1,2 @@\n # Title\n+More\n","move_path":null}
+            }}}),
+            apply("refused"),
+            json!({"type":"event_msg","payload":{"type":"patch_apply_end","call_id":"refused","stdout":"","stderr":"","success":false,"changes":{
+                "/repo/src/lib.rs":{"type":"add","content":"x\n"}
+            }}}),
+            // An edit recorded both ways is shown once.
+            started,
+            apply("twice"),
+            json!({"type":"event_msg","payload":{"type":"patch_apply_end","call_id":"twice","success":true,"status":"completed","changes":{
+                "/repo/a.rs":{"type":"add","content":"a\n"}
+            }}}),
+            completed(
+                json!({"type":"FileChange","id":"twice","status":"completed","changes":{
+                    "/repo/a.rs":{"type":"add","content":"a\n"}
+                }}),
+            ),
+        ]);
+        let items = parse(rollout.as_bytes());
+        let edits: Vec<_> = items
+            .iter()
+            .map(|item| match &item.content {
+                ItemContent::Changes { changes, status } => (item.id.as_str(), *status, {
+                    let mut changes = changes
+                        .iter()
+                        .map(|change| {
+                            (
+                                change.path.as_str(),
+                                change.kind.clone(),
+                                change.diff.as_str(),
+                            )
+                        })
+                        .collect::<Vec<_>>();
+                    changes.sort_by_key(|change| change.0);
+                    changes
+                }),
+                other => panic!("only the edits remain, not {other:?}"),
+            })
+            .collect();
+        let renamed = ChangeKind::Renamed {
+            from: "/repo/src/old.rs".into(),
+        };
+        assert_eq!(
+            edits,
+            [
+                (
+                    "edit",
+                    ToolStatus::Succeeded,
+                    vec![
+                        (
+                            "/repo/fix.patch",
+                            ChangeKind::Added,
+                            "@@ -0,0 +1,3 @@\n+@@ -1 +1 @@\n+-a\n++b\n"
+                        ),
+                        (
+                            "/repo/src/auth.rs",
+                            ChangeKind::Updated,
+                            "@@ -1 +1 @@\n-a\n+b\n"
+                        ),
+                        (
+                            "/repo/src/fresh.rs",
+                            ChangeKind::Added,
+                            "@@ -0,0 +1,1 @@\n+fn fresh() {}\n"
+                        ),
+                        (
+                            "/repo/src/gone.rs",
+                            ChangeKind::Deleted,
+                            "@@ -1,1 +0,0 @@\n-gone\n"
+                        ),
+                        ("/repo/src/new.rs", renamed, "@@ -2 +2 @@\n-c\n+d\n"),
+                    ]
+                ),
+                (
+                    "line-5",
+                    ToolStatus::Succeeded,
+                    vec![(
+                        "/repo/README.md",
+                        ChangeKind::Updated,
+                        "@@ -1 +1,2 @@\n # Title\n+More\n"
+                    )]
+                ),
+                (
+                    "line-7",
+                    ToolStatus::Failed,
+                    vec![(
+                        "/repo/src/lib.rs",
+                        ChangeKind::Added,
+                        "@@ -0,0 +1,1 @@\n+x\n"
+                    )]
+                ),
+                (
+                    "line-10",
+                    ToolStatus::Succeeded,
+                    vec![("/repo/a.rs", ChangeKind::Added, "@@ -0,0 +1,1 @@\n+a\n")]
+                ),
+            ]
+        );
     }
 
     #[test]

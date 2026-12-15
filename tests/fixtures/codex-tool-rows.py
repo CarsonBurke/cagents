@@ -34,7 +34,11 @@ resume a thread it doesn't know adopts it when its own home has that rollout,
 as after an account switch copied it there. The home that played the thread
 also keeps its last finished turn beside the rollout, which the peer that next
 resumes the thread there replays, as Codex replays a rollout: a conversation
-whose server died with its daemon comes back with what it had said.
+whose server died with its daemon comes back with what it had said. Each
+finished turn is also appended to that rollout as Codex records it: the
+prompt and answer, an apply_patch call for each fileChange item, and the
+turn's command and file-change items, so a reader of the rollout alone, such
+as a finished automation run's history, sees the turn and its edits.
 With CODEX_HOME/fixture-plan present, the ordinary turn also publishes a plan
 with one step done, one in progress and one pending, and finishes it before
 completing. The file may hold whole seconds for the turn to stay working,
@@ -299,6 +303,66 @@ def write_rollout(codex_home, thread, cwd):
         os.fchmod(rollout_file.fileno(), 0o600)
 
 
+def rollout_item(item, cwd):
+    """`item`, an app-server turn item, as Codex records it in a rollout's
+    item_completed event, or None for one this fixture doesn't record."""
+    status = item.get("status", "completed")
+    if item["type"] == "fileChange":
+        changes = {}
+        for change in item.get("changes", []):
+            kind = change.get("kind", {})
+            recorded = ({"type": kind["type"], "content": change.get("diff", "")}
+                        if kind.get("type") in ("add", "delete") else
+                        {"type": "update", "unified_diff": change.get("diff", ""),
+                         "move_path": kind.get("move_path") and str(Path(cwd, kind["move_path"]))})
+            changes[str(Path(cwd, change["path"]))] = recorded
+        return {"type": "FileChange", "id": item["id"], "changes": changes, "status": status,
+                "stdout": "", "stderr": ""}
+    if item["type"] == "commandExecution":
+        return {"type": "CommandExecution", "id": item["id"], "command": item.get("command", ""),
+                "cwd": item.get("cwd") or cwd, "status": status, "exit_code": item.get("exitCode"),
+                "aggregated_output": item.get("aggregatedOutput") or ""}
+    return None
+
+
+def append_turn(codex_home, thread, turn, prompt):
+    """Append finished `turn` to `thread`'s rollout as Codex records one."""
+    path = rollout(codex_home, thread)
+    if path is None or path.suffix != ".jsonl":
+        return
+    path = require_fixture_write_target("CODEX_HOME", path)
+    with open(path) as existing:
+        cwd = json.loads(existing.readline())["payload"]["cwd"]
+    stamp = time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime())
+
+    def record(kind, payload):
+        return json.dumps({"timestamp": stamp, "type": kind, "payload": payload},
+                          separators=(",", ":")) + "\n"
+
+    def message(role, text):
+        return record("response_item", {"type": "message", "role": role, "content": [
+            {"type": "input_text" if role == "user" else "output_text", "text": text}]})
+
+    lines = [record("event_msg", {"type": "task_started", "turn_id": turn["id"]})]
+    if prompt:
+        lines.append(message("user", prompt))
+    for item in turn["items"]:
+        if item["type"] == "agentMessage":
+            lines.append(message("assistant", item.get("text", "")))
+            continue
+        recorded = rollout_item(item, cwd)
+        if recorded is None:
+            continue
+        if item["type"] == "fileChange":
+            lines.append(record("response_item", {"type": "custom_tool_call", "call_id": item["id"],
+                                                  "name": "apply_patch", "input": "*** Begin Patch"}))
+        lines.append(record("event_msg", {"type": "item_completed", "turn_id": turn["id"],
+                                          "item": recorded}))
+    lines.append(record("event_msg", {"type": "task_complete", "turn_id": turn["id"]}))
+    with open_fixture_write("CODEX_HOME", path, "a") as history:
+        history.write("".join(lines))
+
+
 def fail_handoff_on_close(codex_home, thread):
     """Append the final rollout entry and race the staged alternate copy."""
     home = Path(codex_home)
@@ -375,6 +439,8 @@ class Scenario:
         self.child_turns = {}
         # The home of the last request, where a finished turn is kept.
         self.home = None
+        # Each main-thread turn's prompt, for the rollout it is appended to.
+        self.prompts = {}
         self.model = "fixture-mini"
         self.reasoning = None
         self.name = "Offline tool rows"
@@ -558,6 +624,9 @@ class Scenario:
             params["turn"] = turn
             self._store(thread, turn)
             self._published.add(key)
+            if (method == "turn/completed" and thread == self.thread and self.home
+                    and (Path(self.home) / "fixture-rollouts").is_file()):
+                append_turn(self.home, thread, turn, self.prompts.pop(turn_id, None))
             if thread == self.child and self.latest:
                 self.latest["items"] = [self._child_state(item) for item in self.latest["items"]]
             self._changed.notify_all()
@@ -1044,6 +1113,8 @@ class Scenario:
             if "effort" in params:
                 self.reasoning = params["effort"]
             result = {"turn": {"id": turn, "status": "inProgress", "items": []}}
+            self.prompts[turn] = "\n".join(part.get("text", "") for part in params.get("input", [])
+                                            if part.get("type") == "text")
             self.latest = copy.deepcopy(result["turn"])
             self._advance(self.thread)
             home = Path(codex_home)

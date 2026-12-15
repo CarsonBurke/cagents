@@ -1175,7 +1175,10 @@ the peer also keeps its last finished turn beside the rollout, as
 `turn-THREAD.json`, and the peer that next resumes the thread there replays it,
 as Codex replays a rollout: after the daemon is killed and its Codex servers
 with it, a reconnected conversation shows what it had said. A turn still under
-way then is not kept. Give each home its own
+way then is not kept. Each finished turn is also appended to the rollout as Codex
+records it, with an `apply_patch` call and a `FileChange` item for each edit,
+so what reads the rollout alone, such as a finished automation run's history,
+shows the turn and its edits. Give each home its own
 `fixture-rate-limits.json`, with `{"ordinaryUsageAllowed": false}` on the
 account that should send its conversations elsewhere, and choose automatic
 routing with `cli account default codex automatic`.
