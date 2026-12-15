@@ -840,19 +840,22 @@ The workflow's jobs:
   took 96 minutes in a workflow rehearsal. Prepare Linux before pushing the
   tag to move that time off the signing path.
   [November 24 rehearsal](https://github.com/CarsonBurke/cagents/actions/runs/45322015183)
-- **build-macos** has no signing secrets. Like **build**, it first looks for
-  the unexpired `qualified-macos-*` artifact of the attempt that ran a
-  successful "Qualify the Apple Silicon bundle" job in a manual Release run
-  (`verify_macos=true`) from this repository's `main` branch at the exact
-  tagged commit, whatever became of its Linux job. It selects the artifact by
-  ID, verifies its asset inventory, `SHA256SUMS-macos`, disk image alias and
-  mounted disk image (code signature, version metadata, launcher, bundled
-  archive and installer), and reuses it without rebuilding when every check
-  passes. When no valid prepared artifact exists, it exports the admitted
-  commit on an Apple Silicon runner, builds and smoke-tests the archive and
-  verifies the disk image. Its artifact contains the archive, installer,
-  checksums, and both disk image names. The app bundle uses macOS ad hoc code
-  signing.
+- **build-macos** (and **build-macos-fallback**) have no signing secrets. Like
+  **build**, they first look for the unexpired `qualified-macos-*` artifact of
+  the attempt that ran a successful "Qualify the Apple Silicon bundle" (or its
+  fallback) job in a Release qualification run (`verify_macos=true`) from this
+  repository's `main` branch at the exact tagged commit, whatever became of its
+  Linux job. They select the artifact by ID, verify its asset inventory,
+  `SHA256SUMS-macos`, disk image alias and mounted disk image (code signature,
+  version metadata, launcher, bundled archive and installer), and reuse it
+  without rebuilding when every check passes. When no valid prepared artifact
+  exists, they export the admitted commit on an Apple Silicon runner, build and
+  smoke-test the archive and verify the disk image. If `macos-15` runner
+  acquisition is cancelled by GitHub capacity constraints,
+  **build-macos-fallback** automatically runs on `macos-14` (reusing any
+  completed shards or prepared bundle) so the release still completes without
+  manual reruns. The artifact contains the archive, installer, checksums, and
+  both disk image names. The app bundle uses macOS ad hoc code signing.
 - **sign** takes both artifacts by ID and verifies them as one inventory before
   signing its metadata. The `release` environment exposes `RELEASE_SIGNING_KEY`
   to this job's signing step on `v*` tags. The step uses memory-backed storage

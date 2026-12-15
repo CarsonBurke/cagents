@@ -1565,12 +1565,14 @@ release_state() {
 }
 
 # Why TAG's draft is not ready yet, if it is not: the release workflow run of
-# the tag must have finished and succeeded, or its draft may be incomplete
-# or unverified.
+# the tag must have finished and succeeded, or (when macOS runner capacity
+# cancelled the primary job and the fallback finished the release) its publish
+# job must have completed and succeeded with no failed jobs.
 draft_not_ready() {
-    local runs status conclusion url
+    local runs run_id status conclusion url jobs
     runs=$(gh run list -R "$GITHUB_REPOSITORY" --workflow release.yml --branch "$TAG" --event push --limit 1 \
-        --json status,conclusion,url) || { printf 'cannot read the release workflow run of %s' "$TAG"; return; }
+        --json databaseId,status,conclusion,url) || { printf 'cannot read the release workflow run of %s' "$TAG"; return; }
+    run_id=$(jq -r '.[0].databaseId // ""' <<< "$runs")
     status=$(jq -r '.[0].status // ""' <<< "$runs")
     conclusion=$(jq -r '.[0].conclusion // ""' <<< "$runs")
     url=$(jq -r '.[0].url // ""' <<< "$runs")
@@ -1578,6 +1580,16 @@ draft_not_ready() {
         printf 'no release workflow run of %s is found, so its draft was not left by the workflow' "$TAG"
     elif [[ $status != completed ]]; then
         printf 'the release workflow run of %s is still %s: its draft is not finished yet (%s)' "$TAG" "$status" "$url"
+    elif [[ $conclusion == cancelled && $run_id =~ ^[1-9][0-9]*$ ]]; then
+        if jobs=$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/runs/$run_id/jobs" -F per_page=100 2>/dev/null) \
+            && jq -e '
+                ([.jobs[] | select(.name == "Leave the release as a draft" and .status == "completed" and .conclusion == "success")] | length == 1)
+                and ([.jobs[] | select(.conclusion == "failure")] | length == 0)
+            ' <<< "$jobs" >/dev/null 2>&1; then
+            return 0
+        fi
+        printf 'the release workflow run of %s ended %s, so its draft may be incomplete or unverified; rerun its failed jobs (%s)' \
+            "$TAG" "$conclusion" "$url"
     elif [[ $conclusion != success ]]; then
         printf 'the release workflow run of %s ended %s, so its draft may be incomplete or unverified; rerun its failed jobs (%s)' \
             "$TAG" "$conclusion" "$url"
