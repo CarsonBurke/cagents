@@ -54,7 +54,9 @@ struct Pane {
     buffers: Vec<shm::Buffer>,
     /// A GPU frame arrived for it.
     painted: bool,
-    /// Its main frame finished loading, after which a GPU frame is due.
+    /// Its main frame committed a document, after which a GPU frame is due.
+    committed: bool,
+    /// Its main frame finished loading, after which one is due soon.
     loaded: bool,
     /// Its frames can't be shown; the UI was told once, with
     /// [`Event::Terminated`] or [`Event::SoftwareNeeded`].
@@ -1423,6 +1425,7 @@ fn open(
                 targets: Vec::new(),
                 buffers: Vec::new(),
                 painted: false,
+                committed: false,
                 loaded: false,
                 stopped: false,
                 copy_failures: 0,
@@ -2594,7 +2597,23 @@ fn choose_frames(display: Option<wire::Display>) -> Option<String> {
 
 /// How long after a pane's page loads its first GPU frame may take before
 /// the host takes Chromium's GPU process to make none.
-const FIRST_FRAME_MS: i64 = 3000;
+const LOADED_FRAME_MS: i64 = 3000;
+
+/// As [`LOADED_FRAME_MS`], from the document's commit, for a page that
+/// keeps loading: its first paint may wait for a slow stylesheet or script.
+const COMMITTED_FRAME_MS: i64 = 10_000;
+
+/// The pane's main frame committed a document.
+pub fn committed(pane: PaneId) {
+    let first = with_host(|host| {
+        host.panes
+            .get_mut(&pane)
+            .is_some_and(|state| !std::mem::replace(&mut state.committed, true))
+    });
+    if first {
+        watch_frames(pane);
+    }
+}
 
 /// The pane's main frame finished loading.
 pub fn loaded(pane: PaneId) {
@@ -2608,27 +2627,30 @@ pub fn loaded(pane: PaneId) {
     }
 }
 
-/// Checks, a while from now, that a GPU frame arrived for a pane that has
-/// loaded and shows, until any pane has had one.
+/// Checks, a while from now, that a GPU frame arrived for a pane that has a
+/// document and shows, until any pane has had one.
 fn watch_frames(pane: PaneId) {
-    let watch = with_host(|host| {
-        !host.accelerated
-            && host
-                .panes
-                .get(&pane)
-                .is_some_and(|state| state.loaded && !state.software && !state.hidden)
+    let delay = with_host(|host| {
+        let state = host.panes.get(&pane)?;
+        if host.accelerated || state.software || state.hidden {
+            return None;
+        }
+        match (state.loaded, state.committed) {
+            (true, _) => Some(LOADED_FRAME_MS),
+            (false, true) => Some(COMMITTED_FRAME_MS),
+            (false, false) => None,
+        }
     });
-    if watch {
+    if let Some(delay) = delay {
         let mut task = client::frames_task(pane);
-        post_delayed_task(ThreadId::UI, Some(&mut task), FIRST_FRAME_MS);
+        post_delayed_task(ThreadId::UI, Some(&mut task), delay);
     }
 }
 
-/// A pane loaded and showed for [`FIRST_FRAME_MS`] without one GPU frame,
-/// and no other pane has had one either: Chromium's GPU process makes none
-/// here, as where it can't allocate the buffers it shares (issue #7844).
-/// The UI reopens the pane, and the panes it opens later, with software
-/// frames.
+/// A pane showed its document for a while without one GPU frame, and no
+/// other pane has had one either: Chromium's GPU process makes none here,
+/// as where it can't allocate the buffers it shares (issue #7844). The UI
+/// reopens the pane, and the panes it opens later, with software frames.
 pub fn check_frames(pane: PaneId) {
     let mut outgoing = Vec::new();
     with_host(|host| {
@@ -2644,7 +2666,7 @@ pub fn check_frames(pane: PaneId) {
         give_up(
             pane,
             state,
-            format!("no GPU frame arrived within {FIRST_FRAME_MS} ms of the page loading"),
+            "no GPU frame arrived from Chromium after its page appeared".into(),
             &mut outgoing,
         );
     });
@@ -2680,6 +2702,28 @@ pub fn painted_in_memory(pane: PaneId, popup: bool, dirty: &[Rect], frame: &Pixe
     let dirty: Vec<wire::Rect> = dirty.iter().map(wire_rect).collect();
     let mut outgoing = Vec::new();
     with_host(|host| {
+        let Some(mut state) = host.panes.remove(&pane) else {
+            return;
+        };
+        // Chromium paints in software a browser that asked for GPU frames
+        // when its GPU compositing is off: the pane goes on in memory.
+        if !state.software && !state.stopped {
+            eprintln!(
+                "cagents-browser: Chromium paints pane {} in software",
+                pane.0
+            );
+            if let Some(retired) = release_targets(host, &mut state) {
+                outgoing.push((
+                    Event::PoolRetired {
+                        pane,
+                        pool: retired,
+                    },
+                    Vec::new(),
+                ));
+            }
+            state.software = true;
+        }
+        host.panes.insert(pane, state);
         if let Some(state) = host.panes.get_mut(&pane)
             && state.software
             && !state.hidden

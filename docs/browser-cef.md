@@ -42,9 +42,12 @@ Chromium's subprocesses.
   path is reopened at its address with software frames, as every pane
   opened after it is, when the desktop refuses its buffers, the host can't
   copy its frames, or no frame arrives from Chromium's GPU process within
-  three seconds of its page loading, before any pane has had one. That
-  last happens in a nested session on Wayland, where Chromium can't
-  allocate the buffers it shares (issue #7844). Setting
+  three seconds of its page loading, or ten of its document appearing,
+  before any pane has had one. That last happens in a nested session on
+  Wayland, where Chromium can't allocate the buffers it shares (issue
+  #7844). A new host chooses afresh. When Chromium itself paints a GPU
+  pane in software, as it does with its GPU compositing off, the pane goes
+  on in shared memory without reopening. Setting
   `CAGENTS_BROWSER_FRAMES=software` forces software frames, for tests and
   native evidence of that path.
 - In the UI, one client thread serves every CEF pane. It imports the

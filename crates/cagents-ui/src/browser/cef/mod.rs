@@ -831,6 +831,8 @@ impl Client {
         if let Some(mut host) = self.host.take() {
             host.kill();
         }
+        // The next host chooses its frames afresh.
+        self.software = false;
         // The daemon sees the relay end, and every target with it.
         self.relay = None;
         self.reported = Arc::default();
@@ -918,9 +920,13 @@ impl Client {
                             released = surface.imported(pool, buffer, created);
                         }
                     }
+                    // Its frames would never show.
                     Err(error) => {
-                        card.events
-                            .semantic(BrowserEvent::Error(BrowserError::Host(error)));
+                        tracing::warn!(error, "the browser shared a buffer that can't be shown");
+                        close = card.pane.take();
+                        gone(self.relay.as_ref(), card);
+                        card.surface = None;
+                        card.fault("The desktop can't show this browser's frames.".to_owned());
                     }
                 }
             }

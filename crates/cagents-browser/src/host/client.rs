@@ -232,10 +232,10 @@ wrap_render_handler! {
             let (Ok(width), Ok(height)) = (u32::try_from(width), u32::try_from(height)) else {
                 return;
             };
-            let len = (width as usize).saturating_mul(height as usize).saturating_mul(4);
-            if buffer.is_null() || len == 0 {
+            let len = (width as usize).checked_mul(height as usize).and_then(|pixels| pixels.checked_mul(4));
+            let Some(len) = len.filter(|len| *len > 0 && !buffer.is_null()) else {
                 return;
-            }
+            };
             // SAFETY: CEF passes a BGRA frame of `width` by `height` pixels,
             // rows packed, valid for the length of the callback.
             let bytes = unsafe { std::slice::from_raw_parts(buffer, len) };
@@ -444,6 +444,7 @@ wrap_load_handler! {
                 host::selection_changed(self.pane.0, None);
             }
             if main {
+                host::committed(self.pane.0);
                 host::forget_menu(self.pane.0);
                 let arrival = arrival(transition_type);
                 host::send(Event::Document { pane: self.pane.0, arrival }, Vec::new());
