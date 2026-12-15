@@ -270,18 +270,12 @@ struct Listing<'a> {
     answerers_left_out: u32,
 }
 
-/// What a listing that left out `count` sessions of automations that answer
-/// permission prompts says of them; `None` when it left out none.
+/// How a hint names the `count` sessions of automations that answer
+/// permission prompts a listing left out; `None` when it left out none. It
+/// is short, since a hint breaks lines only between its steps.
 fn answerers_left_out(count: u32) -> Option<String> {
-    match count {
-        0 => None,
-        1 => {
-            Some("1 session of an automation that answers permission prompts, left out here".into())
-        }
-        _ => Some(format!(
-            "{count} sessions of automations that answer permission prompts, left out here"
-        )),
-    }
+    let sessions = if count == 1 { "session" } else { "sessions" };
+    (count > 0).then(|| format!("{count} permission-answering {sessions}"))
 }
 
 /// The sessions in scope that `bounds` has room for, those that need
@@ -314,15 +308,16 @@ fn sessions_human(
         now,
     );
     let human = listed.text;
-    // What `--all` adds: every project, past a project's own listing, and
-    // the sessions of automations that answer permission prompts.
+    // What `--all` adds: every project, past one project's listing, and
+    // the sessions of automations that answer permission prompts. The count
+    // is of those this listing left out, so name its project as theirs.
     let answerers = answerers_left_out(listing.answerers_left_out);
     let everything = match (&directory.scope, answerers) {
-        (Scope::Project(_), Some(answerers)) => {
-            Some(format!("lists every project, and {answerers}"))
-        }
+        (Scope::All, Some(answerers)) => Some(format!("also lists {answerers}")),
+        (_, Some(answerers)) => Some(format!(
+            "lists every project, and this project's {answerers}"
+        )),
         (Scope::Project(_), None) => Some("lists every project".to_owned()),
-        (_, Some(answerers)) => Some(format!("also lists {answerers}")),
         (_, None) => None,
     };
     let mut steps = Vec::new();
@@ -1585,16 +1580,7 @@ fn read_listing(listed: Selection, answerers: bool) -> Result<(DaemonListing, u3
     {
         return Ok((reply.listing, reply.answerers_left_out));
     }
-    let operation = match listed {
-        Selection::Scope(scope) => Operation::SessionsWithPlacement(scope),
-        Selection::Channel(_) if answerers => {
-            return Err(AppError::new(
-                "sessions",
-                "Update the daemon to list a channel's sessions of automations that answer permission prompts",
-            ));
-        }
-        Selection::Channel(channel) => Operation::Members(channel),
-    };
+    let operation = baseline_operation(listed, answerers)?;
     let listing = match client
         .agent(Authority::from_environment(), operation)
         .map_err(protocol_error)?
@@ -1604,6 +1590,20 @@ fn read_listing(listed: Selection, answerers: bool) -> Result<(DaemonListing, u3
         _ => return Err(unexpected_reply()),
     };
     Ok((listing, 0))
+}
+
+/// The read a daemon without [`Selection`] reads gives instead: it lists
+/// prompt-answering sessions only for every project, so it refuses a
+/// channel's.
+fn baseline_operation(listed: Selection, answerers: bool) -> Result<Operation, AppError> {
+    match listed {
+        Selection::Scope(scope) => Ok(Operation::SessionsWithPlacement(scope)),
+        Selection::Channel(_) if answerers => Err(AppError::new(
+            "unsupported",
+            "The running cagents daemon predates listing a channel's permission-answering sessions. Restart cagents to update it.",
+        )),
+        Selection::Channel(channel) => Ok(Operation::Members(channel)),
+    }
 }
 
 fn unexpected_reply() -> AppError {
@@ -2773,36 +2773,98 @@ pub(super) mod tests {
             members_human(&members, 2, "cagents", "cagents ls --channel", WIDE, 0),
             format!(
                 "No sessions in channel {channel}\n\
-                 hint: `cagents ls --channel --all` also lists 2 sessions of automations that \
-                 answer permission prompts, left out here"
+                 hint: `cagents ls --channel --all` also lists 2 permission-answering sessions"
             )
         );
-        let human = |scope, left_out| {
-            let directory = Sessions {
-                caller: None,
-                scope,
-                sessions: vec![live(entry())],
-            };
+        let directory = |scope| Sessions {
+            caller: None,
+            scope,
+            sessions: vec![live(entry())],
+        };
+        let human = |program: &str, scope, left_out, bounds| {
             let listing = Listing {
-                program: "cagents",
-                again: "cagents ls",
+                program,
+                again: &format!("{program} ls"),
                 widened: false,
                 answerers_left_out: left_out,
             };
-            let human = sessions_human(&directory, &BTreeMap::new(), &listing, WIDE, 0);
-            human[human.find("hint:").unwrap()..].to_owned()
+            sessions_human(&directory(scope), &BTreeMap::new(), &listing, bounds, 0)
         };
+        let hint = |human: String| human[human.find("hint:").unwrap()..].to_owned();
         assert_eq!(
-            human(Scope::Containing("/fixture".into()), 1),
+            hint(human("cagents", Scope::All, 1, WIDE)),
             "hint: `cagents transcript SESSION` reads one; `cagents send SESSION MESSAGE` \
-             messages one; `cagents ls --all` also lists 1 session of an automation that \
-             answers permission prompts, left out here"
+             messages one; `cagents ls --all` also lists 1 permission-answering session"
         );
-        assert!(human(Scope::Project("/fixture".into()), 3).contains(
-            "`cagents ls --all` lists every project, and 3 sessions of automations that \
-                 answer permission prompts, left out here"
+        // The daemon serves a directory's listing as its project's, and the
+        // count is that project's, not every project's.
+        assert!(
+            hint(human("cagents", Scope::Project("/fixture".into()), 3, WIDE)).contains(
+                "`cagents ls --all` lists every project, and this project's 3 \
+                 permission-answering sessions"
+            )
+        );
+        assert!(
+            !hint(human("cagents", Scope::Project("/fixture".into()), 0, WIDE))
+                .contains("permission-answering")
+        );
+
+        // At the default width every line fits, also with a device named.
+        // A hint breaks only between its steps, so a step can't: a channel's
+        // fits named in full, but not also behind a device's name.
+        let narrow = Bounds {
+            rows: usize::MAX,
+            width: 120,
+        };
+        let mut lines = vec![members_human(
+            &members,
+            12,
+            "cagents",
+            &format!("cagents ls --channel {channel}"),
+            narrow,
+            0,
+        )];
+        for program in ["cagents", "cagents --device fw16"] {
+            lines.push(human(
+                program,
+                Scope::Project("/fixture".into()),
+                12,
+                narrow,
+            ));
+            lines.push(human(program, Scope::All, 12, narrow));
+        }
+        for text in lines {
+            assert!(text.contains("12 permission-answering"), "{text}");
+            for line in text.lines() {
+                assert!(
+                    unicode_width::UnicodeWidthStr::width(line) <= 120,
+                    "{line:?} in\n{text}"
+                );
+            }
+        }
+    }
+
+    /// A daemon from before the count is read without it, and refuses only
+    /// what it can't do: list a channel's prompt-answering sessions.
+    #[test]
+    fn an_older_daemon_is_read_without_the_count() {
+        let Err(refusal) = baseline_operation(Selection::Channel(None), true) else {
+            panic!("an older daemon can't list a channel's prompt-answering sessions");
+        };
+        assert_eq!(refusal.kind, "unsupported");
+        assert!(
+            refusal.message.ends_with("Restart cagents to update it."),
+            "{}",
+            refusal.message
+        );
+        assert!(matches!(
+            baseline_operation(Selection::Channel(None), false),
+            Ok(Operation::Members(None))
         ));
-        assert!(!human(Scope::Containing("/fixture".into()), 0).contains("--all"));
+        assert!(matches!(
+            baseline_operation(Selection::Scope(Scope::All), true),
+            Ok(Operation::SessionsWithPlacement(Scope::All))
+        ));
     }
 
     #[test]
