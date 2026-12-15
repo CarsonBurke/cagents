@@ -275,7 +275,7 @@ struct Listing<'a> {
 /// is short, since a hint breaks lines only between its steps.
 fn answerers_left_out(count: u32) -> Option<String> {
     let sessions = if count == 1 { "session" } else { "sessions" };
-    (count > 0).then(|| format!("{count} prompt-answering automation {sessions}"))
+    (count > 0).then(|| format!("{count} permission-answering {sessions}"))
 }
 
 /// The sessions in scope that `bounds` has room for, those that need
@@ -890,9 +890,8 @@ fn members_human(
         caller,
         sessions,
     } = members;
-    // A channel's command names its UUID, which leaves the least room.
-    let answerers =
-        self::answerers_left_out(answerers_left_out).map(|answerers| format!("adds {answerers}"));
+    let answerers = self::answerers_left_out(answerers_left_out)
+        .map(|answerers| format!("also lists {answerers}"));
     if caller.is_none() && sessions.is_empty() {
         let none = format!("No sessions in channel {channel}");
         return match &answerers {
@@ -1601,7 +1600,7 @@ fn baseline_operation(listed: Selection, answerers: bool) -> Result<Operation, A
         Selection::Scope(scope) => Ok(Operation::SessionsWithPlacement(scope)),
         Selection::Channel(_) if answerers => Err(AppError::new(
             "unsupported",
-            "The running cagents daemon predates listing a channel's prompt-answering automation sessions. Restart cagents to update it.",
+            "The running cagents daemon predates listing a channel's permission-answering sessions. Restart cagents to update it.",
         )),
         Selection::Channel(channel) => Ok(Operation::Members(channel)),
     }
@@ -2774,7 +2773,7 @@ pub(super) mod tests {
             members_human(&members, 2, "cagents", "cagents ls --channel", WIDE, 0),
             format!(
                 "No sessions in channel {channel}\n\
-                 hint: `cagents ls --channel --all` adds 2 prompt-answering automation sessions"
+                 hint: `cagents ls --channel --all` also lists 2 permission-answering sessions"
             )
         );
         let directory = |scope| Sessions {
@@ -2782,10 +2781,10 @@ pub(super) mod tests {
             scope,
             sessions: vec![live(entry())],
         };
-        let human = |scope, left_out, bounds| {
+        let human = |program: &str, scope, left_out, bounds| {
             let listing = Listing {
-                program: "cagents",
-                again: "cagents ls",
+                program,
+                again: &format!("{program} ls"),
                 widened: false,
                 answerers_left_out: left_out,
             };
@@ -2793,35 +2792,49 @@ pub(super) mod tests {
         };
         let hint = |human: String| human[human.find("hint:").unwrap()..].to_owned();
         assert_eq!(
-            hint(human(Scope::All, 1, WIDE)),
+            hint(human("cagents", Scope::All, 1, WIDE)),
             "hint: `cagents transcript SESSION` reads one; `cagents send SESSION MESSAGE` \
-             messages one; `cagents ls --all` also lists 1 prompt-answering automation session"
+             messages one; `cagents ls --all` also lists 1 permission-answering session"
         );
-        // The count is this project's, not every project's.
-        for scope in [
-            Scope::Project("/fixture".into()),
-            Scope::Containing("/fixture".into()),
-        ] {
-            assert!(hint(human(scope, 3, WIDE)).contains(
+        // The daemon serves a directory's listing as its project's, and the
+        // count is that project's, not every project's.
+        assert!(
+            hint(human("cagents", Scope::Project("/fixture".into()), 3, WIDE)).contains(
                 "`cagents ls --all` lists every project, and this project's 3 \
-                     prompt-answering automation sessions"
-            ));
-        }
-        assert!(!hint(human(Scope::Containing("/fixture".into()), 0, WIDE)).contains("--all"));
+                 permission-answering sessions"
+            )
+        );
+        assert!(
+            !hint(human("cagents", Scope::Project("/fixture".into()), 0, WIDE))
+                .contains("permission-answering")
+        );
 
-        // At the default width, with a channel named in full, every line fits.
+        // At the default width every line fits, also with a device named.
+        // A hint breaks only between its steps, so a step can't: a channel's
+        // fits named in full, but not also behind a device's name.
         let narrow = Bounds {
             rows: usize::MAX,
             width: 120,
         };
-        let again = format!("cagents ls --channel {channel}");
-        let lines = [
-            members_human(&members, 12, "cagents", &again, narrow, 0),
-            human(Scope::Project("/fixture".into()), 12, narrow),
-            human(Scope::All, 12, narrow),
-        ];
+        let mut lines = vec![members_human(
+            &members,
+            12,
+            "cagents",
+            &format!("cagents ls --channel {channel}"),
+            narrow,
+            0,
+        )];
+        for program in ["cagents", "cagents --device fw16"] {
+            lines.push(human(
+                program,
+                Scope::Project("/fixture".into()),
+                12,
+                narrow,
+            ));
+            lines.push(human(program, Scope::All, 12, narrow));
+        }
         for text in lines {
-            assert!(text.contains("12 prompt-answering"), "{text}");
+            assert!(text.contains("12 permission-answering"), "{text}");
             for line in text.lines() {
                 assert!(
                     unicode_width::UnicodeWidthStr::width(line) <= 120,

@@ -1514,7 +1514,8 @@ mod tests {
         let mut frames = serde_json::Map::new();
         frames.insert("feature".into(), feature.name().into());
         // A channel's members read with the answerers' sessions, and a
-        // project's sessions read without them.
+        // project's sessions read without them. `answerers_left_out` is sent
+        // either way; it counts only what a read without them left out.
         let reads = [
             (
                 "request",
