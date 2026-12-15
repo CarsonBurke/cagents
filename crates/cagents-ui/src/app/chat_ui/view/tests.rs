@@ -13062,9 +13062,10 @@ fn narrow_file_review_restores_actual_scroll_on_back_after_the_old_ui_operation_
         },
     );
     assert_eq!(offset.y, Some(1000.0));
-    // Mount an older kept copy at 1000.0, then wheel the active list down:
-    // list_scroll updates directly with 0 messages, and the kept copy redrawing
-    // never clobbers the live offset (#8003).
+    // Mount an older kept copy at 1000.0 (layout only — no prior update event!),
+    // then wheel the active list down: list_scroll updates directly with 0
+    // messages, and even the kept copy's very first redraw never clobbers the
+    // live offset (#8003).
     use iced::advanced::{Layout, Shell, clipboard};
     let mut kept_view = runtime.changes_view(360.0);
     let mut kept_tree = Tree::new(kept_view.as_widget());
@@ -13075,17 +13076,6 @@ fn narrow_file_review_restores_actual_scroll_on_back_after_the_old_ui_operation_
         iced::time::Instant::now(),
     ));
     let mut messages = Vec::new();
-    kept_view.as_widget_mut().update(
-        &mut kept_tree,
-        &redraw,
-        Layout::new(&kept_node),
-        iced::mouse::Cursor::Unavailable,
-        &renderer,
-        &mut clipboard::Null,
-        &mut Shell::new(&mut messages),
-        &viewport,
-    );
-    assert!(messages.is_empty());
     let wheel = iced::Event::Mouse(iced::mouse::Event::WheelScrolled {
         delta: iced::mouse::ScrollDelta::Pixels { x: 0.0, y: -48.0 },
     });

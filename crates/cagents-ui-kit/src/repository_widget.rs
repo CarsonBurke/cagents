@@ -5008,7 +5008,7 @@ impl RepositoryRuntime {
                 DiffBasis::HeadToIndex
             };
             if !subject.changed() {
-                self.source_surface = SourceSurface::Editor;
+                self.set_source_surface(SourceSurface::Editor);
             }
             self.reset_diff_viewports();
         }
@@ -6828,10 +6828,7 @@ impl RepositoryRuntime {
                 .or_else(|| coordinates.split_once('C'))
                 .unwrap_or((coordinates, "1"));
             if let (Ok(line), Ok(column)) = (line.parse::<u32>(), column.parse::<u32>()) {
-                self.capture_preview_viewport();
-                self.preview_scroll_seen.set(None);
-                self.source_surface = SourceSurface::Editor;
-                self.markdown_mode = MarkdownMode::Edit;
+                self.set_surface_mode(SourceSurface::Editor, MarkdownMode::Edit);
                 self.move_cursor_to(LspPosition::new(
                     line.saturating_sub(1),
                     column.saturating_sub(1),
@@ -6856,11 +6853,13 @@ impl RepositoryRuntime {
             return Task::none();
         }
         document.sync_markdown(self.syntax_theme);
-        self.source_surface = SourceSurface::Editor;
-        self.markdown_mode = MarkdownMode::Preview;
-        self.preview_scroll_seen.set(None);
+        let target_heading = (!fragment.is_empty())
+            .then(|| crate::document_link::heading_index(&document.markdown_items, fragment))
+            .flatten();
+        self.set_surface_mode(SourceSurface::Editor, MarkdownMode::Preview);
         if fragment.is_empty() {
             self.viewports.preview = 0.0;
+            self.preview_scroll_seen.set(None);
             return Task::batch([
                 self.diagram_task(card),
                 iced::widget::scrollable::scroll_to(
@@ -6872,13 +6871,12 @@ impl RepositoryRuntime {
                 ),
             ]);
         }
-        let scroll = crate::document_link::heading_index(&document.markdown_items, fragment)
-            .map_or_else(Task::none, |index| {
-                crate::document_link::scroll_to_heading(
-                    self.preview_scroll_id.clone(),
-                    crate::document_link::heading_id(card, index),
-                )
-            });
+        let scroll = target_heading.map_or_else(Task::none, |index| {
+            crate::document_link::scroll_to_heading(
+                self.preview_scroll_id.clone(),
+                crate::document_link::heading_id(card, index),
+            )
+        });
         Task::batch([scroll, self.diagram_task(card)])
     }
 
@@ -9333,8 +9331,7 @@ impl RepositoryRuntime {
                     // mounted yet, so there is no viewport for the mode
                     // actions to capture or align: the surface is simply
                     // chosen, and the restore below shows it.
-                    self.markdown_mode = MarkdownMode::Edit;
-                    self.source_surface = SourceSurface::Editor;
+                    self.set_surface_mode(SourceSurface::Editor, MarkdownMode::Edit);
                     line_task = self
                         .go_to_line(identity.card, line, column)
                         .unwrap_or_else(Task::none);
@@ -9852,10 +9849,7 @@ impl RepositoryRuntime {
                     }
                 }
                 if self.save_error().is_some() {
-                    self.capture_preview_viewport();
-                    self.preview_scroll_seen.set(None);
-                    self.source_surface = SourceSurface::Editor;
-                    self.markdown_mode = MarkdownMode::Edit;
+                    self.set_surface_mode(SourceSurface::Editor, MarkdownMode::Edit);
                 }
                 if saved {
                     // Only here: not when the write was submitted, not on a
@@ -10065,16 +10059,12 @@ impl RepositoryRuntime {
                     return Task::none();
                 }
                 self.capture_native_viewport();
-                self.capture_preview_viewport();
                 if surface == SourceSurface::Editor {
                     self.align_editor_to_diff();
                 } else {
                     self.align_diff_to_editor();
                 }
-                if self.source_surface != surface {
-                    self.preview_scroll_seen.set(None);
-                }
-                self.source_surface = surface;
+                self.set_source_surface(surface);
                 self.restore_native_viewport();
                 Task::batch([
                     self.ensure_current_diff(card),
@@ -10087,7 +10077,6 @@ impl RepositoryRuntime {
                     return Task::none();
                 }
                 self.capture_native_viewport();
-                self.capture_preview_viewport();
                 // Preview has its own retained viewport. Only an explicit
                 // return to Edit follows the source line currently in Diff.
                 if !preview {
@@ -10098,11 +10087,7 @@ impl RepositoryRuntime {
                 } else {
                     MarkdownMode::Edit
                 };
-                if self.source_surface != SourceSurface::Editor || self.markdown_mode != next_mode {
-                    self.preview_scroll_seen.set(None);
-                }
-                self.source_surface = SourceSurface::Editor;
-                self.markdown_mode = next_mode;
+                self.set_surface_mode(SourceSurface::Editor, next_mode);
                 if preview && let DocumentState::Editable(document) = &mut self.document {
                     // The only reader of the parsed items is about to be
                     // mounted, so this is the deadline the debounce was
@@ -10229,7 +10214,7 @@ impl RepositoryRuntime {
                     return Task::none();
                 }
                 let task = self.open_file_entry(card, file);
-                self.source_surface = SourceSurface::Diff;
+                self.set_source_surface(SourceSurface::Diff);
                 self.diff_basis = basis;
                 Task::batch([
                     task,
@@ -10282,7 +10267,7 @@ impl RepositoryRuntime {
                     return Task::none();
                 }
                 self.capture_native_viewport();
-                self.source_surface = SourceSurface::Diff;
+                self.set_source_surface(SourceSurface::Diff);
                 self.basis_resolution = Some(BasisResolution::Resolving(choice));
                 self.diffs
                     .retain(|(_, state)| !matches!(state, DiffState::Loading { .. }));
@@ -10381,7 +10366,7 @@ impl RepositoryRuntime {
                 }
                 self.capture_native_viewport();
                 self.basis_resolution = None;
-                self.source_surface = SourceSurface::Diff;
+                self.set_source_surface(SourceSurface::Diff);
                 self.diff_basis = basis;
                 self.reset_diff_viewports();
                 let load = self.ensure_current_diff(card);
@@ -10521,7 +10506,7 @@ impl RepositoryRuntime {
                     Task::none()
                 } else {
                     self.capture_native_viewport();
-                    self.source_surface = SourceSurface::Diff;
+                    self.set_source_surface(SourceSurface::Diff);
                     self.restore_native_viewport();
                     Task::batch([
                         self.ensure_current_diff(card),
@@ -11488,6 +11473,24 @@ impl RepositoryRuntime {
         {
             self.viewports.preview = offset;
         }
+    }
+
+    fn set_surface_mode(&mut self, surface: SourceSurface, mode: MarkdownMode) {
+        let was_preview = self.source_surface == SourceSurface::Editor
+            && self.markdown_mode == MarkdownMode::Preview;
+        let will_be_preview = surface == SourceSurface::Editor && mode == MarkdownMode::Preview;
+        if was_preview {
+            self.capture_preview_viewport();
+        }
+        if was_preview != will_be_preview {
+            self.preview_scroll_seen.set(None);
+        }
+        self.source_surface = surface;
+        self.markdown_mode = mode;
+    }
+
+    fn set_source_surface(&mut self, surface: SourceSurface) {
+        self.set_surface_mode(surface, self.markdown_mode);
     }
 
     fn retain_viewports(&mut self) {
@@ -14224,7 +14227,7 @@ fn editable_document_view<'a>(
         ))
         .height(Length::Fill)
         .width(Length::Fill);
-        crate::interaction::track_scroll_y(
+        crate::interaction::track_scroll_y_changes(
             crate::ui_controls::keyboard_scroll::keyboard_scroll_unreported(
                 preview,
                 preview_focus_id(card),

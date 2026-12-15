@@ -1380,6 +1380,7 @@ impl State {
                 if !self.collapsed_directories.remove(&path) {
                     self.collapsed_directories.insert(path);
                 }
+                self.clamp_file_viewport();
                 ActionTask::none()
             }
             Action::NextFile => {
@@ -1407,10 +1408,12 @@ impl State {
             Action::SetFileListMode(mode) => {
                 self.file_list_mode = mode;
                 self.rebuild_rows();
+                self.clamp_file_viewport();
                 ActionTask::none()
             }
             Action::ToggleHideViewed => {
                 self.hide_viewed = !self.hide_viewed;
+                self.clamp_file_viewport();
                 ActionTask::none()
             }
             Action::ToggleViewed(path) => {
@@ -2723,6 +2726,21 @@ impl State {
         .width(Length::Fill)
         .height(Length::Fill)
         .into()
+    }
+
+    fn clamp_file_viewport(&mut self) {
+        let tallies = directory_tallies(&self.rows, &self.files);
+        let displayed = self.displayed_file_rows(&tallies);
+        let max_scroll =
+            (displayed.len() as f32 * design::DENSE_ROW_HEIGHT - self.pages.height).max(0.0);
+        if self.pages.offset > max_scroll {
+            self.pages.offset = max_scroll;
+        }
+        if let Some(seen) = self.pages.scroll_seen.get()
+            && seen > max_scroll
+        {
+            self.pages.scroll_seen.set(Some(max_scroll));
+        }
     }
 
     fn displayed_file_rows(&self, tallies: &[(usize, usize, usize)]) -> Vec<usize> {

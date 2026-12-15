@@ -104,6 +104,17 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Restore<'_> {
                 renderer,
                 &mut operation,
             );
+            let mut found = ScrollOffset {
+                id: &self.id,
+                y: None,
+            };
+            self.content.as_widget_mut().operate(
+                &mut tree.children[0],
+                Layout::new(&node),
+                renderer,
+                &mut found,
+            );
+            state.last_offset = found.y;
             state.pending = false;
         }
         node

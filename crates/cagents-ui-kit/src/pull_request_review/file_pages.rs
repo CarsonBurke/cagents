@@ -1103,11 +1103,16 @@ pub(super) fn rebuilds(
     if (height - known_height).abs() > 0.5 {
         return true;
     }
+    let max_scroll = (count as f32 * design::DENSE_ROW_HEIGHT - height).max(0.0);
+    // When the displayed list shrinks while scrolled deep, the scrollable
+    // clamps to `max_scroll` (often `0.0`). Sync `known` down so a later
+    // expansion does not build rows for the old deep offset over a `0.0`
+    // scrollable and leave the viewport blank.
+    if known > max_scroll + 0.5 && (offset - known).abs() > 0.5 {
+        return true;
+    }
     let built = window_range(count, known, height);
-    let clamped = offset.clamp(
-        0.0,
-        (count as f32 * design::DENSE_ROW_HEIGHT - height).max(0.0),
-    );
+    let clamped = offset.clamp(0.0, max_scroll);
     let visible_first = ((clamped / design::DENSE_ROW_HEIGHT).floor() as usize).min(count);
     let visible_end =
         (((clamped + height.max(0.0)) / design::DENSE_ROW_HEIGHT).ceil() as usize).min(count);
@@ -1360,5 +1365,154 @@ mod reveal_tests {
         let live = state.pages.scroll_seen.get();
         assert!(frame(&state, &mut kept, &redraw).is_empty());
         assert_eq!(state.pages.scroll_seen.get(), live);
+    }
+
+    #[test]
+    fn shrinking_then_expanding_file_list_keeps_row_zero_rendered_at_top() {
+        use super::super::test_support::{entry, finish_load, loaded, remote_file, state, target};
+        use crate::repository::ChangeKind;
+        use cosmic::iced::{
+            Event, Point, Rectangle, Size,
+            advanced::{Layout, Shell, clipboard, layout, widget::Tree},
+            mouse,
+        };
+
+        let row = design::DENSE_ROW_HEIGHT;
+        let view = 10.0 * row;
+        // Stale deep `known` after shrinking to 5 rows must trigger a rebuild/sync
+        // when the scrollable clamped to 0.0.
+        assert!(rebuilds((0.0, view), (200.0 * row, view), 5));
+
+        let (mut state, _) = state();
+        drop(state.update(Action::Open(target(1))));
+        // 15 unviewed rows (rows 0..15) so when hide_viewed shrinks the list from
+        // 300 to 15 rows (max_scroll = 5 * row > 0), wheeling up moves iced's
+        // Scrollable to 0.0.
+        let snapshot = loaded(
+            (0..300)
+                .map(|i| entry(&format!("file-{i:04}.rs"), ChangeKind::Modified))
+                .collect(),
+            (0..300)
+                .map(|i| remote_file(&format!("file-{i:04}.rs"), i >= 15))
+                .collect(),
+        );
+        finish_load(&mut state, snapshot);
+
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let bounds = Rectangle::new(Point::ORIGIN, Size::new(320.0, view));
+        let mut tree = Tree::new(state.file_scrollable(false, view, None).as_widget());
+        let frame = |state: &State, tree: &mut Tree, event: &Event| {
+            let mut element = state.file_scrollable(false, view, None);
+            tree.diff(element.as_widget_mut());
+            let node = element.as_widget_mut().layout(
+                tree,
+                &renderer,
+                &layout::Limits::new(Size::ZERO, bounds.size()),
+            );
+            let mut published = Vec::new();
+            element.as_widget_mut().update(
+                tree,
+                event,
+                Layout::new(&node),
+                mouse::Cursor::Available(bounds.center()),
+                &renderer,
+                &mut clipboard::Null,
+                &mut Shell::new(&mut published),
+                &bounds,
+            );
+            published
+        };
+
+        let redraw = Event::Window(cosmic::iced::window::Event::RedrawRequested(
+            cosmic::iced::time::Instant::now(),
+        ));
+        for action in frame(&state, &mut tree, &redraw) {
+            drop(state.update(action));
+        }
+
+        // Scroll deep down to row ~200.
+        let wheel = Event::Mouse(mouse::Event::WheelScrolled {
+            delta: mouse::ScrollDelta::Pixels {
+                x: 0.0,
+                y: -(10.0 * row),
+            },
+        });
+        for _ in 0..20 {
+            for action in frame(&state, &mut tree, &wheel) {
+                drop(state.update(action));
+            }
+        }
+        assert!(
+            state.pages.offset >= 180.0 * row,
+            "expected deep offset, got {}",
+            state.pages.offset
+        );
+
+        // Shrink displayed list to 15 unviewed rows -> max_scroll = 5 * row.
+        drop(state.update(Action::ToggleHideViewed));
+        for action in frame(&state, &mut tree, &redraw) {
+            drop(state.update(action));
+        }
+        assert!(
+            state.pages.offset <= 5.0 * row + 1.0,
+            "shrinking must clamp pages.offset to max_scroll, got {}",
+            state.pages.offset
+        );
+
+        // Case A: User wheels up to 0.0 while shrunken, then re-expands to 300 rows.
+        // The viewport is at 0.0 and must render row 0 rather than staying blank at row 200.
+        let wheel_up = Event::Mouse(mouse::Event::WheelScrolled {
+            delta: mouse::ScrollDelta::Pixels {
+                x: 0.0,
+                y: 10.0 * row,
+            },
+        });
+        for action in frame(&state, &mut tree, &wheel_up) {
+            drop(state.update(action));
+        }
+        drop(state.update(Action::ToggleHideViewed));
+        for action in frame(&state, &mut tree, &redraw) {
+            drop(state.update(action));
+        }
+        assert!(
+            state.pages.offset <= 5.0 * row + 1.0,
+            "re-expanding at top must not restore stale row-200 offset, got {}",
+            state.pages.offset
+        );
+        let displayed = state.displayed_file_rows(&directory_tallies(&state.rows, &state.files));
+        let window = window_rows(&state.rows, &displayed, state.pages.offset, view);
+        assert_eq!(
+            window.first().copied(),
+            Some(0),
+            "re-expanding after shrink at top must build rows starting at 0: {window:?}"
+        );
+
+        // Case B: Scroll deep to row ~200, shrink without scrolling, then
+        // re-expand. iced's scrollable restores its absolute offset (~200 rows)
+        // and ScrollReport must re-sync `state.pages.offset` so the rendered
+        // window matches the visible rows instead of staying clamped.
+        for _ in 0..20 {
+            for action in frame(&state, &mut tree, &wheel) {
+                drop(state.update(action));
+            }
+        }
+        let deep = state.pages.offset;
+        assert!(deep >= 180.0 * row, "expected deep offset, got {deep}");
+        drop(state.update(Action::ToggleHideViewed));
+        for action in frame(&state, &mut tree, &redraw) {
+            drop(state.update(action));
+        }
+        assert!(state.pages.offset <= 5.0 * row + 1.0);
+        drop(state.update(Action::ToggleHideViewed));
+        for action in frame(&state, &mut tree, &redraw) {
+            drop(state.update(action));
+        }
+        assert_eq!(state.pages.offset, deep);
+        let window = window_rows(&state.rows, &displayed, state.pages.offset, view);
+        let visible_row = (deep / row).floor() as usize;
+        assert!(
+            window.contains(&visible_row),
+            "re-expanding with retained scrollable offset must render row {visible_row}: {window:?}"
+        );
     }
 }

@@ -14662,6 +14662,29 @@ fn markdown_preview_tracks_wheel_and_keyboard_scroll_without_messages() {
     }));
     assert_eq!(runtime.viewports.preview, after_key);
 
+    // Mounting and redrawing a fresh preview surface BEFORE the async
+    // `restore_visible_scroll()` task executes must NOT overwrite
+    // `preview_scroll_seen` with `0.0` or clobber `viewports.preview`.
+    let mut remounted = Tree::new(editor_surface(card, &runtime).as_widget());
+    assert!(frame(&runtime, &mut remounted, &redraw).is_empty());
+    assert_eq!(
+        runtime.preview_scroll_seen.get(),
+        None,
+        "initial 0.0 redraw before scroll_to must not clobber preview_scroll_seen"
+    );
+    assert_eq!(runtime.viewports.preview, after_key);
+    // Switching back to Edit even before scroll_to runs preserves after_key.
+    drop(runtime.update(RepositoryAction::ApplyMarkdownMode {
+        card,
+        preview: false,
+    }));
+    assert_eq!(runtime.viewports.preview, after_key);
+    drop(runtime.update(RepositoryAction::ApplyMarkdownMode {
+        card,
+        preview: true,
+    }));
+    assert_eq!(runtime.viewports.preview, after_key);
+
     // Switch to another file and back to guide.md: retained viewport restores
     // the exact preview offset.
     runtime.preview_scroll_seen.set(Some(after_key));
@@ -14690,4 +14713,67 @@ fn markdown_preview_tracks_wheel_and_keyboard_scroll_without_messages() {
         path: "guide.md".into(),
     }));
     assert_eq!(runtime.viewports.preview, after_key);
+}
+
+#[test]
+fn markdown_preview_scroll_survives_diff_transitions_and_non_matching_fragment() {
+    let card = CardId::new();
+    let text = "# Intro\n\nBody\n\n## Details\n\nMore text.\n";
+    let (mut runtime, _) = RepositoryRuntime::open_fixture(card, "guide.md", text);
+    if let DocumentState::Editable(document) = &mut runtime.document {
+        document.markdown = true;
+    }
+    if let Some(selected) = &mut runtime.selected {
+        selected.unstaged = true;
+        selected.staged = true;
+    }
+    runtime.set_diff_state(
+        DiffBasis::IndexToWorktree,
+        DiffState::ready(staged_text_diff(crate::diff_view::build_diff("", text))),
+    );
+    drop(runtime.update(RepositoryAction::ApplyMarkdownMode {
+        card,
+        preview: true,
+    }));
+
+    // 1. Non-matching fragment while already in Preview keeps live scroll offset.
+    runtime.preview_scroll_seen.set(Some(320.0));
+    drop(runtime.preview_fragment(card, "does-not-exist"));
+    assert_eq!(runtime.viewports.preview, 320.0);
+    assert_eq!(runtime.preview_scroll_seen.get(), Some(320.0));
+
+    // 2. ApplyDiffBasis captures Preview scroll before switching to Diff.
+    runtime.preview_scroll_seen.set(Some(410.0));
+    drop(runtime.update(RepositoryAction::ApplyDiffBasis {
+        card,
+        basis: DiffBasis::IndexToWorktree,
+    }));
+    assert_eq!(runtime.source_surface, SourceSurface::Diff);
+    assert_eq!(runtime.viewports.preview, 410.0);
+    assert_eq!(runtime.preview_scroll_seen.get(), None);
+
+    // 3. RevealDiffTop captures Preview scroll before switching to Diff.
+    drop(runtime.update(RepositoryAction::ApplyMarkdownMode {
+        card,
+        preview: true,
+    }));
+    runtime.preview_scroll_seen.set(Some(525.0));
+    drop(runtime.update(RepositoryAction::RevealDiffTop { card }));
+    assert_eq!(runtime.source_surface, SourceSurface::Diff);
+    assert_eq!(runtime.viewports.preview, 525.0);
+    assert_eq!(runtime.preview_scroll_seen.get(), None);
+
+    // 4. SelectCommittedBasis captures Preview scroll before switching to Diff.
+    drop(runtime.update(RepositoryAction::ApplyMarkdownMode {
+        card,
+        preview: true,
+    }));
+    runtime.preview_scroll_seen.set(Some(640.0));
+    drop(runtime.update(RepositoryAction::SelectCommittedBasis {
+        card,
+        choice: CommittedChoice::LastCommit,
+    }));
+    assert_eq!(runtime.source_surface, SourceSurface::Diff);
+    assert_eq!(runtime.viewports.preview, 640.0);
+    assert_eq!(runtime.preview_scroll_seen.get(), None);
 }
