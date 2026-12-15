@@ -487,12 +487,12 @@ on a maintenance branch, they start where the two histories diverged. `feat`,
 `fix` and `perf` subjects go under New, Fixed and Faster, and every other
 subject under Changed, except `build`, `chore`, `ci`, `docs`, `refactor`,
 `revert`, `style` and `test` commits, `ci`, `docs`, `rehearsal`, `release`,
-`test` and `website` scopes, plain subjects about rehearsals, the website or
+`test` and `website` scopes, plain subjects about tests, rehearsals, the website or
 starting, qualifying or abandoning a release version, and commits that change
 only documentation, tests, scripts, workflows or the website. When they would
 pass the 64 KiB limit, the list stops where the limit falls, so the later
 sections and the oldest changes go first, and a closing line counts what is
-left out and links to every commit on GitHub.
+left out and links to the commits on GitHub.
 
 Run every release command from an up-to-date checkout of main, such as a
 worktree made with

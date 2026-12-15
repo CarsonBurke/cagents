@@ -369,6 +369,10 @@ class ReleaseMetadata(unittest.TestCase):
             ("Configure and test phone alerts from the CLI (#12)", "src/control/mobile_notify.rs"),
             ("Restore live updates from the published v0.2.4 protocol (#11)", "src/update.rs"),
             ("Change the bundled skill (#13)", "assets/skills/cagents/SKILL.md"),
+            ("Wait for each login probe in the recovery test (#14)", "src/login.rs"),
+            ("Lint tests while building them (#15)", "src/lint.rs"),
+            ("Fix a startup crash after updating from v0.2.9 (#16)", "src/main.rs"),
+            ("Let the fixture device borrow a user manager (#17)", "src/device.rs"),
             ("Update two chat tests for the picker (#2)", "crates/ui/src/chat/tests.rs", "crates/ui/src/view_tests.rs"),
             ("Explain fixtures in the guide (#1)", "docs/guide.md", "README.md"),
             ("Pace every frame to the display (#0)", "vendor/winit/src/pace.rs"),
@@ -377,6 +381,8 @@ class ReleaseMetadata(unittest.TestCase):
             self.commit(git, repository, subject, *paths)
         printed = run("notes", "--repository", str(repository), "--to", "HEAD", "--version", "1.0.1").stdout
         self.assertEqual(printed, "### Fixed\n- Keep a draft (#9)\n\n### Changed\n- Pace every frame to the display (#0)\n"
+                         "- Let the fixture device borrow a user manager (#17)\n"
+                         "- Fix a startup crash after updating from v0.2.9 (#16)\n"
                          "- Change the bundled skill (#13)\n- Restore live updates from the published v0.2.4 protocol (#11)\n"
                          "- Configure and test phone alerts from the CLI (#12)\n- Attach any file to a chat (#8)\n\n"
                          "### Faster\n- Diff large files faster (#10)\n")
@@ -447,7 +453,7 @@ class ReleaseMetadata(unittest.TestCase):
         self.assertNotIn("### Faster", printed)
         self.assertTrue(printed.endswith(
             f"\n\n{len(found) - len(entries)} more changes are not listed here; "
-            f"see [every commit on GitHub]({comparison}).\n"), printed[-300:])
+            f"see [the commits on GitHub]({comparison}).\n"), printed[-300:])
         self.assertTrue(metadata.render_changes(found, 4096, None).endswith(" more changes are not listed here.\n"))
         self.assertEqual(metadata.render_changes(found[:3], metadata.NOTES_LIMIT, None),
                          "### New\n- Feature 0\n- Feature 1\n- Feature 2\n")

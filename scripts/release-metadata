@@ -398,12 +398,17 @@ HEADINGS = {"feat": "New", "fix": "Fixed", "other": "Changed", "perf": "Faster"}
 # Conventional Commit types and scopes that change nothing a person installs.
 NOISE_TYPE = re.compile(r"^(build|chore|ci|docs|refactor|revert|style|test)(\([^)]*\))?!?: ")
 NOISE_SCOPE = re.compile(r"^[a-z]+\((ci|docs|rehearsal|release|tests?|website)\)!?: ")
-# Plain-English subjects about the release process or the website. Tests are
-# told apart by their files instead: "test" and "fixture" also name features.
+# Plain-English subjects about the release process, the website or the tests.
+# "test" and "fixture" count only as the subject's own noun, ending a phrase
+# such as "in the recovery test" or opening it, not as a verb ("test phone
+# alerts") or a modifier ("the fixture device").
 NOISE_WORDS = re.compile(
     r"\b(homepage|release (?:page|tooling)|releases?\.json|rehearsals?|rehearse|website)\b"
-    r"|\b(abandon|bump|eligible|qualify|start)\w*\b.*\bv[0-9]+\.[0-9]+\.[0-9]+\b"
-    r"|\bv[0-9]+\.[0-9]+\.[0-9]+\b.*\b(abandon|bump|eligible|qualify|start)", re.IGNORECASE)
+    r"|\b(abandon|bump|eligible|qualify|start)(s|ed|ing)?\b.*\bv[0-9]+\.[0-9]+\.[0-9]+\b"
+    r"|\bv[0-9]+\.[0-9]+\.[0-9]+\b.*\b(abandon|bump|eligible|qualify|start)(s|ed|ing)?\b"
+    r"|^(tests?|fixtures?)\b"
+    r"|\b(tests?|fixtures?)(?=\s*(?:$|\(#|[,;:.]|\s(?:and|after|before|for|on|so|that|to|under|when|while|with)\b))",
+    re.IGNORECASE)
 # Files no installed build is made from. A commit that changes only these
 # changes nothing a person who updates could notice. Markdown under assets/,
 # such as the bundled skill, is built in.
@@ -486,7 +491,7 @@ def render_changes(found: list[tuple[str, str]], limit: int, comparison: str | N
     def trailer(count: int) -> str:
         if comparison is None:
             return f"{count} more changes are not listed here.\n"
-        return f"{count} more changes are not listed here; see [every commit on GitHub]({comparison}).\n"
+        return f"{count} more changes are not listed here; see [the commits on GitHub]({comparison}).\n"
 
     budget = limit - len(trailer(len(found)).encode()) - 1
     sections: dict[str, list[str]] = {kind: [] for kind in HEADINGS}
