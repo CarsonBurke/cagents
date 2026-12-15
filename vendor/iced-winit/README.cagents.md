@@ -263,14 +263,36 @@ An activity spinner on a 60 Hz MacBook display presented about 250 frames a
 second, and the UI and WindowServer each spent about half a core on frames
 the display never showed. X11 and Windows windows take the same path.
 
-`frame_pacing` now decides how a window's next animation frame waits:
-Wayland and the web keep the immediate request. On macOS 14 and later each
-window holds a paused `CADisplayLink` from its content view; such an
-animation unpauses it, and the link's next callback requests one redraw and
-pauses it again, so animations follow the refresh rate of the display the
-window is on and an idle window takes no display callbacks. Everywhere else,
-including X11, Windows and earlier macOS, frames are due on a grid of the
-window's display refresh intervals, so wake-up latency does not accumulate;
-a slow frame starts a new grid. The interval is looked up again when the
-window moves, changes scale, gains focus or becomes visible. Presentation is unchanged. Remove
-this backport when the pinned dependency paces animation frames itself.
+`frame_pacing` now decides how a window's frames wait. Wayland and the web
+keep the immediate request. Everywhere else, including macOS, X11 and
+Windows, the window's `Pacer` admits at most one frame per refresh on a grid
+of the display's refresh intervals, plus one more for input and one more again for its answer.
+Every redraw a window asks for (animation frames, timed widget redraws,
+application updates such as streamed content, input and resizes) goes
+through `Window::request_frame`, so none presents between refreshes. A frame the
+pacer holds back is due at the next refresh on the grid. The window
+schedules it with its timed redraws and asks winit for it when it is due.
+Frames due on the grid keep its phase, so wake-up latency does not
+accumulate. A frame asked for an interval or more after the last one, the
+first after a pause or after a slow frame, starts at once and starts a new
+grid. Input is a key press, IME, click, scroll, gesture, drag, drop or resize.
+Hovering, moving the window and focus changes keep the display's pace. The
+first input in each refresh therefore still presents at the next refresh,
+beside at most one other frame; later input in the same refresh, such as a
+scroll reporting faster than the display, waits one refresh. For 100 ms
+after a key, IME text or a click is handled, frames asked for may also take
+the answer frame, until two have started: the input's own, and one for an
+answer that arrives later, such as a terminal's echo of a key or a key the
+application handles in its update. Animation frames never count; other
+frames asked for in that time do. Releasing a key is not input. The interval is looked up again when the window moves,
+changes scale, gains focus or becomes visible. Presentation is unchanged.
+
+The grid is kept by the clock, not by a `CADisplayLink`. With display sync
+off, WindowServer composites each present as it arrives, and the link's
+callbacks follow those composites rather than the display. On a 60 Hz
+MacBook they came 8 to 25 ms apart, so frames paced by the link kept about
+68 a second unevenly spaced. Turning display sync on instead made the next
+drawable's acquire block the UI thread for most of a refresh.
+`window::State::update` returns whether a theme change must redraw the
+window instead of asking winit directly. Remove this backport when the
+pinned dependency paces frames itself.

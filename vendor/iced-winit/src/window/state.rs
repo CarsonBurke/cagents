@@ -193,13 +193,16 @@ where
         self.surface_version = self.surface_version.wrapping_add(1);
     }
 
-    /// Processes the provided window event and updates the [`State`] accordingly.
+    /// Processes the provided window event and updates the [`State`]
+    /// accordingly. Returns whether the window must be drawn again, which
+    /// the caller requests so that the window's frame pacing applies.
+    #[must_use]
     pub fn update(
         &mut self,
         program: &program::Instance<P>,
         window: &dyn Window,
         event: &WindowEvent,
-    ) {
+    ) -> bool {
         match event {
             WindowEvent::SurfaceResized(new_size) => {
                 let size = Size::new(new_size.width, new_size.height);
@@ -239,11 +242,12 @@ where
 
                 if self.theme.is_none() {
                     self.style = program.style(&self.default_theme);
-                    window.request_redraw();
+                    return true;
                 }
             }
             _ => {}
         }
+        false
     }
 
     pub fn synchronize(
