@@ -858,14 +858,15 @@ fn parse_from(reader: impl Read, first_line: usize) -> Vec<Item> {
             }
             // A Codex that recorded no turn items for edits recorded each
             // applied patch as this event, under its call's ID.
-            RecordKind::PatchApplied => {
+            // An event naming no file leaves the call to show itself.
+            RecordKind::PatchApplied
+                if payload["changes"]
+                    .as_object()
+                    .is_some_and(|changes| !changes.is_empty()) =>
+            {
                 let call = payload["call_id"].as_str().filter(|id| !id.is_empty());
                 turn.record(&serde_json::json!({"type": "FileChange", "id": call}));
-                if turn.edited(call)
-                    && payload["changes"]
-                        .as_object()
-                        .is_some_and(|changes| !changes.is_empty())
-                {
+                if turn.edited(call) {
                     let status = match payload["status"].as_str() {
                         Some(_) => item_status(payload),
                         None if payload["success"] == false => ToolStatus::Failed,
@@ -878,6 +879,7 @@ fn parse_from(reader: impl Read, first_line: usize) -> Vec<Item> {
                     ));
                 }
             }
+            RecordKind::PatchApplied => {}
             // The person stopped the turn: the same quiet marker a live stop
             // leaves. Any other reason is news, and names itself.
             RecordKind::Aborted if payload["reason"].as_str() == Some("interrupted") => {
@@ -1785,6 +1787,31 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    #[test]
+    fn an_event_naming_no_file_leaves_its_call_and_a_later_item_shown() {
+        let call = |id: &str| json!({"type":"response_item","payload":{"type":"custom_tool_call","call_id":id,"name":"apply_patch","input":"*** Begin Patch"}});
+        let rollout = lines(&[
+            json!({"type":"event_msg","payload":{"type":"task_started"}}),
+            call("bare"),
+            json!({"type":"event_msg","payload":{"type":"patch_apply_end","call_id":"bare","success":true}}),
+            call("later"),
+            json!({"type":"event_msg","payload":{"type":"patch_apply_end","call_id":"later","success":true,"changes":{}}}),
+            completed(
+                json!({"type":"FileChange","id":"later","status":"completed","changes":{
+                    "/repo/a.rs":{"type":"add","content":"a\n"}
+                }}),
+            ),
+        ]);
+        let items = parse(rollout.as_bytes());
+        assert!(
+            matches!(&items[0].content, ItemContent::Tool { name, .. } if name == "apply_patch")
+        );
+        assert!(
+            matches!(&items[1].content, ItemContent::Changes { changes, .. } if changes[0].path == "/repo/a.rs")
+        );
+        assert_eq!(items.len(), 2);
     }
 
     #[test]
