@@ -122,7 +122,7 @@ impl State {
     }
 
     /// The label as it reads inside a sentence that names the agent first,
-    /// as in "An agent is waiting for your input", so every surface says a
+    /// as in "1 agent waiting for your input", so every surface says a
     /// state in the same words.
     pub fn in_sentence(self) -> String {
         let label = self.look().label;
@@ -397,52 +397,61 @@ impl Summary {
         self.limited -= other.limited;
     }
 
+    /// The summary in words, each count with its noun, so it reads on its
+    /// own after another count: "4 channels, 1 agent working", never "4
+    /// channels, 1 agent working".
     pub fn description(self) -> String {
+        let counted = |count: usize, noun: &str, what: &str| {
+            let plural = if count == 1 { "" } else { "s" };
+            format!("{count} {noun}{plural} {what}")
+        };
+        let agents = |count, what| counted(count, "agent", what);
         let mut parts = Vec::new();
         if self.approval != 0 {
-            parts.push(format!("{} waiting for your permission", self.approval));
+            parts.push(agents(self.approval, "waiting for your permission"));
         }
         if self.plan != 0 {
-            parts.push(match self.plan {
-                1 => "1 with a plan to review".to_owned(),
-                plans => format!("{plans} with plans to review"),
-            });
+            parts.push(agents(
+                self.plan,
+                if self.plan == 1 {
+                    "with a plan to review"
+                } else {
+                    "with plans to review"
+                },
+            ));
         }
         if self.question != 0 {
-            parts.push(format!("{} waiting for your answer", self.question));
+            parts.push(agents(self.question, "waiting for your answer"));
         }
         let unnamed = self
             .waiting
             .saturating_sub(self.approval + self.plan + self.question);
         if unnamed != 0 {
-            parts.push(format!("{unnamed} waiting for your input"));
+            parts.push(agents(unnamed, "waiting for your input"));
         }
         if self.failed != 0 {
-            parts.push(format!(
-                "{} conversation{} with unread failed updates",
+            parts.push(counted(
                 self.failed,
-                if self.failed == 1 { "" } else { "s" }
+                "conversation",
+                "with unread failed updates",
             ));
         }
         if self.limited != 0 {
-            parts.push(format!("{} stopped by a usage limit", self.limited));
+            parts.push(agents(self.limited, "stopped by a usage limit"));
         }
         if self.unconfirmed != 0 {
-            parts.push(format!(
-                "{} conversation{} with unread updates of unknown outcome",
+            parts.push(counted(
                 self.unconfirmed,
-                if self.unconfirmed == 1 { "" } else { "s" }
+                "conversation",
+                "with unread updates of unknown outcome",
             ));
         }
         if self.working != 0 {
-            parts.push(format!("{} working", self.working));
+            parts.push(agents(self.working, "working"));
         }
         if self.unread != 0 {
-            parts.push(format!(
-                "{} unread conversation{}",
-                self.unread,
-                if self.unread == 1 { "" } else { "s" }
-            ));
+            let plural = if self.unread == 1 { "" } else { "s" };
+            parts.push(format!("{} unread conversation{plural}", self.unread));
         }
         parts.join(", ")
     }
@@ -467,7 +476,7 @@ mod tests {
         };
         assert_eq!(news.state(), Some(State::Working));
         assert_eq!(news.folded_header_state(), Some(State::Unread));
-        assert!(news.description().contains("2 working"));
+        assert!(news.description().contains("2 agents working"));
         let waiting = Summary {
             waiting: 1,
             question: 1,
@@ -519,7 +528,7 @@ mod tests {
         assert_eq!(limited.state(), Some(State::Limited));
         assert_eq!(limited.working, 0);
         assert_eq!(limited.activity(), None);
-        assert_eq!(limited.description(), "1 stopped by a usage limit");
+        assert_eq!(limited.description(), "1 agent stopped by a usage limit");
         assert_eq!(
             Summary::card(Some(ActivityState::Working), false, None)
                 .limited(false)
@@ -541,7 +550,7 @@ mod tests {
         assert_eq!(worktree.state(), Some(State::Limited));
         assert_eq!(
             worktree.description(),
-            "1 stopped by a usage limit, 1 working"
+            "1 agent stopped by a usage limit, 1 agent working"
         );
         worktree.remove(limited);
         assert_eq!(worktree.state(), Some(State::Working));
@@ -675,8 +684,8 @@ mod tests {
         assert_eq!(worktree.state(), Some(State::Approval));
         assert_eq!(
             worktree.description(),
-            "1 waiting for your permission, 1 with a plan to review, \
-             1 waiting for your answer, 1 waiting for your input"
+            "1 agent waiting for your permission, 1 agent with a plan to review, \
+             1 agent waiting for your answer, 1 agent waiting for your input"
         );
         worktree.remove(approval);
         assert_eq!(worktree.state(), Some(State::Plan));
@@ -701,7 +710,7 @@ mod tests {
         };
         assert_eq!(
             channel.without(one).description(),
-            "1 waiting for your permission"
+            "1 agent waiting for your permission"
         );
         let named = Summary {
             waiting: 1,
@@ -710,7 +719,7 @@ mod tests {
         };
         assert_eq!(
             channel.without(named).description(),
-            "1 waiting for your permission"
+            "1 agent waiting for your permission"
         );
         let mut planning = Summary::default();
         planning.add(Summary::card(Some(ActivityState::Plan), false, None));
@@ -718,7 +727,7 @@ mod tests {
         assert_eq!(planning.without(unnamed).description(), "");
         assert_eq!(
             planning.without(named).description(),
-            "1 with a plan to review"
+            "1 agent with a plan to review"
         );
         let mut both = planning;
         both.union(Summary::card(Some(ActivityState::Plan), false, None));
@@ -726,7 +735,7 @@ mod tests {
         both.add(Summary::card(Some(ActivityState::Plan), false, None));
         assert_eq!(
             both.description(),
-            "2 with plans to review, 1 waiting for your answer"
+            "2 agents with plans to review, 1 agent waiting for your answer"
         );
     }
 }

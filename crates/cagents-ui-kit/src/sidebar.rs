@@ -908,7 +908,9 @@ impl SidebarChannel {
         if !self.has_panes {
             name.push_str(", no open panes");
         }
-        if self.unread {
+        // The attention line counts unread conversations; the flag speaks
+        // only for news it doesn't count.
+        if self.unread && self.attention.unread == 0 {
             name.push_str(", unread agent update");
         }
         // The members already say who is working, waiting or stopped by a
@@ -10106,31 +10108,6 @@ fn project_identity(name: &str) -> (String, cosmic::iced::Color) {
     )
 }
 
-/// Derived once for this compact project, rather than rescanning every card
-/// for each worktree while building its hover description.
-struct CompactProjectAttention {
-    summary: AttentionSummary,
-    activity: Option<crate::agent::ActivityState>,
-    waiting_worktrees: BTreeSet<WorktreeId>,
-}
-
-fn compact_project_attention(
-    project: &SidebarProject,
-    state: &SidebarState,
-) -> CompactProjectAttention {
-    let worktrees: BTreeSet<_> = project.worktrees.iter().map(|row| row.id).collect();
-    let waiting_worktrees = worktrees
-        .into_iter()
-        .filter(|worktree| state.worktree_attention(project.id, *worktree).waiting != 0)
-        .collect();
-    let summary = state.project_attention(project.id);
-    CompactProjectAttention {
-        summary,
-        activity: summary.activity(),
-        waiting_worktrees,
-    }
-}
-
 fn compact_project_identity(
     project: &SidebarProject,
     selected: bool,
@@ -10141,8 +10118,7 @@ fn compact_project_identity(
 ) -> Element<'static, SidebarAction> {
     let (initials, color) = project_identity(&project.name);
     let chip = rail::project_chip(project.avatar.as_ref(), initials, color, false);
-    let attention = compact_project_attention(project, state);
-    let activity = attention.activity;
+    let news = state.project_attention(project.id).description();
     let mut description = project.name.clone();
     for worktree in &project.worktrees {
         use std::fmt::Write as _;
@@ -10165,32 +10141,17 @@ fn compact_project_identity(
                 worktree.behind
             )
         );
-        let mut worktree_attention = state.worktree_attention(project.id, worktree.id);
-        if attention.waiting_worktrees.contains(&worktree.id) {
-            description.push_str(", agent ");
-            description.push_str(agent_wait_name(
-                worktree_attention
-                    .activity()
-                    .unwrap_or(crate::agent::ActivityState::Waiting),
-            ));
-            worktree_attention.waiting = 0;
-            worktree_attention.approval = 0;
-            worktree_attention.question = 0;
-        }
-        let news = worktree_attention.description();
-        if !news.is_empty() {
+        let worktree_news = state
+            .worktree_attention(project.id, worktree.id)
+            .description();
+        if !worktree_news.is_empty() {
             description.push_str(", ");
-            description.push_str(&news);
+            description.push_str(&worktree_news);
         }
     }
-    let news = attention.summary.description();
     if !news.is_empty() {
         description.push('\n');
         description.push_str(&news);
-    }
-    if let Some(state) = activity.filter(|state| state.waits_on_user()) {
-        description.push_str("\nAn agent is ");
-        description.push_str(agent_wait_name(state));
     }
     // The tooltip names the project and says what is going on in it; the
     // per-worktree breakdown is for a screen reader, which cannot glance at
@@ -10815,18 +10776,6 @@ pub fn status_glyph<'a, Message: Clone + 'a>(glyph: Icon, size: u16) -> Element<
     match AttentionState::of_glyph(glyph) {
         Some(state) => attention_mark(state, size),
         None => crate::ui_controls::passive_icon(glyph, size),
-    }
-}
-
-/// What a row's accessible name says of an agent waiting on the user, by
-/// what it waits for: the words its mark's tooltip says, inside a sentence
-/// (see [`AttentionState::in_sentence`]).
-pub(crate) fn agent_wait_name(state: crate::agent::ActivityState) -> &'static str {
-    match state {
-        crate::agent::ActivityState::Approval => "waiting for your permission",
-        crate::agent::ActivityState::Plan => "waiting for you to review a plan",
-        crate::agent::ActivityState::Question => "waiting for your answer",
-        _ => "waiting for your input",
     }
 }
 
@@ -11817,48 +11766,29 @@ fn worktree_accessible_name(
     worktree: &SidebarWorktree,
     WorktreeRowState {
         attention,
-        unread,
-        activity,
         has_panes,
         scheduled,
+        ..
     }: &WorktreeRowState,
 ) -> Cow<'static, str> {
-    let (attention, unread, activity) = (*attention, *unread, *activity);
-    let mut name: Cow<'static, str> = Cow::Owned(if *has_panes {
+    let mut name = if *has_panes {
         worktree.chrome.accessible_name.to_string()
     } else {
         worktree.chrome.paneless_accessible_name.to_string()
-    });
-    if unread {
-        name.to_mut().push_str(", unread agent update");
-    }
-    // The row's own wait is said below, by its kind.
-    let news = AttentionSummary {
-        working: 0,
-        waiting: 0,
-        approval: 0,
-        plan: 0,
-        question: 0,
-        ..attention
-    }
-    .description();
+    };
+    // Every agent in it, counted by what it is doing, in the words the
+    // row's mark says on hover, as channel and pane rows say theirs: three
+    // working are not one, and one waiting doesn't hide the rest at work.
+    let news = attention.description();
     if !news.is_empty() {
-        name.to_mut().push_str(", ");
-        name.to_mut().push_str(&news);
-    }
-    match activity {
-        Some(crate::agent::ActivityState::Working) => name.to_mut().push_str(", agent working"),
-        Some(state) if state.waits_on_user() => {
-            name.to_mut().push_str(", agent ");
-            name.to_mut().push_str(agent_wait_name(state));
-        }
-        _ => {}
+        name.push_str(", ");
+        name.push_str(&news);
     }
     if let Some(scheduled) = scheduled {
-        name.to_mut().push_str(", ");
-        name.to_mut().push_str(&scheduled_line(scheduled));
+        name.push_str(", ");
+        name.push_str(&scheduled_line(scheduled));
     }
-    name
+    Cow::Owned(name)
 }
 
 /// What a worktree's own state contributes to an indicator, as inputs rather
