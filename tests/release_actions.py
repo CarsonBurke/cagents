@@ -150,13 +150,32 @@ class ReleaseWorkflow(unittest.TestCase):
         self.assertIn("retention-days: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'"
                       " && 7 || 1 }}", upload)
         for skipped_step in (
+            "Restore the Apple Silicon compilation cache",
             "Install the release build toolchains",
             "Build and inspect the Apple Silicon package and disk image",
             "Verify the mounted disk image",
+            "Show Apple Silicon compilation cache statistics",
+            "Save the Apple Silicon compilation cache",
         ):
             self.assertIn("if: steps.reuse.outputs.valid != 'true'",
                           macos.split(f"- name: {skipped_step}", 1)[1].split("- name:", 1)[0])
         self.assertNotIn("RELEASE_SIGNING_KEY", macos)
+
+        # Release caches fail open (continue-on-error) and never run when reusing a bundle.
+        for job_name, expected_keys in (
+            ("build", ("release-smoke-rootfs-v1-", "release-linux-rootfs-v1-", "release-linux-sccache-v1-")),
+            ("build-macos", ("release-macos-sccache-v1-",)),
+            ("publish", ("release-smoke-rootfs-v1-",)),
+        ):
+            job_text = jobs()[job_name]
+            for key_prefix in expected_keys:
+                self.assertIn(key_prefix, job_text)
+            for block in job_text.split("      - name:")[1:]:
+                if "actions/cache/" in block:
+                    self.assertIn("continue-on-error: true", block)
+                    self.assertIn("@55cc8345863c7cc4c66a329aec7e433d2d1c52a9", block)
+                    if job_name in ("build", "build-macos"):
+                        self.assertIn("steps.reuse.outputs.valid != 'true'", block)
 
     def test_sign_and_publish_use_the_same_complete_artifact(self):
         release_jobs = jobs()

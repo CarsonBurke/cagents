@@ -668,6 +668,7 @@ class SmokeBoundary(unittest.TestCase):
         cache = self.build_cache()
         abandoned = cache / "run.ABC123"
         (abandoned / "build-tmp").mkdir(parents=True, mode=0o700)
+        (abandoned / "sccache-bin").mkdir(mode=0o700)
         abandoned.chmod(0o700)
         (abandoned / "build-tmp/link").symlink_to(self.base, target_is_directory=True)
         (cache / "run.DEF456").mkdir(mode=0o700)  # Interrupted just after mktemp.
@@ -792,6 +793,106 @@ signal.pause()
         self.assertIn("cache marker does not match this runtime", result.stderr)
         self.assertFalse(scratch.exists())
         self.assertEqual(list((self.directory / "out").iterdir()), [])
+
+    def test_release_builder_validates_and_binds_optional_sccache(self):
+        cache = self.build_cache()
+        (cache / "ubuntu-base.tar.gz").touch()
+        (cache / "rootfs/opt").mkdir(parents=True)
+        (cache / "rootfs/opt/.cagents-release-provisioned-v7").write_text("provisioned\n")
+        smoke_cache = self.directory / "smoke-cache"
+        smoke_cache.mkdir(mode=0o700)
+        (smoke_cache / ".cagents-release-smoke-cache").write_text(SMOKE_CACHE_ID)
+        (smoke_cache / "ubuntu-base.tar.gz").touch()
+        (smoke_cache / "rootfs/opt").mkdir(parents=True)
+        (smoke_cache / "rootfs/opt/.cagents-release-smoke-provisioned-v5").write_text(SMOKE_CACHE_ID)
+        checksum = self.bin / "sha256sum"
+        checksum.write_text("#!/bin/sh\ncat >/dev/null\n")
+        checksum.chmod(0o755)
+        boundary = self.bin / "bwrap"
+        boundary.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json,os,pathlib,sys\n"
+            "with pathlib.Path(os.environ['SMOKE_CONTRACT_CALLS']).open('a') as out:\n"
+            "    out.write(json.dumps(sys.argv[1:])+'\\n')\n"
+            "sys.exit(17)\n"
+        )
+        boundary.chmod(0o755)
+        self.environment["CAGENTS_RELEASE_SMOKE_CACHE"] = str(smoke_cache)
+        command = ["--ref", "HEAD", "--notes", str(self.notes), "--output", str(self.directory / "out")]
+
+        sccache_bin = self.directory / "sccache"
+        sccache_bin.write_text("#!/bin/sh\nexit 0\n")
+        sccache_bin.chmod(0o755)
+        sccache_dir = self.directory / "sccache-cache"
+        bad_bin_link = self.directory / "sccache-link"
+        bad_bin_link.symlink_to(sccache_bin)
+        bad_dir_link = self.directory / "sccache-dir-link"
+        bad_dir_link.symlink_to(self.directory)
+        non_exec_bin = self.directory / "sccache-noexec"
+        non_exec_bin.write_text("not executable\n")
+        open_dir = self.directory / "sccache-open"
+        open_dir.mkdir(mode=0o755)
+        open_dir.chmod(0o755)
+
+        invalid_cases = [
+            ({"CAGENTS_RELEASE_SCCACHE_DIR": str(sccache_dir)}, "set both"),
+            ({"CAGENTS_RELEASE_SCCACHE_BIN": str(sccache_bin)}, "set both"),
+            ({"CAGENTS_RELEASE_SCCACHE_BIN": str(bad_bin_link), "CAGENTS_RELEASE_SCCACHE_DIR": str(sccache_dir)},
+             "invalid CAGENTS_RELEASE_SCCACHE_BIN"),
+            ({"CAGENTS_RELEASE_SCCACHE_BIN": str(non_exec_bin), "CAGENTS_RELEASE_SCCACHE_DIR": str(sccache_dir)},
+             "invalid CAGENTS_RELEASE_SCCACHE_BIN"),
+            ({"CAGENTS_RELEASE_SCCACHE_BIN": str(sccache_bin), "CAGENTS_RELEASE_SCCACHE_DIR": str(bad_dir_link)},
+             "must not be a symlink"),
+            ({"CAGENTS_RELEASE_SCCACHE_BIN": str(sccache_bin), "CAGENTS_RELEASE_SCCACHE_DIR": f"{bad_dir_link}/"},
+             "must not be a symlink"),
+            ({"CAGENTS_RELEASE_SCCACHE_BIN": str(sccache_bin), "CAGENTS_RELEASE_SCCACHE_DIR": str(open_dir)},
+             "mode 0700"),
+            ({"CAGENTS_RELEASE_SCCACHE_BIN": str(sccache_bin), "CAGENTS_RELEASE_SCCACHE_DIR": str(sccache_dir),
+              "CAGENTS_RELEASE_SCCACHE_SIZE": "2GB"}, "invalid CAGENTS_RELEASE_SCCACHE_SIZE"),
+            ({"CAGENTS_RELEASE_SCCACHE_BIN": str(sccache_bin), "CAGENTS_RELEASE_SCCACHE_DIR": str(sccache_dir),
+              "CAGENTS_RELEASE_SCCACHE_SIZE": "0G"}, "invalid CAGENTS_RELEASE_SCCACHE_SIZE"),
+        ]
+        for extra_env, expected in invalid_cases:
+            with self.subTest(extra_env=extra_env):
+                result = self.invoke(BUILD, command, **extra_env)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(expected, result.stderr)
+                self.assertEqual(self.recorded(), [])
+
+        # Symlink mount destination inside rootfs must also be rejected.
+        (cache / "rootfs/sccache").symlink_to(self.directory)
+        bad_mount = self.invoke(
+            BUILD, command,
+            CAGENTS_RELEASE_SCCACHE_BIN=str(sccache_bin),
+            CAGENTS_RELEASE_SCCACHE_DIR=str(sccache_dir),
+        )
+        self.assertNotEqual(bad_mount.returncode, 0)
+        self.assertIn("unsafe sccache mount point", bad_mount.stderr)
+        self.assertEqual(self.recorded(), [])
+        (cache / "rootfs/sccache").unlink()
+
+        # Valid configuration binds /opt/sccache (read-only) and /sccache and configures UDS.
+        result = self.invoke(
+            BUILD, command,
+            CAGENTS_RELEASE_SCCACHE_BIN=str(sccache_bin),
+            CAGENTS_RELEASE_SCCACHE_DIR=str(sccache_dir),
+            CAGENTS_RELEASE_SCCACHE_SIZE="2500M",
+        )
+        self.assertEqual(result.returncode, 17, result.stderr)
+        (bwrap_args,) = self.recorded()
+        binds = [(bwrap_args[i], bwrap_args[i + 1], bwrap_args[i + 2])
+                 for i, arg in enumerate(bwrap_args) if arg in ("--bind", "--ro-bind")]
+        self.assertIn(("--bind", str(sccache_dir.resolve()), "/sccache"), binds)
+        opt_binds = [b for b in binds if b[2] == "/opt/sccache"]
+        self.assertEqual(len(opt_binds), 1)
+        self.assertEqual(opt_binds[0][0], "--ro-bind")
+        forwarded = {bwrap_args[i + 1]: bwrap_args[i + 2]
+                     for i, arg in enumerate(bwrap_args) if arg == "--setenv"}
+        self.assertEqual(forwarded["RUSTC_WRAPPER"], "/opt/sccache/sccache")
+        self.assertEqual(forwarded["SCCACHE_DIR"], "/sccache")
+        self.assertEqual(forwarded["SCCACHE_CACHE_SIZE"], "2500M")
+        self.assertEqual(forwarded["SCCACHE_IDLE_TIMEOUT"], "0")
+        self.assertEqual(forwarded["SCCACHE_SERVER_UDS"], "/tmp/sccache.sock")
 
     def test_preparation_respects_existing_cache_lock_before_fetching(self):
         cache = self.directory / "locked-cache"

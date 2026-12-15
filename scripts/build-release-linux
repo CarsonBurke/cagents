@@ -208,6 +208,43 @@ for directory in cargo target source source.git; do
     [[ ! -L $CACHE/$directory ]] || fail "cache $directory must not be a symlink"
     mkdir -p -- "$CACHE/$directory"
 done
+sccache_environment=()
+if [[ -n ${CAGENTS_RELEASE_SCCACHE_DIR:-} || -n ${CAGENTS_RELEASE_SCCACHE_BIN:-} ]]; then
+    [[ -n ${CAGENTS_RELEASE_SCCACHE_DIR:-} && -n ${CAGENTS_RELEASE_SCCACHE_BIN:-} ]] \
+        || fail 'set both CAGENTS_RELEASE_SCCACHE_DIR and CAGENTS_RELEASE_SCCACHE_BIN to enable sccache'
+    [[ ! -L $CAGENTS_RELEASE_SCCACHE_BIN && -f $CAGENTS_RELEASE_SCCACHE_BIN && -x $CAGENTS_RELEASE_SCCACHE_BIN ]] \
+        || fail "invalid CAGENTS_RELEASE_SCCACHE_BIN: $CAGENTS_RELEASE_SCCACHE_BIN"
+    sccache_dir_arg=$CAGENTS_RELEASE_SCCACHE_DIR
+    while [[ $sccache_dir_arg == */ && $sccache_dir_arg != / ]]; do
+        sccache_dir_arg=${sccache_dir_arg%/}
+    done
+    [[ -n $sccache_dir_arg && ! -L $sccache_dir_arg ]] \
+        || fail "CAGENTS_RELEASE_SCCACHE_DIR must not be a symlink: $CAGENTS_RELEASE_SCCACHE_DIR"
+    sccache_size=${CAGENTS_RELEASE_SCCACHE_SIZE:-2G}
+    [[ $sccache_size =~ ^[1-9][0-9]*[KMG]?$ ]] \
+        || fail "invalid CAGENTS_RELEASE_SCCACHE_SIZE: $sccache_size"
+    [[ ! -L $CACHE/rootfs/sccache && ! -L $CACHE/rootfs/opt && ! -L $CACHE/rootfs/opt/sccache ]] \
+        || fail 'unsafe sccache mount point'
+    mkdir -p -- "$sccache_dir_arg"
+    sccache_dir=$(realpath -- "$sccache_dir_arg")
+    [[ -d $sccache_dir && ! -L $sccache_dir \
+        && $(stat -c %u "$sccache_dir") == "$CALLER_UID" \
+        && $(stat -c %a "$sccache_dir") == 700 ]] \
+        || fail "CAGENTS_RELEASE_SCCACHE_DIR must be owned by the caller with mode 0700: $sccache_dir"
+    mkdir -p -- "$CACHE/rootfs/sccache" "$CACHE/rootfs/opt/sccache"
+    mkdir -p "$WORK/sccache-bin"
+    cp -- "$CAGENTS_RELEASE_SCCACHE_BIN" "$WORK/sccache-bin/sccache"
+    chmod 0755 "$WORK/sccache-bin/sccache"
+    sccache_environment=(
+        --ro-bind "$WORK/sccache-bin" /opt/sccache
+        --bind "$sccache_dir" /sccache
+        --setenv RUSTC_WRAPPER /opt/sccache/sccache
+        --setenv SCCACHE_DIR /sccache
+        --setenv SCCACHE_CACHE_SIZE "$sccache_size"
+        --setenv SCCACHE_IDLE_TIMEOUT 0
+        --setenv SCCACHE_SERVER_UDS /tmp/sccache.sock
+    )
+fi
 timing_environment=()
 if [[ $TIMINGS == true ]]; then
     [[ ! -L $CACHE/timings && ! -L $CACHE/rootfs/timings ]] || fail 'unsafe timing reports directory'
@@ -243,6 +280,7 @@ run_release_phase bwrap --unshare-user --uid "$CALLER_UID" --gid "$CALLER_GID" \
     --setenv CARGO_HOME /cargo --setenv CARGO_TARGET_DIR /target \
     --setenv CARGO_BUILD_JOBS "$JOBS" --setenv CAGENTS_DIST_DIR /dist \
     --setenv CAGENTS_RELEASE_TARGET x86_64-unknown-linux-gnu \
+    "${sccache_environment[@]}" \
     "${timing_environment[@]}" \
     --setenv SOURCE_COMMIT "$SOURCE_COMMIT" --setenv SOURCE_REF "$REF" \
     --setenv SOURCE_DATE_EPOCH "$SOURCE_DATE_EPOCH" \

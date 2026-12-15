@@ -19,6 +19,9 @@ else
 fi
 sudo mkdir -p "$work/tmp"
 sudo chown -R "$(id -u):$(id -g)" "$work"
+if [[ -n ${GITHUB_ENV:-} ]]; then
+    printf 'CAGENTS_WORK_ROOT=%s\n' "$work" >> "$GITHUB_ENV"
+fi
 if [[ ! -e $work.swap ]]; then
     sudo fallocate -l 8G "$work.swap" && sudo chmod 600 "$work.swap" && sudo mkswap -q "$work.swap" && sudo swapon "$work.swap"
 fi
