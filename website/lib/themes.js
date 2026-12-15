@@ -181,30 +181,25 @@ export function iconSprite(names) {
 
 const style = (colours) => Object.entries(colours).map(([name, value]) => `--t-${name}:${value}`).join(";");
 
-// The stack of windows, its caption and its swatches. The page supplies the
-// section heading, which sits inside the pinned area so it stays in view.
+// Every theme's window at once, three to a row, each named beside a strip
+// of its palette. The page supplies the section heading. As the page
+// scrolls, styles.css slides the rows past one another; without motion they
+// are a still grid.
 export function renderThemeShowcase(head, list = themes()) {
   const window = windowHtml(SHOWCASE);
-  const cards = list.map((theme, index) => `
-            <li class="theme-card${theme.light ? " is-light" : ""}" data-theme="${theme.key}"${index === 0 ? " data-active" : ""}>
-              <div class="theme-frame" role="img" aria-label="cagents in the ${escapeHtml(theme.name)} theme" style="${style(theme.colours)}">${window}</div>
-              <p class="theme-card-name">${escapeHtml(theme.name)}</p>
+  const cards = list.map((theme) => `
+            <li class="theme-card${theme.light ? " is-light" : ""}" data-theme="${theme.key}" style="${style(theme.colours)}">
+              <div class="theme-frame" role="img" aria-label="cagents in the ${escapeHtml(theme.name)} theme">${window}</div>
+              <p class="theme-card-name" aria-hidden="true"><span class="theme-palette"></span>${escapeHtml(theme.name)}</p>
             </li>`).join("");
-  const picks = list.map((theme, index) => `
-                <button type="button" data-index="${index}" style="--swatch:${theme.colours.bg};--dot:${theme.colours.accent}" aria-label="${escapeHtml(theme.name)}" title="${escapeHtml(theme.name)}" aria-pressed="${index === 0}" tabindex="${index === 0 ? 0 : -1}"><span></span></button>`).join("");
   return `
-        <div class="theme-showcase" style="--count:${list.length}">
-          <div class="theme-pin">
+        <div class="theme-showcase">
 ${head}
-            <ol class="theme-track">${cards}
+          <div class="theme-stage" role="group" aria-label="Themes">
+            <ol class="theme-wall">${cards}
             </ol>
-            <div class="theme-caption">
-              <p class="theme-name" aria-hidden="true">${escapeHtml(list[0].name)}</p>
-              <div class="theme-picks" role="group" aria-label="Themes">${picks}
-              </div>
-              <p class="visually-hidden" aria-live="polite"></p>
-            </div>
           </div>
+          <p class="theme-hint" aria-hidden="true">Scroll sideways for all nine themes</p>
         </div>`;
 }
 

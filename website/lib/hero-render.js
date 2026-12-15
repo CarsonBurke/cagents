@@ -22,14 +22,18 @@ export const HERO_VIEWPORT = { width: 1440, height: 1000 };
 export const HERO_SCALE = 1.6;
 
 // The rules of a stylesheet that can change how the window looks: the
-// window's own (.a-*), its frame's and the hero stage's, inside whichever
-// conditional block holds them, with the page's fonts, the window's
+// window's own (.a-*), its frame's and the hero stage's, but not those only
+// the theme showcase's windows match, inside whichever conditional block
+// holds them, with the page's fonts, the window's
 // animations, and the page's custom properties the window reads. Editing
 // the rest of the site's styles leaves the renders current. The page's
 // element defaults, such as its button and pre rules, can reach the window
 // too; the window resets what it draws differently, so a change there is
 // rare enough to leave to whoever makes it.
 const WINDOW_SELECTOR = /\.(?:a-[\w-]+|theme-frame|hero-(?:stage|app|frame))\b/;
+// A selector that names the theme showcase's own wrappers matches only its
+// windows, never the hero's.
+const SHOWCASE_SELECTOR = /\.theme-(?:showcase|stage|wall|card)\b/;
 const WINDOW_AT_RULE = /^@(?:font-face|keyframes a-)/;
 const ROOT = /^:root$/;
 
@@ -61,7 +65,11 @@ function blocks(css) {
   return found;
 }
 
-const matches = (prelude, pattern) => prelude.split(",").some((selector) => pattern.test(selector.trim()));
+// A selector list's selectors, split at its own commas rather than those
+// inside :is() and the like.
+const selectors = (prelude) => prelude.split(/,(?![^(]*\))/).map((selector) => selector.trim());
+const matches = (prelude, pattern) => selectors(prelude).some((selector) => pattern.test(selector));
+const reachesHero = (prelude) => selectors(prelude).some((selector) => WINDOW_SELECTOR.test(selector) && !SHOWCASE_SELECTOR.test(selector));
 
 // The rules whose prelude `wanted` accepts, kept inside the conditional
 // at-rules (@media, @supports, @container, @layer and the like) that hold
@@ -79,7 +87,7 @@ function select(css, wanted) {
 const variables = (text) => new Set([...text.matchAll(/var\((--[\w-]+)/g)].map(([, name]) => name));
 
 export function windowRules(css) {
-  const rules = select(css, (prelude) => WINDOW_AT_RULE.test(prelude) || matches(prelude, WINDOW_SELECTOR));
+  const rules = select(css, (prelude) => WINDOW_AT_RULE.test(prelude) || reachesHero(prelude));
   // Of the page's own custom properties, those the window reads, and those
   // they read in turn.
   const roots = select(css, (prelude) => matches(prelude, ROOT));

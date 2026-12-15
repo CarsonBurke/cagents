@@ -2418,9 +2418,8 @@ main:has(> .closing:last-child) + .footer {
 
 /*
  * Theme showcase. Each card is the same cagents window in HTML, coloured by
- * its theme's --t-* properties (see lib/themes.js). On wide screens the
- * section pins while the page scrolls the cards past as a stack; elsewhere
- * they're a row you swipe, with the same swatches.
+ * its theme's --t-* properties (see lib/themes.js), three to a row. Where
+ * motion is welcome the rows slide past one another as the page scrolls.
  */
 .app-icon-sprite {
   position: absolute;
@@ -2722,10 +2721,6 @@ main:has(> .closing:last-child) + .footer {
   to {
     transform: rotate(1turn);
   }
-}
-
-.theme-showcase.is-visible .theme-card[data-active] :is(.a-spin, .a-cursor) {
-  animation-play-state: running;
 }
 
 /* An allowance gauge: the share left, as an arc. */
@@ -3428,207 +3423,283 @@ main:has(> .closing:last-child) + .footer {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .theme-showcase.is-visible .theme-card[data-active] :is(.a-spin, .a-cursor),
   .hero-frame.is-visible :is(.a-spin, .a-cursor) {
     animation-play-state: paused;
   }
 }
 
-/* The row: windows side by side, swiped or moved with the swatches. */
-.theme-track {
+/* The stage holds the wall: every theme's window, three to a row, still and
+   inside the column unless motion is welcome (below). Off screen it isn't
+   laid out or painted at all; its estimated height holds its place, and its
+   padding the windows' light, which it would otherwise clip. */
+.theme-stage {
+  --gap-x: clamp(1rem, 1.8vw, 1.75rem);
+  --gap-y: clamp(1.75rem, 3vw, 2.5rem);
+  --card: calc((min(1240px, 100vw - 2 * var(--gutter)) - 2 * var(--gap-x)) / 3);
+  --card-height: calc(var(--card) * 5 / 8);
+  margin-inline: -2rem;
+  padding: 0.5rem 2rem 2.5rem;
+  content-visibility: auto;
+  --rows: 3;
+  contain-intrinsic-block-size: auto calc(var(--rows) * (var(--card-height) + 2.25rem) + (var(--rows) - 1) * var(--gap-y));
+}
+
+.theme-wall {
   display: grid;
-  grid-auto-columns: min(86%, 1040px);
-  grid-auto-flow: column;
-  gap: 1.25rem;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: var(--gap-y) var(--gap-x);
   margin: 0;
-  padding: 0.5rem 0 1.5rem;
-  overflow-x: auto;
-  scroll-snap-type: x mandatory;
-  scrollbar-width: thin;
+  padding: 0;
 }
 
 .theme-card {
+  position: relative;
+  isolation: isolate;
+  min-width: 0;
   list-style: none;
-  scroll-snap-align: center;
+}
+
+/* Each window casts its accent, so the rows light the page in their colours. */
+.theme-card::before {
+  position: absolute;
+  inset: 20% -8% -14%;
+  z-index: -1;
+  background: radial-gradient(50% 50%, color-mix(in srgb, var(--t-accent) 55%, transparent), transparent);
+  content: "";
+  opacity: 0.6;
+  pointer-events: none;
 }
 
 .theme-card-name {
+  display: flex;
+  gap: 0.65rem;
+  align-items: center;
+  justify-content: center;
   margin: 0.9rem 0 0;
-  color: var(--muted);
+  font-size: 0.95rem;
   font-weight: 600;
-  text-align: center;
+  line-height: 1.3;
 }
 
-/* The swatches need main.js; without it the row and its names suffice. */
-.theme-caption {
-  display: none;
-}
-
-:root.js .theme-caption {
-  display: grid;
-  justify-items: center;
-  gap: 0.9rem;
-}
-
-:root.js .theme-showcase:not(.is-pinned) .theme-name {
-  display: none;
+/* The theme's palette: its background, text, accent, success, warning and
+   destructive colours. */
+.theme-palette {
+  flex: none;
+  width: 3.6rem;
+  height: 0.7rem;
+  border-radius: 999px;
+  background: linear-gradient(90deg,
+    var(--t-bg) 0 20%, var(--t-fg) 0 36%, var(--t-accent) 0 52%,
+    var(--t-success) 0 68%, var(--t-warning) 0 84%, var(--t-danger) 0);
+  box-shadow: 0 0 0 1px var(--line-strong);
 }
 
 /* At phone width a whole window is unreadable: show its sidebar and chat. */
 @media (max-width: 640px) {
-  .theme-showcase:not(.is-pinned) .theme-frame {
+  .theme-stage {
+    --card: 64vw;
+    --card-height: calc(var(--card) * 5 / 4);
+  }
+
+  .theme-card .theme-frame {
     aspect-ratio: 4 / 5;
   }
 
-  .theme-showcase:not(.is-pinned) .a-window {
+  .theme-card .a-window {
     transform: scale(calc(var(--scale, 0.3) * 2));
     transform: scale(calc(100cqw / 680px));
   }
+
+  .theme-card-name {
+    gap: 0.5rem;
+    font-size: 0.85rem;
+  }
+
+  .theme-palette {
+    width: 2.6rem;
+  }
 }
 
-/* Pinned: the section holds the screen while scrolling moves through the
-   stack, the active window in front and its neighbours turned away. */
-@property --glow-color {
-  syntax: "<color>";
-  inherits: false;
-  initial-value: transparent;
-}
-
-@property --glow-bg {
-  syntax: "<color>";
-  inherits: false;
-  initial-value: transparent;
-}
-
-.theme-showcase.is-pinned {
-  height: calc(var(--count) * 40vh + 60vh);
-  margin-inline: calc(50% - 50vw);
-}
-
-/* The stack bleeds to the window's edges without scrolling the page sideways. */
-main:has(.is-pinned) {
-  overflow-x: clip;
-}
-
-.is-pinned .theme-pin {
-  position: sticky;
-  top: 0;
-  display: grid;
-  grid-template-rows: auto 1fr auto;
-  height: 100vh;
-  gap: 1.5rem;
-  padding: 5.5rem 0 1.75rem;
-  overflow: hidden;
-  perspective: 2200px;
-  transition: --glow-color 0.6s, --glow-bg 0.6s;
-}
-
-.is-pinned .theme-pin::before {
-  position: absolute;
-  inset: 0;
-  z-index: -1;
-  background:
-    radial-gradient(42% 38% at 50% 52%, color-mix(in srgb, var(--glow-color) 30%, transparent), transparent 72%),
-    radial-gradient(70% 60% at 50% 55%, color-mix(in srgb, var(--glow-bg) 45%, transparent), transparent 75%);
-  content: "";
-}
-
-/* The heading stays above the stack, compact. */
-.is-pinned .section-head {
-  justify-items: center;
-  max-width: 44rem;
-  margin: 0 auto;
-  padding: 0 var(--gutter);
-  text-align: center;
-}
-
-.is-pinned .section-head {
-  gap: 0.4rem;
-}
-
-.is-pinned .section-head h2 {
-  font-size: clamp(1.6rem, 2.6vw, 2.1rem);
-}
-
-.is-pinned .section-head .lede {
-  max-width: 40rem;
-  font-size: 1rem;
-}
-
-.is-pinned .theme-track {
-  position: relative;
-  display: block;
-  padding: 0;
-  overflow: visible;
-  transform-style: preserve-3d;
-}
-
-.is-pinned .theme-card {
-  position: absolute;
-  top: 50%;
-  left: 50%;
-  width: min(66vw, 1100px, calc((100vh - 23rem) * 1.6));
-  translate: -50% -50%;
-}
-
-/* Turned-away windows darken through an overlay, cheaper than a filter. */
-.is-pinned .theme-frame::after {
-  position: absolute;
-  inset: 0;
-  background: #000;
-  opacity: var(--shade, 0);
-  content: "";
-  pointer-events: none;
-}
-
-.is-pinned .theme-card-name {
+/* Says the still phone row scrolls, beside the next window peeking in. */
+.theme-hint {
   display: none;
+  margin: 0.25rem 0 0;
+  color: var(--muted);
+  font-size: 0.875rem;
 }
 
-.theme-name {
-  margin: 0;
-  font-size: clamp(1.25rem, 2.2vw, 1.6rem);
-  font-weight: 700;
-  letter-spacing: -0.01em;
+/* Still, a phone's wall is one row that swipes sideways. */
+@media (max-width: 640px) and (prefers-reduced-motion: reduce) {
+  .theme-stage {
+    --rows: 1;
+    margin-inline: calc(-1 * var(--gutter));
+    padding-inline: 0;
+    padding-bottom: 1rem;
+    overflow-x: auto;
+    scroll-padding-inline: var(--gutter);
+    scroll-snap-type: x mandatory;
+    scrollbar-width: none;
+  }
+
+  .theme-stage:focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: -2px;
+  }
+
+  .theme-wall {
+    grid-auto-columns: var(--card);
+    grid-auto-flow: column;
+    grid-template-columns: none;
+    width: max-content;
+    padding: 0 var(--gutter);
+  }
+
+  .theme-card {
+    scroll-snap-align: start;
+  }
+
+  .theme-hint {
+    display: block;
+  }
 }
 
-.theme-picks {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: center;
-  gap: 0.6rem;
+/*
+ * In motion, the wall spans the page's full width (the main element's, so
+ * a scrollbar doesn't push it off centre) and each row slides sideways as
+ * it crosses the screen, alternate rows the other way and each at its own
+ * pace, rising to face the reader at the middle. The page's own scroll
+ * drives it: nothing holds the page or listens to the wheel. Each card's progress across the screen (view()) runs its
+ * animation, on the compositor; where the browser can't tie an animation to
+ * scrolling, main.js sets the same animation's time from the scroll offset
+ * instead, and the paused default holds each card at its middle.
+ */
+@media (prefers-reduced-motion: no-preference) {
+  /* The page's width, without the scrollbar, for the stage's 100cqw. */
+  main:has(.theme-stage) {
+    container-type: inline-size;
+  }
+
+  /* A row facing the reader fits between the edge fades whole. */
+  .theme-stage {
+    --fade: clamp(1.5rem, 6cqw, 6rem);
+    --card: min(38rem, (100cqw - 2 * var(--fade) - 2 * var(--gap-x)) / 3);
+    position: relative;
+    margin-inline: calc(50% - 50cqw);
+    padding: 1rem 0 3rem;
+    overflow-x: clip;
+  }
+
+  /* The edges fade into the page, so a row slides out of view rather than
+     off a cliff. */
+  .theme-stage::before,
+  .theme-stage::after {
+    position: absolute;
+    inset-block: 0;
+    left: 0;
+    z-index: 1;
+    width: var(--fade);
+    background: linear-gradient(90deg, var(--bg), transparent);
+    content: "";
+    pointer-events: none;
+  }
+
+  .theme-stage::after {
+    right: 0;
+    left: auto;
+    scale: -1 1;
+  }
+
+  .theme-wall {
+    grid-template-columns: repeat(3, var(--card));
+    width: calc(3 * var(--card) + 2 * var(--gap-x));
+    margin-left: calc(50% - 1.5 * var(--card) - var(--gap-x));
+  }
+
+  .theme-card {
+    --drift: 24cqw;
+    animation: theme-drift 1s linear -0.5s both paused;
+    view-timeline: --theme-card;
+  }
+
+  .theme-card::before {
+    animation: theme-glow 1s linear -0.5s both paused;
+  }
+
+  .theme-card:nth-child(n + 4) {
+    --drift: -30cqw;
+  }
+
+  .theme-card:nth-child(n + 7) {
+    --drift: 27cqw;
+  }
+
+  @supports (animation-timeline: view()) {
+    .theme-card,
+    .theme-card::before {
+      animation-duration: auto;
+      animation-delay: 0s;
+      animation-play-state: running;
+      animation-timeline: --theme-card;
+    }
+  }
 }
 
-.theme-picks button {
-  display: grid;
-  place-items: center;
-  width: 1.75rem;
-  height: 1.75rem;
-  padding: 0;
-  border: 0;
-  border-radius: 50%;
-  background: var(--swatch);
-  box-shadow: 0 0 0 1px var(--line-strong);
-  cursor: pointer;
-  transition: transform 0.2s, box-shadow 0.2s;
+/* Three phone windows side by side would be too small to read, so they
+   run past the screen's edges and slide far enough that each edge window
+   comes whole into view while its row is fully lit. */
+@media (max-width: 640px) and (prefers-reduced-motion: no-preference) {
+  .theme-stage {
+    --card: 46cqw;
+  }
+
+  .theme-card {
+    --drift: 76cqw;
+  }
+
+  .theme-card:nth-child(n + 4) {
+    --drift: -90cqw;
+  }
+
+  .theme-card:nth-child(n + 7) {
+    --drift: 82cqw;
+  }
 }
 
-.theme-picks button span {
-  width: 0.55rem;
-  height: 0.55rem;
-  border-radius: 50%;
-  background: var(--dot);
+/* Linear along the scroll, so a row's slide keeps the page's pace; the tilt
+   and fade settle over the middle, where the row faces the reader. */
+@keyframes theme-drift {
+  0% {
+    transform: perspective(1000px) translateX(var(--drift)) rotateX(30deg) scale(0.86);
+    opacity: 0.2;
+  }
+
+  25%,
+  75% {
+    opacity: 1;
+  }
+
+  40% {
+    transform: perspective(1000px) translateX(calc(0.2 * var(--drift))) rotateX(0deg) scale(1);
+  }
+
+  60% {
+    transform: perspective(1000px) translateX(calc(-0.2 * var(--drift))) rotateX(0deg) scale(1);
+  }
+
+  100% {
+    transform: perspective(1000px) translateX(calc(-1 * var(--drift))) rotateX(-22deg) scale(0.86);
+    opacity: 0.2;
+  }
 }
 
-.theme-picks button:hover {
-  transform: scale(1.12);
-}
+/* A row's light is brightest as it passes the middle of the screen. */
+@keyframes theme-glow {
+  0%,
+  100% {
+    opacity: 0.15;
+  }
 
-.theme-picks button[aria-pressed="true"] {
-  box-shadow: 0 0 0 2px var(--bg), 0 0 0 4px var(--text);
-}
-
-.theme-picks button:focus-visible {
-  outline: 2px solid var(--focus);
-  outline-offset: 5px;
+  50% {
+    opacity: 1;
+  }
 }

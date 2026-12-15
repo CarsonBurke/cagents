@@ -188,7 +188,7 @@ test("the README's picture is the hero window, rendered from the hero as it is n
   assert.equal(digest, heroDigest(root), "the hero renders are out of date: run npm run hero-renders, then npm run og-images");
 });
 
-test("the hero renders' digest takes the styles that can reach the window, not the rest of the page's", () => {
+test("the hero renders' digest takes the styles that can reach the window, not the rest of the page's or the showcase's", () => {
   const css = `@charset "utf-8";
     /* page */ .nav { color: red; }
     @font-face { font-family: x; src: url(x.woff2); }
@@ -200,6 +200,9 @@ test("the hero renders' digest takes the styles that can reach the window, not t
     @supports (container-type: inline-size) { @container (min-width: 1px) { .a-tab { gap: 2px; } } }
     @media (hover: none) { .nav { gap: 1px; } }
     .hero-copy { margin: 0; }
+    /* only the showcase's windows */ .theme-card .a-window { scale: 2; }
+    .theme-card .theme-frame, .theme-frame:hover { outline: 0; }
+    .theme-card :is(.a-spin, .a-cursor) { animation: none; }
     @keyframes a-spin { to { transform: rotate(1turn); } }
     @keyframes fade { to { opacity: 0; } }`;
   assert.deepEqual(windowRules(css).map((rule) => rule.replace(/\s+/g, " ")), [
@@ -209,6 +212,7 @@ test("the hero renders' digest takes the styles that can reach the window, not t
     ".a-window{font-family: var(--sans);}",
     "@media (max-width: 640px){.hero-frame{aspect-ratio: 4 / 5;}}",
     "@supports (container-type: inline-size){@container (min-width: 1px){.a-tab{gap: 2px;}}}",
+    ".theme-card .theme-frame, .theme-frame:hover{outline: 0;}",
     "@keyframes a-spin{to { transform: rotate(1turn); }}",
   ]);
   assert.throws(() => windowRules(".a-x { content: \"}\" } .a-y {}"), /unmatched/);

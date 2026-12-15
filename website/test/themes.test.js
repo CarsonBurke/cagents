@@ -24,13 +24,14 @@ test("the showcase offers exactly the app's themes, in the settings' order", () 
   assert.deepEqual(themes().map(({ key }) => key).slice(0, 2), ["dark", "light"]);
 });
 
-test("each window is described once and its swatch names the same theme", () => {
+test("each window is described once, named once on screen, and offers nothing to tab to", () => {
   const html = renderThemeShowcase("<header></header>");
   const described = [...html.matchAll(/role="img" aria-label="cagents in the ([^"]+) theme"/g)].map(([, name]) => name);
-  const swatches = [...html.matchAll(/<button type="button"[^>]*aria-label="([^"]+)"/g)].map(([, name]) => name);
-  assert.equal(described.length, 9);
-  assert.deepEqual(swatches, described);
-  assert.equal([...html.matchAll(/tabindex="0"/g)].length, 1, "the swatches are one tab stop");
+  const shown = [...html.matchAll(/<p class="theme-card-name" aria-hidden="true">(?:<[^>]*>)*([^<]+)<\/p>/g)].map(([, name]) => name);
+  assert.deepEqual(described, themes().map(({ name }) => name));
+  assert.deepEqual(shown, described);
+  // The showcase is pictures the page's scroll moves: no controls, no live region.
+  assert.doesNotMatch(html, /<button|tabindex|aria-live/);
   // The hero carries the sprite both windows draw from.
   const sprite = renderHeroWindow();
   for (const [, icon] of `${html}${sprite}`.matchAll(/<use href="#app-icon-([\w-]+)"/g)) assert.match(sprite, new RegExp(`<symbol id="app-icon-${icon}"`));
