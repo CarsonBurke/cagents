@@ -628,10 +628,11 @@ $(app_settings)"'
 
 # The caller's settings native-evidence passes to the app, such as
 # WGPU_BACKEND=gl for the OpenGL fallback, or CAGENTS_BROWSER_FRAMES=software
-# for the CEF browser's software frames.
+# for the CEF browser's software frames, or CAGENTS_BROWSER_SANDBOX=off for
+# its pages outside Chromium's sandbox.
 app_settings() {
     local name
-    for name in WGPU_BACKEND CAGENTS_BROWSER_FRAMES CAGENTS_BROWSER_FRAME_STATS; do
+    for name in WGPU_BACKEND CAGENTS_BROWSER_FRAMES CAGENTS_BROWSER_FRAME_STATS CAGENTS_BROWSER_SANDBOX; do
         [ -z "${!name+x}" ] || printf 'export %s=%q\n' "$name" "${!name}"
     done
 }
@@ -966,7 +967,8 @@ cmd_pair() {
         fi
         printf 'running %s on %s\n' "$side" "$host"
         status=0
-        on_host --long "$locked_prelude"'
+        on_host --long "$locked_prelude
+$(app_settings)"'
             side=$1 expected=$2 body=$3 keep=$4 route=$5
             shift 5
             verify_build_revision "$side" "$expected"
@@ -1076,7 +1078,7 @@ cmd_pair_job() {
         esac
         previous=$argument
     done
-    key=$({ printf '%s\0' "$PWD" "$@" "${identity[@]}"; [ ! -f "$steps" ] || cat -- "$steps"; } |
+    key=$({ printf '%s\0' "$PWD" "$(app_settings)" "$@" "${identity[@]}"; [ ! -f "$steps" ] || cat -- "$steps"; } |
         sha256sum | cut -d' ' -f1)
     if job_process >/dev/null; then
         [ "$(cat -- "$job/key" 2>/dev/null)" = "$key" ] ||
