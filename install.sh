@@ -1477,7 +1477,7 @@ validate_version_members() {
         if (substr(path, 1, length(top "/bin/browser/")) != top "/bin/browser/") return 0
         rest = substr(path, length(top "/bin/browser/") + 1)
         return rest == "" || rest == "locales/" ||
-            rest ~ /^[A-Za-z0-9][A-Za-z0-9._-]*$/ ||
+            (rest != "locales" && rest ~ /^[A-Za-z0-9][A-Za-z0-9._-]*$/) ||
             rest ~ /^locales\/[A-Za-z0-9][A-Za-z0-9._-]*$/
     }
     function allowed(path) {
@@ -1539,24 +1539,26 @@ validate_version_members() {
     $0 == top "/share/icons/hicolor/scalable/apps/io.github.cagents.ceditor.svg" { editor_icon = 1 }
     # Releases from before the CEF host, and the browserless archive, have no
     # browser/ directory; one that has it carries the host, what Chromium
-    # cannot start without, and the licenses of what libcef contains.
+    # cannot start without, and the licenses of what libcef contains. A kept
+    # tree is held only to what every CEF version names alike, so a newer
+    # installer still recognizes, and prunes, one from another CEF version.
     browser($0) { browser_tree = 1 }
     $0 == top "/share/doc/cagents/CEF-CREDITS.html" { browser_credits = 1 }
-    $0 == top "/bin/browser/" { browser_found[10] = 1 }
-    $0 == top "/bin/browser/cagents-browser" { browser_found[1] = 1 }
-    $0 == top "/bin/browser/libcef.so" { browser_found[2] = 1 }
-    $0 == top "/bin/browser/icudtl.dat" { browser_found[3] = 1 }
-    $0 == top "/bin/browser/v8_context_snapshot.bin" { browser_found[4] = 1 }
-    $0 == top "/bin/browser/resources.pak" { browser_found[5] = 1 }
-    $0 == top "/bin/browser/chrome_100_percent.pak" { browser_found[6] = 1 }
-    $0 == top "/bin/browser/chrome_200_percent.pak" { browser_found[7] = 1 }
-    $0 == top "/bin/browser/locales/" { browser_found[8] = 1 }
-    $0 == top "/bin/browser/locales/en-US.pak" { browser_found[9] = 1 }
+    $0 == top "/bin/browser/" { browser_found[1] = 1 }
+    $0 == top "/bin/browser/cagents-browser" { browser_found[2] = 1 }
+    $0 == top "/bin/browser/libcef.so" { browser_found[3] = 1 }
+    $0 == top "/bin/browser/locales/" { browser_found[4] = 1 }
+    $0 == top "/bin/browser/icudtl.dat" { browser_found[5] = 1 }
+    $0 == top "/bin/browser/v8_context_snapshot.bin" { browser_found[6] = 1 }
+    $0 == top "/bin/browser/resources.pak" { browser_found[7] = 1 }
+    $0 == top "/bin/browser/chrome_100_percent.pak" { browser_found[8] = 1 }
+    $0 == top "/bin/browser/chrome_200_percent.pak" { browser_found[9] = 1 }
+    $0 == top "/bin/browser/locales/en-US.pak" { browser_found[10] = 1 }
     END {
         for (i = 1; i <= 11; i++) if (!required[i]) exit 1
         if (dictate != notices) exit 1
         if (editor != editor_desktop || editor != editor_icon) exit 1
-        if (browser_tree) for (i = 1; i <= 10; i++) if (!browser_found[i]) exit 1
+        if (browser_tree) for (i = 1; i <= (installed ? 4 : 10); i++) if (!browser_found[i]) exit 1
         if (browser_tree != browser_credits) exit 1
     }
     '

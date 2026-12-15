@@ -669,6 +669,33 @@ fn glibc_requirements_come_from_an_executables_version_needs() {
     assert!(vec![2, 9] < vec![2, 41]);
 }
 
+/// A library in the browser host's runtime counts toward what the device
+/// must run, as the executables beside it do.
+#[test]
+fn glibc_requirements_include_the_browser_runtime() {
+    // Beside this test executable, so a hard link stands in for libcef.
+    let executable = std::env::current_exe().unwrap();
+    let root = tempfile::tempdir_in(executable.parent().unwrap()).unwrap();
+    let browser = root.path().join("bin/browser");
+    fs::create_dir_all(&browser).unwrap();
+    fs::write(root.path().join("bin/cagents"), "#!/bin/sh\n").unwrap();
+    let local = Local {
+        version: "0.2.4".into(),
+        root: root.path().to_owned(),
+    };
+    assert_eq!(local.required_glibc().unwrap(), None);
+    fs::hard_link(&executable, browser.join("libcef.so")).unwrap();
+    let (version, file) = local.required_glibc().unwrap().unwrap();
+    assert_eq!(file, "browser/libcef.so");
+    assert_eq!(
+        Some(version),
+        glibc_versions(&browser.join("libcef.so"))
+            .unwrap()
+            .into_iter()
+            .max()
+    );
+}
+
 #[test]
 fn compatible_preflight_needs_only_the_handshake_even_when_build_info_fails() {
     use crate::{

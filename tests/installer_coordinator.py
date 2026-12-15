@@ -1099,7 +1099,8 @@ os.execv({real_tar!r}, [{real_tar!r}, *args])
         link.type = tarfile.SYMTYPE
         link.linkname = "libcef.so"
         for extra in ((directory,), (tarfile.TarInfo(f"{TOP}/bin/browser/.hidden"),),
-                      (tarfile.TarInfo(f"{TOP}/bin/browser/locales/fr/fr.pak"),), (link,)):
+                      (tarfile.TarInfo(f"{TOP}/bin/browser/locales/fr/fr.pak"),), (link,),
+                      (tarfile.TarInfo(f"{TOP}/bin/browser/locales"),)):
             with self.subTest(member=extra[0].name):
                 self.package(extra_members=extra)
                 self.assert_archive_refused(
@@ -1110,6 +1111,10 @@ os.execv({real_tar!r}, [{real_tar!r}, *args])
         versions = self.prefix / 'versions'
         for name in ('9.9.0', '9.9.1'):
             shutil.copytree(self.payload, versions / name)
+        # A CEF version that names its data otherwise is still a release tree.
+        for member in ('icudtl.dat', 'resources.pak', 'locales/en-US.pak'):
+            (versions / '9.9.0/bin/browser' / member).unlink()
+        self.write(versions / '9.9.0/bin/browser/resources-v2.pak', 'other\n')
         self.write(self.prefix / '.cagents-install-root', 'cagents install root\n')
         (self.prefix / 'current').symlink_to('versions/9.9.1')
         self.assert_installed(self.install(), 'candidate')
