@@ -560,9 +560,7 @@ impl Cagents {
                 self.show_listed_pull_requests(project_id, &loaded.github);
                 self.order_sidebar_projects();
                 self.sync_worktree_operation_rows();
-                let folder_root = (loaded.project.kind == ProjectKind::Folder)
-                    .then_some(loaded.project.repository.as_path());
-                self.seed_loaded_worktree_paths(&loaded.canonical_paths, folder_root);
+                self.seed_loaded_worktree_paths(&loaded.canonical_paths);
                 self.sidebar_model.data_state = SidebarDataState::Ready;
                 let pr_enrichment =
                     if let Some((key, worktrees, recent, head_repositories)) = pr_request {
