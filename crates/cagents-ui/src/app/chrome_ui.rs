@@ -2219,11 +2219,13 @@ mod tests {
             let palette = app.palette_surface().map_or_else(
                 || widget::Space::new().into(),
                 |palette| {
-                    widget::container(palette)
-                        .align_x(Alignment::Center)
-                        .padding(2.0 * design::HEADER_HEIGHT)
-                        .width(Length::Fill)
-                        .into()
+                    crate::interaction::click_away(
+                        widget::container(crate::interaction::opaque(palette))
+                            .align_x(Alignment::Center)
+                            .padding(2.0 * design::HEADER_HEIGHT)
+                            .width(Length::Fill),
+                        Some(Message::Palette(palette_ui::Action::Dismiss)),
+                    )
                 },
             );
             // As the window composes them: the keyboard stays with the

@@ -19816,7 +19816,11 @@ impl Application for Cagents {
         // A press anywhere beyond the palette only closes it, as in VS Code
         // or Zed; drawn as a surface of its own, every press the window
         // sees is beyond it.
-        let click_away = self.palette.is_open() && !self.modal_is_open();
+        // While a dialog is up, presses go on to it, and the palette keeps
+        // its state for when it goes.
+        let click_away = self.palette.is_open().then(|| {
+            (!self.modal_is_open()).then_some(Message::Palette(palette_ui::Action::Dismiss))
+        });
         let switcher = overlay_place
             .or_else(|| self.palette_surface().map(crate::interaction::opaque))
             .or_else(|| self.pane_rename_surface())
@@ -19825,13 +19829,9 @@ impl Application for Cagents {
                     .align_x(Alignment::Center)
                     .padding(2.0 * design::HEADER_HEIGHT)
                     .width(Length::Fill);
-                if click_away {
-                    crate::interaction::click_away(
-                        placed,
-                        Message::Palette(palette_ui::Action::Dismiss),
-                    )
-                } else {
-                    placed.into()
+                match click_away {
+                    Some(dismiss) => crate::interaction::click_away(placed, dismiss),
+                    None => placed.into(),
                 }
             })
             .or_else(|| {

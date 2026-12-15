@@ -1516,21 +1516,32 @@ pub fn layer<'a, Message: 'a>(
 /// closes on a click away, and nothing beneath answers the press or shows a
 /// hover meanwhile. Placed as the front of a layer, such as
 /// [`focus_holding_layer`], the press's release stays with the front too,
-/// so it opens no context menu beneath once the surface has closed. Wrap the surface itself in [`opaque`] so its own presses,
-/// such as on its padding, stay with it rather than reaching the backdrop.
+/// so it opens no context menu beneath once the surface has closed. Wrap
+/// the surface itself in [`opaque`] so its own presses, such as on its
+/// padding, stay with it rather than reaching the backdrop.
+///
+/// With no `dismiss`, as while a dialog beneath has the reader's attention,
+/// presses beyond `content` go on to what they are over; `content` keeps
+/// its state either way.
 pub fn click_away<'a, Message: Clone + 'a>(
     content: impl Into<Element<'a, Message>>,
-    dismiss: Message,
+    dismiss: Option<Message>,
 ) -> Element<'a, Message> {
-    let backdrop = widget::mouse_area(
+    let space = || {
         cosmic::iced::widget::Space::new()
             .width(Length::Fill)
-            .height(Length::Fill),
-    )
-    .on_press(dismiss.clone())
-    .on_right_press(dismiss.clone())
-    .on_middle_press(dismiss);
-    layer(opaque(backdrop), content.into())
+            .height(Length::Fill)
+    };
+    let backdrop = match dismiss {
+        Some(dismiss) => opaque(
+            widget::mouse_area(space())
+                .on_press(dismiss.clone())
+                .on_right_press(dismiss.clone())
+                .on_middle_press(dismiss),
+        ),
+        None => space().into(),
+    };
+    layer(backdrop, content.into())
 }
 
 /// `front` over `base` as [`layer`] does, but while `holds_focus`, as for
@@ -1756,7 +1767,16 @@ impl<Message> Widget<Message, Theme, Renderer> for Layers<'_, Message> {
             shell.capture_event();
             return;
         }
-        let pressed = Held::pressed(event).filter(|_| !shell.is_event_captured());
+        let pressed = Held::pressed(event);
+        // A press says its button was let go of since, wherever that went,
+        // as when an overlay or a covering layer above took the release.
+        if let Some(pressed) = pressed {
+            tree.state
+                .downcast_mut::<FrontPresses>()
+                .0
+                .retain(|held| *held != pressed);
+        }
+        let pressed = pressed.filter(|_| !shell.is_event_captured());
         let mut front_took = false;
         if self.front_exclusive
             && matches!(
@@ -6839,10 +6859,6 @@ mod tests {
         }
     }
 
-    /// A field beneath a front that holds focus can still take the keyboard
-    /// without a press, as a filter its button opened and focused does.
-    /// A press beneath then still reaches a button there, and the next key
-    /// or press gives the keyboard back to the front (#7397).
     /// A press that closed the front, as a right press beyond the command
     /// palette does, ends with the front: its release opens no context menu
     /// beneath, which a menu opens on the release. The front's own presses
@@ -6869,7 +6885,7 @@ mod tests {
                 click_away(
                     widget::mouse_area(cosmic::iced::widget::Space::new().width(40).height(40))
                         .on_release(Seen::FrontRelease),
-                    Seen::Dismiss,
+                    Some(Seen::Dismiss),
                 )
             } else {
                 cosmic::iced::widget::Space::new().into()
@@ -6947,29 +6963,35 @@ mod tests {
             ),
             [Seen::FrontRelease]
         );
-        // A release that never came, as when the pointer left the window, is
-        // not waited for.
-        let _ = send(&mut element, &mut tree, press(mouse::Button::Right), beyond);
-        element = view(false);
-        tree.diff(element.as_widget_mut());
-        let _ = send(
-            &mut element,
-            &mut tree,
-            Event::Mouse(mouse::Event::CursorLeft),
-            beyond,
-        );
-        let _ = send(&mut element, &mut tree, press(mouse::Button::Right), beyond);
-        assert_eq!(
-            send(
-                &mut element,
-                &mut tree,
-                release(mouse::Button::Right),
-                beyond
-            ),
-            [Seen::BaseRelease(mouse::Button::Right)]
-        );
+        // A release that never came, as when the pointer left the window or
+        // something above took it, is not waited for: the next click beneath
+        // is the base's.
+        for lost in [Some(Event::Mouse(mouse::Event::CursorLeft)), None] {
+            element = view(true);
+            tree.diff(element.as_widget_mut());
+            let _ = send(&mut element, &mut tree, press(mouse::Button::Right), beyond);
+            element = view(false);
+            tree.diff(element.as_widget_mut());
+            if let Some(lost) = lost {
+                let _ = send(&mut element, &mut tree, lost, beyond);
+            }
+            let _ = send(&mut element, &mut tree, press(mouse::Button::Right), beyond);
+            assert_eq!(
+                send(
+                    &mut element,
+                    &mut tree,
+                    release(mouse::Button::Right),
+                    beyond
+                ),
+                [Seen::BaseRelease(mouse::Button::Right)]
+            );
+        }
     }
 
+    /// A field beneath a front that holds focus can still take the keyboard
+    /// without a press, as a filter its button opened and focused does.
+    /// A press beneath then still reaches a button there, and the next key
+    /// or press gives the keyboard back to the front (#7397).
     #[test]
     fn a_focus_holding_layer_takes_back_a_keyboard_taken_without_a_press() {
         use cosmic::iced::keyboard::key::Named;

@@ -800,7 +800,12 @@ impl Cagents {
             Action::KeyboardLeft => {
                 // A saved command's argument being typed stays for the
                 // reader's return, as from copying what to type into it.
-                if self.application_has_keyboard() || self.palette.command_run.is_some() {
+                // Nor does a shortcut being recorded end, as when the chord
+                // was one the desktop answers by taking the keyboard.
+                if self.application_has_keyboard()
+                    || self.palette.command_run.is_some()
+                    || self.palette_records_keys()
+                {
                     Task::none()
                 } else {
                     self.update_palette(Action::Dismiss)
@@ -1633,6 +1638,11 @@ impl Cagents {
     /// Matches the results already built against the query.
     fn filter_palette(&mut self) {
         let matches = self.palette_matches(&self.palette.entries);
+        // With nothing to list, the results' scrollable goes, and comes back
+        // at the top.
+        if matches.is_empty() {
+            self.palette.scroll = 0.0;
+        }
         self.palette.matches = matches;
     }
 
@@ -2265,12 +2275,16 @@ impl Cagents {
         // The field and the rows share the list grid: one edge for the
         // field's border and the rows' highlights, with the thumb in the
         // trailing gutter; see `design::list`.
-        let mut column: Vec<Element<'_, Message>> = vec![
+        // The captions go with the field, so the results that follow keep
+        // their place, and their scroll, as a caption comes and goes.
+        let mut head = vec![
             widget::container(input)
                 .padding(design::list::edge_padding(0.0, 0.0))
                 .into(),
         ];
-        column.extend(captions);
+        head.extend(captions);
+        let mut column: Vec<Element<'_, Message>> =
+            vec![widget::column::with_children(head).spacing(space::S).into()];
         if count > 0 {
             column.push(
                 widget::container(crate::interaction::overflow_fade_y(
@@ -3341,9 +3355,13 @@ mod tests {
     }
 
     /// The window's whole view, laid out at 1200 by 900, takes one press of
-    /// the left button at `at`; what the press and its release publish is
+    /// `button` at `at`; what the press and its release publish is
     /// returned, leaving out the hover that moving there reports.
-    fn press_in_window(app: &Cagents, at: iced::Point) -> Vec<Message> {
+    fn press_in_window(
+        app: &Cagents,
+        at: iced::Point,
+        button: iced::mouse::Button,
+    ) -> Vec<Message> {
         use iced::{
             Size,
             advanced::clipboard,
@@ -3371,8 +3389,8 @@ mod tests {
         messages.clear();
         let _ = ui.update(
             &[
-                iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
-                iced::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+                iced::Event::Mouse(mouse::Event::ButtonPressed(button)),
+                iced::Event::Mouse(mouse::Event::ButtonReleased(button)),
             ],
             cursor,
             &mut renderer,
@@ -3385,12 +3403,13 @@ mod tests {
     #[test]
     fn a_press_beyond_the_palette_only_closes_it() {
         let mut app = super::super::tests::context_inspector_test_app(true);
-        let closed = press_in_window(&app, iced::Point::new(600.0, 450.0));
+        let left = iced::mouse::Button::Left;
+        let closed = press_in_window(&app, iced::Point::new(600.0, 450.0), left);
         drop(app.update(Message::Palette(Action::Open)));
         assert!(app.palette.is_open());
         // On its search field, near the window's top, a press is its own.
         let field = iced::Point::new(600.0, 2.0 * design::HEADER_HEIGHT + 20.0);
-        let inside = press_in_window(&app, field);
+        let inside = press_in_window(&app, field, left);
         assert!(
             !inside
                 .iter()
@@ -3404,11 +3423,19 @@ mod tests {
             iced::Point::new(20.0, 450.0),
             iced::Point::new(600.0, 890.0),
         ] {
-            let outside = press_in_window(&app, at);
-            assert!(
-                matches!(outside.as_slice(), [Message::Palette(Action::Dismiss)]),
-                "at {at:?}: {outside:?}, with the palette closed: {closed:?}"
-            );
+            // Whichever button: a right press asks nothing beneath for its
+            // menu, nor does a middle one paste there.
+            for button in [
+                left,
+                iced::mouse::Button::Right,
+                iced::mouse::Button::Middle,
+            ] {
+                let outside = press_in_window(&app, at, button);
+                assert!(
+                    matches!(outside.as_slice(), [Message::Palette(Action::Dismiss)]),
+                    "{button:?} at {at:?}: {outside:?}, with the palette closed: {closed:?}"
+                );
+            }
         }
         let card = app.workspace.focused();
         drop(app.update(Message::Palette(Action::Dismiss)));
@@ -3416,7 +3443,7 @@ mod tests {
         assert_eq!(app.workspace.focused(), card, "the pane in use stays so");
         // Closed, the window answers presses as it did.
         assert!(
-            !press_in_window(&app, iced::Point::new(600.0, 450.0))
+            !press_in_window(&app, iced::Point::new(600.0, 450.0), left)
                 .iter()
                 .any(|message| matches!(message, Message::Palette(_)))
         );
