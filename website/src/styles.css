@@ -3526,7 +3526,7 @@ main:has(> .closing:last-child) + .footer {
 /* Says the still phone row scrolls, beside the next window peeking in. */
 .theme-hint {
   display: none;
-  margin: -1.25rem 0 0;
+  margin: 0.25rem 0 0;
   color: var(--muted);
   font-size: 0.875rem;
 }
@@ -3537,6 +3537,7 @@ main:has(> .closing:last-child) + .footer {
     --rows: 1;
     margin-inline: calc(-1 * var(--gutter));
     padding-inline: 0;
+    padding-bottom: 1rem;
     overflow-x: auto;
     scroll-padding-inline: var(--gutter);
     scroll-snap-type: x mandatory;
@@ -3565,13 +3566,12 @@ main:has(> .closing:last-child) + .footer {
   }
 }
 
-
 /*
  * In motion, the wall spans the page's full width (the main element's, so
- * a scrollbar doesn't push it off centre) and each row slides sideways as it crosses the screen, alternate rows the other way
- * and each at its own pace, rising to face the reader at the middle. The
- * page's own scroll drives it: nothing holds the page or listens to the
- * wheel. Each card's progress across the screen (view()) runs its
+ * a scrollbar doesn't push it off centre) and each row slides sideways as
+ * it crosses the screen, alternate rows the other way and each at its own
+ * pace, rising to face the reader at the middle. The page's own scroll
+ * drives it: nothing holds the page or listens to the wheel. Each card's progress across the screen (view()) runs its
  * animation, on the compositor; where the browser can't tie an animation to
  * scrolling, main.js sets the same animation's time from the scroll offset
  * instead, and the paused default holds each card at its middle.
