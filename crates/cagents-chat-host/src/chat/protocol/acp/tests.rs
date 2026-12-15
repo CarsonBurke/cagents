@@ -127,12 +127,11 @@ fn ready(acp: &mut Acp) -> String {
     acp.session.clone().unwrap()
 }
 
-/// An agent that takes files but not inline images says so in its
-/// capabilities, so the composer can refuse images before Send. An omitted
-/// flag leaves the decision to the adapter at Send.
+/// An agent that takes no inline images is still given an image, by its
+/// path, so no agent's capabilities refuse images, whatever it advertises.
 #[test]
-fn capabilities_report_an_agent_that_refuses_inline_images() {
-    for (advertised, refuses) in [(Some(true), false), (Some(false), true), (None, false)] {
+fn capabilities_never_refuse_images() {
+    for (advertised, refuses) in [(Some(true), false), (Some(false), false), (None, false)] {
         let mut acp = adapter(&[], None);
         let initialize = acp.initialize().unwrap();
         let mut capabilities = agy_initialize();
@@ -3707,14 +3706,18 @@ fn a_replayed_message_keeps_its_attached_file_and_image() {
     replay = acp.replay.take().unwrap();
     let (items, opening_title) = replay.finish();
     assert!(opening_title.is_none(), "the full history fits");
-    assert_eq!(items.len(), 3);
-    assert!(
-        matches!(&items[0].content, ItemContent::Text { text, .. } if text == "Look\nAttached file: /work/a b.txt")
-    );
+    assert_eq!(items.len(), 4);
+    assert!(matches!(&items[0].content, ItemContent::Text { text, .. } if text == "Look"));
     assert!(
         matches!(&items[1].content, ItemContent::Image { path, reference: None, .. } if path == "data:image/png;base64,iVBORw0KGgo=")
     );
-    assert_eq!(items[2].role, Role::Assistant);
+    // The file reads as the file the reader sent, by name, not as prose.
+    assert_eq!(items[2].role, Role::User);
+    assert_eq!(items[2].content.attached_file(), Some("/work/a b.txt"));
+    assert!(
+        matches!(&items[2].content, ItemContent::Image { description, .. } if description == "a b.txt")
+    );
+    assert_eq!(items[3].role, Role::Assistant);
 }
 
 #[test]
@@ -4486,20 +4489,85 @@ fn an_image_is_sent_inline_only_to_an_agent_that_reads_them() {
         assert_eq!(blocks[1]["mimeType"], "image/png");
         assert!(items(&step).iter().any(|item| matches!(&item.content,
             ItemContent::Image { reference: Some(reference), .. } if Some(reference) == attachment.reference.as_ref())));
-        let mut acp = adapter(&[], None);
-        ready(&mut acp);
+        // An agent that doesn't say it reads images is given the image by
+        // its path, which it opens with its own tools.
+        let path = crate::chat::attachment_assets::resolve(&attachment)
+            .unwrap()
+            .path
+            .canonicalize()
+            .unwrap();
         for advertised in [Some(false), None] {
+            let mut acp = adapter(&[], None);
+            ready(&mut acp);
             acp.images = advertised;
-            let refused = acp
+            let step = acp
                 .command(Command::Prompt {
                     text: text.clone(),
                     attachments: vec![attachment.clone()],
                     mode: PromptMode::Send,
                 })
-                .unwrap_err();
-            assert!(refused.contains("does not accept images"), "{refused}");
+                .unwrap();
+            let blocks = only_write(&step)["params"]["prompt"]
+                .as_array()
+                .unwrap()
+                .clone();
+            assert_eq!(blocks.len(), 2, "{blocks:?}");
+            assert_eq!(blocks[0]["text"], text.as_str());
+            assert_eq!(blocks[1]["type"], "resource_link");
+            assert_eq!(
+                prompt::uri_path(blocks[1]["uri"].as_str().unwrap()).as_deref(),
+                path.to_str()
+            );
+            assert!(items(&step).iter().any(|item| matches!(&item.content,
+                ItemContent::Image { reference: Some(reference), .. } if Some(reference) == attachment.reference.as_ref())));
         }
     });
+}
+
+/// A file no agent takes inline, such as a spreadsheet, and an image larger
+/// than the agent takes inline, both go as `resource_link`s to their
+/// absolute paths, and the transcript shows each as the file it is.
+#[test]
+fn any_other_file_or_an_oversized_image_goes_by_its_path() {
+    let directory = tempfile::tempdir().unwrap();
+    let sheet = directory.path().join("10Gmail121226B (2) (1).xlsx");
+    std::fs::write(&sheet, b"PK\x03\x04 not really a workbook").unwrap();
+    let large = directory.path().join("large.png");
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    png.resize(TEST_PROFILE.max_image_bytes as usize + 1, 0);
+    std::fs::write(&large, png).unwrap();
+    let mut acp = adapter(&[], None);
+    ready(&mut acp);
+    acp.images = Some(true);
+    let step = acp
+        .command(Command::Prompt {
+            text: "Summarize these".into(),
+            attachments: vec![
+                crate::chat::Attachment::file(sheet.clone()),
+                crate::chat::Attachment::file(large.clone()),
+            ],
+            mode: PromptMode::Send,
+        })
+        .unwrap();
+    let blocks = only_write(&step)["params"]["prompt"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(blocks.len(), 3, "{blocks:?}");
+    assert_eq!(blocks[0]["text"], "Summarize these");
+    for (block, path) in blocks[1..].iter().zip([&sheet, &large]) {
+        let path = path.canonicalize().unwrap();
+        assert_eq!(block["type"], "resource_link");
+        assert_eq!(
+            prompt::uri_path(block["uri"].as_str().unwrap()).as_deref(),
+            path.to_str()
+        );
+        assert_eq!(block["name"], path.file_name().unwrap().to_str().unwrap());
+    }
+    let shown = items(&step);
+    let sheet = sheet.canonicalize().unwrap();
+    assert!(shown.iter().any(|item| item.content.attached_file() == sheet.to_str()
+        && matches!(&item.content, ItemContent::Image { description, .. } if description == "10Gmail121226B (2) (1).xlsx")));
 }
 
 #[test]

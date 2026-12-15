@@ -20,8 +20,8 @@ use std::{
 mod chunks;
 pub(super) mod saved_outcome;
 
-const MAX_IMAGE: u64 =
-    chat::AttachmentRules::for_provider(crate::agent::Provider::Omp).max_image_bytes;
+/// The largest image OMP is sent inline; a larger one goes by its path.
+const MAX_IMAGE: u64 = 16 * 1024 * 1024;
 /// The same bound the Codex adapter puts on the items it keeps live, so the two
 /// adapters retain a comparable amount of a session's tool history.
 const MAX_CALLS: usize = 128;
@@ -1715,7 +1715,7 @@ impl Omp {
             }];
         }
         if let Some(content) = message["content"].as_str() {
-            return vec![Item {
+            let mut items = vec![Item {
                 id: format!("{key}:0"),
                 role,
                 content: ItemContent::Text {
@@ -1726,6 +1726,10 @@ impl Omp {
                 started_at: None,
                 at: None,
             }];
+            if role == Role::User {
+                attached_files(&mut items);
+            }
+            return items;
         }
         let blocks = message["content"]
             .as_array()
@@ -1754,7 +1758,7 @@ impl Omp {
         } else {
             None
         };
-        blocks
+        let mut items = blocks
             .iter()
             .enumerate()
             .filter_map(|(index, block)| {
@@ -1825,7 +1829,11 @@ impl Omp {
                     at: None,
                 })
             })
-            .collect()
+            .collect::<Vec<_>>();
+        if role == Role::User {
+            attached_files(&mut items);
+        }
+        items
     }
     /// The item a tool call produces while it is still running.
     ///
@@ -2265,13 +2273,27 @@ impl Adapter for Omp {
                             owned.path.canonicalize().map_err(|e|format!("Cannot attach {}: {e}",owned.path.display()))?
                         }
                     };
-                    if let Some(mime)=mime {
-                        let mut bytes=Vec::new(); File::open(&path).map_err(|e|e.to_string())?.take(MAX_IMAGE+1).read_to_end(&mut bytes).map_err(|e|e.to_string())?;
-                        if bytes.len() as u64>MAX_IMAGE {return Err("Image exceeds the 16 MiB attachment limit.".into());}
-                        listed.push((attachment.reference.as_ref(), path));
-                        images.push(json!({"type":"image","mimeType":mime,"data":STANDARD.encode(bytes)}));
-                    } else {
-                        message.push_str("\nAttached file (read this exact path): "); message.push_str(&serde_json::to_string(&path.to_string_lossy()).map_err(|e|e.to_string())?);
+                    // An image within OMP's inline limit goes as pixels; any
+                    // other file, or a larger image, goes by its path, unread.
+                    let mut inline=None;
+                    if mime.is_some() {
+                        let file=File::open(&path).map_err(|e|e.to_string())?;
+                        if file.metadata().map_err(|e|e.to_string())?.len()<=MAX_IMAGE {
+                            let mut bytes=Vec::new();
+                            file.take(MAX_IMAGE+1).read_to_end(&mut bytes).map_err(|e|e.to_string())?;
+                            // Only an image whose header reads goes as pixels.
+                            inline=(bytes.len() as u64<=MAX_IMAGE).then(||super::file_references::image_type(&bytes,u32::MAX)).flatten().map(|mime|(mime,bytes));
+                        }
+                    }
+                    match inline {
+                        Some((mime,bytes)) => {
+                            listed.push((attachment.reference.as_ref(), path));
+                            images.push(json!({"type":"image","mimeType":mime,"data":STANDARD.encode(bytes)}));
+                        }
+                        _ => {
+                            message.push('\n');
+                            message.push_str(&super::file_references::caption(&path)?);
+                        }
                     }
                 }
                 if listed.iter().any(|(reference, _)| reference.is_some()) {
@@ -4404,6 +4426,41 @@ fn answer_value(answers: &[Answer]) -> String {
         .unwrap_or_default()
 }
 
+/// A reader's message names each file it went by path with on lines of its
+/// own at its end (see `file_references`); the transcript shows those as the
+/// files, after what the reader wrote.
+fn attached_files(items: &mut Vec<Item>) {
+    let Some(position) = items.iter().position(|item| {
+        matches!(
+            item.content,
+            ItemContent::Text {
+                thinking: false,
+                ..
+            }
+        )
+    }) else {
+        return;
+    };
+    let ItemContent::Text { text, .. } = &mut items[position].content else {
+        return;
+    };
+    let (rest, paths) = super::file_references::split_trailing(text);
+    if paths.is_empty() {
+        return;
+    }
+    let kept = rest.len();
+    text.truncate(kept);
+    let id = items[position].id.clone();
+    let files = paths.into_iter().enumerate().map(|(number, path)| {
+        super::file_references::item(format!("{id}:file:{number}"), path, None)
+    });
+    if kept == 0 {
+        items.splice(position..=position, files);
+    } else {
+        items.splice(position + 1..position + 1, files);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4584,6 +4641,71 @@ mod tests {
                     .count(),
                 129
             );
+        });
+    }
+
+    /// OMP is sent an image within its limit inline; any other file, such
+    /// as a spreadsheet, and a larger image go by their paths. The history
+    /// reads back as the reader's words, the image and the files.
+    #[test]
+    fn any_file_or_an_oversized_image_goes_by_its_path_and_replays_as_the_file() {
+        crate::chat::attachment_assets::with_test_image(|image| {
+            let directory = tempfile::tempdir().unwrap();
+            let sheet = directory.path().join("10Gmail121226B (2) (1).xlsx");
+            std::fs::write(&sheet, b"PK\x03\x04\x14\x00\x06\x00").unwrap();
+            let large = directory.path().join("large.png");
+            std::fs::write(&large, b"\x89PNG\r\n\x1a\n").unwrap();
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&large)
+                .unwrap()
+                .set_len(MAX_IMAGE + 1)
+                .unwrap();
+            let reference = image.reference.clone().unwrap();
+            let text = format!("Total these and look at {}", reference.token());
+            let mut adapter = Omp {
+                ready: true,
+                ..Default::default()
+            };
+            let sent = adapter
+                .command(Command::Prompt {
+                    text: text.clone(),
+                    attachments: vec![
+                        chat::Attachment::file(sheet.clone()),
+                        image.clone(),
+                        chat::Attachment::file(large.clone()),
+                    ],
+                    mode: PromptMode::Send,
+                })
+                .unwrap();
+            let request = &sent.writes[0];
+            let images = request["images"].as_array().unwrap();
+            assert_eq!(images.len(), 1, "only the small image goes inline");
+            let message = request["message"].as_str().unwrap();
+            for path in [&sheet, &large] {
+                let caption =
+                    super::super::file_references::caption(&path.canonicalize().unwrap()).unwrap();
+                assert!(message.contains(&caption), "{message}");
+            }
+
+            let mut content = vec![json!({"type":"text","text":message})];
+            content.extend(images.iter().cloned());
+            let history = json!({"role":"user","id":"omp-files","content":content});
+            let restored = adapter.message_items(&history, "user");
+            assert!(
+                matches!(&restored[0].content, ItemContent::Text { text: shown, .. } if shown == &text),
+                "{restored:?}"
+            );
+            let files = restored
+                .iter()
+                .filter_map(|item| item.content.attached_file())
+                .collect::<Vec<_>>();
+            let sheet = sheet.canonicalize().unwrap();
+            assert_eq!(files, [sheet.to_str().unwrap()]);
+            assert!(restored.iter().any(|item| matches!(&item.content,
+                ItemContent::Image { path, reference: None, .. } if std::path::Path::new(path) == large.canonicalize().unwrap())));
+            assert!(restored.iter().any(|item| matches!(&item.content,
+                ItemContent::Image { reference: Some(restored), .. } if restored == &reference)));
         });
     }
 

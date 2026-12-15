@@ -207,6 +207,7 @@ fn candidate(
         "user request",
         "unlabeled image:",
         "attached file:",
+        "attached file (read this exact path):",
     ]
     .iter()
     .any(|prefix| lower.starts_with(prefix))
@@ -978,6 +979,12 @@ Review irrelevant expanded context";
             Some("Compare with the reference")
         );
         let bookkeeping = "Image inputs (in order):\nUnlabeled image: /work/screenshot.png\nAttached file: /work/error log.txt";
+        let path_caption = "Attached file (read this exact path): \"/work/q3 budget.xlsx\"";
+        assert_eq!(channel_title_from_prompt(path_caption), None);
+        assert_eq!(
+            channel_title_from_prompt(&format!("Total the budget\n{path_caption}")).as_deref(),
+            Some("Total the budget")
+        );
         assert_eq!(channel_title_from_prompt(bookkeeping), None);
         assert_eq!(
             channel_title_from_prompt(&format!("Compare the screenshots\n{bookkeeping}"))

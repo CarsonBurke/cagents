@@ -13544,6 +13544,13 @@ fn background_tasks_past_the_bound_evict_the_oldest() {
     );
 }
 
+fn inline(route: Route) -> Value {
+    match route {
+        Route::Inline(block) => block,
+        Route::Path => panic!("expected an inline block"),
+    }
+}
+
 #[test]
 fn attachment_paths_are_exact_and_relative_to_the_provider_cwd() {
     let directory = tempfile::tempdir().unwrap();
@@ -13554,48 +13561,228 @@ fn attachment_paths_are_exact_and_relative_to_the_provider_cwd() {
         "wrong root",
     )
     .unwrap();
-    std::fs::write(
-        provider_cwd.join("tree-real-expanded.png"),
-        b"\x89PNG\r\n\x1a\nchild image",
-    )
-    .unwrap();
-    let concrete = attachment_block(&provider_cwd, Path::new("tree-real-expanded.png")).unwrap();
+    let child = [
+        crate::chat::protocol::file_references::tests::PIXEL,
+        b"child image",
+    ]
+    .concat();
+    std::fs::write(provider_cwd.join("tree-real-expanded.png"), &child).unwrap();
+    let block = |name: &str| {
+        attachment_block(&crate::chat::protocol::file_references::absolute(
+            &provider_cwd,
+            Path::new(name),
+        ))
+    };
+    let concrete = inline(block("tree-real-expanded.png").unwrap());
     assert_eq!(concrete["type"], "image");
     assert_eq!(
         concrete["source"]["data"],
-        base64::engine::general_purpose::STANDARD.encode(b"\x89PNG\r\n\x1a\nchild image")
+        base64::engine::general_purpose::STANDARD.encode(&child)
     );
     for shorthand in ["tree-real-*.png", "tree-real-{expanded,collapsed}.png"] {
-        let error = attachment_block(&provider_cwd, Path::new(shorthand)).unwrap_err();
+        let error = block(shorthand).err().unwrap();
         assert!(error.contains(&provider_cwd.join(shorthand).display().to_string()));
     }
     // Pattern characters can be valid literal filenames. Do not reject or
     // expand them when an explicitly selected attachment exists verbatim.
-    std::fs::write(
-        provider_cwd.join("tree-real-*.png"),
-        b"\x89PNG\r\n\x1a\nliteral image",
-    )
-    .unwrap();
-    let literal = attachment_block(&provider_cwd, Path::new("tree-real-*.png")).unwrap();
+    let literal_image = [
+        crate::chat::protocol::file_references::tests::PIXEL,
+        b"literal image",
+    ]
+    .concat();
+    std::fs::write(provider_cwd.join("tree-real-*.png"), &literal_image).unwrap();
+    let literal = inline(block("tree-real-*.png").unwrap());
     assert_eq!(
         literal["source"]["data"],
-        base64::engine::general_purpose::STANDARD.encode(b"\x89PNG\r\n\x1a\nliteral image")
+        base64::engine::general_purpose::STANDARD.encode(&literal_image)
     );
 }
 
+/// What Claude's API takes as a content block goes inline within its limit;
+/// any other file, and one past the limit, goes by its path instead of
+/// being refused.
 #[test]
-fn documents_exceeding_the_old_frame_limit_are_supported() {
+fn a_file_claude_takes_inline_goes_inline_and_any_other_by_its_path() {
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("notes.txt");
-    let text = "a".repeat(2 * 1024 * 1024);
-    std::fs::write(&path, &text).unwrap();
-    let block = attachment_block(directory.path(), &path).unwrap();
+    let file = |name: &str, bytes: &[u8], size: u64| {
+        let path = directory.path().join(name);
+        std::fs::write(&path, bytes).unwrap();
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_len(size.max(bytes.len() as u64)).unwrap();
+        path
+    };
+    let text = "a".repeat(64 * 1024);
+    let notes = file("notes.txt", text.as_bytes(), 0);
+    let block = inline(attachment_block(&notes).unwrap());
     assert_eq!(block["type"], "document");
     assert_eq!(block["source"]["media_type"], "text/plain");
     assert_eq!(block["source"]["data"].as_str(), Some(text.as_str()));
-    let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
-    file.set_len(MAX_DOCUMENT + 1).unwrap();
-    assert!(attachment_block(directory.path(), &path).is_err());
+    let pdf = inline(attachment_block(&file("paper.pdf", b"%PDF-1.7\n", 0)).unwrap());
+    assert_eq!(pdf["source"]["media_type"], "application/pdf");
+    let png = inline(
+        attachment_block(&file(
+            "shot.png",
+            crate::chat::protocol::file_references::tests::PIXEL,
+            0,
+        ))
+        .unwrap(),
+    );
+    assert_eq!(png["type"], "image");
+
+    for path in [
+        // A spreadsheet is a zip archive, which no content block takes.
+        file(
+            "10Gmail121226B (2) (1).xlsx",
+            b"PK\x03\x04\x14\x00\x06\x00",
+            0,
+        ),
+        // Bytes that aren't UTF-8 text, whatever the name.
+        file("dump.txt", b"\xff\xfe\x00binary", 0),
+        file("empty.csv", b"", 0),
+        // Past what Claude takes inline.
+        file("large.txt", b"a", MAX_INLINE_TEXT + 1),
+        file("large.pdf", b"%PDF-1.7\n", MAX_INLINE_PDF + 1),
+        file(
+            "large.png",
+            crate::chat::protocol::file_references::tests::PIXEL,
+            MAX_IMAGE + 1,
+        ),
+        // An image whose header doesn't read, which would fail the turn.
+        file("damaged.png", b"\x89PNG\r\n\x1a\n\x00\x00", 0),
+    ] {
+        assert!(
+            matches!(attachment_block(&path), Ok(Route::Path)),
+            "{}",
+            path.display()
+        );
+    }
+    // Only something that isn't a file is refused.
+    assert!(attachment_block(directory.path()).is_err());
+}
+
+/// An .xlsx goes to Claude as its exact absolute path, which Claude reads
+/// without asking the reader again; reading back the message shows the file
+/// the reader attached, not the sentence naming it.
+#[test]
+fn a_file_sent_by_its_path_is_read_without_asking_and_replays_as_the_file() {
+    let directory = tempfile::tempdir().unwrap();
+    let sheet = directory.path().join("Q3 budget.xlsx");
+    std::fs::write(&sheet, b"PK\x03\x04\x14\x00\x06\x00").unwrap();
+    let mut adapter = Claude {
+        ready: true,
+        cwd: directory.path().to_owned(),
+        ..Default::default()
+    };
+    let submitted = adapter
+        .send_prompt(
+            "Total the budget".into(),
+            vec![crate::chat::Attachment::file("Q3 budget.xlsx")],
+            PromptMode::Send,
+        )
+        .unwrap();
+    let content = submitted.writes[0]["message"]["content"]
+        .as_array()
+        .unwrap();
+    assert_eq!(content.len(), 2);
+    assert_eq!(content[0]["text"], "Total the budget");
+    assert_eq!(
+        content[1],
+        json!({"type":"text", "text":format!("Attached file (read this exact path): {}", serde_json::to_string(sheet.to_str().unwrap()).unwrap())})
+    );
+
+    // Reading the attached file is granted at once.
+    let read = adapter
+        .receive(approval(
+            "read",
+            "Read",
+            json!({"file_path":sheet, "limit":100}),
+        ))
+        .unwrap();
+    assert!(read.events.is_empty());
+    assert_eq!(read.writes[0]["response"]["request_id"], "read");
+    assert_eq!(read.writes[0]["response"]["response"]["behavior"], "allow");
+    assert!(adapter.pending.is_empty());
+    // Any other path, a path that only resolves there, or another tool on
+    // the same file still asks.
+    let elsewhere = directory.path().join("other.xlsx");
+    let dotted = directory.path().join("x/../Q3 budget.xlsx");
+    for (id, tool, input) in [
+        ("other", "Read", json!({"file_path":elsewhere})),
+        ("dotted", "Read", json!({"file_path":dotted})),
+        ("relative", "Read", json!({"file_path":"Q3 budget.xlsx"})),
+        (
+            "bash",
+            "Bash",
+            json!({"command":format!("cat {}", sheet.display())}),
+        ),
+    ] {
+        let asked = adapter.receive(approval(id, tool, input)).unwrap();
+        assert!(asked.writes.is_empty(), "{id}");
+        assert!(
+            matches!(asked.events.as_slice(), [Event::Request(_)]),
+            "{id}: {:?}",
+            asked.events
+        );
+    }
+
+    let mut restored = Step::default();
+    Claude::default()
+        .message(&submitted.writes[0], &mut restored)
+        .unwrap();
+    let items = restored
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Item(item) => Some(item),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(items.len(), 2, "{items:?}");
+    assert!(
+        matches!(&items[0].content, ItemContent::Text { text, .. } if text == "Total the budget")
+    );
+    assert_eq!(items[1].content.attached_file(), sheet.to_str());
+    assert!(
+        matches!(&items[1].content, ItemContent::Image { description, .. } if description == "Q3 budget.xlsx")
+    );
+}
+
+/// Attachments that together outgrow one prompt go by their paths rather
+/// than failing it.
+#[test]
+fn attachments_past_the_prompt_limit_go_by_their_paths() {
+    let directory = tempfile::tempdir().unwrap();
+    let attachments = (0..4)
+        .map(|index| {
+            let path = directory.path().join(format!("paper-{index}.pdf"));
+            let mut bytes = b"%PDF-1.7\n".to_vec();
+            bytes.resize(MAX_INLINE_PDF as usize, b'a');
+            std::fs::write(&path, bytes).unwrap();
+            crate::chat::Attachment::file(path)
+        })
+        .collect::<Vec<_>>();
+    let mut adapter = Claude {
+        ready: true,
+        ..Default::default()
+    };
+    let submitted = adapter
+        .send_prompt("Compare".into(), attachments, PromptMode::Send)
+        .unwrap();
+    let content = submitted.writes[0]["message"]["content"]
+        .as_array()
+        .unwrap();
+    let kinds = content
+        .iter()
+        .skip(1)
+        .map(|block| block["type"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(kinds, ["document", "document", "text", "text"]);
+    assert!(
+        adapter
+            .attached_files
+            .iter()
+            .any(|path| path.ends_with("paper-3.pdf"))
+    );
 }
 
 /// A root compaction invalidates the context figure. Its summary marks the

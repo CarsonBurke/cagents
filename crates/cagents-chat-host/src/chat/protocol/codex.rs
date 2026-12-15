@@ -2565,11 +2565,12 @@ impl Codex {
             let mut unverified = std::collections::HashSet::new();
             for (index, pair) in inputs.windows(2).enumerate() {
                 if pair[0]["type"] == "text"
-                    && pair[1]["type"] == "localImage"
+                    && pair[1]["type"] != "image"
                     && let (Some(marker), Some(path)) =
-                        (pair[0]["text"].as_str(), pair[1]["path"].as_str())
-                    && super::image_references::claims(marker, path)
+                        (pair[0]["text"].as_str(), input_source(&pair[1]))
+                    && super::image_references::claims(marker, &path)
                 {
+                    let path = path.as_str();
                     if let Some(reference) = super::image_references::restore(marker, path) {
                         synthetic.insert(index);
                         references.insert(index + 1, reference);
@@ -2585,12 +2586,21 @@ impl Codex {
                 if synthetic.contains(&index) {
                     continue;
                 }
+                let file = (input["type"] == "text")
+                    .then(|| {
+                        input["text"]
+                            .as_str()
+                            .and_then(super::file_references::path)
+                    })
+                    .flatten();
                 parts.push(match input["type"].as_str() {
-                    Some("text") => string(input, "text")?.to_owned(),
-                    Some("localImage") => {
+                    Some("text") if file.is_none() => string(input, "text")?.to_owned(),
+                    Some("localImage" | "text") => {
                         attachments.push(chat::Attachment {
                             path: if unverified.contains(&index) {
                                 std::path::PathBuf::new()
+                            } else if let Some(file) = file {
+                                file.into()
                             } else {
                                 string(input, "path")?.into()
                             },
@@ -2630,7 +2640,14 @@ impl Codex {
             let texts = inputs
                 .iter()
                 .enumerate()
-                .filter(|(index, input)| input["type"] == "text" && !synthetic.contains(index))
+                .filter(|(index, input)| {
+                    input["type"] == "text"
+                        && !synthetic.contains(index)
+                        && input["text"]
+                            .as_str()
+                            .and_then(super::file_references::path)
+                            .is_none()
+                })
                 .map(|(_, input)| input)
                 .collect::<Vec<_>>();
             let named = texts
@@ -2700,12 +2717,9 @@ impl Codex {
         Capabilities {
             steer: self.ready && self.direct_input,
             queue: self.ready && self.direct_input && self.queue_available,
-            attachments: self.direct_input
-                && self
-                    .selected
-                    .as_ref()
-                    .and_then(|id| self.modalities.get(id))
-                    .is_some_and(|m| m.iter().any(|m| m == "image")),
+            // Any file can go by its path; whether an image goes as pixels
+            // is up to the model (see `reads_images`).
+            attachments: self.direct_input,
             compact: self.ready && self.direct_input,
             model_selection: self.direct_input && !self.models.is_empty(),
             fast_mode: self.ready
@@ -3180,6 +3194,19 @@ impl Codex {
             .map(|turn| string(turn, "id").map(str::to_owned))
             .transpose()
     }
+    /// Whether the selected model takes images as input.
+    fn reads_images(&self) -> bool {
+        self.selected
+            .as_ref()
+            .and_then(|id| self.modalities.get(id))
+            .is_some_and(|m| m.iter().any(|m| m == "image"))
+    }
+    /// The turn input for `text` and its attachments. An image goes as a
+    /// `localImage`, which Codex reads itself, when the model takes images;
+    /// any other file, and an image for a model that takes none, goes by its
+    /// absolute path, which the agent opens with its own tools. Codex's
+    /// read-only and workspace-write sandboxes both read the whole disk, so
+    /// a file outside the workspace is still within reach.
     fn input(&self, text: String, attachments: Vec<Attachment>) -> Result<Vec<Value>, String> {
         let mut input = Vec::with_capacity(1 + attachments.len());
         // Each skill the text names goes with it as an input of its own, as
@@ -3197,30 +3224,30 @@ impl Codex {
         );
         for attachment in attachments {
             let attachment = crate::chat::attachment_assets::resolve(attachment)?;
-            if !self.capabilities().attachments {
-                return Err("The selected Codex model does not advertise image input".into());
-            }
-            let path = if attachment.path.is_absolute() {
-                attachment.path.clone()
-            } else {
-                self.cwd.join(&attachment.path)
-            };
-            if !crate::chat::is_image_path(&path) {
-                return Err("Codex native attachments support local images (PNG/JPEG/GIF/WebP), not arbitrary files".into());
-            }
+            let path = super::file_references::absolute(&self.cwd, &attachment.path);
             if !path.is_file() {
                 return Err(format!("Attachment is not a file: {}", path.display()));
             }
-            // Codex wraps the pixels in its own tag naming the path.
+            // Codex wraps the pixels in its own tag naming the path; a stored
+            // image sent by its path keeps its label beside the path.
             if let Some(reference) = &attachment.reference {
                 input.push(
                     json!({"type":"text","text":super::image_references::caption(reference)?}),
                 );
             }
-            input.push(json!({"type":"localImage","path":path.to_str().ok_or("Attachment path is not UTF-8")?}));
+            // Codex reads the image itself; one whose header doesn't read
+            // goes by its path rather than failing the turn.
+            if crate::chat::is_image_path(&path)
+                && self.reads_images()
+                && super::file_references::image_file_type(&path, u32::MAX).is_some()
+            {
+                input.push(json!({"type":"localImage","path":path.to_str().ok_or("Attachment path is not UTF-8")?}));
+            } else {
+                input.push(json!({"type":"text","text":super::file_references::caption(&path)?}));
+            }
         }
         if input.is_empty() {
-            return Err("Enter a message or attach an image".into());
+            return Err("Enter a message or attach a file".into());
         }
         Ok(input)
     }
@@ -6961,6 +6988,16 @@ fn image_file_name(path: &str) -> Option<&str> {
         .filter(|name| !name.trim().is_empty())
 }
 
+/// Where an input part's file is: a local image's path, an image's URL, or
+/// the path a text part hands the agent.
+fn input_source(input: &Value) -> Option<String> {
+    match input["type"].as_str()? {
+        "localImage" => input["path"].as_str().map(str::to_owned),
+        "image" => input["url"].as_str().map(str::to_owned),
+        "text" => super::file_references::path(input["text"].as_str()?),
+        _ => None,
+    }
+}
 fn image_url_file_name(url: &str) -> Option<String> {
     // Inline images can carry megabytes and have no file name.
     if url
@@ -7068,13 +7105,11 @@ fn parse_item_with_windows(
             let mut unverified = std::collections::HashMap::new();
             for (index, pair) in contents.windows(2).enumerate() {
                 if pair[0]["type"] == "text"
-                    && matches!(pair[1]["type"].as_str(), Some("localImage" | "image"))
-                    && let (Some(marker), Some(source)) = (
-                        pair[0]["text"].as_str(),
-                        pair[1]["path"].as_str().or_else(|| pair[1]["url"].as_str()),
-                    )
-                    && super::image_references::claims(marker, source)
+                    && let (Some(marker), Some(source)) =
+                        (pair[0]["text"].as_str(), input_source(&pair[1]))
+                    && super::image_references::claims(marker, &source)
                 {
+                    let source = source.as_str();
                     if let Some(reference) = super::image_references::restore(marker, source) {
                         synthetic.insert(index);
                         references.insert(index + 1, reference);
@@ -7091,12 +7126,27 @@ fn parse_item_with_windows(
                 }
                 let part_id = format!("{id}/input/{index}");
                 match content["type"].as_str().unwrap_or_default() {
-                    "text" => items.push(text(
-                        part_id,
-                        string(content, "text")?.into(),
-                        false,
-                        Role::User,
-                    )),
+                    "text" => match super::file_references::path(string(content, "text")?) {
+                        Some(path) => {
+                            let reference = references.remove(&index);
+                            let mut item = super::file_references::item(part_id, path, reference);
+                            if let Some(reason) = unverified.remove(&index)
+                                && let ItemContent::Image {
+                                    path, description, ..
+                                } = &mut item.content
+                            {
+                                path.clear();
+                                *description = reason;
+                            }
+                            items.push(item);
+                        }
+                        None => items.push(text(
+                            part_id,
+                            string(content, "text")?.into(),
+                            false,
+                            Role::User,
+                        )),
+                    },
                     "localImage" | "image" => {
                         let local = content["path"].as_str();
                         let remote = content["url"].as_str();

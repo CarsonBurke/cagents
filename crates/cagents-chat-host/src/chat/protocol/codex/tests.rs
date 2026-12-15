@@ -425,6 +425,127 @@ fn multiple_image_inputs_follow_caret_order_without_renumbering() {
     });
 }
 
+/// Codex reads an image itself when the model takes images; any other file,
+/// and an image for a model that takes none, goes by its absolute path,
+/// which the agent opens with its own tools. Reading the turn back, or
+/// taking it back from the queue, gives the files the reader attached.
+#[test]
+fn any_file_goes_by_its_path_and_comes_back_as_the_file() {
+    let directory = tempfile::tempdir().unwrap();
+    let sheet = directory.path().join("10Gmail121226B (2) (1).xlsx");
+    std::fs::write(&sheet, b"PK\x03\x04\x14\x00\x06\x00").unwrap();
+    let shot = directory.path().join("shot.png");
+    std::fs::write(&shot, crate::chat::protocol::file_references::tests::PIXEL).unwrap();
+    let caption = |path: &std::path::Path| json!({"type":"text","text":super::super::file_references::caption(path).unwrap()});
+    let mut adapter = adapter();
+    adapter.cwd = directory.path().to_owned();
+    assert!(
+        adapter.capabilities().attachments,
+        "no image modality needed"
+    );
+    let attachments = vec![
+        Attachment::file("10Gmail121226B (2) (1).xlsx"),
+        Attachment::file(&shot),
+    ];
+    let without_images = adapter
+        .input("Total these".into(), attachments.clone())
+        .unwrap();
+    assert_eq!(
+        without_images,
+        [
+            json!({"type":"text","text":"Total these"}),
+            caption(&sheet),
+            caption(&shot),
+        ]
+    );
+    adapter
+        .modalities
+        .insert("model".into(), vec!["image".into()]);
+    let input = adapter.input("Total these".into(), attachments).unwrap();
+    assert_eq!(
+        input,
+        [
+            json!({"type":"text","text":"Total these"}),
+            caption(&sheet),
+            json!({"type":"localImage","path":shot.to_str().unwrap()}),
+        ]
+    );
+
+    let items = parse_item(
+        &json!({"type":"userMessage","id":"files","content":without_images}),
+        true,
+        "turn",
+    )
+    .unwrap();
+    assert_eq!(items.len(), 3, "{items:?}");
+    assert!(matches!(&items[0].content, ItemContent::Text { text, .. } if text == "Total these"));
+    assert_eq!(items[1].content.attached_file(), sheet.to_str());
+    assert!(
+        matches!(&items[1].content, ItemContent::Image { description, .. } if description == "10Gmail121226B (2) (1).xlsx")
+    );
+    assert!(
+        matches!(&items[2].content, ItemContent::Image { path, reference: None, .. } if path == shot.to_str().unwrap())
+    );
+
+    let mut step = Step::default();
+    adapter
+        .queue_page(
+            &json!({"data":[{"id":"queued-files","input":input}],"nextCursor":null}),
+            &mut step,
+        )
+        .unwrap();
+    let queued = step
+        .events
+        .iter()
+        .find_map(|event| match event {
+            Event::QueueChanged(messages) => messages.first(),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(queued.text, "Total these");
+    assert_eq!(
+        queued
+            .attachments
+            .iter()
+            .map(|attachment| attachment.path.clone())
+            .collect::<Vec<_>>(),
+        [sheet, shot]
+    );
+}
+
+/// A stored image sent by its path, to a model that takes no images, keeps
+/// the label the reader knows it by.
+#[test]
+fn a_stored_image_sent_by_its_path_keeps_its_reference() {
+    crate::chat::attachment_assets::with_test_image(|attachment| {
+        let reference = attachment.reference.clone().unwrap();
+        let adapter = adapter();
+        let text = format!("What is in {}?", reference.token());
+        let input = adapter
+            .input(text.clone(), vec![attachment.clone()])
+            .unwrap();
+        assert_eq!(input.len(), 3);
+        assert_eq!(
+            input[1]["text"],
+            super::super::image_references::caption(&reference).unwrap()
+        );
+        assert_eq!(
+            input[2],
+            json!({"type":"text","text":super::super::file_references::caption(&attachment.path).unwrap()})
+        );
+        let items = parse_item(
+            &json!({"type":"userMessage","id":"stored","content":input}),
+            true,
+            "turn",
+        )
+        .unwrap();
+        assert_eq!(items.len(), 2, "{items:?}");
+        assert!(
+            matches!(&items[1].content, ItemContent::Image { reference: Some(restored), path, .. } if restored == &reference && path == attachment.path.to_str().unwrap())
+        );
+    });
+}
+
 #[test]
 fn image_only_legacy_and_foreign_references_keep_their_distinct_contracts() {
     crate::chat::attachment_assets::with_test_image(|attachment| {
@@ -456,12 +577,14 @@ fn image_only_legacy_and_foreign_references_keep_their_distinct_contracts() {
             !error.contains("Attachment is not a file"),
             "foreign origin is refused before path access: {error}"
         );
+        // A model that takes no images is given the image by its path.
         adapter.modalities.clear();
-        assert!(
-            adapter
-                .input(String::new(), vec![attachment])
-                .unwrap_err()
-                .contains("does not advertise image")
+        let by_path = adapter
+            .input(String::new(), vec![attachment.clone()])
+            .unwrap();
+        assert_eq!(
+            by_path.last().unwrap()["text"],
+            super::super::file_references::caption(&attachment.path).unwrap()
         );
     });
 }

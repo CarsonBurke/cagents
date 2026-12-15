@@ -886,10 +886,11 @@ impl Acp {
             // Sending what is queued now steers it into the running turn.
             send_queued_now: steers,
             interrupt_stops_background: self.profile.cancel_stops_background,
-            // Files go as resource links, which every agent takes; images
-            // only inline, when the agent advertises them.
+            // Files go as resource links, which every agent takes; an image
+            // goes inline when the agent advertises images, and otherwise
+            // as a resource link like any other file, so none is refused.
             attachments: true,
-            refuses_images: self.images == Some(false),
+            refuses_images: false,
             compact: self.compacts(),
             model_selection: self.config.model_selection(),
             reasoning_selection: self.config.reasoning_selection(),
@@ -3072,15 +3073,23 @@ impl Acp {
 
     fn chunk(&mut self, role: Role, voice: Voice, update: &Value, events: &mut Vec<Event>) {
         let content = &update["content"];
+        // A file the reader sent reads as that file, as an image does.
+        if role == Role::User
+            && content["type"] == "resource_link"
+            && let Some(path) = content["uri"]
+                .as_str()
+                .and_then(prompt::uri_path)
+                .filter(|path| path.starts_with('/'))
+        {
+            let id = self.item_id();
+            events.push(Event::Item(super::file_references::item(id, path, None)));
+            return;
+        }
         let delta = match content["type"].as_str() {
             Some("text") => content["text"].as_str().map(str::to_owned),
-            Some("resource_link") => content["uri"].as_str().map(|uri| {
-                let path = prompt::uri_path(uri).unwrap_or_else(|| uri.to_owned());
-                match role {
-                    Role::User => format!("\nAttached file: {path}"),
-                    _ => path,
-                }
-            }),
+            Some("resource_link") => content["uri"]
+                .as_str()
+                .map(|uri| prompt::uri_path(uri).unwrap_or_else(|| uri.to_owned())),
             Some("resource") => content["resource"]["text"].as_str().map(str::to_owned),
             Some("image") => {
                 let (Some(mime), Some(data)) =
@@ -3269,7 +3278,6 @@ impl Acp {
             attachments,
             self.images == Some(true),
             self.profile.max_image_bytes,
-            self.profile.label,
             &mut || {
                 next += 1;
                 format!("acp:{}", base + next)

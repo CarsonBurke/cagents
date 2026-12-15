@@ -53,9 +53,19 @@ const MAX_PENDING: usize = 64;
 const MAX_TOOLS: usize = 512;
 /// Skill calls still waiting for their instructions; see `skill_loads`.
 const MAX_SKILL_LOADS: usize = 32;
+/// Files handed over by path whose reads are granted; see `attached_files`.
+const MAX_ATTACHED_FILES: usize = 256;
 const ATTACHMENTS: AttachmentRules = AttachmentRules::for_provider(Provider::Claude);
-const MAX_IMAGE: u64 = ATTACHMENTS.max_image_bytes;
-const MAX_DOCUMENT: u64 = ATTACHMENTS.max_file_bytes.unwrap();
+/// The largest image Claude's API takes inline.
+const MAX_IMAGE: u64 = 5 * 1024 * 1024;
+/// The most pixels Claude's API takes on either side of an image.
+const MAX_IMAGE_SIDE: u32 = 8000;
+/// The largest PDF sent inline. Claude's API takes up to 32 MB in a request,
+/// but a larger document goes by its path, where the agent reads the pages
+/// it needs rather than carrying every page in the conversation.
+const MAX_INLINE_PDF: u64 = 10 * 1024 * 1024;
+/// The largest text file sent inline; a longer one the agent reads by path.
+const MAX_INLINE_TEXT: u64 = 256 * 1024;
 const MAX_PAYLOAD: usize = 30 * 1024 * 1024;
 const HISTORY_PAGE: u64 = 4 * 1024 * 1024;
 const STOP_REPLY_GRACE: Duration = Duration::from_secs(5);
@@ -1324,6 +1334,12 @@ struct Claude {
     /// asked for, oldest first. Only the transcript names the call a skill's
     /// instructions belong to; the wire names just the skill's directory.
     skill_loads: VecDeque<(ScopedId, String)>,
+    /// The files this conversation handed Claude by their path, newest last
+    /// (see `file_references`). Reading one is what the reader asked for in
+    /// attaching it, so Claude Code's request to read it, which it makes for
+    /// a file outside its working directories, is granted without asking
+    /// again. Bounded by `MAX_ATTACHED_FILES`.
+    attached_files: VecDeque<PathBuf>,
     /// Skill calls whose output is the instructions they loaded, which the
     /// call's "Launching skill" result must not replace. Bounded by `tools`.
     loaded_skills: HashSet<ScopedId>,
@@ -2851,29 +2867,53 @@ impl Claude {
         }
         let mut content = vec![json!({"type":"text", "text":text})];
         let mut payload_size = encoded_len(&content)?;
+        let mut by_path = Vec::new();
         for attachment in super::image_references::ordered(&text, &attachments)? {
             let attachment = crate::chat::attachment_assets::resolve(attachment)?;
-            let block = attachment_block(&self.cwd, &attachment.path)?;
+            let path = super::file_references::absolute(&self.cwd, &attachment.path);
+            // Claude Code tells the model its own copy's path.
+            let marker = attachment
+                .reference
+                .as_ref()
+                .map(|reference| {
+                    super::image_references::caption(reference)
+                        .map(|caption| json!({"type":"text", "text":caption}))
+                })
+                .transpose()?;
+            let marker_size = marker
+                .as_ref()
+                .map(|marker| encoded_len(marker).map(|size| size + 1))
+                .transpose()?
+                .unwrap_or(0);
+            // What doesn't fit beside what is already inline goes by its
+            // path, rather than refusing the whole prompt.
+            let block = match attachment_block(&path)? {
+                Route::Inline(block)
+                    if payload_size
+                        .saturating_add(encoded_len(&block)? + 1)
+                        .saturating_add(marker_size)
+                        < MAX_PAYLOAD =>
+                {
+                    block
+                }
+                Route::Inline(_) | Route::Path => {
+                    let caption = super::file_references::caption(&path)?;
+                    by_path.push(path);
+                    json!({"type":"text", "text":caption})
+                }
+            };
             payload_size = payload_size.saturating_add(encoded_len(&block)? + 1);
+            if let Some(marker) = marker {
+                if block["type"] == "document" {
+                    return Err("An image reference must accompany an actual image".into());
+                }
+                payload_size = payload_size.saturating_add(marker_size);
+                content.push(marker);
+            }
             if payload_size >= MAX_PAYLOAD {
                 return Err(
                     "Combined Claude prompt and attachments must be smaller than 30 MiB".into(),
                 );
-            }
-            if let Some(reference) = &attachment.reference {
-                if block["type"] != "image" {
-                    return Err("An image reference must accompany an actual image".into());
-                }
-                // Claude Code tells the model its own copy's path.
-                let marker =
-                    json!({"type":"text", "text":super::image_references::caption(reference)?});
-                payload_size = payload_size.saturating_add(encoded_len(&marker)? + 1);
-                if payload_size >= MAX_PAYLOAD {
-                    return Err(
-                        "Combined Claude prompt and attachments must be smaller than 30 MiB".into(),
-                    );
-                }
-                content.push(marker);
             }
             content.push(block);
         }
@@ -2909,6 +2949,13 @@ impl Claude {
         };
         for attachment in &attachments {
             crate::chat::attachment_assets::retain(attachment)?;
+        }
+        for path in by_path {
+            self.attached_files.retain(|known| *known != path);
+            self.attached_files.push_back(path);
+            if self.attached_files.len() > MAX_ATTACHED_FILES {
+                self.attached_files.pop_front();
+            }
         }
         self.suggestion_turn = None;
         step.events.push(Event::PromptSuggestionCleared);
@@ -3131,6 +3178,20 @@ impl Claude {
         self.retire(id, &mut step);
         Ok(step)
     }
+    /// Whether `request` asks only to read a file this conversation handed
+    /// Claude by its path: the `Read` tool, on exactly that file. Any other
+    /// tool, or any other path, asks the reader as usual.
+    fn reads_attached_file(&self, request: &Value) -> bool {
+        string(request, "tool_name") == "Read"
+            && request["input"]["file_path"].as_str().is_some_and(|file| {
+                let file = Path::new(file);
+                file.is_absolute()
+                    && !file
+                        .components()
+                        .any(|part| matches!(part, std::path::Component::ParentDir))
+                    && self.attached_files.iter().any(|known| known == file)
+            })
+    }
     fn permission(&mut self, raw: Value) -> Result<Step, String> {
         let id = required(&raw, "request_id")?.to_owned();
         if self.retired.contains(&id) || self.pending.contains_key(&id) {
@@ -3209,6 +3270,14 @@ impl Claude {
         let name = required(request, "tool_name")?;
         if !request["input"].is_object() {
             return Err("Claude permission request has malformed input".into());
+        }
+        if self.reads_attached_file(request) {
+            return Ok(Step {
+                writes: vec![
+                    json!({"type":"control_response", "response":{"subtype":"success", "request_id":id, "response":{"behavior":"allow", "updatedInput":request["input"]}}}),
+                ],
+                ..Step::default()
+            });
         }
         let question = name == "AskUserQuestion";
         let fields = if question {
@@ -3897,9 +3966,17 @@ impl Claude {
             if role == Role::User {
                 for (index, pair) in content.windows(2).enumerate() {
                     let marker = string(&pair[0], "text");
+                    // A stored image too large to go inline went by its path.
+                    let source = match string(&pair[1], "type") {
+                        "image" => match image_content(&pair[1]) {
+                            ItemContent::Image { path, .. } => Some(path),
+                            _ => None,
+                        },
+                        "text" => super::file_references::path(string(&pair[1], "text")),
+                        _ => None,
+                    };
                     if string(&pair[0], "type") == "text"
-                        && string(&pair[1], "type") == "image"
-                        && let ItemContent::Image { path, .. } = image_content(&pair[1])
+                        && let Some(path) = source
                         && super::image_references::claims(marker, &path)
                     {
                         if let Some(reference) = super::image_references::restore(marker, &path) {
@@ -3978,6 +4055,31 @@ impl Claude {
                         // carry the client's notes to the model as blocks
                         // of their own, and a fork's first turn its setup.
                         if !context && !thinking && role == Role::User && model_only_note(text) {
+                            continue;
+                        }
+                        // A file handed over by its path is the attachment
+                        // the reader sent, not words they wrote.
+                        if !context
+                            && block_type == "text"
+                            && role == Role::User
+                            && let Some(path) = super::file_references::path(text)
+                        {
+                            let path = if unavailable.is_some() {
+                                String::new()
+                            } else {
+                                path
+                            };
+                            let mut item = super::file_references::item(
+                                format!("{id}:{index}"),
+                                path,
+                                reference,
+                            );
+                            if let (Some(reason), ItemContent::Image { description, .. }) =
+                                (unavailable, &mut item.content)
+                            {
+                                description.clone_from(reason);
+                            }
+                            step.events.push(Event::Item(item));
                             continue;
                         }
                         let local = (!context && !thinking && role == Role::User)
@@ -6738,6 +6840,7 @@ impl Claude {
                 visible_task_rows,
                 edit_tools,
                 skill_loads,
+                attached_files,
                 loaded_skills,
                 tool_inputs,
                 tool_input_order,
@@ -10287,62 +10390,87 @@ fn question_fields(input: &Value) -> Result<Vec<Field>, String> {
     }
     Ok(fields)
 }
-fn attachment_block(cwd: &Path, path: &Path) -> Result<Value, String> {
-    let path = if path.is_absolute() {
-        path.to_owned()
-    } else {
-        cwd.join(path)
-    };
+/// How Claude is given one attached file.
+enum Route {
+    /// As a content block of the prompt.
+    Inline(Value),
+    /// By its absolute path, which the agent opens with its own tools.
+    Path,
+}
+
+/// Inline what Claude's API takes as a content block, within its limits: an
+/// image, a PDF or a short UTF-8 text file. Any other file, a spreadsheet or
+/// an archive or a larger document, goes by its path, as it would for a
+/// person pointing Claude Code at it in a terminal.
+fn attachment_block(path: &Path) -> Result<Route, String> {
     use std::os::unix::fs::OpenOptionsExt as _;
     let file = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK)
-        .open(&path)
+        .open(path)
         .map_err(|e| format!("Cannot open attachment {}: {e}", path.display()))?;
     let metadata = file.metadata().map_err(|e| e.to_string())?;
-    if !metadata.is_file() || metadata.len() > MAX_DOCUMENT {
-        return Err(
-            "Claude attachments must be regular files: images up to 5 MiB, documents up to 20 MiB"
-                .into(),
-        );
+    if !metadata.is_file() {
+        return Err(format!("{} is not a file to attach", path.display()));
     }
-    let mut bytes = Vec::with_capacity(metadata.len() as usize);
-    file.take(MAX_DOCUMENT + 1)
-        .read_to_end(&mut bytes)
+    let size = metadata.len();
+    let mut file = file;
+    let mut head = Vec::with_capacity(12);
+    (&mut file)
+        .take(12)
+        .read_to_end(&mut head)
         .map_err(|e| e.to_string())?;
-    if bytes.len() as u64 > MAX_DOCUMENT {
-        return Err("Claude attachment grew beyond the 20 MiB document limit".into());
-    }
-    let media = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+    let media = if head.starts_with(b"\x89PNG\r\n\x1a\n") {
         Some("image/png")
-    } else if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+    } else if head.starts_with(&[0xff, 0xd8, 0xff]) {
         Some("image/jpeg")
-    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+    } else if head.starts_with(b"GIF87a") || head.starts_with(b"GIF89a") {
         Some("image/gif")
-    } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
+    } else if head.starts_with(b"RIFF") && head.get(8..12) == Some(b"WEBP") {
         Some("image/webp")
     } else {
         None
     };
-    if let Some(media) = media {
-        if bytes.len() as u64 > MAX_IMAGE {
-            return Err("Claude images must be no larger than 5 MiB".into());
-        }
-        Ok(
-            json!({"type":"image", "source":{"type":"base64", "media_type":media, "data":base64::engine::general_purpose::STANDARD.encode(bytes)}}),
-        )
-    } else if bytes.starts_with(b"%PDF-") {
-        Ok(
-            json!({"type":"document", "source":{"type":"base64", "media_type":"application/pdf", "data":base64::engine::general_purpose::STANDARD.encode(bytes)}}),
-        )
-    } else {
-        let text = String::from_utf8(bytes).map_err(|_| {
-            "Unsupported Claude attachment; use PNG, JPEG, GIF, WebP, PDF, or UTF-8 text".to_owned()
-        })?;
-        Ok(
-            json!({"type":"document", "title":path.file_name().unwrap_or_default().to_string_lossy(), "source":{"type":"text", "media_type":"text/plain", "data":text}}),
-        )
+    let pdf = head.starts_with(b"%PDF-");
+    let limit = match (media, pdf) {
+        (Some(_), _) => MAX_IMAGE,
+        (None, true) => MAX_INLINE_PDF,
+        (None, false) => MAX_INLINE_TEXT,
+    };
+    if size == 0 || size > limit {
+        return Ok(Route::Path);
     }
+    // The file may have grown since its size was read; one that outgrew its
+    // limit goes by path too.
+    let mut bytes = head;
+    bytes.reserve(size as usize);
+    file.take(limit + 1 - bytes.len() as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > limit {
+        return Ok(Route::Path);
+    }
+    let encoded = || base64::engine::general_purpose::STANDARD.encode(&bytes);
+    Ok(Route::Inline(match (media, pdf) {
+        // An image whose header doesn't read, or that is larger than Claude
+        // takes, would fail this request and every later one.
+        (Some(_), _) => match super::file_references::image_type(&bytes, MAX_IMAGE_SIDE) {
+            Some(media) => {
+                json!({"type":"image", "source":{"type":"base64", "media_type":media, "data":encoded()}})
+            }
+            None => return Ok(Route::Path),
+        },
+        (None, true) => {
+            json!({"type":"document", "source":{"type":"base64", "media_type":"application/pdf", "data":encoded()}})
+        }
+        // Text has no NUL; a binary file can still be valid UTF-8.
+        (None, false) => match std::str::from_utf8(&bytes) {
+            Ok(text) if !text.contains('\0') => {
+                json!({"type":"document", "title":path.file_name().unwrap_or_default().to_string_lossy(), "source":{"type":"text", "media_type":"text/plain", "data":text}})
+            }
+            _ => return Ok(Route::Path),
+        },
+    }))
 }
 
 fn cacheable_tool_input(input: &Value) -> Result<bool, String> {

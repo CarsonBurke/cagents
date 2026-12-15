@@ -1,9 +1,10 @@
 //! A cagents prompt as the content blocks of `session/prompt`.
 //!
 //! Text always goes as text. An image goes inline, when the agent's
-//! `promptCapabilities` say it reads them, after the text, which then ends
-//! with the same ordered image list OMP is given, so a replayed history can
-//! tell which receipt each image was. Any other file goes as a
+//! `promptCapabilities` say it reads them and it is within the inline limit,
+//! after the text, which then ends with the same ordered image list OMP is
+//! given, so a replayed history can tell which receipt each image was. Any
+//! other file, and an image that can't go inline, goes as a
 //! `resource_link`, which every ACP agent must accept; the agent reads it
 //! with its own tools.
 use super::super::image_references;
@@ -23,7 +24,6 @@ pub(super) fn build(
     attachments: &[Attachment],
     images_accepted: bool,
     max_image_bytes: u64,
-    label: &str,
     next_id: &mut dyn FnMut() -> String,
 ) -> Result<Prompt, String> {
     let ordered = image_references::ordered(text, attachments)?;
@@ -34,7 +34,6 @@ pub(super) fn build(
             .count(),
     )?;
     let mut message = text.to_owned();
-    let mut shown = text.to_owned();
     let mut images = Vec::new();
     let mut image_items = Vec::new();
     let mut listed = Vec::new();
@@ -61,26 +60,24 @@ pub(super) fn build(
             "webp" => Some("image/webp"),
             _ => None,
         };
-        match mime {
+        let mut bytes = Vec::new();
+        let size = std::fs::metadata(&path)
+            .map_err(|error| format!("Cannot attach {}: {error}", path.display()))?
+            .len();
+        if mime.is_some() && images_accepted && size <= max_image_bytes {
+            std::fs::File::open(&path)
+                .map_err(|error| format!("Cannot attach {}: {error}", path.display()))?
+                .take(max_image_bytes.saturating_add(1))
+                .read_to_end(&mut bytes)
+                .map_err(|error| format!("Cannot attach {}: {error}", path.display()))?;
+        }
+        // Only an image whose header reads goes inline; a damaged one
+        // would fail the turn.
+        let inline = (mime.is_some() && images_accepted && bytes.len() as u64 <= max_image_bytes)
+            .then(|| super::super::file_references::image_type(&bytes, u32::MAX))
+            .flatten();
+        match inline {
             Some(mime) => {
-                if !images_accepted {
-                    return Err(format!(
-                        "{label} does not accept images in a prompt; remove {}.",
-                        attachment.label()
-                    ));
-                }
-                let mut bytes = Vec::new();
-                std::fs::File::open(&path)
-                    .map_err(|error| format!("Cannot attach {}: {error}", path.display()))?
-                    .take(max_image_bytes.saturating_add(1))
-                    .read_to_end(&mut bytes)
-                    .map_err(|error| format!("Cannot attach {}: {error}", path.display()))?;
-                if bytes.len() as u64 > max_image_bytes {
-                    return Err(format!(
-                        "{} is larger than {label} accepts.",
-                        attachment.label()
-                    ));
-                }
                 images.push(
                     json!({"type": "image", "mimeType": mime, "data": STANDARD.encode(&bytes)}),
                 );
@@ -103,8 +100,17 @@ pub(super) fn build(
                     .and_then(|name| name.to_str())
                     .unwrap_or(&printable)
                     .to_owned();
-                shown.push_str("\nAttached file: ");
-                shown.push_str(&printable);
+                // The transcript shows the file itself, as it does an image.
+                image_items.push(super::super::file_references::item(
+                    next_id(),
+                    printable.clone(),
+                    attachment.reference.clone(),
+                ));
+                // A stored image keeps the label the message names it by.
+                let name = attachment
+                    .reference
+                    .as_ref()
+                    .map_or(name, |reference| reference.label());
                 links.push(json!({
                     "type": "resource_link",
                     "uri": file_uri(&printable),
@@ -133,13 +139,13 @@ pub(super) fn build(
         crate::chat::attachment_assets::retain(attachment)?;
     }
     let mut items = Vec::with_capacity(1 + image_items.len());
-    if !shown.is_empty() {
+    if !text.is_empty() {
         items.push(Item {
             started_at: None,
             id: next_id(),
             role: Role::User,
             content: ItemContent::Text {
-                text: shown,
+                text: text.to_owned(),
                 thinking: false,
                 phase: Phase::Final,
             },
