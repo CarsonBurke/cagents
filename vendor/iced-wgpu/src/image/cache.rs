@@ -18,6 +18,8 @@ pub struct Cache {
     vector: crate::image::vector::Cache,
     #[cfg(all(feature = "image", not(target_arch = "wasm32")))]
     worker: Worker,
+    #[cfg(all(feature = "image", not(target_arch = "wasm32")))]
+    uploads: u64,
 }
 
 impl Cache {
@@ -47,6 +49,23 @@ impl Cache {
             vector: crate::image::vector::Cache::default(),
             #[cfg(all(feature = "image", not(target_arch = "wasm32")))]
             worker,
+            #[cfg(all(feature = "image", not(target_arch = "wasm32")))]
+            uploads: 0,
+        }
+    }
+
+    /// Receives any finished background raster uploads and returns how many
+    /// have landed in this cache.
+    pub fn completed_uploads(&mut self) -> u64 {
+        #[cfg(all(feature = "image", not(target_arch = "wasm32")))]
+        {
+            self.receive();
+            self.uploads
+        }
+
+        #[cfg(not(all(feature = "image", not(target_arch = "wasm32"))))]
+        {
+            0
         }
     }
 
@@ -321,6 +340,7 @@ impl Cache {
                     entry,
                     bind_group,
                 } => {
+                    self.uploads = self.uploads.wrapping_add(1);
                     let callbacks = self.raster.pending.remove(&handle.id());
 
                     let allocation = if let Some(callbacks) = callbacks {
@@ -644,5 +664,112 @@ mod worker {
                 timeout: None,
             });
         }
+    }
+}
+
+#[cfg(all(test, feature = "image", not(target_arch = "wasm32")))]
+mod tests {
+    use crate::core::image::{self, Renderer as _};
+    use crate::core::{Color, Font, Pixels, Rectangle, Renderer as _, Size};
+    use crate::graphics::{Antialiasing, Shell, Viewport, shell};
+    use crate::{Engine, Renderer};
+
+    use std::future::Future;
+    use std::pin::pin;
+    use std::sync::mpsc;
+    use std::task::{Context, Poll, Waker};
+    use std::time::Duration;
+
+    fn ready<T>(future: impl Future<Output = T>) -> T {
+        let mut future = pin!(future);
+        let mut context = Context::from_waker(Waker::noop());
+
+        loop {
+            if let Poll::Ready(value) = future.as_mut().poll(&mut context) {
+                return value;
+            }
+        }
+    }
+
+    struct RedrawSignal(mpsc::Sender<()>);
+
+    impl shell::Notifier for RedrawSignal {
+        fn request_redraw(&self) {
+            let _ = self.0.send(());
+        }
+
+        fn invalidate_layout(&self) {
+            let _ = self.0.send(());
+        }
+    }
+
+    fn renderer_with_signal() -> Option<(Renderer, mpsc::Receiver<()>)> {
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::from_env()
+                .unwrap_or(wgpu::Backends::PRIMARY | wgpu::Backends::GL),
+            ..Default::default()
+        });
+        let adapter = ready(instance.request_adapter(
+            &wgpu::RequestAdapterOptions::default(),
+        ))
+        .ok()?;
+        let (device, queue) =
+            ready(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+                .ok()?;
+        let (tx, rx) = mpsc::channel();
+        let engine = Engine::new(
+            &adapter,
+            device,
+            queue,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            Some(Antialiasing::MSAAx4),
+            Shell::new(RedrawSignal(tx)),
+        );
+
+        Some((Renderer::new(engine, Font::DEFAULT, Pixels(16.0)), rx))
+    }
+
+    #[test]
+    fn large_raster_upload_notifies_and_renders_on_retained_present() {
+        let Some((mut renderer, redraws)) = renderer_with_signal() else {
+            eprintln!("skipped: no wgpu adapter to render with");
+            return;
+        };
+
+        // 1600x1200 RGBA = 7.68 MiB, well above MAX_SYNC_SIZE (2 MiB), so the
+        // first frame offloads the GPU upload to the background worker.
+        let width = 1600u32;
+        let height = 1200u32;
+        let pixel = [0xdc, 0x28, 0xb4, 0xff];
+        let mut rgba = Vec::with_capacity((width * height * 4) as usize);
+        for _ in 0..(width * height) {
+            rgba.extend_from_slice(&pixel);
+        }
+        let handle = image::Handle::from_rgba(width, height, rgba);
+
+        let size = 64u32;
+        let viewport = Viewport::with_physical_size(Size::new(size, size), 1.0);
+        let bounds = Rectangle::with_size(Size::new(size as f32, size as f32));
+
+        renderer.reset(bounds);
+        renderer.draw_image(image::Image::new(handle.clone()), bounds, bounds);
+
+        // First frame kicks off the async upload and draws only the backdrop.
+        let _first = renderer.screenshot(&viewport, Color::BLACK);
+
+        // The background worker must signal a redraw as soon as upload lands.
+        redraws
+            .recv_timeout(Duration::from_secs(5))
+            .expect("background upload should request a redraw promptly");
+
+        // Even without resetting layers (retained present), the next draw must
+        // pick up the completed upload and paint the image instead of blank.
+        let second = renderer.screenshot(&viewport, Color::BLACK);
+        let center = (((size / 2) * size + (size / 2)) * 4) as usize;
+        let actual = &second[center..center + 4];
+        assert!(
+            actual[0] > 180 && actual[1] < 80 && actual[2] > 140 && actual[3] == 255,
+            "expected uploaded magenta image on retained present, got {actual:?}"
+        );
     }
 }

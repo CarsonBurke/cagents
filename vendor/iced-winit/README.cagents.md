@@ -15,13 +15,15 @@ The app also uses an accessibility-preserving copy of Iced Responsive in
 crates/cagents-ui/src/ui_controls/responsive.rs and forwards transcript wrapper nodes. Remove
 these backports when the pinned dependency provides equivalent behavior.
 
-The hot-patch callback also wakes the native event loop after queuing its existing
-reload action. The callback runs outside the normal proxy worker, whose wake-up
-would otherwise be bypassed, leaving an idle window unchanged until another
-native event arrives. This change is confined to `debug::on_hotpatch`; ordinary
-proxy traffic retains the pinned implementation. The callback is inactive when
-Iced's hot feature is disabled. Remove this backport when the pinned dependency
-provides the equivalent wake-up.
+`Proxy::send_action` wakes the native event loop (`EventLoopProxy::wake_up`)
+after queuing a direct `UserEvent`. Callers outside the backpressured proxy
+worker — `Shell::request_redraw` and `Shell::invalidate_layout` (used by
+`iced_wgpu`'s background raster-image upload worker once an image over 2 MiB
+finishes uploading), `Proxy::send`, and `debug::on_hotpatch` — otherwise left
+queued actions unread while the event loop slept in `ControlFlow::Wait` until
+an unrelated native event arrived (#3518). The `proxy_wakeup` contract in
+`cagents-iced-contracts` covers this. Remove this backport when the pinned
+dependency wakes the event loop from `Proxy::send_action`.
 
 The pinned window_clipboard revision returns no raw MIME data on X11. The
 clipboard bridge therefore uses its existing public X11 Context for bounded
