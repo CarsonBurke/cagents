@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import shutil
 import signal
 import socket
@@ -956,6 +957,19 @@ os.execv({real_tar!r}, [{real_tar!r}, *args])
         self.assertFalse(self.prefix.exists())
         self.assertFalse(self.calls.exists(), 'an incomplete archive executed its coordinator')
         self.assertEqual(list(self.downloads.iterdir()), [])
+
+    def test_a_prefix_without_room_for_the_release_is_refused_before_anything_changes(self):
+        self.add_browser_to_archive()
+        df = self.tools / "df"
+        # The prefix does not exist yet: the room asked about is its parent's.
+        self.executable(df, '#!/bin/sh\n[ "$3" = "$FIXTURE_SPACE_DIRECTORY" ] || exit 9\n'
+                        'printf "Filesystem 1024-blocks Used Available Capacity Mounted on\\n"\n'
+                        'printf "fixture 100000 99000 %s 99%% /\\n" "$FIXTURE_AVAILABLE_KIB"\n')
+        self.environment.update(FIXTURE_SPACE_DIRECTORY=str(self.directory), FIXTURE_AVAILABLE_KIB="8")
+        self.assert_archive_refused(
+            rf"cagents {VERSION} needs 1 MiB free in {re.escape(str(self.directory))}, which has 0 MiB")
+        self.environment["FIXTURE_AVAILABLE_KIB"] = "100000"
+        self.assert_installed(self.install(), 'candidate')
 
     def test_archive_requires_the_ui_lease_marker_independently_of_autostart(self):
         self.assert_missing_member_rejected('bin/.cagents-ui-lease-v1')
