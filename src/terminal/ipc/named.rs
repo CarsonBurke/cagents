@@ -1166,9 +1166,12 @@ mod tests {
             host_incarnation: "incarnation".into(),
         };
         let feature = AutomationJson::CAPABILITY;
-        // An event definition, which only this capability carries.
-        let definition = builtin::default(
+        // An event definition, which only this capability carries, at a
+        // fixed version of the built-in: version 2 also carries the reuse
+        // time, and a later version must not change what was recorded.
+        let definition = builtin::default_at(
             builtin::PERMISSION_REVIEWER,
+            2,
             crate::agent_execution::Target {
                 repository: "/repo".into(),
                 directory: "/repo".into(),
