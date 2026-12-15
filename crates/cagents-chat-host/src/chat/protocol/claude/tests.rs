@@ -19451,3 +19451,71 @@ fn opening_a_conversation_reads_back_its_blocked_calls_in_their_scopes() {
     let history = History::open(&config, &cwd, SESSION, None).unwrap();
     assert!(history.blocked_calls.is_empty());
 }
+
+#[test]
+fn the_conversations_to_do_list_is_its_plan_and_a_subagents_is_not() {
+    let mut adapter = Claude::default();
+    let plans = |step: &Step| -> Vec<Vec<chat::PlanStep>> {
+        step.events
+            .iter()
+            .filter_map(|event| match event {
+                Event::Plan { steps } => Some(steps.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    let todos = json!({"todos":[
+        {"content":"Reproduce the race","status":"completed","activeForm":"Reproducing"},
+        {"content":"  ","status":"pending","activeForm":""},
+        {"content":"Hold the lock","status":"in_progress","activeForm":"Holding"},
+        {"content":"Run the tests","status":"pending","activeForm":"Running"}
+    ]});
+    let step = adapter
+        .receive(scoped_call(
+            None,
+            "todo-carrier",
+            "todo",
+            "TodoWrite",
+            todos.clone(),
+        ))
+        .unwrap();
+    assert_eq!(
+        plans(&step),
+        [vec![
+            chat::PlanStep {
+                text: "Reproduce the race".into(),
+                status: chat::PlanState::Done,
+            },
+            chat::PlanStep {
+                text: "Hold the lock".into(),
+                status: chat::PlanState::Active,
+            },
+            chat::PlanStep {
+                text: "Run the tests".into(),
+                status: chat::PlanState::Pending,
+            },
+        ]]
+    );
+    adapter.receive(json!({"type":"assistant","uuid":"launch","message":{"id":"launch","content":[{"type":"tool_use","id":"agent","name":"Agent","input":{"description":"Helper"}}]}})).unwrap();
+    let child = adapter
+        .receive(scoped_call(
+            Some("agent"),
+            "child-todo-carrier",
+            "child-todo",
+            "TodoWrite",
+            todos,
+        ))
+        .unwrap();
+    assert!(plans(&child).is_empty(), "a subagent's list is its own");
+    // Any other tool publishes no plan.
+    let other = adapter
+        .receive(scoped_call(
+            None,
+            "read-carrier",
+            "read",
+            "Read",
+            json!({"file_path":"a.rs"}),
+        ))
+        .unwrap();
+    assert!(plans(&other).is_empty());
+}

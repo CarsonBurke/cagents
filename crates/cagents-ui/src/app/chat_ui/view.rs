@@ -707,7 +707,7 @@ pub(super) fn message_actions<'a>(
 /// glances at rather than becoming the pane: past this height it scrolls, and
 /// a twenty-step plan therefore costs the conversation no more room than a
 /// three-step one.
-const PLAN_CEILING: f32 = 120.0;
+const PLAN_CEILING: f32 = 176.0;
 
 /// Waiting prompts stay within reach without taking over the conversation.
 const QUEUE_CEILING: f32 = 180.0;
@@ -6576,82 +6576,15 @@ impl Runtime {
     ///
     /// Only the newest plan is drawn, and only as its steps' current state:
     /// the point of a pinned plan is what is left, not the document the agent
-    /// wrote about it. Each step is one unwrapped line, and the block scrolls
-    /// past [`PLAN_CEILING`], so a plan cannot take the pane from the
-    /// conversation it is about.
+    /// wrote about it. It is a card of its own, headed by how far along it is;
+    /// its steps scroll under that heading past [`PLAN_CEILING`], so a plan
+    /// cannot take the pane from the conversation it is about.
     fn plan_view(&self) -> Option<Element<'_, Message>> {
         let plan = self.snapshot.plan.as_slice();
         if plan.is_empty() {
             return None;
         }
-        let done = plan
-            .iter()
-            .filter(|entry| entry.status == chat::PlanState::Done)
-            .count();
-        let mut rows: Vec<Element<'_, Message>> = vec![
-            design::caption(format!("Plan · {done} of {} done", plan.len()))
-                .class(cosmic::theme::Text::Custom(design::muted_text))
-                .into(),
-        ];
-        rows.extend(plan.iter().map(|entry| -> Element<'_, Message> {
-            // The step in hand is pointed at, still: the transcript's one
-            // activity indicator already says that the agent is working.
-            let marker: Element<'_, Message> = match entry.status {
-                chat::PlanState::Active => widget::icon(Icon::ChevronRight.handle())
-                    .size(design::COMPACT_ICON_SIZE)
-                    .class(cosmic::theme::Svg::Custom(std::rc::Rc::new(|theme| {
-                        cosmic::iced::widget::svg::Style {
-                            color: Some(design::accent_color(theme)),
-                        }
-                    })))
-                    .into(),
-                chat::PlanState::Done => widget::icon(Icon::Check.handle())
-                    .size(design::COMPACT_ICON_SIZE)
-                    .into(),
-                chat::PlanState::Pending => widget::icon(Icon::Minus.handle())
-                    .size(design::COMPACT_ICON_SIZE)
-                    .into(),
-            };
-            let text = design::caption(entry.text.as_str())
-                .wrapping(iced::widget::text::Wrapping::None)
-                .width(Length::Fill);
-            widget::row::with_children(vec![
-                marker,
-                // The step in hand keeps the reader's ink; what is finished and
-                // what has not started are context for it.
-                match entry.status {
-                    chat::PlanState::Active => text,
-                    _ => text.class(cosmic::theme::Text::Custom(design::muted_text)),
-                }
-                .into(),
-            ])
-            .spacing(step::GAP_XS)
-            .align_y(Alignment::Center)
-            .into()
-        }));
-        Some(
-            widget::container(
-                widget::scrollable(
-                    widget::column::with_children(rows)
-                        .spacing(step::GAP_XS)
-                        .padding(design::with_vertical_rail(iced::Padding::from([
-                            step::GAP_XS,
-                            step::GAP_S,
-                        ]))),
-                )
-                .direction(iced::widget::scrollable::Direction::Vertical(
-                    design::scrollbar(),
-                )),
-            )
-            .max_height(PLAN_CEILING)
-            .class(design::surface(
-                Some(design::raised),
-                [design::RADIUS_M; 4],
-                true,
-            ))
-            .width(Length::Fill)
-            .into(),
-        )
+        Some(plan_card(plan, works_on_plan(&self.snapshot)))
     }
 
     /// The submit modes the send controls expose, in the order the keyboard
@@ -10664,6 +10597,153 @@ fn plan_view<'a>(
         true,
     ))
     .max_height(ceiling)
+    .width(Length::Fill)
+    .into()
+}
+
+/// How wide a plan step's marker is: the check, spinner or pointer before
+/// its text, and the empty room a pending step keeps so every step's text
+/// starts at one edge.
+const PLAN_MARKER: f32 = design::LEADING_ICON_SIZE as f32;
+
+/// A step of a plan reads in at most this many lines; past them it ends in
+/// an ellipsis, so one long step does not push the rest out of the card.
+const PLAN_STEP_LINES: usize = 2;
+
+/// Whether the agent is at work on its plan's step in hand. A turn that
+/// ended, or one waiting on the reader, leaves the step pointed at instead:
+/// a spinner there would say work goes on that doesn't.
+fn works_on_plan(snapshot: &chat::Snapshot) -> bool {
+    snapshot.busy && !snapshot.waiting && snapshot.requests.is_empty()
+}
+
+/// What stands before a plan step's text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PlanMarker {
+    /// A finished step, in the success tone.
+    Check,
+    /// The step in hand while the agent works on it.
+    Spinner,
+    /// The step in hand while the agent is not at work: its turn ended, or
+    /// it waits on the reader.
+    Pointer,
+    /// A step not yet started, which keeps the marker's room empty.
+    None,
+}
+
+impl PlanMarker {
+    fn of(status: chat::PlanState, working: bool) -> Self {
+        match status {
+            chat::PlanState::Done => Self::Check,
+            chat::PlanState::Active if working => Self::Spinner,
+            chat::PlanState::Active => Self::Pointer,
+            chat::PlanState::Pending => Self::None,
+        }
+    }
+}
+
+/// The pinned plan as a card: a heading with the plan glyph and how many of
+/// its steps are done, then each step, done ones checked in the success tone
+/// and struck through, the one in hand marked by a spinner while `working`
+/// and by a pointer otherwise, and pending ones plain.
+fn plan_card<'a>(plan: &'a [chat::PlanStep], working: bool) -> Element<'a, Message> {
+    let done = plan
+        .iter()
+        .filter(|entry| entry.status == chat::PlanState::Done)
+        .count();
+    let tinted = |icon: Icon, tone: fn(&cosmic::Theme) -> iced::Color| -> Element<'a, Message> {
+        widget::icon(icon.handle())
+            .size(design::LEADING_ICON_SIZE)
+            .class(cosmic::theme::Svg::Custom(std::rc::Rc::new(move |theme| {
+                cosmic::iced::widget::svg::Style {
+                    color: Some(tone(theme)),
+                }
+            })))
+            .into()
+    };
+    let heading = widget::row::with_children(vec![
+        tinted(Icon::Plan, design::muted_icon_color),
+        design::body("Plan")
+            .font(design::transcript_name_font())
+            .width(Length::Fill)
+            .into(),
+        design::caption(format!("{done} of {}", plan.len())).into(),
+    ])
+    .spacing(step::GAP_S)
+    .align_y(Alignment::Center);
+    let steps = plan.iter().map(|entry| -> Element<'a, Message> {
+        let marker: Element<'a, Message> = match PlanMarker::of(entry.status, working) {
+            PlanMarker::Check => tinted(Icon::Check, design::success_color),
+            PlanMarker::Spinner => {
+                crate::ui_controls::activity_spinner(PLAN_MARKER, design::accent_color)
+            }
+            PlanMarker::Pointer => tinted(Icon::ChevronRight, design::accent_color),
+            PlanMarker::None => widget::Space::new().into(),
+        };
+        let lines = iced::advanced::text::EllipsizeHeightLimit::Lines(PLAN_STEP_LINES);
+        let text: Element<'a, Message> = if entry.status == chat::PlanState::Done {
+            let struck: [iced::widget::text::Span<'a, ()>; 1] =
+                [iced::widget::span(entry.text.as_str()).strikethrough(true)];
+            // What is finished is context for what is left: muted, and
+            // struck through so it reads as done without its check.
+            widget::container(
+                iced::widget::rich_text(struck)
+                    .size(design::TEXT_BODY)
+                    .line_height(iced::widget::text::LineHeight::Absolute(
+                        design::LINE_BODY.into(),
+                    ))
+                    .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+                    .ellipsize(iced::advanced::text::Ellipsize::End(lines))
+                    .class(cosmic::theme::Text::Custom(design::muted_text))
+                    .width(Length::Fill),
+            )
+            // Rich text keeps its whole paragraph's height under a line
+            // limit, so the room is limited to the lines it shows.
+            .max_height(design::LINE_BODY * PLAN_STEP_LINES as f32)
+            .clip(true)
+            .width(Length::Fill)
+            .into()
+        } else {
+            design::body(entry.text.as_str())
+                .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+                .ellipsize(iced::advanced::text::Ellipsize::End(lines))
+                .width(Length::Fill)
+                .into()
+        };
+        widget::row::with_children(vec![
+            // The marker sits on the step's first line, not its middle.
+            widget::container(marker)
+                .width(PLAN_MARKER)
+                .height(design::LINE_BODY)
+                .center_y(design::LINE_BODY)
+                .into(),
+            text,
+        ])
+        .spacing(step::GAP_S)
+        .into()
+    });
+    widget::container(
+        widget::column::with_children(vec![
+            heading.into(),
+            widget::scrollable(
+                widget::column::with_children(steps.collect::<Vec<_>>())
+                    .spacing(step::GAP_XS)
+                    .padding(design::with_vertical_rail(iced::Padding::ZERO)),
+            )
+            .direction(iced::widget::scrollable::Direction::Vertical(
+                design::scrollbar(),
+            ))
+            .into(),
+        ])
+        .spacing(step::GAP_S),
+    )
+    .padding(iced::Padding::from([step::GAP_S, step::GAP_M]))
+    .max_height(PLAN_CEILING)
+    .class(design::surface(
+        Some(design::raised),
+        [design::RADIUS_M; 4],
+        true,
+    ))
     .width(Length::Fill)
     .into()
 }

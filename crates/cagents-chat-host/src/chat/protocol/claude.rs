@@ -4073,6 +4073,14 @@ impl Claude {
                                 self.edit_tools
                                     .insert(ScopedId::new(child, &tool_id), name.into());
                             }
+                            // The conversation's own to-do list is its plan,
+                            // replaced whole by each call; a subagent's is
+                            // its own and not the conversation's.
+                            if child.is_none()
+                                && let Some(steps) = todo_plan(name, input)
+                            {
+                                step.events.push(Event::Plan { steps });
+                            }
                             if name == "Skill" {
                                 let call = ScopedId::new(child, &tool_id);
                                 if self.loaded_skills.contains(&call) {
@@ -6083,6 +6091,16 @@ impl Adapter for Claude {
                     background: Some(false),
                 });
             }
+            // The plan the conversation last published is the one it works
+            // to when it opens again: each to-do list replaces the last.
+            let plan = history_step
+                .events
+                .iter()
+                .rev()
+                .find_map(|event| match event {
+                    Event::Plan { steps } => Some(steps.clone()),
+                    _ => None,
+                });
             let (rows, mut children): (Vec<_>, Vec<_>) =
                 history_step.events.into_iter().partition(|event| {
                     matches!(
@@ -6118,6 +6136,7 @@ impl Adapter for Claude {
                 has_earlier: history.offset > 0,
             });
             step.events.extend(children);
+            step.events.extend(plan.map(|steps| Event::Plan { steps }));
             self.history = Some(history);
         }
         if self.history_only {
@@ -9665,6 +9684,31 @@ fn commentary_item(id: String, text: String) -> Item {
         started_at: None,
         at: None,
     }
+}
+/// The plan a call of Claude's `TodoWrite` publishes: its whole to-do list,
+/// each item's text with its state. `None` for any other tool, or a call
+/// whose list has not arrived.
+fn todo_plan(name: &str, input: &Value) -> Option<Vec<chat::PlanStep>> {
+    if name != "TodoWrite" {
+        return None;
+    }
+    let todos = input["todos"].as_array()?;
+    Some(
+        todos
+            .iter()
+            .filter_map(|todo| {
+                let text = todo["content"].as_str()?.trim();
+                (!text.is_empty()).then(|| chat::PlanStep {
+                    text: text.to_owned(),
+                    status: match todo["status"].as_str() {
+                        Some("completed") => chat::PlanState::Done,
+                        Some("in_progress") => chat::PlanState::Active,
+                        _ => chat::PlanState::Pending,
+                    },
+                })
+            })
+            .collect(),
+    )
 }
 /// Map a Claude tool call onto the transcript's richer variants.
 ///
