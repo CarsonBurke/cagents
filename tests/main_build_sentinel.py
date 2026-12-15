@@ -1110,6 +1110,129 @@ if Path('warning-' + lane).exists():
         self.tick()
         self.assertEqual(sum(sha == failing for sha, _ in self.recorded_tests()), len(sentinel.TEST_LANES))
 
+    def test_passing_required_verdict_on_main_clears_open_test_failure_issue(self):
+        self.tick()
+        (self.origin / "failing-ui").touch()
+        failing = self.commit("break a UI test")
+        self.now += sentinel.TEST_PASS_COOLDOWN
+        self.tick()
+        state_file = self.state / "state.json"
+        self.assertTrue(json.loads(state_file.read_text())["tests_failing"])
+        self.assertEqual(json.loads(state_file.read_text())["tested"], failing)
+
+        # A passing requested verdict for an older commit must NOT clear the issue.
+        with patch.object(sentinel.time, "time", return_value=self.now):
+            self.assertTrue(sentinel.require_tests(self.repo, self.state, self.first)["passed"])
+        self.assertNotIn("tests_pending", json.loads(state_file.read_text()))
+
+        # A passing requested verdict for an unmerged side branch must NOT clear the issue.
+        (self.origin / "failing-ui").unlink()
+        self.command("git", "-C", str(self.origin), "checkout", "-q", "-b", "side-branch", failing)
+        (self.origin / "side.txt").write_text("fix on side branch\n")
+        self.command("git", "-C", str(self.origin), "add", "-A")
+        self.command("git", "-C", str(self.origin), "commit", "-qm", "side branch fix")
+        side_sha = self.command("git", "-C", str(self.origin), "rev-parse", "HEAD")
+        self.command("git", "-C", str(self.origin), "checkout", "-q", "main")
+        self.command("git", "-C", str(self.repo), "fetch", "-q", "origin", "side-branch")
+        with patch.object(sentinel.time, "time", return_value=self.now):
+            self.assertTrue(sentinel.require_tests(self.repo, self.state, side_sha)["passed"])
+        self.assertNotIn("tests_pending", json.loads(state_file.read_text()))
+
+        # A passing requested verdict on main descending from the failing commit hands
+        # off via tests_pending even when origin/main is stale locally, so the next
+        # tick closes the issue without re-testing.
+        (self.origin / "failing-ui").unlink()
+        fixed = self.commit("fix the UI test on main")
+        # Fetch the object without advancing origin/main so rev-parse succeeds on stale origin/main.
+        self.command("git", "-C", str(self.repo), "fetch", "-q", "origin", f"{fixed}:refs/tmp/fixed")
+        with patch.object(sentinel.time, "time", return_value=self.now):
+            self.assertTrue(sentinel.require_tests(self.repo, self.state, fixed)["passed"])
+        self.assertEqual(json.loads(state_file.read_text())["tests_pending"], fixed)
+        # Re-querying an already-cached passing verdict while tests_pending is cleared
+        # (or already queued) still hands off cleanly when tests_failing is True.
+        state = json.loads(state_file.read_text())
+        state.pop("tests_pending")
+        state["background_tests"] = {"sha": failing, "lanes": {"cli": {"status": 0, "seconds": 1}}}
+        state_file.write_text(json.dumps(state))
+        recorded = self.recorded_tests()
+        with patch.object(sentinel.time, "time", return_value=self.now):
+            self.assertTrue(sentinel.require_tests(self.repo, self.state, fixed)["passed"])
+        self.assertEqual(json.loads(state_file.read_text())["tests_pending"], fixed)
+        self.assertEqual(self.recorded_tests(), recorded)
+        self.now += 120
+        self.tick()
+        after = json.loads(state_file.read_text())
+        self.assertFalse(after["tests_failing"])
+        self.assertEqual(after["tested"], fixed)
+        self.assertEqual(after["tests_last_good"], fixed)
+        self.assertNotIn("tests_pending", after)
+        self.assertNotIn("background_tests", after)
+        self.assertEqual(self.recorded_tests(), recorded)
+        self.assertEqual((self.state / "test-issue.md").read_text(),
+                         f"Main's tests pass at `{fixed}` on fw16 in every lane.\n")
+        self.assertIn(["issue", "close", str(after["test_issue"]), "--repo", "fixture/repository"],
+                      self.recorded())
+
+        # A newer commit after `fixed` is still tested normally once cooldown elapses.
+        newer = self.commit("commit after recovery")
+        self.now += sentinel.TEST_PASS_COOLDOWN
+        self.tick()
+        self.assertEqual(json.loads(state_file.read_text())["tested"], newer)
+
+    def test_exact_verdict_recovery_respects_pending_order(self):
+        self.tick()
+        state_file = self.state / "state.json"
+
+        # Break main, report failure, then land fixed -> newer_failing -> newer_passing.
+        (self.origin / "failing-ui").touch()
+        failing1 = self.commit("break ui first")
+        self.now += sentinel.TEST_PASS_COOLDOWN
+        self.tick()
+        (self.origin / "failing-ui").unlink()
+        fixed = self.commit("fix ui")
+        (self.origin / "failing-ui").touch()
+        failing2 = self.commit("break ui second")
+        (self.origin / "failing-ui").unlink()
+        newer_fixed = self.commit("fix ui second")
+        self.command("git", "-C", str(self.repo), "fetch", "-q", "origin", "main")
+
+        # Seed verdicts for all three descending commits.
+        with patch.object(sentinel.time, "time", return_value=self.now):
+            self.assertFalse(sentinel.require_tests(self.repo, self.state, failing2)["passed"])
+            self.assertTrue(sentinel.require_tests(self.repo, self.state, newer_fixed)["passed"])
+        # Newer passing pending must not be overwritten by older `fixed`.
+        self.assertEqual(json.loads(state_file.read_text())["tests_pending"], newer_fixed)
+        with patch.object(sentinel.time, "time", return_value=self.now):
+            self.assertTrue(sentinel.require_tests(self.repo, self.state, fixed)["passed"])
+        self.assertEqual(json.loads(state_file.read_text())["tests_pending"], newer_fixed)
+
+        # Newer failing pending must also not be overwritten by older `fixed`.
+        state = json.loads(state_file.read_text())
+        state["tests_pending"] = failing2
+        state_file.write_text(json.dumps(state))
+        with patch.object(sentinel.time, "time", return_value=self.now):
+            self.assertTrue(sentinel.require_tests(self.repo, self.state, fixed)["passed"])
+        self.assertEqual(json.loads(state_file.read_text())["tests_pending"], failing2)
+
+        # Unreported first failure (tests_failing=False, failing tests_pending) IS
+        # superseded by a strictly newer passing commit so no stale issue opens.
+        state = json.loads(state_file.read_text())
+        state["tests_failing"] = False
+        state["tested"] = self.first
+        state["tests_pending"] = failing2
+        state_file.write_text(json.dumps(state))
+        with patch.object(sentinel.time, "time", return_value=self.now):
+            self.assertTrue(sentinel.require_tests(self.repo, self.state, newer_fixed)["passed"])
+        self.assertEqual(json.loads(state_file.read_text())["tests_pending"], newer_fixed)
+        before_gh = len(self.recorded())
+        self.now += 120
+        self.tick()
+        after = json.loads(state_file.read_text())
+        self.assertFalse(after["tests_failing"])
+        self.assertEqual(after["tested"], newer_fixed)
+        self.assertEqual(after["tests_last_good"], newer_fixed)
+        self.assertEqual(len(self.recorded()), before_gh)
+
     def test_an_exact_verdict_is_reported_during_infrastructure_backoff(self):
         self.tick()
         state_file = self.state / "state.json"
@@ -1139,7 +1262,7 @@ if Path('warning-' + lane).exists():
         self.assertIn("error: 1 target failed:", body)
         self.assertNotIn("passing_number_", body)
         self.assertNotIn("later_number_", body)
-        self.assertIn("`RUST_TEST_THREADS=2 scripts/cargo-gate test --locked --all-targets --no-fail-fast "
+        self.assertIn(f"`RUST_TEST_THREADS={sentinel.TEST_THREADS['ui']} scripts/cargo-gate test --locked --all-targets --no-fail-fast "
                       + " ".join(sentinel.TEST_LANES["ui"]) + "`", body)
 
     def test_the_issue_keeps_child_stderr_after_a_nested_libtest_summary(self):
@@ -1204,7 +1327,7 @@ if Path('warning-' + lane).exists():
         with patch.object(sentinel, "github"):
             sentinel.report_tests(self.state, {"test_issue": 1}, verdict)
         body = (self.state / "test-issue.md").read_text()
-        self.assertIn(f"`RUST_TEST_THREADS=2 {' '.join(command)}`", body)
+        self.assertIn(f"`RUST_TEST_THREADS={sentinel.TEST_THREADS['browser']} {' '.join(command)}`", body)
 
     def test_a_lane_stopped_outside_the_code_keeps_no_verdict_and_is_tested_again_later(self):
         self.tick()
