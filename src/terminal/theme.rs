@@ -138,6 +138,134 @@ mod tests {
         }
     }
 
+    fn rgb(value: u32) -> crate::terminal::Rgb {
+        hex(value).into()
+    }
+
+    /// Every preset's sixteen colors, and Dark and Light as drawn on
+    /// COSMIC's panes, read as text on the background they are drawn on,
+    /// and those that already did are untouched.
+    #[test]
+    fn every_palette_color_reads_as_text_on_its_background() {
+        let presets = TerminalTheme::PRESETS
+            .iter()
+            .filter(|(theme, _, _)| *theme != TerminalTheme::Auto)
+            .map(|&(theme, _, _)| (format!("{theme:?}"), theme.palette()));
+        let panes = [
+            (TerminalTheme::Dark, pane(0x1b1b1b, 0xe6e6e6)),
+            (TerminalTheme::Light, pane(0xd7d7d7, 0x1b1b1b)),
+        ]
+        .map(|(theme, pane)| {
+            (
+                format!("{theme:?} on its pane"),
+                theme.palette().on_pane(pane),
+            )
+        });
+        let mut lifted = 0;
+        for (name, palette) in presets.chain(panes) {
+            let mut ink = LegibleInk::default();
+            for (index, color) in palette.ansi.into_iter().enumerate() {
+                let drawn =
+                    ThemeColor::from(ink.ink("x", color.into(), palette.background.into(), true));
+                let had = color.contrast(palette.background);
+                let reached = drawn.contrast(palette.background);
+                if had >= MINIMUM_TEXT_CONTRAST {
+                    assert_eq!(drawn, color, "{name} color {index} already read");
+                } else {
+                    lifted += 1;
+                    assert!(
+                        reached >= MINIMUM_TEXT_CONTRAST,
+                        "{name} color {index}: {reached}"
+                    );
+                    // No further than an 8-bit step's rounding past the floor.
+                    assert!(
+                        reached < MINIMUM_TEXT_CONTRAST + 0.1,
+                        "{name} color {index}: {reached}"
+                    );
+                }
+            }
+        }
+        assert!(lifted > 0);
+        // The faint colors #7917 named: Dark's black (1.9:1) and bright black
+        // (2.6:1), which carries autosuggestions and comments, keep their
+        // blue-gray hue as they are lifted.
+        let dark = TerminalTheme::Dark.palette();
+        for slot in [0, 8] {
+            let drawn = ThemeColor::from(LegibleInk::default().ink(
+                "x",
+                dark.ansi[slot].into(),
+                dark.background.into(),
+                true,
+            ));
+            let (r, g, b) = drawn.rgb();
+            assert!(b > g && g > r, "{drawn:?}");
+            assert!(drawn.contrast(dark.background) >= MINIMUM_TEXT_CONTRAST);
+        }
+    }
+
+    /// Black and bright black stay as designed where a program paints them
+    /// behind text, and text on a bright chip keeps the black that already
+    /// reads there.
+    #[test]
+    fn faint_colors_keep_their_shade_as_backgrounds_and_where_they_read() {
+        let dark = TerminalTheme::Dark.palette();
+        let black = rgb(dark.ansi[0].0);
+        let yellow = rgb(dark.ansi[3].0);
+        let mut ink = LegibleInk::default();
+        assert_eq!(ink.ink("x", black, yellow, true), black);
+        // White text on a black bar reads against the bar, not the screen.
+        let white = rgb(dark.ansi[15].0);
+        assert_eq!(ink.ink("x", white, black, true), white);
+        // The cache answers for the pair it was asked about only.
+        assert_ne!(ink.ink("x", black, rgb(dark.background.0), true), black);
+        assert_eq!(ink.ink("x", black, yellow, true), black);
+    }
+
+    #[test]
+    fn drawings_keep_their_colors_and_blank_cells_follow_the_text() {
+        let (black, background) = (rgb(0x3b4252), rgb(0x101010));
+        let mut ink = LegibleInk::default();
+        for text in ["\u{2500}", "\u{2580}", "\u{2588}", "\u{e0b0}", "\u{1fb00}"] {
+            assert_eq!(ink.ink(text, black, background, true), black, "{text:?}");
+        }
+        // A space or an empty cell is lifted with the text around it, so a
+        // selection, drawn in the foreground, stays one color across the
+        // words it covers.
+        for text in [
+            "x",
+            " ",
+            "",
+            "\u{2800}\u{28ff}",
+            "\u{25a0}",
+            "\u{e0a0}",
+            "\u{1fbf7}",
+        ] {
+            assert_ne!(ink.ink(text, black, background, true), black, "{text:?}");
+        }
+        // Text a program drew in its background's own color was hidden on
+        // purpose; a theme color that is its background, as Solarized
+        // Dark's bright black is, still reads.
+        assert_eq!(ink.ink("~", background, background, false), background);
+        assert_ne!(ink.ink("~", background, background, true), background);
+    }
+
+    /// On a mid-tone ground, where either side could reach the ratio, a
+    /// color exactly as light as the ground goes to the side with more room
+    /// rather than always lightening.
+    #[test]
+    fn a_color_as_light_as_its_ground_leaves_toward_the_side_with_room() {
+        for (gray, lighter) in [(0x666666, true), (0x888888, false)] {
+            let ground = hex(gray);
+            let moved = ground.keeping_contrast(ground, 3.0);
+            assert!(moved.contrast(ground) >= 3.0, "{gray:06x}: {moved:?}");
+            assert_eq!(
+                moved.luminance() > ground.luminance(),
+                lighter,
+                "{gray:06x}: {moved:?}"
+            );
+        }
+    }
+
     #[test]
     fn a_moved_color_stays_on_its_side_of_the_pane() {
         // Dark's black is lighter than its own background but darker than
@@ -209,14 +337,7 @@ impl ThemeColor {
 
     fn linear(self) -> [f32; 3] {
         let (r, g, b) = self.rgb();
-        [r, g, b].map(|channel| {
-            let c = f32::from(channel) / 255.0;
-            if c <= 0.040_45 {
-                c / 12.92
-            } else {
-                ((c + 0.055) / 1.055).powf(2.4)
-            }
-        })
+        [r, g, b].map(linear_channel)
     }
 
     /// Rounds each channel up or down, so that a color moved to a contrast
@@ -265,6 +386,11 @@ impl ThemeColor {
         let darker = (ground + 0.05) / ratio - 0.05;
         let lighter = ratio * (ground + 0.05) - 0.05;
         let darken = match (darker >= 0.0, lighter <= 1.0) {
+            // A color as light as its ground, such as a black that is the
+            // background itself, leaves toward the side with more room.
+            (true, true) if luminance == ground => {
+                contrast_of(0.0, ground) > contrast_of(1.0, ground)
+            }
             (true, true) => luminance < ground,
             (reaches_darker, reaches_lighter) if reaches_darker != reaches_lighter => {
                 reaches_darker
@@ -314,6 +440,114 @@ impl ThemeColor {
 
 fn contrast_of(a: f32, b: f32) -> f32 {
     (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+/// The light an 8-bit sRGB channel emits, from a table: a terminal checks
+/// the contrast of every cell it captures.
+fn linear_channel(channel: u8) -> f32 {
+    static TABLE: std::sync::LazyLock<[f32; 256]> = std::sync::LazyLock::new(|| {
+        std::array::from_fn(|channel| {
+            let c = channel as f32 / 255.0;
+            if c <= 0.040_45 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        })
+    });
+    TABLE[usize::from(channel)]
+}
+
+/// The least contrast a terminal's text keeps against the cell it is drawn
+/// on: WCAG's floor for large text and marks. Faint palette colors, such as
+/// the bright black that carries autosuggestions and comments or a black
+/// that is the background itself, are lifted to it wherever they are text,
+/// while every color stays as designed where it is a cell's background.
+pub const MINIMUM_TEXT_CONTRAST: f32 = 3.0;
+
+impl From<super::Rgb> for ThemeColor {
+    fn from(color: super::Rgb) -> Self {
+        Self::from_rgb(color.red, color.green, color.blue)
+    }
+}
+
+impl From<ThemeColor> for super::Rgb {
+    fn from(color: ThemeColor) -> Self {
+        let (red, green, blue) = color.rgb();
+        Self { red, green, blue }
+    }
+}
+
+/// The ink a terminal draws each cell's text with: its own color where that
+/// reads at [`MINIMUM_TEXT_CONTRAST`] against the cell's background, and
+/// otherwise that color moved, keeping its hue, just far enough to. A color
+/// that is too faint as text is unchanged as a background, so a black bar
+/// stays black while black text on it can be read, and dark text on a
+/// bright chip keeps its contrast.
+///
+/// Text a program drew in exactly its background's color is left hidden,
+/// as it meant, unless the theme rather than the program put the two
+/// together: one of the theme's sixteen colors on the terminal's own
+/// background, as Solarized Dark's bright black, which fish draws its
+/// autosuggestions in, is that theme's background.
+///
+/// Block, box-drawing and Powerline glyphs are drawings whose edges meet
+/// the cells beside them, such as a half block pairing two colors into an
+/// image's pixels, so they keep their colors.
+///
+/// Neighbouring cells almost always share their colors, so the last answer
+/// is kept for the next cell.
+#[derive(Debug, Default)]
+pub struct LegibleInk {
+    last: Option<(super::Rgb, super::Rgb, super::Rgb)>,
+}
+
+impl LegibleInk {
+    /// `themed` says the text's color is one of the theme's sixteen ANSI
+    /// colors and the cell's background is the terminal's own, so the theme
+    /// rather than the program chose both.
+    pub fn ink(
+        &mut self,
+        text: &str,
+        foreground: super::Rgb,
+        background: super::Rgb,
+        themed: bool,
+    ) -> super::Rgb {
+        // A space or an empty cell, such as a wide glyph's second half, is
+        // lifted with its neighbours, because a selection and an underline
+        // are drawn in a cell's foreground. Text a program drew in its own
+        // background's color is hidden on purpose, as an editor hides the
+        // filler past a buffer's end.
+        if text.chars().next().is_some_and(is_cell_drawing) || (foreground == background && !themed)
+        {
+            return foreground;
+        }
+        if let Some((from, on, ink)) = self.last
+            && (from, on) == (foreground, background)
+        {
+            return ink;
+        }
+        let ink = ThemeColor::from(foreground)
+            .keeping_contrast(background.into(), MINIMUM_TEXT_CONTRAST)
+            .into();
+        self.last = Some((foreground, background, ink));
+        ink
+    }
+}
+
+/// Glyphs drawn to fill their cell edge to edge and join their neighbours.
+fn is_cell_drawing(glyph: char) -> bool {
+    matches!(
+        u32::from(glyph),
+        // Box drawing and block elements.
+        0x2500..=0x259f
+            // Powerline separators and their Nerd Font extensions, after
+            // its branch, line-number and padlock symbols, which are text.
+            | 0xe0b0..=0xe0d7
+            // Symbols for Legacy Computing: sextants, octants and wedges,
+            // before its segmented digits.
+            | 0x1fb00..=0x1fbef
+    )
 }
 
 /// The colors of the app pane a terminal sits on when it follows an app

@@ -13,8 +13,8 @@ use ghostty_vt::{
 };
 
 use crate::terminal::{
-    CellSnapshot, CellStyle, CellText, CursorShape, CursorSnapshot, HyperlinkSpan, RenderSnapshot,
-    Rgb, RowSnapshot, ScrollSnapshot, Underline,
+    CellSnapshot, CellStyle, CellText, CursorShape, CursorSnapshot, HyperlinkSpan, LegibleInk,
+    RenderSnapshot, Rgb, RowSnapshot, ScrollSnapshot, Underline,
 };
 
 fn own_rgb(value: GhosttyRgb) -> Rgb {
@@ -102,6 +102,7 @@ impl VisualResources {
 
         let mut row_iteration = self.rows.update(&snapshot)?;
         let mut row_index = 0usize;
+        let mut ink = LegibleInk::default();
         let local_host = std::cell::OnceCell::new();
         while let Some(row) = row_iteration.next() {
             let row_dirty = row.dirty()?;
@@ -152,13 +153,20 @@ impl VisualResources {
                     if style.inverse {
                         std::mem::swap(&mut cell_foreground, &mut cell_background);
                     }
+                    let themed = themed_text(&style);
 
                     self.grapheme_scratch.clear();
                     cell.graphemes_utf8(&mut self.grapheme_scratch)?;
+                    let background = own_rgb(cell_background);
                     owned_cells.push(CellSnapshot {
                         text: CellText::new(&self.grapheme_scratch),
-                        foreground: own_rgb(cell_foreground),
-                        background: own_rgb(cell_background),
+                        foreground: ink.ink(
+                            &self.grapheme_scratch,
+                            own_rgb(cell_foreground),
+                            background,
+                            themed,
+                        ),
+                        background,
                         style: CellStyle {
                             bold: style.bold,
                             italic: style.italic,
@@ -294,6 +302,20 @@ fn localize_file_links(
             span.uri = url.into();
         }
     }
+}
+
+/// Whether a cell's text is one of the theme's sixteen ANSI colors on the
+/// terminal's own background: the theme chose both, so where they are the
+/// same color the program did not mean to hide the text. Black on black is
+/// a program's choice, and stays hidden.
+fn themed_text(style: &ghostty_vt::style::Style) -> bool {
+    use ghostty_vt::style::StyleColor;
+    let (text, ground) = if style.inverse {
+        (style.bg_color, style.fg_color)
+    } else {
+        (style.fg_color, style.bg_color)
+    };
+    matches!(text, StyleColor::Palette(index) if index.0 < 16) && ground == StyleColor::None
 }
 
 fn map_underline(value: GhosttyUnderline) -> Underline {
@@ -671,6 +693,7 @@ fn capture_viewport_rows<const RETAIN: bool>(
     let mut text = String::new();
     let mut uri = if RETAIN { Vec::new() } else { vec![0; 1024] };
     let local_host = std::cell::OnceCell::new();
+    let mut ink = LegibleInk::default();
     for row in snapshot.scroll.offset..snapshot.scroll.offset + snapshot.scroll.len {
         if RETAIN {
             if let Some((old, bytes)) = previous.and_then(|(start, capture)| {
@@ -744,7 +767,7 @@ fn capture_viewport_rows<const RETAIN: bool>(
             }
             cells.push(CellSnapshot {
                 text: CellText::new(&text),
-                foreground: fg,
+                foreground: ink.ink(&text, fg, bg, themed_text(&style)),
                 background: bg,
                 style: CellStyle {
                     bold: style.bold,
@@ -1315,16 +1338,16 @@ mod tests {
         .unwrap();
         terminal.vt_write(
             b"\x1b]10;#c0c0c0\x07\x1b]11;#101010\x07\
-              \x1b]4;1;#aa0000;200;#aa00aa\x07\
-              D\x1b[31mA\x1b[38;5;200mI\x1b[38;2;18;52;86mT\
+              \x1b]4;1;#ff5555;200;#ff55ff\x07\
+              D\x1b[31mA\x1b[38;5;200mI\x1b[38;2;120;170;220mT\
               \x1b[0;48;5;200mB\x1b[0;7mR\x1b[0m",
         );
         let mut visual = VisualResources::new().unwrap();
         let first = visual.capture(&terminal, 1, true, None).unwrap().unwrap();
         let rgb = |red, green, blue| Rgb { red, green, blue };
-        assert_eq!(first.lines[0].cells[1].foreground, rgb(0xaa, 0, 0));
-        assert_eq!(first.lines[0].cells[2].foreground, rgb(0xaa, 0, 0xaa));
-        assert_eq!(first.lines[0].cells[4].background, rgb(0xaa, 0, 0xaa));
+        assert_eq!(first.lines[0].cells[1].foreground, rgb(0xff, 0x55, 0x55));
+        assert_eq!(first.lines[0].cells[2].foreground, rgb(0xff, 0x55, 0xff));
+        assert_eq!(first.lines[0].cells[4].background, rgb(0xff, 0x55, 0xff));
         terminal.vt_write(
             b"\x1b]10;#eeeeee\x07\x1b]11;#222222\x07\
               \x1b]4;1;#00bb00;200;#00bbbb\x07",
@@ -1337,11 +1360,55 @@ mod tests {
         assert_eq!(cells[0].background, rgb(0x22, 0x22, 0x22));
         assert_eq!(cells[1].foreground, rgb(0, 0xbb, 0));
         assert_eq!(cells[2].foreground, rgb(0, 0xbb, 0xbb));
-        assert_eq!(cells[3].foreground, rgb(18, 52, 86));
+        assert_eq!(cells[3].foreground, rgb(120, 170, 220));
         assert_eq!(cells[4].background, rgb(0, 0xbb, 0xbb));
         assert_eq!(cells[5].foreground, rgb(0x22, 0x22, 0x22));
         assert_eq!(cells[5].background, rgb(0xee, 0xee, 0xee));
         assert!(visual.capture(&terminal, 3, false, None).unwrap().is_none());
+    }
+
+    /// The Dark palette's black and bright black on its own background,
+    /// as text and as backgrounds, in the live capture and in a scrolled
+    /// back read of the same rows.
+    #[test]
+    fn faint_palette_text_is_lifted_and_its_backgrounds_are_kept() {
+        let mut terminal = Terminal::new(TerminalOptions {
+            cols: 8,
+            rows: 2,
+            max_scrollback: 16,
+        })
+        .unwrap();
+        terminal.vt_write(
+            b"\x1b]11;#101010\x07\x1b]4;0;#3b4252;8;#4c566a;3;#ebcb8b\x07\
+              \x1b[30mK\x1b[90mB\x1b[0;40m \x1b[100m \x1b[30;43mY\x1b[0;30m\xe2\x96\x80\x1b[30;40mH\x1b[0m",
+        );
+        let rgb = |value: u32| Rgb {
+            red: (value >> 16) as u8,
+            green: (value >> 8) as u8,
+            blue: value as u8,
+        };
+        let mut visual = VisualResources::new().unwrap();
+        let live = visual.capture(&terminal, 1, true, None).unwrap().unwrap();
+        let history = capture_viewport(&terminal, &live, Some(0), 2).unwrap();
+        for snapshot in [&live, &history] {
+            let cells = &snapshot.lines[0].cells;
+            for (index, was) in [(0, 0x3b4252), (1, 0x4c566a)] {
+                let ink = crate::terminal::ThemeColor::from(cells[index].foreground);
+                let reached = ink.contrast(cells[index].background.into());
+                assert!(
+                    (crate::terminal::MINIMUM_TEXT_CONTRAST..3.1).contains(&reached),
+                    "cell {index} reads at {reached}"
+                );
+                assert_ne!(cells[index].foreground, rgb(was));
+            }
+            assert_eq!(cells[2].background, rgb(0x3b4252));
+            assert_eq!(cells[3].background, rgb(0x4c566a));
+            // Black on yellow already reads, and a half block is a drawing.
+            assert_eq!(cells[4].foreground, rgb(0x3b4252));
+            assert_eq!(cells[5].foreground, rgb(0x3b4252));
+            // Black text on black was hidden on purpose.
+            assert_eq!(cells[6].foreground, rgb(0x3b4252));
+        }
     }
 
     #[test]
