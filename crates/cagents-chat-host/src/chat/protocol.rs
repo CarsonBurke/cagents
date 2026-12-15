@@ -14,6 +14,7 @@ mod claude_permissions;
 mod claude_titles;
 pub mod codex;
 mod elicitation;
+mod file_references;
 mod image_references;
 pub mod omp;
 mod protobuf;

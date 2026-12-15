@@ -1632,79 +1632,37 @@ pub const IMAGE_EXTENSIONS: [&str; 5] = ["png", "jpg", "jpeg", "gif", "webp"];
 
 const MIB: u64 = 1024 * 1024;
 
-/// What a provider's native transport takes as an attachment.
+/// How many attachments a provider's prompt takes.
 ///
-/// The provider drivers enforce these when a prompt is sent. The composer
-/// checks a dropped file against them before attaching it, so a file the
-/// provider would refuse becomes its path in the draft rather than an error
-/// waiting at send.
+/// Any regular file can be attached to any provider. What a provider's
+/// transport takes inline, such as an image, a PDF or a short text file, the
+/// driver sends inline; everything else, and anything past what the
+/// transport takes inline, the driver names by its absolute path, as a person
+/// in a terminal would, and the agent opens it with its own tools. Neither a
+/// file's type nor its size keeps it out of a prompt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AttachmentRules {
-    /// Whether the provider takes images and nothing else.
-    pub images_only: bool,
     /// The most attachments one prompt may carry, if there is a limit.
     pub max_count: Option<usize>,
-    /// The largest image the provider takes.
-    pub max_image_bytes: u64,
-    /// The largest file of any other kind the provider takes, if it limits
-    /// them.
-    pub max_file_bytes: Option<u64>,
 }
 
 impl AttachmentRules {
     pub const fn for_provider(provider: Provider) -> Self {
         match provider {
-            Provider::Claude => Self {
-                images_only: false,
-                max_count: Some(8),
-                max_image_bytes: 5 * MIB,
-                max_file_bytes: Some(20 * MIB),
-            },
-            // Codex is given the image's path and reads it itself.
-            Provider::Codex => Self {
-                images_only: true,
-                max_count: None,
-                max_image_bytes: u64::MAX,
-                max_file_bytes: None,
-            },
-            // OMP sends images inline and names any other file in the prompt.
-            Provider::Omp => Self {
-                images_only: false,
-                max_count: None,
-                max_image_bytes: 16 * MIB,
-                max_file_bytes: None,
-            },
-            // An ACP agent is sent an image inline, when it says it reads
-            // them, and is pointed at any other file, which it reads itself.
-            Provider::Antigravity | Provider::Muse => Self {
-                images_only: false,
-                max_count: None,
-                max_image_bytes: ACP_MAX_IMAGE_BYTES,
-                max_file_bytes: None,
-            },
+            Provider::Claude => Self { max_count: Some(8) },
+            Provider::Codex | Provider::Omp | Provider::Antigravity | Provider::Muse => {
+                Self { max_count: None }
+            }
         }
     }
 
-    /// The size of a file the provider would take as an attachment, as far
-    /// as its name and metadata tell. Reads the local filesystem.
+    /// The size of `path`, when it is a file any provider can be given: a
+    /// regular file whose path is text, since every driver names it in the
+    /// prompt when it doesn't send it inline. Reads the local filesystem.
     pub fn accepted_size(&self, path: &std::path::Path) -> Option<u64> {
-        // Every driver passes or prints the path as text somewhere.
         path.to_str()?;
-        let image = is_image_path(path);
-        if self.images_only && !image {
-            return None;
-        }
         let metadata = std::fs::metadata(path).ok()?;
-        if !metadata.is_file() {
-            return None;
-        }
-        let size = metadata.len();
-        let fits = if image {
-            size <= self.max_image_bytes
-        } else {
-            self.max_file_bytes.is_none_or(|limit| size <= limit)
-        };
-        fits.then_some(size)
+        metadata.is_file().then_some(metadata.len())
     }
 }
 
@@ -4617,6 +4575,21 @@ pub fn delivery_heading(kind: DeliveryKind, from: &str, sender: &str, summary: &
 }
 
 impl ItemContent {
+    /// A file the reader attached by its path that is no picture, such as a
+    /// spreadsheet or an archive: the provider was given its absolute path
+    /// rather than its contents, so the transcript names it, with nothing to
+    /// preview. An attached picture, sent inline or by its path, is `None`.
+    pub fn attached_file(&self) -> Option<&str> {
+        match self {
+            Self::Image {
+                path,
+                reference: None,
+                ..
+            } if path.starts_with('/') && !is_image_path(std::path::Path::new(path)) => Some(path),
+            _ => None,
+        }
+    }
+
     /// Byte cost of the payload, which is what an adapter charges an item
     /// against its per-item ceiling before the item reaches the store.
     pub fn byte_len(&self) -> usize {
@@ -6998,7 +6971,7 @@ mod tests {
     }
 
     #[test]
-    fn a_provider_is_offered_only_the_attachments_it_takes() {
+    fn every_provider_takes_any_regular_file_whatever_its_type_or_size() {
         let directory = tempfile::tempdir().unwrap();
         let file = |name: &str, bytes: u64| {
             let path = directory.path().join(name);
@@ -7008,35 +6981,38 @@ mod tests {
                 .unwrap();
             path
         };
-        let image = file("shot.PNG", 1024);
-        let large_image = file("large.webp", 6 * MIB);
-        let document = file("notes.pdf", 1024);
-        let large_document = file("dump.bin", 21 * MIB);
-
-        let codex = AttachmentRules::for_provider(Provider::Codex);
-        assert_eq!(codex.accepted_size(&image), Some(1024));
-        assert_eq!(codex.accepted_size(&large_image), Some(6 * MIB));
-        assert_eq!(codex.accepted_size(&document), None);
-
-        let claude = AttachmentRules::for_provider(Provider::Claude);
-        assert_eq!(claude.accepted_size(&image), Some(1024));
-        assert_eq!(claude.accepted_size(&large_image), None);
-        assert_eq!(claude.accepted_size(&document), Some(1024));
-        assert_eq!(claude.accepted_size(&large_document), None);
-        assert_eq!(claude.max_count, Some(8));
-
-        let omp = AttachmentRules::for_provider(Provider::Omp);
-        assert_eq!(omp.accepted_size(&large_image), Some(6 * MIB));
-        assert_eq!(omp.accepted_size(&large_document), Some(21 * MIB));
-
-        // A folder, or a path that is not there, is no provider's attachment.
-        for rules in [codex, claude, omp] {
+        let files = [
+            (file("shot.PNG", 1024), 1024),
+            (file("large.webp", 6 * MIB), 6 * MIB),
+            (file("10Gmail121226B (2) (1).xlsx", 9 * 1024), 9 * 1024),
+            (file("dump.bin", 21 * MIB), 21 * MIB),
+        ];
+        for provider in [
+            Provider::Claude,
+            Provider::Codex,
+            Provider::Omp,
+            Provider::Antigravity,
+            Provider::Muse,
+        ] {
+            let rules = AttachmentRules::for_provider(provider);
+            for (path, size) in &files {
+                assert_eq!(
+                    rules.accepted_size(path),
+                    Some(*size),
+                    "{provider:?} {path:?}"
+                );
+            }
+            // A folder, or a path that is not there, is no file to attach.
             assert_eq!(rules.accepted_size(directory.path()), None);
             assert_eq!(
                 rules.accepted_size(&directory.path().join("missing.png")),
                 None
             );
         }
+        assert_eq!(
+            AttachmentRules::for_provider(Provider::Claude).max_count,
+            Some(8)
+        );
     }
 
     /// The daemon refuses to checkpoint a conversation whose launch cannot be

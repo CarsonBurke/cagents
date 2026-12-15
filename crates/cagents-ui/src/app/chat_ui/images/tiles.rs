@@ -23,8 +23,9 @@ pub(in crate::app::chat_ui) const INSET: u16 = 2;
 /// show. An image a provider refused, or one whose file was never named,
 /// keeps the line that says so.
 pub(in crate::app::chat_ui) fn joins(item: &chat::Item) -> bool {
-    matches!(&item.content, ItemContent::Image { path, reference, .. }
-        if reference.is_some() || !path.is_empty())
+    super::super::is_picture(&item.content)
+        && matches!(&item.content, ItemContent::Image { path, reference, .. }
+            if reference.is_some() || !path.is_empty())
 }
 
 /// How many of `members`, from the first, are pictures drawn together. One

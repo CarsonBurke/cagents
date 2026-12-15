@@ -834,16 +834,16 @@ fn items(runtime: &Runtime) -> &[Arc<chat::Item>] {
         .unwrap_or(&runtime.snapshot.items)
 }
 fn image_item<'a>(runtime: &'a Runtime, key: &str) -> Option<&'a Arc<chat::Item>> {
-    items(runtime).iter().find(|item| {
-        matches!(item.content, ItemContent::Image { .. }) && runtime.cache_key(item) == key
-    })
+    items(runtime)
+        .iter()
+        .find(|item| super::is_picture(&item.content) && runtime.cache_key(item) == key)
 }
 
 fn recent(runtime: &Runtime) -> Vec<&Arc<chat::Item>> {
     items(runtime)
         .iter()
         .rev()
-        .filter(|item| matches!(item.content, ItemContent::Image { .. }))
+        .filter(|item| super::is_picture(&item.content))
         .take(RECENT_IMAGES)
         .collect()
 }
@@ -1300,6 +1300,9 @@ impl Entry {
     /// gallery, borrowing the transcript's preview of it. A preview already
     /// holding every pixel is not read again.
     fn of(runtime: &Runtime, item: &Arc<chat::Item>, position: usize) -> Option<Self> {
+        if !super::is_picture(&item.content) {
+            return None;
+        }
         let ItemContent::Image {
             path, reference, ..
         } = &item.content
