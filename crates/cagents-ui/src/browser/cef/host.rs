@@ -91,7 +91,7 @@ impl Host {
     /// The DevTools pipe is given only when agents may drive the host's
     /// panes; without it the browser serves no DevTools at all.
     pub(super) fn spawn(
-        display: wire::Display,
+        display: Option<wire::Display>,
         devtools: bool,
     ) -> Result<(Self, Option<DevtoolsPipe>), String> {
         let program = Product::Browser

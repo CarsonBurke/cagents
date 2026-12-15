@@ -2,7 +2,8 @@
 //!
 //! Each message is one JSON document in one `SOCK_SEQPACKET` datagram, with
 //! the file descriptors it carries attached as `SCM_RIGHTS`. [`Event::Buffer`]
-//! carries one per plane, in plane order. Text too long for a message travels
+//! carries one per DMA-BUF plane, in plane order, or one sealed memfd for a
+//! buffer in shared memory. Text too long for a message travels
 //! in a sealed memfd, with the field that would hold it left empty: an
 //! address longer than [`MAX_URL`] in [`Request::Open`] and
 //! [`Request::Navigate`], and clipboard text longer than [`MAX_INLINE_TEXT`]
@@ -19,7 +20,7 @@ use serde::{Deserialize, Serialize};
 
 /// Bumped with every incompatible change. The UI and host are built together,
 /// so a mismatch means a stale executable, which the UI refuses.
-pub const PROTOCOL_VERSION: u32 = 11;
+pub const PROTOCOL_VERSION: u32 = 12;
 
 /// The environment variable naming the host's end of the socket pair, as a
 /// file descriptor number the host inherits.
@@ -31,6 +32,15 @@ pub const ROLE_ENV: &str = "CAGENTS_BROWSER_ROLE";
 
 /// [`ROLE_ENV`]'s value for a snapshot host.
 pub const SNAPSHOT_ROLE: &str = "snapshots";
+
+/// Set to [`SOFTWARE_FRAMES`] to have the pane host draw every frame in
+/// software and share it in memory, as it does on its own where the GPU
+/// path is unavailable: for tests and native evidence of that path. The host
+/// inherits it from the UI.
+pub const FRAMES_ENV: &str = "CAGENTS_BROWSER_FRAMES";
+
+/// [`FRAMES_ENV`]'s value that forces software frames.
+pub const SOFTWARE_FRAMES: &str = "software";
 
 /// Set to `pipe` when the UI started the host with a DevTools pipe on file
 /// descriptors 3 (the host reads) and 4 (the host writes), for agents to
@@ -129,6 +139,17 @@ pub struct Format {
 pub struct Display {
     pub main_device: u64,
     pub formats: Vec<Format>,
+}
+
+/// Where an [`Event::Buffer`]'s pixels are.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Memory {
+    /// A DMA-BUF of `modifier`'s layout, with a descriptor per plane.
+    Dmabuf { modifier: u64, planes: Vec<Plane> },
+    /// Shared memory: one memfd, sealed against shrinking, of rows
+    /// `stride` bytes apart from its start.
+    Shm { stride: u32 },
 }
 
 /// Where one plane of a DMA-BUF lies within its descriptor.
@@ -244,9 +265,11 @@ pub enum Cursor {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Request {
     /// The first message: the protocol version and where frames go.
+    /// Without a display, the compositor imports no DMA-BUF the host could
+    /// write, and every frame comes in shared memory.
     Hello {
         protocol: u32,
-        display: Display,
+        display: Option<Display>,
     },
     /// Opens a browser for a pane at `url`, `size` physical pixels at
     /// `scale` physical pixels per CSS pixel.
@@ -266,6 +289,11 @@ pub enum Request {
         /// profile is. Known before the browser exists, so its first page
         /// loads as the one who has it should see it.
         driven: bool,
+        /// Draw its frames in software and share them in memory, as the UI
+        /// asks once the desktop refused a pane's DMA-BUFs or the host said
+        /// with [`Event::SoftwareNeeded`] that its GPU frames failed.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        software: bool,
     },
     Navigate {
         pane: PaneId,
@@ -512,7 +540,7 @@ pub enum Event {
         /// The CEF and Chromium versions, for diagnostics.
         engine: String,
     },
-    /// One buffer of a pane's pool, with a descriptor per plane attached. The
+    /// One buffer of a pane's pool, with its descriptors attached. The
     /// pool's buffers all precede its first [`Event::Frame`].
     Buffer {
         pane: PaneId,
@@ -520,8 +548,7 @@ pub enum Event {
         index: u32,
         size: Size,
         fourcc: u32,
-        modifier: u64,
-        planes: Vec<Plane>,
+        memory: Memory,
     },
     /// The pane no longer paints into this pool. The UI destroys its buffers
     /// as the compositor releases them.
@@ -646,6 +673,14 @@ pub enum Event {
         pane: PaneId,
         reason: String,
     },
+    /// The pane's frames can't be shown through the GPU: no frame arrived
+    /// from Chromium's GPU process, or the host couldn't copy one. The UI
+    /// reopens the pane, and those it opens later, with
+    /// [`Request::Open`]'s `software`. `reason` is for the log.
+    SoftwareNeeded {
+        pane: PaneId,
+        reason: String,
+    },
     /// The pane's browser is gone, after [`Request::Close`] or by itself.
     Closed {
         pane: PaneId,
@@ -767,6 +802,7 @@ impl Event {
                 title: Some(text), ..
             }
             | Self::Terminated { reason: text, .. }
+            | Self::SoftwareNeeded { reason: text, .. }
             | Self::Failed { message: text, .. }
             | Self::Snapshot {
                 outcome: SnapshotOutcome::Failed { reason: text, .. },
@@ -820,6 +856,7 @@ impl Event {
             | Self::ClipboardRead { pane, .. }
             | Self::Target { pane, .. }
             | Self::Terminated { pane, .. }
+            | Self::SoftwareNeeded { pane, .. }
             | Self::Closed { pane } => Some(*pane),
             Self::Failed { pane, .. } => *pane,
             Self::Ready { .. } | Self::Pong { .. } | Self::Snapshot { .. } => None,
@@ -844,10 +881,63 @@ mod tests {
                 crate::agent::Profile::new("0b8f3a52-5f0c-4a8e-9d7e-2c1f6a3b4d5e").unwrap(),
             ),
             driven: false,
+            software: true,
         };
         let text = serde_json::to_string(&request).unwrap();
         assert!(text.starts_with(r#"{"type":"open""#), "{text}");
+        assert!(text.contains(r#""software":true"#), "{text}");
         assert_eq!(serde_json::from_str::<Request>(&text).unwrap(), request);
+
+        // A buffer in shared memory says so, where a DMA-BUF names its
+        // layout and planes.
+        let shm = Event::Buffer {
+            pane: PaneId(7),
+            pool: 1,
+            index: 2,
+            size: Size::new(1280, 768),
+            fourcc: DRM_FORMAT_ARGB8888,
+            memory: Memory::Shm { stride: 5120 },
+        };
+        let text = serde_json::to_string(&shm).unwrap();
+        assert!(
+            text.contains(r#""memory":{"kind":"shm","stride":5120}"#),
+            "{text}"
+        );
+        assert_eq!(serde_json::from_str::<Event>(&text).unwrap(), shm);
+        let dmabuf = Event::Buffer {
+            pane: PaneId(7),
+            pool: 1,
+            index: 2,
+            size: Size::new(1280, 768),
+            fourcc: DRM_FORMAT_ARGB8888,
+            memory: Memory::Dmabuf {
+                modifier: 7,
+                planes: vec![Plane {
+                    offset: 0,
+                    stride: 5120,
+                }],
+            },
+        };
+        let text = serde_json::to_string(&dmabuf).unwrap();
+        assert_eq!(serde_json::from_str::<Event>(&text).unwrap(), dmabuf);
+
+        let software = Event::SoftwareNeeded {
+            pane: PaneId(7),
+            reason: "x".repeat(MAX_TEXT * 2),
+        };
+        assert_eq!(software.pane(), Some(PaneId(7)));
+        let Event::SoftwareNeeded { reason, .. } = software.bounded() else {
+            unreachable!()
+        };
+        assert!(reason.len() <= MAX_TEXT);
+
+        // A compositor without DMA-BUFs sends no display.
+        let hello = Request::Hello {
+            protocol: PROTOCOL_VERSION,
+            display: None,
+        };
+        let text = serde_json::to_string(&hello).unwrap();
+        assert_eq!(serde_json::from_str::<Request>(&text).unwrap(), hello);
 
         let release = Request::ReleaseProfile {
             profile: crate::agent::Profile::new("0b8f3a525f0c4a8e9d7e2c1f6a3b4d5e").unwrap(),

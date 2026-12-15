@@ -212,6 +212,87 @@ impl Frames {
     }
 }
 
+/// Bytes per pixel of the frames CEF paints, BGRA.
+pub const BYTES_PER_PIXEL: usize = 4;
+
+/// A frame in memory: BGRA rows `stride` bytes apart, as CEF paints in
+/// software and as a buffer in shared memory holds.
+pub struct Pixels<'a> {
+    pub bytes: &'a [u8],
+    pub stride: usize,
+    pub size: Size,
+}
+
+impl Pixels<'_> {
+    /// Whether `bytes` holds every row of `size` at `stride`.
+    fn complete(&self) -> bool {
+        let row = self.size.width as usize * BYTES_PER_PIXEL;
+        self.stride >= row
+            && (self.size.height as usize)
+                .checked_sub(1)
+                .and_then(|rows| rows.checked_mul(self.stride))
+                .and_then(|start| start.checked_add(row))
+                .is_none_or(|end| end <= self.bytes.len())
+    }
+}
+
+/// The rows of `rect` from `from` into `into` at `at`, both confined to
+/// their sizes.
+fn copy_rect(from: &Pixels<'_>, rect: Rect, into: &mut [u8], stride: usize, at: (u32, u32)) {
+    let width = rect.width.min(from.size.width.saturating_sub(rect.x)) as usize;
+    let height = rect.height.min(from.size.height.saturating_sub(rect.y)) as usize;
+    let bytes = width * BYTES_PER_PIXEL;
+    for row in 0..height {
+        let source = (rect.y as usize + row) * from.stride + rect.x as usize * BYTES_PER_PIXEL;
+        let target = (at.1 as usize + row) * stride + at.0 as usize * BYTES_PER_PIXEL;
+        into[target..target + bytes].copy_from_slice(&from.bytes[source..source + bytes]);
+    }
+}
+
+/// Copies `regions` of `frame` into `target`, a buffer of `size` pixels
+/// with rows `stride` bytes apart, then `overlay` over it at its rectangle,
+/// as a popup widget lies over the view it opened from: the software
+/// counterpart of the host's GPU copy. What lies outside either image is
+/// left out. Returns `false`, copying nothing, if an image is smaller than
+/// its size and stride say.
+pub fn blit(
+    frame: &Pixels<'_>,
+    target: &mut [u8],
+    stride: usize,
+    size: Size,
+    regions: &[Rect],
+    overlay: Option<(&Pixels<'_>, Rect)>,
+) -> bool {
+    let whole = Pixels {
+        bytes: target,
+        stride,
+        size,
+    };
+    if !frame.complete() || !whole.complete() || overlay.is_some_and(|(image, _)| !image.complete())
+    {
+        return false;
+    }
+    let bounds = Size::new(
+        frame.size.width.min(size.width),
+        frame.size.height.min(size.height),
+    );
+    for rect in clip(regions, bounds) {
+        copy_rect(frame, rect, target, stride, (rect.x, rect.y));
+    }
+    if let Some((image, at)) = overlay {
+        for placed in clip(&[at], size) {
+            let shown = Rect {
+                x: 0,
+                y: 0,
+                width: placed.width,
+                height: placed.height,
+            };
+            copy_rect(image, shown, target, stride, (placed.x, placed.y));
+        }
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -316,5 +397,86 @@ mod tests {
             clip(&[rect(5, 5, 10, 10), rect(20, 0, 5, 5)], bounds),
             vec![rect(5, 5, 5, 5)]
         );
+    }
+
+    /// An image whose every pixel's bytes are its value.
+    fn filled(size: Size, stride: usize, value: u8) -> Vec<u8> {
+        let mut bytes = vec![0; stride * size.height as usize];
+        for row in bytes.chunks_mut(stride) {
+            row[..size.width as usize * BYTES_PER_PIXEL].fill(value);
+        }
+        bytes
+    }
+
+    fn pixel(bytes: &[u8], stride: usize, x: usize, y: usize) -> u8 {
+        bytes[y * stride + x * BYTES_PER_PIXEL]
+    }
+
+    #[test]
+    fn a_software_frame_copies_only_its_regions_then_the_popup_over_them() {
+        let frame_size = Size::new(8, 6);
+        let frame_bytes = filled(frame_size, 32, 1);
+        let frame = Pixels {
+            bytes: &frame_bytes,
+            stride: 32,
+            size: frame_size,
+        };
+        // The pool's buffer is wider than the frame, with padded rows.
+        let size = Size::new(10, 8);
+        let stride = 48;
+        let mut target = vec![0; stride * 8];
+        let popup_bytes = filled(Size::new(3, 3), 12, 2);
+        let popup = Pixels {
+            bytes: &popup_bytes,
+            stride: 12,
+            size: Size::new(3, 3),
+        };
+        assert!(blit(
+            &frame,
+            &mut target,
+            stride,
+            size,
+            &[rect(0, 0, 2, 2), rect(6, 4, 10, 10)],
+            Some((&popup, rect(8, 6, 3, 3))),
+        ));
+        assert_eq!(pixel(&target, stride, 1, 1), 1);
+        assert_eq!(pixel(&target, stride, 2, 2), 0, "outside the regions");
+        // A region past the frame's edge stops at it.
+        assert_eq!(pixel(&target, stride, 7, 5), 1);
+        assert_eq!(pixel(&target, stride, 7, 4), 1);
+        assert_eq!(pixel(&target, stride, 5, 5), 0);
+        // The popup lies over the frame, cut at the buffer's edge.
+        assert_eq!(pixel(&target, stride, 8, 6), 2);
+        assert_eq!(pixel(&target, stride, 9, 7), 2);
+        assert_eq!(pixel(&target, stride, 7, 6), 0);
+    }
+
+    #[test]
+    fn an_image_shorter_than_its_size_says_is_not_copied() {
+        let size = Size::new(4, 4);
+        let short = vec![1; 4 * 4 * BYTES_PER_PIXEL - 1];
+        let frame = Pixels {
+            bytes: &short,
+            stride: 16,
+            size,
+        };
+        let mut target = vec![0; 64];
+        assert!(!blit(
+            &frame,
+            &mut target,
+            16,
+            size,
+            &[rect(0, 0, 4, 4)],
+            None
+        ));
+        assert!(target.iter().all(|byte| *byte == 0));
+        // Rows narrower than the stride says can't be either.
+        let frame_bytes = vec![1; 64];
+        let frame = Pixels {
+            bytes: &frame_bytes,
+            stride: 8,
+            size,
+        };
+        assert!(!blit(&frame, &mut target, 16, size, &[], None));
     }
 }

@@ -198,6 +198,8 @@ struct Card {
     /// reaches only that pane, while the card still has it.
     requests: HashMap<DelegateRequestId, (PaneId, u64)>,
     surface: Option<surface::PaneSurface>,
+    /// Its pane's frames are drawn in software.
+    software: bool,
     /// Dropped with the card, after its surface: see `BrowserHandle::shutdown`.
     _teardown: Sender<()>,
     closed: bool,
@@ -266,6 +268,10 @@ struct Client {
     connected: HashSet<BrowserId>,
     presenter: Option<surface::Presenter>,
     panes: u64,
+    /// Panes open with frames drawn in software, in shared memory, from
+    /// when the desktop refused a pane's DMA-BUFs or the host said a pane's
+    /// GPU frames failed.
+    software: bool,
 }
 
 impl Client {
@@ -281,6 +287,7 @@ impl Client {
             connected: HashSet::new(),
             presenter: None,
             panes: 0,
+            software: false,
         };
         loop {
             client.wake.clear();
@@ -357,6 +364,7 @@ impl Client {
             pane: None,
             requests: HashMap::new(),
             surface: None,
+            software: false,
             _teardown: teardown,
             closed: false,
         });
@@ -391,7 +399,7 @@ impl Client {
             // A window that shows another device's daemon can't hand it a
             // socket, so its agents drive no pane of this one.
             let devtools = !crate::device::is_remote();
-            let (host, pipe) = host::Host::spawn(presenter.formats()?, devtools)?;
+            let (host, pipe) = host::Host::spawn(presenter.display(), devtools)?;
             self.host = Some(host);
             self.reported = Arc::default();
             let (reported, wake) = (self.reported.clone(), self.wake.clone());
@@ -429,9 +437,11 @@ impl Client {
                 focused: card.focused,
                 profile: card.profile.clone(),
                 driven: card.driven,
+                software: self.software,
             },
             fds,
         );
+        card.software = self.software;
         if card.connected {
             host.send(Request::SetConnected {
                 pane,
@@ -821,6 +831,8 @@ impl Client {
         if let Some(mut host) = self.host.take() {
             host.kill();
         }
+        // The next host chooses its frames afresh.
+        self.software = false;
         // The daemon sees the relay end, and every target with it.
         self.relay = None;
         self.reported = Arc::default();
@@ -879,6 +891,8 @@ impl Client {
         let card = &mut self.cards[index];
         let mut released = Vec::new();
         let mut close = None;
+        // Its GPU frames failed: it opens again, drawn in software.
+        let mut reopen = None;
         // A paste the UI couldn't take, answered at once.
         let mut paste = None;
         match event {
@@ -888,8 +902,7 @@ impl Client {
                 index: buffer,
                 size,
                 fourcc,
-                modifier,
-                planes,
+                memory,
             } => {
                 let (Some(presenter), Some(surface)) = (&mut self.presenter, &mut card.surface)
                 else {
@@ -900,11 +913,20 @@ impl Client {
                     pool,
                     index: buffer,
                 };
-                match presenter.import(key, size, fourcc, modifier, &planes, &fds) {
-                    Ok(()) => surface.buffer_added(pool, buffer),
+                match presenter.import(key, size, fourcc, &memory, &fds) {
+                    Ok(created) => {
+                        surface.buffer_added(pool, buffer);
+                        if let Some(created) = created {
+                            released = surface.imported(pool, buffer, created);
+                        }
+                    }
+                    // Its frames would never show.
                     Err(error) => {
-                        card.events
-                            .semantic(BrowserEvent::Error(BrowserError::Host(error)));
+                        tracing::warn!(error, "the browser shared a buffer that can't be shown");
+                        close = card.pane.take();
+                        gone(self.relay.as_ref(), card);
+                        card.surface = None;
+                        card.fault("The desktop can't show this browser's frames.".to_owned());
                     }
                 }
             }
@@ -1085,7 +1107,10 @@ impl Client {
                     relay.notice(Notice::Target { browser, target });
                 }
             }
-            Event::Terminated { reason, .. } => {
+            Event::SoftwareNeeded { reason, .. } if !card.software => {
+                reopen = Some(reason);
+            }
+            Event::Terminated { reason, .. } | Event::SoftwareNeeded { reason, .. } => {
                 // The browser outlives its page's process; close it too.
                 close = card.pane.take();
                 gone(self.relay.as_ref(), card);
@@ -1139,6 +1164,23 @@ impl Client {
         if let Some(id) = paste {
             self.paste(index, id, None);
         }
+        if let Some(reason) = reopen {
+            self.reopen_in_software(index, &reason);
+        }
+    }
+
+    /// Opens card `index`'s browser again with frames drawn in software, as
+    /// every pane opens from now on, at the address it showed.
+    fn reopen_in_software(&mut self, index: usize, reason: &str) {
+        tracing::warn!(
+            reason,
+            "a browser pane's GPU frames failed; drawing its frames in software"
+        );
+        self.software = true;
+        self.close_browser(index);
+        if self.cards[index].wants_browser() {
+            self.open(index);
+        }
     }
 
     fn read_compositor(&mut self) {
@@ -1168,18 +1210,11 @@ impl Client {
                     }
                 },
                 surface::Presentation::Refused(key) => {
-                    let Some(index) = self.card_for(key.pane) else {
-                        continue;
-                    };
-                    // The host's buffers all share a format the compositor
-                    // has just turned down, so later frames would be too.
-                    let card = &mut self.cards[index];
-                    let close = card.pane.take();
-                    gone(self.relay.as_ref(), card);
-                    card.surface = None;
-                    card.fault("The desktop can't show this browser's frames.".to_owned());
-                    if let (Some(pane), Some(host)) = (close, &mut self.host) {
-                        host.send(Request::Close { pane });
+                    // The host's DMA-BUFs all share a layout the compositor
+                    // has just turned down, so later frames would be too;
+                    // frames in shared memory it takes.
+                    if let Some(index) = self.card_for(key.pane) {
+                        self.reopen_in_software(index, "the desktop refused its DMA-BUFs");
                     }
                     continue;
                 }

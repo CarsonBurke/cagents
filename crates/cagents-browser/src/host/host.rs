@@ -18,14 +18,14 @@ use std::{
 use cagents_browser::{
     agent::{self, Due, Profile, Releases, navigation_allowed, page_origin},
     drag::{self, Drag},
-    frames::{Frames, POOL_BUFFERS},
+    frames::{Frames, POOL_BUFFERS, Pixels},
     keys::{self, KeyKind},
     protocol::{self as wire, Event, MenuCommand, MouseButton, PaneId, Pointer, Request},
     transport::{self, Channel},
 };
 use cef::*;
 
-use crate::{client, vk};
+use crate::{client, shm, vk};
 
 /// The CEF and Chromium versions, for the UI's diagnostics. The executable
 /// links exactly the distribution these headers came from.
@@ -46,9 +46,20 @@ struct Pane {
     pending_url: Option<String>,
     closing: bool,
     frames: Frames,
+    /// Chromium draws its frames in software and the host shares them in
+    /// memory, in `buffers`; otherwise the GPU draws them and the host
+    /// copies them into `targets`.
+    software: bool,
     targets: Vec<vk::Target>,
+    buffers: Vec<shm::Buffer>,
+    /// A GPU frame arrived for it.
+    painted: bool,
+    /// Its main frame committed a document, after which a GPU frame is due.
+    committed: bool,
+    /// Its main frame finished loading, after which one is due soon.
+    loaded: bool,
     /// Its frames can't be shown; the UI was told once, with
-    /// [`Event::Terminated`].
+    /// [`Event::Terminated`] or [`Event::SoftwareNeeded`].
     stopped: bool,
     /// Frame copies that failed in a row.
     copy_failures: u8,
@@ -250,15 +261,24 @@ struct Popup {
     rect: Option<Rect>,
     /// How far it was moved to fit: input over it goes back by as much.
     shift: (i32, i32),
-    /// Its last frame.
+    /// Its last frame, on the GPU.
     image: Option<vk::Target>,
+    /// Its last frame, in memory, for a pane drawn in software.
+    pixels: Option<shm::Image>,
 }
 
 #[derive(Default)]
 struct Host {
     display: Option<wire::Display>,
-    /// Opened at the first frame; an error is reported once.
-    blitter: Option<Result<vk::Blitter, String>>,
+    /// Opened with the first request, unless every frame is drawn in
+    /// software.
+    blitter: Option<vk::Blitter>,
+    /// Why every pane's frames are drawn in software, if they are: the
+    /// GPU path is unavailable, or [`wire::FRAMES_ENV`] asks for this.
+    software: Option<String>,
+    /// A GPU frame arrived for some pane, so Chromium's GPU process makes
+    /// them.
+    accelerated: bool,
     panes: HashMap<PaneId, Pane>,
     /// Each agent profile's request context, created with its first pane and
     /// kept until [`Releases::GRACE_MS`] after the UI releases the profile,
@@ -412,7 +432,11 @@ pub fn handle(request: Option<Request>) {
                 quit();
                 return;
             }
-            with_host(|host| host.display = Some(display));
+            let software = choose_frames(display);
+            if let Some(reason) = &software {
+                eprintln!("cagents-browser: drawing frames in software: {reason}");
+            }
+            with_host(|host| host.software = software);
             send(
                 Event::Ready {
                     protocol: wire::PROTOCOL_VERSION,
@@ -430,7 +454,10 @@ pub fn handle(request: Option<Request>) {
             focused,
             profile,
             driven,
-        } => open(pane, url, size, scale, hidden, focused, profile, driven),
+            software,
+        } => open(
+            pane, url, size, scale, hidden, focused, profile, driven, software,
+        ),
         Request::Navigate { pane, url, fresh } => {
             let frame = browser(pane).and_then(|browser| browser.main_frame());
             // The address bar's navigation is no gesture CEF sees, so its
@@ -1376,11 +1403,13 @@ fn open(
     focused: bool,
     profile: Option<Profile>,
     driven: bool,
+    software: bool,
 ) {
-    let fresh = with_host(|host| {
+    let software = with_host(|host| {
         if host.quitting || host.panes.contains_key(&pane) {
-            return false;
+            return None;
         }
+        let software = software || host.software.is_some();
         host.panes.insert(
             pane,
             Pane {
@@ -1392,7 +1421,12 @@ fn open(
                 pending_url: None,
                 closing: false,
                 frames: Frames::default(),
+                software,
                 targets: Vec::new(),
+                buffers: Vec::new(),
+                painted: false,
+                committed: false,
+                loaded: false,
                 stopped: false,
                 copy_failures: 0,
                 input: Input::default(),
@@ -1420,11 +1454,11 @@ fn open(
                 menu: None,
             },
         );
-        true
+        Some(software)
     });
-    if !fresh {
+    let Some(software) = software else {
         return;
-    }
+    };
     let fail = |message: &str| {
         with_host(|host| host.panes.remove(&pane));
         send(
@@ -1452,7 +1486,7 @@ fn open(
     };
     let window = WindowInfo {
         windowless_rendering_enabled: 1,
-        shared_texture_enabled: 1,
+        shared_texture_enabled: i32::from(!software),
         ..Default::default()
     };
     let settings = BrowserSettings {
@@ -1497,6 +1531,9 @@ fn set_hidden(pane: PaneId, hidden: bool) {
     };
     if let Some(pool) = retired {
         send(Event::PoolRetired { pane, pool }, Vec::new());
+    }
+    if !hidden {
+        watch_frames(pane);
     }
     if let Some(browser) = browser_host(pane) {
         browser.was_hidden(hidden.into());
@@ -1545,11 +1582,13 @@ fn quit() {
 /// Destroys a pane's buffers and returns the pool they formed.
 fn release_targets(host: &mut Host, pane: &mut Pane) -> Option<u32> {
     let retired = pane.frames.retire();
-    if let Some(Ok(blitter)) = host.blitter.as_mut() {
+    if let Some(blitter) = host.blitter.as_mut() {
         for target in pane.targets.drain(..).chain(pane.popup.image.take()) {
             blitter.destroy_target(target);
         }
     }
+    pane.buffers.clear();
+    pane.popup.pixels = None;
     retired
 }
 
@@ -2040,9 +2079,10 @@ pub fn popup_shown(pane: PaneId, shown: bool) {
         state.popup.rect = None;
         state.popup.shift = (0, 0);
         let image = state.popup.image.take();
-        if let (Some(image), Some(Ok(blitter))) = (image, host.blitter.as_mut()) {
+        if let (Some(image), Some(blitter)) = (image, host.blitter.as_mut()) {
             blitter.destroy_target(image);
         }
+        state.popup.pixels = None;
         Some(())
     });
     // The view repaints without it.
@@ -2177,6 +2217,15 @@ pub fn closed(pane: PaneId) {
 /// Copies a painted frame into a free buffer of the pane's pool and tells
 /// the UI to present it, or keeps a popup's frame to copy over the view's.
 pub fn painted(pane: PaneId, popup: bool, dirty: &[Rect], info: &AcceleratedPaintInfo) {
+    let software = with_host(|host| {
+        host.accelerated = true;
+        let state = host.panes.get_mut(&pane)?;
+        state.painted = true;
+        Some(state.software)
+    });
+    if software != Some(false) {
+        return;
+    }
     let coded = wire::Size::new(
         info.extra.coded_size.width.max(0) as u32,
         info.extra.coded_size.height.max(0) as u32,
@@ -2261,9 +2310,7 @@ fn keep_popup(
     if !state.popup.shown || state.hidden || state.closing || state.stopped {
         return false;
     }
-    let (Some(display), Some(Ok(blitter))) = (host.display.as_ref(), host.blitter.as_mut()) else {
-        // The first view frame opens the blitter; a popup opens from a view
-        // already painted.
+    let (Some(display), Some(blitter)) = (host.display.as_ref(), host.blitter.as_mut()) else {
         return false;
     };
     let fits = state
@@ -2315,7 +2362,11 @@ fn keep_popup(
 /// Where the popup goes in a view frame, in physical pixels.
 fn popup_placement(state: &Pane) -> Option<wire::Rect> {
     let rect = state.popup.rect.as_ref().filter(|_| state.popup.shown)?;
-    let image = state.popup.image.as_ref()?;
+    let image = match (&state.popup.image, &state.popup.pixels) {
+        (Some(image), _) => wire::Size::new(image.width, image.height),
+        (None, Some(pixels)) => pixels.size,
+        (None, None) => return None,
+    };
     let scale = scale_of(state);
     let physical = |value: i32| (value.max(0) as f32 * scale).round() as u32;
     // The frame may be padded past the popup's own size: only that shows.
@@ -2336,25 +2387,15 @@ fn paint(
     source: &vk::Source<'_>,
     outgoing: &mut Vec<(Event, Vec<OwnedFd>)>,
 ) {
-    let Some(display) = host.display.as_ref() else {
+    let (Some(display), Some(blitter)) = (host.display.as_ref(), host.blitter.as_mut()) else {
+        // A pane opened before the host chose software frames for all.
+        give_up(
+            pane,
+            state,
+            "The browser can't copy its frames on this computer's GPU.".into(),
+            outgoing,
+        );
         return;
-    };
-    let blitter = host.blitter.get_or_insert_with(|| {
-        let opened = vk::Blitter::new(display.main_device);
-        match &opened {
-            Ok(blitter) => eprintln!("cagents-browser: copying frames on {}", blitter.name),
-            Err(message) => eprintln!("cagents-browser: can't copy frames: {message}"),
-        }
-        opened
-    });
-    let blitter = match blitter {
-        Ok(blitter) => blitter,
-        Err(message) => {
-            let reason =
-                format!("The browser can't copy its frames on this computer's GPU: {message}");
-            give_up(pane, state, reason, outgoing);
-            return;
-        }
     };
 
     if let Some(size) = state.frames.needs_pool(coded) {
@@ -2419,8 +2460,10 @@ fn paint(
                     index: index as u32,
                     size,
                     fourcc: wire::DRM_FORMAT_ARGB8888,
-                    modifier: target.modifier,
-                    planes: target.planes.clone(),
+                    memory: wire::Memory::Dmabuf {
+                        modifier: target.modifier,
+                        planes: target.planes.clone(),
+                    },
                 },
                 fds,
             ));
@@ -2446,12 +2489,15 @@ fn paint(
             at,
         })
     });
-    match blitter.copy(
+    let started = Instant::now();
+    let copied = blitter.copy(
         source,
         &mut state.targets[copy.index],
         &copy.regions,
         overlay,
-    ) {
+    );
+    count_frame("gpu", started, &copy.regions);
+    match copied {
         Ok(()) => {
             state.copy_failures = 0;
             outgoing.push((
@@ -2490,11 +2536,67 @@ fn paint(
     }
 }
 
+/// Set to have the host report, every few seconds, how many frames it
+/// copied on each path and how long the copies took: for measuring them.
+const FRAME_STATS_ENV: &str = "CAGENTS_BROWSER_FRAME_STATS";
+
+/// Frames copied since the last report, when [`FRAME_STATS_ENV`] asks.
+struct FrameStats {
+    since: Instant,
+    /// Per path: frames, pixels copied, total and longest copy.
+    paths: HashMap<&'static str, (u32, u64, Duration, Duration)>,
+}
+
+thread_local! {
+    static FRAME_STATS: RefCell<Option<FrameStats>> = RefCell::new(
+        std::env::var_os(FRAME_STATS_ENV).map(|_| FrameStats {
+            since: Instant::now(),
+            paths: HashMap::new(),
+        }),
+    );
+}
+
+/// Counts a frame copied on `path` since `started`, and reports the counts
+/// every five seconds.
+fn count_frame(path: &'static str, started: Instant, regions: &[wire::Rect]) {
+    FRAME_STATS.with(|stats| {
+        let mut stats = stats.borrow_mut();
+        let Some(stats) = stats.as_mut() else {
+            return;
+        };
+        let took = started.elapsed();
+        let pixels: u64 = regions
+            .iter()
+            .map(|rect| u64::from(rect.width) * u64::from(rect.height))
+            .sum();
+        let entry = stats.paths.entry(path).or_default();
+        entry.0 += 1;
+        entry.1 += pixels;
+        entry.2 += took;
+        entry.3 = entry.3.max(took);
+        let elapsed = stats.since.elapsed();
+        if elapsed < Duration::from_secs(5) {
+            return;
+        }
+        for (path, (frames, pixels, total, longest)) in stats.paths.drain() {
+            eprintln!(
+                "cagents-browser: {path} frames: {:.1}/s, {:.1} Mpx/s copied, copy mean {:.2} ms, longest {:.2} ms",
+                f64::from(frames) / elapsed.as_secs_f64(),
+                pixels as f64 / 1e6 / elapsed.as_secs_f64(),
+                total.as_secs_f64() * 1e3 / f64::from(frames),
+                longest.as_secs_f64() * 1e3,
+            );
+        }
+        stats.since = Instant::now();
+    });
+}
+
 /// Frame copies that may fail in a row before the pane stops.
 const MAX_COPY_FAILURES: u8 = 3;
 
 /// Tells the UI, once, that the pane's frames can't be shown, and paints it
-/// no more.
+/// no more: a pane the GPU draws is reopened with software frames, and one
+/// drawn in software ends.
 fn give_up(
     pane: PaneId,
     state: &mut Pane,
@@ -2503,7 +2605,288 @@ fn give_up(
 ) {
     if !std::mem::replace(&mut state.stopped, true) {
         eprintln!("cagents-browser: {reason}");
-        outgoing.push((Event::Terminated { pane, reason }, Vec::new()));
+        let event = if state.software {
+            Event::Terminated { pane, reason }
+        } else {
+            Event::SoftwareNeeded { pane, reason }
+        };
+        outgoing.push((event, Vec::new()));
+    }
+}
+
+/// Whether every pane's frames are drawn in software, and why: when
+/// [`wire::FRAMES_ENV`] asks, the compositor imports no DMA-BUFs, or the
+/// GPU it composites on can't write any it imports. Otherwise opens the
+/// Vulkan device that copies GPU frames.
+fn choose_frames(display: Option<wire::Display>) -> Option<String> {
+    if std::env::var_os(wire::FRAMES_ENV).is_some_and(|value| value == wire::SOFTWARE_FRAMES) {
+        return Some(format!(
+            "{}={} asks for it",
+            wire::FRAMES_ENV,
+            wire::SOFTWARE_FRAMES
+        ));
+    }
+    let Some(display) = display else {
+        return Some("the desktop imports no DMA-BUF frames".into());
+    };
+    let blitter = match vk::Blitter::new(display.main_device) {
+        Ok(blitter) => blitter,
+        Err(message) => return Some(format!("can't copy frames on the GPU: {message}")),
+    };
+    let compositor: Vec<u64> = display
+        .formats
+        .iter()
+        .filter(|format| format.fourcc == wire::DRM_FORMAT_ARGB8888)
+        .map(|format| format.modifier)
+        .collect();
+    if blitter.shared_modifiers(&compositor).is_empty() {
+        return Some(format!(
+            "the desktop imports no frame layout {} writes",
+            blitter.name
+        ));
+    }
+    eprintln!("cagents-browser: copying frames on {}", blitter.name);
+    with_host(|host| {
+        host.display = Some(display);
+        host.blitter = Some(blitter);
+    });
+    None
+}
+
+/// How long after a pane's page loads its first GPU frame may take before
+/// the host takes Chromium's GPU process to make none.
+const LOADED_FRAME_MS: i64 = 3000;
+
+/// As [`LOADED_FRAME_MS`], from the document's commit, for a page that
+/// keeps loading: its first paint may wait for a slow stylesheet or script.
+const COMMITTED_FRAME_MS: i64 = 10_000;
+
+/// The pane's main frame committed a document.
+pub fn committed(pane: PaneId) {
+    let first = with_host(|host| {
+        host.panes
+            .get_mut(&pane)
+            .is_some_and(|state| !std::mem::replace(&mut state.committed, true))
+    });
+    if first {
+        watch_frames(pane);
+    }
+}
+
+/// The pane's main frame finished loading.
+pub fn loaded(pane: PaneId) {
+    let first = with_host(|host| {
+        host.panes
+            .get_mut(&pane)
+            .is_some_and(|state| !std::mem::replace(&mut state.loaded, true))
+    });
+    if first {
+        watch_frames(pane);
+    }
+}
+
+/// Checks, a while from now, that a GPU frame arrived for a pane that has a
+/// document and shows, until any pane has had one.
+fn watch_frames(pane: PaneId) {
+    let delay = with_host(|host| {
+        let state = host.panes.get(&pane)?;
+        if host.accelerated || state.software || state.hidden {
+            return None;
+        }
+        match (state.loaded, state.committed) {
+            (true, _) => Some(LOADED_FRAME_MS),
+            (false, true) => Some(COMMITTED_FRAME_MS),
+            (false, false) => None,
+        }
+    });
+    if let Some(delay) = delay {
+        let mut task = client::frames_task(pane);
+        post_delayed_task(ThreadId::UI, Some(&mut task), delay);
+    }
+}
+
+/// A pane showed its document for a while without one GPU frame, and no
+/// other pane has had one either: Chromium's GPU process makes none here,
+/// as where it can't allocate the buffers it shares (issue #7844). The UI
+/// reopens the pane, and the panes it opens later, with software frames.
+pub fn check_frames(pane: PaneId) {
+    let mut outgoing = Vec::new();
+    with_host(|host| {
+        if host.accelerated {
+            return;
+        }
+        let Some(state) = host.panes.get_mut(&pane) else {
+            return;
+        };
+        if state.software || state.painted || state.hidden || state.closing {
+            return;
+        }
+        give_up(
+            pane,
+            state,
+            "no GPU frame arrived from Chromium after its page appeared".into(),
+            &mut outgoing,
+        );
+    });
+    for (event, fds) in outgoing {
+        send(event, fds);
+    }
+}
+
+/// Copies a frame Chromium drew in software into a free buffer of the
+/// pane's pool in shared memory and tells the UI to present it, or keeps a
+/// popup's frame to copy over the view's.
+pub fn painted_in_memory(pane: PaneId, popup: bool, dirty: &[Rect], frame: &Pixels<'_>) {
+    let mut outgoing = Vec::new();
+    let dirty: Vec<wire::Rect> = dirty.iter().map(wire_rect).collect();
+    let repaint = with_host(|host| {
+        let mut state = host.panes.remove(&pane)?;
+        // Chromium paints in software a browser that asked for GPU frames
+        // when its GPU compositing is off: the pane goes on in memory, from
+        // whichever of its widgets paints first.
+        if !state.software && !state.stopped {
+            eprintln!(
+                "cagents-browser: Chromium paints pane {} in software",
+                pane.0
+            );
+            if let Some(retired) = release_targets(host, &mut state) {
+                outgoing.push((
+                    Event::PoolRetired {
+                        pane,
+                        pool: retired,
+                    },
+                    Vec::new(),
+                ));
+            }
+            state.software = true;
+        }
+        host.panes.insert(pane, state);
+        let state = host.panes.get_mut(&pane)?;
+        if state.hidden || state.closing || state.stopped {
+            return None;
+        }
+        if !popup {
+            paint_in_memory(pane, state, frame, &dirty, &mut outgoing);
+            return None;
+        }
+        if !state.popup.shown {
+            return None;
+        }
+        state.popup.pixels = Some(shm::Image {
+            bytes: frame.bytes.to_vec(),
+            size: frame.size,
+        });
+        Some(())
+    });
+    for (event, fds) in outgoing {
+        send(event, fds);
+    }
+    // The view repaints with the popup's new frame over it.
+    if repaint.is_some()
+        && let Some(browser) = browser_host(pane)
+    {
+        browser.invalidate(PaintElementType::VIEW);
+    }
+}
+
+fn wire_rect(rect: &Rect) -> wire::Rect {
+    wire::Rect {
+        x: rect.x.max(0) as u32,
+        y: rect.y.max(0) as u32,
+        width: rect.width.max(0) as u32,
+        height: rect.height.max(0) as u32,
+    }
+}
+
+fn paint_in_memory(
+    pane: PaneId,
+    state: &mut Pane,
+    frame: &Pixels<'_>,
+    dirty: &[wire::Rect],
+    outgoing: &mut Vec<(Event, Vec<OwnedFd>)>,
+) {
+    let coded = frame.size;
+    if let Some(size) = state.frames.needs_pool(coded) {
+        let buffers: Result<Vec<_>, String> =
+            (0..POOL_BUFFERS).map(|_| shm::Buffer::new(size)).collect();
+        let shared = buffers.and_then(|buffers| {
+            let fds = buffers
+                .iter()
+                .map(shm::Buffer::share)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|error| format!("share a frame buffer: {error}"))?;
+            Ok((buffers, fds))
+        });
+        let (buffers, fds) = match shared {
+            Ok(shared) => shared,
+            Err(message) => {
+                give_up(
+                    pane,
+                    state,
+                    format!("The browser couldn't allocate frame buffers: {message}"),
+                    outgoing,
+                );
+                return;
+            }
+        };
+        let (pool, retired) = state.frames.replace_pool(size);
+        if let Some(retired) = retired {
+            outgoing.push((
+                Event::PoolRetired {
+                    pane,
+                    pool: retired,
+                },
+                Vec::new(),
+            ));
+        }
+        for (index, (buffer, fd)) in buffers.iter().zip(fds).enumerate() {
+            outgoing.push((
+                Event::Buffer {
+                    pane,
+                    pool,
+                    index: index as u32,
+                    size,
+                    fourcc: wire::DRM_FORMAT_ARGB8888,
+                    memory: wire::Memory::Shm {
+                        stride: buffer.stride,
+                    },
+                },
+                vec![fd],
+            ));
+        }
+        state.buffers = buffers;
+    }
+    // As on the GPU, each frame repaints what an open popup covers.
+    let popup = popup_placement(state);
+    let mut dirty = dirty.to_vec();
+    dirty.extend(popup);
+    let dirty = cagents_browser::frames::clip(&dirty, coded);
+    let Some(copy) = state.frames.paint(coded, &dirty) else {
+        return;
+    };
+    let Some(pool) = state.frames.generation() else {
+        return;
+    };
+    let pixels = state.popup.pixels.as_ref().map(shm::Image::pixels);
+    let overlay = popup.zip(pixels.as_ref()).map(|(at, image)| (image, at));
+    let started = Instant::now();
+    let copied = state.buffers[copy.index].copy(frame, &copy.regions, overlay);
+    count_frame("software", started, &copy.regions);
+    match copied {
+        Ok(()) => outgoing.push((
+            Event::Frame {
+                pane,
+                pool,
+                index: copy.index as u32,
+                content: coded,
+                damage: copy.damage,
+            },
+            Vec::new(),
+        )),
+        Err(message) => {
+            state.frames.abandon(copy.index, copy.damage);
+            give_up(pane, state, message, outgoing);
+        }
     }
 }
 

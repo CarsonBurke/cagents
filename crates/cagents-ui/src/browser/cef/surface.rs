@@ -1,6 +1,7 @@
 //! Presents the CEF host's frames: each pane is a child surface of its
 //! window, showing DMA-BUFs the host shares, which the compositor imports
-//! through linux-dmabuf.
+//! through linux-dmabuf, or, where the GPU path is unavailable, buffers in
+//! shared memory it maps through `wl_shm`.
 //!
 //! The presenter has a queue of its own on the window's display, so the
 //! client thread reads and dispatches its events without the UI thread or
@@ -21,8 +22,8 @@ use wayland_client::{
     backend::{Backend, ObjectId, ReadEventsGuard},
     delegate_noop, event_created_child,
     protocol::{
-        wl_buffer, wl_compositor, wl_region, wl_registry, wl_subcompositor, wl_subsurface,
-        wl_surface,
+        wl_buffer, wl_compositor, wl_region, wl_registry, wl_shm, wl_shm_pool, wl_subcompositor,
+        wl_subsurface, wl_surface,
     },
 };
 use wayland_protocols::wp::{
@@ -82,15 +83,16 @@ pub(super) struct Presenter {
     compositor: wl_compositor::WlCompositor,
     subcompositor: wl_subcompositor::WlSubcompositor,
     viewporter: wp_viewporter::WpViewporter,
-    dmabuf: dmabuf::ZwpLinuxDmabufV1,
-    feedback: feedback::ZwpLinuxDmabufFeedbackV1,
+    shm: wl_shm::WlShm,
+    /// linux-dmabuf and its default feedback, when the compositor has them.
+    dmabuf: Option<(dmabuf::ZwpLinuxDmabufV1, feedback::ZwpLinuxDmabufFeedbackV1)>,
     _registry: wl_registry::WlRegistry,
 }
 
 impl Presenter {
     /// Binds what presenting needs on the window's display and learns which
-    /// formats the compositor imports. Blocks for two round trips, on the
-    /// client thread.
+    /// DMA-BUF formats the compositor imports, if it imports any. Blocks for
+    /// up to two round trips, on the client thread.
     pub(super) fn new(shared: &SharedWayland) -> Result<Self, String> {
         // SAFETY: `shared` keeps the display alive, and every pane surface
         // holds its own `SharedWayland` for as long as it exists.
@@ -120,15 +122,23 @@ impl Presenter {
             registry.bind(name, version, &handle, ());
         let (name, version) = bind("wp_viewporter", 1, 1)?;
         let viewporter: wp_viewporter::WpViewporter = registry.bind(name, version, &handle, ());
-        let (name, version) = bind("zwp_linux_dmabuf_v1", 4, 5)?;
-        let dmabuf: dmabuf::ZwpLinuxDmabufV1 = registry.bind(name, version, &handle, ());
-        let feedback = dmabuf.get_default_feedback(&handle, ());
-        queue
-            .roundtrip(&mut state)
-            .map_err(|error| format!("read the compositor's DMA-BUF formats: {error}"))?;
-        if !state.feedback.done {
-            return Err("the compositor did not describe its DMA-BUF formats".into());
-        }
+        let (name, version) = bind("wl_shm", 1, 1)?;
+        let shm: wl_shm::WlShm = registry.bind(name, version, &handle, ());
+        // Without linux-dmabuf, frames come in shared memory.
+        let dmabuf = match bind("zwp_linux_dmabuf_v1", 4, 5) {
+            Ok((name, version)) => {
+                let dmabuf: dmabuf::ZwpLinuxDmabufV1 = registry.bind(name, version, &handle, ());
+                let feedback = dmabuf.get_default_feedback(&handle, ());
+                queue
+                    .roundtrip(&mut state)
+                    .map_err(|error| format!("read the compositor's DMA-BUF formats: {error}"))?;
+                Some((dmabuf, feedback))
+            }
+            Err(error) => {
+                tracing::info!(error, "the browser's frames will come in shared memory");
+                None
+            }
+        };
         Ok(Self {
             display: shared.display,
             connection,
@@ -137,16 +147,29 @@ impl Presenter {
             compositor,
             subcompositor,
             viewporter,
+            shm,
             dmabuf,
-            feedback,
             _registry: registry,
         })
     }
 
     /// The device the compositor composites on and the frame formats it
-    /// imports there, for the host.
-    pub(super) fn formats(&self) -> Result<wire::Display, String> {
+    /// imports there, for the host; none when it imports no DMA-BUF the
+    /// host could write, and frames come in shared memory.
+    pub(super) fn display(&self) -> Option<wire::Display> {
+        self.dmabuf.as_ref()?;
+        self.formats()
+            .inspect_err(|error| {
+                tracing::info!(error, "the browser's frames will come in shared memory");
+            })
+            .ok()
+    }
+
+    fn formats(&self) -> Result<wire::Display, String> {
         let feedback = &self.state.feedback;
+        if !feedback.done {
+            return Err("the compositor did not describe its DMA-BUF formats".into());
+        }
         let main_device = feedback
             .main_device
             .ok_or("the compositor named no main device")?;
@@ -168,9 +191,79 @@ impl Presenter {
         })
     }
 
-    /// Asks the compositor to import one buffer of a pane's pool. The answer
-    /// arrives as a [`Presentation`].
+    /// Makes one buffer of a pane's pool known to the compositor. A buffer in
+    /// shared memory is created at once; a DMA-BUF's import is answered
+    /// later, as a [`Presentation`].
     pub(super) fn import(
+        &mut self,
+        key: BufferKey,
+        size: wire::Size,
+        fourcc: u32,
+        memory: &wire::Memory,
+        fds: &[OwnedFd],
+    ) -> Result<Option<wl_buffer::WlBuffer>, String> {
+        match memory {
+            wire::Memory::Dmabuf { modifier, planes } => self
+                .import_dmabuf(key, size, fourcc, *modifier, planes, fds)
+                .map(|()| None),
+            wire::Memory::Shm { stride } => self.shared(key, size, fourcc, *stride, fds).map(Some),
+        }
+    }
+
+    /// A buffer in the shared memory of `fds`' one memfd. Anything the
+    /// compositor would refuse, which would end the window's whole
+    /// connection, is refused here first.
+    fn shared(
+        &self,
+        key: BufferKey,
+        size: wire::Size,
+        fourcc: u32,
+        stride: u32,
+        fds: &[OwnedFd],
+    ) -> Result<wl_buffer::WlBuffer, String> {
+        let [fd] = fds else {
+            return Err(format!(
+                "a shared-memory buffer arrived with {} descriptors",
+                fds.len()
+            ));
+        };
+        let format = match fourcc {
+            wire::DRM_FORMAT_ARGB8888 => wl_shm::Format::Argb8888,
+            wire::DRM_FORMAT_XRGB8888 => wl_shm::Format::Xrgb8888,
+            _ => return Err(format!("a shared-memory buffer has format {fourcc:#x}")),
+        };
+        let len = u64::from(stride) * u64::from(size.height);
+        let (Ok(width), Ok(height), Ok(row_bytes), Ok(len_)) = (
+            i32::try_from(size.width),
+            i32::try_from(size.height),
+            i32::try_from(stride),
+            i32::try_from(len),
+        ) else {
+            return Err("a shared-memory buffer is too large".into());
+        };
+        if width == 0 || height == 0 || u64::from(stride) < u64::from(size.width) * 4 {
+            return Err("a shared-memory buffer's rows don't fit its stride".into());
+        }
+        match cagents_browser::transport::holds_frame(fd, len) {
+            Ok(true) => {}
+            Ok(false) => {
+                return Err(
+                    "a shared-memory buffer is shorter than it says, or could shrink".into(),
+                );
+            }
+            Err(error) => return Err(format!("check a shared-memory buffer: {error}")),
+        }
+        let handle = self.queue.handle();
+        let pool = self.shm.create_pool(fd.as_fd(), len_, &handle, ());
+        let data = BufferData::default();
+        let _ = data.0.set(key);
+        let buffer = pool.create_buffer(0, width, height, row_bytes, format, &handle, data);
+        // The buffer keeps the memory mapped.
+        pool.destroy();
+        Ok(buffer)
+    }
+
+    fn import_dmabuf(
         &mut self,
         key: BufferKey,
         size: wire::Size,
@@ -179,6 +272,9 @@ impl Presenter {
         planes: &[wire::Plane],
         fds: &[OwnedFd],
     ) -> Result<(), String> {
+        let Some((dmabuf, _)) = &self.dmabuf else {
+            return Err("a DMA-BUF arrived, which this desktop doesn't import".into());
+        };
         if planes.is_empty() || planes.len() != fds.len() {
             return Err(format!(
                 "a buffer arrived with {} planes and {} descriptors",
@@ -190,7 +286,7 @@ impl Presenter {
         else {
             return Err("a buffer is too large to import".into());
         };
-        let parameters = self.dmabuf.create_params(&self.queue.handle(), key);
+        let parameters = dmabuf.create_params(&self.queue.handle(), key);
         for (index, (plane, fd)) in planes.iter().zip(fds).enumerate() {
             parameters.add(
                 fd.as_fd(),
@@ -304,8 +400,10 @@ impl Drop for Presenter {
                 buffer.destroy();
             }
         }
-        self.feedback.destroy();
-        self.dmabuf.destroy();
+        if let Some((dmabuf, feedback)) = self.dmabuf.take() {
+            feedback.destroy();
+            dmabuf.destroy();
+        }
         self.viewporter.destroy();
         self.subcompositor.destroy();
         let _ = self.flush();
@@ -728,6 +826,8 @@ delegate_noop!(State: ignore wl_subsurface::WlSubsurface);
 delegate_noop!(State: ignore wp_viewporter::WpViewporter);
 delegate_noop!(State: ignore wp_viewport::WpViewport);
 delegate_noop!(State: ignore dmabuf::ZwpLinuxDmabufV1);
+delegate_noop!(State: ignore wl_shm::WlShm);
+delegate_noop!(State: ignore wl_shm_pool::WlShmPool);
 
 #[cfg(test)]
 mod tests {
