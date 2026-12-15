@@ -252,6 +252,37 @@ pub fn accent_wash(theme: &Theme) -> Color {
     mix(base(theme), theme.cosmic().accent.base.into(), 0.14)
 }
 
+/// How strongly the current row of a list or menu, the one Enter or a click
+/// takes, is tinted with the accent, over the neutral [`SELECTED_TINT`] of
+/// its surface's ink that it had before. A hovered row the pointer is only
+/// over keeps the neutral [`HOVERED_TINT`], so the two differ in hue as well
+/// as in strength, and can't be taken for each other in a light theme, where
+/// neutral shades sit close together, or in one whose accent is near its
+/// surfaces' lightness, such as Gruvbox, where an accent tint alone would
+/// barely show. See [`current_row_fill`].
+pub const CURRENT_ROW_ACCENT: f32 = 0.12;
+
+/// The fill of the current row of a list or menu: the surface's ink at
+/// [`SELECTED_TINT`] and `more` besides, as for the pointer pressing it,
+/// under the accent at [`CURRENT_ROW_ACCENT`]. Translucent, the two layers
+/// as one, so it reads the same over whichever surface the row is on.
+pub fn current_row_fill(theme: &Theme, more: f32) -> Color {
+    let ink: Color = theme.current_container().on.into();
+    let accent = accent_color(theme);
+    let (under, over) = (
+        ink.a * (SELECTED_TINT + more),
+        accent.a * CURRENT_ROW_ACCENT,
+    );
+    let alpha = 1.0 - (1.0 - under) * (1.0 - over);
+    let blend = |ink: f32, accent: f32| (ink * under * (1.0 - over) + accent * over) / alpha;
+    Color {
+        r: blend(ink.r, accent.r),
+        g: blend(ink.g, accent.g),
+        b: blend(ink.b, accent.b),
+        a: alpha,
+    }
+}
+
 /// The ground under every find match the reader is not on: strong enough
 /// to pick out on bold or dim code text, unlike the reading-strength
 /// [`accent_wash`], and well short of [`find_current_wash`].
@@ -440,6 +471,27 @@ pub fn tone_text_color_on_wash(theme: &Theme, tone: Color, wash: f32) -> Color {
     mix(tone, ink, enough)
 }
 
+/// `color` in OKLab: lightness, then the green-red and blue-yellow axes,
+/// where equal distances look about equally different.
+pub fn oklab(color: Color) -> [f32; 3] {
+    let linear = |c: f32| {
+        if c <= 0.040_45 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let (r, g, b) = (linear(color.r), linear(color.g), linear(color.b));
+    let l = (0.412_221_46 * r + 0.536_332_55 * g + 0.051_445_995 * b).cbrt();
+    let m = (0.211_903_5 * r + 0.680_699_5 * g + 0.107_396_96 * b).cbrt();
+    let s = (0.088_302_46 * r + 0.281_718_85 * g + 0.629_978_7 * b).cbrt();
+    [
+        0.210_454_26 * l + 0.793_617_8 * m - 0.004_072_047 * s,
+        1.977_998_5 * l - 2.428_592_2 * m + 0.450_593_7 * s,
+        0.025_904_037 * l + 0.782_771_77 * m - 0.808_675_77 * s,
+    ]
+}
+
 /// The WCAG contrast ratio between two opaque colors.
 pub fn contrast(a: Color, b: Color) -> f32 {
     luminance_contrast(luminance(a), luminance(b))
@@ -601,6 +653,32 @@ mod tests {
             assert!(link >= 3.0, "{link}");
             let text = contrast(theme.cosmic().on_bg_color().into(), wash);
             assert!(text >= 4.5, "{text}");
+        }
+    }
+
+    /// The current row of a list or menu is the neutral selected fill with
+    /// the accent over it: laid on any surface, it is the surface's ink at
+    /// [`SELECTED_TINT`], then the accent at [`CURRENT_ROW_ACCENT`].
+    #[test]
+    fn the_current_row_is_the_selected_fill_under_the_accent() {
+        for theme in [Theme::dark(), Theme::light()] {
+            let ink: Color = theme.current_container().on.into();
+            for ground in [base(&theme), component_base(&theme)] {
+                let fill = current_row_fill(&theme, 0.0);
+                let drawn = mix(ground, Color { a: 1.0, ..fill }, fill.a);
+                let layered = mix(
+                    mix(ground, ink, SELECTED_TINT),
+                    accent_color(&theme),
+                    CURRENT_ROW_ACCENT,
+                );
+                for (drawn, layered) in [
+                    (drawn.r, layered.r),
+                    (drawn.g, layered.g),
+                    (drawn.b, layered.b),
+                ] {
+                    assert!((drawn - layered).abs() < 1e-5, "{drawn} against {layered}");
+                }
+            }
         }
     }
 

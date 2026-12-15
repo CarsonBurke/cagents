@@ -16300,15 +16300,18 @@ pub fn sidebar_button_style(selected: bool) -> theme::Button {
     row_button_style::<true, false, SIDEBAR_FILL>(selected)
 }
 
-/// A navigation row outside the sidebar, such as the workspace switcher's,
-/// selected as the sidebar's rows are. It takes no hover fill of its own.
+/// A row of a list whose selection a field's keys move, such as the
+/// workspace switcher's or the resume picker's: the selected row is the one
+/// Enter takes, tinted with the accent as [`highlighted_row_style`]'s is. It
+/// takes no hover fill of its own.
 pub fn navigation_row_style(selected: bool) -> theme::Button {
-    row_button_style::<false, false, SIDEBAR_FILL>(selected)
+    row_button_style::<false, false, HIGHLIGHTED_FILL>(selected)
 }
 
-/// A row of a menu or of a picker's list: the row the keyboard is on is
-/// filled as a selected sidebar row is, at a selected control's strength,
-/// and the pointer's hover as a hovered sidebar row is.
+/// A row of a menu or of a picker's list: the row the keyboard is on, the
+/// one Enter takes, is tinted with the accent as the command palette's
+/// highlighted row is (see [`design::current_row_fill`]), and the pointer's
+/// hover is the neutral fill of a hovered sidebar row.
 ///
 /// A menu has no selection for the fill to be mistaken for: the row the
 /// keyboard is on is the one Enter takes, as the row under the pointer is the
@@ -16326,20 +16329,17 @@ pub fn menu_row_style() -> theme::Button {
 /// A row of a list whose highlight a field's keys move while the keyboard
 /// stays in the field, as the command palette's results: the highlighted
 /// row is the one Enter takes, and no focus ring marks it, so it is filled
-/// at [`HIGHLIGHTED_ROW_ALPHA`], strong enough that the pointer's row, at
-/// [`HOVERED_ROW_ALPHA`], reads as nearer a plain row than the highlighted
-/// one in every theme, the light one included. A row that has the keyboard
-/// itself is ringed as a sidebar row is.
+/// as [`design::current_row_fill`], with the accent, while the pointer's row
+/// takes the neutral [`HOVERED_ROW_ALPHA`] of the text color. The two differ
+/// in hue, not only in shade, so the pointer's row can't be taken for the
+/// highlighted one in any theme, the light one included. A row that has the
+/// keyboard itself is ringed as a sidebar row is.
 pub fn highlighted_row_style(highlighted: bool) -> theme::Button {
     row_button_style::<true, false, HIGHLIGHTED_FILL>(highlighted)
 }
 
 /// How strongly a selected navigation row is tinted with the text color.
 pub const SELECTED_ROW_ALPHA: f32 = 0.10;
-/// How strongly the row a field's keys highlight is: see
-/// [`highlighted_row_style`]. Its distance from a hovered row is more than a
-/// hovered row's from a plain one.
-pub const HIGHLIGHTED_ROW_ALPHA: f32 = 0.16;
 /// How much more strongly a hovered sidebar row is.
 pub(crate) const HOVERED_ROW_ALPHA: f32 = 0.06;
 /// How much more strongly a sidebar row held down by the pointer is.
@@ -16347,9 +16347,10 @@ pub(crate) const PRESSED_ROW_ALPHA: f32 = 0.10;
 
 /// A selection filled as the sidebar's: see [`SELECTED_ROW_ALPHA`].
 const SIDEBAR_FILL: u8 = 0;
-/// A selection filled as a menu's keyboard row: see [`menu_row_style`].
+/// A selection tinted with the accent as a menu's keyboard row: see
+/// [`menu_row_style`].
 const MENU_FILL: u8 = 1;
-/// A selection filled as a field's highlighted row: see
+/// A selection tinted with the accent as a field's highlighted row: see
 /// [`highlighted_row_style`].
 const HIGHLIGHTED_FILL: u8 = 2;
 
@@ -16385,21 +16386,19 @@ fn row_button_style<const HOVER: bool, const MENU: bool, const FILL: u8>(
         });
         style.border_radius = theme.cosmic().corner_radii.radius_s.into();
         if selected || alpha > 0.0 {
-            let mut surface = foreground;
-            surface.a = if disabled {
-                0.04
+            let surface = if disabled {
+                foreground.scale_alpha(0.04)
+            } else if selected && fill != SIDEBAR_FILL {
+                // The row Enter or a click takes, in a menu or a list a
+                // field steers: a selected control's fill under the accent,
+                // so it differs from the pointer's neutral hover in hue as
+                // well as strength. The pointer over it, or pressing it,
+                // strengthens the fill.
+                design::current_row_fill(theme, alpha)
             } else {
-                (match (selected, fill) {
-                    (false, _) => 0.0,
-                    (true, SIDEBAR_FILL) => SELECTED_ROW_ALPHA,
-                    // Alone the fill must show where the keyboard is, so it
-                    // takes a selected control's strength, which stands off
-                    // a popover in every theme; the sidebar's is a shade
-                    // lighter, beside its own focus ring.
-                    (true, MENU_FILL) => design::SELECTED_TINT,
-                    // Beside the pointer's own fill, on another row.
-                    (true, _) => HIGHLIGHTED_ROW_ALPHA,
-                }) + alpha
+                // A sidebar row is selected in the text color, a shade
+                // lighter beside its own focus ring.
+                foreground.scale_alpha(if selected { SELECTED_ROW_ALPHA } else { 0.0 } + alpha)
             };
             style.background = Some(cosmic::iced::Background::Color(surface));
         }

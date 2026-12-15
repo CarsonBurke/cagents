@@ -104,13 +104,31 @@ it to false, so they behave as before: they grab, or they don't take keys.
 The dropdown menu paints its popup with the background container's component
 fill, but took its hovered and selected row fills from the primary container,
 whose states are made for a different fill: too strong on a light menu and
-barely visible on a dark one. Both now come from the background container, as
-the menu bar's and context menus' rows do, and the selected row uses that
-container's `selected` state rather than its `hover`, so the chosen item and
-the item under the pointer differ. cagents sets `selected` a step past
-`hover` in every theme (`component_states_toward_ink` in `src/settings.rs`),
-whose `a_selected_component_stands_further_off_its_fill_than_a_hovered_one`
-regression covers it.
+barely visible on a dark one. Both now come from the background container's
+component fill, as the menu bar's and context menus' rows do. The row the
+pointer or keyboard highlights takes that container's hover state under the
+accent (see "Menu rows tint their current row with the accent" below). The
+current choice takes the `selected` state, a step past hover, under the same
+accent, so the multiple-choice menu's chosen rows, which are always filled,
+never read as the highlighted one; the single menu fills the current choice
+only while it is highlighted, where its check and accent text mark it too.
+cagents sets `selected` a step past `hover` in every theme
+(`component_states_toward_ink` in `src/settings.rs`).
+
+# Menu rows tint their current row with the accent
+
+A `MenuItem` or `MenuFolder` button, the rows of context menus, the menu bar's
+menus and the popover menus cagents draws with them, took COSMIC's neutral
+hover state for the row the pointer or keyboard is on. In a light theme that
+sat a shade from a plain row and from a hovered row elsewhere, so the row a
+click or Enter takes was hard to pick out. Hovered or pressed, such a row now
+takes the accent at 12% over that state (`MENU_CURRENT_ROW_ACCENT`), as
+cagents' own menus, pickers and command palette take it over their neutral
+selected fill (`design::CURRENT_ROW_ACCENT`, cagents #7979). Every other
+button keeps COSMIC's states.
+
+`ui_controls::popover::tests::cosmic_menus_tint_their_current_row_as_the_applications_do`
+in `crates/cagents-ui-kit` keeps the two in step.
 
 # Text inputs and buttons ignore repeats of keys pressed elsewhere
 

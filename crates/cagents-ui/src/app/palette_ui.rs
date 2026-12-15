@@ -2999,10 +2999,10 @@ mod tests {
         assert!(app.core.keyboard_nav(), "the reader's choice is restored");
     }
 
-    /// The row Enter takes stands off the row under the pointer: the
-    /// hovered row is a lighter shade, nearer a plain row than the selected
-    /// one, so it can't be taken for a second selection, in the light theme
-    /// too, where the sidebar's selection is only a shade from its hover.
+    /// The row Enter takes stands off the row under the pointer: it is
+    /// tinted with the accent, the hovered row only with the text color, so
+    /// the two differ in hue and the hovered one is nearer a plain row, in
+    /// the light theme as in the dark, where neutral shades sit close.
     #[test]
     fn the_selected_row_stands_off_a_hovered_one() {
         let fill = |style: cosmic::widget::button::Style| match style.background {
@@ -3018,18 +3018,23 @@ mod tests {
             };
             // Over the palette's surface, as drawn.
             let ground = crate::design::component_base(&theme);
-            let over = |fill: cosmic::iced::Color| {
-                let luma = |color: cosmic::iced::Color| {
-                    0.2126 * color.r + 0.7152 * color.g + 0.0722 * color.b
-                };
-                luma(fill) * fill.a + luma(ground) * (1.0 - fill.a)
+            let over = |fill: cosmic::iced::Color| crate::design::mix(ground, fill, fill.a);
+            let chroma = |color: cosmic::iced::Color| {
+                color.r.max(color.g).max(color.b) - color.r.min(color.g).min(color.b)
             };
             let plain = over(cosmic::iced::Color::TRANSPARENT);
             let hovered = over(fill(hovered(false, &theme)));
             let selected = over(fill(active(false, &theme)));
             assert!(
-                (hovered - plain).abs() < (selected - hovered).abs(),
-                "plain {plain}, hovered {hovered}, selected {selected}"
+                chroma(selected) > chroma(hovered) + 0.04,
+                "the selected row is tinted, the hovered one neutral: {selected:?}, {hovered:?}"
+            );
+            let distance = |a: cosmic::iced::Color, b: cosmic::iced::Color| {
+                ((a.r - b.r).powi(2) + (a.g - b.g).powi(2) + (a.b - b.b).powi(2)).sqrt()
+            };
+            assert!(
+                distance(hovered, plain) < distance(selected, hovered),
+                "plain {plain:?}, hovered {hovered:?}, selected {selected:?}"
             );
         }
     }
