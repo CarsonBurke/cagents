@@ -46,16 +46,67 @@ pub fn kept<'a, Message: 'static>(
 ) -> Element<'a, Message> {
     Element::new(Retained {
         fingerprint,
-        build: Box::new(build),
+        build: Builder::Repeat(Box::new(build)),
         pending: RefCell::new(None),
     })
 }
 
+/// Like [`kept`], accepting a one-shot builder box used only during `state()`
+/// or `diff()` when `fingerprint` does not match the row's existing `Tree`.
+pub(super) fn kept_once<'a, Message: 'static>(
+    fingerprint: u64,
+    build: Box<dyn FnOnce() -> Element<'static, Message> + 'a>,
+) -> Element<'a, Message> {
+    Element::new(Retained {
+        fingerprint,
+        build: Builder::Once(RefCell::new(Some(build))),
+        pending: RefCell::new(None),
+    })
+}
+
+/// A `'static` shell with the same `Tree` identity as [`kept`] that delegates
+/// every widget pass to the `Element<'static, Message>` already stored inside
+/// the row's `Memo` state.
+pub(super) fn passive<Message: 'static>() -> Element<'static, Message> {
+    Element::new(Retained {
+        fingerprint: 0,
+        build: Builder::Passive,
+        pending: RefCell::new(None),
+    })
+}
+
+/// Returns `true` if `tree` is a [`kept`] row whose cached `Element` already
+/// matches `fingerprint`.
+pub(super) fn has_fingerprint<Message: 'static>(tree: &Tree, fingerprint: u64) -> bool {
+    tree.tag == tree::Tag::of::<Memo<Message>>()
+        && tree.state.downcast_ref::<Memo<Message>>().fingerprint() == Some(fingerprint)
+}
+
 pub use cagents_ui_kit::retained_subtree::LayoutInvalidation;
+
+enum Builder<'a, Message> {
+    Repeat(Box<dyn Fn() -> Element<'static, Message> + 'a>),
+    Once(RefCell<Option<Box<dyn FnOnce() -> Element<'static, Message> + 'a>>>),
+    Passive,
+}
+
+impl<Message: 'static> Builder<'_, Message> {
+    fn invoke(&self) -> Element<'static, Message> {
+        match self {
+            Self::Repeat(build) => build(),
+            Self::Once(build) => build
+                .borrow_mut()
+                .take()
+                .expect("kept_once builder invoked at most once")(
+            ),
+            Self::Passive => unreachable!("passive retained row cannot construct fresh content"),
+        }
+    }
+}
 
 struct Retained<'a, Message> {
     fingerprint: u64,
-    build: Box<dyn Fn() -> Element<'static, Message> + 'a>,
+    build: Builder<'a, Message>,
     /// The tree of an element built by `state`, handed to `children`, which
     /// iced asks for next when it mounts the widget.
     pending: RefCell<Option<Tree>>,
@@ -98,7 +149,7 @@ impl<Message: 'static> Widget<Message, cosmic::Theme, cosmic::Renderer> for Reta
     }
 
     fn state(&self) -> tree::State {
-        let element = (self.build)();
+        let element = self.build.invoke();
         *self.pending.borrow_mut() = Some(Tree::new(&element));
         tree::State::new(Memo {
             kept: Some((self.fingerprint, element)),
@@ -111,6 +162,9 @@ impl<Message: 'static> Widget<Message, cosmic::Theme, cosmic::Renderer> for Reta
     }
 
     fn diff(&mut self, tree: &mut Tree) {
+        if matches!(self.build, Builder::Passive) {
+            return;
+        }
         let Tree {
             state, children, ..
         } = tree;
@@ -118,7 +172,7 @@ impl<Message: 'static> Widget<Message, cosmic::Theme, cosmic::Renderer> for Reta
         if memo.fingerprint() == Some(self.fingerprint) {
             return;
         }
-        let mut element = (self.build)();
+        let mut element = self.build.invoke();
         children[0].diff(element.as_widget_mut());
         memo.kept = Some((self.fingerprint, element));
         memo.laid_out = None;

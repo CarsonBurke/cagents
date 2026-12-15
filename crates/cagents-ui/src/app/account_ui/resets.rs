@@ -550,6 +550,31 @@ fn scope_selector(
 }
 
 impl Controls {
+    pub(in crate::app) fn fingerprint(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = crate::fingerprint::hasher();
+        self.id.hash(&mut hasher);
+        self.name.hash(&mut hasher);
+        self.enabled.hash(&mut hasher);
+        self.recovery_enabled.hash(&mut hasher);
+        self.checking.hash(&mut hasher);
+        self.limit_context.hash(&mut hasher);
+        self.surface.hash(&mut hasher);
+        self.state.confirmation.is_some().hash(&mut hasher);
+        self.state.pending.is_some().hash(&mut hasher);
+        self.state.uncertain.len().hash(&mut hasher);
+        self.state
+            .feedback
+            .as_ref()
+            .map(|f| f.message.as_str())
+            .hash(&mut hasher);
+        self.state.confirmed.len().hash(&mut hasher);
+        self.snapshot.observed_at.hash(&mut hasher);
+        self.snapshot.ordinary_usage_allowed.hash(&mut hasher);
+        self.snapshot.windows.len().hash(&mut hasher);
+        hasher.finish()
+    }
+
     pub(in crate::app) fn on_surface(mut self, surface: impl Into<String>) -> Self {
         self.surface = surface.into();
         self

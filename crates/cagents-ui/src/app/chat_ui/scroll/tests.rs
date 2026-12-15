@@ -4777,14 +4777,16 @@ fn entirely_replaced_window_starts_at_its_newest_boundary() {
 /// sending them to its end (#3102).
 #[test]
 fn moving_into_unloaded_history_lands_where_the_reader_asked() {
-    let spaced = |landing| History {
-        unloaded: view::Unloaded {
-            before: 8_000.0,
-            after: 0.0,
-        },
-        landing,
-        ..History::default()
-    };
+    fn spaced(landing: Option<&str>) -> History<'_> {
+        History {
+            unloaded: view::Unloaded {
+                before: 8_000.0,
+                after: 0.0,
+            },
+            landing: landing.map(Cow::Borrowed),
+            ..History::default()
+        }
+    }
     fn settle(
         anchor: &mut Anchor,
         rows: &[(&str, Rectangle)],
@@ -4799,7 +4801,7 @@ fn moving_into_unloaded_history_lands_where_the_reader_asked() {
             top,
             false,
             true,
-            history,
+            &history,
         ) {
             Placement::Settled(pair) => pair.map(|(bottom, _)| bottom),
             Placement::Estimated(_) => unreachable!("a settling pass decides"),
@@ -4878,7 +4880,7 @@ fn a_reader_sent_to_the_start_waits_there_for_its_pages() {
             None,
             false,
             true,
-            history,
+            &history,
         ) {
             Placement::Settled(pair) => pair.map(|(bottom, _)| bottom),
             Placement::Estimated(_) => unreachable!("a settling pass decides"),

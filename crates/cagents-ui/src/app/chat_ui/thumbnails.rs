@@ -10,8 +10,14 @@ struct Entry {
     loaded: Option<images::Loaded>,
 }
 #[derive(Default)]
-pub(super) struct Cache(HashMap<PathBuf, Entry>);
+pub(super) struct Cache {
+    entries: HashMap<PathBuf, Entry>,
+    version: u64,
+}
 impl Cache {
+    pub(super) fn version(&self) -> u64 {
+        self.version
+    }
     /// Keeps previews for `attachments`, the most recent last, up to
     /// [`RECENT`] of them.
     pub(super) fn sync<'a, I>(&mut self, attachments: I)
@@ -36,18 +42,18 @@ impl Cache {
             })
             .take(RECENT)
             .collect();
-        self.0
+        self.entries
             .retain(|path, _| paths.iter().any(|a| a.path == *path));
         for attachment in paths {
             let path = &attachment.path;
             if self
-                .0
+                .entries
                 .get(path)
                 .is_some_and(|entry| entry.attachment != *attachment)
             {
-                self.0.remove(path);
+                self.entries.remove(path);
             }
-            self.0.entry(path.clone()).or_insert_with(|| Entry {
+            self.entries.entry(path.clone()).or_insert_with(|| Entry {
                 source: Arc::new(path.clone()),
                 attachment: attachment.clone(),
                 loaded: None,
@@ -55,13 +61,13 @@ impl Cache {
         }
     }
     pub(super) fn handle(&self, path: &Path) -> Option<&iced::widget::image::Handle> {
-        match self.0.get(path)?.loaded.as_ref()? {
+        match self.entries.get(path)?.loaded.as_ref()? {
             images::Loaded::Ready(handle) => Some(handle),
             _ => None,
         }
     }
     pub(super) fn complete(&mut self, path: &Arc<PathBuf>, loaded: images::Loaded) {
-        if let Some(entry) = self.0.get_mut(path.as_path())
+        if let Some(entry) = self.entries.get_mut(path.as_path())
             && Arc::ptr_eq(&entry.source, path)
         {
             if matches!(loaded, images::Loaded::Deferred(_)) {
@@ -70,16 +76,18 @@ impl Cache {
                 entry.source = Arc::new(path.as_ref().clone());
             }
             entry.loaded = Some(loaded);
+            self.version = self.version.wrapping_add(1);
         }
     }
     /// Reads every thumbnail again, as the pane's device changed: what was
     /// read or refused under the other is not this one's to show. A read
     /// still on its way no longer finds its source.
     pub(super) fn forget(&mut self) {
-        for entry in self.0.values_mut() {
+        for entry in self.entries.values_mut() {
             entry.source = Arc::new(entry.source.as_ref().clone());
             entry.loaded = None;
         }
+        self.version = self.version.wrapping_add(1);
     }
     /// The reads of the draft's thumbnails. A pane `elsewhere`, on another
     /// device than the window's primary, reads none and says why.
@@ -88,7 +96,7 @@ impl Cache {
         target: Target,
         elsewhere: Option<&str>,
     ) -> Vec<Subscription<Message>> {
-        self.0
+        self.entries
             .values()
             .filter_map(|entry| {
                 let wait = match &entry.loaded {
@@ -182,7 +190,7 @@ mod tests {
         let mut cache = Cache::default();
         cache.sync(&[attachment("/fixture/image.png")]);
         let old = cache
-            .0
+            .entries
             .get(Path::new("/fixture/image.png"))
             .unwrap()
             .source
@@ -190,7 +198,7 @@ mod tests {
         cache.sync(&[]);
         cache.sync(&[attachment("/fixture/image.png")]);
         let current = cache
-            .0
+            .entries
             .get(Path::new("/fixture/image.png"))
             .unwrap()
             .source
@@ -205,7 +213,14 @@ mod tests {
             )),
         );
         assert!(cache.handle(&current).is_none());
-        assert!(cache.0.get(current.as_path()).unwrap().loaded.is_none());
+        assert!(
+            cache
+                .entries
+                .get(current.as_path())
+                .unwrap()
+                .loaded
+                .is_none()
+        );
         cache.complete(
             &current,
             images::Loaded::Ready(iced::widget::image::Handle::from_rgba(
@@ -224,36 +239,36 @@ mod tests {
             attachment("/fixture/invalid.png"),
         ]);
         let deferred = cache
-            .0
+            .entries
             .get(Path::new("/fixture/deferred.png"))
             .unwrap()
             .source
             .clone();
         let invalid = cache
-            .0
+            .entries
             .get(Path::new("/fixture/invalid.png"))
             .unwrap()
             .source
             .clone();
         cache.complete(&deferred, images::deferred_for_test());
         cache.complete(&invalid, images::Loaded::Unavailable);
-        let retry = &cache.0.get(deferred.as_path()).unwrap().source;
+        let retry = &cache.entries.get(deferred.as_path()).unwrap().source;
         assert!(!Arc::ptr_eq(&deferred, retry));
         assert!(matches!(
-            cache.0.get(deferred.as_path()).unwrap().loaded,
+            cache.entries.get(deferred.as_path()).unwrap().loaded,
             Some(images::Loaded::Deferred(_))
         ));
         assert!(Arc::ptr_eq(
             &invalid,
-            &cache.0.get(invalid.as_path()).unwrap().source
+            &cache.entries.get(invalid.as_path()).unwrap().source
         ));
         assert!(matches!(
-            cache.0.get(invalid.as_path()).unwrap().loaded,
+            cache.entries.get(invalid.as_path()).unwrap().loaded,
             Some(images::Loaded::Unavailable)
         ));
         cache.complete(&deferred, images::Loaded::Unavailable);
         assert!(matches!(
-            cache.0.get(deferred.as_path()).unwrap().loaded,
+            cache.entries.get(deferred.as_path()).unwrap().loaded,
             Some(images::Loaded::Deferred(_))
         ));
     }
@@ -320,11 +335,11 @@ mod tests {
             .collect();
         attachments.push(attachment("/fixture/text.txt"));
         cache.sync(&attachments);
-        assert_eq!(cache.0.len(), RECENT);
-        assert!(!cache.0.contains_key(Path::new("/fixture/11.PNG")));
-        assert!(cache.0.contains_key(Path::new("/fixture/12.PNG")));
+        assert_eq!(cache.entries.len(), RECENT);
+        assert!(!cache.entries.contains_key(Path::new("/fixture/11.PNG")));
+        assert!(cache.entries.contains_key(Path::new("/fixture/12.PNG")));
         let source = cache
-            .0
+            .entries
             .get(Path::new("/fixture/19.PNG"))
             .unwrap()
             .source
@@ -333,13 +348,13 @@ mod tests {
         cache.sync(&attachments);
         assert!(Arc::ptr_eq(
             &source,
-            &cache.0.get(source.as_path()).unwrap().source
+            &cache.entries.get(source.as_path()).unwrap().source
         ));
         assert!(matches!(
-            cache.0.get(source.as_path()).unwrap().loaded,
+            cache.entries.get(source.as_path()).unwrap().loaded,
             Some(images::Loaded::Unavailable)
         ));
         cache.sync(&[]);
-        assert!(cache.0.is_empty());
+        assert!(cache.entries.is_empty());
     }
 }

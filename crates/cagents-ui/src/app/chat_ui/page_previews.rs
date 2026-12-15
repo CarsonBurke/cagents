@@ -183,10 +183,14 @@ impl PagePreviews {
     }
 
     fn report_sight(&self, target: Target, shell: &mut Shell<'_, Message>) {
-        self.sight.collecting.set(false);
-        self.sight
+        Self::report_sight_from(&self.sight, target, shell);
+    }
+
+    fn report_sight_from(sight: &Sight, target: Target, shell: &mut Shell<'_, Message>) {
+        sight.collecting.set(false);
+        sight
             .visible
-            .publish(&mut self.sight.frame.borrow_mut(), |((id, dark), _)| {
+            .publish(&mut sight.frame.borrow_mut(), |((id, dark), _)| {
                 shell.publish(action(Action::LoadPagePreview(target, id, dark)));
             });
     }
@@ -501,6 +505,7 @@ impl Runtime {
 
     /// Like [`Self::observe_page_cards`], backed by a cached shared descriptor
     /// table and monotonic [`virtualized::DescriptorStamp`].
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn observe_page_cards_shared<'a>(
         &'a self,
         descriptors: std::rc::Rc<Vec<virtualized::Descriptor>>,
@@ -508,18 +513,77 @@ impl Runtime {
         window: virtualized::Window,
         build: impl Fn(usize, u64) -> Element<'a, Message> + 'a,
     ) -> Element<'a, Message> {
+        let sight_before = self.page_previews.sight.clone();
+        let sight_after = self.page_previews.sight.clone();
+        let target = self.target;
         virtualized::observed_shared_column(
             descriptors,
             stamp,
             window,
             build,
-            || {
-                self.page_previews.sight.collecting.set(true);
-                flow_layout::begin_redraw(self.target);
+            move || {
+                sight_before.collecting.set(true);
+                flow_layout::begin_redraw(target);
             },
             Some(selectable_prose::prepare_nearby),
-            |shell| {
-                self.page_previews.report_sight(self.target, shell);
+            move |shell| {
+                PagePreviews::report_sight_from(&sight_after, target, shell);
+                flow_layout::publish_nearby(shell);
+            },
+        )
+    }
+
+    /// Layout-side companion for a retained main transcript column whose
+    /// mounted `'static` row elements are stored in the column's `Tree` state.
+    pub(super) fn observe_page_cards_retained_shared<'a>(
+        &'a self,
+        descriptors: std::rc::Rc<Vec<virtualized::Descriptor>>,
+        stamp: virtualized::DescriptorStamp,
+        window: virtualized::Window,
+        build: impl Fn(usize, u64) -> virtualized::BuiltRow<'a, Message> + 'a,
+    ) -> Element<'a, Message> {
+        let sight_before = self.page_previews.sight.clone();
+        let sight_after = self.page_previews.sight.clone();
+        let target = self.target;
+        virtualized::observed_retained_shared_column(
+            descriptors,
+            stamp,
+            window,
+            build,
+            move || {
+                sight_before.collecting.set(true);
+                flow_layout::begin_redraw(target);
+            },
+            Some(selectable_prose::prepare_nearby),
+            move |shell| {
+                PagePreviews::report_sight_from(&sight_after, target, shell);
+                flow_layout::publish_nearby(shell);
+            },
+        )
+    }
+
+    /// `'static` passive companion for a retained main transcript column kept
+    /// inside `RetainedSubtree::State`.
+    pub(super) fn observe_page_cards_passive_shared(
+        &self,
+        descriptors: std::rc::Rc<Vec<virtualized::Descriptor>>,
+        stamp: virtualized::DescriptorStamp,
+        window: virtualized::Window,
+    ) -> Element<'static, Message> {
+        let sight_before = self.page_previews.sight.clone();
+        let sight_after = self.page_previews.sight.clone();
+        let target = self.target;
+        virtualized::observed_passive_shared_column(
+            descriptors,
+            stamp,
+            window,
+            move || {
+                sight_before.collecting.set(true);
+                flow_layout::begin_redraw(target);
+            },
+            Some(selectable_prose::prepare_nearby),
+            move |shell| {
+                PagePreviews::report_sight_from(&sight_after, target, shell);
                 flow_layout::publish_nearby(shell);
             },
         )

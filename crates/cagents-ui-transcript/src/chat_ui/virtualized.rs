@@ -352,14 +352,83 @@ impl Axis {
     }
 }
 
-pub fn column<'a, Message: 'a>(
+/// A row produced by [`observed_retained_shared_column`]'s builder during
+/// layout, storing its `'static` widget element inside the column's `Tree` so
+/// an enclosing `RetainedSubtree` can draw, update, and operate on mounted rows
+/// across frames without retaining the builder's `'a` borrow.
+pub enum BuiltRow<'a, Message: 'static> {
+    /// An owned row element (`'static`).
+    Owned(Element<'static, Message>),
+    /// A fingerprinted retained row whose builder runs only if the row's
+    /// mounted `Tree` is new or has a different fingerprint; its resulting
+    /// `Element<'static, Message>` lives inside `retained::Memo`.
+    Retained {
+        fingerprint: u64,
+        build: Box<dyn FnOnce() -> Element<'static, Message> + 'a>,
+    },
+}
+
+/// Like [`observed_shared_column`], for a column whose mounted `'static` row
+/// elements are stored inside the column's `Tree` state during `layout()`,
+/// allowing a matching [`observed_passive_shared_column`] shell inside a
+/// `RetainedSubtree` to handle `draw`, `update`, `operate`, `overlay`, and
+/// accessibility without holding `'a`.
+pub fn observed_retained_shared_column<'a, Message: 'static>(
+    descriptors: Rc<Vec<Descriptor>>,
+    stamp: DescriptorStamp,
+    window: Window,
+    build: impl Fn(usize, u64) -> BuiltRow<'a, Message> + 'a,
+    before_redraw: impl Fn() + 'a,
+    nearby: Option<fn(&mut dyn std::any::Any)>,
+    after_redraw: impl Fn(&mut Shell<'_, Message>) + 'a,
+) -> Element<'a, Message> {
+    vertical(
+        Rows::RetainedShared(RetainedSharedRows {
+            descriptors,
+            build: Rc::new(build),
+        }),
+        stamp,
+        window,
+        Some(Redraw {
+            before: Box::new(before_redraw),
+            nearby,
+            after: Box::new(after_redraw),
+        }),
+    )
+}
+
+/// The `'static` companion to [`observed_retained_shared_column`] kept inside a
+/// `RetainedSubtree`. Delegates `draw`, `update`, `operate`, `overlay`,
+/// `mouse_interaction`, and `a11y_nodes` to the mounted `Element<'static,
+/// Message>` rows stored inside the column's `Tree` by the last layout pass.
+pub fn observed_passive_shared_column<Message: 'static>(
+    descriptors: Rc<Vec<Descriptor>>,
+    stamp: DescriptorStamp,
+    window: Window,
+    before_redraw: impl Fn() + 'static,
+    nearby: Option<fn(&mut dyn std::any::Any)>,
+    after_redraw: impl Fn(&mut Shell<'_, Message>) + 'static,
+) -> Element<'static, Message> {
+    vertical(
+        Rows::RetainedPassive(descriptors),
+        stamp,
+        window,
+        Some(Redraw {
+            before: Box::new(before_redraw),
+            nearby,
+            after: Box::new(after_redraw),
+        }),
+    )
+}
+
+pub fn column<'a, Message: 'static>(
     rows: Vec<Row<'a, Message>>,
     window: Window,
 ) -> Element<'a, Message> {
     vertical(Rows::Explicit(rows), DescriptorStamp::fresh(), window, None)
 }
 
-pub fn column_with_stamp<'a, Message: 'a>(
+pub fn column_with_stamp<'a, Message: 'static>(
     rows: Vec<Row<'a, Message>>,
     stamp: DescriptorStamp,
     window: Window,
@@ -369,7 +438,7 @@ pub fn column_with_stamp<'a, Message: 'a>(
 
 /// A vertical column backed by a cached descriptor table shared across frames.
 /// Only rows mounted near the viewport invoke `build`.
-pub fn shared_column<'a, Message: 'a>(
+pub fn shared_column<'a, Message: 'static>(
     descriptors: Rc<Vec<Descriptor>>,
     stamp: DescriptorStamp,
     window: Window,
@@ -397,7 +466,7 @@ pub fn shared_column<'a, Message: 'a>(
 /// out of view receives no redraw, whether its row is outside the viewport or
 /// a tall row reaches past it, so this is how it can prepare before it
 /// scrolls into view.
-pub fn observed_column<'a, Message: 'a>(
+pub fn observed_column<'a, Message: 'static>(
     rows: Vec<Row<'a, Message>>,
     window: Window,
     before_redraw: impl Fn() + 'a,
@@ -418,7 +487,7 @@ pub fn observed_column<'a, Message: 'a>(
 
 /// Like [`observed_column`], backed by a shared descriptor table and monotonic
 /// [`DescriptorStamp`] so unchanged frames skip descriptor rebuilds and scans.
-pub fn observed_shared_column<'a, Message: 'a>(
+pub fn observed_shared_column<'a, Message: 'static>(
     descriptors: Rc<Vec<Descriptor>>,
     stamp: DescriptorStamp,
     window: Window,
@@ -467,7 +536,7 @@ impl Operation for Visit {
     }
 }
 
-fn vertical<'a, Message: 'a>(
+fn vertical<'a, Message: 'static>(
     rows: Rows<'a, Message>,
     stamp: DescriptorStamp,
     window: Window,
@@ -485,7 +554,7 @@ fn vertical<'a, Message: 'a>(
 
 /// Horizontal virtualization preserves a physical code line/table row while
 /// only instantiating cells near its horizontal native scroll viewport.
-pub fn row<'a, Message: 'a>(
+pub fn row<'a, Message: 'static>(
     rows: Vec<Row<'a, Message>>,
     height: f32,
     window: Window,
@@ -539,7 +608,7 @@ impl LineRanges {
 
 /// A line column keeps one factory and prepares widgets only for its mounted
 /// window. The input offsets also locate offscreen Find hits and reader anchors.
-pub fn lines<'a, Message: 'a>(
+pub fn lines<'a, Message: 'static>(
     ranges: LineRanges,
     revision: u64,
     estimate: f32,
@@ -616,16 +685,29 @@ struct LineRows<'a, Message> {
     mounted: Vec<Row<'a, Message>>,
 }
 
-enum Rows<'a, Message> {
+type RetainedShared<'a, Message> = Rc<dyn Fn(usize, u64) -> BuiltRow<'a, Message> + 'a>;
+
+struct RetainedSharedRows<'a, Message: 'static> {
+    descriptors: Rc<Vec<Descriptor>>,
+    build: RetainedShared<'a, Message>,
+}
+
+enum Rows<'a, Message: 'static> {
     Explicit(Vec<Row<'a, Message>>),
     Shared(SharedRows<'a, Message>),
     Lines(LineRows<'a, Message>),
+    RetainedShared(RetainedSharedRows<'a, Message>),
+    RetainedPassive(Rc<Vec<Descriptor>>),
 }
 
-impl<'a, Message: 'a> Rows<'a, Message> {
+impl<'a, Message: 'static> Rows<'a, Message> {
+    fn is_tree_mounted(&self) -> bool {
+        matches!(self, Self::RetainedShared(_) | Self::RetainedPassive(_))
+    }
+
     fn mount(&mut self, window: Range<usize>) {
         match self {
-            Self::Explicit(_) => {}
+            Self::Explicit(_) | Self::RetainedShared(_) | Self::RetainedPassive(_) => {}
             Self::Shared(shared) => {
                 if shared.window == window {
                     return;
@@ -701,6 +783,8 @@ impl<'a, Message: 'a> Rows<'a, Message> {
         match self {
             Self::Explicit(rows) => &rows[index].aliases,
             Self::Shared(shared) => &shared.descriptors[index].aliases,
+            Self::RetainedShared(shared) => &shared.descriptors[index].aliases,
+            Self::RetainedPassive(descriptors) => &descriptors[index].aliases,
             Self::Lines(_) => &[],
         }
     }
@@ -710,11 +794,14 @@ impl<'a, Message: 'a> Rows<'a, Message> {
             Self::Explicit(rows) => (rows, 0),
             Self::Shared(shared) => (&mut shared.mounted, shared.window.start),
             Self::Lines(lines) => (&mut lines.mounted, lines.window.start),
+            Self::RetainedShared(_) | Self::RetainedPassive(_) => {
+                unreachable!("tree-mounted rows use State::mounted_elements")
+            }
         }
     }
 }
 
-impl<'a, Message> std::ops::Index<usize> for Rows<'a, Message> {
+impl<'a, Message: 'static> std::ops::Index<usize> for Rows<'a, Message> {
     type Output = Row<'a, Message>;
 
     fn index(&self, index: usize) -> &Self::Output {
@@ -722,21 +809,27 @@ impl<'a, Message> std::ops::Index<usize> for Rows<'a, Message> {
             Self::Explicit(rows) => &rows[index],
             Self::Shared(shared) => &shared.mounted[index - shared.window.start],
             Self::Lines(lines) => &lines.mounted[index - lines.window.start],
+            Self::RetainedShared(_) | Self::RetainedPassive(_) => {
+                unreachable!("tree-mounted rows use State::mounted_elements")
+            }
         }
     }
 }
 
-impl<Message> std::ops::IndexMut<usize> for Rows<'_, Message> {
+impl<Message: 'static> std::ops::IndexMut<usize> for Rows<'_, Message> {
     fn index_mut(&mut self, index: usize) -> &mut Self::Output {
         match self {
             Self::Explicit(rows) => &mut rows[index],
             Self::Shared(shared) => &mut shared.mounted[index - shared.window.start],
             Self::Lines(lines) => &mut lines.mounted[index - lines.window.start],
+            Self::RetainedShared(_) | Self::RetainedPassive(_) => {
+                unreachable!("tree-mounted rows use State::mounted_elements")
+            }
         }
     }
 }
 
-struct Column<'a, Message> {
+struct Column<'a, Message: 'static> {
     axis: Axis,
     cross_estimate: f32,
     redraw: Option<Redraw<'a, Message>>,
@@ -884,6 +977,11 @@ struct State {
     /// Reusable scratch map for migrating mounted widget trees on scroll/evict.
     /// Cleared before `layout` returns so evicted trees drop immediately.
     mounted_scratch: HashMap<u64, Tree>,
+    /// Owned `'static` row elements parallel to `mounted` and `tree.children`
+    /// when driven by [`Rows::RetainedShared`] / [`Rows::RetainedPassive`].
+    /// Stored type-erased so [`State`] stays non-generic for `UpdateViewport`,
+    /// `logical_bounds`, and `anchor_points`.
+    mounted_elements: Option<Box<dyn std::any::Any>>,
     // The exact last layout window, including an empty insertion point.
     realized: std::ops::Range<usize>,
     offsets: PrefixSums,
@@ -1288,7 +1386,9 @@ fn record_height(
     }
 }
 
-impl<'a, Message: 'a> Widget<Message, cosmic::Theme, cosmic::Renderer> for Column<'a, Message> {
+impl<'a, Message: 'static> Widget<Message, cosmic::Theme, cosmic::Renderer>
+    for Column<'a, Message>
+{
     fn tag(&self) -> tree::Tag {
         tree::Tag::of::<State>()
     }
@@ -1333,13 +1433,22 @@ impl<'a, Message: 'a> Widget<Message, cosmic::Theme, cosmic::Renderer> for Colum
         state.constraint = constraint;
         match &self.rows {
             Rows::Explicit(rows) => {
+                state.mounted_elements = None;
                 state.prepare_rows(rows, self.stamp, constraint_changed);
             }
             Rows::Shared(shared) => {
+                state.mounted_elements = None;
                 state.prepare_rows(&shared.descriptors, self.stamp, constraint_changed);
             }
             Rows::Lines(lines) => {
+                state.mounted_elements = None;
                 state.prepare_lines(&lines.source, self.stamp.revision, constraint_changed);
+            }
+            Rows::RetainedShared(shared) => {
+                state.prepare_rows(&shared.descriptors, self.stamp, constraint_changed);
+            }
+            Rows::RetainedPassive(descriptors) => {
+                state.prepare_rows(descriptors, self.stamp, constraint_changed);
             }
         }
         let child_max = match self.axis {
@@ -1359,113 +1468,352 @@ impl<'a, Message: 'a> Widget<Message, cosmic::Theme, cosmic::Renderer> for Colum
             ),
         );
         let mut nodes = Vec::new();
-        for _ in 0..3 {
-            let total = state.offsets.total();
-            let viewport = state.observed.or(self.window.get()).unwrap_or(Viewport {
-                top: 0.0,
-                height: 800.0,
-                bottom: self.axis == Axis::Vertical,
-            });
-            let top = if viewport.bottom {
-                (total - viewport.height).max(0.0)
-            } else {
-                viewport.top
-            };
-            let range = visible(&state.offsets, top, viewport.height);
-            // A measurement in this layout can shrink the mounted source
-            // below the old observed viewport. Keep this pass's native owners
-            // until the parent refreshes that viewport; dropping them here can
-            // discard the ready geometry that produced the shrink. An empty
-            // window on the first pass still evicts genuinely offscreen rows.
-            if range.is_empty() && !nodes.is_empty() {
-                break;
+        if let Rows::RetainedShared(shared) = &self.rows {
+            let mut mounted_elements: Vec<Element<'static, Message>> = state
+                .mounted_elements
+                .take()
+                .and_then(|any| any.downcast::<Vec<Element<'static, Message>>>().ok())
+                .map(|boxed| *boxed)
+                .unwrap_or_default();
+            let mut built_this_layout: HashSet<u64> = HashSet::new();
+            let mut element_scratch: HashMap<u64, Element<'static, Message>> = HashMap::new();
+            for _ in 0..3 {
+                let total = state.offsets.total();
+                let viewport = state.observed.or(self.window.get()).unwrap_or(Viewport {
+                    top: 0.0,
+                    height: 800.0,
+                    bottom: self.axis == Axis::Vertical,
+                });
+                let top = if viewport.bottom {
+                    (total - viewport.height).max(0.0)
+                } else {
+                    viewport.top
+                };
+                let range = visible(&state.offsets, top, viewport.height);
+                if range.is_empty() && !nodes.is_empty() {
+                    break;
+                }
+                state.realized = range.clone();
+                let same_mounted = state.mounted.len() == tree.children.len()
+                    && state.mounted.len() == mounted_elements.len()
+                    && state.mounted.len() == range.len()
+                    && state.mounted.iter().zip(range.clone()).all(
+                        |(&(old_index, old_key), index)| {
+                            old_index == index && old_key == shared.descriptors[index].key
+                        },
+                    );
+                nodes.clear();
+                nodes.reserve(range.len());
+                let mut changed = false;
+                if same_mounted {
+                    for (slot, index) in range.enumerate() {
+                        let desc = &shared.descriptors[index];
+                        let key = desc.key;
+                        let revision = desc.revision;
+                        let estimate = desc.estimate;
+                        let child = &mut tree.children[slot];
+                        let hits_before = retained::layout_cache_hits();
+                        let node = if desc.space {
+                            if built_this_layout.insert(key) {
+                                #[cfg(any(test, feature = "test-support"))]
+                                CONSTRUCTED.with(|count| count.set(count.get() + 1));
+                                let mut space: Element<'static, Message> =
+                                    widget::Space::new().height(estimate).into();
+                                child.diff(space.as_widget_mut());
+                                mounted_elements[slot] = space;
+                            }
+                            mounted_elements[slot].as_widget_mut().layout(
+                                child,
+                                renderer,
+                                &child_limits,
+                            )
+                        } else if !built_this_layout.insert(key)
+                            || retained::has_fingerprint::<Message>(child, revision)
+                        {
+                            mounted_elements[slot].as_widget_mut().layout(
+                                child,
+                                renderer,
+                                &child_limits,
+                            )
+                        } else {
+                            #[cfg(any(test, feature = "test-support"))]
+                            CONSTRUCTED.with(|count| count.set(count.get() + 1));
+                            match (shared.build)(index, revision) {
+                                BuiltRow::Owned(mut elem) => {
+                                    child.diff(elem.as_widget_mut());
+                                    let node =
+                                        elem.as_widget_mut().layout(child, renderer, &child_limits);
+                                    mounted_elements[slot] = elem;
+                                    node
+                                }
+                                BuiltRow::Retained { fingerprint, build } => {
+                                    let mut live = retained::kept_once(fingerprint, build);
+                                    child.diff(live.as_widget_mut());
+                                    let node =
+                                        live.as_widget_mut().layout(child, renderer, &child_limits);
+                                    mounted_elements[slot] = retained::passive();
+                                    node
+                                }
+                            }
+                        };
+                        if !desc.space && retained::layout_cache_hits() == hits_before {
+                            note_layout_change();
+                        }
+                        let height = self.axis.main(node.size());
+                        changed |= (height - state.offsets.height(index)).abs() > 0.5;
+                        let cross = self.axis.cross(node.size()).max(0.0);
+                        record_height(state, key, revision, height, estimate, cross);
+                        state.offsets.set(index, height);
+                        nodes.push(node);
+                    }
+                } else {
+                    note_layout_change();
+                    state.mounted_scratch.clear();
+                    element_scratch.clear();
+                    let had_elements = mounted_elements.len() == state.mounted.len();
+                    if had_elements {
+                        for (((_, key), child), elem) in state
+                            .mounted
+                            .drain(..)
+                            .zip(tree.children.drain(..))
+                            .zip(mounted_elements.drain(..))
+                        {
+                            state.mounted_scratch.insert(key, child);
+                            element_scratch.insert(key, elem);
+                        }
+                    } else {
+                        mounted_elements.clear();
+                        state.mounted_scratch.extend(
+                            state
+                                .mounted
+                                .drain(..)
+                                .zip(tree.children.drain(..))
+                                .map(|((_, key), child)| (key, child)),
+                        );
+                    }
+                    for index in range {
+                        let desc = &shared.descriptors[index];
+                        let key = desc.key;
+                        let revision = desc.revision;
+                        let estimate = desc.estimate;
+                        let mut existing_child = state.mounted_scratch.remove(&key);
+                        let mut existing_elem = element_scratch.remove(&key);
+                        let (child, elem, node) = if desc.space {
+                            if !built_this_layout.insert(key)
+                                && existing_child.is_some()
+                                && existing_elem.is_some()
+                            {
+                                let mut child = existing_child.take().unwrap();
+                                let mut elem = existing_elem.take().unwrap();
+                                let node = elem.as_widget_mut().layout(
+                                    &mut child,
+                                    renderer,
+                                    &child_limits,
+                                );
+                                (child, elem, node)
+                            } else {
+                                #[cfg(any(test, feature = "test-support"))]
+                                CONSTRUCTED.with(|count| count.set(count.get() + 1));
+                                let mut space: Element<'static, Message> =
+                                    widget::Space::new().height(estimate).into();
+                                let mut child = existing_child.unwrap_or_else(|| Tree::new(&space));
+                                child.diff(space.as_widget_mut());
+                                let node = space.as_widget_mut().layout(
+                                    &mut child,
+                                    renderer,
+                                    &child_limits,
+                                );
+                                (child, space, node)
+                            }
+                        } else if existing_child.as_ref().is_some_and(|child| {
+                            existing_elem.is_some()
+                                && (!built_this_layout.contains(&key)
+                                    && retained::has_fingerprint::<Message>(child, revision)
+                                    || built_this_layout.contains(&key))
+                        }) {
+                            built_this_layout.insert(key);
+                            let mut child = existing_child.take().unwrap();
+                            let mut elem = existing_elem.take().unwrap();
+                            let node =
+                                elem.as_widget_mut()
+                                    .layout(&mut child, renderer, &child_limits);
+                            (child, elem, node)
+                        } else {
+                            built_this_layout.insert(key);
+                            #[cfg(any(test, feature = "test-support"))]
+                            CONSTRUCTED.with(|count| count.set(count.get() + 1));
+                            match (shared.build)(index, revision) {
+                                BuiltRow::Owned(mut elem) => {
+                                    let mut child =
+                                        existing_child.unwrap_or_else(|| Tree::new(&elem));
+                                    child.diff(elem.as_widget_mut());
+                                    let node = elem.as_widget_mut().layout(
+                                        &mut child,
+                                        renderer,
+                                        &child_limits,
+                                    );
+                                    (child, elem, node)
+                                }
+                                BuiltRow::Retained { fingerprint, build } => {
+                                    let mut live = retained::kept_once(fingerprint, build);
+                                    let mut child =
+                                        existing_child.unwrap_or_else(|| Tree::new(&live));
+                                    child.diff(live.as_widget_mut());
+                                    let node = live.as_widget_mut().layout(
+                                        &mut child,
+                                        renderer,
+                                        &child_limits,
+                                    );
+                                    (child, retained::passive(), node)
+                                }
+                            }
+                        };
+                        let height = self.axis.main(node.size());
+                        changed |= (height - state.offsets.height(index)).abs() > 0.5;
+                        let cross = self.axis.cross(node.size()).max(0.0);
+                        record_height(state, key, revision, height, estimate, cross);
+                        state.offsets.set(index, height);
+                        nodes.push(node);
+                        tree.children.push(child);
+                        mounted_elements.push(elem);
+                        state.mounted.push((index, key));
+                    }
+                    state.mounted_scratch.clear();
+                    element_scratch.clear();
+                }
+                if !changed {
+                    break;
+                }
             }
-            state.realized = range.clone();
-            self.rows.mount(range.clone());
-            let same_mounted =
-                state.mounted.len() == tree.children.len()
+            state.mounted_elements = Some(Box::new(mounted_elements));
+        } else if matches!(self.rows, Rows::RetainedPassive(_)) {
+            if let Some(elements) = state
+                .mounted_elements
+                .as_mut()
+                .and_then(|any| any.downcast_mut::<Vec<Element<'static, Message>>>())
+            {
+                nodes.reserve(state.mounted.len());
+                for ((&(index, _), child), elem) in state
+                    .mounted
+                    .iter()
+                    .zip(&mut tree.children)
+                    .zip(elements.iter_mut())
+                {
+                    let node = elem.as_widget_mut().layout(child, renderer, &child_limits);
+                    let height = self.axis.main(node.size());
+                    state.offsets.set(index, height);
+                    nodes.push(node);
+                }
+            }
+        } else {
+            for _ in 0..3 {
+                let total = state.offsets.total();
+                let viewport = state.observed.or(self.window.get()).unwrap_or(Viewport {
+                    top: 0.0,
+                    height: 800.0,
+                    bottom: self.axis == Axis::Vertical,
+                });
+                let top = if viewport.bottom {
+                    (total - viewport.height).max(0.0)
+                } else {
+                    viewport.top
+                };
+                let range = visible(&state.offsets, top, viewport.height);
+                // A measurement in this layout can shrink the mounted source
+                // below the old observed viewport. Keep this pass's native owners
+                // until the parent refreshes that viewport; dropping them here can
+                // discard the ready geometry that produced the shrink. An empty
+                // window on the first pass still evicts genuinely offscreen rows.
+                if range.is_empty() && !nodes.is_empty() {
+                    break;
+                }
+                state.realized = range.clone();
+                self.rows.mount(range.clone());
+                let same_mounted = state.mounted.len() == tree.children.len()
                     && state.mounted.len() == range.len()
                     && state.mounted.iter().zip(range.clone()).all(
                         |(&(old_index, old_key), index)| {
                             old_index == index && old_key == self.rows[index].key
                         },
                     );
-            nodes.clear();
-            nodes.reserve(range.len());
-            let mut changed = false;
-            if same_mounted {
-                for (slot, index) in range.enumerate() {
-                    let row = &mut self.rows[index];
-                    let key = row.key;
-                    let revision = row.revision;
-                    let estimate = row.estimate;
-                    let is_space = matches!(row.source, Source::Space(_));
-                    let element = row.element();
-                    let child = &mut tree.children[slot];
-                    child.diff(element.as_widget_mut());
-                    let hits_before = retained::layout_cache_hits();
-                    let node = element
-                        .as_widget_mut()
-                        .layout(child, renderer, &child_limits);
-                    if !is_space && retained::layout_cache_hits() == hits_before {
-                        note_layout_change();
+                nodes.clear();
+                nodes.reserve(range.len());
+                let mut changed = false;
+                if same_mounted {
+                    for (slot, index) in range.enumerate() {
+                        let row = &mut self.rows[index];
+                        let key = row.key;
+                        let revision = row.revision;
+                        let estimate = row.estimate;
+                        let is_space = matches!(row.source, Source::Space(_));
+                        let element = row.element();
+                        let child = &mut tree.children[slot];
+                        child.diff(element.as_widget_mut());
+                        let hits_before = retained::layout_cache_hits();
+                        let node = element
+                            .as_widget_mut()
+                            .layout(child, renderer, &child_limits);
+                        if !is_space && retained::layout_cache_hits() == hits_before {
+                            note_layout_change();
+                        }
+                        let height = self.axis.main(node.size());
+                        changed |= (height - state.offsets.height(index)).abs() > 0.5;
+                        let cross = self.axis.cross(node.size()).max(0.0);
+                        record_height(state, key, revision, height, estimate, cross);
+                        state.offsets.set(index, height);
+                        nodes.push(node);
                     }
-                    let height = self.axis.main(node.size());
-                    changed |= (height - state.offsets.height(index)).abs() > 0.5;
-                    let cross = self.axis.cross(node.size()).max(0.0);
-                    record_height(state, key, revision, height, estimate, cross);
-                    state.offsets.set(index, height);
-                    nodes.push(node);
-                }
-            } else {
-                note_layout_change();
-                state.mounted_scratch.clear();
-                state.mounted_scratch.extend(
-                    state
-                        .mounted
-                        .drain(..)
-                        .zip(tree.children.drain(..))
-                        .map(|((_, key), child)| (key, child)),
-                );
-                for index in range {
-                    let row = &mut self.rows[index];
-                    let key = row.key;
-                    let revision = row.revision;
-                    let estimate = row.estimate;
-                    let element = row.element();
-                    let mut child = state
-                        .mounted_scratch
-                        .remove(&key)
-                        .unwrap_or_else(|| Tree::new(&*element));
-                    child.diff(element.as_widget_mut());
-                    let node = element
-                        .as_widget_mut()
-                        .layout(&mut child, renderer, &child_limits);
-                    let height = self.axis.main(node.size());
-                    changed |= (height - state.offsets.height(index)).abs() > 0.5;
-                    let cross = self.axis.cross(node.size()).max(0.0);
-                    record_height(state, key, revision, height, estimate, cross);
-                    state.offsets.set(index, height);
-                    nodes.push(node);
-                    tree.children.push(child);
-                    state.mounted.push((index, key));
-                }
-                // Reusable descriptors retain logical sources, never visited
-                // widget elements or styled fragments once their tree is evicted.
-                if let Rows::Explicit(rows) = &mut self.rows {
-                    for key in state.mounted_scratch.keys() {
-                        if let Some(index) = state.positions.get(key) {
-                            let row = &mut rows[*index];
-                            if !matches!(row.source, Source::Once(_)) {
-                                row.content = None;
+                } else {
+                    note_layout_change();
+                    state.mounted_scratch.clear();
+                    state.mounted_scratch.extend(
+                        state
+                            .mounted
+                            .drain(..)
+                            .zip(tree.children.drain(..))
+                            .map(|((_, key), child)| (key, child)),
+                    );
+                    for index in range {
+                        let row = &mut self.rows[index];
+                        let key = row.key;
+                        let revision = row.revision;
+                        let estimate = row.estimate;
+                        let element = row.element();
+                        let mut child = state
+                            .mounted_scratch
+                            .remove(&key)
+                            .unwrap_or_else(|| Tree::new(&*element));
+                        child.diff(element.as_widget_mut());
+                        let node =
+                            element
+                                .as_widget_mut()
+                                .layout(&mut child, renderer, &child_limits);
+                        let height = self.axis.main(node.size());
+                        changed |= (height - state.offsets.height(index)).abs() > 0.5;
+                        let cross = self.axis.cross(node.size()).max(0.0);
+                        record_height(state, key, revision, height, estimate, cross);
+                        state.offsets.set(index, height);
+                        nodes.push(node);
+                        tree.children.push(child);
+                        state.mounted.push((index, key));
+                    }
+                    // Reusable descriptors retain logical sources, never visited
+                    // widget elements or styled fragments once their tree is evicted.
+                    if let Rows::Explicit(rows) = &mut self.rows {
+                        for key in state.mounted_scratch.keys() {
+                            if let Some(index) = state.positions.get(key) {
+                                let row = &mut rows[*index];
+                                if !matches!(row.source, Source::Once(_)) {
+                                    row.content = None;
+                                }
                             }
                         }
                     }
+                    state.mounted_scratch.clear();
                 }
-                state.mounted_scratch.clear();
-            }
-            if !changed {
-                break;
+                if !changed {
+                    break;
+                }
             }
         }
         // Update positions after measurements, retaining the viewport's anchor
@@ -1543,23 +1891,44 @@ impl<'a, Message: 'a> Widget<Message, cosmic::Theme, cosmic::Renderer> for Colum
             }
         }
         operation.traverse(&mut |operation| {
-            for (((index, _), child), child_layout) in state
-                .mounted
-                .iter()
-                .zip(&mut tree.children)
-                .zip(layout.children())
-            {
-                self.rows[*index]
-                    .content
+            if self.rows.is_tree_mounted() {
+                if let Some(elements) = state
+                    .mounted_elements
                     .as_mut()
-                    .unwrap()
-                    .as_widget_mut()
-                    .operate(
-                        child,
-                        child_layout.with_virtual_offset(layout.virtual_offset()),
-                        renderer,
-                        operation,
-                    );
+                    .and_then(|any| any.downcast_mut::<Vec<Element<'static, Message>>>())
+                {
+                    for ((elem, child), child_layout) in elements
+                        .iter_mut()
+                        .zip(&mut tree.children)
+                        .zip(layout.children())
+                    {
+                        elem.as_widget_mut().operate(
+                            child,
+                            child_layout.with_virtual_offset(layout.virtual_offset()),
+                            renderer,
+                            operation,
+                        );
+                    }
+                }
+            } else {
+                for (((index, _), child), child_layout) in state
+                    .mounted
+                    .iter()
+                    .zip(&mut tree.children)
+                    .zip(layout.children())
+                {
+                    self.rows[*index]
+                        .content
+                        .as_mut()
+                        .unwrap()
+                        .as_widget_mut()
+                        .operate(
+                            child,
+                            child_layout.with_virtual_offset(layout.virtual_offset()),
+                            renderer,
+                            operation,
+                        );
+                }
             }
         });
     }
@@ -1584,28 +1953,55 @@ impl<'a, Message: 'a> Widget<Message, cosmic::Theme, cosmic::Renderer> for Colum
             (redraw.before)();
         }
         let state = tree.state.downcast_mut::<State>();
-        for (((index, _), child), child_layout) in state
-            .mounted
-            .iter()
-            .zip(&mut tree.children)
-            .zip(layout.children())
-        {
-            if child_layout.bounds().intersection(viewport).is_some() {
-                self.rows[*index]
-                    .content
-                    .as_mut()
-                    .unwrap()
-                    .as_widget_mut()
-                    .update(
-                        child,
-                        event,
-                        child_layout.with_virtual_offset(layout.virtual_offset()),
-                        cursor,
-                        renderer,
-                        clipboard,
-                        shell,
-                        viewport,
-                    );
+        if self.rows.is_tree_mounted() {
+            if let Some(elements) = state
+                .mounted_elements
+                .as_mut()
+                .and_then(|any| any.downcast_mut::<Vec<Element<'static, Message>>>())
+            {
+                for ((elem, child), child_layout) in elements
+                    .iter_mut()
+                    .zip(&mut tree.children)
+                    .zip(layout.children())
+                {
+                    if child_layout.bounds().intersection(viewport).is_some() {
+                        elem.as_widget_mut().update(
+                            child,
+                            event,
+                            child_layout.with_virtual_offset(layout.virtual_offset()),
+                            cursor,
+                            renderer,
+                            clipboard,
+                            shell,
+                            viewport,
+                        );
+                    }
+                }
+            }
+        } else {
+            for (((index, _), child), child_layout) in state
+                .mounted
+                .iter()
+                .zip(&mut tree.children)
+                .zip(layout.children())
+            {
+                if child_layout.bounds().intersection(viewport).is_some() {
+                    self.rows[*index]
+                        .content
+                        .as_mut()
+                        .unwrap()
+                        .as_widget_mut()
+                        .update(
+                            child,
+                            event,
+                            child_layout.with_virtual_offset(layout.virtual_offset()),
+                            cursor,
+                            renderer,
+                            clipboard,
+                            shell,
+                            viewport,
+                        );
+                }
             }
         }
         if let Some(redraw) = redraw {
@@ -1621,24 +2017,47 @@ impl<'a, Message: 'a> Widget<Message, cosmic::Theme, cosmic::Renderer> for Colum
                         ..*viewport
                     },
                 };
-                for (((index, _), child), child_layout) in state
-                    .mounted
-                    .iter()
-                    .zip(&mut tree.children)
-                    .zip(layout.children())
-                {
-                    if child_layout.bounds().intersection(&visit.band).is_some() {
-                        self.rows[*index]
-                            .content
-                            .as_mut()
-                            .unwrap()
-                            .as_widget_mut()
-                            .operate(
-                                child,
-                                child_layout.with_virtual_offset(layout.virtual_offset()),
-                                renderer,
-                                &mut visit,
-                            );
+                if self.rows.is_tree_mounted() {
+                    if let Some(elements) = state
+                        .mounted_elements
+                        .as_mut()
+                        .and_then(|any| any.downcast_mut::<Vec<Element<'static, Message>>>())
+                    {
+                        for ((elem, child), child_layout) in elements
+                            .iter_mut()
+                            .zip(&mut tree.children)
+                            .zip(layout.children())
+                        {
+                            if child_layout.bounds().intersection(&visit.band).is_some() {
+                                elem.as_widget_mut().operate(
+                                    child,
+                                    child_layout.with_virtual_offset(layout.virtual_offset()),
+                                    renderer,
+                                    &mut visit,
+                                );
+                            }
+                        }
+                    }
+                } else {
+                    for (((index, _), child), child_layout) in state
+                        .mounted
+                        .iter()
+                        .zip(&mut tree.children)
+                        .zip(layout.children())
+                    {
+                        if child_layout.bounds().intersection(&visit.band).is_some() {
+                            self.rows[*index]
+                                .content
+                                .as_mut()
+                                .unwrap()
+                                .as_widget_mut()
+                                .operate(
+                                    child,
+                                    child_layout.with_virtual_offset(layout.virtual_offset()),
+                                    renderer,
+                                    &mut visit,
+                                );
+                        }
                     }
                 }
             }
@@ -1656,27 +2075,51 @@ impl<'a, Message: 'a> Widget<Message, cosmic::Theme, cosmic::Renderer> for Colum
         viewport: &Rectangle,
     ) {
         let state = tree.state.downcast_ref::<State>();
-        for (((index, _), child), child_layout) in state
-            .mounted
-            .iter()
-            .zip(&tree.children)
-            .zip(layout.children())
-        {
-            if child_layout.bounds().intersection(viewport).is_some() {
-                self.rows[*index]
-                    .content
-                    .as_ref()
-                    .unwrap()
-                    .as_widget()
-                    .draw(
-                        child,
-                        renderer,
-                        theme,
-                        style,
-                        child_layout.with_virtual_offset(layout.virtual_offset()),
-                        cursor,
-                        viewport,
-                    );
+        if self.rows.is_tree_mounted() {
+            if let Some(elements) = state
+                .mounted_elements
+                .as_ref()
+                .and_then(|any| any.downcast_ref::<Vec<Element<'static, Message>>>())
+            {
+                for ((elem, child), child_layout) in
+                    elements.iter().zip(&tree.children).zip(layout.children())
+                {
+                    if child_layout.bounds().intersection(viewport).is_some() {
+                        elem.as_widget().draw(
+                            child,
+                            renderer,
+                            theme,
+                            style,
+                            child_layout.with_virtual_offset(layout.virtual_offset()),
+                            cursor,
+                            viewport,
+                        );
+                    }
+                }
+            }
+        } else {
+            for (((index, _), child), child_layout) in state
+                .mounted
+                .iter()
+                .zip(&tree.children)
+                .zip(layout.children())
+            {
+                if child_layout.bounds().intersection(viewport).is_some() {
+                    self.rows[*index]
+                        .content
+                        .as_ref()
+                        .unwrap()
+                        .as_widget()
+                        .draw(
+                            child,
+                            renderer,
+                            theme,
+                            style,
+                            child_layout.with_virtual_offset(layout.virtual_offset()),
+                            cursor,
+                            viewport,
+                        );
+                }
             }
         }
     }
@@ -1689,30 +2132,56 @@ impl<'a, Message: 'a> Widget<Message, cosmic::Theme, cosmic::Renderer> for Colum
         renderer: &cosmic::Renderer,
     ) -> mouse::Interaction {
         let state = tree.state.downcast_ref::<State>();
-        state
-            .mounted
-            .iter()
-            .zip(&tree.children)
-            .zip(layout.children())
-            .filter_map(|(((index, _), child), child_layout)| {
-                child_layout.bounds().intersection(viewport)?;
-                Some(
-                    self.rows[*index]
-                        .content
-                        .as_ref()
-                        .unwrap()
-                        .as_widget()
-                        .mouse_interaction(
-                            child,
-                            child_layout.with_virtual_offset(layout.virtual_offset()),
-                            cursor,
-                            viewport,
-                            renderer,
-                        ),
-                )
-            })
-            .max()
-            .unwrap_or_default()
+        if self.rows.is_tree_mounted() {
+            state
+                .mounted_elements
+                .as_ref()
+                .and_then(|any| any.downcast_ref::<Vec<Element<'static, Message>>>())
+                .map(|elements| {
+                    elements
+                        .iter()
+                        .zip(&tree.children)
+                        .zip(layout.children())
+                        .filter_map(|((elem, child), child_layout)| {
+                            child_layout.bounds().intersection(viewport)?;
+                            Some(elem.as_widget().mouse_interaction(
+                                child,
+                                child_layout.with_virtual_offset(layout.virtual_offset()),
+                                cursor,
+                                viewport,
+                                renderer,
+                            ))
+                        })
+                        .max()
+                        .unwrap_or_default()
+                })
+                .unwrap_or_default()
+        } else {
+            state
+                .mounted
+                .iter()
+                .zip(&tree.children)
+                .zip(layout.children())
+                .filter_map(|(((index, _), child), child_layout)| {
+                    child_layout.bounds().intersection(viewport)?;
+                    Some(
+                        self.rows[*index]
+                            .content
+                            .as_ref()
+                            .unwrap()
+                            .as_widget()
+                            .mouse_interaction(
+                                child,
+                                child_layout.with_virtual_offset(layout.virtual_offset()),
+                                cursor,
+                                viewport,
+                                renderer,
+                            ),
+                    )
+                })
+                .max()
+                .unwrap_or_default()
+        }
     }
     fn overlay<'b>(
         &'b mut self,
@@ -1722,28 +2191,56 @@ impl<'a, Message: 'a> Widget<Message, cosmic::Theme, cosmic::Renderer> for Colum
         viewport: &Rectangle,
         translation: Vector,
     ) -> Option<overlay::Element<'b, Message, cosmic::Theme, cosmic::Renderer>> {
-        let state = tree.state.downcast_ref::<State>();
         let mut overlays = Vec::new();
-        // Rows and trees are disjoint, in the same monotonically increasing order.
-        let (mut remaining, mut offset) = self.rows.slice_mut();
-        for (((index, _), child), child_layout) in state
-            .mounted
-            .iter()
-            .zip(&mut tree.children)
-            .zip(layout.children())
-        {
-            let (_, rest) = remaining.split_at_mut(*index - offset);
-            let (row, rest) = rest.split_first_mut().unwrap();
-            remaining = rest;
-            offset = *index + 1;
-            if let Some(overlay) = row.content.as_mut().unwrap().as_widget_mut().overlay(
-                child,
-                child_layout.with_virtual_offset(layout.virtual_offset()),
-                renderer,
-                viewport,
-                translation,
-            ) {
-                overlays.push(overlay);
+        if self.rows.is_tree_mounted() {
+            let Tree {
+                state, children, ..
+            } = tree;
+            if let Some(elements) = state
+                .downcast_mut::<State>()
+                .mounted_elements
+                .as_mut()
+                .and_then(|any| any.downcast_mut::<Vec<Element<'static, Message>>>())
+            {
+                for ((elem, child), child_layout) in elements
+                    .iter_mut()
+                    .zip(children.iter_mut())
+                    .zip(layout.children())
+                {
+                    if let Some(overlay) = elem.as_widget_mut().overlay(
+                        child,
+                        child_layout.with_virtual_offset(layout.virtual_offset()),
+                        renderer,
+                        viewport,
+                        translation,
+                    ) {
+                        overlays.push(overlay);
+                    }
+                }
+            }
+        } else {
+            let state = tree.state.downcast_ref::<State>();
+            // Rows and trees are disjoint, in the same monotonically increasing order.
+            let (mut remaining, mut offset) = self.rows.slice_mut();
+            for (((index, _), child), child_layout) in state
+                .mounted
+                .iter()
+                .zip(&mut tree.children)
+                .zip(layout.children())
+            {
+                let (_, rest) = remaining.split_at_mut(*index - offset);
+                let (row, rest) = rest.split_first_mut().unwrap();
+                remaining = rest;
+                offset = *index + 1;
+                if let Some(overlay) = row.content.as_mut().unwrap().as_widget_mut().overlay(
+                    child,
+                    child_layout.with_virtual_offset(layout.virtual_offset()),
+                    renderer,
+                    viewport,
+                    translation,
+                ) {
+                    overlays.push(overlay);
+                }
             }
         }
         (!overlays.is_empty()).then(|| overlay::Group::with_children(overlays).overlay())
@@ -1755,25 +2252,48 @@ impl<'a, Message: 'a> Widget<Message, cosmic::Theme, cosmic::Renderer> for Colum
         cursor: mouse::Cursor,
     ) -> iced_accessibility::A11yTree {
         let state = tree.state.downcast_ref::<State>();
-        iced_accessibility::A11yTree::join(
+        if self.rows.is_tree_mounted() {
             state
-                .mounted
-                .iter()
-                .zip(&tree.children)
-                .zip(layout.children())
-                .map(|(((index, _), child), child_layout)| {
-                    self.rows[*index]
-                        .content
-                        .as_ref()
-                        .unwrap()
-                        .as_widget()
-                        .a11y_nodes(
-                            child_layout.with_virtual_offset(layout.virtual_offset()),
-                            child,
-                            cursor,
-                        )
-                }),
-        )
+                .mounted_elements
+                .as_ref()
+                .and_then(|any| any.downcast_ref::<Vec<Element<'static, Message>>>())
+                .map(|elements| {
+                    iced_accessibility::A11yTree::join(
+                        elements
+                            .iter()
+                            .zip(&tree.children)
+                            .zip(layout.children())
+                            .map(|((elem, child), child_layout)| {
+                                elem.as_widget().a11y_nodes(
+                                    child_layout.with_virtual_offset(layout.virtual_offset()),
+                                    child,
+                                    cursor,
+                                )
+                            }),
+                    )
+                })
+                .unwrap_or_default()
+        } else {
+            iced_accessibility::A11yTree::join(
+                state
+                    .mounted
+                    .iter()
+                    .zip(&tree.children)
+                    .zip(layout.children())
+                    .map(|(((index, _), child), child_layout)| {
+                        self.rows[*index]
+                            .content
+                            .as_ref()
+                            .unwrap()
+                            .as_widget()
+                            .a11y_nodes(
+                                child_layout.with_virtual_offset(layout.virtual_offset()),
+                                child,
+                                cursor,
+                            )
+                    }),
+            )
+        }
     }
 }
 
@@ -2987,5 +3507,122 @@ mod tests {
                 .is_empty(),
             "scratch map must not retain evicted widget trees"
         );
+    }
+
+    #[test]
+    fn retained_shared_and_passive_columns_mount_scroll_evict_and_skip_unchanged_rows() {
+        let renderer = crate::tests::headless_renderer();
+        let window = Rc::new(Cell::new(Some(Viewport {
+            top: 0.0,
+            height: 400.0,
+            bottom: false,
+        })));
+        let built = Rc::new(Cell::new(0usize));
+        let descriptors = Rc::new(
+            (0..300u64)
+                .map(|i| Descriptor {
+                    key: i + 1,
+                    revision: 10 + i,
+                    estimate: 20.0,
+                    aliases: Rc::from([Id::from(format!("row-{i}"))]),
+                    anchor: false,
+                    logical: None,
+                    descendants: LogicalRanges::default(),
+                    space: false,
+                })
+                .collect::<Vec<_>>(),
+        );
+        let stamp = DescriptorStamp {
+            shape: next_revision(),
+            revision: next_revision(),
+            transition: None,
+        };
+        let make_retained = || {
+            observed_passive_shared_column::<Message>(
+                Rc::clone(&descriptors),
+                stamp,
+                window.clone(),
+                || {},
+                None,
+                |_| {},
+            )
+        };
+        let make_layout = || {
+            let built = Rc::clone(&built);
+            observed_retained_shared_column::<Message>(
+                Rc::clone(&descriptors),
+                stamp,
+                window.clone(),
+                move |index, rev| {
+                    let built = Rc::clone(&built);
+                    BuiltRow::Retained {
+                        fingerprint: rev,
+                        build: Box::new(move || {
+                            built.set(built.get() + 1);
+                            widget::container(widget::Space::new().height(20.0).width(Length::Fill))
+                                .id(Id::from(format!("mounted-{index}")))
+                                .into()
+                        }),
+                    }
+                },
+                || {},
+                None,
+                |_| {},
+            )
+        };
+
+        let limits = layout::Limits::new(Size::ZERO, Size::new(600.0, f32::INFINITY));
+        let mut passive = make_retained();
+        let mut tree = Tree::new(&passive);
+        let mut layout_col = make_layout();
+        let node = layout_col
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &limits);
+        assert_eq!(node.size().height, 6_000.0);
+        let initial_builds = built.get();
+        assert!(initial_builds > 0 && initial_builds < 70);
+
+        // Second layout with unchanged fingerprints builds 0 new rows.
+        let mut layout_col2 = make_layout();
+        let _ = layout_col2
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &limits);
+        assert_eq!(
+            built.get(),
+            initial_builds,
+            "unchanged retained rows must not invoke turn builder again"
+        );
+
+        // Passive shell can traverse mounted rows via operate() and a11y_nodes().
+        let mut placeholders = Placeholders::default();
+        passive.as_widget_mut().operate(
+            &mut tree,
+            Layout::new(&node),
+            &renderer,
+            &mut placeholders,
+        );
+        assert!(placeholders.0.contains_key(&Id::from("mounted-0")));
+        assert!(!placeholders.0.contains_key(&Id::from("mounted-250")));
+
+        // Scrolling down evicts early rows and mounts distant rows.
+        window.set(Some(Viewport {
+            top: 5_000.0,
+            height: 400.0,
+            bottom: false,
+        }));
+        let mut layout_col3 = make_layout();
+        let node2 = layout_col3
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &limits);
+        assert!(built.get() > initial_builds);
+        let mut placeholders2 = Placeholders::default();
+        passive.as_widget_mut().operate(
+            &mut tree,
+            Layout::new(&node2),
+            &renderer,
+            &mut placeholders2,
+        );
+        assert!(!placeholders2.0.contains_key(&Id::from("mounted-0")));
+        assert!(placeholders2.0.contains_key(&Id::from("mounted-250")));
     }
 }

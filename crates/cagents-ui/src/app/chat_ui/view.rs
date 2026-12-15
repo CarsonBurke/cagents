@@ -312,15 +312,15 @@ fn attachment_source(attachment: &Attachment) -> Option<&str> {
 /// one is loaded, beside the reference it goes by and where it came from,
 /// each in its own place rather than written over the picture. `trailing`
 /// is the room kept at its end, as for the composer's ×.
-fn image_chip<'a>(
+fn image_chip(
     thumbnail: Option<&iced::widget::image::Handle>,
     title: String,
-    source: Option<&'a str>,
+    source: Option<&str>,
     trailing: f32,
-) -> Element<'a, Message> {
+) -> Element<'static, Message> {
     let size = Length::Fixed(ATTACHMENT_THUMBNAIL);
     let radius = (design::RADIUS_S - ATTACHMENT_THUMBNAIL_INSET / 2.0).max(2.0);
-    let picture: Element<'a, Message> = match thumbnail {
+    let picture: Element<'static, Message> = match thumbnail {
         Some(handle) => iced::widget::image(handle.clone())
             .width(size)
             .height(size)
@@ -334,14 +334,14 @@ fn image_chip<'a>(
         .center(size)
         .into(),
     };
-    let mut names: Vec<Element<'a, Message>> = vec![
+    let mut names: Vec<Element<'static, Message>> = vec![
         crate::ui_controls::FadeText::caption(title)
             .limit(ATTACHMENT_NAME_LIMIT)
             .into(),
     ];
     if let Some(source) = source {
         names.push(
-            crate::ui_controls::FadeText::caption(source)
+            crate::ui_controls::FadeText::caption(source.to_owned())
                 .limit(ATTACHMENT_NAME_LIMIT)
                 .class(cosmic::theme::Text::Custom(design::muted_text))
                 .into(),
@@ -625,6 +625,94 @@ thread_local! {
     pub(super) static PAGE_CARD_VIEWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// How many virtual row descriptors this thread has submitted to chat pane views.
     static TRANSCRIPT_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many times a retained main transcript rebuilt its `'static` shell.
+    static TRANSCRIPT_SUBTREE_RETAINED_BUILDS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+    /// How many times a retained main transcript ran its layout builder.
+    static TRANSCRIPT_SUBTREE_LAYOUT_BUILDS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn transcript_subtree_retained_builds() -> usize {
+    TRANSCRIPT_SUBTREE_RETAINED_BUILDS.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+pub(super) fn transcript_subtree_layout_builds() -> usize {
+    TRANSCRIPT_SUBTREE_LAYOUT_BUILDS.with(std::cell::Cell::get)
+}
+
+/// Dependency key for the retained chat transcript subtree.
+///
+/// While this key compares equal across frames, `RetainedSubtree` skips
+/// building the transcript wrapper, diffing its widget tree, sweeping its
+/// named states (`Tree::take_all_named()`), and running `Anchored::layout` /
+/// `virtualized::Column::layout`.
+///
+/// Pointer fields (`descriptors_ptr`, `aliases_ptr`, `selection_catalog_ptr`,
+/// `selection_bookmark_ptr`) are immune to ABA reuse because the retained
+/// `'static` shell stored inside `RetainedSubtree::State` holds strong `Rc`/
+/// `Arc` references to those exact allocations until the key changes.
+#[derive(Clone, PartialEq, Eq)]
+enum TranscriptSubtreeKey {
+    Hidden,
+    Main(Box<MainTranscriptKey>),
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct MainTranscriptKey {
+    target: Target,
+    stamp: virtualized::DescriptorStamp,
+    descriptors_ptr: usize,
+    theme_hash: u64,
+    has_header_above: bool,
+    transcript_clearance_bits: u32,
+    follow_end: bool,
+    aliases_ptr: usize,
+    restoration_pending: bool,
+    preparing_hash: u64,
+    find_intent_epoch: u64,
+    history_pages: scroll::Pages,
+    history_pivot: Option<scroll::Pivot>,
+    history_unloaded: (u32, u32),
+    history_landing: Option<String>,
+    history_earlier_failure: Option<crate::chat::HistoryExtent>,
+    history_window_layout: Option<HistoryLayout>,
+    history_awaiting_navigation: bool,
+    scroll_memory_revision: u64,
+    selection_catalog_ptr: usize,
+    selection_document: find_navigation::DocumentEpoch,
+    selection_building: bool,
+    selection_bookmark_ptr: usize,
+    transitioning: bool,
+}
+
+fn transcript_theme_hash(
+    theme: &cosmic::Theme,
+    dark: bool,
+    syntax_theme: crate::settings::SyntaxTheme,
+    surface_scale: f32,
+) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let cosmic = theme.cosmic();
+    let mut hasher = crate::fingerprint::hasher();
+    dark.hash(&mut hasher);
+    cosmic.is_high_contrast.hash(&mut hasher);
+    syntax_theme.hash(&mut hasher);
+    surface_scale.to_bits().hash(&mut hasher);
+    fn hash_color(c: iced::Color, h: &mut impl Hasher) {
+        c.r.to_bits().hash(h);
+        c.g.to_bits().hash(h);
+        c.b.to_bits().hash(h);
+        c.a.to_bits().hash(h);
+    }
+    hash_color(cosmic.bg_color().into(), &mut hasher);
+    hash_color(cosmic.on_bg_color().into(), &mut hasher);
+    hash_color(cosmic.primary_container_color().into(), &mut hasher);
+    hash_color(cosmic.secondary_container_color().into(), &mut hasher);
+    hash_color(cosmic.accent_color().into(), &mut hasher);
+    hasher.finish()
 }
 
 /// Sets a gap's key apart from the key of the row it precedes.
@@ -2594,6 +2682,7 @@ impl Cagents {
                         .map(|state| self.card_display_title(state)),
                     self.prompt_answering_for(runtime.session.id),
                     self.automation_request_cards(card),
+                    effective_surface_scale(self.window_scale_factor, self.settings.ui_scale),
                 );
                 if !runtime.closed_elsewhere
                     && let Some(recovery) = self.account_recovery_controls(card)
@@ -3415,7 +3504,7 @@ impl Runtime {
         )
     }
 
-    fn agent_failure_control(&self) -> Option<Element<'_, Message>> {
+    fn agent_failure_control(&self) -> Option<Element<'static, Message>> {
         let failed = self.snapshot.subagent_activity().failed;
         if failed.is_empty() {
             return None;
@@ -4076,7 +4165,7 @@ impl Runtime {
     /// done, and a way to have the agent look before it goes on. Sending its
     /// own words from the composer is the reader's other way on, so the
     /// action is offered only while there is no draft it would set aside.
-    fn unknown_outcome_notice(&self) -> Option<Element<'_, Message>> {
+    fn unknown_outcome_notice(&self) -> Option<Element<'static, Message>> {
         if self.finished_outcome() != TurnOutcome::Unknown {
             return None;
         }
@@ -4753,6 +4842,7 @@ impl Runtime {
             None,
             None,
             Vec::new(),
+            1.0,
         )
     }
 
@@ -4783,6 +4873,7 @@ impl Runtime {
         // provider's prompts, such as for scheduled work, drawn by the
         // application beside the provider's own.
         app_requests: Vec<Element<'a, Message>>,
+        surface_scale: f32,
     ) -> Element<'a, Message> {
         let transition = transition.into();
         let transitioning = !matches!(transition, ViewTransition::Idle);
@@ -4808,8 +4899,8 @@ impl Runtime {
         // three quarters of it iced defaults to, which put a code span at
         // ten pixels.
         let dark = cosmic::theme::is_dark();
-        let markdown_settings =
-            design::markdown_settings(&cosmic::theme::active(), design::TEXT_TRANSCRIPT);
+        let active_theme = cosmic::theme::active();
+        let markdown_settings = design::markdown_settings(&active_theme, design::TEXT_TRANSCRIPT);
         let selected = self
             .selected_subagent
             .as_ref()
@@ -5208,154 +5299,323 @@ impl Runtime {
             rows.set(rows.get() + count);
         });
         let transcript_layer = if show_transcript {
-            let column = match main_transcript {
-                Some(built) => {
-                    let builds = built.builds;
-                    self.observe_page_cards_shared(
-                        built.descriptors,
-                        built.stamp,
-                        Default::default(),
-                        move |index, revision| {
-                            self.build_transcript_row(
-                                &builds[index],
-                                revision,
-                                markdown_settings,
-                                transitioning,
-                                reset_controls.as_ref(),
-                            )
-                        },
-                    )
-                }
-                None => self.observe_page_cards(transcript.children, Default::default()),
-            };
-            let transcript = widget::container(
-                widget::container(column)
-                    .padding(
-                        iced::Padding::new(step::GAP_M)
-                            .top(step::GAP_M + if transcript_index > 0 { space::S } else { 0.0 })
-                            .bottom(step::GAP_M + step::GAP_S)
-                            .right(step::GAP_M.max(transcript_clearance)),
-                    )
-                    .width(Length::Fill)
-                    .max_width(super::layout::READING_COLUMN),
-            )
-            .center_x(Length::Fill);
+            let padding = iced::Padding::new(step::GAP_M)
+                .top(step::GAP_M + if transcript_index > 0 { space::S } else { 0.0 })
+                .bottom(step::GAP_M + step::GAP_S)
+                .right(step::GAP_M.max(transcript_clearance));
             let catalog = self.ready_selection_catalog();
             let bookmark = self.selection_bookmark();
-            // Switching to a subagent and back puts the transcript's own
-            // tree back instead of rebuilding every row of it (#7496).
-            crate::ui_memory::gate(crate::context_tree::keep(
-                (target, self.selected_subagent.clone()),
-                selection::transcript_virtualized(
-                    scroll::transcript_observed_with_aliases(
-                        transcript,
-                        target,
+            let follow_end = selected.is_some() || (!snapshot.has_later && self.paging().is_none());
+            let aliases = self.scroll_aliases(selected);
+            let restoration_pending =
+                if let Some(edge) = self.scroll_memory.edge(self.selected_subagent.as_deref()) {
+                    self.presentation_evicted
+                        || (edge == scroll::Edge::Latest
+                            && self.selected_subagent.is_none()
+                            && (snapshot.has_later
+                                || snapshot.history_loading
+                                || self.paging() == Some(Page::Latest)
+                                || self.deferred_page == Some(HistoryNavigation::Latest)))
+                        || {
+                            let items = selected
+                                .map_or(snapshot.items.as_slice(), |agent| agent.items.as_slice());
+                            match edge {
+                                scroll::Edge::Start => items.first(),
+                                scroll::Edge::End | scroll::Edge::Latest => items.last(),
+                            }
+                            .is_some_and(|item| {
+                                self.presentation_cache()
+                                    .get(self.cache_key(item))
+                                    .is_none_or(|cached| cached.placeholder)
+                            })
+                        }
+                } else {
+                    self.scroll_memory.restoration_pending(
                         self.selected_subagent.as_deref(),
-                        Vec::new(),
-                        selected.is_some() || (!snapshot.has_later && self.paging().is_none()),
-                        self.scroll_aliases(selected),
-                        self.observed_scroll.clone(),
-                        self.scroll_memory.clone(),
-                        if let Some(edge) =
-                            self.scroll_memory.edge(self.selected_subagent.as_deref())
-                        {
-                            self.presentation_evicted
-                                || (edge == scroll::Edge::Latest
-                                    && self.selected_subagent.is_none()
-                                    && (snapshot.has_later
-                                        || snapshot.history_loading
-                                        || self.paging() == Some(Page::Latest)
-                                        || self.deferred_page == Some(HistoryNavigation::Latest)))
-                                || {
-                                    let items = selected
-                                        .map_or(snapshot.items.as_slice(), |agent| {
-                                            agent.items.as_slice()
-                                        });
-                                    match edge {
-                                        scroll::Edge::Start => items.first(),
-                                        scroll::Edge::End | scroll::Edge::Latest => items.last(),
-                                    }
-                                    .is_some_and(|item| {
-                                        self.presentation_cache()
-                                            .get(self.cache_key(item))
-                                            .is_none_or(|cached| cached.placeholder)
-                                    })
-                                }
-                        } else {
-                            self.scroll_memory.restoration_pending(
-                                self.selected_subagent.as_deref(),
-                                self.presentation_evicted,
-                                |id| {
-                                    self.active_item(id).is_some()
-                                        && self
-                                            .presentation_cache()
-                                            .get(id)
-                                            .is_none_or(|cached| cached.placeholder)
-                                },
-                            )
+                        self.presentation_evicted,
+                        |id| {
+                            self.active_item(id).is_some()
+                                && self
+                                    .presentation_cache()
+                                    .get(id)
+                                    .is_none_or(|cached| cached.placeholder)
                         },
-                        if self
-                            .scroll_memory
-                            .preserve_arrived(self.selected_subagent.as_deref())
-                        {
-                            selected
-                                .map_or(snapshot.items.as_slice(), |agent| agent.items.as_slice())
+                    )
+                };
+            let request_context = Some(selection::RequestContext {
+                document: self.find_navigation.document_epoch(),
+                building: self.selection_document.borrow().building.is_some(),
+            });
+            match main_transcript {
+                Some(built) => {
+                    let preparing_owned: HashSet<Cow<'static, str>> =
+                        if self.scroll_memory.preserve_arrived(None) {
+                            snapshot
+                                .items
                                 .iter()
                                 .filter(|item| {
                                     self.presentation_cache()
                                         .get(self.cache_key(item))
                                         .is_none_or(|cached| cached.placeholder)
                                 })
-                                .map(|item| item.id.as_str())
+                                .map(|item| Cow::Owned(item.id.clone()))
                                 .collect()
                         } else {
                             Default::default()
+                        };
+                    let preparing_hash = if preparing_owned.is_empty() {
+                        0
+                    } else {
+                        use std::hash::{Hash, Hasher};
+                        let mut ids: Vec<&str> = preparing_owned.iter().map(Cow::as_ref).collect();
+                        ids.sort_unstable();
+                        let mut hasher = crate::fingerprint::hasher();
+                        ids.hash(&mut hasher);
+                        hasher.finish()
+                    };
+                    let history_pages = scroll::Pages {
+                        earlier: snapshot.has_earlier,
+                        later: snapshot.has_later,
+                    };
+                    // A presented row may span several of the store's parts.
+                    // Prefetch around the row containing its pivot.
+                    let history_pivot = (!snapshot.items.is_empty()).then(|| scroll::Pivot {
+                        index: self.prose_layout.middle.unwrap_or(snapshot.items.len() / 2),
+                        items: snapshot.items.len(),
+                    });
+                    let history_landing = self.landing_item().map(str::to_owned);
+                    let history_earlier_failure =
+                        self.earlier_page_failed.then_some(snapshot.history);
+                    let history_window_layout = Some(self.history_layout());
+                    let history_awaiting_navigation = self.awaits_history_viewport();
+                    let find_intent_epoch = self.find_navigation.intent_epoch();
+                    let scroll_memory_revision = self.scroll_memory.revision();
+                    let theme_hash = transcript_theme_hash(
+                        &active_theme,
+                        dark,
+                        self.syntax_theme,
+                        surface_scale,
+                    );
+                    let key = TranscriptSubtreeKey::Main(Box::new(MainTranscriptKey {
+                        target,
+                        stamp: built.stamp,
+                        descriptors_ptr: std::rc::Rc::as_ptr(&built.descriptors) as usize,
+                        theme_hash,
+                        has_header_above: transcript_index > 0,
+                        transcript_clearance_bits: transcript_clearance.to_bits(),
+                        follow_end,
+                        aliases_ptr: std::rc::Rc::as_ptr(&aliases) as usize,
+                        restoration_pending,
+                        preparing_hash,
+                        find_intent_epoch,
+                        history_pages,
+                        history_pivot,
+                        history_unloaded: (unloaded.before.to_bits(), unloaded.after.to_bits()),
+                        history_landing: history_landing.clone(),
+                        history_earlier_failure,
+                        history_window_layout,
+                        history_awaiting_navigation,
+                        scroll_memory_revision,
+                        selection_catalog_ptr: catalog
+                            .as_ref()
+                            .map_or(0, |cat| Arc::as_ptr(cat) as usize),
+                        selection_document: self.find_navigation.document_epoch(),
+                        selection_building: self.selection_document.borrow().building.is_some(),
+                        selection_bookmark_ptr: std::rc::Rc::as_ptr(&bookmark) as usize,
+                        transitioning,
+                    }));
+                    let descriptors = built.descriptors;
+                    let builds = built.builds;
+                    let stamp = built.stamp;
+                    let history_for_retained = scroll::History {
+                        pages: history_pages,
+                        pivot: history_pivot,
+                        unloaded,
+                        landing: history_landing.map(Cow::Owned),
+                        earlier_failure: history_earlier_failure,
+                        window_layout: history_window_layout,
+                        awaiting_navigation: history_awaiting_navigation,
+                    };
+                    let history_for_layout = history_for_retained.clone();
+                    let preparing_for_layout = preparing_owned.clone();
+                    let aliases_for_layout = aliases.clone();
+                    let catalog_for_layout = catalog.clone();
+                    let bookmark_for_layout = bookmark.clone();
+                    let descriptors_for_layout = descriptors.clone();
+                    let find_intent = Some(self.find_navigation.guard());
+                    let find_intent_for_layout = find_intent.clone();
+                    let observed_scroll = self.observed_scroll.clone();
+                    let scroll_memory = self.scroll_memory.clone();
+                    let observed_scroll_for_layout = observed_scroll.clone();
+                    let scroll_memory_for_layout = scroll_memory.clone();
+                    let reset_controls_for_layout = std::rc::Rc::new(reset_controls);
+                    // Switching to a subagent and back puts the transcript's own
+                    // tree back instead of rebuilding every row of it (#7496).
+                    cagents_ui_kit::retained_subtree::view_with_layout(
+                        key,
+                        move || {
+                            #[cfg(test)]
+                            TRANSCRIPT_SUBTREE_RETAINED_BUILDS
+                                .with(|count| count.set(count.get() + 1));
+                            let column = self.observe_page_cards_passive_shared(
+                                descriptors.clone(),
+                                stamp,
+                                Default::default(),
+                            );
+                            let transcript = widget::container(
+                                widget::container(column)
+                                    .padding(padding)
+                                    .width(Length::Fill)
+                                    .max_width(super::layout::READING_COLUMN),
+                            )
+                            .center_x(Length::Fill);
+                            crate::ui_memory::gate(crate::context_tree::keep(
+                                (target, None::<String>),
+                                selection::transcript_virtualized(
+                                    scroll::transcript_observed_with_aliases(
+                                        transcript,
+                                        target,
+                                        None,
+                                        Vec::new(),
+                                        follow_end,
+                                        aliases.clone(),
+                                        observed_scroll.clone(),
+                                        scroll_memory.clone(),
+                                        restoration_pending,
+                                        preparing_owned.clone(),
+                                        find_intent.clone(),
+                                        history_for_retained.clone(),
+                                    ),
+                                    target,
+                                    None,
+                                    catalog.clone(),
+                                    request_context,
+                                    bookmark.clone(),
+                                ),
+                            ))
                         },
-                        Some(self.find_navigation.guard()),
-                        if selected.is_none() {
-                            scroll::History {
-                                pages: scroll::Pages {
-                                    earlier: snapshot.has_earlier,
-                                    later: snapshot.has_later,
+                        move || {
+                            #[cfg(test)]
+                            TRANSCRIPT_SUBTREE_LAYOUT_BUILDS
+                                .with(|count| count.set(count.get() + 1));
+                            let builds = builds.clone();
+                            let reset_controls = reset_controls_for_layout.clone();
+                            let column = self.observe_page_cards_retained_shared(
+                                descriptors_for_layout.clone(),
+                                stamp,
+                                Default::default(),
+                                move |index, revision| {
+                                    self.build_transcript_row_built(
+                                        &builds[index],
+                                        revision,
+                                        markdown_settings,
+                                        transitioning,
+                                        reset_controls.as_ref().as_ref(),
+                                    )
                                 },
-                                // A presented row may span several of the store's
-                                // parts. Prefetch around the row containing its pivot.
-                                pivot: (!snapshot.items.is_empty()).then(|| scroll::Pivot {
-                                    index: self
-                                        .prose_layout
-                                        .middle
-                                        .unwrap_or(snapshot.items.len() / 2),
-                                    items: snapshot.items.len(),
-                                }),
-                                unloaded,
-                                landing: self.landing_item(),
-                                earlier_failure: self
-                                    .earlier_page_failed
-                                    .then_some(snapshot.history),
-                                window_layout: Some(self.history_layout()),
-                                awaiting_navigation: self.awaits_history_viewport(),
-                            }
-                        } else {
-                            scroll::History::default()
+                            );
+                            let transcript = widget::container(
+                                widget::container(column)
+                                    .padding(padding)
+                                    .width(Length::Fill)
+                                    .max_width(super::layout::READING_COLUMN),
+                            )
+                            .center_x(Length::Fill);
+                            crate::ui_memory::gate(crate::context_tree::keep(
+                                (target, None::<String>),
+                                selection::transcript_virtualized(
+                                    scroll::transcript_observed_with_aliases(
+                                        transcript,
+                                        target,
+                                        None,
+                                        Vec::new(),
+                                        follow_end,
+                                        aliases_for_layout.clone(),
+                                        observed_scroll_for_layout.clone(),
+                                        scroll_memory_for_layout.clone(),
+                                        restoration_pending,
+                                        preparing_for_layout.clone(),
+                                        find_intent_for_layout.clone(),
+                                        history_for_layout.clone(),
+                                    ),
+                                    target,
+                                    None,
+                                    catalog_for_layout.clone(),
+                                    request_context,
+                                    bookmark_for_layout.clone(),
+                                ),
+                            ))
                         },
-                    ),
-                    target,
-                    self.selected_subagent.as_deref(),
-                    catalog,
-                    Some(selection::RequestContext {
-                        document: self.find_navigation.document_epoch(),
-                        building: self.selection_document.borrow().building.is_some(),
-                    }),
-                    bookmark,
-                ),
-            ))
+                    )
+                }
+                None => {
+                    let column = self.observe_page_cards(transcript.children, Default::default());
+                    let transcript = widget::container(
+                        widget::container(column)
+                            .padding(padding)
+                            .width(Length::Fill)
+                            .max_width(super::layout::READING_COLUMN),
+                    )
+                    .center_x(Length::Fill);
+                    let preparing: HashSet<Cow<'_, str>> = if self
+                        .scroll_memory
+                        .preserve_arrived(self.selected_subagent.as_deref())
+                    {
+                        selected
+                            .map_or(snapshot.items.as_slice(), |agent| agent.items.as_slice())
+                            .iter()
+                            .filter(|item| {
+                                self.presentation_cache()
+                                    .get(self.cache_key(item))
+                                    .is_none_or(|cached| cached.placeholder)
+                            })
+                            .map(|item| Cow::Borrowed(item.id.as_str()))
+                            .collect()
+                    } else {
+                        Default::default()
+                    };
+                    cagents_ui_kit::retained_subtree::live::<TranscriptSubtreeKey, Message>(
+                        crate::ui_memory::gate(crate::context_tree::keep(
+                            (target, self.selected_subagent.clone()),
+                            selection::transcript_virtualized(
+                                scroll::transcript_observed_with_aliases(
+                                    transcript,
+                                    target,
+                                    self.selected_subagent.as_deref().map(Cow::Borrowed),
+                                    Vec::new(),
+                                    follow_end,
+                                    aliases,
+                                    self.observed_scroll.clone(),
+                                    self.scroll_memory.clone(),
+                                    restoration_pending,
+                                    preparing,
+                                    Some(self.find_navigation.guard()),
+                                    scroll::History::default(),
+                                ),
+                                target,
+                                self.selected_subagent.as_deref().map(Cow::Borrowed),
+                                catalog,
+                                request_context,
+                                bookmark,
+                            ),
+                        )),
+                    )
+                }
+            }
         } else {
             // Overscan cards can remain mounted after model dehydration.
             // Diff to a cheap child so no old retained paragraph survives.
-            crate::ui_memory::gate(
-                widget::Space::new()
-                    .width(Length::Fill)
-                    .height(Length::Fill),
+            let make_hidden = || {
+                crate::ui_memory::gate(
+                    widget::Space::new()
+                        .width(Length::Fill)
+                        .height(Length::Fill),
+                )
+            };
+            cagents_ui_kit::retained_subtree::view_with_layout(
+                TranscriptSubtreeKey::Hidden,
+                make_hidden,
+                make_hidden,
             )
         };
         drop(transcript_part);
@@ -8086,8 +8346,8 @@ impl Runtime {
             return None;
         }
         let dark = cosmic::theme::is_dark();
-        let markdown_settings =
-            design::markdown_settings(&cosmic::theme::active(), design::TEXT_TRANSCRIPT);
+        let active_theme = cosmic::theme::active();
+        let markdown_settings = design::markdown_settings(&active_theme, design::TEXT_TRANSCRIPT);
         let mut transcript = VirtualRows::new();
         // The preview shows the end of the conversation, which the last few
         // exchanges fill however long it has run.
@@ -9361,7 +9621,7 @@ impl Runtime {
     /// with what it is waiting on under it: sending it cleared the composer,
     /// and a message that vanished until the provider answered would read
     /// as lost.
-    fn queued_view<'a>(&'a self, queued: &'a Queued) -> Element<'a, Message> {
+    fn queued_view(&self, queued: &Queued) -> Element<'static, Message> {
         let waiting = if let Some(hold) = &queued.admission {
             hold.waiting().to_owned()
         } else if self.is_draft() || !self.snapshot.ready {
@@ -9391,12 +9651,12 @@ impl Runtime {
     /// and a message that vanished until the provider answered would read
     /// as lost. `take_back` offers to return it to the composer, enabled or
     /// not, where that can be done.
-    fn local_prompt_view<'a>(
-        &'a self,
-        local: &'a super::prompt::LocalPrompt,
+    fn local_prompt_view(
+        &self,
+        local: &super::prompt::LocalPrompt,
         status: LocalStatus,
         take_back: Option<bool>,
-    ) -> Element<'a, Message> {
+    ) -> Element<'static, Message> {
         // One message is prepared at a time; another, rarely, reads plain
         // until its turn.
         let prepared = self
@@ -9405,7 +9665,7 @@ impl Runtime {
             .and(local.presentation.prepared.as_ref());
         let logical =
             selectable_prose::Logical::new(selection::logical_identity("queued-prompt", &[2]), 0);
-        let body: Element<'a, Message> = if let Some(prepared) = prepared {
+        let body: Element<'static, Message> = if let Some(prepared) = prepared {
             let mut settings =
                 design::markdown_settings(&cosmic::theme::active(), design::TEXT_TRANSCRIPT);
             settings.style.font = iced::Font::default();
@@ -9438,7 +9698,7 @@ impl Runtime {
                 .size(design::TEXT_TRANSCRIPT)
                 .into()
         };
-        let mut rows: Vec<Element<'a, Message>> = Vec::new();
+        let mut rows: Vec<Element<'static, Message>> = Vec::new();
         if !local.text().trim().is_empty() {
             rows.push(user_bubble(body, false, false));
         }
@@ -9475,7 +9735,7 @@ impl Runtime {
             );
         }
         let mut controls = Vec::new();
-        let mut status: Vec<Element<'a, Message>> = match status {
+        let mut status: Vec<Element<'static, Message>> = match status {
             LocalStatus::Waiting(waiting) => vec![
                 crate::ui_controls::activity_spinner(
                     f32::from(design::COMPACT_ICON_SIZE),

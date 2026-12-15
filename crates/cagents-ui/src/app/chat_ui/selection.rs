@@ -36,7 +36,7 @@ pub(super) fn transcript<'a>(
         requested: std::cell::Cell::new(false),
         bookmark: None,
         content: content.into(),
-        context: Some((target, subagent)),
+        context: Some((target, subagent.map(Cow::Borrowed))),
         click_clock: iced::time::Instant::now,
     })
 }
@@ -110,7 +110,7 @@ impl CopyRequest {
 pub(super) fn transcript_virtualized<'a>(
     content: impl Into<Element<'a, Message>>,
     target: Target,
-    subagent: Option<&'a str>,
+    subagent: Option<Cow<'a, str>>,
     catalog: Option<Arc<Catalog>>,
     request: Option<RequestContext>,
     bookmark: Rc<RefCell<Bookmark>>,
@@ -135,7 +135,14 @@ pub(super) fn transcript_catalogued<'a>(
     catalog: Arc<Catalog>,
     bookmark: Rc<RefCell<Bookmark>>,
 ) -> Element<'a, Message> {
-    transcript_virtualized(content, target, subagent, Some(catalog), None, bookmark)
+    transcript_virtualized(
+        content,
+        target,
+        subagent.map(Cow::Borrowed),
+        Some(catalog),
+        None,
+        bookmark,
+    )
 }
 
 struct Selection<'a> {
@@ -144,7 +151,7 @@ struct Selection<'a> {
     requested: std::cell::Cell<bool>,
     bookmark: Option<Rc<RefCell<Bookmark>>>,
     content: Element<'a, Message>,
-    context: Option<(Target, Option<&'a str>)>,
+    context: Option<(Target, Option<Cow<'a, str>>)>,
     click_clock: fn() -> iced::time::Instant,
 }
 
@@ -174,12 +181,12 @@ impl Selection<'_> {
     }
 
     fn request_catalog(&self, shell: &mut Shell<'_, Message>) {
-        if let Some((target, _)) = self.context
+        if let Some((target, _)) = &self.context
             && self.request.is_some_and(|request| !request.building)
             && self.catalog.is_none()
             && !self.requested.replace(true)
         {
-            shell.publish(action(Action::SelectionRequested(target, None)));
+            shell.publish(action(Action::SelectionRequested(*target, None)));
         }
     }
 
@@ -1298,7 +1305,8 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selection<'_> {
             end: bookmark.end,
             context: self
                 .context
-                .map(|(target, subagent)| (target, subagent.map(str::to_owned))),
+                .as_ref()
+                .map(|(target, subagent)| (*target, subagent.as_deref().map(str::to_owned))),
             ..State::default()
         })
     }
@@ -1311,12 +1319,16 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selection<'_> {
             .context
             .as_ref()
             .map(|(target, subagent)| (*target, subagent.as_deref()))
-            != self.context
+            != self
+                .context
+                .as_ref()
+                .map(|(target, subagent)| (*target, subagent.as_deref()))
         {
             *state = State {
                 context: self
                     .context
-                    .map(|(target, subagent)| (target, subagent.map(str::to_owned))),
+                    .as_ref()
+                    .map(|(target, subagent)| (*target, subagent.as_deref().map(str::to_owned))),
                 reset: true,
                 anchor: self
                     .bookmark
@@ -1545,6 +1557,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selection<'_> {
                     changed: false,
                     bottom_id: self
                         .context
+                        .as_ref()
                         .map(|(target, _)| card_control_id(target.card, "chat-transcript")),
                 };
                 self.content.as_widget_mut().operate(
@@ -1719,10 +1732,10 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selection<'_> {
                             .map(CopyRange::Between),
                     };
                     if let Some(range) = range
-                        && let Some((target, _)) = self.context
+                        && let Some((target, _)) = &self.context
                     {
                         shell.publish(action(Action::SelectionRequested(
-                            target,
+                            *target,
                             Some(CopyRequest {
                                 document: request.document,
                                 intent: text_copy::Intent::begin(),

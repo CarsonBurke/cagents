@@ -91,6 +91,9 @@ impl State {
     pub(super) fn document_epoch(&self) -> DocumentEpoch {
         DocumentEpoch(self.document.load(Ordering::Acquire))
     }
+    pub(super) fn intent_epoch(&self) -> u64 {
+        self.clock.load(Ordering::Acquire)
+    }
     pub(super) fn changed_document(&self) {
         self.document.fetch_add(1, Ordering::AcqRel);
     }
