@@ -1227,7 +1227,10 @@ impl Position {
 /// What a layout pass asks of the native offset, as a distance from the end.
 enum Placement {
     /// The reader's place is decided, and the offset moves only if given.
-    Settled(Option<f32>),
+    /// The second element is `Some(delta)` for a layout-time anchor shift
+    /// (preserving any in-flight wheel animation), or `None` for an explicit
+    /// jump (`Edge`, `Landing`, context switch) that cancels wheel animation.
+    Settled(Option<(f32, Option<f32>)>),
     /// The reader's saved place is kept, and the offset moves to an estimate
     /// of it so the rows it is anchored to are mounted for the next pass.
     Estimated(f32),
@@ -1634,7 +1637,7 @@ impl Anchor {
             true,
             History::default(),
         ) {
-            Placement::Settled(bottom) => bottom,
+            Placement::Settled(pair) => pair.map(|(bottom, _)| bottom),
             Placement::Estimated(_) => unreachable!("a settling pass decides"),
         }
     }
@@ -1746,13 +1749,13 @@ impl Anchor {
         // The next layout reads the native offset back. Leaving a fractional
         // correction unapplied loses it, so repeated changes can drift by
         // whole pixels even when the total height stays unchanged.
+        let explicit_jump = position.landed || edge.is_some() || switched;
+        let anchor_delta = (!explicit_jump)
+            .then(|| old_bottom.map(|old| bottom - old))
+            .flatten();
         Placement::Settled(
-            (position.landed
-                || edge.is_some()
-                || switched
-                || freeze_reading
-                || old_bottom != Some(bottom))
-            .then_some(bottom),
+            (explicit_jump || freeze_reading || old_bottom != Some(bottom))
+                .then_some((bottom, anchor_delta)),
         )
     }
 }
@@ -1942,8 +1945,12 @@ impl Operation for ReadTop {
 /// The logical viewport top used to save and restore a reader's position.
 /// Transcript and tool readers both anchor their native scrollables at the
 /// bottom. Native drawing and hit testing round the top to a pixel.
+///
+/// `.0` is the current logical top, `.1` is the active wheel-animation target
+/// top (equal to `.0` when idle), and `.2` is whether a wheel animation is
+/// currently active.
 #[derive(Default)]
-struct ReadAnchorTop(Option<f32>);
+struct ReadAnchorTop(Option<f32>, Option<f32>, bool);
 
 impl Operation for ReadAnchorTop {
     fn traverse(&mut self, _: &mut dyn FnMut(&mut dyn Operation)) {}
@@ -1956,13 +1963,18 @@ impl Operation for ReadAnchorTop {
         translation: Vector,
         state: &mut dyn operation::Scrollable,
     ) {
+        let travel = (content_bounds.height - bounds.height).max(0.0);
         self.0 = Some(
             state
                 .absolute_offset(bounds, content_bounds)
-                .map_or(translation.y, |offset| {
-                    ((content_bounds.height - bounds.height).max(0.0) - offset.y).max(0.0)
-                }),
+                .map_or(translation.y, |offset| (travel - offset.y).max(0.0)),
         );
+        self.1 = Some(
+            state
+                .target_offset(bounds, content_bounds)
+                .map_or(translation.y, |offset| (travel - offset.y).max(0.0)),
+        );
+        self.2 = state.is_wheel_animating();
     }
 }
 
@@ -1983,6 +1995,40 @@ impl Operation for SetBottom {
             x: None,
             y: Some(self.0),
         });
+    }
+}
+
+/// Anchor-preserving bottom offset shift: updates the native scrollable's
+/// bottom offset while shifting any in-flight wheel animation by `delta` so
+/// layout-time row settling or streaming growth never cancels the user's glide.
+struct AnchorBottom {
+    offset: f32,
+    delta: f32,
+}
+
+impl Operation for AnchorBottom {
+    fn traverse(&mut self, _: &mut dyn FnMut(&mut dyn Operation)) {}
+
+    fn scrollable(
+        &mut self,
+        _: Option<&Id>,
+        bounds: Rectangle,
+        content_bounds: Rectangle,
+        _: Vector,
+        state: &mut dyn operation::Scrollable,
+    ) {
+        state.anchor_to(
+            iced::widget::scrollable::AbsoluteOffset {
+                x: None,
+                y: Some(self.offset),
+            },
+            iced::widget::scrollable::AbsoluteOffset {
+                x: 0.0,
+                y: self.delta,
+            },
+            bounds,
+            content_bounds,
+        );
     }
 }
 
@@ -2337,24 +2383,36 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
             );
             let estimated = matches!(placement, Placement::Estimated(_));
             let offset = match placement {
-                Placement::Estimated(bottom) => Some(bottom),
-                Placement::Settled(bottom) => bottom.or_else(|| {
+                Placement::Estimated(bottom) => Some((bottom, None)),
+                Placement::Settled(pair) => pair.or_else(|| {
                     restore.then(|| {
-                        next.travel()
-                            - anchor
-                                .active
-                                .and_then(|index| anchor.contexts[index].top)
-                                .unwrap_or_default()
+                        (
+                            next.travel()
+                                - anchor
+                                    .active
+                                    .and_then(|index| anchor.contexts[index].top)
+                                    .unwrap_or_default(),
+                            None,
+                        )
                     })
                 }),
             };
-            if let Some(offset) = offset {
-                self.content.as_widget_mut().operate(
-                    child,
-                    Layout::new(&node),
-                    renderer,
-                    &mut SetBottom(offset),
-                );
+            if let Some((offset, anchor_delta)) = offset {
+                if let Some(delta) = anchor_delta.filter(|_| !restore && !estimated) {
+                    self.content.as_widget_mut().operate(
+                        child,
+                        Layout::new(&node),
+                        renderer,
+                        &mut AnchorBottom { offset, delta },
+                    );
+                } else {
+                    self.content.as_widget_mut().operate(
+                        child,
+                        Layout::new(&node),
+                        renderer,
+                        &mut SetBottom(offset),
+                    );
+                }
                 // An estimate is not where the reader is: the next pass starts
                 // from the saved place, and must apply whatever it settles on.
                 top.0 = (!estimated).then(|| (next.travel() - offset).max(0.0));
@@ -2644,11 +2702,11 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
         if self.target.is_none() {
             return;
         }
-        let mut top = ReadAnchorTop::default();
+        let mut after = ReadAnchorTop::default();
         self.content
             .as_widget_mut()
-            .operate(&mut tree.children[0], layout, renderer, &mut top);
-        if let Some(top) = top.0 {
+            .operate(&mut tree.children[0], layout, renderer, &mut after);
+        if let Some(top) = after.0 {
             let geometry = Geometry {
                 viewport: layout.bounds().size(),
                 content: layout
@@ -2672,7 +2730,11 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
                 {
                     let context = &mut anchor.contexts[index];
                     context.edge = None;
-                    let movement = top - before.0.unwrap_or(top);
+                    let movement = if after.2 && before.0 == Some(top) {
+                        after.1.unwrap_or(top) - before.1.unwrap_or(top)
+                    } else {
+                        top - before.0.unwrap_or(top)
+                    };
                     let top = (saved_top + movement).clamp(0.0, saved_geometry.travel());
                     context.top = Some(top);
                     let scroll = self.with_page_geometry(
@@ -2718,6 +2780,18 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
                         window_layout: None,
                     });
                     self.report_scroll(shell, scroll, direction, false);
+                }
+                // Cancel any wheel animation started on the provisional
+                // scrollable so subsequent RedrawRequested frames while still
+                // cold-revealing cannot advance the provisional offset and
+                // clobber `context.top` or `state.restore`.
+                if after.2 {
+                    self.content.as_widget_mut().operate(
+                        &mut tree.children[0],
+                        layout,
+                        renderer,
+                        &mut SetBottom((geometry.travel() - top).max(0.0)),
+                    );
                 }
                 // Preserve row-relative restoration across the remaining cold
                 // measurements, including a fitting placeholder's zero delta.
@@ -2795,6 +2869,15 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
                         }
                         mouse::ScrollDelta::Pixels { y, .. } => y,
                     })
+                }
+                // Wheel-notch animation frames move on RedrawRequested, not
+                // WheelScrolled; treat their movement with the same wheel
+                // prefetch rules so routine mid-transcript animation never
+                // publishes per-frame Action::Scrolled view rebuilds.
+                Event::Window(iced::window::Event::RedrawRequested(_))
+                    if moved && (before.2 || after.2) =>
+                {
+                    before.0.map(|old| if top < old { 1.0 } else { -1.0 })
                 }
                 _ => None,
             };

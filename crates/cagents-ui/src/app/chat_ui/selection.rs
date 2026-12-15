@@ -1756,6 +1756,38 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selection<'_> {
                 shell.request_redraw();
             }
         }
+        let wheel_animating = matches!(
+            event,
+            Event::Window(iced::window::Event::RedrawRequested(_))
+        ) && tree.state.downcast_ref::<State>().dragging
+            && {
+                struct Animating(bool);
+                impl Operation for Animating {
+                    fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+                        if !self.0 {
+                            visit(self);
+                        }
+                    }
+                    fn scrollable(
+                        &mut self,
+                        _: Option<&Id>,
+                        _: Rectangle,
+                        _: Rectangle,
+                        _: Vector,
+                        state: &mut dyn operation::Scrollable,
+                    ) {
+                        self.0 |= state.is_wheel_animating();
+                    }
+                }
+                let mut check = Animating(false);
+                self.content.as_widget_mut().operate(
+                    &mut tree.children[0],
+                    layout,
+                    renderer,
+                    &mut check,
+                );
+                check.0
+            };
         // Let changed prose invalidate its retained exchange through its own
         // shell before consuming the event at the transcript boundary.
         self.content.as_widget_mut().update(
@@ -1768,7 +1800,9 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selection<'_> {
             shell,
             viewport,
         );
-        if (autoscrolled || matches!(event, Event::Mouse(mouse::Event::WheelScrolled { .. })))
+        if (autoscrolled
+            || wheel_animating
+            || matches!(event, Event::Mouse(mouse::Event::WheelScrolled { .. })))
             && tree.state.downcast_ref::<State>().dragging
         {
             // Scrollables update their native offsets above. Hit-test again
@@ -4141,10 +4175,27 @@ pub(in crate::app) mod tests {
             &mut node,
         );
         let before = tree.state.downcast_ref::<State>().end;
+        let now = iced::time::Instant::now();
         send(
             Event::Mouse(mouse::Event::WheelScrolled {
                 delta: mouse::ScrollDelta::Lines { x: 0.0, y: -2.0 },
             }),
+            pointer,
+            &mut element,
+            &mut tree,
+            &mut node,
+        );
+        send(
+            Event::Window(iced::window::Event::RedrawRequested(now)),
+            pointer,
+            &mut element,
+            &mut tree,
+            &mut node,
+        );
+        send(
+            Event::Window(iced::window::Event::RedrawRequested(
+                now + std::time::Duration::from_millis(200),
+            )),
             pointer,
             &mut element,
             &mut tree,

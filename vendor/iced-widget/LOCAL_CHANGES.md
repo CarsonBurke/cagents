@@ -133,3 +133,22 @@ publishes no nodes, so it is announced no differently than before.
 Coverage: `sidebar::tests::automations_counts_automations_paused_until_the_user_acts`
 and `worktrees_ui::tests::a_projects_pull_requests_count_the_reviews_it_waits_for`
 in crates/cagents-ui-kit. Remove this when upstream's `Stack` forwards them.
+
+## Smooth mouse-wheel notch animation (cagents #3501)
+
+`Scrollable` animates discrete mouse-wheel notches (`ScrollDelta::Lines`)
+smoothly over 135 ms using a monotone cubic Hermite curve (pure cubic ease-out
+from rest, velocity-preserving retargeting on consecutive notches in the same
+direction, immediate reversal from the current offset when reversing, zero
+overshoot, exact landing at the clamped target, and zero redraw requests once
+settled). `ScrollDelta::Pixels`, scrollbar dragging, touch scrolling,
+auto-scrolling, and programmatic `scroll_to` / `snap_to` apply immediately and
+cancel any active wheel animation. Relative shifts (`scroll_by` and
+`anchor_to`) shift both current offset and active animation origin/target so
+transcript anchoring preserves smooth wheel scrolling across layout updates.
+Notches at a top or bottom boundary neither animate nor capture the event,
+preserving nested scrollable pass-through. When `iced_core::animation::reduced_motion()`
+is active, `ScrollDelta::Lines` applies immediately with zero animation frames.
+Coverage: `scrollable::tests` in this crate, `crates/cagents-ui-kit`, and
+`crates/cagents-ui/src/app/chat_ui/scroll/tests.rs`. Remove this when the
+pinned upstream `Scrollable` animates wheel notches natively.

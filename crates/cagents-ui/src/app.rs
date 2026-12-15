@@ -4907,8 +4907,8 @@ pub enum Message {
     DeviceModelArrived(device_mirrors::Arrived),
     /// This computer woke after sleeping this long (see `computer_wake`).
     ComputerWoke(std::time::Duration),
-    /// The desktop's text-cursor blink, or `None` once it states none.
-    CursorBlink(Option<cosmic::iced::advanced::text::Blink>),
+    /// The desktop's text-cursor blink and reduced-motion preferences.
+    CursorBlink(crate::desktop_cursor_blink::Preferences),
     DaemonHealthUi(daemon_health_ui::Action),
     AccountUi(account_ui::Action),
     AutomationUi(crate::automation_ui::Action),
@@ -22893,10 +22893,12 @@ impl Cagents {
                 }
                 Task::none()
             }
-            Message::CursorBlink(blink) => {
-                // Every text cursor reads this on its next frame; the redraw
-                // that follows this message shows one turned steady mid-blink.
-                cosmic::iced::advanced::text::Blink::set_preferred(blink);
+            Message::CursorBlink(prefs) => {
+                // Every text cursor and wheel-animated scrollable reads these on
+                // its next frame; the redraw that follows this message applies
+                // changes immediately.
+                cosmic::iced::advanced::text::Blink::set_preferred(prefs.blink);
+                cosmic::iced::core::animation::set_reduced_motion(prefs.reduced_motion);
                 Task::none()
             }
             Message::MarkdownFencesReady => {

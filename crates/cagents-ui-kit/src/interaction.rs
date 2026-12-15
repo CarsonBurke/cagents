@@ -7641,11 +7641,19 @@ mod tests {
                      delta: mouse::ScrollDelta| {
             let position = Point::new(x, y);
             let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+            let now = Instant::now();
+            let mut events = vec![
+                Event::Mouse(mouse::Event::CursorMoved { position }),
+                Event::Mouse(mouse::Event::WheelScrolled { delta }),
+            ];
+            if matches!(delta, mouse::ScrollDelta::Lines { .. }) {
+                events.push(Event::Window(window::Event::RedrawRequested(now)));
+                events.push(Event::Window(window::Event::RedrawRequested(
+                    now + Duration::from_millis(200),
+                )));
+            }
             let _ = ui.update(
-                &[
-                    Event::Mouse(mouse::Event::CursorMoved { position }),
-                    Event::Mouse(mouse::Event::WheelScrolled { delta }),
-                ],
+                &events,
                 mouse::Cursor::Available(position),
                 &mut renderer,
                 &mut clipboard::Null,

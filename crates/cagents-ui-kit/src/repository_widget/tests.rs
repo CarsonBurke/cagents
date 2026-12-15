@@ -5094,34 +5094,113 @@ fn diff_scroll_observer_distinguishes_redraw_from_wheel_without_duplicate_events
         &renderer,
         &layout::Limits::new(iced::Size::ZERO, bounds.size()),
     );
-    for (event, expected_input) in [
+    let now = Instant::now();
+    for (events, expected_input) in [
         (
-            iced::Event::Window(iced::window::Event::RedrawRequested(Instant::now())),
+            vec![iced::Event::Window(iced::window::Event::RedrawRequested(
+                now,
+            ))],
             false,
         ),
         (
-            iced::Event::Mouse(iced::mouse::Event::WheelScrolled {
-                delta: iced::mouse::ScrollDelta::Lines { x: 0.0, y: -3.0 },
-            }),
+            vec![
+                iced::Event::Mouse(iced::mouse::Event::WheelScrolled {
+                    delta: iced::mouse::ScrollDelta::Lines { x: 0.0, y: -3.0 },
+                }),
+                iced::Event::Window(iced::window::Event::RedrawRequested(now)),
+                iced::Event::Window(iced::window::Event::RedrawRequested(
+                    now + Duration::from_millis(200),
+                )),
+            ],
             true,
         ),
     ] {
         let mut messages = Vec::new();
-        element.as_widget_mut().update(
-            &mut tree,
-            &event,
-            Layout::new(&node),
-            iced::mouse::Cursor::Available(iced::Point::new(20.0, 20.0)),
-            &renderer,
-            &mut iced::advanced::clipboard::Null,
-            &mut Shell::new(&mut messages),
-            &bounds,
-        );
+        for event in events {
+            element.as_widget_mut().update(
+                &mut tree,
+                &event,
+                Layout::new(&node),
+                iced::mouse::Cursor::Available(iced::Point::new(20.0, 20.0)),
+                &renderer,
+                &mut iced::advanced::clipboard::Null,
+                &mut Shell::new(&mut messages),
+                &bounds,
+            );
+        }
         assert_eq!(messages.len(), 1);
         assert!(
             matches!(messages[0], RepositoryAction::DiffViewport { user_initiated, .. } if user_initiated == expected_input)
         );
     }
+}
+
+#[test]
+fn diff_scroll_observer_ignores_nested_scrollable_wheel_animation() {
+    let renderer = headless_renderer();
+    let card = CardId::new();
+    let nested = widget::scrollable(iced::widget::Space::new().height(800.0))
+        .height(100.0)
+        .width(260.0);
+    let content = widget::scrollable(widget::column::with_children(vec![
+        nested.into(),
+        iced::widget::Space::new().height(2000.0).into(),
+    ]))
+    .height(200.0)
+    .width(300.0)
+    .on_scroll(move |viewport| RepositoryAction::DiffViewport {
+        card,
+        offset: viewport.absolute_offset().y,
+        height: viewport.bounds().height,
+        horizontal: viewport.absolute_offset().x,
+        user_initiated: false,
+    });
+    let mut element = Element::new(DiffScrollObserver {
+        content: content.into(),
+    });
+    let mut tree = Tree::new(element.as_widget());
+    let bounds = iced::Rectangle::with_size(iced::Size::new(300.0, 200.0));
+    let node = element.as_widget_mut().layout(
+        &mut tree,
+        &renderer,
+        &layout::Limits::new(iced::Size::ZERO, bounds.size()),
+    );
+    // Start a wheel animation ONLY on the nested scrollable (y=20 is inside it).
+    let now = Instant::now();
+    element.as_widget_mut().update(
+        &mut tree,
+        &iced::Event::Mouse(iced::mouse::Event::WheelScrolled {
+            delta: iced::mouse::ScrollDelta::Lines { x: 0.0, y: -2.0 },
+        }),
+        Layout::new(&node),
+        iced::mouse::Cursor::Available(iced::Point::new(20.0, 20.0)),
+        &renderer,
+        &mut iced::advanced::clipboard::Null,
+        &mut Shell::new(&mut Vec::new()),
+        &bounds,
+    );
+    // The outer scrollable has not yet emitted its initial RedrawRequested
+    // viewport report; when it does, the nested scrollable's wheel animation
+    // must NOT mis-tag the outer report as `user_initiated: true`.
+    let mut messages = Vec::new();
+    element.as_widget_mut().update(
+        &mut tree,
+        &iced::Event::Window(iced::window::Event::RedrawRequested(now)),
+        Layout::new(&node),
+        iced::mouse::Cursor::Available(iced::Point::new(20.0, 20.0)),
+        &renderer,
+        &mut iced::advanced::clipboard::Null,
+        &mut Shell::new(&mut messages),
+        &bounds,
+    );
+    assert_eq!(messages.len(), 1);
+    assert!(matches!(
+        messages[0],
+        RepositoryAction::DiffViewport {
+            user_initiated: false,
+            ..
+        }
+    ));
 }
 
 #[test]

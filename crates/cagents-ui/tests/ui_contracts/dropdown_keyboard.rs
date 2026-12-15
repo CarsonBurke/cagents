@@ -476,10 +476,21 @@ fn dropdown_long_menu_reveals_keyboard_row_without_resetting_pointer_scroll() {
     assert_eq!(offset, 0.0);
     assert!(content > bounds.height * 5.0);
     let cursor = mouse::Cursor::Available(bounds.center());
+    let now = cosmic::iced::time::Instant::now();
     fixture.event(
         Event::Mouse(mouse::Event::WheelScrolled {
             delta: mouse::ScrollDelta::Lines { x: 0.0, y: -4.0 },
         }),
+        cursor,
+    );
+    fixture.event(
+        Event::Window(cosmic::iced::window::Event::RedrawRequested(now)),
+        cursor,
+    );
+    fixture.event(
+        Event::Window(cosmic::iced::window::Event::RedrawRequested(
+            now + std::time::Duration::from_millis(200),
+        )),
         cursor,
     );
     let (_, _, scrolled) = fixture.scroll();
@@ -967,10 +978,21 @@ fn dropdown_stationary_pointer_press_selects_row_currently_beneath_it_after_whee
         Event::Mouse(mouse::Event::CursorMoved { position: point }),
         cursor,
     );
+    let now = cosmic::iced::time::Instant::now();
     fixture.event(
         Event::Mouse(mouse::Event::WheelScrolled {
             delta: mouse::ScrollDelta::Lines { x: 0.0, y: -4.0 },
         }),
+        cursor,
+    );
+    fixture.event(
+        Event::Window(cosmic::iced::window::Event::RedrawRequested(now)),
+        cursor,
+    );
+    fixture.event(
+        Event::Window(cosmic::iced::window::Event::RedrawRequested(
+            now + std::time::Duration::from_millis(200),
+        )),
         cursor,
     );
     let (scrolled_bounds, _, offset) = fixture.scroll();

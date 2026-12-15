@@ -198,3 +198,13 @@ now assert when extraction meets a name it has already taken, naming the ID,
 wherever the two widgets sit in the tree. Release builds keep the upstream
 behavior. `extracting_named_state_reports_duplicates_across_branches` in
 `tests/support/iced_tree.rs` covers it.
+
+## Reduced motion and smooth wheel animation hooks (#3501)
+
+`animation::reduced_motion` / `animation::set_reduced_motion` store the
+desktop's reduced-motion preference process-wide (mirroring `text::Blink`).
+`operation::Scrollable` adds default methods `target_offset`,
+`is_wheel_animating`, and `anchor_to` so layout-time anchor corrections (such
+as transcript history prepends or row settling) can shift both current and
+in-flight wheel-animation targets without cancelling the user's wheel glide,
+and wrappers can distinguish wheel-animation frames from programmatic jumps.
