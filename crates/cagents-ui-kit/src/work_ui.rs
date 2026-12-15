@@ -1039,7 +1039,7 @@ impl State {
         );
         let toolbar = crate::ui_controls::pane_toolbar(design::title("Work"))
             .push(self.scope_picker())
-            .push_flexible(filter, design::PRIMARY_CONTROL_SIZE)
+            .push_flexible(filter, crate::ui_controls::search_toggle::MIN_WIDTH)
             .push(layout)
             .push(refresh)
             .spacing(space::S)

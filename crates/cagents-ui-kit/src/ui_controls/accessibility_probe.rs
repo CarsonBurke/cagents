@@ -179,6 +179,17 @@ pub fn assert_controls_whole<'a, Message: 'a>(
     let whole = control_bounds(view(), wide);
     for width in widths {
         let laid = control_bounds(view(), *width);
+        for (index, (name, bounds)) in laid.iter().enumerate() {
+            for (other, other_bounds) in &laid[index + 1..] {
+                let overlap = bounds
+                    .intersection(other_bounds)
+                    .map_or(0.0, |shared| shared.width * shared.height);
+                assert!(
+                    overlap < 1.0,
+                    "{width}: {name} {bounds:?} overlaps {other} {other_bounds:?}"
+                );
+            }
+        }
         let names = |controls: &[(String, Rectangle)]| {
             controls
                 .iter()

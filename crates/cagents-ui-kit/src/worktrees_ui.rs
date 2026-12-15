@@ -822,7 +822,7 @@ impl<'a> View<'a> {
         // In a pane beside a chat, the controls that do not fit wrap
         // beneath the title rather than run past the pane's edge.
         let toolbar = crate::ui_controls::pane_toolbar(design::title("Worktrees"))
-            .push_flexible(filter, design::PRIMARY_CONTROL_SIZE)
+            .push_flexible(filter, crate::ui_controls::search_toggle::MIN_WIDTH)
             .push(pull_requests)
             .push(
                 crate::work_ui::layout_switch(Layout::Worktrees, !self.state.hides_candidates).map(
@@ -1020,9 +1020,9 @@ impl<'a> View<'a> {
             );
         }
         // The project's words give way to its marks and actions: the path
-        // fades out first, then the name and count are cut at the slot's
-        // end, so the menu and buttons keep their whole size at the pane's
-        // edge however narrow the pane.
+        // fades out first, then the count and the name are cut at the
+        // slot's end, so the menu and buttons keep their whole size at the
+        // pane's edge however narrow the pane.
         let mut title = vec![
             widget::container(
                 widget::row::with_children(identity)

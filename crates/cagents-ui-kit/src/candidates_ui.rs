@@ -1518,7 +1518,7 @@ impl<'a> View<'a> {
             design::title("Candidates").wrapping(iced::widget::text::Wrapping::None),
         )
         .push(self.project_picker())
-        .push_flexible(filter, design::PRIMARY_CONTROL_SIZE)
+        .push_flexible(filter, crate::ui_controls::search_toggle::MIN_WIDTH)
         .push(
             crate::work_ui::layout_switch(Layout::Candidates, true).map(|action| match action {
                 crate::work_ui::Action::Layout(layout) => Action::Layout(layout),

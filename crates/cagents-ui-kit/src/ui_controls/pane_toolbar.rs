@@ -164,7 +164,8 @@ impl<Message> Widget<Message, Theme, Renderer> for PaneToolbar<'_, Message> {
                 .clone()
                 .filter(|index| self.flexible[*index].is_some())
                 .count();
-            let share = if flexible == 0 {
+            // Without a bound, a flexible control keeps its minimum.
+            let share = if flexible == 0 || !width.is_finite() {
                 0.0
             } else {
                 (width - natural).max(0.0) / flexible as f32
