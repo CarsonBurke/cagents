@@ -501,6 +501,88 @@ exit 1''')
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertTrue((dist / ARCHIVE).is_file())
 
+    def test_sharded_stage_only_builds_subsets_and_assembles_via_prebuilt(self):
+        staged = self.home / "staged"
+        ui_stage = staged / "ui"
+        core_stage = staged / "core"
+        # Leave SHERPA_ONNX_LIB_DIR unset to verify ui skips sherpa-onnx-libs
+        # and core forwards CAGENTS_SHERPA_ONNX_CACHE_DIR to sherpa-onnx-libs.
+        base_env = {k: v for k, v in self.package_env.items() if k != "SHERPA_ONNX_LIB_DIR"}
+        sherpa_cache = self.home / "sherpa-cache"
+        sherpa_script = (ROOT / "scripts/sherpa-onnx-libs").read_text()
+        release_ver = re.search(r"(?m)^RELEASE=(\S+)$", sherpa_script).group(1)
+        arm64_sha = re.search(r"Darwin/arm64\).*?SHA256=([0-9a-f]{64})", sherpa_script, re.S).group(1)
+        cached_lib = sherpa_cache / arm64_sha / f"sherpa-onnx-{release_ver}-osx-arm64-static-lib" / "lib"
+        cached_lib.mkdir(parents=True)
+        env = dict(base_env, FIXTURE_GHOSTTY_MINIMUM="13.0.0",
+                   FIXTURE_IMAGE=str(self.home / "sharded-image"),
+                   CAGENTS_SHERPA_ONNX_CACHE_DIR=str(sherpa_cache))
+
+        # ui shard must succeed without touching sherpa-onnx-libs (even with empty cache).
+        ui = subprocess.run(
+            [str(ROOT / "scripts/package-macos"), "--stage-only", str(ui_stage), "--subset", "ui"],
+            env=dict(env, CAGENTS_SHERPA_ONNX_CACHE_DIR=str(self.home / "missing-sherpa")),
+            text=True, capture_output=True, timeout=60,
+        )
+        self.assertEqual(ui.returncode, 0, ui.stdout + ui.stderr)
+        self.assertEqual(sorted(p.name for p in ui_stage.iterdir()), ["cagents-ui"])
+        self.assertFalse((self.home / "missing-sherpa").exists())
+
+        core = subprocess.run(
+            [str(ROOT / "scripts/package-macos"), "--stage-only", str(core_stage), "--subset", "core"],
+            env=env, text=True, capture_output=True, timeout=60,
+        )
+        self.assertEqual(core.returncode, 0, core.stdout + core.stderr)
+        self.assertEqual(sorted(p.name for p in core_stage.iterdir()),
+                         ["cagents", "cagents-dictate", "cagentsd"])
+
+        # Combine staged shards and assemble the full archive + DMG via --prebuilt.
+        merged = self.home / "merged-prebuilt"
+        merged.mkdir()
+        for src in (*ui_stage.iterdir(), *core_stage.iterdir()):
+            shutil.copy2(src, merged / src.name)
+        dist = self.home / "sharded-dist"
+        assemble = subprocess.run(
+            [str(ROOT / "scripts/package-macos"), "--prebuilt", str(merged),
+             "--dmg", "--no-smoke", "--output", str(dist)],
+            env=env, text=True, capture_output=True, timeout=60,
+        )
+        self.assertEqual(assemble.returncode, 0, assemble.stdout + assemble.stderr)
+        self.assertTrue((dist / ARCHIVE).is_file())
+        self.assertTrue((dist / IMAGE).is_file())
+
+        # Ghostty floor failure still fails the core shard cleanly.
+        bad_core = subprocess.run(
+            [str(ROOT / "scripts/package-macos"), "--stage-only", str(self.home / "bad-core"),
+             "--subset", "core"],
+            env=dict(env, FIXTURE_GHOSTTY_MINIMUM="14.1"),
+            text=True, capture_output=True, timeout=60,
+        )
+        self.assertNotEqual(bad_core.returncode, 0)
+        self.assertIn("libghostty-vt.a: requires macOS 14.1", bad_core.stderr)
+
+        # Reject invalid option combinations, symlinks, and existing regular files.
+        symlink = self.home / "stage-link"
+        symlink.symlink_to(merged)
+        regular_file = self.home / "stage-file"
+        regular_file.write_text("not a dir\n")
+        for bad_args in (
+            ["--stage-only", str(self.home / "x")],
+            ["--subset", "ui"],
+            ["--stage-only", str(self.home / "x"), "--subset", "bogus"],
+            ["--stage-only", str(self.home / "x"), "--subset", "ui", "--dmg"],
+            ["--stage-only", str(self.home / "x"), "--subset", "ui", "--prebuilt", str(merged)],
+            ["--stage-only", str(self.home / "x"), "--subset", "ui", "--output", str(dist)],
+            ["--stage-only", f"{symlink}/", "--subset", "ui"],
+            ["--stage-only", str(regular_file), "--subset", "ui"],
+        ):
+            with self.subTest(bad_args=bad_args):
+                bad = subprocess.run(
+                    [str(ROOT / "scripts/package-macos"), *bad_args],
+                    env=env, text=True, capture_output=True, timeout=60,
+                )
+                self.assertNotEqual(bad.returncode, 0)
+
     def test_first_launch_runs_the_local_installer_before_executing_the_ui(self):
         self.simulate_install()
         (self.prefix / ".previous").unlink()
