@@ -3087,6 +3087,18 @@ pub(super) fn process_request(
     }
 }
 
+/// A session listing that says how many sessions of automations that answer
+/// permission prompts it left out; see
+/// [`crate::terminal_ipc::named::SessionListing`].
+pub(in crate::host) fn session_listing(
+    host: &SharedHost,
+    authority: &Authority,
+    listed: crate::agent_execution::directory::Listed,
+    answerers: bool,
+) -> Result<crate::agent_execution::directory::ListingWithAnswerers, String> {
+    directory::listing_with_answerers(host, authority, listed, answerers)
+}
+
 pub(super) fn process(
     host: &SharedHost,
     authority: Authority,

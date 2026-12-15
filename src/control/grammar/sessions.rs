@@ -3,8 +3,9 @@ use super::{FIELDS_HELP, PathBuf};
 #[derive(Debug, clap::Args)]
 pub struct SessionsArgs {
     /// List sessions in every open project, including those of automations
-    /// that answer permission prompts.
-    #[arg(long, conflicts_with_all = ["project", "channel"])]
+    /// that answer permission prompts, which other listings leave out. With
+    /// --channel, list that channel's including them.
+    #[arg(long, conflicts_with = "project")]
     pub all: bool,
     /// List sessions in the open project with this name, or containing
     /// this path.

@@ -101,20 +101,68 @@ pub(super) fn sessions_with_placement(
 ) -> Result<crate::agent_execution::directory::SessionsWithPlacement, String> {
     // Only `ls --all` asks for every project by name; a narrower request the
     // daemon widened still leaves prompt answerers out.
-    let everything = scope == Scope::All;
+    let answerers = scope == Scope::All;
+    sessions_with_answerers(host, authority, scope, answerers).map(|(listing, _)| listing)
+}
+
+/// The sessions in `scope` with their placement, leaving out those of
+/// automations that answer permission prompts unless `answerers`; and how
+/// many it left out.
+fn sessions_with_answerers(
+    host: &SharedHost,
+    authority: &Authority,
+    scope: Scope,
+    answerers: bool,
+) -> Result<
+    (
+        crate::agent_execution::directory::SessionsWithPlacement,
+        u32,
+    ),
+    String,
+> {
     let mut listing = list(host, authority, Wanted::Scope(scope), false, true)?;
-    if !everything {
-        leave_out_prompt_answerers(host, &mut listing.sessions)?;
-    }
+    let left_out = if answerers {
+        0
+    } else {
+        leave_out_prompt_answerers(host, &mut listing.sessions)?
+    };
     let mut placement = std::mem::take(&mut listing.placement);
     placement.retain(|session, _| {
         listing
             .members()
             .any(|member| member.session.id == *session)
     });
-    Ok(crate::agent_execution::directory::SessionsWithPlacement {
-        context: listing_context(listing),
-        placement,
+    Ok((
+        crate::agent_execution::directory::SessionsWithPlacement {
+            context: listing_context(listing),
+            placement,
+        },
+        left_out,
+    ))
+}
+
+/// A session listing that says how many sessions of automations that answer
+/// permission prompts it left out, and lists them too with `answerers`.
+pub(super) fn listing_with_answerers(
+    host: &SharedHost,
+    authority: &Authority,
+    listed: crate::agent_execution::directory::Listed,
+    answerers: bool,
+) -> Result<crate::agent_execution::directory::ListingWithAnswerers, String> {
+    use crate::agent_execution::directory::{Listed, Listing, ListingWithAnswerers};
+    let (listing, answerers_left_out) = match listed {
+        Listed::Scope(scope) => {
+            let (listing, left_out) = sessions_with_answerers(host, authority, scope, answerers)?;
+            (Listing::Sessions(listing), left_out)
+        }
+        Listed::Channel(channel) => {
+            let (members, left_out) = channel_with_answerers(host, authority, channel, answerers)?;
+            (Listing::Members(members), left_out)
+        }
+    };
+    Ok(ListingWithAnswerers {
+        listing,
+        answerers_left_out,
     })
 }
 
@@ -151,11 +199,26 @@ pub(super) fn channel(
     authority: &Authority,
     channel: Option<ChannelId>,
 ) -> Result<Members, String> {
+    channel_with_answerers(host, authority, channel, false).map(|(members, _)| members)
+}
+
+/// [`channel`], leaving out the sessions of automations that answer
+/// permission prompts unless `answerers`; and how many it left out.
+fn channel_with_answerers(
+    host: &SharedHost,
+    authority: &Authority,
+    channel: Option<ChannelId>,
+    answerers: bool,
+) -> Result<(Members, u32), String> {
     let mut listing = list(host, authority, Wanted::Channel(channel), true, true)?;
     let Wanted::Channel(Some(channel)) = listing.served else {
         unreachable!("a channel read serves one channel");
     };
-    leave_out_prompt_answerers(host, &mut listing.sessions)?;
+    let left_out = if answerers {
+        0
+    } else {
+        leave_out_prompt_answerers(host, &mut listing.sessions)?
+    };
     // How recently each session worked is what a reader picking up a
     // channel's work needs first; it costs a file lookup per session, so only
     // the small channel listing pays for it.
@@ -169,27 +232,35 @@ pub(super) fn channel(
     listing
         .sessions
         .sort_by_key(|member| std::cmp::Reverse(member.active_at));
-    Ok(Members {
-        channel,
-        caller: listing.caller,
-        sessions: listing.sessions,
-    })
+    Ok((
+        Members {
+            channel,
+            caller: listing.caller,
+            sessions: listing.sessions,
+        },
+        left_out,
+    ))
 }
 
 /// Drops other sessions run by an automation that answers permission
 /// prompts. Each quotes the requests of the sessions it answers for, so a
-/// listing of the person's work shows them only when asked for everything.
-fn leave_out_prompt_answerers(host: &SharedHost, sessions: &mut Vec<Member>) -> Result<(), String> {
+/// listing of the person's work shows them only when asked to. Returns how
+/// many it dropped.
+fn leave_out_prompt_answerers(
+    host: &SharedHost,
+    sessions: &mut Vec<Member>,
+) -> Result<u32, String> {
     let answering = registry(host)?
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .prompt_answering_automations()?;
+    let listed = sessions.len();
     sessions.retain(|member| {
         !member.session.delegation.as_ref().is_some_and(|delegation| {
             matches!(delegation.owner, Owner::Automation(id) if answering.contains(&id))
         })
     });
-    Ok(())
+    Ok(u32::try_from(listed - sessions.len()).unwrap_or(u32::MAX))
 }
 
 #[cfg(test)]

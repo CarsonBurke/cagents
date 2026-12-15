@@ -4,8 +4,8 @@ use super::*;
 use cagents::agent_execution::{
     Authority, Operation, Reply,
     directory::{
-        Entry, Member, Members, Owner, PanePlacement, Relation, Scope, SessionAccount, Sessions,
-        Surface, UsageLimit,
+        Entry, Listed as Selection, Listing as DaemonListing, Member, Members, Owner,
+        PanePlacement, Relation, Scope, SessionAccount, Sessions, Surface, UsageLimit,
     },
 };
 use cagents::control::grammar::sessions::*;
@@ -162,7 +162,7 @@ pub(super) fn list(arguments: SessionsArgs) -> Result<CommandOutput, AppError> {
                     AppError::new("target", format!("{channel} is not a channel UUID"))
                 })?)
             };
-        return members(channel, limit, &arguments.fields.fields);
+        return members(channel, arguments.all, limit, &arguments.fields.fields);
     }
     let containing = !arguments.all && arguments.project.is_none();
     let (scope, again) = if arguments.all {
@@ -177,14 +177,13 @@ pub(super) fn list(arguments: SessionsArgs) -> Result<CommandOutput, AppError> {
         (Scope::Containing(current_directory()?), "ls".to_owned())
     };
     let selected = &arguments.fields.fields;
-    // The daemon leaves sessions only `--all` shows out of this read.
-    let listing = request(
-        Operation::SessionsWithPlacement(scope),
-        |reply| match reply {
-            Reply::SessionsWithPlacement(listing) => Some(listing),
-            _ => None,
-        },
-    )?;
+    // The daemon leaves sessions only `--all` shows out of this read, and
+    // says how many.
+    let (DaemonListing::Sessions(listing), answerers_left_out) =
+        read_listing(Selection::Scope(scope), arguments.all)?
+    else {
+        return Err(unexpected_reply());
+    };
     let directory = listing.context.into_sessions();
     // Selected fields report no pane placement.
     let placement = if selected.is_empty() {
@@ -208,6 +207,7 @@ pub(super) fn list(arguments: SessionsArgs) -> Result<CommandOutput, AppError> {
                     program: &program,
                     again: &format!("{program} {again}"),
                     widened,
+                    answerers_left_out,
                 },
                 Bounds::new(limit),
                 now,
@@ -230,6 +230,9 @@ pub(super) fn list(arguments: SessionsArgs) -> Result<CommandOutput, AppError> {
             annotate_placement(&mut data, &placement);
             if limit.is_some() {
                 data["omitted"] = json!(omitted.len());
+            }
+            if answerers_left_out > 0 {
+                data["answerers_left_out"] = json!(answerers_left_out);
             }
             data
         },
@@ -258,10 +261,27 @@ fn annotate_placement(data: &mut Value, placement: &BTreeMap<TerminalId, PanePla
 /// How a listing's hints name commands: `program` is this CLI, and `again`
 /// the command that lists the same sessions. `widened` says the caller is
 /// outside every open project, so the daemon listed all of them.
+/// `answerers_left_out` counts the sessions of automations that answer
+/// permission prompts that only `--all` lists.
 struct Listing<'a> {
     program: &'a str,
     again: &'a str,
     widened: bool,
+    answerers_left_out: u32,
+}
+
+/// What a listing that left out `count` sessions of automations that answer
+/// permission prompts says of them; `None` when it left out none.
+fn answerers_left_out(count: u32) -> Option<String> {
+    match count {
+        0 => None,
+        1 => {
+            Some("1 session of an automation that answers permission prompts, left out here".into())
+        }
+        _ => Some(format!(
+            "{count} sessions of automations that answer permission prompts, left out here"
+        )),
+    }
 }
 
 /// The sessions in scope that `bounds` has room for, those that need
@@ -294,6 +314,17 @@ fn sessions_human(
         now,
     );
     let human = listed.text;
+    // What `--all` adds: every project, past a project's own listing, and
+    // the sessions of automations that answer permission prompts.
+    let answerers = answerers_left_out(listing.answerers_left_out);
+    let everything = match (&directory.scope, answerers) {
+        (Scope::Project(_), Some(answerers)) => {
+            Some(format!("lists every project, and {answerers}"))
+        }
+        (Scope::Project(_), None) => Some("lists every project".to_owned()),
+        (_, Some(answerers)) => Some(format!("also lists {answerers}")),
+        (_, None) => None,
+    };
     let mut steps = Vec::new();
     if !omitted.is_empty() {
         steps.push((format!("{} --limit 0", listing.again), "lists them all"));
@@ -323,8 +354,8 @@ fn sessions_human(
             "moves a specific pane when several show a session",
         ));
     }
-    if matches!(directory.scope, Scope::Project(_)) {
-        steps.push((format!("{program} ls --all"), "lists every project"));
+    if let Some(everything) = &everything {
+        steps.push((format!("{program} ls --all"), everything.as_str()));
     }
     if listed.accounts_left_out {
         steps.push((
@@ -786,13 +817,15 @@ pub(super) fn allowance(
 /// Everyone in a channel, with how recently each worked and how it ended.
 fn members(
     channel: Option<ChannelId>,
+    answerers: bool,
     limit: Option<usize>,
     selected: &[String],
 ) -> Result<CommandOutput, AppError> {
-    let members = request(Operation::Members(channel), |reply| match reply {
-        Reply::Members(members) => Some(members),
-        _ => None,
-    })?;
+    let (DaemonListing::Members(members), answerers_left_out) =
+        read_listing(Selection::Channel(channel), answerers)?
+    else {
+        return Err(unexpected_reply());
+    };
     let now = now_ms();
     let again = match channel {
         Some(channel) => format!("ls --channel {channel}"),
@@ -806,6 +839,7 @@ fn members(
             let program = super::format::program();
             members_human(
                 members,
+                answerers_left_out,
                 &program,
                 &format!("{program} {again}"),
                 Bounds::new(limit),
@@ -833,15 +867,21 @@ fn members(
             if limit.is_some() {
                 data["omitted"] = json!(omitted.len());
             }
+            if answerers_left_out > 0 {
+                data["answerers_left_out"] = json!(answerers_left_out);
+            }
             data
         },
     ))
 }
 
 /// A channel's members that `bounds` has room for, those that need
-/// attention first, and what it left out. `again` lists the same channel.
+/// attention first, and what it left out, including the `answerers_left_out`
+/// sessions of automations that answer permission prompts that only `--all`
+/// lists. `again` lists the same channel.
 fn members_human(
     members: &Members,
+    answerers_left_out: u32,
     program: &str,
     again: &str,
     bounds: Bounds,
@@ -852,8 +892,18 @@ fn members_human(
         caller,
         sessions,
     } = members;
+    let answerers = self::answerers_left_out(answerers_left_out)
+        .map(|answerers| format!("also lists {answerers}"));
     if caller.is_none() && sessions.is_empty() {
-        return format!("No sessions in channel {channel}");
+        let none = format!("No sessions in channel {channel}");
+        return match &answerers {
+            Some(answerers) => with_hint(
+                none,
+                &[(format!("{again} --all"), answerers.as_str())],
+                bounds.width,
+            ),
+            None => none,
+        };
     }
     let whose = if caller.is_some() {
         "your channel"
@@ -882,6 +932,9 @@ fn members_human(
         .any(|member| member.session.provider.is_some())
     {
         steps.push((format!("{program} transcript SESSION"), "reads one"));
+    }
+    if let Some(answerers) = &answerers {
+        steps.push((format!("{again} --all"), answerers.as_str()));
     }
     if listed.accounts_left_out {
         steps.push((
@@ -1517,15 +1570,41 @@ pub(super) fn read_with(client: &mut ControlClient, scope: Scope) -> Result<Sess
     }
 }
 
-fn request<T>(
-    operation: Operation,
-    expected: impl FnOnce(Reply) -> Option<T>,
-) -> Result<T, AppError> {
+/// The sessions `listed` names, listing those of automations that answer
+/// permission prompts only with `answerers`, and how many it left out. A
+/// daemon from before that count leaves them out of a channel's members, and
+/// out of every scope but all projects, without saying how many.
+fn read_listing(listed: Selection, answerers: bool) -> Result<(DaemonListing, u32), AppError> {
     let mut client = control_daemon_client()?;
-    let reply = client
+    if let Some(reply) = client
+        .session_listing(Authority::from_environment(), listed.clone(), answerers)
+        .map_err(protocol_error)?
+    {
+        return Ok((reply.listing, reply.answerers_left_out));
+    }
+    let operation = match listed {
+        Selection::Scope(scope) => Operation::SessionsWithPlacement(scope),
+        Selection::Channel(_) if answerers => {
+            return Err(AppError::new(
+                "sessions",
+                "Update the daemon to list a channel's sessions of automations that answer permission prompts",
+            ));
+        }
+        Selection::Channel(channel) => Operation::Members(channel),
+    };
+    let listing = match client
         .agent(Authority::from_environment(), operation)
-        .map_err(protocol_error)?;
-    expected(reply).ok_or_else(|| AppError::new("sessions", "Unexpected reply from the daemon"))
+        .map_err(protocol_error)?
+    {
+        Reply::SessionsWithPlacement(listing) => DaemonListing::Sessions(listing),
+        Reply::Members(members) => DaemonListing::Members(members),
+        _ => return Err(unexpected_reply()),
+    };
+    Ok((listing, 0))
+}
+
+fn unexpected_reply() -> AppError {
+    AppError::new("sessions", "Unexpected reply from the daemon")
 }
 
 #[cfg(test)]
@@ -1574,6 +1653,7 @@ pub(super) mod tests {
             program,
             again: &format!("{program} ls"),
             widened: false,
+            answerers_left_out: 0,
         };
         sessions_human(directory, placement, &listing, WIDE, now)
     }
@@ -1733,6 +1813,7 @@ pub(super) mod tests {
             program: "cagents",
             again: "cagents ls",
             widened: true,
+            answerers_left_out: 0,
         };
         let human = sessions_human(&directory, &BTreeMap::new(), &listing, bounds, now);
         let (lines, bytes) = size(&human);
@@ -1838,6 +1919,7 @@ pub(super) mod tests {
             program: "cagents",
             again: "cagents ls",
             widened: true,
+            answerers_left_out: 0,
         };
         let human = sessions_human(&directory, &BTreeMap::new(), &listing, bounds, now);
         assert!(
@@ -1928,7 +2010,7 @@ pub(super) mod tests {
             caller: None,
             sessions: directory.sessions,
         };
-        let human = members_human(&members, "cagents", "cagents ls --channel", bounds, now);
+        let human = members_human(&members, 0, "cagents", "cagents ls --channel", bounds, now);
         let (lines, bytes) = size(&human);
         assert!(
             lines <= 30 && bytes <= 3_200,
@@ -2636,6 +2718,7 @@ pub(super) mod tests {
         };
         let human = members_human(
             &members,
+            0,
             "cagents",
             "cagents ls --channel",
             WIDE,
@@ -2661,16 +2744,62 @@ pub(super) mod tests {
         me.session.relation = Relation::Myself;
         members.caller = Some(me);
         assert!(
-            members_human(&members, "cagents", "cagents ls --channel", WIDE, 0)
+            members_human(&members, 0, "cagents", "cagents ls --channel", WIDE, 0)
                 .contains(&format!("; your channel {channel})\n"))
         );
 
         members.caller = None;
         members.sessions.clear();
         assert_eq!(
-            members_human(&members, "cagents", "cagents ls --channel", WIDE, 0),
+            members_human(&members, 0, "cagents", "cagents ls --channel", WIDE, 0),
             format!("No sessions in channel {channel}")
         );
+    }
+
+    /// A listing that left out sessions of automations that answer permission
+    /// prompts says how many, and that `--all` lists them.
+    #[test]
+    fn a_listing_says_how_many_prompt_answering_sessions_it_left_out() {
+        let channel: ChannelId = "00000000-0000-4000-8000-0000000000c1".parse().unwrap();
+        let members = Members {
+            channel,
+            caller: None,
+            sessions: Vec::new(),
+        };
+        assert_eq!(
+            members_human(&members, 2, "cagents", "cagents ls --channel", WIDE, 0),
+            format!(
+                "No sessions in channel {channel}\n\
+                 hint: `cagents ls --channel --all` also lists 2 sessions of automations that \
+                 answer permission prompts, left out here"
+            )
+        );
+        let human = |scope, left_out| {
+            let directory = Sessions {
+                caller: None,
+                scope,
+                sessions: vec![live(entry())],
+            };
+            let listing = Listing {
+                program: "cagents",
+                again: "cagents ls",
+                widened: false,
+                answerers_left_out: left_out,
+            };
+            let human = sessions_human(&directory, &BTreeMap::new(), &listing, WIDE, 0);
+            human[human.find("hint:").unwrap()..].to_owned()
+        };
+        assert_eq!(
+            human(Scope::Containing("/fixture".into()), 1),
+            "hint: `cagents transcript SESSION` reads one; `cagents send SESSION MESSAGE` \
+             messages one; `cagents ls --all` also lists 1 session of an automation that \
+             answers permission prompts, left out here"
+        );
+        assert!(human(Scope::Project("/fixture".into()), 3).contains(
+            "`cagents ls --all` lists every project, and 3 sessions of automations that \
+                 answer permission prompts, left out here"
+        ));
+        assert!(!human(Scope::Containing("/fixture".into()), 0).contains("--all"));
     }
 
     #[test]

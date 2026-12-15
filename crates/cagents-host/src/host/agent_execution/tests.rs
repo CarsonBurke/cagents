@@ -6584,6 +6584,58 @@ fn a_prompt_answering_automations_sessions_list_only_when_everything_is_asked_fo
     let everything = listed(Scope::All);
     assert!(everything.contains(&ordinary));
     assert!(everything.contains(&answering));
+    // The named listing says how many it left out, and lists them on request.
+    use crate::agent_execution::directory::{Listed, Listing};
+    let named = |listed, answerers| {
+        let reply =
+            super::session_listing(&host, &Authority::default(), listed, answerers).unwrap();
+        let sessions = match reply.listing {
+            Listing::Sessions(listing) => listing.context.sessions.sessions,
+            Listing::Members(members) => members.sessions,
+        };
+        (
+            sessions
+                .iter()
+                .map(|member| member.session.id)
+                .collect::<Vec<_>>(),
+            reply.answerers_left_out,
+        )
+    };
+    let (sessions, left_out) = named(Listed::Scope(Scope::Project(project.clone())), false);
+    assert!(sessions.contains(&ordinary) && !sessions.contains(&answering));
+    assert_eq!(left_out, 1);
+    let (sessions, left_out) = named(Listed::Scope(Scope::Project(project.clone())), true);
+    assert!(sessions.contains(&ordinary) && sessions.contains(&answering));
+    assert_eq!(left_out, 0);
+    let channel = registry(&host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .agent(accepted.agent.id)
+        .unwrap()
+        .channel()
+        .expect("an automation's agent runs in its channel");
+    let Reply::Members(members) = process(
+        &host,
+        Authority::default(),
+        Operation::Members(Some(channel)),
+    )
+    .unwrap() else {
+        panic!("members reply");
+    };
+    assert!(
+        !members
+            .sessions
+            .iter()
+            .any(|member| member.session.id == answering),
+        "a channel listing leaves it out"
+    );
+    let (sessions, left_out) = named(Listed::Channel(Some(channel)), false);
+    assert!(!sessions.contains(&answering));
+    assert_eq!(left_out, 1);
+    let (sessions, left_out) = named(Listed::Channel(Some(channel)), true);
+    assert!(sessions.contains(&answering));
+    assert_eq!(left_out, 0);
     close(&host, &Authority::default(), user.agent.id).unwrap();
 }
 

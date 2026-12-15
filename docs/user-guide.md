@@ -951,6 +951,10 @@ cagents automation decisions --session SESSION_ID
 cagents automation decisions --automation AUTOMATION_ID --limit 50
 ```
 
+Their sessions quote the prompts they answer, so `cagents ls` and
+`cagents ls --channel` leave them out and say how many; add `--all` to list
+them.
+
 ### Built-in automations
 
 cagents ships ready-made automations you can add and adjust. Each starts off;

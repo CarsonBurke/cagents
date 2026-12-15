@@ -272,6 +272,23 @@ impl Operation for AgentSchedule {
     type Reply = crate::agent_execution::schedule::Outcome;
 }
 
+/// A session listing, as `ls` or `ls --channel` reads it, that says how many
+/// sessions of automations that answer permission prompts it left out, and
+/// lists them too when `answerers` asks. The baseline `SessionsWithPlacement`
+/// and `Members` reads leave them out silently, except a `SessionsWithPlacement`
+/// read of every project, which lists them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionListing {
+    pub authority: crate::agent_execution::Authority,
+    pub listed: crate::agent_execution::directory::Listed,
+    pub answerers: bool,
+}
+
+impl Operation for SessionListing {
+    const CAPABILITY: Capability = Capability::SessionListing;
+    type Reply = crate::agent_execution::directory::ListingWithAnswerers;
+}
+
 /// Carries a linked computer's sessions' mail: see
 /// [`crate::device_trust::Relay`].
 impl Operation for crate::device_trust::Relay {
@@ -1470,6 +1487,70 @@ mod tests {
                 truncated: false,
             },
         );
+    }
+
+    #[test]
+    fn session_listing_frames_match_the_recording() {
+        use crate::agent_execution::{
+            Authority,
+            directory::{Listed, Listing, ListingWithAnswerers, Members},
+        };
+        // Recorded with CAGENTS_RECORD_WIRE_FORMAT=1; the payload never
+        // changes shape afterwards.
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/wire-formats/capabilities/agent.session_listing.v1.json");
+        let proof = HostSessionProof {
+            host_session_id: "session".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        };
+        let feature = SessionListing::CAPABILITY;
+        let channel = crate::model::ChannelId::from_uuid(uuid::Uuid::from_u128(1));
+        let request = NamedEnvelope::new(
+            305,
+            41,
+            proof.clone(),
+            feature,
+            SessionListing {
+                authority: Authority::default(),
+                listed: Listed::Channel(Some(channel)),
+                answerers: true,
+            },
+        )
+        .unwrap();
+        let listing = ListingWithAnswerers {
+            listing: Listing::Members(Members {
+                channel,
+                caller: None,
+                sessions: Vec::new(),
+            }),
+            answerers_left_out: 2,
+        };
+        let response = NamedEnvelope::new(305, 41, proof, feature, listing.clone()).unwrap();
+        assert_eq!(
+            response.decode_payload::<ListingWithAnswerers>().unwrap(),
+            listing
+        );
+        let mut frames = serde_json::Map::new();
+        frames.insert("feature".into(), feature.name().into());
+        for (name, envelope) in [("request", request), ("response", response)] {
+            let mut bytes = Vec::new();
+            write_frame(&mut bytes, &envelope.wire()).unwrap();
+            let mut hex = String::new();
+            for byte in bytes {
+                write!(hex, "{byte:02x}").unwrap();
+            }
+            frames.insert(name.into(), hex.into());
+        }
+        let current = serde_json::Value::Object(frames);
+        if std::env::var_os("CAGENTS_RECORD_WIRE_FORMAT").is_some() {
+            let text = serde_json::to_string_pretty(&current).unwrap() + "\n";
+            std::fs::write(&path, &text).unwrap();
+            return;
+        }
+        let recorded: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(current, recorded);
     }
 
     #[test]

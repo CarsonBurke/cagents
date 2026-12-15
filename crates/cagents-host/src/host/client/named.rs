@@ -10,8 +10,8 @@ use crate::terminal_ipc::named::{
     ChatPendingRequests, ChatPendingRequestsReply, MobileSessions, NamedEnvelope, Operation,
     PendingRequestLine, PhoneWatching, PhoneWatchingReply, PrepareTerminalTranscript,
     RecoverTerminal, ReopenObservedProject, ReopenObservedProjectReply, ResolveExistingChat,
-    RoutingUsage, TerminalHookActivity, UpdateInterruptionImpact, WorkspaceSequence,
-    WorkspaceSequenceReply,
+    RoutingUsage, SessionListing, TerminalHookActivity, UpdateInterruptionImpact,
+    WorkspaceSequence, WorkspaceSequenceReply,
 };
 
 /// One exact reservation may ask this connection’s daemon to choose its path.
@@ -327,6 +327,34 @@ fn dispatch(
             let related =
                 super::super::chat_activity::automations(host, &request.authority, request.chat)?;
             reply::<ChatAutomations>(frame, proof, related, Vec::new())
+        }
+        Some(SessionListing::CAPABILITY) => {
+            use crate::agent_execution::{Operation, directory::Listed};
+            let SessionListing {
+                authority,
+                listed,
+                answerers,
+            } = payload::<SessionListing>(frame)?;
+            let gate = control_gate(host);
+            let _shared = gate.shared();
+            // Admitted as the baseline read of the same sessions is.
+            let operation = match &listed {
+                Listed::Scope(scope) => Operation::SessionsWithPlacement(scope.clone()),
+                Listed::Channel(channel) => Operation::Members(*channel),
+            };
+            admit_shared_request(
+                host,
+                client_id,
+                &ClientRequest::Agent {
+                    authority: authority.clone(),
+                    operation,
+                },
+            )?;
+            let listing =
+                super::super::agent_execution::session_listing(host, &authority, listed, answerers)
+                    // Refused as the baseline read's sentence is.
+                    .map_err(|error| super::agent_acceptance_refusal(error.into()))?;
+            reply::<SessionListing>(frame, proof, listing, Vec::new())
         }
         Some(CandidateRevision::CAPABILITY) => {
             payload::<CandidateRevision>(frame)?;
