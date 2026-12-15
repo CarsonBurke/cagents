@@ -8396,12 +8396,14 @@ fn workspace_switcher_steps_from_where_the_wheel_left_the_list() {
     assert!(app.workspace_switcher_shows_row(2));
     // Row 2 is in view where the wheel left the list, so it stays put.
     assert_eq!(app.chrome_ui.workspace_switcher_scroll.current(), 40.0);
-    // A scroll reported for an earlier hold moves nothing.
+    // A scroll reported for an earlier hold builds no other rows.
+    let built = app.chrome_ui.workspace_switcher_scroll.offset();
     drop(app.update(Message::WorkspaceSwitcherScrolled {
         since: since - Duration::from_secs(1),
-        offset: 0.0,
+        offset: 400.0,
         viewport: 300.0,
     }));
+    assert_eq!(app.chrome_ui.workspace_switcher_scroll.offset(), built);
     assert_eq!(app.chrome_ui.workspace_switcher_scroll.current(), 40.0);
 }
 
