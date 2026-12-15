@@ -517,11 +517,16 @@ impl DiffSyntax {
     /// Whether context row `(old_line, new_line)` is guaranteed to have
     /// identical syntax spans on both sides (so measurement need not repeat it).
     fn context_sides_share_syntax(&self, old_line: Option<u32>, new_line: Option<u32>) -> bool {
-        let (Some(old_line), Some(new_line)) = (old_line, new_line) else {
+        let (Some(old_idx), Some(new_idx)) = (
+            old_line
+                .and_then(|line| line.checked_sub(1))
+                .map(|line| line as usize),
+            new_line
+                .and_then(|line| line.checked_sub(1))
+                .map(|line| line as usize),
+        ) else {
             return false;
         };
-        let old_idx = old_line.saturating_sub(1) as usize;
-        let new_idx = new_line.saturating_sub(1) as usize;
         match &self.new {
             DiffSyntaxNew::SameAsOld => old_idx == new_idx,
             DiffSyntaxNew::Patched {
@@ -1044,17 +1049,48 @@ pub(crate) fn baseline_highlight_build_count() -> usize {
     THREAD_BASELINE_HIGHLIGHT_BUILDS.with(std::cell::Cell::get)
 }
 
+impl Drop for CachedBaseline {
+    fn drop(&mut self) {
+        // The last strong `Arc<CachedBaseline>` has already dropped its count
+        // to zero. Prune the dead cache entry immediately so its `Weak<str>`
+        // does not keep `before`'s inline `ArcInner<str>` bytes allocated until
+        // an unrelated lookup. No `Arc<CachedBaseline>` is ever dropped while
+        // `BASELINE_SYNTAX_CACHE` is locked, so this cannot deadlock.
+        let mut cache = BASELINE_SYNTAX_CACHE
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        prune_baseline_cache(&mut cache);
+    }
+}
+
+fn prune_baseline_cache(cache: &mut Vec<BaselineCacheEntry>) {
+    cache.retain_mut(|entry| {
+        if entry.baseline.strong_count() == 0 {
+            return false;
+        }
+        if entry
+            .text
+            .as_ref()
+            .is_some_and(|text| text.strong_count() == 0)
+        {
+            entry.text = None;
+        }
+        true
+    });
+}
+
 fn lookup_cached_baseline(
     before_arc: Option<&Arc<str>>,
     before: &str,
     token: &str,
     theme: crate::settings::SyntaxTheme,
 ) -> (Option<Arc<CachedBaseline>>, Option<blake3::Hash>) {
+    let mut found = None;
     {
         let mut cache = BASELINE_SYNTAX_CACHE
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        cache.retain(|entry| entry.baseline.strong_count() > 0);
+        prune_baseline_cache(&mut cache);
         if let Some(before_arc) = before_arc {
             for entry in &*cache {
                 if entry.token == token
@@ -1066,33 +1102,42 @@ fn lookup_cached_baseline(
                         .is_some_and(|alive| Arc::ptr_eq(&alive, before_arc))
                     && let Some(baseline) = entry.baseline.upgrade()
                 {
-                    return (Some(baseline), None);
+                    found = Some(baseline);
+                    break;
                 }
             }
         }
-        if cache.is_empty() {
+        if found.is_none() && cache.is_empty() {
             return (None, None);
         }
     }
+    if let Some(baseline) = found {
+        return (Some(baseline), None);
+    }
     let hash = blake3::hash(before.as_bytes());
-    let mut cache = BASELINE_SYNTAX_CACHE
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
-    cache.retain(|entry| entry.baseline.strong_count() > 0);
-    for entry in &mut *cache {
-        if entry.len == before.len()
-            && entry.hash == hash
-            && entry.token == token
-            && entry.theme == theme
-            && let Some(baseline) = entry.baseline.upgrade()
-        {
-            if let Some(before_arc) = before_arc {
-                entry.text = Some(Arc::downgrade(before_arc));
+    {
+        let mut cache = BASELINE_SYNTAX_CACHE
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        prune_baseline_cache(&mut cache);
+        for entry in &mut *cache {
+            if entry.len == before.len()
+                && entry.hash == hash
+                && entry.token == token
+                && entry.theme == theme
+                && let Some(baseline) = entry.baseline.upgrade()
+            {
+                if let Some(before_arc) = before_arc
+                    && entry.text.is_none()
+                {
+                    entry.text = Some(Arc::downgrade(before_arc));
+                }
+                found = Some(baseline);
+                break;
             }
-            return (Some(baseline), Some(hash));
         }
     }
-    (None, Some(hash))
+    (found, Some(hash))
 }
 
 fn store_cached_baseline(
@@ -1107,7 +1152,7 @@ fn store_cached_baseline(
     let mut cache = BASELINE_SYNTAX_CACHE
         .lock()
         .unwrap_or_else(|error| error.into_inner());
-    cache.retain(|entry| entry.baseline.strong_count() > 0);
+    prune_baseline_cache(&mut cache);
     if cache.len() >= 64 {
         cache.remove(0);
     }
@@ -1590,7 +1635,7 @@ impl WorkerShaper {
         if !cell.is_finite() || cell <= 0.0 {
             return MonospaceMetric::Proportional;
         }
-        if !run.glyphs.iter().all(|glyph| (glyph.w - cell).abs() < 1e-3) {
+        if !run.glyphs.iter().all(|glyph| (glyph.w - cell).abs() < 1e-4) {
             return MonospaceMetric::Proportional;
         }
         if (run.line_w - ASCII_COUNT as f32 * cell).abs() > 0.01 {
@@ -1664,8 +1709,8 @@ impl<'a> ShapeKey<'a> {
         let mut cursor = 0;
         for span in syntax {
             let range = span.range();
-            let start = range.start.min(text.len());
-            let end = range.end.min(text.len());
+            let start = range.start.min(text.len()).max(cursor);
+            let end = range.end.min(text.len()).max(start);
             if cursor < start {
                 append(cursor..start, font);
             }
@@ -1800,8 +1845,8 @@ impl<'a> LineMeasurer<'a> {
         let mut cursor = 0usize;
         for span in syntax {
             let range = span.range();
-            let start = range.start.min(text.len());
-            let end = range.end.min(text.len());
+            let start = range.start.min(text.len()).max(cursor);
+            let end = range.end.min(text.len()).max(start);
             if cursor < start {
                 total += (start - cursor) as f32 * base_cell;
             }
@@ -1820,8 +1865,8 @@ impl<'a> LineMeasurer<'a> {
                     None => base_cell,
                 };
                 total += (end - start) as f32 * cell;
-                cursor = end;
             }
+            cursor = end;
         }
         if cursor < text.len() {
             total += (text.len() - cursor) as f32 * base_cell;
@@ -5425,6 +5470,200 @@ mod tests {
             })
             .collect();
         assert_eq!(additions, expected);
+    }
+
+    #[test]
+    fn baseline_cache_releases_weak_text_on_drop_and_clears_dead_text_refs() {
+        let content =
+            "pub fn baseline_weak_release_regression_unique_marker() -> usize {\n    42\n}\n";
+        let hash = blake3::hash(content.as_bytes());
+        let path = Path::new("weak_release.rs");
+        let cancellation = CancellationToken::new();
+
+        // 1. Dropping the last DiffModel immediately prunes the cache entry so
+        // `before`'s Weak<str> is released and does not retain ArcInner<str>.
+        let before_1: Arc<str> = Arc::from(content);
+        let model_1 = build_document_diff(
+            Arc::clone(&before_1),
+            "pub fn baseline_weak_release_regression_unique_marker() -> usize {\n    43\n}\n",
+            path,
+            AUTO,
+            MONO,
+            &cancellation,
+        )
+        .unwrap();
+        assert_eq!(
+            Arc::weak_count(&before_1),
+            1,
+            "live cached baseline tracks before_1 via a single Weak<str>"
+        );
+        drop(model_1);
+        assert_eq!(
+            Arc::weak_count(&before_1),
+            0,
+            "dropping the last DiffModel must immediately release the cached Weak<str>"
+        );
+
+        // 2. If a baseline stays alive via DiffSyntax while its original `Arc<str>`
+        // drops, a lookup clears the dead Weak<str> instead of pinning dead bytes,
+        // and subsequent hits do not overwrite a live Weak<str> with a transient one.
+        let before_a: Arc<str> = Arc::from(content);
+        let model_a = build_document_diff(
+            Arc::clone(&before_a),
+            "pub fn baseline_weak_release_regression_unique_marker() -> usize {\n    44\n}\n",
+            path,
+            AUTO,
+            MONO,
+            &cancellation,
+        )
+        .unwrap();
+        let kept_syntax = model_a.syntax.clone();
+        drop(model_a);
+        drop(before_a);
+
+        // Lookup without an Arc<str> still reuses the baseline and clears the dead weak ref.
+        let token = syntax_token(path);
+        let (reused, _) = lookup_cached_baseline(None, content, &token, AUTO);
+        assert!(Arc::ptr_eq(
+            kept_syntax.old.as_ref().unwrap(),
+            reused.as_ref().unwrap(),
+        ));
+        drop(reused);
+        {
+            let cache = BASELINE_SYNTAX_CACHE.lock().unwrap();
+            let entry = cache
+                .iter()
+                .find(|entry| entry.hash == hash && entry.len == content.len())
+                .expect("cached baseline entry still alive via kept_syntax");
+            assert!(
+                entry.text.is_none(),
+                "lookup must clear dead Weak<str> when original before Arc has dropped"
+            );
+        }
+
+        // Re-attaching a fresh Arc<str> works and a third Arc<str> does not overwrite it.
+        let before_b: Arc<str> = Arc::from(content);
+        let model_b = build_document_diff(
+            Arc::clone(&before_b),
+            "pub fn baseline_weak_release_regression_unique_marker() -> usize {\n    46\n}\n",
+            path,
+            AUTO,
+            MONO,
+            &cancellation,
+        )
+        .unwrap();
+        assert_eq!(Arc::weak_count(&before_b), 1);
+
+        let before_c: Arc<str> = Arc::from(content);
+        let model_c = build_document_diff(
+            Arc::clone(&before_c),
+            "pub fn baseline_weak_release_regression_unique_marker() -> usize {\n    47\n}\n",
+            path,
+            AUTO,
+            MONO,
+            &cancellation,
+        )
+        .unwrap();
+        assert_eq!(
+            Arc::weak_count(&before_b),
+            1,
+            "live Weak<str> stays attached instead of churn-replacing it"
+        );
+        assert_eq!(
+            Arc::weak_count(&before_c),
+            0,
+            "transient before_c must not be retained while before_b is live"
+        );
+
+        drop(model_c);
+        drop(model_b);
+        drop(kept_syntax);
+        assert_eq!(
+            Arc::weak_count(&before_b),
+            0,
+            "dropping all holders of the baseline must release before_b's Weak<str>"
+        );
+    }
+
+    #[test]
+    fn ascii_monospace_width_clamps_empty_past_eof_and_overlapping_spans() {
+        use cosmic::iced::{Font, font};
+
+        let bold = Font {
+            weight: font::Weight::Bold,
+            ..MONO
+        };
+        let italic = Font {
+            style: font::Style::Italic,
+            ..MONO
+        };
+        let text = "fn alpha(beta: usize) -> usize { beta + 1 }";
+        let cases: &[(&str, Vec<SyntaxSpan>)] = &[
+            (
+                "empty span after gap",
+                vec![
+                    SyntaxSpan::from_parts(4..4, None, Some(bold)),
+                    SyntaxSpan::from_parts(10..10, None, Some(italic)),
+                ],
+            ),
+            (
+                "past-eof clamped spans",
+                vec![
+                    SyntaxSpan::from_parts(30..999, None, Some(bold)),
+                    SyntaxSpan::from_parts(999..1024, None, Some(italic)),
+                ],
+            ),
+            (
+                "overlapping spans",
+                vec![
+                    SyntaxSpan::from_parts(0..10, None, Some(bold)),
+                    SyntaxSpan::from_parts(4..16, None, Some(italic)),
+                    SyntaxSpan::from_parts(2..8, None, Some(bold)),
+                ],
+            ),
+            (
+                "combined empty, overlapping, and past-eof",
+                vec![
+                    SyntaxSpan::from_parts(3..3, None, Some(bold)),
+                    SyntaxSpan::from_parts(3..12, None, Some(bold)),
+                    SyntaxSpan::from_parts(6..18, None, Some(italic)),
+                    SyntaxSpan::from_parts(25..25, None, Some(italic)),
+                    SyntaxSpan::from_parts(32..500, None, Some(bold)),
+                ],
+            ),
+        ];
+
+        let mut measurer = LineMeasurer::default();
+        for (label, spans) in cases {
+            let measured = measurer.width(text, spans, MONO);
+            let native = shaped_line_width(text, &[], spans);
+            let exact = measurer.shape_exact(text, spans, MONO);
+            assert!(
+                (measured - native).abs() < 0.05,
+                "{label}: LineMeasurer::width ({measured}) diverged from shaped_line_width ({native})"
+            );
+            assert!(
+                (measured - exact).abs() < 0.05,
+                "{label}: LineMeasurer::width ({measured}) diverged from ShapeKey::native_width ({exact})"
+            );
+        }
+    }
+
+    #[test]
+    fn context_sides_share_syntax_rejects_zero_line_numbers() {
+        let model = build_document_diff(
+            "fn a() {}\nfn b() {}\n",
+            "fn a() {}\nfn c() {}\n",
+            Path::new("zero_line.rs"),
+            AUTO,
+            MONO,
+            &CancellationToken::new(),
+        )
+        .unwrap();
+        assert!(!model.syntax.context_sides_share_syntax(Some(0), Some(1)));
+        assert!(!model.syntax.context_sides_share_syntax(Some(1), Some(0)));
+        assert!(!model.syntax.context_sides_share_syntax(Some(0), Some(0)));
+        assert!(model.syntax.context_sides_share_syntax(Some(1), Some(1)));
     }
 
     #[test]

@@ -7495,6 +7495,7 @@ impl RepositoryRuntime {
     fn trigger_diff_surface_working_diff(&mut self, card: CardId) -> Task<RepositoryAction> {
         if self.source_surface == SourceSurface::Diff && !self.working_diff_settled() {
             self.working_diff.deadline = Some(Instant::now());
+            self.working_diff.timer = None;
         }
         self.working_diff_task(card)
     }

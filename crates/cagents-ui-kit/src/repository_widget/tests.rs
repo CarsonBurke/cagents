@@ -14498,3 +14498,66 @@ async fn edit_surface_working_diff_runs_gutter_only_off_ui_thread_and_lazily_bui
     assert!(runtime.working_annotations_current());
     assert_eq!(runtime.diff_model().unwrap().additions, 1);
 }
+
+#[test]
+fn switching_to_diff_mid_debounce_immediately_schedules_full_working_diff() {
+    let card = CardId::new();
+    let baseline = "pub fn debounce_switch_a() {}\npub fn debounce_switch_b() {}\n";
+    let (mut runtime, _) = working_diff_runtime(card, baseline, baseline);
+    runtime.source_surface = SourceSurface::Editor;
+
+    // Type an edit in Editor mode so a 180ms gutter debounce timer is pending.
+    drop(runtime.update(RepositoryAction::EditorAction {
+        card,
+        action: text_editor::Action::Move(text_editor::Motion::DocumentStart),
+    }));
+    drop(runtime.update(RepositoryAction::EditorAction {
+        card,
+        action: text_editor::Action::Edit(text_editor::Edit::Paste(Arc::new(
+            "pub fn debounce_switch_new() {}\n".into(),
+        ))),
+    }));
+    drop(runtime.working_diff_task(card));
+    let edit_ticket = runtime
+        .working_diff
+        .timer
+        .expect("edit mode schedules debounced working diff");
+    assert!(
+        runtime
+            .working_diff
+            .deadline
+            .is_some_and(|d| d > Instant::now()),
+        "edit debounce deadline should still be in the future"
+    );
+
+    // Switch to Diff while the 180ms timer is still pending: must replace the
+    // pending timer with an immediate 0ms timer rather than waiting out the debounce.
+    drop(runtime.update(RepositoryAction::ApplySourceSurface { card, diff: true }));
+    let diff_ticket = runtime
+        .working_diff
+        .timer
+        .expect("entering Diff schedules an immediate full working diff");
+    assert_ne!(
+        diff_ticket, edit_ticket,
+        "entering Diff mid-debounce must supersede the pending edit debounce timer"
+    );
+    assert!(
+        runtime
+            .working_diff
+            .deadline
+            .is_some_and(|d| d <= Instant::now()),
+        "entering Diff must set an immediate deadline"
+    );
+
+    // The superseded edit timer firing later must be ignored.
+    drop(runtime.start_working_diff(card, edit_ticket));
+    assert!(runtime.working_diff.active.is_none());
+    assert_eq!(runtime.working_diff.timer, Some(diff_ticket));
+
+    // The immediate Diff ticket starts a Full diff job right away.
+    drop(runtime.start_working_diff(card, diff_ticket));
+    assert_eq!(
+        runtime.working_diff.active.as_ref().unwrap().mode,
+        WorkingDiffMode::Full
+    );
+}
