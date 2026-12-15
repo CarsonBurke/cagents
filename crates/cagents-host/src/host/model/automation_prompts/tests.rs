@@ -58,6 +58,7 @@ fn scheduled(target: Target) -> Definition {
         builtin: None,
         visibility: Some(Visibility::Headless),
         session_mode: SessionMode::Reuse,
+        reuse_minutes: None,
         precheck: None,
     }
 }

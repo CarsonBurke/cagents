@@ -6,9 +6,9 @@
 //!
 //! The Permission reviewer was its own feature before it was a built-in: what
 //! it kept in its own file is carried over once, when its built-in is added,
-//! so it stays on if it was on, and keeps its history and the sessions it
-//! was turned off for. The file stays where it is, so a downgrade finds the
-//! reviewer as it left it.
+//! so it stays on if it was on, and keeps its history, its reuse time and the
+//! sessions it was turned off for. The file stays where it is, so a downgrade
+//! finds the reviewer as it left it.
 
 use std::path::{Path, PathBuf};
 
@@ -73,10 +73,10 @@ fn seed_one(host: &SharedHost, key: &str, legacy_file: Option<&Path>) -> Result<
         {
             // Those a crash right after the carry-over left open, or an
             // older release opened since.
-            close_legacy_agents(host, &read_legacy(path).1);
+            close_legacy_agents(host, &read_legacy(path).agents);
         }
         if let Some(id) = existing {
-            upgrade(host, &registry, id)?;
+            upgrade(host, &registry, id, legacy_file)?;
         }
         return Ok(true);
     }
@@ -85,13 +85,16 @@ fn seed_one(host: &SharedHost, key: &str, legacy_file: Option<&Path>) -> Result<
         return Ok(false);
     };
     let target = service::project_target(project.repository);
-    let definition = builtin::default(key, target).ok_or("Unknown built-in automation")?;
-    let (definition, identity) = service::prepare_builtin(host, definition)?;
-    let (legacy, legacy_agents) = if key == PERMISSION_REVIEWER {
+    let mut definition = builtin::default(key, target).ok_or("Unknown built-in automation")?;
+    let kept = if key == PERMISSION_REVIEWER {
         legacy_file.map(read_legacy).unwrap_or_default()
     } else {
         Default::default()
     };
+    if let Some(minutes) = kept.reuse_minutes {
+        definition.reuse_minutes = Some(minutes);
+    }
+    let (definition, identity) = service::prepare_builtin(host, definition)?;
     // Its old ID, which its sessions and decisions from before carry, unless
     // a downgrade left a removed one with it.
     let id = if key == PERMISSION_REVIEWER && !first_id_used {
@@ -102,24 +105,36 @@ fn seed_one(host: &SharedHost, key: &str, legacy_file: Option<&Path>) -> Result<
     registry
         .lock()
         .unwrap_or_else(|p| p.into_inner())
-        .add_builtin(id, definition, identity, legacy, service::now()?)?;
-    close_legacy_agents(host, &legacy_agents);
+        .add_builtin(id, definition, identity, kept.legacy, service::now()?)?;
+    close_legacy_agents(host, &kept.agents);
     Ok(true)
 }
 
-/// Brings an unedited built-in to its latest default.
+/// Brings an unedited built-in to its latest default. A Permission reviewer
+/// added before built-ins had a reuse time takes the one the earlier
+/// reviewer kept in `legacy_file`, if it kept one.
 fn upgrade(
     host: &SharedHost,
     registry: &agent_execution::SharedRegistry,
     id: uuid::Uuid,
+    legacy_file: Option<&Path>,
 ) -> Result<(), String> {
     let automation = registry
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .automation(id)?;
-    let Some(definition) = builtin::upgraded(&automation.definition) else {
+    let Some(mut definition) = builtin::upgraded(&automation.definition) else {
         return Ok(());
     };
+    if automation
+        .definition
+        .builtin
+        .as_ref()
+        .is_some_and(|reference| reference.key == PERMISSION_REVIEWER && reference.version < 2)
+        && let Some(minutes) = legacy_file.and_then(|path| read_legacy(path).reuse_minutes)
+    {
+        definition.reuse_minutes = Some(minutes);
+    }
     // One running now is brought up to date at the next start.
     if automation.active_firing.is_some() || automation.blocked.is_some() {
         return Ok(());
@@ -135,9 +150,19 @@ fn legacy_path() -> Option<PathBuf> {
     )
 }
 
-/// What the Permission reviewer kept, and the agents it ran, or nothing if
-/// it kept nothing or its file can't be read: then it starts off, as new.
-fn read_legacy(path: &Path) -> (Legacy, Vec<AgentId>) {
+/// What the Permission reviewer kept in its own file.
+#[derive(Debug, Default)]
+struct Kept {
+    legacy: Legacy,
+    /// The agents it ran, which the built-in closes.
+    agents: Vec<AgentId>,
+    /// How long it reused one conversation, when it said.
+    reuse_minutes: Option<u32>,
+}
+
+/// What the Permission reviewer kept, or nothing if it kept nothing or its
+/// file can't be read: then it starts off, as new.
+fn read_legacy(path: &Path) -> Kept {
     if !path.exists() {
         return Default::default();
     }
@@ -150,7 +175,7 @@ fn read_legacy(path: &Path) -> (Legacy, Vec<AgentId>) {
     }
 }
 
-fn read_legacy_at(path: &Path, now_ms: u64) -> Result<(Legacy, Vec<AgentId>), String> {
+fn read_legacy_at(path: &Path, now_ms: u64) -> Result<Kept, String> {
     let message = |error: std::io::Error| format!("{}: {error}", path.display());
     crate::secure_file::reject_symlink_components(path).map_err(message)?;
     crate::secure_file::validate_private_sqlite_file(path).map_err(message)?;
@@ -162,7 +187,7 @@ fn read_legacy_at(path: &Path, now_ms: u64) -> Result<(Legacy, Vec<AgentId>), St
     read_legacy_from(&db, now_ms)
 }
 
-fn read_legacy_from(db: &Connection, now_ms: u64) -> Result<(Legacy, Vec<AgentId>), String> {
+fn read_legacy_from(db: &Connection, now_ms: u64) -> Result<Kept, String> {
     let sql = |error: rusqlite::Error| error.to_string();
     let config: Option<serde_json::Value> = db
         .query_row("SELECT record FROM config WHERE key = 0", [], |row| {
@@ -173,6 +198,10 @@ fn read_legacy_from(db: &Connection, now_ms: u64) -> Result<(Legacy, Vec<AgentId
         .and_then(|record| serde_json::from_str(&record).ok());
     let config = config.unwrap_or_default();
     let enabled = config["enabled"].as_bool().unwrap_or(false);
+    // Its reuse time was 1 minute to 24 hours, in milliseconds.
+    let reuse_minutes = config["ttl_ms"]
+        .as_u64()
+        .map(|ttl| ((ttl + 30_000) / 60_000).clamp(1, 24 * 60) as u32);
     let agents: Vec<AgentId> = config["reviewer"]["agent"]
         .as_str()
         .into_iter()
@@ -228,15 +257,16 @@ fn read_legacy_from(db: &Connection, now_ms: u64) -> Result<(Legacy, Vec<AgentId
             })
         })
         .collect();
-    Ok((
-        Legacy {
+    Ok(Kept {
+        legacy: Legacy {
             enabled,
             opt_outs,
             decisions,
             settled,
         },
         agents,
-    ))
+        reuse_minutes,
+    })
 }
 
 /// Closes the agents the Permission reviewer kept open, which no

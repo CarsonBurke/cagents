@@ -87,6 +87,9 @@ struct Inner {
     // timer. The firing is the durable part: a daemon that restarts finds it
     // and starts afresh.
     slots: Mutex<BTreeMap<Uuid, SlotBackoff>>,
+    // The idle agents whose provider couldn't be stopped when they outlived
+    // their reuse time, already reported, so each is reported once.
+    unretired: Mutex<BTreeSet<crate::model::AgentId>>,
 }
 
 /// When a firing refused for the agent concurrency limit asks again without
@@ -191,6 +194,7 @@ impl Broker {
             attention: Mutex::default(),
             notifications: Mutex::default(),
             slots: Mutex::default(),
+            unretired: Mutex::default(),
         }));
         let owner = handle.clone();
         let thread = std::thread::Builder::new()
@@ -300,6 +304,7 @@ impl Handle {
         }
         service::validate_target(&host, &automation.definition, &identity)?;
         agent_execution::selected_account(&automation.definition.agent)?;
+        self.retire_expired_reuse(&host, Some(id));
         let (claim, launching) = self.claim_manual(
             id,
             revision,
@@ -335,6 +340,9 @@ impl Handle {
         if agent_execution::mailbox::defers_for_update(&host) {
             return Err(agent_execution::NEW_WORK_HELD.into());
         }
+        // The scheduler closes an agent that outlived its reuse time when it
+        // wakes; a prompt can arrive first, as after the computer sleeps.
+        self.retire_expired_reuse(&host, Some(id));
         let claim = self
             .0
             .registry
@@ -362,6 +370,49 @@ impl Handle {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .automation_firing(firing)
+    }
+
+    /// Stops the idle agents that outlived their automation's reuse time,
+    /// or only `only`'s, before a run would claim one; see
+    /// [`service::retire_expired_reuse`]. Returns how soon to look again.
+    /// The caller holds shared control admission.
+    fn retire_expired_reuse(&self, host: &SharedHost, only: Option<Uuid>) -> Option<Duration> {
+        let (now, done) = match service::now().and_then(|now| {
+            service::retire_expired_reuse(host, &self.0.registry, only, now).map(|done| (now, done))
+        }) {
+            Ok(done) => done,
+            Err(error) => {
+                tracing::warn!(%error, "cannot check automations' reuse times");
+                return Some(OWNED_WORK_RECHECK);
+            }
+        };
+        let mut unretired = self.0.unretired.lock().unwrap_or_else(|p| p.into_inner());
+        // A full pass forgets the agents it has since stopped or let go, so
+        // a later failure for one is reported again.
+        if only.is_none() {
+            unretired.retain(|agent| done.failed.iter().any(|(failed, _)| failed == agent));
+        }
+        for (agent, error) in &done.failed {
+            if unretired.insert(*agent) {
+                tracing::warn!(
+                    %agent,
+                    %error,
+                    "an automation's idle agent outlived its reuse time but couldn't be stopped; it is reused until it can be"
+                );
+            }
+        }
+        // Like a schedule, a reuse time is wall-clock: look again at least
+        // once a minute, so a suspend or clock change is noticed.
+        [
+            done.next.map(|due| {
+                Duration::from_millis(due.saturating_sub(now).max(50)).min(Duration::from_secs(60))
+            }),
+            done.settling.then_some(Duration::from_secs(1)),
+            (!done.failed.is_empty()).then_some(OWNED_WORK_RECHECK),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
     fn claim_manual(
@@ -744,6 +795,9 @@ impl Handle {
         if agent_execution::mailbox::defers_for_update(host) {
             return Ok(Some(Duration::from_millis(250)));
         }
+        // Before this wake's claims, so a run due now starts a new
+        // conversation rather than one that outlived its reuse time.
+        let reuse_delay = self.retire_expired_reuse(host, None);
         // Before this wake's claims, so a freed slot goes to the firing that
         // has waited for it rather than to a later occurrence.
         let mut slot_delay = self.retry_slots(host, now)?;
@@ -860,10 +914,16 @@ impl Handle {
             .unwrap_or_else(|p| p.into_inner())
             .is_empty();
         let owned_delay = owns_work.then_some(OWNED_WORK_RECHECK);
-        let delay = [automation_delay, history_delay, owned_delay, slot_delay]
-            .into_iter()
-            .flatten()
-            .min();
+        let delay = [
+            automation_delay,
+            history_delay,
+            owned_delay,
+            slot_delay,
+            reuse_delay,
+        ]
+        .into_iter()
+        .flatten()
+        .min();
         let delay = if checking {
             Some(delay.map_or(Duration::from_millis(250), |delay| {
                 delay.min(Duration::from_millis(250))
@@ -1590,6 +1650,7 @@ mod tests {
             attention: Mutex::default(),
             notifications: Mutex::default(),
             slots: Mutex::default(),
+            unretired: Mutex::default(),
         }));
         (directory, host, handle, automation)
     }
@@ -2128,6 +2189,7 @@ mod tests {
             attention: Mutex::default(),
             notifications: Mutex::default(),
             slots: Mutex::default(),
+            unretired: Mutex::default(),
         }));
         host.lock().unwrap().automations = Some(handle.clone());
         let control = host.lock().unwrap().control_gate.clone();
@@ -2180,6 +2242,7 @@ mod tests {
                 builtin: None,
                 visibility: None,
                 session_mode: SessionMode::Fresh,
+                reuse_minutes: None,
                 precheck: None,
             };
             proposals.push(
@@ -2374,6 +2437,7 @@ mod tests {
             attention: Mutex::default(),
             notifications: Mutex::default(),
             slots: Mutex::default(),
+            unretired: Mutex::default(),
         }));
         // Exercise both retire-on-idle and retain-for-reuse policies. Each uses
         // a real offline native actor held busy beyond the cleanup grace.
@@ -2395,6 +2459,7 @@ mod tests {
                         builtin: None,
                         visibility: None,
                         session_mode: mode,
+                        reuse_minutes: None,
                         precheck: None,
                     },
                 )
@@ -2627,6 +2692,7 @@ mod tests {
             attention: Mutex::default(),
             notifications: Mutex::default(),
             slots: Mutex::default(),
+            unretired: Mutex::default(),
         }));
         let (reported, received) = std::sync::mpsc::channel();
         let thread = std::thread::spawn(move || {
@@ -2666,6 +2732,7 @@ mod tests {
             attention: Mutex::default(),
             notifications: Mutex::default(),
             slots: Mutex::default(),
+            unretired: Mutex::default(),
         }));
         let wake = handle.clone();
         let (reported, received) = std::sync::mpsc::channel();
@@ -2716,6 +2783,7 @@ mod tests {
             attention: Mutex::default(),
             notifications: Mutex::default(),
             slots: Mutex::default(),
+            unretired: Mutex::default(),
         }));
         assert_eq!(handle.tick(&host).unwrap(), None);
     }
@@ -2785,6 +2853,7 @@ mod tests {
             attention: Mutex::default(),
             notifications: Mutex::default(),
             slots: Mutex::default(),
+            unretired: Mutex::default(),
         }));
         let gate = host.lock().unwrap().control_gate.clone();
         let exclusive = gate.exclusive();
@@ -3011,6 +3080,7 @@ mod tests {
             attention: Mutex::default(),
             notifications: Mutex::default(),
             slots: Mutex::default(),
+            unretired: Mutex::default(),
         }));
         let control = host.lock().unwrap().control_gate.clone();
         let exclusive = control.exclusive();

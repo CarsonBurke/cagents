@@ -104,11 +104,10 @@ impl ControlClient {
                     actual: "no negotiated capability",
                 });
         }
-        if !baseline_carries(&operation) {
+        if let Some(feature) = baseline_lacks(&operation) {
             return Err(ControlError::Remote {
                 code: ProtocolErrorCode::InvalidRequest,
-                message: "Update the daemon to use automations that answer permission prompts"
-                    .into(),
+                message: format!("Update the daemon to use {feature}"),
                 retryable: false,
             });
         }
@@ -202,20 +201,27 @@ impl ControlClient {
     }
 }
 
-/// Whether a daemon without `automation.json.v1` understands `operation`:
-/// it knows only scheduled definitions and the requests that predate
-/// answering permission prompts.
-fn baseline_carries(operation: &Request) -> bool {
+/// What `operation` uses that a daemon without
+/// [`crate::terminal_ipc::named::AutomationJson`] can't carry, as the
+/// refusal names it; `None` when it carries all of it.
+fn baseline_lacks(operation: &Request) -> Option<&'static str> {
+    const ANSWERING: &str = "automations that answer permission prompts";
     match operation {
         Request::PromptAnswering
         | Request::SetSessionPrompts { .. }
-        | Request::PromptDecisions { .. } => false,
+        | Request::PromptDecisions { .. } => Some(ANSWERING),
         Request::Create { definition }
         | Request::Edit { definition, .. }
         | Request::Propose { definition, .. } => {
-            definition.when.schedule().is_some() && definition.builtin.is_none()
+            if definition.when.schedule().is_none() || definition.builtin.is_some() {
+                Some(ANSWERING)
+            } else if definition.reuse_minutes.is_some() {
+                Some("a reuse time")
+            } else {
+                None
+            }
         }
-        _ => true,
+        _ => None,
     }
 }
 

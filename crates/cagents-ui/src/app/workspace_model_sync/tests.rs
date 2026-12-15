@@ -2433,6 +2433,7 @@ fn first_model_read_uses_moved_native_pane_instead_of_stale_managed_placement() 
             }),
             visibility: None,
             session_mode: SessionMode::Reuse,
+            reuse_minutes: None,
             precheck: None,
             builtin: None,
         },

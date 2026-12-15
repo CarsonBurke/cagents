@@ -22,6 +22,8 @@ pub const MAX_CONCURRENT_PRECHECKS: usize = 4;
 pub const DEFAULT_PRECHECK_SECONDS: u32 = 30;
 pub const MAX_PRECHECK_SECONDS: u32 = 300;
 pub const MISFIRE_GRACE_MS: u64 = 15 * 60 * 1000;
+/// The longest [`Definition::reuse_minutes`]: thirty days.
+pub const MAX_REUSE_MINUTES: u32 = 30 * 24 * 60;
 
 /// Active schedule management requires user authority. Hosted conversations
 /// may inspect their own project and prepare immutable requests for approval.
@@ -519,6 +521,15 @@ pub struct Definition {
     #[serde(flatten)]
     pub when: When,
     pub session_mode: SessionMode,
+    /// With [`SessionMode::Reuse`], how many minutes after its last run
+    /// finished the automation's agent may still take the next run. Once
+    /// that has passed, the agent is closed and the next run starts a new
+    /// conversation. `None` reuses it for as long as it stays open.
+    ///
+    /// Carried only as JSON: the positional layout older peers read has no
+    /// place for it, and a peer from before it drops it when saving.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reuse_minutes: Option<u32>,
     pub precheck: Option<Precheck>,
     /// None on a write from a client that did not specify a mode.
     /// Saved definitions without a mode appear in the workspace by default.
@@ -534,7 +545,9 @@ pub struct Definition {
 }
 
 impl Definition {
-    /// Name and visibility are presentation settings.
+    /// Name, visibility and reuse time are presentation settings: none
+    /// changes what a run may do, so changing one keeps the person's
+    /// consent and the automation's schedule.
     pub fn same_execution_as(&self, other: &Self) -> bool {
         self.prompt == other.prompt
             && self.agent == other.agent
@@ -562,6 +575,18 @@ impl Definition {
             return Err(format!(
                 "Use an automation name with visible text, up to {MAX_NAME_BYTES} bytes, without control characters"
             ));
+        }
+        if let Some(minutes) = self.reuse_minutes {
+            if self.session_mode != SessionMode::Reuse {
+                return Err(
+                    "A reuse time applies only to an automation that reuses its agent".into(),
+                );
+            }
+            if !(1..=MAX_REUSE_MINUTES).contains(&minutes) {
+                return Err(format!(
+                    "Reuse time must be between 1 and {MAX_REUSE_MINUTES} minutes (30 days)"
+                ));
+            }
         }
         agent_execution::Submit {
             name: None,
@@ -933,6 +958,51 @@ mod tests {
     }
 
     #[test]
+    fn a_reuse_time_needs_a_reused_agent_and_stays_off_the_positional_wire() {
+        let mut definition = builtin::default(
+            builtin::PERMISSION_REVIEWER,
+            agent_execution::Target {
+                repository: "/repo".into(),
+                directory: "/repo".into(),
+                placement: None,
+            },
+        )
+        .unwrap();
+        definition.builtin = None;
+        definition.when = When::Schedule(Schedule {
+            pattern: SchedulePattern::Daily { hour: 9, minute: 0 },
+            timezone: "UTC".into(),
+        });
+        definition.validate().unwrap();
+        for minutes in [0, MAX_REUSE_MINUTES + 1] {
+            definition.reuse_minutes = Some(minutes);
+            assert!(definition.validate().is_err(), "{minutes} minutes");
+        }
+        definition.reuse_minutes = Some(MAX_REUSE_MINUTES);
+        definition.validate().unwrap();
+        definition.session_mode = SessionMode::Fresh;
+        assert!(definition.validate().is_err(), "only a reused agent ages");
+        definition.session_mode = SessionMode::Reuse;
+
+        let saved = serde_json::to_value(&definition).unwrap();
+        assert_eq!(saved["reuse_minutes"], MAX_REUSE_MINUTES);
+        assert_eq!(
+            serde_json::from_value::<Definition>(saved).unwrap(),
+            definition
+        );
+        // An older peer's positional layout is unchanged: it neither sees
+        // the reuse time nor shifts what follows it.
+        let mut without = definition.clone();
+        without.reuse_minutes = None;
+        let positional = postcard::to_allocvec(&definition).unwrap();
+        assert_eq!(positional, postcard::to_allocvec(&without).unwrap());
+        let mut read = postcard::from_bytes::<Definition>(&positional).unwrap();
+        assert_eq!(read.reuse_minutes, None);
+        read.visibility = without.visibility;
+        assert_eq!(read, without);
+    }
+
+    #[test]
     fn schedule_and_firing_identity_roundtrip_on_the_shared_wire() {
         let schedule = Schedule {
             pattern: SchedulePattern::Weekly {
@@ -1019,6 +1089,7 @@ mod tests {
                     timezone: "UTC".into(),
                 }),
                 session_mode: SessionMode::Fresh,
+                reuse_minutes: None,
                 precheck: None,
                 visibility: Some(Visibility::Headless),
                 builtin: None,

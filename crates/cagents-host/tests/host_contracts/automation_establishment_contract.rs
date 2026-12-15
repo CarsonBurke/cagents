@@ -389,6 +389,7 @@ impl Fixture {
                 builtin: None,
                 visibility: None,
                 session_mode: SessionMode::Reuse,
+                reuse_minutes: None,
                 precheck: None,
             },
         })?

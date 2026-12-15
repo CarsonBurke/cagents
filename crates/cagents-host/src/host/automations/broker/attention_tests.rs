@@ -457,6 +457,7 @@ fn withheld_journal_receipt_never_holds_control_host_or_registry_scope() {
         attention: Mutex::default(),
         notifications: Mutex::default(),
         slots: Mutex::default(),
+        unretired: Mutex::default(),
     }));
     let gate = host.lock().unwrap().control_gate.clone();
     let exclusive = gate.exclusive();

@@ -783,8 +783,14 @@ A precheck that passed before the wait is not run again. Once started, the
 run's history notes that it waited, unless it ends with an error of its own.
 
 A fresh conversation closes the automation's idle provider after its result is
-durable. **Reuse this automation’s idle agent** keeps its own verified idle conversation for the
-next occurrence. A ready provider still finishing ordinary work retains the run’s
+durable. **Continue in the same agent** keeps its own verified idle conversation
+for the next occurrence. **Start over when idle for** limits how long: once that
+long has passed since its last run finished, cagents stops the idle conversation
+as it would a fresh one's, and the next run starts a new conversation, so earlier
+runs stop costing more with every turn and stop swaying later ones. The old
+conversation stays in run history, and in the workspace while its pane is open.
+**Never** keeps it for as long as it stays open. Changing it keeps the
+automation on. A ready provider still finishing ordinary work retains the run’s
 slot until verified idle. The schedule stays enabled, overlapping occurrences
 are skipped, and the finished prompt is never resent. History shows “session
 release pending” during cleanup. Explicitly pausing the schedule stays effective
@@ -885,6 +891,10 @@ this shape (the repository must already be open):
 }
 ```
 
+With `"session_mode": "reuse"`, `"reuse_minutes": 30` starts a new
+conversation once the last run finished 30 minutes ago, from 1 minute to 30
+days; leave it out to keep the conversation for as long as it stays open.
+
 To answer permission prompts (described below) instead of running on a
 schedule, replace `schedule` with
 `"permission_prompt": { "scope": "everywhere" }`, or `"project"` for the
@@ -972,16 +982,17 @@ turn it on, edit it, run it or remove it like any automation you wrote.
   when it can't tell. It runs on Codex.
 
 A built-in you haven't edited follows improvements to its default in later
-versions of cagents, keeping your account and visibility. Once you edit it, it
-stays as you left it; its page notes when a newer default exists, and
-**Restore default…** opens the editor with the default filled in, to review and
-save. A removed built-in isn't added back on its own: the Automations list
-offers **Add Permission reviewer** to add it again. If you had turned on the
-earlier Permission reviewer, it is this automation now, still on, with its
-decisions and the sessions you had turned it off for. It keeps answering in one
-conversation, as **Reuse this automation’s idle agent** does, rather than one
-for a set number of minutes, so the earlier reviewer's reuse time doesn't carry
-over. It is added to the first project you have open.
+versions of cagents, keeping your account, visibility and reuse time. Once you
+edit anything else, it stays as you left it; its page notes when a newer
+default exists, and **Restore default…** opens the editor with the default
+filled in, keeping those three, to review and save. A removed built-in isn't
+added back on its own: the Automations list offers **Add Permission reviewer**
+to add it again. If you had turned on the earlier Permission reviewer, it is
+this automation now, still on, with its decisions, its reuse time and the
+sessions you had turned it off for. By default it answers in one conversation
+until that has been idle for 30 minutes, then starts a new one; change that
+under **Start over when idle for**. It is added to the first project you have
+open.
 
 ## Saved commands
 

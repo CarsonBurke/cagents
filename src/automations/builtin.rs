@@ -35,6 +35,11 @@ pub const KEYS: &[&str] = &[PERMISSION_REVIEWER];
 
 const REVIEWER_MODEL: &str = "gpt-6-luna";
 const REVIEWER_REASONING_EFFORT: &str = "low";
+/// How long the Permission reviewer's conversation takes the next prompts
+/// after its last answer, from version 2: long enough to keep a burst of
+/// prompts in one conversation, short enough that old prompts don't sway
+/// later decisions or cost more with each turn.
+pub const REVIEWER_REUSE_MINUTES: u32 = 30;
 
 /// How the Permission reviewer judges, at version 1. Its reply contract is
 /// the trigger's, [`prompts::CONTRACT`], added after it.
@@ -50,7 +55,7 @@ You don't need to run any tools; decide from what is here. You may read files in
 /// The latest version of `key`'s default, if it is a built-in.
 pub fn latest(key: &str) -> Option<u32> {
     match key {
-        PERMISSION_REVIEWER => Some(1),
+        PERMISSION_REVIEWER => Some(2),
         _ => None,
     }
 }
@@ -78,7 +83,7 @@ pub fn description(key: &str) -> Option<&'static str> {
 /// version cagents doesn't know.
 pub fn default_at(key: &str, version: u32, target: agent_execution::Target) -> Option<Definition> {
     match (key, version) {
-        (PERMISSION_REVIEWER, 1) => Some(Definition {
+        (PERMISSION_REVIEWER, version @ 1..=2) => Some(Definition {
             name: "Permission reviewer".into(),
             prompt: REVIEWER_PROMPT_V1.into(),
             agent: agent_execution::Spec {
@@ -94,13 +99,17 @@ pub fn default_at(key: &str, version: u32, target: agent_execution::Target) -> O
                 scope: PromptScope::Everywhere,
             },
             // One session answers turn after turn, so its prompts stay in
-            // one conversation rather than one each.
+            // one conversation rather than one each. Version 1 kept it for
+            // as long as it stayed open; version 2 starts over once it has
+            // been idle a while, as the reviewer did before it was a
+            // built-in.
             session_mode: SessionMode::Reuse,
+            reuse_minutes: (version >= 2).then_some(REVIEWER_REUSE_MINUTES),
             precheck: None,
             visibility: Some(Visibility::Headless),
             builtin: Some(Reference {
                 key: PERMISSION_REVIEWER.into(),
-                version: 1,
+                version,
             }),
         }),
         _ => None,
@@ -113,8 +122,8 @@ pub fn default(key: &str, target: agent_execution::Target) -> Option<Definition>
 }
 
 /// Whether `definition` is still exactly the default it began as, apart from
-/// where it runs, the account it runs on and how it is shown, which every
-/// install chooses for itself.
+/// where it runs, the account it runs on, how it is shown and how long it
+/// reuses its agent, which every install chooses for itself.
 pub fn unedited(definition: &Definition) -> bool {
     let Some(reference) = &definition.builtin else {
         return false;
@@ -139,8 +148,9 @@ fn same_default(default: &Definition, definition: &Definition) -> bool {
 }
 
 /// The latest default for a built-in the person never edited, keeping where
-/// it runs, its account and how it is shown. `None` when it is current, was
-/// edited, or isn't a built-in.
+/// it runs, its account and how it is shown, and a reuse time the person
+/// chose rather than the one its version came with. `None` when it is
+/// current, was edited, or isn't a built-in.
 pub fn upgraded(definition: &Definition) -> Option<Definition> {
     let reference = definition.builtin.as_ref()?;
     let latest = latest(&reference.key)?;
@@ -150,7 +160,31 @@ pub fn upgraded(definition: &Definition) -> Option<Definition> {
     let mut upgraded = default_at(&reference.key, latest, definition.agent.target.clone())?;
     upgraded.agent.account = definition.agent.account.clone();
     upgraded.visibility = definition.visibility;
+    if upgraded.session_mode == SessionMode::Reuse
+        && chose_reuse_time(
+            reference,
+            definition.agent.target.clone(),
+            definition.session_mode == SessionMode::Reuse,
+            definition.reuse_minutes,
+        )
+    {
+        upgraded.reuse_minutes = definition.reuse_minutes;
+    }
     Some(upgraded)
+}
+
+/// Whether a built-in at `reference` that reuses its agent (`reusing`) for
+/// `minutes` has a reuse time the person chose, rather than the one its
+/// version came with. A newer default keeps a chosen one.
+pub fn chose_reuse_time(
+    reference: &Reference,
+    target: agent_execution::Target,
+    reusing: bool,
+    minutes: Option<u32>,
+) -> bool {
+    reusing
+        && default_at(&reference.key, reference.version, target)
+            .is_some_and(|came_with| came_with.reuse_minutes != minutes)
 }
 
 /// Checks a definition that says it is a built-in: the key must be one
@@ -205,6 +239,31 @@ mod tests {
             .push_str("\nNever approve network access.");
         assert!(!unedited(&definition));
         assert_eq!(upgraded(&definition), None);
+    }
+
+    #[test]
+    fn an_unedited_first_reviewer_takes_the_reuse_time_unless_it_chose_its_own() {
+        let mut first = default_at(PERMISSION_REVIEWER, 1, target()).unwrap();
+        first.agent.account = Some("codex/system".parse().unwrap());
+        first.visibility = Some(Visibility::Headfull);
+        assert_eq!(first.reuse_minutes, None);
+        let next = upgraded(&first).unwrap();
+        assert_eq!(next.reuse_minutes, Some(REVIEWER_REUSE_MINUTES));
+        assert_eq!(next.builtin.as_ref().unwrap().version, 2);
+        assert_eq!(next.agent.account, first.agent.account);
+        assert_eq!(next.visibility, first.visibility);
+        assert!(unedited(&next));
+        assert_eq!(upgraded(&next), None);
+
+        // A reuse time the person chose is theirs, like the account: it
+        // doesn't count as an edit, and it outlasts newer defaults.
+        let mut chosen = default(PERMISSION_REVIEWER, target()).unwrap();
+        chosen.reuse_minutes = Some(5);
+        assert!(unedited(&chosen));
+        first.reuse_minutes = Some(5);
+        let next = upgraded(&first).unwrap();
+        assert_eq!(next.reuse_minutes, Some(5));
+        assert!(unedited(&next));
     }
 
     #[test]
