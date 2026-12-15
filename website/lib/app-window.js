@@ -10,8 +10,8 @@ import { escapeHtml } from "./html.js";
 export const ICONS = [
   "claude", "codex", "antigravity", "muse", "omp", "settings", "alarm", "board", "sidebar", "worktree", "command",
   "draft-pull-request", "split-panel", "search", "plus", "check", "chevron-down", "chevron-right", "chevron-up",
-  "attention", "microphone", "terminal", "close", "diff", "plan", "permission", "question", "waiting",
-  "phone", "chat", "stop", "minus", "utilities", "changes", "avatar", "window-minimize", "window-maximize", "window-close",
+  "attention", "microphone", "terminal", "close", "diff", "plan", "permission", "question", "waiting", "avatar",
+  "phone", "chat", "stop", "minus", "utilities", "changes", "window-minimize", "window-maximize", "window-close",
 ];
 
 export const i = (name, className = "") => `<svg class="i${className ? ` ${className}` : ""}" aria-hidden="true"><use href="#app-icon-${name}" /></svg>`;
@@ -136,9 +136,9 @@ function accountChip(key, { interactive }) {
 
 // A chat pane's composer (chat_ui/view.rs): the message box, with Stop
 // while the agent works, then the account it runs on, its model, its
-// permission mode and how much context is left. The branch isn't repeated
-// here: the sidebar and the worktree's Source control name it. A started chat keeps its
-// account, so only a draft offers a choice of them.
+// permission mode and how much context is left. The app's footer doesn't
+// name the branch. A started chat keeps its account, so only a draft offers
+// a choice of them.
 function composer(pane, { interactive }) {
   const provider = PROVIDERS[pane.provider];
   const account = ACCOUNTS[pane.account];

@@ -3021,9 +3021,10 @@ main:has(> .closing:last-child) + .footer {
   height: 14px;
 }
 
-/* A split pane's footer shows the account by its allowance ring alone, as
-   the app's does below 600 pixels; the model and the context figure stay. */
-.a-slot[data-second] .a-owner {
+/* A pane narrower than 600 pixels, as each of a split pair is, shows the
+   account by its allowance ring alone, as the app's footer does; the model
+   and the context figure stay. */
+.a-slot:not(.a-solo) .a-owner {
   display: none;
 }
 
@@ -3396,9 +3397,9 @@ main:has(> .closing:last-child) + .footer {
     display: none;
   }
 
-  /* The app's tightest footer, below 440 pixels: the account's ring, the
-     model's provider icon and the context ring stand without their names. */
-  .hero-frame :is(.a-owner, .a-pick.a-right .a-chip-text, .a-context span:not(.a-ring)) {
+  /* A 440 pixel pane has the app's narrow footer: the account's ring
+     stands without its name. */
+  .hero-frame .a-owner {
     display: none;
   }
 
