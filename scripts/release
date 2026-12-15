@@ -116,6 +116,7 @@ EOF
 }
 
 (($# >= 1)) || { usage >&2; exit 2; }
+ARGUMENTS=("$@")
 COMMAND=$1
 shift
 case $COMMAND in -h|--help) usage; exit 0 ;; esac
@@ -229,9 +230,10 @@ bump() {
             "$ROOT_DIR/Cargo.lock")
         [[ $locked == "$VERSION" ]] || fail "Cargo.lock has $name at ${locked:-no version}, not $VERSION"
     done
-    printf 'Set %s to %s. Commit it through a pull request, then tag the merged commit:\n' \
+    # The tag stays local: publish pushes it once it is checked and signed.
+    printf 'Set %s to %s. Commit it through a pull request, then tag the merged commit here and build it:\n' \
         "${MANIFESTS[*]}" "$VERSION"
-    printf '  git tag -a %s -m %s COMMIT && git push origin %s\n' "$TAG" "$TAG" "$TAG"
+    printf '  git tag -a %s -m %s COMMIT && scripts/release build %s\n' "$TAG" "$TAG" "$VERSION"
 }
 
 # Both paths publish one bundle directory and partial stage per version.
@@ -665,6 +667,41 @@ fetch_cut_objects() {
     local missing
     missing=$(repository_git cat-file --batch-check='%(objecttype)' | awk '$2 == "missing" {print $1}') || return
     [[ -z $missing ]] || repository_git fetch --quiet --no-tags --no-write-fetch-head --refmap= --stdin origin <<< "$missing"
+}
+
+# The release tooling: scripts/, which holds what release runs here and every
+# script it hands on to, and the smoke test publish-release copies in. A
+# command that tags, builds, signs, rehearses, pushes or publishes runs only
+# when this checkout's copy, with its uncommitted and untracked files, is
+# main's as origin has it now: an older checkout lacks main's later refusals,
+# and a pushed tag cannot be moved or reused. It reads origin without updating
+# FETCH_HEAD, remote-tracking refs or tags.
+RELEASE_TOOLING=(scripts packaging/smoke-release-artifact)
+require_current_tooling() {
+    local main changed repository shown
+    local -x GIT_NO_REPLACE_OBJECTS=1
+    main=$(repository_git ls-remote --refs origin refs/heads/main | awk '$2 == "refs/heads/main" {print $1}') \
+        || fail "cannot read main on origin to compare this checkout's release tooling with it"
+    [[ -n $main ]] || fail 'main does not exist on origin'
+    fetch_cut_objects <<< "$main" || fail 'cannot fetch main from origin'
+    changed=$(repository_git diff --name-only --no-ext-diff --no-textconv --no-renames "$main" -- "${RELEASE_TOOLING[@]}" \
+        && repository_git ls-files --others --exclude-standard -- "${RELEASE_TOOLING[@]}") \
+        || fail "cannot compare this checkout's release tooling with main"
+    [[ -n $changed ]] || return 0
+    # The main worktree, which the first entry names.
+    repository=$(repository_git worktree list --porcelain | sed -n '1s/^worktree //p') || repository=
+    [[ -n $repository ]] || repository=$ROOT_DIR
+    printf -v shown ' %q' "${ARGUMENTS[@]}"
+    printf '%s: this checkout'\''s release tooling differs from main on origin (%s):\n' "$PROGRAM" "${main:0:12}" >&2
+    sed -n '1,10s/^/  /p' <<< "$changed" >&2
+    (($(wc -l <<< "$changed") <= 10)) || printf '  and %d more\n' $(($(wc -l <<< "$changed") - 10)) >&2
+    printf '%s\n' "$PROGRAM: nothing was done. Run release from an up-to-date checkout of main with no changes there, such as a worktree:" \
+        "  git -C $(printf %q "$repository") fetch origin main" \
+        "  git -C $(printf %q "$repository") worktree add --detach $(printf %q "$repository/.worktrees/release") origin/main  # the first time" \
+        "  git -C $(printf %q "$repository/.worktrees/release") checkout --detach origin/main  # after that" \
+        "  $(printf %q "$repository/.worktrees/release/scripts/release")$shown" \
+        'Main moves between release steps, so refresh it before each one. Maintenance tags are released from it too: tags belong to the repository, not to a checkout.' >&2
+    exit 1
 }
 
 cut_notes() {
@@ -1502,6 +1539,10 @@ signed_bundle() {
         || fail "sign $bundle/release-metadata.json first (see --help)"
     printf '%s' "$bundle"
 }
+
+# bump only edits this checkout's manifests and feed only reads a signed
+# bundle; every other command acts on the release with this checkout's tooling.
+case $COMMAND in cut|build|prepare-macos|rehearse|publish) require_current_tooling ;; esac
 
 case $COMMAND in
     bump) bump ;;
