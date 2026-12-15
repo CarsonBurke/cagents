@@ -54,8 +54,10 @@ its widgets.
 
 `Renderer::draw` remembers what it last prepared its layers for: the physical
 size, the scale factor, the layer `Stack::revision`
-(vendor/iced-graphics/README.cagents.md), and how many times the text atlas,
-which every window's renderer shares, had been trimmed. When a window presents
+(vendor/iced-graphics/README.cagents.md), how many times the text atlas,
+which every window's renderer shares, had been trimmed, and how many background
+raster-image uploads had landed in this renderer's image cache before the frame
+prepared (`image::Cache::completed_uploads`). When a window presents
 the same layers again for the same target, as it does for a frame that only
 turns spinners, the renderer neither merges nor prepares them, except for the
 image layers holding a spinning SVG, prepared again at their own index, and
@@ -68,9 +70,19 @@ layers a frame left unused. Another window's trim lets its next prepare evict
 glyphs this window's layers draw, so it makes this window prepare in full on
 its next frame. Meshes are projected onto the multisampled targets every
 window shares, so a window prepares in full too once another has grown them.
+A finished background raster upload (> 2 MiB) increments the renderer's upload
+count, so a retained present that previously skipped the uploading image
+prepares again and draws it (#3518).
 
-`layer_revision` in `crates/iced-contracts` covers the revision; native
-traces of a window with spinners over long transcripts cover the rest.
+`layer_revision` in `crates/iced-contracts` covers the revision, and
+`large_raster_upload_notifies_and_renders_on_retained_present` in
+`vendor/iced-wgpu` covers the background upload path:
+
+```sh
+scripts/cargo-gate test --manifest-path vendor/iced-wgpu/Cargo.toml --features image image::cache::tests
+```
+
+Native traces of a window with spinners over long transcripts cover the rest.
 iced_tiny_skia is not vendored, so the software fallback ignores `spin` and
 draws every frame in full.
 

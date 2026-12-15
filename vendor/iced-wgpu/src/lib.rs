@@ -115,6 +115,11 @@ struct Prepared {
     /// The size of the multisampled targets every window shares, which
     /// meshes were projected onto. Another window may grow them.
     msaa_size: Option<Size<u32>>,
+    /// How many background raster uploads had landed in this renderer's image
+    /// cache before these layers were prepared. A completed upload means a
+    /// retained layer that skipped an uploading image must prepare again.
+    #[cfg(any(feature = "svg", feature = "image"))]
+    image_uploads: u64,
 }
 
 impl Renderer {
@@ -173,12 +178,17 @@ impl Renderer {
         // again for their next frame without drawing its widgets.
         let now = core::time::Instant::now();
 
+        #[cfg(any(feature = "svg", feature = "image"))]
+        let image_uploads = self.image_cache.borrow_mut().completed_uploads();
+
         let prepared = Prepared {
             physical_size: viewport.physical_size(),
             scale_factor: viewport.scale_factor(),
             revision: self.layers.revision(),
             text_atlas_trims: self.engine.text_pipeline.trims(),
             msaa_size: self.engine.triangle_pipeline.msaa_size(),
+            #[cfg(any(feature = "svg", feature = "image"))]
+            image_uploads,
         };
 
         // Layers presented again for the same target keep everything they

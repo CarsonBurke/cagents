@@ -99,6 +99,37 @@ impl<T: 'static> Proxy<T> {
         self.event_sender
             .unbounded_send(Event::UserEvent(action))
             .expect("Send message to event loop");
+        self.raw.wake_up();
+    }
+
+    /// Creates a [`Proxy`] paired with a queue of its direct actions and a
+    /// wake-up callback for contract tests running without a live event loop.
+    #[doc(hidden)]
+    pub fn test_pair(
+        on_wake_up: impl Fn() + Send + Sync + 'static,
+    ) -> (Self, TestActions<T>) {
+        struct TestWakeUp<F>(F);
+
+        impl<F> std::fmt::Debug for TestWakeUp<F> {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("TestWakeUp")
+            }
+        }
+
+        impl<F: Fn() + Send + Sync + 'static>
+            winit_core::event_loop::EventLoopProxyProvider for TestWakeUp<F>
+        {
+            fn wake_up(&self) {
+                (self.0)();
+            }
+        }
+
+        let raw = winit::event_loop::EventLoopProxy::new(std::sync::Arc::new(
+            TestWakeUp(on_wake_up),
+        ));
+        let (event_sender, event_receiver) = mpsc::unbounded();
+        let (proxy, _worker) = Self::new(raw, event_sender);
+        (proxy, TestActions { event_receiver })
     }
 
     /// Frees an amount of slots for additional messages to be queued in
@@ -157,5 +188,21 @@ where
 
     fn invalidate_layout(&self) {
         self.send_action(Action::Window(window::Action::RelayoutAll));
+    }
+}
+
+/// Queue of actions sent directly through a test [`Proxy`].
+#[doc(hidden)]
+pub struct TestActions<T: 'static> {
+    event_receiver: mpsc::UnboundedReceiver<Event<T>>,
+}
+
+impl<T: 'static> TestActions<T> {
+    /// Pops the next queued action, if any.
+    pub fn try_next(&mut self) -> Option<Action<T>> {
+        match self.event_receiver.try_next() {
+            Ok(Some(Event::UserEvent(action))) => Some(action),
+            _ => None,
+        }
     }
 }
