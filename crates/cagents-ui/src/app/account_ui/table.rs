@@ -1583,8 +1583,10 @@ fn row<'a>(
     // What the row has to say beyond its figures goes beneath it, under the
     // account's name, so it reads as part of this row rather than the next.
     let mut details: Vec<Element<'a, Message>> = Vec::new();
-    // A card too narrow for the Lasts column keeps its verdict beneath.
-    if !layout.columns.contains(&Column::Lasts)
+    // A card too narrow for the Lasts column keeps its verdict beneath,
+    // except when the device cannot supply usage history at all.
+    if !state.forecasts.history_unavailable
+        && !layout.columns.contains(&Column::Lasts)
         && let Some(words) = weekly_forecast(state, account)
             .and_then(|weekly| forecast::verdict_words(weekly, unix_seconds(now) as u64))
     {
@@ -4252,25 +4254,27 @@ pub(in crate::app) mod tests {
             forecast::ChartRange::ThreeDays,
         ));
 
-        let (_, layout) = table_layout(&app.account_ui, 1_400.0);
-        assert!(
-            !layout.columns.contains(&Column::Lasts),
-            "unavailable remote history should not show a Lasts column full of Too soon to tell"
-        );
-        let shown = rendered_texts(
-            group(&app, Provider::Claude, &layout, None),
-            1_400.0 - 2.0 * GUTTER,
-        );
-        assert!(
-            shown.contains(&"Usage history isn't available from this device.".to_owned()),
-            "{shown:?}"
-        );
-        assert!(
-            !shown
-                .iter()
-                .any(|text| text.contains("History starts now")
-                    || text.contains("Not enough history")),
-            "{shown:?}"
-        );
+        for width in [1_400.0, 560.0] {
+            let (_, layout) = table_layout(&app.account_ui, width);
+            assert!(
+                !layout.columns.contains(&Column::Lasts),
+                "unavailable remote history should not show a Lasts column at width {width}"
+            );
+            let shown = rendered_texts(
+                group(&app, Provider::Claude, &layout, None),
+                width - 2.0 * GUTTER,
+            );
+            assert!(
+                shown.contains(&"Usage history isn't available from this device.".to_owned()),
+                "width {width}: {shown:?}"
+            );
+            assert!(
+                !shown.iter().any(|text| text.contains("History starts now")
+                    || text.contains("Not enough history")
+                    || text.contains("too soon to tell")
+                    || text.contains("Weekly forecast")),
+                "width {width}: {shown:?}"
+            );
+        }
     }
 }

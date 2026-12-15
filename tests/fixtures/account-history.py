@@ -337,9 +337,8 @@ def main():
     if arguments.prepare_codex_homes is None and arguments.cache_dir is None:
         parser.error("provide CACHE_DIR, --prepare-codex-homes, or both")
     if arguments.prepare_codex_homes is not None:
-        home = arguments.home or Path(os.environ.get("HOME", ""))
         for rel in prepare_codex_homes(
-            home,
+            arguments.home,
             count=arguments.prepare_codex_homes,
             run_out=not arguments.no_run_out,
             seed=arguments.seed,

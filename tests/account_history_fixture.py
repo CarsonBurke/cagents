@@ -130,6 +130,8 @@ class AccountHistoryFixture(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="account-history-", dir="/var/tmp") as root:
             with self.assertRaises(SystemExit):
                 FIXTURE.seed(Path(root))
+            with self.assertRaises(SystemExit):
+                FIXTURE.prepare_codex_homes(Path(root), count=2)
 
     def test_prepare_codex_homes_seeds_ten_scale_accounts_with_fourteen_day_history(self):
         with tempfile.TemporaryDirectory(prefix="account-history-scale-", dir="/var/tmp") as root:

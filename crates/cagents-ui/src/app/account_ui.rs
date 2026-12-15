@@ -3747,10 +3747,12 @@ impl Cagents {
         let range = state.table.range;
         cosmic::task::future(async move {
             let forecasts = tokio::task::spawn_blocking(move || {
-                if let Some(cache) = cache {
+                if remote {
+                    forecast::compute_remote(inputs, &previous, now_ms(), range)
+                } else if let Some(cache) = cache {
                     forecast::compute(inputs, &cache, &previous, now_ms(), range)
                 } else {
-                    forecast::compute_remote(inputs, &previous, now_ms(), range)
+                    forecast::Forecasts::default()
                 }
             })
             .await
