@@ -8661,7 +8661,7 @@ fn an_added_or_deleted_file_given_as_its_content_becomes_its_patch() {
     let item = json!({"id":"0","type":"fileChange","status":"completed","changes":[
         {"path":"src/fresh.rs","kind":{"type":"add"},"diff":"fn fresh() {}\n\n@@ not a hunk\n"},
         {"path":"src/gone.rs","kind":{"type":"delete"},"diff":"gone"},
-        {"path":"src/kept.rs","kind":{"type":"add"},"diff":"@@ -0,0 +1 @@\n+kept\n"},
+        {"path":"fix.patch","kind":{"type":"add"},"diff":"@@ -1 +1 @@\n-a\n+b\n"},
         {"path":"src/empty.rs","kind":{"type":"add"},"diff":""}
     ]});
     let items = parse_item(&item, true, "turn").unwrap();
@@ -8674,9 +8674,29 @@ fn an_added_or_deleted_file_given_as_its_content_becomes_its_patch() {
         [
             "@@ -0,0 +1,3 @@\n+fn fresh() {}\n+\n+@@ not a hunk\n",
             "@@ -1,1 +0,0 @@\n-gone\n",
-            "@@ -0,0 +1 @@\n+kept\n",
+            // A file that is itself a patch is added as it reads.
+            "@@ -0,0 +1,3 @@\n+@@ -1 +1 @@\n+-a\n++b\n",
             "",
         ]
+    );
+}
+
+#[test]
+fn an_added_file_that_reads_as_a_patch_is_every_line_of_its_content() {
+    let patch = "@@ -1 +1 @@\n-a\n+b\n";
+    assert_eq!(
+        changed_lines(patch, Some("add")),
+        ["+@@ -1 +1 @@", "+-a", "++b"]
+    );
+    assert_eq!(
+        changed_lines(patch, Some("delete")),
+        ["-@@ -1 +1 @@", "--a", "-+b"]
+    );
+    assert_eq!(changed_lines(patch, Some("update")), ["-a", "+b"]);
+    // The turn's diff adds the same lines, so the item explains it.
+    assert_eq!(
+        changed_lines("@@ -0,0 +1,3 @@\n+@@ -1 +1 @@\n+-a\n++b\n", None),
+        changed_lines(patch, Some("add"))
     );
 }
 

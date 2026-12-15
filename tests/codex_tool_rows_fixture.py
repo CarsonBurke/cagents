@@ -487,6 +487,52 @@ class CodexToolRowsFixture(unittest.TestCase):
                 [f"turn-{earlier.thread}.json",
                  next(name for name in kept if name.startswith("rollout-"))]))
 
+    def test_a_finished_turn_is_appended_to_the_rollout_with_its_edits(self):
+        import json
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as directory:
+            Path(directory, ".cagents-fixture-root").touch()
+            home = Path(directory, "home")
+            home.mkdir()
+            Path(home, "fixture-rollouts").touch()
+            Path(home, "fixture-turn-pause").write_text("0\n")
+            Path(home, "fixture-turn.json").write_text(json.dumps({
+                "name": "Edits", "answer": "Done.", "items": [
+                    {"id": "edit", "type": "fileChange", "status": "completed", "changes": [
+                        {"path": "src/lib.rs", "kind": {"type": "update", "move_path": None},
+                         "diff": "@@ -1 +1 @@\n-a\n+b\n"},
+                        {"path": "fix.patch", "kind": {"type": "add"}, "diff": "@@ -1 +1 @@\n-a\n+b\n"},
+                        {"path": "src/a.rs", "kind": {"type": "update", "move_path": "src/b.rs"},
+                         "diff": "@@ -2 +2 @@\n-c\n+d\n"}]}]}))
+            scenario = PEER["Scenario"]()
+            scenario.request({"id": 1, "method": "thread/start", "params": {"cwd": directory}},
+                             str(home))
+            for reply in scenario.request({"id": 2, "method": "turn/start", "params": {
+                    "threadId": scenario.thread,
+                    "input": [{"type": "text", "text": "Fix it"}]}}, str(home)):
+                if "_sleep" not in reply:
+                    scenario.observe(reply)
+            self.assertEqual(scenario.latest["status"], "completed")
+            [written] = home.glob(f"sessions/*/*/*/rollout-*-{scenario.thread}.jsonl")
+            records = [json.loads(line) for line in written.read_text().splitlines()]
+            kinds = [(record["type"], record["payload"].get("type")) for record in records]
+            self.assertEqual(kinds[0], ("session_meta", None))
+            self.assertEqual(kinds[1:3], [("event_msg", "task_started"), ("response_item", "message")])
+            self.assertEqual(records[2]["payload"]["content"][0]["text"], "Fix it")
+            self.assertEqual(kinds[-1], ("event_msg", "task_complete"))
+            call = kinds.index(("response_item", "custom_tool_call"))
+            self.assertEqual(records[call]["payload"]["name"], "apply_patch")
+            self.assertEqual(kinds[call + 1], ("event_msg", "item_completed"))
+            item = records[call + 1]["payload"]["item"]
+            self.assertEqual((item["type"], item["id"]), ("FileChange", records[call]["payload"]["call_id"]))
+            self.assertEqual(item["changes"], {
+                f"{directory}/src/lib.rs": {"type": "update", "unified_diff": "@@ -1 +1 @@\n-a\n+b\n",
+                                            "move_path": None},
+                f"{directory}/fix.patch": {"type": "add", "content": "@@ -1 +1 @@\n-a\n+b\n"},
+                f"{directory}/src/a.rs": {"type": "update", "unified_diff": "@@ -2 +2 @@\n-c\n+d\n",
+                                          "move_path": f"{directory}/src/b.rs"},
+            })
+            self.assertIn(("response_item", "message"), kinds[call + 2:])
+
     def test_rollout_and_sidecar_refuse_a_redirected_file(self):
         with tempfile.TemporaryDirectory(dir="/var/tmp") as directory:
             home = Path(directory, "fixture")
