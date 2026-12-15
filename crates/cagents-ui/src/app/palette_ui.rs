@@ -36,6 +36,10 @@ pub(super) struct State {
     /// A saved command being run, which the palette shows instead of its
     /// results.
     command_run: Option<command_run::Flow>,
+    /// A saved command's run whose argument was being typed as the palette
+    /// closed or went to another page, as its shortcut sends it: the
+    /// commands' page opens on it again, as it was left.
+    run_aside: Option<command_run::Flow>,
     /// Counts the pages the palette has opened on, for [`Page`].
     pages: u64,
     /// How far the results are scrolled, and how tall their view is, as
@@ -607,9 +611,10 @@ pub(super) fn overlay_card() -> cosmic::theme::Container<'static> {
 /// technology can give it. Tab keeps to the search field (see
 /// `palette_owns_keyboard`), so the fill is the one current row.
 fn palette_row_style(selected: bool) -> cosmic::theme::Button {
-    // The sidebar's rows: the selection a fill of the text's ink, the
-    // pointer's row half as strong, so it never reads as a second selection.
-    sidebar::sidebar_button_style(selected)
+    // The row Enter takes is filled with the text's ink at a selected
+    // control's strength, and the pointer's row at half that, so in the
+    // light theme too the hovered row never reads as a second selection.
+    sidebar::highlighted_row_style(selected)
 }
 
 impl Cagents {
@@ -740,6 +745,10 @@ impl Cagents {
                 if self.modal_is_open() {
                     return Task::none();
                 }
+                // A run whose argument was being typed comes back as it was.
+                if let Some(resumed) = self.resume_command_run() {
+                    return resumed;
+                }
                 let focus = self.show_palette_page("/".into());
                 // A window that could not read the list yet tries again.
                 let read = if self.commands.catalog == crate::command_ui::Catalog::Read {
@@ -773,6 +782,7 @@ impl Cagents {
                 task
             }
             Action::Close => {
+                self.set_command_run_aside();
                 self.palette.recording = None;
                 self.palette.focus_return = None;
                 self.palette.filtering_key = false;
@@ -802,13 +812,21 @@ impl Cagents {
                 // reader's return, as from copying what to type into it.
                 // Nor does a shortcut being recorded end, as when the chord
                 // was one the desktop answers by taking the keyboard.
-                if self.application_has_keyboard()
+                if !self.palette.is_open()
                     || self.palette.command_run.is_some()
                     || self.palette_records_keys()
                 {
-                    Task::none()
-                } else {
-                    self.update_palette(Action::Dismiss)
+                    return Task::none();
+                }
+                match self.application_keyboard() {
+                    Some(None) => Task::none(),
+                    // The palette's surface may yet be told it has it: see
+                    // again once it no longer may.
+                    Some(Some(left)) => cosmic::task::future(async move {
+                        tokio::time::sleep(left).await;
+                        Message::Palette(Action::KeyboardLeft)
+                    }),
+                    None => self.update_palette(Action::Dismiss),
                 }
             }
             Action::Query(query) => {
@@ -1420,13 +1438,17 @@ impl Cagents {
         })
     }
 
-    /// Whether the window, or the palette's surface, has the keyboard.
-    fn application_has_keyboard(&self) -> bool {
-        #[cfg(feature = "integrated-browser")]
-        if self.overlay_has_keyboard() {
-            return true;
+    /// Whether the window, or the palette's surface, has the keyboard:
+    /// `Some(None)` if one has it, and `Some` of how much longer the
+    /// palette's surface, just asked for, may yet be told it has it.
+    fn application_keyboard(&self) -> Option<Option<Duration>> {
+        if self.refresh_ui.focused {
+            return Some(None);
         }
-        self.refresh_ui.focused
+        #[cfg(feature = "integrated-browser")]
+        return self.overlay_keyboard();
+        #[cfg(not(feature = "integrated-browser"))]
+        None
     }
 
     /// Stops recording a shortcut, or waiting for a key to filter by, and
@@ -1443,7 +1465,7 @@ impl Cagents {
     /// its other pages, with the keyboard in its field.
     fn show_palette_page(&mut self, query: String) -> Task<Message> {
         self.chrome_ui.close();
-        self.palette.command_run = None;
+        self.set_command_run_aside();
         self.palette.open_page(query);
         self.palette.reset_mode();
         self.refresh_palette();
@@ -2287,21 +2309,22 @@ impl Cagents {
         let mut column: Vec<Element<'_, Message>> =
             vec![widget::column::with_children(head).spacing(space::S).into()];
         if count > 0 {
+            // Scrolling is told only when it would build other rows, not on
+            // every frame it moves.
             column.push(
-                widget::container(crate::interaction::overflow_fade_y(
-                    widget::scrollable(rows)
-                        .id(widget::Id::new("palette.commands"))
-                        .on_scroll(|viewport| {
-                            Message::Palette(Action::Scrolled {
-                                offset: viewport.absolute_offset().y,
-                                viewport: viewport.bounds().height,
-                            })
-                        })
-                        .height(Length::Shrink),
-                    design::component_base,
-                ))
-                .max_height(RESULTS_HEIGHT)
-                .into(),
+                ROWS.report_scroll(
+                    widget::container(crate::interaction::overflow_fade_y(
+                        widget::scrollable(rows)
+                            .id(widget::Id::new("palette.commands"))
+                            .height(Length::Shrink),
+                        design::component_base,
+                    ))
+                    .max_height(RESULTS_HEIGHT),
+                    self.palette.scroll,
+                    self.palette.viewport,
+                    count,
+                    |offset, viewport| Message::Palette(Action::Scrolled { offset, viewport }),
+                ),
             );
         }
         // The reason a result was refused stands over the keys, both on the
@@ -2972,6 +2995,41 @@ mod tests {
         drop(app.update(Message::ResumeConversation(resume_ui::Action::Close)));
         assert!(!app.resume_ui.open);
         assert!(app.core.keyboard_nav(), "the reader's choice is restored");
+    }
+
+    /// The row Enter takes stands off the row under the pointer: the
+    /// hovered row is a lighter shade, nearer a plain row than the selected
+    /// one, so it can't be taken for a second selection, in the light theme
+    /// too, where the sidebar's selection is only a shade from its hover.
+    #[test]
+    fn the_selected_row_stands_off_a_hovered_one() {
+        let fill = |style: cosmic::widget::button::Style| match style.background {
+            Some(cosmic::iced::Background::Color(color)) => color,
+            _ => cosmic::iced::Color::TRANSPARENT,
+        };
+        for theme in [cosmic::Theme::light(), cosmic::Theme::dark()] {
+            let cosmic::theme::Button::Custom { active, .. } = palette_row_style(true) else {
+                unreachable!("palette rows are custom styled");
+            };
+            let cosmic::theme::Button::Custom { hovered, .. } = palette_row_style(false) else {
+                unreachable!("palette rows are custom styled");
+            };
+            // Over the palette's surface, as drawn.
+            let ground = crate::design::component_base(&theme);
+            let over = |fill: cosmic::iced::Color| {
+                let luma = |color: cosmic::iced::Color| {
+                    0.2126 * color.r + 0.7152 * color.g + 0.0722 * color.b
+                };
+                luma(fill) * fill.a + luma(ground) * (1.0 - fill.a)
+            };
+            let plain = over(cosmic::iced::Color::TRANSPARENT);
+            let hovered = over(fill(hovered(false, &theme)));
+            let selected = over(fill(active(false, &theme)));
+            assert!(
+                (hovered - plain).abs() < (selected - hovered).abs(),
+                "plain {plain}, hovered {hovered}, selected {selected}"
+            );
+        }
     }
 
     #[test]

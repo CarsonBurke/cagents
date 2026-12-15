@@ -10385,13 +10385,14 @@ fn account_picker_keyboard_reaches_manage_accounts_and_activates_it() {
     assert!(!app.chat_start_pending(card));
 }
 
-/// The account picker, a popup, waits beneath the open palette instead of
-/// drawing over it: a click where its search was reaches no search, which
-/// would take the keyboard from the palette and report a focus that resets
-/// the highlight (#7397). The click only closes the palette, so the picker
-/// is back as it was, and the next click there reaches its search.
+/// The account picker, a popup, closes as the palette opens over it, as a
+/// press outside it would close it: it neither draws over the palette, where
+/// a click on its search would take the keyboard from the palette and report
+/// a focus that resets the highlight (#7397), nor waits beneath to come back
+/// as a click away closes the palette, taking a second click to close
+/// (#7961).
 #[test]
-fn the_account_picker_waits_beneath_the_palette() {
+fn the_palette_closes_the_account_picker_beneath_it() {
     use crate::workspace_widget::GlobalShortcut;
     let mut app = crate::app::tests::context_inspector_test_app(false);
     for key in 0..4u128 {
@@ -10400,35 +10401,27 @@ fn the_account_picker_waits_beneath_the_palette() {
     }
     let card = draft_chat(&mut app);
     drop(app.workspace.resize_viewport(1600.0));
-    let open = |app: &mut Cagents| {
-        drop(app.open_chat_control(GlobalShortcut::ChatAccount));
-        assert!(chat_runtime(app, card).account_picker);
-        let down = permission_key(
-            keyboard::key::Named::ArrowDown,
-            keyboard::Modifiers::empty(),
-        );
-        assert!(app.chat_picker_key(&down).is_some());
-        assert_eq!(chat_runtime(app, card).picker_focus, 1);
-    };
+    drop(app.open_chat_control(GlobalShortcut::ChatAccount));
+    assert!(chat_runtime(&app, card).account_picker);
     let search = card_control_id(card, ACCOUNT_SEARCH_CONTROL);
     let reports = |published: &[Message]| {
         published
             .iter()
             .any(|message| matches!(message, Message::ChatUi(Action::SearchFocused(_))))
     };
-    open(&mut app);
     let at = crate::app::tests::field_start(&app, &search);
     drop(app.update_palette(crate::app::palette_ui::Action::Open));
     let published = crate::app::tests::click_at(&mut app, at);
     assert!(!reports(&published), "{published:?}");
     assert!(!app.palette.is_open());
-    assert!(chat_runtime(&app, card).account_picker, "the picker waited");
-
-    let published = crate::app::tests::click_at(&mut app, at);
     assert!(
-        reports(&published),
-        "the click reaches the search: {published:?}"
+        !chat_runtime(&app, card).account_picker,
+        "the picker closed with the palette's opening: {published:?}"
     );
+    // Nothing is left to come back: the next click there finds no search.
+    let published = crate::app::tests::click_at(&mut app, at);
+    assert!(!reports(&published), "{published:?}");
+    assert!(!chat_runtime(&app, card).account_picker);
 }
 
 /// Past three accounts the choice leads with a search: it takes the

@@ -789,3 +789,72 @@ fn leaving_the_window_keeps_an_argument_being_typed() {
     drop(app.update(Message::Palette(super::super::Action::KeyboardLeft)));
     assert!(!app.palette.is_open());
 }
+
+/// Ctrl+P on a saved command's argument page closes the palette, as on the
+/// commands' page, but what was typed comes back with the next Ctrl+P, as
+/// it does from the palette's other page, or after a click away. A command
+/// that changed since, or a run from another project, starts afresh.
+#[test]
+fn the_commands_shortcut_keeps_an_argument_being_typed() {
+    use super::super::Action as Palette;
+    let ask = summary("Ask", Accepts::Nothing, Some("Question"));
+    let mut app = app_with(vec![ask.clone()]);
+    let open_typed = |app: &mut Cagents| {
+        let _ = app.update_palette(Palette::OpenCommands);
+        let _ = app.update_command_run(Action::Choose(ask.id));
+        let _ = app.update_command_run(Action::Input("why is CI red".into()));
+    };
+    open_typed(&mut app);
+    // Ctrl+P, as the palette's keys take it on the argument page.
+    let _ = app.toggle_palette(super::super::Command::RunSavedCommand);
+    assert!(!app.palette.is_open(), "the shortcut still closes it");
+    let _ = app.update_palette(Palette::OpenCommands);
+    assert_eq!(flow(&app).input, "why is CI red", "the argument came back");
+    // Ctrl+Shift+P goes to everything, and Ctrl+P back to the argument.
+    let _ = app.toggle_palette(super::super::Command::CommandPalette);
+    assert!(app.palette.command_run.is_none() && app.palette.is_open());
+    let _ = app.toggle_palette(super::super::Command::RunSavedCommand);
+    assert_eq!(flow(&app).input, "why is CI red");
+    // A click away keeps it too, and choosing the command again finds it.
+    drop(app.update(Message::Palette(Palette::Dismiss)));
+    assert!(!app.palette.is_open());
+    let _ = app.update_palette(Palette::Open);
+    let _ = app.update_command_run(Action::Choose(ask.id));
+    assert_eq!(flow(&app).input, "why is CI red");
+    // Escape goes back to the list, choosing to drop it.
+    let _ = app.update_command_run(Action::Back);
+    let _ = app.update_palette(Palette::Close);
+    let _ = app.update_palette(Palette::OpenCommands);
+    assert!(app.palette.command_run.is_none(), "nothing was set aside");
+    // A command changed since it was set aside starts afresh.
+    let _ = app.update_palette(Palette::Close);
+    open_typed(&mut app);
+    let _ = app.update_palette(Palette::Close);
+    app.commands.rows[0].revision += 1;
+    let _ = app.update_palette(Palette::OpenCommands);
+    assert!(
+        app.palette.command_run.is_none(),
+        "the list, not a stale run"
+    );
+    // A pull request opened for the worktree meanwhile keeps a question
+    // that doesn't take one; another project starts afresh.
+    let _ = app.update_command_run(Action::Choose(ask.id));
+    let _ = app.update_command_run(Action::Input("why is CI red".into()));
+    let _ = app.update_palette(Palette::Close);
+    let aside = app.palette.run_aside.as_ref().expect("set aside");
+    let mut moved = aside.context.clone();
+    moved.pull_request = Some(7);
+    assert!(aside.still_applies(&moved), "a new pull request keeps it");
+    moved.project = Some("/elsewhere".into());
+    assert!(!aside.still_applies(&moved), "another project drops it");
+    let _ = app.update_palette(Palette::OpenCommands);
+    assert_eq!(flow(&app).input, "why is CI red");
+    let _ = app.update_palette(Palette::Close);
+    let _ = app.update_palette(Palette::OpenCommands);
+    let _ = app.update_command_run(Action::Back);
+    // Nothing typed, there is nothing to keep: the list opens.
+    let _ = app.update_command_run(Action::Choose(ask.id));
+    let _ = app.update_palette(Palette::Close);
+    let _ = app.update_palette(Palette::OpenCommands);
+    assert!(app.palette.command_run.is_none());
+}

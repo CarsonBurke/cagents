@@ -797,14 +797,12 @@ impl Cagents {
         let mut palette = Task::none();
         if !focused {
             // Opening the palette as a surface of its own takes the keyboard
-            // from the window; only the surface losing it says anything.
+            // from the window, which the surface is told of a moment later;
+            // a compositor that never gives the surface the keyboard leaves
+            // it with the window, until the reader goes elsewhere.
             #[cfg(feature = "integrated-browser")]
-            let in_window = !self.window_overlay_holds_surface();
-            #[cfg(not(feature = "integrated-browser"))]
-            let in_window = true;
-            if in_window {
-                palette = self.palette_may_have_lost_keyboard();
-            }
+            self.overlay_keyboard_on_its_way();
+            palette = self.palette_may_have_lost_keyboard();
             self.tab_history.finish(self.workspace.focused());
             // Losing the window is not a choice of workspace, and the
             // release that would have made one never arrives.

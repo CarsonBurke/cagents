@@ -137,7 +137,20 @@ struct Shown {
     /// Whether the compositor last said the surface has the keyboard. Only
     /// a surface that once had it can be said to have lost it.
     keyboard: Option<bool>,
+    /// When the keyboard was last on its way to it: as it was asked for,
+    /// and as the window then gave up the keyboard. A surface not yet told
+    /// it has the keyboard waits for it [`KEYBOARD_HANDOFF`] from then.
+    handoff: std::time::Instant,
 }
+
+/// How long a surface, such as the palette's, may wait to be told it has the
+/// keyboard, from when it was asked for or the window gave the keyboard up,
+/// before the window's loss of it counts as leaving the application: a
+/// compositor that never gives the surface the keyboard leaves it with the
+/// window, and the window losing it long after means the reader went
+/// elsewhere. A surface slow to map, whose window gives the keyboard up only
+/// as it appears, still has the whole wait from then.
+pub(super) const KEYBOARD_HANDOFF: std::time::Duration = std::time::Duration::from_secs(1);
 
 #[derive(Clone, Debug)]
 pub enum Action {
@@ -661,6 +674,7 @@ impl Cagents {
             focus_moved: false,
             focused: None,
             keyboard: None,
+            handoff: std::time::Instant::now(),
         });
         // The surface takes the size its content lays out at; it opens at
         // this estimate of it, its width as the content sets it.
@@ -970,14 +984,36 @@ impl Cagents {
         Some(shown.keyboard.replace(focused) == Some(true))
     }
 
-    /// Whether the overlay's surface has the keyboard, or is shown and has
-    /// yet to be told: the keyboard on its way to a surface just opened has
-    /// not been lost, however slowly the compositor hands it over.
-    pub(super) fn overlay_has_keyboard(&self) -> bool {
-        self.chrome_popup
+    /// The window gave up the keyboard: a surface still waiting to be told
+    /// it has it may be about to, however long it took to appear.
+    pub(super) fn overlay_keyboard_on_its_way(&mut self) {
+        if let Some(shown) = self.chrome_popup.shown.as_mut()
+            && shown.shows == Shows::Overlay
+            && shown.keyboard.is_none()
+        {
+            shown.handoff = std::time::Instant::now();
+        }
+    }
+
+    /// Whether the overlay's surface has the keyboard: `Some(None)` while it
+    /// has, and `Some` of how much longer it may still be told it has, while
+    /// it was asked for a moment ago and has yet to be told either way. The
+    /// keyboard on its way to a surface just opened has not been lost; one
+    /// that never arrived stayed with the window.
+    pub(super) fn overlay_keyboard(&self) -> Option<Option<std::time::Duration>> {
+        let shown = self
+            .chrome_popup
             .shown
             .as_ref()
-            .is_some_and(|shown| shown.shows == Shows::Overlay && shown.keyboard != Some(false))
+            .filter(|shown| shown.shows == Shows::Overlay)?;
+        match shown.keyboard {
+            Some(true) => Some(None),
+            Some(false) => None,
+            None => KEYBOARD_HANDOFF
+                .checked_sub(shown.handoff.elapsed())
+                .filter(|left| !left.is_zero())
+                .map(Some),
+        }
     }
 
     /// Whether the open rename's draft is the reader's own rather than the
@@ -1164,6 +1200,39 @@ pub(super) mod tests {
         // Gone to another application, it closes.
         drop(app.update(Message::RefreshUi(Refresh::Focused(surface, false))));
         drop(app.update(Message::Palette(PaletteAction::KeyboardLeft)));
+        assert!(!app.palette.is_open());
+    }
+
+    /// The palette in a surface the compositor never gives the keyboard,
+    /// which stays with the window, closes once the reader leaves the
+    /// application: the window losing the keyboard long after the surface
+    /// was asked for is not the keyboard moving to it.
+    #[test]
+    fn the_palettes_surface_never_given_the_keyboard_closes_it_on_leaving() {
+        use crate::app::refresh_ui::Action as Refresh;
+        let _surfaces = WithSurfaces::on();
+        let mut app = surface_app();
+        let main = window::Id::RESERVED;
+        app.core.set_main_window_id(Some(main));
+        drop(app.update(Message::RefreshUi(Refresh::Focused(main, true))));
+        drop(app.update_palette(PaletteAction::Open));
+        show_overlay(&mut app);
+        // Just asked for, the surface may yet be told it has the keyboard.
+        drop(app.update(Message::RefreshUi(Refresh::Focused(main, false))));
+        drop(app.update(Message::Palette(PaletteAction::KeyboardLeft)));
+        assert!(app.palette.is_open(), "the keyboard may be on its way");
+        drop(app.update(Message::RefreshUi(Refresh::Focused(main, true))));
+        // Long since, it never was: the window kept the keyboard, and its
+        // losing it again is the reader leaving.
+        let shown = app.chrome_popup.shown.as_mut().expect("the overlay");
+        shown.handoff -= KEYBOARD_HANDOFF;
+        let left = || Message::Palette(PaletteAction::KeyboardLeft);
+        drop(app.update(Message::RefreshUi(Refresh::Focused(main, false))));
+        drop(app.update(left()));
+        assert!(app.palette.is_open(), "the window's loss starts the wait");
+        let shown = app.chrome_popup.shown.as_mut().expect("the overlay");
+        shown.handoff -= KEYBOARD_HANDOFF;
+        drop(app.update(left()));
         assert!(!app.palette.is_open());
     }
 
@@ -1952,6 +2021,7 @@ pub(super) mod tests {
             focus_moved: false,
             focused: None,
             keyboard: None,
+            handoff: std::time::Instant::now(),
         }
     }
 

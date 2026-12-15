@@ -1040,23 +1040,19 @@ impl Cagents {
             .height(Length::Fixed(geometry.height)),
         )
         .class(design::elevated());
-        let scrim = crate::interaction::opaque(
-            widget::mouse_area(
-                widget::container(iced::widget::Space::new())
-                    .width(Length::Fill)
-                    .height(Length::Fill)
-                    .class(cosmic::theme::Container::custom(|theme| {
-                        widget::container::Style {
-                            background: Some(iced::Background::Color(design::modal_scrim(theme))),
-                            ..Default::default()
-                        }
-                    })),
-            )
-            // Any button closes it, and nothing beneath answers the press
-            // or its release.
-            .on_press(Message::WorkspaceSwitcherDismissed(since))
-            .on_right_press(Message::WorkspaceSwitcherDismissed(since))
-            .on_middle_press(Message::WorkspaceSwitcherDismissed(since)),
+        // Any button closes it, Back and Forward included, and nothing
+        // beneath answers the press or its release.
+        let scrim = crate::interaction::dismissing_backdrop(
+            widget::container(iced::widget::Space::new())
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .class(cosmic::theme::Container::custom(|theme| {
+                    widget::container::Style {
+                        background: Some(iced::Background::Color(design::modal_scrim(theme))),
+                        ..Default::default()
+                    }
+                })),
+            Message::WorkspaceSwitcherDismissed(since),
         );
         let centered = widget::container(crate::interaction::opaque(panel))
             .center_x(Length::Fill)

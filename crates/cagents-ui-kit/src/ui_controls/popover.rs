@@ -96,7 +96,14 @@ impl<Message> Close<Message> {
 /// reader closed it with the pointer: see [`Close`]. Focus returned after a
 /// click would ring the opener for a reader who isn't on the keyboard, so
 /// then a later Tab only continues from it, as it would from focus there.
+///
+/// Nor is focus returned while a surface such as the command palette holds
+/// the keyboard over the window: the popover closed because it took its
+/// place, and the keyboard is the surface's.
 pub fn return_focus<T>(opener: widget::Id) -> iced::Task<T> {
+    if crate::interaction::front_holds_keyboard() {
+        return iced::Task::none();
+    }
     if crate::interaction::pointer_pressed_last() {
         crate::interaction::continue_tab_from(opener);
         return iced::Task::none();
@@ -1063,6 +1070,9 @@ struct HeldKeys(
     Option<iced::Rectangle>,
     /// Where a [`surface_popover`]'s anchor was last said to be.
     Option<iced::Rectangle>,
+    /// Whether a surface that took the keyboard over it, such as the command
+    /// palette, asked the open popover to close.
+    crate::interaction::Raised,
 );
 
 impl HeldKeys {
@@ -1235,6 +1245,12 @@ impl<Message: Clone> iced::advanced::Widget<Message, cosmic::Theme, cosmic::Rend
         renderer: &cosmic::Renderer,
         operation: &mut dyn iced::advanced::widget::Operation,
     ) {
+        if self.outside.is_some() {
+            tree.state
+                .downcast_mut::<HeldKeys>()
+                .3
+                .offer(layout.bounds(), operation);
+        }
         self.content
             .as_widget_mut()
             .operate(&mut tree.children[0], layout, renderer, operation);
@@ -1251,6 +1267,13 @@ impl<Message: Clone> iced::advanced::Widget<Message, cosmic::Theme, cosmic::Rend
         shell: &mut iced::advanced::Shell<'_, Message>,
         viewport: &iced::Rectangle,
     ) {
+        // Asked to close by what took its place, it closes as a press
+        // outside closes it.
+        if tree.state.downcast_mut::<HeldKeys>().3.take()
+            && let Some(outside) = &self.outside
+        {
+            shell.publish(outside.clone());
+        }
         let over_anchor = cursor.is_over(layout.bounds());
         let reported = &mut tree.state.downcast_mut::<HeldKeys>().2;
         match &self.placed {
@@ -1728,14 +1751,6 @@ fn framed<'a, Message: Clone + 'static>(
     } = close;
     let open = content.is_some();
     let mut popup = widget::popover(anchor).position(position);
-    // COSMIC answers presses beyond the anchor itself; a `Dismissal` around
-    // it answers the rest.
-    let outside = if matches!(closes, Outside::BeyondAnchor) {
-        popup = popup.on_close(outside);
-        None
-    } else {
-        Some(outside)
-    };
     if let Some(content) = content {
         // iced masks the cursor beneath an overlay only when its surface
         // reports a mouse interaction. Include the frame's padding and inert
@@ -1748,16 +1763,16 @@ fn framed<'a, Message: Clone + 'static>(
             crate::interaction::focused_escape(surface, move || dismiss.clone())
         }));
     }
-    match outside {
-        Some(outside) => Element::new(Dismissal {
-            content: popup.into(),
-            outside: open.then_some(outside),
-            closes,
-            holds_keys: false,
-            placed: None,
-        }),
-        None => popup.into(),
-    }
+    // A `Dismissal` around it answers presses outside it, beyond the anchor
+    // as COSMIC's own test does or as `closes` asks otherwise, and closes it
+    // when a surface that takes the keyboard takes its place.
+    Element::new(Dismissal {
+        content: popup.into(),
+        outside: open.then_some(outside),
+        closes,
+        holds_keys: false,
+        placed: None,
+    })
 }
 
 /// A full-width menu action with a stable icon column and a secondary

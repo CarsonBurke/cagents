@@ -4718,7 +4718,7 @@ fn project_drag_label_stays_plain_and_inset_navigation_states_are_rounded() {
         hovered,
         pressed,
         ..
-    } = row_button_style::<false, false>(false)
+    } = row_button_style::<false, false, SIDEBAR_FILL>(false)
     else {
         unreachable!();
     };
@@ -4746,7 +4746,7 @@ fn project_drag_label_stays_plain_and_inset_navigation_states_are_rounded() {
         hovered,
         pressed,
         disabled,
-    } = row_button_style::<true, false>(true)
+    } = row_button_style::<true, false, SIDEBAR_FILL>(true)
     else {
         unreachable!();
     };

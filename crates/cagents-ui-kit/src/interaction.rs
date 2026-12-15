@@ -25,6 +25,9 @@ pub mod hover_hold;
 pub use hover_hold::hover_region;
 mod context_menu;
 mod keyed_list;
+mod raised;
+pub(crate) use raised::Raised;
+pub use raised::{dismissing_backdrop, front_holds_keyboard};
 mod list_navigation;
 pub use list_navigation::{UniformRows, reveal_list_selection, selection_offset};
 mod reveal_focus;
@@ -1512,9 +1515,9 @@ pub fn layer<'a, Message: 'a>(
 
 /// `content`, a transient surface such as the command palette, over the
 /// rest of its region, which is inert while it is up: a press of any button
-/// there, or a touch, only `dismiss`es it, as a palette in VS Code or Zed
-/// closes on a click away, and nothing beneath answers the press or shows a
-/// hover meanwhile. Placed as the front of a layer, such as
+/// there, Back and Forward included, or a touch, only `dismiss`es it, as
+/// a palette in VS Code or Zed closes on a click away, and nothing beneath
+/// answers the press or shows a hover meanwhile. Placed as the front of a layer, such as
 /// [`focus_holding_layer`], the press's release stays with the front too,
 /// so it opens no context menu beneath once the surface has closed. Wrap
 /// the surface itself in [`opaque`] so its own presses, such as on its
@@ -1533,12 +1536,7 @@ pub fn click_away<'a, Message: Clone + 'a>(
             .height(Length::Fill)
     };
     let backdrop = match dismiss {
-        Some(dismiss) => opaque(
-            widget::mouse_area(space())
-                .on_press(dismiss.clone())
-                .on_right_press(dismiss.clone())
-                .on_middle_press(dismiss),
-        ),
+        Some(dismiss) => dismissing_backdrop(space(), dismiss),
         None => space().into(),
     };
     layer(backdrop, content.into())
@@ -1557,8 +1555,10 @@ pub fn click_away<'a, Message: Clone + 'a>(
 /// no app state records a focus the field never keeps (its `on_unfocus`
 /// doesn't fire for this). A press in `base` reads nothing from the
 /// clipboard either, so a middle click pastes no primary selection beneath
-/// `front`. A popup `base` raised, such as a picker, is kept but not shown
-/// until `front` lets go, rather than drawn over it and answering presses.
+/// `front`. A popup `base` raised, such as a picker, is asked to close as
+/// `front` takes the keyboard, as a press outside it would close it, so it
+/// doesn't come back once `front` lets go; until it has, it isn't drawn
+/// over `front` or answering presses.
 pub fn focus_holding_layer<'a, Message: 'a>(
     base: Element<'a, Message>,
     front: Element<'a, Message>,
@@ -1652,8 +1652,22 @@ impl Held {
 /// releases go to the front alone, even once it has closed: a press that
 /// dismissed it, such as a right press beyond the command palette, would
 /// otherwise end in the base, where a release opens a context menu.
+///
+/// Beside them, whether the front held the keyboard when it last saw an
+/// event: a front that has just taken it closes the popups raised beneath
+/// it, see [`raised`].
 #[derive(Default)]
-struct FrontPresses(Vec<Held>);
+struct FrontPresses(Vec<Held>, bool);
+
+impl Drop for FrontPresses {
+    /// A front gone while it held the keyboard, with its window or its
+    /// place in the view, holds it no longer.
+    fn drop(&mut self) {
+        if self.1 {
+            raised::set_front_holds_keyboard(false);
+        }
+    }
+}
 
 impl<Message> Widget<Message, Theme, Renderer> for Layers<'_, Message> {
     fn tag(&self) -> tree::Tag {
@@ -1736,6 +1750,31 @@ impl<Message> Widget<Message, Theme, Renderer> for Layers<'_, Message> {
         shell: &mut Shell<'_, Message>,
         viewport: &Rectangle,
     ) {
+        let held = &mut tree.state.downcast_mut::<FrontPresses>().1;
+        if std::mem::replace(held, self.front_holds_focus) != self.front_holds_focus {
+            raised::set_front_holds_keyboard(self.front_holds_focus);
+            // A popup raised beneath, such as a chat's account picker, would
+            // wait hidden for the front to close and come back then, to be
+            // closed with a second click: the front takes its place instead.
+            if self.front_holds_focus {
+                let mut close = raised::CloseRaised::default();
+                self.children[0].as_widget_mut().operate(
+                    &mut tree.children[0],
+                    layout
+                        .children()
+                        .next()
+                        .expect("layer base")
+                        .with_virtual_offset(layout.virtual_offset()),
+                    renderer,
+                    &mut close,
+                );
+                if close.asked > 0 {
+                    // A context menu closed itself in place.
+                    shell.invalidate_layout();
+                    shell.request_redraw();
+                }
+            }
+        }
         let taken = &mut tree.state.downcast_mut::<FrontPresses>().0;
         // A release the window never saw, as the pointer left it or the
         // window lost the keyboard, is given up on.
@@ -8174,6 +8213,34 @@ mod tests {
             ]
         }
 
+        /// A menu open beneath a front such as the command palette closes as
+        /// the front takes the keyboard, though it has no message of its own
+        /// to close with: it isn't there once the front closes.
+        #[test]
+        fn a_front_taking_the_keyboard_closes_a_menu_beneath() {
+            let view = |front_open: bool| {
+                let front: Element<'static, Act> = if front_open {
+                    click_away(
+                        cosmic::iced::widget::Space::new().width(10).height(10),
+                        None,
+                    )
+                } else {
+                    cosmic::iced::widget::Space::new().into()
+                };
+                focus_holding_layer(row(3), front, front_open)
+            };
+            let mut frames = Frames::new();
+            let _ = frames.frame(view(false), &[], ANCHOR);
+            let _ = frames.frame(view(false), &right_click(), ANCHOR);
+            let _ = frames.frame(view(false), &[redraw()], ANCHOR);
+            assert!(frames.menu_is_open(view(false)), "a right click opened it");
+            let _ = frames.frame(view(true), &[redraw()], ANCHOR);
+            assert!(
+                !frames.menu_is_open(view(false)),
+                "the menu came back as the front closed"
+            );
+        }
+
         /// An open menu keeps the motions over it from everything beneath it,
         /// and the window's input trace records them all the same.
         #[test]
@@ -8338,6 +8405,206 @@ mod tests {
             assert!(
                 !frames.menu_is_open(scrolled(3, 9, 5)),
                 "no menu should survive its row being replaced"
+            );
+        }
+    }
+
+    /// Drives `element` laid out in a 400 by 300 window, with the pointer
+    /// at `at`, returning what `event` published.
+    fn sent<Message>(
+        element: &mut Element<'_, Message>,
+        tree: &mut Tree,
+        event: &Event,
+        at: Point,
+    ) -> Vec<Message> {
+        use cosmic::iced::{advanced::clipboard, advanced::layout};
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let window = Size::new(400.0, 300.0);
+        let node = element.as_widget_mut().layout(
+            tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, window),
+        );
+        let mut published = Vec::new();
+        let mut shell = Shell::new(&mut published);
+        element.as_widget_mut().update(
+            tree,
+            event,
+            Layout::new(&node),
+            mouse::Cursor::Available(at),
+            &renderer,
+            &mut clipboard::Null,
+            &mut shell,
+            &Rectangle::new(Point::ORIGIN, window),
+        );
+        published
+    }
+
+    /// A popup the window raised, such as a chat's account picker or a
+    /// composer's menu, closes as a front such as the command palette takes
+    /// the keyboard over it, as a press outside it would close it, so it
+    /// doesn't wait hidden beneath to come back as the front closes. A
+    /// popover it closes hands the keyboard back to no opener meanwhile.
+    #[test]
+    fn a_front_taking_the_keyboard_closes_the_popups_raised_beneath() {
+        #[derive(Clone, Debug, PartialEq)]
+        enum Seen {
+            PickerOutside,
+            PickerEscape,
+            ComposerClosed,
+        }
+        let view = |front_open: bool, popups_open: bool| {
+            let content = || -> Element<'_, Seen> {
+                cosmic::iced::widget::Space::new()
+                    .width(40)
+                    .height(40)
+                    .into()
+            };
+            let picker = crate::ui_controls::popover(
+                widget::button::text("Account"),
+                popups_open.then(content),
+                widget::popover::Position::Bottom,
+                crate::ui_controls::Close::new(
+                    Seen::PickerOutside,
+                    Id::new("raised.opener"),
+                    |_| Seen::PickerEscape,
+                ),
+            );
+            let composer = composer_popover(
+                widget::button::text("+"),
+                popups_open.then(content),
+                Seen::ComposerClosed,
+            );
+            let base = widget::column::with_children(vec![
+                widget::Space::new().height(100).into(),
+                picker,
+                composer,
+            ]);
+            let front: Element<'_, Seen> = if front_open {
+                click_away(content(), None)
+            } else {
+                cosmic::iced::widget::Space::new().into()
+            };
+            focus_holding_layer(base.into(), front, front_open)
+        };
+        let redraw = Event::Window(window::Event::RedrawRequested(
+            cosmic::iced::time::Instant::now(),
+        ));
+        let away = Point::new(390.0, 290.0);
+        let mut element = view(false, true);
+        let mut tree = Tree::new(element.as_widget());
+        assert_eq!(sent(&mut element, &mut tree, &redraw, away), []);
+        assert!(!front_holds_keyboard());
+        element = view(true, true);
+        tree.diff(element.as_widget_mut());
+        let mut closed = sent(&mut element, &mut tree, &redraw, away);
+        closed.sort_by_key(|seen| format!("{seen:?}"));
+        assert_eq!(closed, [Seen::ComposerClosed, Seen::PickerOutside]);
+        assert!(front_holds_keyboard(), "a closed popover returns no focus");
+        let returned: cosmic::iced::Task<()> =
+            crate::ui_controls::return_focus(Id::new("raised.opener"));
+        assert!(
+            returned.units() == 0,
+            "no focus goes back beneath the front"
+        );
+        // Asked once: the app closed them, and nothing more is asked.
+        element = view(true, false);
+        tree.diff(element.as_widget_mut());
+        assert_eq!(sent(&mut element, &mut tree, &redraw, away), []);
+        // A popup opened while the front stays up isn't asked again.
+        element = view(true, true);
+        tree.diff(element.as_widget_mut());
+        assert_eq!(sent(&mut element, &mut tree, &redraw, away), []);
+        element = view(false, true);
+        tree.diff(element.as_widget_mut());
+        assert_eq!(sent(&mut element, &mut tree, &redraw, away), []);
+        assert!(
+            !front_holds_keyboard(),
+            "the keyboard is the window's again"
+        );
+        // A front whose window closed while it held the keyboard holds it
+        // no longer.
+        element = view(true, false);
+        tree.diff(element.as_widget_mut());
+        let _ = sent(&mut element, &mut tree, &redraw, away);
+        assert!(front_holds_keyboard());
+        drop((element, tree));
+        assert!(!front_holds_keyboard(), "a closed window's front let go");
+    }
+
+    /// A press of any button beyond a transient surface, Back and Forward
+    /// and the rest included, or a touch, dismisses it, and nothing beneath
+    /// answers; a press on the surface itself does not. So it is over every
+    /// kind of layer: one beside its base, one that takes the keyboard, one
+    /// that owns its region, and one that hides its base.
+    #[test]
+    fn any_press_beyond_a_click_away_surface_dismisses_it() {
+        use cosmic::iced::touch;
+        #[derive(Clone, Debug, PartialEq)]
+        enum Seen {
+            Dismiss,
+            Base,
+        }
+        let view = |kind: usize| {
+            let base = widget::mouse_area(
+                cosmic::iced::widget::Space::new()
+                    .width(Length::Fill)
+                    .height(Length::Fill),
+            )
+            .on_press(Seen::Base)
+            .on_right_press(Seen::Base)
+            .on_middle_press(Seen::Base);
+            let front = click_away(
+                opaque(cosmic::iced::widget::Space::new().width(40).height(40)),
+                Some(Seen::Dismiss),
+            );
+            match kind {
+                0 => layer(base.into(), front),
+                1 => focus_holding_layer(base.into(), front, true),
+                2 => covering_layer(base.into(), front),
+                _ => exclusive_layer(base.into(), Some(front)),
+            }
+        };
+        for kind in 0..4 {
+            let mut element = view(kind);
+            let mut tree = Tree::new(element.as_widget());
+            let beyond = Point::new(200.0, 200.0);
+            for button in [
+                mouse::Button::Left,
+                mouse::Button::Right,
+                mouse::Button::Middle,
+                mouse::Button::Back,
+                mouse::Button::Forward,
+                mouse::Button::Other(9),
+            ] {
+                let press = Event::Mouse(mouse::Event::ButtonPressed(button));
+                assert_eq!(
+                    sent(&mut element, &mut tree, &press, beyond),
+                    [Seen::Dismiss],
+                    "layer {kind}: {button:?}"
+                );
+                let on_surface = Point::new(20.0, 20.0);
+                assert_eq!(
+                    sent(&mut element, &mut tree, &press, on_surface),
+                    [],
+                    "layer {kind}: {button:?}"
+                );
+            }
+            let touch = |position| {
+                Event::Touch(touch::Event::FingerPressed {
+                    id: touch::Finger(0),
+                    position,
+                })
+            };
+            // A finger's press is where the finger is; the pointer is there.
+            assert_eq!(
+                sent(&mut element, &mut tree, &touch(beyond), beyond),
+                [Seen::Dismiss]
+            );
+            let on_surface = Point::new(20.0, 20.0);
+            assert_eq!(
+                sent(&mut element, &mut tree, &touch(on_surface), on_surface),
+                []
             );
         }
     }

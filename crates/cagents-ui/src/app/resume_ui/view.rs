@@ -377,22 +377,24 @@ impl Cagents {
             },
         );
         let rows = crate::ui_controls::listbox::listbox(rows, listbox_id(), "Conversations");
-        crate::interaction::overflow_fade_y(
-            widget::scrollable(rows)
-                .id(results_id())
-                .direction(iced::widget::scrollable::Direction::Vertical(
-                    design::scrollbar(),
-                ))
-                .class(cosmic::style::iced::Scrollable::Minimal)
-                .on_scroll(|viewport| {
-                    Message::ResumeConversation(Action::Scrolled {
-                        offset: viewport.absolute_offset().y,
-                        viewport: viewport.bounds().height,
-                    })
-                })
-                .width(Length::Fill)
-                .height(Length::Fill),
-            workspace_switcher::panel_color,
+        // Scrolling is told only when it would build other rows, not on
+        // every frame it moves.
+        ROWS.report_scroll(
+            crate::interaction::overflow_fade_y(
+                widget::scrollable(rows)
+                    .id(results_id())
+                    .direction(iced::widget::scrollable::Direction::Vertical(
+                        design::scrollbar(),
+                    ))
+                    .class(cosmic::style::iced::Scrollable::Minimal)
+                    .width(Length::Fill)
+                    .height(Length::Fill),
+                workspace_switcher::panel_color,
+            ),
+            state.scroll,
+            state.viewport,
+            state.visible.len(),
+            |offset, viewport| Message::ResumeConversation(Action::Scrolled { offset, viewport }),
         )
     }
 
