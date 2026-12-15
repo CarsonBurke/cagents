@@ -102,10 +102,7 @@ jobs:
       - name: Check every published release can update live to this source
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          git fetch --quiet --depth=1 --no-tags origin '+refs/tags/v*:refs/tags/v*'
-          version=$(sed -n '/^\[package\]/,/^\[/{s/^version = "\([^"]*\)"$/\1/p;}' Cargo.toml)
-          scripts/release-actions require-update-sources "$(git rev-parse HEAD)" "$version"
+        run: scripts/release-actions require-live-sources "$(git rev-parse HEAD)"
 
       - name: Check every bundled asset's current hash is recorded last
         run: |
