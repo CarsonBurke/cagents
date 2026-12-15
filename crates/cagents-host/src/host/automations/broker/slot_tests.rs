@@ -88,10 +88,11 @@ impl SlotFixture {
                 name: name.into(),
                 prompt: self.request.prompt.clone(),
                 agent: spec,
-                schedule: Schedule {
+                when: crate::automations::When::Schedule(Schedule {
                     pattern: SchedulePattern::Hourly { minute: 0 },
                     timezone: "UTC".into(),
-                },
+                }),
+                builtin: None,
                 visibility: None,
                 session_mode: SessionMode::Fresh,
                 precheck: None,
@@ -374,13 +375,13 @@ fn an_update_defers_manual_and_scheduled_automation_admission() {
     let manual = fixture.create("Manual after update");
     let scheduled = fixture.create("Scheduled after update");
     let mut definition = scheduled.definition;
-    definition.schedule.pattern = SchedulePattern::Cron {
+    definition.when.schedule_mut().unwrap().pattern = SchedulePattern::Cron {
         expression: "* * * * *".into(),
     };
     let scheduled =
         service::edit(&fixture.host, scheduled.id, scheduled.revision, definition).unwrap();
     let now = service::now().unwrap();
-    let occurrence = Compiled::new(&scheduled.definition.schedule)
+    let occurrence = Compiled::new(scheduled.definition.when.schedule().unwrap())
         .unwrap()
         .next_after(now - 60_000)
         .unwrap();
@@ -536,12 +537,12 @@ fn an_update_drain_holds_new_automation_turns_until_it_ends() {
     let manual = fixture.create("Manual during a drain");
     let scheduled = fixture.create("Scheduled during a drain");
     let mut definition = scheduled.definition;
-    definition.schedule.pattern = SchedulePattern::Cron {
+    definition.when.schedule_mut().unwrap().pattern = SchedulePattern::Cron {
         expression: "* * * * *".into(),
     };
     let scheduled =
         service::edit(&fixture.host, scheduled.id, scheduled.revision, definition).unwrap();
-    let occurrence = Compiled::new(&scheduled.definition.schedule)
+    let occurrence = Compiled::new(scheduled.definition.when.schedule().unwrap())
         .unwrap()
         .next_after(now - 60_000)
         .unwrap();

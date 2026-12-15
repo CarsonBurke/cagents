@@ -3,14 +3,15 @@
 use super::*;
 use crate::terminal_ipc::named::{
     AccountsHistory, AgentSchedule, ArtifactShow, AttachCheckedTerminal,
-    AttachCheckedTerminalReply, AutomationOpenPane, AutomationRunDetail, AutomationRunDetailReply,
-    AutomationRunLookup, AutomationWithVisibility, AutomationWithVisibilityReply, CandidateList,
-    CandidateRevision, ChatAnswerPending, ChatAnswerPendingReply, ChatAutomations, ChatChildren,
-    ChatOpenHistory, ChatOpenHistoryReply, ChatPendingRequests, ChatPendingRequestsReply,
-    MobileSessions, NamedEnvelope, Operation, PendingRequestLine, PhoneWatching,
-    PhoneWatchingReply, PrepareTerminalTranscript, RecoverTerminal, ReopenObservedProject,
-    ReopenObservedProjectReply, ResolveExistingChat, RoutingUsage, TerminalHookActivity,
-    UpdateInterruptionImpact, WorkspaceSequence, WorkspaceSequenceReply,
+    AttachCheckedTerminalReply, AutomationJson, AutomationOpenPane, AutomationRunDetail,
+    AutomationRunDetailReply, AutomationRunLookup, AutomationWithVisibility,
+    AutomationWithVisibilityReply, CandidateList, CandidateRevision, ChatAnswerPending,
+    ChatAnswerPendingReply, ChatAutomations, ChatChildren, ChatOpenHistory, ChatOpenHistoryReply,
+    ChatPendingRequests, ChatPendingRequestsReply, MobileSessions, NamedEnvelope, Operation,
+    PendingRequestLine, PhoneWatching, PhoneWatchingReply, PrepareTerminalTranscript,
+    RecoverTerminal, ReopenObservedProject, ReopenObservedProjectReply, ResolveExistingChat,
+    RoutingUsage, TerminalHookActivity, UpdateInterruptionImpact, WorkspaceSequence,
+    WorkspaceSequenceReply,
 };
 
 /// One exact reservation may ask this connection’s daemon to choose its path.
@@ -395,9 +396,33 @@ fn dispatch(
             if let Some(definition) = operation.definition_mut() {
                 definition.visibility = visibility;
             }
+            refuse_event_automation_to_older_peer(host, &operation)?;
             let (response, extras) =
                 automation_response(host, client_id, stream, authority, operation)?;
+            if carries_event_definition(&response) {
+                return Err(needs_newer_peer());
+            }
             reply::<AutomationWithVisibility>(
+                frame,
+                proof,
+                AutomationWithVisibilityReply(response),
+                extras,
+            )
+        }
+        Some(AutomationJson::CAPABILITY) => {
+            let AutomationJson {
+                authority,
+                operation,
+            } = frame.decode_payload().map_err(|_| {
+                ProtocolError::new(
+                    ProtocolErrorCode::InvalidRequest,
+                    "invalid automation request payload",
+                    false,
+                )
+            })?;
+            let (response, extras) =
+                automation_response(host, client_id, stream, authority, operation)?;
+            reply::<AutomationJson>(
                 frame,
                 proof,
                 AutomationWithVisibilityReply(response),
@@ -801,6 +826,53 @@ fn dispatch(
             false,
         )),
     }
+}
+
+/// A peer on [`AutomationWithVisibility`] predates automations an event
+/// starts and reads every definition as a schedule. It is refused anything
+/// about one, before it changes it, rather than sent a definition it can't
+/// read; [`AutomationJson`] carries them to newer peers.
+fn refuse_event_automation_to_older_peer(
+    host: &SharedHost,
+    operation: &crate::automations::Request,
+) -> Result<(), ProtocolError> {
+    use crate::automations::Request;
+    let (Request::Show { id } | Request::Edit { id, .. } | Request::SetEnabled { id, .. }) =
+        operation
+    else {
+        return Ok(());
+    };
+    let registry = super::super::agent_execution::registry(host)
+        .map_err(|error| ProtocolError::new(ProtocolErrorCode::Internal, error, true))?;
+    // A missing automation is the request's own refusal to give.
+    let event = registry
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .automation(*id)
+        .is_ok_and(|automation| automation.definition.when.is_event());
+    if event {
+        return Err(needs_newer_peer());
+    }
+    Ok(())
+}
+
+fn carries_event_definition(response: &crate::automations::Response) -> bool {
+    use crate::automations::Response;
+    match response {
+        Response::Automation(automation) => automation.definition.when.is_event(),
+        Response::Proposal(proposal) => {
+            proposal.definition.when.is_event() || proposal.requested.when.is_event()
+        }
+        _ => false,
+    }
+}
+
+fn needs_newer_peer() -> ProtocolError {
+    ProtocolError::new(
+        ProtocolErrorCode::InvalidRequest,
+        crate::automations::NEEDS_NEWER_PEER,
+        false,
+    )
 }
 
 fn automation_response(

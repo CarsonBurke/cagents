@@ -513,6 +513,13 @@ fn announce_applied_edit(
     ) {
         super::automations::wake(host);
     }
+    // The first project opened is where the built-in automations are added.
+    if matches!(
+        edit,
+        ModelEdit::OpenProject { .. } | ModelEdit::ReopenProject { .. }
+    ) {
+        super::automations::prompts::automations_changed(host);
+    }
     tracing::debug!(
         operation = "workspace-model-edit",
         sequence = applied.receipt.sequence,

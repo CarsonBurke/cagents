@@ -38,7 +38,6 @@ mod lifecycle;
 mod lock;
 mod model;
 mod notifications;
-mod permission_review;
 #[cfg(all(test, target_os = "linux"))]
 mod provider_shutdown_tests;
 mod provider_status;
@@ -60,6 +59,7 @@ mod update_recovery;
 #[cfg(all(test, target_os = "linux"))]
 #[path = "../../../../tests/support/user_fixture.rs"]
 mod user_fixture;
+mod wake;
 mod work;
 mod workspace;
 mod worktree_removal;
@@ -1887,11 +1887,13 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     if !recovery_only && !workspace_reopening(&host) {
         candidates::repair_pending_feedback(&host);
     }
-    let mut permission_reviewer = if recovery_only || workspace_reopening(&host) {
+    let mut prompt_answering = if recovery_only || workspace_reopening(&host) {
         None
     } else {
-        permission_review::start(&host)
-            .inspect_err(|error| tracing::warn!(%error, "the Permission reviewer is unavailable"))
+        automations::prompts::start(&host)
+            .inspect_err(
+                |error| tracing::warn!(%error, "answering permission prompts is unavailable"),
+            )
             .ok()
     };
     let mut schedule_service = if recovery_only || workspace_reopening(&host) {
@@ -2082,9 +2084,9 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
                         |error| tracing::warn!(%error, "scheduled automations are unavailable"),
                     )
                     .ok();
-                permission_reviewer = permission_review::start(&host)
+                prompt_answering = automations::prompts::start(&host)
                     .inspect_err(
-                        |error| tracing::warn!(%error, "the Permission reviewer is unavailable"),
+                        |error| tracing::warn!(%error, "answering permission prompts is unavailable"),
                     )
                     .ok();
                 schedule_service = schedules::start(&host)
@@ -2176,8 +2178,9 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
                     #[cfg(target_os = "linux")]
                     drop(workspace_retry.take());
                     drop(stall_watch.take());
+                    // Before the broker, which starts its runs.
+                    drop(prompt_answering.take());
                     drop(automation_broker.take());
-                    drop(permission_reviewer.take());
                     drop(schedule_service.take());
                     drop(courier.take());
                     host.lock().unwrap_or_else(|p| p.into_inner()).work = None;
@@ -2295,8 +2298,8 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
         // The committed-successor path keeps its existing intentional transfer
         // behavior and never seals absence or closes reaper admission.
         drop(stall_watch);
+        drop(prompt_answering);
         drop(automation_broker);
-        drop(permission_reviewer);
         drop(schedule_service);
         drop(courier);
         host.lock().unwrap_or_else(|p| p.into_inner()).work = None;

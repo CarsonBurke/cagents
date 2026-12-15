@@ -46,7 +46,6 @@ mod gh;
 mod linear;
 mod messages;
 mod mobile_notify;
-mod permission_review;
 #[cfg(test)]
 mod project_channel_authority_tests;
 mod providers;
@@ -1026,7 +1025,6 @@ fn staged_command_requires_daemon(command: &TopCommand) -> bool {
         | TopCommand::Artifact { .. }
         | TopCommand::Automation { .. }
         | TopCommand::Command { .. }
-        | TopCommand::PermissionReviewer { .. }
         | TopCommand::Work { .. }
         | TopCommand::Candidates { .. }
         | TopCommand::Account { .. }
@@ -1142,7 +1140,6 @@ fn execute_with_model_context(
             Some(context) => commands::execute(command, &context),
             None => commands::execute(command, &ServiceRequestContext::capture()),
         },
-        TopCommand::PermissionReviewer { command } => permission_review::execute(command),
         TopCommand::Work { command, list } => {
             let command = command.unwrap_or(WorkCommand::List(list));
             match service_context {

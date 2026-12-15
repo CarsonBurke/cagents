@@ -37,6 +37,7 @@ fn add_started_run(registry: &mut Registry) -> Run {
             },
             None,
             true,
+            None,
             200,
         )
         .unwrap()

@@ -133,14 +133,14 @@ impl Runtime {
         }
         controls
     }
-    /// The conversation's permissions popover. `permission_reviewer` says
-    /// whether the Permission reviewer answers its approvals, as the
-    /// transcript's prompts say.
+    /// The conversation's permissions popover. `prompt_answering` says
+    /// which automation answers its approvals, as the transcript's prompts
+    /// say.
     pub(super) fn permissions_view<'a>(
         &'a self,
         enabled: bool,
         width: f32,
-        permission_reviewer: Option<crate::permission_review_ui::SessionReview>,
+        prompt_answering: Option<crate::prompt_answering_ui::SessionReview>,
     ) -> Element<'a, Message> {
         let target = self.target;
         let snapshot = &self.snapshot;
@@ -219,9 +219,9 @@ impl Runtime {
                 None,
                 enabled,
                 view::RequestSurface::Permissions,
-                permission_reviewer
+                prompt_answering
                     .as_ref()
-                    .map(|review| (review.prompt(&request.id), review.error.clone())),
+                    .map(|review| review.note(&request.id)),
             ));
         }
         self.denial_inputs.borrow_mut().retain(|id, _| {

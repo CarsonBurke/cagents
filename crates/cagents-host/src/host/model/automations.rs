@@ -67,6 +67,76 @@ pub(super) fn migrate(tx: &rusqlite::Transaction<'_>) -> Result<(), String> {
     ).map_err(|error| error.to_string())
 }
 
+/// Schema 60: a firing keeps the input its event gave it, and an automation
+/// that is a built-in default says which, at most one of each alive. Saved
+/// definitions are unchanged: a scheduled one keeps its `schedule` key, and
+/// only one an event starts, which none was before, says so instead.
+pub(super) fn migrate_when(tx: &Transaction<'_>) -> Result<(), String> {
+    tx.execute_batch(
+        "ALTER TABLE automation_firings ADD COLUMN input TEXT;
+         ALTER TABLE automations ADD COLUMN builtin TEXT;
+         CREATE UNIQUE INDEX automations_by_builtin ON automations(builtin)
+             WHERE builtin IS NOT NULL AND deleted_ms IS NULL;",
+    )
+    .map_err(|error| error.to_string())
+}
+
+/// Undoes [`migrate_when`] for an older daemon, which knows only schedules
+/// and manual runs. An automation an event started has no schedule it could
+/// keep, so it becomes a removed one, its history kept, with a schedule it
+/// never runs on; its event runs read as runs started by hand. Every
+/// definition forgets the built-in it was.
+pub(super) fn downgrade_when(tx: &Transaction<'_>) -> Result<(), String> {
+    const NEVER: &str = r#"{"pattern":{"daily":{"hour":0,"minute":0}},"timezone":"UTC"}"#;
+    // Each saved definition: its table, column and path in that column.
+    const DEFINITIONS: [(&str, &str, &str); 4] = [
+        ("automations", "record", "$.definition"),
+        ("automation_revisions", "definition", "$"),
+        ("automation_proposals", "record", "$.requested"),
+        ("automation_proposals", "record", "$.definition"),
+    ];
+    let evented = |column: &str, path: &str| {
+        format!(
+            "json_valid({column}) AND json_type({column}, '{path}') = 'object'
+             AND json_type({column}, '{path}.schedule') IS NOT 'object'"
+        )
+    };
+    let mut batch = format!(
+        "UPDATE automation_firings SET record = json_set(json_remove(record, '$.trigger'),
+             '$.trigger', json_object('manual', json_object('request',
+                 json_extract(record, '$.trigger.permission_prompts.request'))))
+             WHERE json_valid(record)
+               AND json_type(record, '$.trigger.permission_prompts') IS NOT NULL;
+         UPDATE automations SET enabled = 0, next_due_ms = NULL, active_firing = NULL,
+             deleted_ms = COALESCE(deleted_ms, updated_ms),
+             record = json_set(record, '$.enabled', json('false'), '$.next', NULL,
+                 '$.active_firing', NULL),
+             summary = CASE WHEN json_valid(summary) THEN json_set(summary,
+                 '$.enabled', json('false'), '$.next', NULL, '$.active_firing', NULL)
+                 ELSE summary END
+             WHERE {};",
+        evented("record", "$.definition"),
+    );
+    for (table, column, path) in DEFINITIONS {
+        batch.push_str(&format!(
+            "UPDATE {table} SET {column} = json_remove(json_set({column}, '{path}.schedule',
+                 json('{NEVER}')), '{path}.permission_prompt')
+                 WHERE {};
+             UPDATE {table} SET {column} = json_remove({column}, '{path}.builtin')
+                 WHERE json_valid({column}) AND json_type({column}, '{path}.builtin') IS NOT NULL;",
+            evented(column, path),
+        ));
+    }
+    batch.push_str(
+        "UPDATE automations SET summary = json_remove(summary, '$.event', '$.builtin')
+             WHERE json_valid(summary);
+         DROP INDEX automations_by_builtin;
+         ALTER TABLE automations DROP COLUMN builtin;
+         ALTER TABLE automation_firings DROP COLUMN input;",
+    );
+    tx.execute_batch(&batch).map_err(|error| error.to_string())
+}
+
 pub(super) fn close_project(
     tx: &Transaction<'_>,
     repository: &str,
@@ -1103,11 +1173,6 @@ impl Registry {
         let crate::agent_execution::Origin::Automation { id } = &accepted.agent.origin else {
             return Ok(true);
         };
-        // The Permission reviewer's turns have no firing: the daemon starts
-        // each one itself, while the reviewer is on.
-        if *id == crate::permission_review::AUTOMATION_ID {
-            return Ok(true);
-        }
         let record = tx
             .query_row(
                 "SELECT record FROM automation_firings WHERE run_id=?1",
@@ -1128,11 +1193,7 @@ impl Registry {
         }
         if automation.execution_revision != firing.revision
             || automation.blocked.is_some()
-            || (!automation.enabled
-                && matches!(
-                    firing.trigger,
-                    crate::automations::Trigger::Scheduled { .. }
-                ))
+            || (!automation.enabled && firing.trigger.follows_enabled())
         {
             // The caller proved no dispatch claim exists in this transaction.
             // This is a known cancellation, not an uncertain provider outcome.
@@ -1258,7 +1319,12 @@ impl Registry {
             skip: Some(SkipReason::MissedDeadline),
             diagnostic: Some(format!(
                 "Older scheduled occurrences were skipped. Next eligible occurrence: {} ({})",
-                next.local, automation.definition.schedule.timezone
+                next.local,
+                automation
+                    .definition
+                    .when
+                    .schedule()
+                    .map_or("", |schedule| schedule.timezone.as_str())
             )),
             skipped_occurrences: None,
         };
@@ -1544,49 +1610,40 @@ impl Registry {
         confirmed: bool,
         now_ms: u64,
     ) -> Result<Automation, String> {
-        if next.is_some() && !confirmed {
+        let enabled = next.is_some();
+        self.set_enabled(id, expected_revision, enabled, next, confirmed, now_ms)
+    }
+
+    /// Turns an automation started by an event, which has no next
+    /// occurrence, on or off.
+    pub(crate) fn set_event_automation_enabled(
+        &mut self,
+        id: Uuid,
+        expected_revision: u64,
+        enabled: bool,
+        confirmed: bool,
+        now_ms: u64,
+    ) -> Result<Automation, String> {
+        self.set_enabled(id, expected_revision, enabled, None, confirmed, now_ms)
+    }
+
+    fn set_enabled(
+        &mut self,
+        id: Uuid,
+        expected_revision: u64,
+        enabled: bool,
+        next: Option<Occurrence>,
+        confirmed: bool,
+        now_ms: u64,
+    ) -> Result<Automation, String> {
+        if enabled && !confirmed {
             return Err("Confirm unattended execution before enabling this automation".into());
         }
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|error| error.to_string())?;
-        let mut automation = read_automation(&tx, id)?;
-        require_revision(&automation, expected_revision)?;
-        if next.is_some() {
-            require_project(&tx, &automation.definition)?;
-            if automation.blocked.is_some() {
-                return Err("Resolve the interrupted run before enabling this automation".into());
-            }
-        }
-        automation.enabled = next.is_some();
-        automation.next = next;
-        let target_identity =
-            read_target_identity(&tx, automation.id, automation.execution_revision)?;
-        automation.revision = automation
-            .revision
-            .checked_add(1)
-            .ok_or("Automation revision overflow")?;
-        automation.execution_revision = automation.revision;
-        automation.updated_ms = now_ms;
-        write_revision(&tx, &automation, &target_identity)?;
-        write_automation(&tx, &automation)?;
-        automation_audit::record(
-            &tx,
-            &automation,
-            if automation.enabled {
-                LifecycleCause::Enabled
-            } else {
-                LifecycleCause::Disabled
-            },
-            None,
-        )?;
-        history::prune(
-            &tx,
-            Some(automation.id),
-            now_ms,
-            crate::automations::HISTORY_RETAINED_ROWS,
-        )?;
+        let automation = set_enabled_in(&tx, id, expected_revision, enabled, next, now_ms)?;
         tx.commit().map_err(|error| error.to_string())?;
         Ok(automation)
     }
@@ -1755,6 +1812,78 @@ pub(super) fn create_automation_in(
 /// `requested_by` proposed, which the person approved.
 pub(super) fn create_requested_automation_in(
     tx: &Transaction<'_>,
+    definition: Definition,
+    now_ms: u64,
+    target_identity: impl Into<TargetIdentity>,
+    next: Option<Occurrence>,
+    requested_by: Option<crate::agent_execution::Lineage>,
+) -> Result<Automation, String> {
+    create_automation_with_id(
+        tx,
+        Uuid::new_v4(),
+        definition,
+        now_ms,
+        target_identity,
+        next,
+        requested_by,
+    )
+}
+/// Turns `id` on or off inside `tx`, as [`Registry::set_event_automation_enabled`]
+/// and the scheduled variant do once the person has confirmed.
+pub(super) fn set_enabled_in(
+    tx: &Transaction<'_>,
+    id: Uuid,
+    expected_revision: u64,
+    enabled: bool,
+    next: Option<Occurrence>,
+    now_ms: u64,
+) -> Result<Automation, String> {
+    let mut automation = read_automation(tx, id)?;
+    require_revision(&automation, expected_revision)?;
+    if enabled {
+        if automation.definition.when.is_event() != next.is_none() {
+            return Err("Only a scheduled automation has a next occurrence".into());
+        }
+        require_project(tx, &automation.definition)?;
+        if automation.blocked.is_some() {
+            return Err("Resolve the interrupted run before enabling this automation".into());
+        }
+    }
+    automation.enabled = enabled;
+    automation.next = next;
+    let target_identity = read_target_identity(tx, automation.id, automation.execution_revision)?;
+    automation.revision = automation
+        .revision
+        .checked_add(1)
+        .ok_or("Automation revision overflow")?;
+    automation.execution_revision = automation.revision;
+    automation.updated_ms = now_ms;
+    write_revision(tx, &automation, &target_identity)?;
+    write_automation(tx, &automation)?;
+    automation_audit::record(
+        tx,
+        &automation,
+        if automation.enabled {
+            LifecycleCause::Enabled
+        } else {
+            LifecycleCause::Disabled
+        },
+        None,
+    )?;
+    history::prune(
+        tx,
+        Some(automation.id),
+        now_ms,
+        crate::automations::HISTORY_RETAINED_ROWS,
+    )?;
+    Ok(automation)
+}
+
+/// [`create_requested_automation_in`] under a chosen ID, as a built-in
+/// default keeps the one it had.
+pub(super) fn create_automation_with_id(
+    tx: &Transaction<'_>,
+    id: Uuid,
     mut definition: Definition,
     now_ms: u64,
     target_identity: impl Into<TargetIdentity>,
@@ -1763,13 +1892,14 @@ pub(super) fn create_requested_automation_in(
 ) -> Result<Automation, String> {
     let target_identity = target_identity.into();
     definition.validate()?;
+    crate::automations::builtin::check(&definition)?;
     definition
         .visibility
         .get_or_insert(crate::automations::Visibility::Headfull);
     require_project(tx, &definition)?;
     let channel = definition.agent.target.channel();
     let automation = Automation {
-        id: Uuid::new_v4(),
+        id,
         revision: 1,
         execution_revision: 1,
         definition,
@@ -1784,6 +1914,7 @@ pub(super) fn create_requested_automation_in(
         blocked: None,
         requested_by,
     };
+    require_one_builtin(tx, &automation)?;
     tx.execute(
         "INSERT INTO automations(id,revision,record,summary,enabled,next_due_ms,updated_ms,repository)
          VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
@@ -1792,6 +1923,22 @@ pub(super) fn create_requested_automation_in(
             automation.next.as_ref().map(|next| next.due_ms), now_ms,
             super::repository_key(&automation.definition.agent.target.repository)?],
     ).map_err(|error| error.to_string())?;
+    // Only a built-in names its column, as only an event run names its
+    // firing's input.
+    if let Some(key) = builtin_key(&automation) {
+        tx.execute(
+            "UPDATE automations SET builtin=?2 WHERE id=?1",
+            params![automation.id.to_string(), key],
+        )
+        .map_err(|error| error.to_string())?;
+        // Added, whether as the default or by the person: never added again
+        // unasked.
+        tx.execute(
+            "INSERT OR IGNORE INTO automation_builtins_added(key, added_ms) VALUES (?1, ?2)",
+            params![key, now_ms as i64],
+        )
+        .map_err(|error| error.to_string())?;
+    }
     write_revision(tx, &automation, &target_identity)?;
     automation_audit::record(tx, &automation, LifecycleCause::Created, None)?;
     Ok(automation)
@@ -1816,9 +1963,40 @@ fn write_automation(tx: &Connection, automation: &Automation) -> Result<(), Stri
     let last_state = last
         .map(|record| decode::<Firing>(&record).map(|firing| firing.state))
         .transpose()?;
-    tx.execute("UPDATE automations SET revision=?2,record=?3,summary=?4,enabled=?5,next_due_ms=?6,updated_ms=?7,active_firing=?8,repository=?9 WHERE id=?1 AND deleted_ms IS NULL",
-        params![automation.id.to_string(), automation.revision, encode(automation)?, encode(&automation.summary(last_state))?, automation.enabled, automation.next.as_ref().map(|next| next.due_ms), automation.updated_ms, automation.active_firing.map(|id| id.to_string()), super::repository_key(&automation.definition.agent.target.repository)?])
+    require_one_builtin(tx, automation)?;
+    tx.execute("UPDATE automations SET revision=?2,record=?3,summary=?4,enabled=?5,next_due_ms=?6,updated_ms=?7,active_firing=?8,repository=?9,builtin=?10 WHERE id=?1 AND deleted_ms IS NULL",
+        params![automation.id.to_string(), automation.revision, encode(automation)?, encode(&automation.summary(last_state))?, automation.enabled, automation.next.as_ref().map(|next| next.due_ms), automation.updated_ms, automation.active_firing.map(|id| id.to_string()), super::repository_key(&automation.definition.agent.target.repository)?, builtin_key(automation)])
         .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+fn builtin_key(automation: &Automation) -> Option<&str> {
+    automation
+        .definition
+        .builtin
+        .as_ref()
+        .map(|builtin| builtin.key.as_str())
+}
+
+/// Refuses a second live automation as the same built-in default.
+fn require_one_builtin(tx: &Connection, automation: &Automation) -> Result<(), String> {
+    let Some(key) = builtin_key(automation) else {
+        return Ok(());
+    };
+    let other: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM automations
+                 WHERE builtin=?1 AND id<>?2 AND deleted_ms IS NULL)",
+            params![key, automation.id.to_string()],
+            |row| row.get(0),
+        )
+        .map_err(|error| error.to_string())?;
+    if other {
+        return Err(format!(
+            "{} is already one of your automations",
+            crate::automations::builtin::name(key).unwrap_or(key)
+        ));
+    }
     Ok(())
 }
 
@@ -1940,6 +2118,7 @@ impl Registry {
         trigger: crate::automations::Trigger,
         next: Option<Occurrence>,
         confirmed_manual: bool,
+        input: Option<&str>,
         now_ms: u64,
     ) -> Result<Claimed, String> {
         use crate::automations::{SkipReason, Trigger};
@@ -1987,6 +2166,16 @@ impl Registry {
                 return Err("Confirm unattended execution before running this automation".into());
             }
             Trigger::Manual { .. } => {}
+            Trigger::PermissionPrompts { .. } => {
+                if !automation.enabled
+                    || !matches!(
+                        automation.definition.when,
+                        crate::automations::When::PermissionPrompt { .. }
+                    )
+                {
+                    return Err("The automation no longer answers permission prompts".into());
+                }
+            }
         }
         if automation.blocked.is_some() {
             return Err("Resolve the interrupted run before starting more work".into());
@@ -2056,6 +2245,13 @@ impl Registry {
             &key,
             definition.visibility.unwrap_or_default() == Visibility::Headfull,
         )?;
+        if let Some(input) = input {
+            tx.execute(
+                "UPDATE automation_firings SET input=?2 WHERE id=?1",
+                params![firing.id.to_string(), input],
+            )
+            .map_err(|error| error.to_string())?;
+        }
         if !project_open && definition.precheck.is_some() {
             // Project refusal is terminal before any Worker could launch.
             history::record_never_launched(&tx, &firing)?;
@@ -2343,8 +2539,7 @@ const HOLDS_PRECHECK: &str = "f.run_id IS NULL AND f.state<>'\"accepted\"'";
 /// one it was claimed under, and a scheduled one's automation is enabled.
 fn still_current(automation: &Automation, firing: &Firing) -> bool {
     automation.execution_revision == firing.revision
-        && (matches!(firing.trigger, crate::automations::Trigger::Manual { .. })
-            || automation.enabled)
+        && (!firing.trigger.follows_enabled() || automation.enabled)
 }
 
 fn slot_wait_diagnostic(refusal: &crate::agent_execution::concurrency::LimitReached) -> String {
@@ -2404,10 +2599,24 @@ fn accept_firing(
         return Ok(None);
     }
     let creates_agent = matches!(&destination, Destination::New(_));
+    // What the firing's event said follows the automation's own prompt.
+    let input: Option<String> = tx
+        .query_row(
+            "SELECT input FROM automation_firings WHERE id=?1",
+            [firing.id.to_string()],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|error| error.to_string())?
+        .flatten();
+    let prompt = match input {
+        Some(input) => format!("{}\n\n{input}", definition.prompt.trim_end()),
+        None => definition.prompt.clone(),
+    };
     let request = Submit {
         name: None,
         destination,
-        prompt: definition.prompt.clone(),
+        prompt,
         idempotency_key: key.to_owned(),
     };
     // Failure must leave a useful firing record without leaving a half-created
@@ -2549,6 +2758,9 @@ fn occurrence_key(revision: u64, trigger: &crate::automations::Trigger) -> Strin
             format!("scheduled:{revision}:{}", occurrence.local)
         }
         crate::automations::Trigger::Manual { request } => format!("manual:{request}"),
+        crate::automations::Trigger::PermissionPrompts { request, .. } => {
+            format!("prompts:{request}")
+        }
     }
 }
 
@@ -2693,10 +2905,11 @@ mod tests {
                 permission_mode: None,
                 reasoning_effort: None,
             },
-            schedule: Schedule {
+            when: crate::automations::When::Schedule(Schedule {
                 pattern: SchedulePattern::Daily { hour: 9, minute: 0 },
                 timezone: "America/Vancouver".into(),
-            },
+            }),
+            builtin: None,
             visibility: Some(crate::automations::Visibility::Headless),
             session_mode: SessionMode::Reuse,
             precheck: None,
@@ -2813,6 +3026,7 @@ mod tests {
                 },
                 None,
                 true,
+                None,
                 200,
             )
             .unwrap();
@@ -2951,6 +3165,7 @@ mod tests {
                 },
                 None,
                 true,
+                None,
                 200,
             )
             .unwrap();
@@ -3084,7 +3299,16 @@ mod tests {
             request: Uuid::new_v4(),
         };
         let claimed = registry
-            .claim_automation(automation.id, 1, None, trigger.clone(), None, true, 200)
+            .claim_automation(
+                automation.id,
+                1,
+                None,
+                trigger.clone(),
+                None,
+                true,
+                None,
+                200,
+            )
             .unwrap();
         assert!(claimed.created);
         let accepted = claimed.accepted.unwrap();
@@ -3097,7 +3321,7 @@ mod tests {
 
         let mut registry = Registry::at(&directory.path().join("model.sqlite3")).unwrap();
         let repeated = registry
-            .claim_automation(automation.id, 1, None, trigger, None, true, 300)
+            .claim_automation(automation.id, 1, None, trigger, None, true, None, 300)
             .unwrap();
         assert!(!repeated.created);
         assert!(
@@ -3161,6 +3385,7 @@ mod tests {
                     },
                     None,
                     true,
+                    None,
                     200,
                 )
                 .unwrap();
@@ -3245,6 +3470,7 @@ mod tests {
                 },
                 Some(next.clone()),
                 false,
+                None,
                 200,
             )
             .unwrap();
@@ -3301,6 +3527,7 @@ mod tests {
                 },
                 None,
                 true,
+                None,
                 200,
             )
             .unwrap();
@@ -3340,6 +3567,7 @@ mod tests {
                 },
                 None,
                 true,
+                None,
                 200,
             )
             .unwrap();
@@ -3353,6 +3581,7 @@ mod tests {
                 },
                 None,
                 true,
+                None,
                 201,
             )
             .unwrap();
@@ -3390,6 +3619,7 @@ mod tests {
                     },
                     None,
                     true,
+                    None,
                     200,
                 )
                 .unwrap();
@@ -3405,7 +3635,7 @@ mod tests {
         };
         assert!(
             registry
-                .claim_automation(extra.id, 1, None, trigger.clone(), None, true, 201)
+                .claim_automation(extra.id, 1, None, trigger.clone(), None, true, None, 201)
                 .is_err()
         );
         registry
@@ -3427,7 +3657,7 @@ mod tests {
         );
         assert!(
             registry
-                .claim_automation(extra.id, 1, None, trigger.clone(), None, true, 203)
+                .claim_automation(extra.id, 1, None, trigger.clone(), None, true, None, 203)
                 .is_err()
         );
         registry
@@ -3447,7 +3677,7 @@ mod tests {
         );
         assert!(
             registry
-                .claim_automation(extra.id, 1, None, trigger, None, true, 205)
+                .claim_automation(extra.id, 1, None, trigger, None, true, None, 205)
                 .is_ok()
         );
         assert_eq!(registry.active_automation_firings().unwrap().len(), 4);
@@ -3490,6 +3720,7 @@ mod tests {
                 },
                 None,
                 true,
+                None,
                 200,
             )
             .unwrap();
@@ -3614,6 +3845,7 @@ mod tests {
                 },
                 None,
                 true,
+                None,
                 200,
             )
             .unwrap();
@@ -3666,6 +3898,7 @@ mod tests {
                 },
                 None,
                 true,
+                None,
                 200,
             )
             .unwrap();
@@ -3704,6 +3937,7 @@ mod tests {
                 },
                 None,
                 true,
+                None,
                 202,
             )
             .unwrap();
@@ -3746,6 +3980,7 @@ mod tests {
                     },
                     None,
                     true,
+                    None,
                     200,
                 )
                 .unwrap();
@@ -3864,6 +4099,7 @@ mod tests {
                     local: "2026-09-27T09:01".into(),
                 }),
                 false,
+                None,
                 9999,
             )
             .unwrap();
@@ -3891,6 +4127,7 @@ mod tests {
                 },
                 None,
                 true,
+                None,
                 200,
             )
             .unwrap();
@@ -3928,6 +4165,7 @@ mod tests {
                 },
                 None,
                 true,
+                None,
                 200,
             )
             .unwrap();
@@ -3962,6 +4200,7 @@ mod tests {
                 },
                 None,
                 true,
+                None,
                 200,
             )
             .unwrap();
@@ -4103,6 +4342,7 @@ mod tests {
                 },
                 None,
                 true,
+                None,
                 200,
             )
             .unwrap();
@@ -4240,6 +4480,7 @@ mod tests {
                 },
                 None,
                 true,
+                None,
                 300,
             )
             .unwrap()
@@ -4390,6 +4631,7 @@ mod tests {
                     },
                     None,
                     true,
+                    None,
                     now,
                 )
                 .unwrap();
@@ -4510,6 +4752,7 @@ mod tests {
                 },
                 None,
                 true,
+                None,
                 10_000,
             )
             .unwrap()
@@ -4564,6 +4807,7 @@ mod tests {
                 },
                 None,
                 true,
+                None,
                 226,
             )
             .unwrap()
@@ -4591,6 +4835,7 @@ mod tests {
                 },
                 None,
                 true,
+                None,
                 300,
             )
             .unwrap()
@@ -4677,6 +4922,7 @@ mod tests {
                     },
                     None,
                     true,
+                    None,
                     300,
                 )
                 .unwrap()
@@ -4826,6 +5072,7 @@ mod tests {
                     },
                     None,
                     true,
+                    None,
                     300,
                 )
                 .unwrap()
@@ -4880,6 +5127,7 @@ mod tests {
                 },
                 None,
                 true,
+                None,
                 200,
             )
             .unwrap()
@@ -4929,6 +5177,7 @@ mod tests {
                     local: "following deadline".into(),
                 }),
                 false,
+                None,
                 300,
             )
             .unwrap()
@@ -5011,6 +5260,7 @@ mod tests {
                 },
                 None,
                 true,
+                None,
                 300,
             )
             .unwrap()
@@ -5094,6 +5344,7 @@ mod tests {
                     },
                     None,
                     true,
+                    None,
                     now,
                 )
                 .unwrap()
@@ -5218,6 +5469,7 @@ mod tests {
                 },
                 None,
                 true,
+                None,
                 200,
             )
             .unwrap();
@@ -5338,6 +5590,7 @@ mod tests {
                             local: "2026-09-29T09:00".into(),
                         }),
                         false,
+                        None,
                         300,
                     )
                     .unwrap()
@@ -5435,6 +5688,7 @@ mod tests {
                 },
                 None,
                 true,
+                None,
                 300,
             )
             .unwrap()
@@ -5502,6 +5756,7 @@ mod tests {
                 },
                 None,
                 true,
+                None,
                 300,
             )
             .unwrap();
@@ -5541,6 +5796,7 @@ mod tests {
                     },
                     None,
                     true,
+                    None,
                     300,
                 )
                 .unwrap();
@@ -5584,6 +5840,7 @@ mod tests {
                 },
                 None,
                 true,
+                None,
                 300,
             )
             .unwrap();
@@ -5657,6 +5914,7 @@ mod tests {
                 },
                 None,
                 true,
+                None,
                 300,
             )
             .unwrap()
@@ -5718,6 +5976,7 @@ mod tests {
                 },
                 None,
                 true,
+                None,
                 300,
             )
             .unwrap()
@@ -5781,6 +6040,7 @@ mod tests {
                 },
                 None,
                 true,
+                None,
                 200,
             )
             .unwrap();
@@ -5831,6 +6091,7 @@ mod tests {
                     },
                     None,
                     true,
+                    None,
                     230
                 )
                 .is_err()
@@ -6159,6 +6420,7 @@ mod tests {
                 },
                 None,
                 true,
+                None,
                 200,
             )
             .unwrap();
@@ -6312,6 +6574,7 @@ mod tests {
                 },
                 None,
                 true,
+                None,
                 200,
             )
             .unwrap();
@@ -6458,6 +6721,7 @@ mod tests {
                     local: "second fixture minute".into(),
                 }),
                 false,
+                None,
                 60_000,
             )
             .unwrap();
@@ -6588,6 +6852,7 @@ mod tests {
                 },
                 None,
                 true,
+                None,
                 300,
             )
             .unwrap();
@@ -6665,6 +6930,7 @@ mod tests {
                     },
                     None,
                     true,
+                    None,
                     200,
                 )
                 .unwrap();
@@ -6721,6 +6987,7 @@ mod tests {
                 },
                 None,
                 true,
+                None,
                 300,
             )
             .unwrap();

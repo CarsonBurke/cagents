@@ -320,10 +320,6 @@ fn a_full_agent_arranges_other_sessions_but_a_limited_one_and_consent_stay_bound
             },
             delivery: uuid::Uuid::new_v4(),
         },
-        ClientRequest::PermissionReviewer {
-            authority: authority(lead.id),
-            operation: crate::permission_review::Request::SetEnabled { enabled: false },
-        },
         ClientRequest::DeviceOperation {
             operation: crate::device_service::Operation::AccountsRead,
         },

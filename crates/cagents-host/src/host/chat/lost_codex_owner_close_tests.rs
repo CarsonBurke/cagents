@@ -1226,10 +1226,11 @@ fn visible_automation_settlement_closes_a_detached_codex_owner() {
                         permission_mode: None,
                         reasoning_effort: None,
                     },
-                    schedule: Schedule {
+                    when: crate::automations::When::Schedule(Schedule {
                         pattern: SchedulePattern::Daily { hour: 3, minute: 0 },
                         timezone: "UTC".into(),
-                    },
+                    }),
+                    builtin: None,
                     visibility: None,
                     session_mode: SessionMode::Fresh,
                     precheck: None,
@@ -1248,6 +1249,7 @@ fn visible_automation_settlement_closes_a_detached_codex_owner() {
                 },
                 None,
                 true,
+                None,
                 2,
             )
             .unwrap()

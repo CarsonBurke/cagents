@@ -349,8 +349,8 @@ pub(crate) struct HostState {
     /// asked for it.
     pub(super) browser_cdp: Option<Arc<super::browser_cdp::Bridge>>,
     pub(super) automations: Option<super::automations::Handle>,
-    /// Decides prompts while the person has the Permission reviewer on.
-    pub(super) permission_reviewer: Option<super::permission_review::Handle>,
+    /// Answers prompts with the automations that answer them.
+    pub(super) prompt_answering: Option<super::automations::prompts::Handle>,
     /// Keeps and runs the schedules native chats set through cagents.
     pub(super) schedules: Option<super::schedules::Handle>,
     /// Why the schedules service could not start, if it could not.
@@ -697,7 +697,7 @@ impl HostState {
             browser_cdp: None,
             peers: Default::default(),
             automations: None,
-            permission_reviewer: None,
+            prompt_answering: None,
             schedules: None,
             schedules_failed: None,
             work: None,

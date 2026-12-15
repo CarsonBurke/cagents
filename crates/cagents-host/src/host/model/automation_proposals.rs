@@ -398,12 +398,13 @@ mod tests {
                 reasoning_effort: Some("low".into()),
                 permission_mode: Some("on-request".into()),
             },
-            schedule: Schedule {
+            when: crate::automations::When::Schedule(Schedule {
                 timezone: "America/Vancouver".into(),
                 pattern: SchedulePattern::Cron {
                     expression: "30 9 * * 1,3,5".into(),
                 },
-            },
+            }),
+            builtin: None,
             visibility: None,
             session_mode: SessionMode::Fresh,
             precheck: None,
@@ -523,6 +524,7 @@ mod tests {
                 },
                 None,
                 true,
+                None,
                 300,
             )
             .unwrap()

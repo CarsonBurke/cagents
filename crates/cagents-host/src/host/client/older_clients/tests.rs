@@ -526,6 +526,7 @@ fn variants_after_the_older_protocols_are_refused_or_withheld() {
         work_responses: u32::MAX,
         agent_replies: u32::MAX,
         device_replies: u32::MAX,
+        automation_responses: u32::MAX,
     };
     assert!(!client.admits_request(&ClientRequest::List));
     assert!(client.admits_request(&ClientRequest::Connect {

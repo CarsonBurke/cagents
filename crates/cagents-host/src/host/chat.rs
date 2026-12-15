@@ -730,7 +730,7 @@ fn changed_for_instance(
             | Update::Activity { .. }
             | Update::PromptAvailable
     ) {
-        super::permission_review::wake(&host);
+        super::automations::prompts::wake(&host);
     }
     if matches!(
         &update,

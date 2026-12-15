@@ -1076,23 +1076,25 @@ fn open_projects(host: &SharedHost) -> Result<Vec<ModelProject>, String> {
 }
 
 /// Live sessions with their directories canonicalized, so a session started
-/// through a symlink still lands on its worktree. The Permission reviewer's
-/// own sessions are left out: they are its instructions, not the person's
-/// work.
+/// through a symlink still lands on its worktree. The sessions of
+/// automations that answer permission prompts are left out: they decide for
+/// the person, and are not their work.
 fn live_sessions(host: &SharedHost) -> Vec<board::LiveSession> {
     let reviewers: Vec<crate::model::TerminalId> = agent_execution::registry(host)
         .and_then(|registry| {
-            registry
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .agents(Some(&crate::agent_execution::Origin::Automation {
-                    id: crate::permission_review::AUTOMATION_ID,
-                }))
+            let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+            let mut sessions = Vec::new();
+            for id in registry.prompt_answering_automations()? {
+                sessions.extend(
+                    registry
+                        .agents(Some(&crate::agent_execution::Origin::Automation { id }))?
+                        .iter()
+                        .filter_map(|agent| agent.session.as_ref().map(|session| session.id())),
+                );
+            }
+            Ok(sessions)
         })
-        .unwrap_or_default()
-        .iter()
-        .filter_map(|agent| agent.session.as_ref().map(|session| session.id()))
-        .collect();
+        .unwrap_or_default();
     agent_execution::live_sessions(host)
         .into_iter()
         .filter(|live| !reviewers.contains(&live.id))

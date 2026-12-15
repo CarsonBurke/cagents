@@ -389,7 +389,8 @@ reach the same effect another way, and the refusal keeps a well-behaved one
 from taking the person's decision or voice. They are:
 
 - answering a session's permission requests and questions, and changing its
-  permission mode, permission settings or the Permission reviewer;
+  permission mode, permission settings or whether automations answer its
+  prompts;
 - signing in to, choosing or changing provider accounts;
 - linking another computer;
 - prompts, slash commands and side questions in another session's

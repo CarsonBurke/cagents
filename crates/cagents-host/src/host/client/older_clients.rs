@@ -54,19 +54,23 @@ pub struct OlderClient {
     /// Variants of `device_service::Reply`. A later one answers only an
     /// operation the older client cannot encode.
     device_replies: u32,
+    /// Variants of `automations::Response`. A later one answers only a
+    /// request that travels on a capability the older client lacks.
+    automation_responses: u32,
 }
 
 /// The install candidate line, 0.1.3+local.c68275e94. Its chats are carried
 /// across an update to this release and keep running its CLI.
 const CANDIDATE_LINE: OlderClient = OlderClient {
     protocol: CANDIDATE_LINE_PROTOCOL,
-    proven_at: 304,
+    proven_at: 305,
     client_requests: 74,
     server_messages: 17,
     server_responses: 40,
     work_responses: 6,
     agent_replies: 11,
     device_replies: 15,
+    automation_responses: 10,
 };
 
 const OLDER_CLIENTS: &[OlderClient] = &[CANDIDATE_LINE];
@@ -121,6 +125,7 @@ impl OlderClient {
             work_responses: u32::MAX,
             agent_replies: u32::MAX,
             device_replies: u32::MAX,
+            automation_responses: u32::MAX,
         }
     }
 
@@ -203,8 +208,10 @@ impl OlderClient {
                                     .is_some_and(|name| WORK_CHECK_REPLIES.contains(&name)))
                     }
                     ServerResponse::Automation(automation) => {
-                        self.protocol >= FIRING_WITH_SKIPPED_OCCURRENCES
-                            || !holds_a_firing(automation)
+                        variant_index(automation)
+                            .is_some_and(|index| index < self.automation_responses)
+                            && (self.protocol >= FIRING_WITH_SKIPPED_OCCURRENCES
+                                || !holds_a_firing(automation))
                     }
                     ServerResponse::Agent(reply) => {
                         variant_index(reply).is_some_and(|index| index < self.agent_replies)

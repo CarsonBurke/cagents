@@ -1,0 +1,359 @@
+use super::*;
+use crate::{
+    agent::Provider,
+    agent_execution::{Spec, Surface, Target},
+    automations::{
+        Definition, Schedule, SchedulePattern, SessionMode, Trigger, Visibility,
+        builtin::{self, PERMISSION_REVIEWER, PERMISSION_REVIEWER_ID},
+        prompts::Outcome,
+    },
+    model::ProjectKind,
+    workspace_model::ModelEdit,
+};
+
+fn identity() -> crate::automations::DirectoryIdentity {
+    crate::automations::DirectoryIdentity {
+        device: 1,
+        inode: 1,
+    }
+}
+
+fn fixture() -> (Registry, tempfile::TempDir, Target) {
+    let parent = std::env::temp_dir().canonicalize().unwrap();
+    let directory = tempfile::tempdir_in(parent).unwrap();
+    let mut registry = Registry::at(&directory.path().join("model.sqlite3")).unwrap();
+    let repository = directory.path().to_owned();
+    registry
+        .apply(&ModelEdit::OpenProject {
+            repository: repository.clone(),
+            name: "Prompt fixture".into(),
+            kind: ProjectKind::Folder,
+        })
+        .unwrap();
+    let target = Target {
+        repository: repository.clone(),
+        directory: repository,
+        placement: None,
+    };
+    (registry, directory, target)
+}
+
+fn scheduled(target: Target) -> Definition {
+    Definition {
+        name: "Review daily".into(),
+        prompt: "Review the fixture".into(),
+        agent: Spec {
+            provider: Provider::Claude,
+            account: None,
+            target,
+            surface: Surface::Chat,
+            model: None,
+            permission_mode: None,
+            reasoning_effort: None,
+        },
+        when: When::Schedule(Schedule {
+            pattern: SchedulePattern::Daily { hour: 9, minute: 0 },
+            timezone: "UTC".into(),
+        }),
+        builtin: None,
+        visibility: Some(Visibility::Headless),
+        session_mode: SessionMode::Reuse,
+        precheck: None,
+    }
+}
+
+fn request(id: &str) -> chat::Request {
+    chat::Request {
+        kind: chat::RequestKind::Approval,
+        id: id.into(),
+        title: "Push".into(),
+        description: String::new(),
+        fields: Vec::new(),
+        actions: Vec::new(),
+    }
+}
+
+fn decision(session: TerminalId, automation: Option<Uuid>, at_ms: u64) -> Decision {
+    Decision {
+        id: Uuid::new_v4(),
+        session,
+        request_id: format!("r{at_ms}"),
+        prompt: "Run tests".into(),
+        outcome: Outcome::Approved,
+        action: Some("Allow once".into()),
+        reason: "The task runs tests.".into(),
+        at_ms,
+        reviewer: None,
+        summary: String::new(),
+        automation,
+        firing: None,
+    }
+}
+
+#[test]
+fn opt_outs_decisions_and_settled_prompts_persist() {
+    let (registry, _directory, _) = fixture();
+    let (session, other) = (TerminalId::new(), TerminalId::new());
+    registry.set_prompt_opt_out(session, true).unwrap();
+    registry.set_prompt_opt_out(session, true).unwrap();
+    assert_eq!(registry.prompt_opt_outs().unwrap(), vec![session]);
+    registry.set_prompt_opt_out(session, false).unwrap();
+    assert!(registry.prompt_opt_outs().unwrap().is_empty());
+
+    let (first, second) = (Uuid::new_v4(), Uuid::new_v4());
+    for at in 0..5 {
+        registry
+            .record_prompt_decision(&decision(session, Some(first), at))
+            .unwrap();
+    }
+    registry
+        .record_prompt_decision(&decision(other, Some(second), 10))
+        .unwrap();
+    let all = registry.prompt_decisions(None, None, 100).unwrap();
+    assert_eq!(all.len(), 6);
+    assert_eq!(all[0].session, other, "newest first");
+    let at = |decisions: Vec<Decision>| {
+        decisions
+            .iter()
+            .map(|decision| decision.at_ms)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        at(registry.prompt_decisions(None, Some(session), 2).unwrap()),
+        [4, 3]
+    );
+    assert_eq!(
+        at(registry.prompt_decisions(Some(second), None, 100).unwrap()),
+        [10]
+    );
+
+    let retention = 1_000;
+    registry
+        .settle_prompt(session, &request("r1"), 1_000, retention)
+        .unwrap();
+    // Settling again keeps one entry, at its latest time.
+    registry
+        .settle_prompt(session, &request("r1"), 1_500, retention)
+        .unwrap();
+    assert_eq!(
+        registry.settled_prompts(1_500, retention).unwrap(),
+        vec![Settled {
+            session,
+            request: request("r1"),
+            at_ms: 1_500,
+        }]
+    );
+    assert!(
+        registry
+            .settled_prompts(1_500 + retention, retention)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn a_builtin_is_added_once_with_what_it_kept_and_stays_removed() {
+    let (mut registry, _directory, target) = fixture();
+    let default = builtin::default(PERMISSION_REVIEWER, target).unwrap();
+    let session = TerminalId::new();
+    let legacy = Legacy {
+        enabled: true,
+        opt_outs: vec![session],
+        decisions: vec![decision(session, None, 5)],
+        settled: vec![Settled {
+            session,
+            request: request("waiting"),
+            at_ms: 7,
+        }],
+    };
+    assert!(!registry.builtin_added(PERMISSION_REVIEWER).unwrap());
+    let automation = registry
+        .add_builtin(
+            PERMISSION_REVIEWER_ID,
+            default.clone(),
+            identity(),
+            legacy,
+            100,
+        )
+        .unwrap();
+    // On before it was an automation, on after.
+    assert!(automation.enabled);
+    assert_eq!(automation.next, None);
+    assert_eq!(automation.id, PERMISSION_REVIEWER_ID);
+    assert_eq!(
+        registry.builtin_automation(PERMISSION_REVIEWER).unwrap(),
+        Some(automation.id)
+    );
+    let answerers = registry.prompt_answerers().unwrap();
+    assert_eq!(answerers.len(), 1);
+    assert_eq!(answerers[0].scope, PromptScope::Everywhere);
+    assert_eq!(registry.prompt_opt_outs().unwrap(), vec![session]);
+    let decisions = registry
+        .prompt_decisions(Some(automation.id), None, 10)
+        .unwrap();
+    assert_eq!(decisions.len(), 1, "its history is the built-in's");
+    assert_eq!(registry.settled_prompts(7, 1_000).unwrap().len(), 1);
+
+    // One live automation per built-in.
+    assert!(
+        registry
+            .create_automation(default.clone(), 110, identity())
+            .is_err()
+    );
+    // Removed, it is not added back unasked, but the person may add it.
+    let automation = registry
+        .set_event_automation_enabled(automation.id, automation.revision, false, false, 120)
+        .unwrap();
+    registry
+        .remove_automation(automation.id, automation.revision, 130)
+        .unwrap();
+    assert!(registry.builtin_added(PERMISSION_REVIEWER).unwrap());
+    assert_eq!(
+        registry.builtin_automation(PERMISSION_REVIEWER).unwrap(),
+        None
+    );
+    assert!(registry.automation_id_used(PERMISSION_REVIEWER_ID).unwrap());
+    let restored = registry
+        .create_automation(default, 140, identity())
+        .unwrap();
+    assert!(!restored.enabled, "a restored default starts off");
+    assert_eq!(
+        registry.builtin_automation(PERMISSION_REVIEWER).unwrap(),
+        Some(restored.id)
+    );
+}
+
+#[test]
+fn a_prompt_goes_to_its_projects_automation_before_one_for_every_project() {
+    let answerer = |id: u128, scope, repository: &str, created_ms| Answerer {
+        id: Uuid::from_u128(id),
+        revision: 1,
+        execution_revision: 1,
+        name: format!("A{id}"),
+        repository: repository.into(),
+        scope,
+        created_ms,
+        active_firing: None,
+    };
+    let answerers = [
+        answerer(1, PromptScope::Everywhere, "/a", 20),
+        answerer(2, PromptScope::Everywhere, "/b", 10),
+        answerer(3, PromptScope::Project, "/a", 30),
+    ];
+    let routed = |repository: Option<&str>| {
+        route(&answerers, repository.map(std::path::Path::new))
+            .map(|answerer| answerer.id.as_u128())
+    };
+    assert_eq!(routed(Some("/a")), Some(3));
+    // Elsewhere, or outside any project, the oldest for every project.
+    assert_eq!(routed(Some("/c")), Some(2));
+    assert_eq!(routed(None), Some(2));
+    assert_eq!(
+        route(&answerers[2..], Some(std::path::Path::new("/b"))),
+        None
+    );
+}
+
+#[test]
+fn an_answering_automation_survives_a_downgrade_as_history_and_schedules_round_trip() {
+    let (mut registry, directory, target) = fixture();
+    let schedule = registry
+        .create_automation(scheduled(target.clone()), 100, identity())
+        .unwrap();
+    let answering = registry
+        .add_builtin(
+            PERMISSION_REVIEWER_ID,
+            builtin::default(PERMISSION_REVIEWER, target).unwrap(),
+            identity(),
+            Legacy {
+                enabled: true,
+                ..Legacy::default()
+            },
+            110,
+        )
+        .unwrap();
+    let request = Uuid::new_v4();
+    let claim = registry
+        .claim_automation(
+            answering.id,
+            answering.execution_revision,
+            None,
+            Trigger::PermissionPrompts {
+                request,
+                prompts: 1,
+            },
+            None,
+            false,
+            Some("## Prompt P1"),
+            120,
+        )
+        .unwrap();
+    assert!(claim.created);
+    drop(registry);
+
+    let path = directory.path().join("model.sqlite3");
+    let older = super::super::AUTOMATION_TRIGGERS_SCHEMA - 1;
+    assert_eq!(
+        Registry::downgrade_at(&path, older).unwrap(),
+        Some(super::super::SCHEMA_VERSION)
+    );
+    let db = super::super::schema::open_readonly(&path).unwrap();
+    let json = |sql: &str, id: Uuid| -> serde_json::Value {
+        let record: String = db
+            .query_row(sql, [id.to_string()], |row| row.get(0))
+            .unwrap();
+        serde_json::from_str(&record).unwrap()
+    };
+    let kept = json("SELECT record FROM automations WHERE id=?1", schedule.id);
+    assert_eq!(kept["definition"]["schedule"]["timezone"], "UTC");
+    assert!(kept["definition"].get("builtin").is_none());
+    let revision = json(
+        "SELECT definition FROM automation_revisions WHERE automation=?1",
+        schedule.id,
+    );
+    assert_eq!(revision["schedule"]["timezone"], "UTC");
+    // An older daemon has no event to start it, so it reads as removed, off,
+    // with a schedule it never runs on; its run reads as one started by hand.
+    let removed: Option<i64> = db
+        .query_row(
+            "SELECT deleted_ms FROM automations WHERE id=?1",
+            [answering.id.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(removed.is_some());
+    let removed = json("SELECT record FROM automations WHERE id=?1", answering.id);
+    assert_eq!(removed["enabled"], false);
+    assert!(removed["definition"]["schedule"].is_object());
+    assert!(removed["definition"].get("permission_prompt").is_none());
+    assert!(removed["definition"].get("builtin").is_none());
+    let firing = json(
+        "SELECT record FROM automation_firings WHERE id=?1",
+        claim.firing.id,
+    );
+    assert_eq!(firing["trigger"]["manual"]["request"], request.to_string());
+    for table in [
+        "automation_prompt_decisions",
+        "automation_prompt_settled",
+        "automation_prompt_opt_outs",
+        "automation_builtins_added",
+    ] {
+        let exists: bool = db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name=?1)",
+                [table],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(!exists, "{table} is dropped");
+    }
+    drop(db);
+
+    // Upgraded again, the schedule reads as it was saved.
+    let registry = Registry::at(&path).unwrap();
+    assert_eq!(
+        registry.automation(schedule.id).unwrap().definition,
+        schedule.definition
+    );
+    assert!(registry.automation(answering.id).is_err());
+}

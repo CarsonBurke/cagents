@@ -7,8 +7,9 @@ use crate::{
     agent::Provider,
     agent_execution::{Agent, Origin, Spec, Surface, Target},
     automations::{
-        Automation, Definition, Firing, HistoryCursor, Request, Response, RunDetail, Schedule,
-        SchedulePattern, SessionMode, Summary, Visibility,
+        Automation, Definition, Firing, HistoryCursor, PromptScope, Request, Response, RunDetail,
+        Schedule, SchedulePattern, SessionMode, Summary, Visibility, When, builtin,
+        prompts::{Decision, Outcome},
     },
     design::space,
     ui_controls::Calendar,
@@ -35,6 +36,14 @@ const LIST_WIDTH: f32 = 240.0;
 /// selection below it, including short split panes.
 const STACKED_LIST_SHARE: f32 = 0.4;
 const SCHEDULES: [&str; 5] = ["Hourly", "Daily", "Weekdays", "Weekly", "Cron"];
+/// What can start an automation's runs, as the editor offers it.
+const TRIGGERS: [&str; 2] = ["On a schedule", "When an agent asks for permission"];
+/// The editor's index of a run started by a permission prompt.
+const PERMISSION_PROMPT: usize = 1;
+const SCOPES: [PromptScope; 2] = [PromptScope::Everywhere, PromptScope::Project];
+/// The decisions an answering automation's page shows until all are asked
+/// for.
+const RECENT_DECISIONS: usize = 10;
 const WEEKDAYS: [&str; 7] = [
     "Monday",
     "Tuesday",
@@ -97,6 +106,10 @@ pub enum Action {
     Model(ModelChoice),
     Effort(Option<String>),
     Target(usize),
+    /// Chooses what starts its runs, from [`TRIGGERS`].
+    Trigger(usize),
+    /// Chooses whose prompts it answers, from [`SCOPES`].
+    Scope(usize),
     Schedule(usize),
     Weekday(usize),
     ShowAgent(bool),
@@ -114,6 +127,17 @@ pub enum Action {
     Pause,
     RunNow,
     Remove,
+    /// Opens the selected built-in in the editor with its current default
+    /// filled in, to save over the person's edits.
+    RestoreDefault,
+    /// Opens a new automation from the built-in with this key, to add it
+    /// back after it was removed.
+    AddBuiltin(&'static str),
+    /// Shows every decision the selected automation kept about prompts, or
+    /// only the latest again.
+    AllDecisions(bool),
+    /// Opens the session a decision answered. The application handles it.
+    OpenPromptSession(crate::model::TerminalId),
     Confirm(u64),
     CancelConfirmation,
     History,
@@ -290,6 +314,10 @@ enum Pending {
     },
     ViewRun,
     OpenRun,
+    /// What the selected automation decided about permission prompts.
+    Decisions {
+        id: Uuid,
+    },
 }
 
 impl Pending {
@@ -306,8 +334,21 @@ impl Pending {
                 | Self::RefreshHistory { .. }
                 | Self::RefreshRun { background: true }
                 | Self::RefreshOlderHistory { .. }
+                | Self::Decisions { .. }
         )
     }
+}
+
+/// What an automation that answers permission prompts decided, as its page
+/// shows it.
+struct Decisions {
+    automation: Uuid,
+    /// Every decision kept is shown, rather than the latest.
+    all: bool,
+    /// `None` until read.
+    list: Option<Vec<Decision>>,
+    /// Why the last read failed.
+    error: Option<String>,
 }
 
 /// One bounded read through the UUID range the reader explicitly loaded.
@@ -377,6 +418,8 @@ struct DraftValues {
     provider: usize,
     account: Option<usize>,
     target: Option<usize>,
+    trigger: usize,
+    scope: PromptScope,
     schedule: usize,
     weekday: usize,
     visibility: Visibility,
@@ -411,12 +454,18 @@ pub struct Draft {
     /// the target's default; a preselection follows the provider and target.
     account_chosen: bool,
     target: Option<usize>,
+    /// What starts its runs: an index into [`TRIGGERS`].
+    trigger: usize,
+    /// Whose prompts it answers, when a permission prompt starts it.
+    scope: PromptScope,
     schedule: usize,
     weekday: usize,
     visibility: Visibility,
     reuse: bool,
     precheck: bool,
     advanced: bool,
+    /// The built-in it began as, which saving keeps.
+    builtin: Option<builtin::Reference>,
     prompt: text_editor::Content<cosmic::Renderer>,
     shell: text_editor::Content<cosmic::Renderer>,
     // Indices are frozen against the options with which this draft opened.
@@ -452,6 +501,9 @@ impl Draft {
             account: None,
             account_chosen: false,
             target: (!targets.is_empty()).then_some(0),
+            trigger: 0,
+            scope: PromptScope::default(),
+            builtin: None,
             schedule: 1,
             weekday: 0,
             visibility: Visibility::Headfull,
@@ -465,85 +517,101 @@ impl Draft {
             surface: Surface::Chat,
         };
         if let Some(automation) = existing {
-            let definition = &automation.definition;
             value.base = Some((automation.id, automation.revision));
-            value.surface = definition.agent.surface;
-            value.name = definition.name.clone();
-            value.launch = ModelSelection::saved(
-                definition.agent.model.as_deref(),
-                definition.agent.reasoning_effort.as_deref(),
-            );
-            value.permission = definition.agent.permission_mode.clone().unwrap_or_default();
-            value.advanced = !value.permission.is_empty() || definition.precheck.is_some();
-            value.timezone = definition.schedule.timezone.clone();
-            value.loaded_timezone = Some(definition.schedule.timezone.clone());
-            value.provider = provider_index(definition.agent.provider).unwrap_or_default();
-            value.account = value
-                .accounts
-                .iter()
-                .position(|entry| Some(&entry.id) == definition.agent.account.as_ref());
-            // A saved account is never replaced by a default, even when absent.
-            value.account_chosen = true;
-            value.target = value
-                .targets
-                .iter()
-                .position(|entry| entry.target == definition.agent.target);
-            // A removed worktree remains visible as the old choice, but its
-            // next save/enable is revalidated by the daemon and can fail.
-            if value.target.is_none() {
-                value.target = Some(value.targets.len());
-                value.targets.push(TargetChoice {
-                    label: format!(
-                        "{} (saved target)",
-                        crate::ui_controls::display_path(&definition.agent.target.directory)
-                    ),
-                    target: definition.agent.target.clone(),
-                    defaults: BTreeMap::new(),
-                });
-            }
-            value.visibility = definition.visibility.unwrap_or_default();
-            value.reuse = definition.session_mode == SessionMode::Reuse;
-            value.prompt = text_editor::Content::with_text(&definition.prompt);
-            if let Some(precheck) = &definition.precheck {
-                value.precheck = true;
-                value.shell = text_editor::Content::with_text(&precheck.command);
-                value.timeout = precheck.timeout_seconds.to_string();
-            }
-            match &definition.schedule.pattern {
-                SchedulePattern::Hourly { minute } => {
-                    value.schedule = 0;
-                    value.minute = minute.to_string();
-                }
-                SchedulePattern::Daily { hour, minute } => {
-                    value.schedule = 1;
-                    value.hour = hour.to_string();
-                    value.minute = minute.to_string();
-                }
-                SchedulePattern::Weekdays { hour, minute } => {
-                    value.schedule = 2;
-                    value.hour = hour.to_string();
-                    value.minute = minute.to_string();
-                }
-                SchedulePattern::Weekly {
-                    weekday,
-                    hour,
-                    minute,
-                } => {
-                    value.schedule = 3;
-                    value.weekday = usize::from(*weekday).saturating_sub(1);
-                    value.hour = hour.to_string();
-                    value.minute = minute.to_string();
-                }
-                SchedulePattern::Cron { expression } => {
-                    value.schedule = 4;
-                    value.cron = expression.clone();
-                }
-            }
+            value.fill(&automation.definition);
         }
         value.preselect_account();
         value.refresh_timezone_matches();
         value.baseline = Some(value.values());
         value
+    }
+
+    /// Shows `definition` in the draft's fields.
+    fn fill(&mut self, definition: &Definition) {
+        self.surface = definition.agent.surface;
+        self.name = definition.name.clone();
+        self.launch = ModelSelection::saved(
+            definition.agent.model.as_deref(),
+            definition.agent.reasoning_effort.as_deref(),
+        );
+        self.permission = definition.agent.permission_mode.clone().unwrap_or_default();
+        self.advanced = (!self.permission.is_empty() && !definition.when.is_event())
+            || definition.precheck.is_some();
+        self.provider = provider_index(definition.agent.provider).unwrap_or_default();
+        self.account = self
+            .accounts
+            .iter()
+            .position(|entry| Some(&entry.id) == definition.agent.account.as_ref());
+        // A saved account is never replaced by a default, even when absent;
+        // a built-in's default names none, so the target's is chosen.
+        self.account_chosen = definition.agent.account.is_some();
+        self.target = self
+            .targets
+            .iter()
+            .position(|entry| entry.target == definition.agent.target);
+        // A removed worktree remains visible as the old choice, but its
+        // next save/enable is revalidated by the daemon and can fail.
+        if self.target.is_none() {
+            self.target = Some(self.targets.len());
+            self.targets.push(TargetChoice {
+                label: format!(
+                    "{} (saved target)",
+                    crate::ui_controls::display_path(&definition.agent.target.directory)
+                ),
+                target: definition.agent.target.clone(),
+                defaults: BTreeMap::new(),
+            });
+        }
+        self.visibility = definition.visibility.unwrap_or_default();
+        self.reuse = definition.session_mode == SessionMode::Reuse;
+        self.prompt = text_editor::Content::with_text(&definition.prompt);
+        self.builtin = definition.builtin.clone();
+        self.precheck = definition.precheck.is_some();
+        if let Some(precheck) = &definition.precheck {
+            self.shell = text_editor::Content::with_text(&precheck.command);
+            self.timeout = precheck.timeout_seconds.to_string();
+        }
+        let schedule = match &definition.when {
+            When::Schedule(schedule) => schedule,
+            When::PermissionPrompt { scope } => {
+                self.trigger = PERMISSION_PROMPT;
+                self.scope = *scope;
+                return;
+            }
+        };
+        self.trigger = 0;
+        self.timezone = schedule.timezone.clone();
+        self.loaded_timezone = Some(schedule.timezone.clone());
+        match &schedule.pattern {
+            SchedulePattern::Hourly { minute } => {
+                self.schedule = 0;
+                self.minute = minute.to_string();
+            }
+            SchedulePattern::Daily { hour, minute } => {
+                self.schedule = 1;
+                self.hour = hour.to_string();
+                self.minute = minute.to_string();
+            }
+            SchedulePattern::Weekdays { hour, minute } => {
+                self.schedule = 2;
+                self.hour = hour.to_string();
+                self.minute = minute.to_string();
+            }
+            SchedulePattern::Weekly {
+                weekday,
+                hour,
+                minute,
+            } => {
+                self.schedule = 3;
+                self.weekday = usize::from(*weekday).saturating_sub(1);
+                self.hour = hour.to_string();
+                self.minute = minute.to_string();
+            }
+            SchedulePattern::Cron { expression } => {
+                self.schedule = 4;
+                self.cron = expression.clone();
+            }
+        }
     }
 
     /// Starts a new draft on the provider at `index` rather than the first,
@@ -568,6 +636,13 @@ impl Draft {
                 *index == self.provider
                     || Some(*index) == saved
                     || !turned_off.contains(&AUTOMATION_PROVIDERS[*index])
+                        // One that answers prompts runs read-only, which only
+                        // some providers can.
+                        && (!self.answers_prompts()
+                            || crate::automations::prompts::read_only_mode(
+                                AUTOMATION_PROVIDERS[*index],
+                            )
+                            .is_some())
             })
             .collect()
     }
@@ -586,6 +661,8 @@ impl Draft {
             provider: self.provider,
             account: self.account,
             target: self.target,
+            trigger: self.trigger,
+            scope: self.scope,
             schedule: self.schedule,
             weekday: self.weekday,
             visibility: self.visibility,
@@ -595,6 +672,52 @@ impl Draft {
             shell: self.shell.text(),
         }
     }
+    /// Whether a permission prompt starts its runs, rather than a schedule.
+    fn answers_prompts(&self) -> bool {
+        self.trigger == PERMISSION_PROMPT
+    }
+
+    /// A new automation from the built-in `key`'s current default, in the
+    /// first target offered.
+    fn from_builtin(
+        targets: &[TargetChoice],
+        accounts: &[AccountChoice],
+        key: &str,
+    ) -> Option<Self> {
+        let mut draft = Self::new(targets, accounts, None);
+        let target = targets.first()?.target.clone();
+        draft.fill(&builtin::default(key, target)?);
+        draft.preselect_account();
+        draft.baseline = Some(draft.values());
+        Some(draft)
+    }
+
+    /// Shows the built-in's current default in place of the person's edits,
+    /// keeping where it runs, its account and how it is shown, as an
+    /// upgrade would. Saving it is the restore.
+    fn restore_default(&mut self) -> bool {
+        let Some(key) = self.builtin.as_ref().map(|reference| reference.key.clone()) else {
+            return false;
+        };
+        let Some(target) = self
+            .target
+            .and_then(|index| self.targets.get(index))
+            .map(|target| target.target.clone())
+        else {
+            return false;
+        };
+        let Some(default) = builtin::default(&key, target) else {
+            return false;
+        };
+        let (account, chosen, visibility) = (self.account, self.account_chosen, self.visibility);
+        self.fill(&default);
+        self.account = account;
+        self.account_chosen = chosen;
+        self.visibility = visibility;
+        self.preselect_account();
+        true
+    }
+
     fn dirty(&self) -> bool {
         self.baseline
             .as_ref()
@@ -696,7 +819,11 @@ impl Draft {
 
     fn definition(&self, models: &Models) -> Result<Definition, String> {
         self.launch.check(provider(self.provider), models)?;
-        let schedule = self.schedule()?;
+        let when = if self.answers_prompts() {
+            When::PermissionPrompt { scope: self.scope }
+        } else {
+            When::Schedule(self.schedule()?)
+        };
         let account = self
             .account
             .and_then(|index| self.accounts.get(index))
@@ -715,17 +842,24 @@ impl Draft {
                 target: target.target.clone(),
                 surface: self.surface,
                 model: self.launch.model(),
-                permission_mode: optional(&self.permission),
+                // One that answers prompts runs in the provider's read-only
+                // mode, which the editor shows rather than offers.
+                permission_mode: if self.answers_prompts() {
+                    crate::automations::prompts::read_only_mode(provider(self.provider))
+                        .map(Into::into)
+                } else {
+                    optional(&self.permission)
+                },
                 reasoning_effort: self.launch.effort.clone(),
             },
-            schedule,
+            when,
             visibility: Some(self.visibility),
             session_mode: if self.reuse {
                 SessionMode::Reuse
             } else {
                 SessionMode::Fresh
             },
-            precheck: if self.precheck {
+            precheck: if self.precheck && !self.answers_prompts() {
                 Some(crate::automations::Precheck {
                     command: self.shell.text(),
                     timeout_seconds: self
@@ -736,6 +870,7 @@ impl Draft {
             } else {
                 None
             },
+            builtin: self.builtin.clone(),
         };
         value.validate()?;
         Ok(value)
@@ -931,6 +1066,12 @@ pub struct State {
     /// The automation the user last opened from the list, until the
     /// application takes it; see [`State::take_opened`].
     opened: Option<Uuid>,
+    /// The selected automation's decisions about permission prompts, when
+    /// one starts it.
+    decisions: Option<Decisions>,
+    /// The titles of the sessions open in the window, which name the
+    /// sessions decisions answered.
+    session_titles: HashMap<crate::model::TerminalId, String>,
 }
 
 impl State {
@@ -1122,9 +1263,15 @@ impl State {
             | Action::Select(_)
             | Action::AllHistory
             | Action::Run(_) => true,
-            Action::Edit | Action::Enable | Action::Pause | Action::RunNow | Action::Remove => {
-                self.selected.is_some()
-            }
+            Action::Edit
+            | Action::Enable
+            | Action::Pause
+            | Action::RunNow
+            | Action::Remove
+            | Action::RestoreDefault => self.selected.is_some(),
+            Action::AddBuiltin(_) => true,
+            Action::Trigger(index) => self.draft.is_some() && *index < TRIGGERS.len(),
+            Action::Scope(index) => self.draft.is_some() && *index < SCOPES.len(),
             Action::CloseRun => self.run.is_some(),
             Action::CancelRun => self.run.as_ref().is_some_and(can_cancel_run),
             Action::OpenSession => self.run.as_ref().and_then(openable_run_agent).is_some(),
@@ -1471,6 +1618,49 @@ impl State {
     }
 
     /// How many commands agents asked to save are waiting for approval.
+    /// Whether the selected automation's decisions are shown, so the
+    /// application keeps the titles of the sessions they name current.
+    pub fn shows_decisions(&self) -> bool {
+        self.decisions.is_some()
+    }
+
+    pub fn set_session_titles(&mut self, titles: HashMap<crate::model::TerminalId, String>) {
+        self.session_titles = titles;
+    }
+
+    /// Reads the selected automation's latest decisions about permission
+    /// prompts, or all it kept, if a permission prompt starts it.
+    fn read_decisions(&mut self) -> Option<Effect> {
+        let id = self
+            .selected
+            .as_ref()
+            .filter(|selected| selected.definition.when.is_event())?
+            .id;
+        let decisions = match &mut self.decisions {
+            Some(decisions) if decisions.automation == id => decisions,
+            decisions => decisions.insert(Decisions {
+                automation: id,
+                all: false,
+                list: None,
+                error: None,
+            }),
+        };
+        // One more than is shown says whether there are more.
+        let limit = if decisions.all {
+            crate::automations::prompts::MAX_HISTORY
+        } else {
+            RECENT_DECISIONS + 1
+        };
+        self.request(
+            Pending::Decisions { id },
+            Request::PromptDecisions {
+                automation: Some(id),
+                session: None,
+                limit,
+            },
+        )
+    }
+
     pub fn set_command_requests(&mut self, count: usize) {
         self.command_requests = count;
     }
@@ -1554,6 +1744,25 @@ impl State {
                         });
                         self.history_status = HistoryStatus::Failed(error.clone());
                         self.set_error(error, false);
+                    }
+                }
+                return None;
+            }
+            if let Pending::Decisions { id } = pending {
+                if let Some(decisions) = self
+                    .decisions
+                    .as_mut()
+                    .filter(|decisions| decisions.automation == id)
+                {
+                    match result {
+                        Ok(Response::PromptDecisions(list)) => {
+                            decisions.list = Some(list);
+                            decisions.error = None;
+                        }
+                        Ok(_) => {
+                            decisions.error = Some("The decisions reply was inconsistent".into())
+                        }
+                        Err(error) => decisions.error = Some(error),
                     }
                 }
                 return None;
@@ -1682,7 +1891,9 @@ impl State {
                         } else {
                             self.merge_history_rows(page.firings);
                         }
-                        return self.refresh_older_history(newest, more);
+                        return self
+                            .refresh_older_history(newest, more)
+                            .or_else(|| self.read_decisions());
                     }
                     if !matches!(pending, Pending::History { append: true }) {
                         self.history.clear();
@@ -1703,6 +1914,9 @@ impl State {
                         std::cmp::Reverse((firing.created_ms, firing.id))
                     });
                     self.history_next = page.next;
+                    if matches!(pending, Pending::History { append: false }) {
+                        return self.read_decisions();
+                    }
                 }
                 Ok(Response::Audit(mut page)) => {
                     if let Pending::Lifecycle { id, append } = pending
@@ -1786,6 +2000,12 @@ impl State {
                 Ok(Response::Proposal(_) | Response::Proposals(_)) => {
                     self.set_error(
                         "Unexpected automation approval response".into(),
+                        pending.command(),
+                    );
+                }
+                Ok(Response::PromptAnswering(_) | Response::PromptDecisions(_)) => {
+                    self.set_error(
+                        "Unexpected permission prompt response".into(),
                         pending.command(),
                     );
                 }
@@ -1909,7 +2129,12 @@ impl State {
         }
         if matches!(
             action,
-            Action::New | Action::Select(_) | Action::Edit | Action::CancelEdit
+            Action::New
+                | Action::Select(_)
+                | Action::Edit
+                | Action::CancelEdit
+                | Action::AddBuiltin(_)
+                | Action::RestoreDefault
         ) && self.draft_dirty()
         {
             self.discard_generation = self.discard_generation.wrapping_add(1);
@@ -1930,6 +2155,7 @@ impl State {
                 self.run = None;
                 self.selected = None;
                 self.lifecycle = None;
+                self.decisions = None;
                 self.all_history = false;
                 return self.request(
                     Pending::List { append: false },
@@ -1988,6 +2214,57 @@ impl State {
                 self.draft = Some(draft);
                 self.run = None;
             }
+            Action::AddBuiltin(key) => {
+                self.notice = None;
+                match Draft::from_builtin(&self.targets, &self.accounts, key) {
+                    Some(draft) => {
+                        self.draft = Some(draft);
+                        self.run = None;
+                    }
+                    None => self.set_error("Open a project to add this automation to".into(), true),
+                }
+            }
+            Action::RestoreDefault => {
+                if let Some(selected) = &self.selected {
+                    let mut draft = Draft::new(&self.targets, &self.accounts, Some(selected));
+                    if draft.restore_default() {
+                        self.notice = None;
+                        self.draft = Some(draft);
+                    }
+                }
+            }
+            Action::AllDecisions(all) => {
+                if let Some(decisions) = &mut self.decisions {
+                    decisions.all = all;
+                    if all {
+                        return self.read_decisions();
+                    }
+                }
+            }
+            Action::Trigger(index) if index < TRIGGERS.len() => {
+                if let Some(draft) = &mut self.draft {
+                    draft.trigger = index;
+                    // An answering automation runs on a provider that can
+                    // read only; the first that can replaces one that can't.
+                    if draft.answers_prompts()
+                        && crate::automations::prompts::read_only_mode(provider(draft.provider))
+                            .is_none()
+                        && let Some(index) = AUTOMATION_PROVIDERS.iter().position(|provider| {
+                            crate::automations::prompts::read_only_mode(*provider).is_some()
+                        })
+                    {
+                        draft.provider = index;
+                        draft.account_chosen = false;
+                        draft.preselect_account();
+                        draft.choose_model(ModelChoice::Default, &self.models);
+                    }
+                }
+            }
+            Action::Scope(index) => {
+                if let (Some(draft), Some(scope)) = (&mut self.draft, SCOPES.get(index)) {
+                    draft.scope = *scope;
+                }
+            }
             Action::Select(id) => {
                 if self.selected.as_ref().map(|automation| automation.id) != Some(id)
                     || self.run.is_some()
@@ -1999,6 +2276,13 @@ impl State {
                 self.all_history = false;
                 self.selected = None;
                 self.lifecycle = None;
+                if self
+                    .decisions
+                    .as_ref()
+                    .is_some_and(|decisions| decisions.automation != id)
+                {
+                    self.decisions = None;
+                }
                 self.history.clear();
                 self.history_newer = false;
                 self.history_status = HistoryStatus::Unrequested;
@@ -2532,7 +2816,7 @@ impl State {
         let calendar = &Calendar::now();
         let selected_zone = self.selected.as_ref().and_then(|selected| {
             jiff::tz::db()
-                .get(&selected.definition.schedule.timezone)
+                .get(&selected.definition.when.schedule()?.timezone)
                 .ok()
         });
         if let Some(receipt) = &self.lifecycle_notice {
@@ -2629,6 +2913,7 @@ impl State {
         if let Some(confirmation) = &self.confirmation {
             let question = confirmation.question;
             let remove = question == Question::RemoveAutomation;
+            let answers = confirmation.automation.definition.when.is_event();
             let confirm = if remove {
                 crate::ui_controls::button::destructive("Remove automation")
             } else {
@@ -2638,6 +2923,9 @@ impl State {
                 question,
                 widget::column::with_children(vec![
                     crate::design::title(match question {
+                        Question::EnableAutomation if answers => {
+                            "Let this automation answer permission prompts?"
+                        }
                         Question::EnableAutomation => "Enable scheduled execution?",
                         Question::RunAutomationNow => "Run this automation now?",
                         _ => "Remove this automation?",
@@ -2660,8 +2948,23 @@ impl State {
                     },
                     crate::design::body(if remove {
                         format!(
-                            "It stops running on its schedule. Its finished runs stay in history for {} days. Active or uncertain work must be closed before removal.",
+                            "{} Its finished runs stay in history for {} days. Active or uncertain work must be closed before removal.",
+                            if answers {
+                                "It stops answering permission prompts."
+                            } else {
+                                "It stops running on its schedule."
+                            },
                             crate::automations::REMOVED_HISTORY_RETENTION_DAYS
+                        )
+                    } else if answers {
+                        format!(
+                            "{}. Its agent reads each waiting prompt and the session's recent conversation, then approves, denies or answers it as you would, or leaves it for you. It runs read-only. A prompt it hasn't answered within a minute stays yours, and you can turn it off for any session from its prompt.",
+                            confirmation
+                                .automation
+                                .definition
+                                .when
+                                .event_summary()
+                                .unwrap_or_default()
                         )
                     } else {
                         "The agent may change files and use tools allowed by these permissions. Confirm only this displayed launch configuration.".to_owned()
@@ -2707,10 +3010,17 @@ impl State {
                             .iter()
                             .any(|path| path.to_lowercase().contains(&query))
                     }) {
-                        let next = row
-                            .next
-                            .as_ref()
-                            .map_or_else(|| "—".to_owned(), |next| moment(calendar, next.due_ms));
+                        // An event says what starts it; a schedule, when.
+                        let next = match row.event.as_ref().and_then(When::event_summary) {
+                            Some(event) => event.to_owned(),
+                            None => format!(
+                                "Next: {}",
+                                row.next.as_ref().map_or_else(
+                                    || "—".to_owned(),
+                                    |next| moment(calendar, next.due_ms)
+                                )
+                            ),
+                        };
                         let selected = self
                             .selected
                             .as_ref()
@@ -2731,8 +3041,13 @@ impl State {
                             .align_y(cosmic::iced::Alignment::Center)
                             .into()
                         } else {
-                            crate::design::caption(if row.enabled { "Enabled" } else { "Paused" })
-                                .into()
+                            crate::design::caption(match (row.enabled, &row.builtin) {
+                                (true, None) => "Enabled",
+                                (false, None) => "Paused",
+                                (true, Some(_)) => "Enabled · Built-in",
+                                (false, Some(_)) => "Paused · Built-in",
+                            })
+                            .into()
                         };
                         let mut row_content = widget::column::with_children(vec![
                             widget::button::custom(
@@ -2743,7 +3058,7 @@ impl State {
                                         &row.directory,
                                     ))
                                     .into(),
-                                    crate::design::caption(format!("Next: {next}")).into(),
+                                    crate::design::caption(next).into(),
                                     crate::design::caption(format!(
                                         "Last: {}",
                                         self.last_label(row)
@@ -2789,6 +3104,34 @@ impl State {
                     if self.more {
                         listing.push(button("Load more automations", Action::More, !busy));
                     }
+                    // A built-in the person removed can be added back, once
+                    // every automation is loaded and none began as it.
+                    let removed_builtins: Vec<&'static str> =
+                        if self.more || !matches!(self.list_status, ListStatus::Loaded) {
+                            Vec::new()
+                        } else {
+                            builtin::KEYS
+                                .iter()
+                                .copied()
+                                .filter(|key| {
+                                    !self.rows.iter().any(|row| {
+                                        row.builtin
+                                            .as_ref()
+                                            .is_some_and(|reference| reference.key == *key)
+                                    })
+                                })
+                                .collect()
+                        };
+                    if !removed_builtins.is_empty() && !self.rows.is_empty() {
+                        listing.push(crate::design::section_heading("Built-in").into());
+                        for key in &removed_builtins {
+                            listing.push(button_owned(
+                                format!("Add {}", builtin::name(key).unwrap_or(key)),
+                                Action::AddBuiltin(key),
+                                !busy && !self.targets.is_empty(),
+                            ));
+                        }
+                    }
                     // A read in flight is announced by the header's progress,
                     // so no statement anticipates the list or selection it is
                     // about to replace. Rows already on screen keep theirs.
@@ -2798,8 +3141,9 @@ impl State {
                         None
                     } else if !self.rows.is_empty() {
                         Some(
-                            crate::ui_controls::placeholder("Select an automation")
-                                .detail("Its schedule, launch settings and runs appear here."),
+                            crate::ui_controls::placeholder("Select an automation").detail(
+                                "What starts it, its launch settings and its runs appear here.",
+                            ),
                         )
                     } else if busy {
                         None
@@ -2825,13 +3169,24 @@ impl State {
                                 ),
                         )
                     } else {
-                        Some(
-                            crate::ui_controls::placeholder("No automations yet")
-                                .icon(crate::ui_controls::Icon::Alarm.handle())
-                                .detail(
-                                    "Run an agent on a schedule in an open project. Automations keep running while this window is closed.",
+                        let placeholder = crate::ui_controls::placeholder("No automations yet")
+                            .icon(crate::ui_controls::Icon::Alarm.handle())
+                            .detail(
+                                "Run an agent on a schedule, or when an agent asks for permission, in an open project. Automations keep running while this window is closed.",
+                            );
+                        Some(match removed_builtins.first() {
+                            Some(key) => placeholder.action(
+                                crate::ui_controls::button::secondary(format!(
+                                    "Add {}",
+                                    builtin::name(key).unwrap_or(key)
+                                ))
+                                .on_press_maybe(
+                                    (!busy && !self.targets.is_empty())
+                                        .then_some(Action::AddBuiltin(key)),
                                 ),
-                        )
+                            ),
+                            None => placeholder,
+                        })
                     };
                     if let Some(empty) = empty {
                         scrolls = false;
@@ -2840,38 +3195,64 @@ impl State {
                     if let Some(selected) = &self.selected {
                         // Status and actions lead; the instructions and launch
                         // settings, which can run long, unfold on request.
-                        content = content
-                            .push(crate::design::title(selected.definition.name.as_str()))
-                            .push(crate::design::body(format!(
-                                "{} · Next: {}",
-                                if selected.enabled {
-                                    "Enabled"
+                        let state = if selected.enabled {
+                            "Enabled"
+                        } else {
+                            "Paused"
+                        };
+                        let answers = selected.definition.when.is_event();
+                        content =
+                            content.push(crate::design::title(selected.definition.name.as_str()));
+                        if let Some(reference) = &selected.definition.builtin {
+                            content = content.push(
+                                crate::design::caption(if builtin::unedited(&selected.definition) {
+                                    "Built-in · Follows cagents' updates to it until you edit it"
+                                } else if builtin::latest(&reference.key)
+                                    .is_some_and(|latest| latest > reference.version)
+                                {
+                                    "Built-in · Edited, so it keeps your changes; restore the default to take cagents' newer version"
                                 } else {
-                                    "Paused"
-                                },
-                                selected.next.as_ref().map_or_else(
-                                    || "—".to_owned(),
-                                    |next| next_moment(calendar, next, selected_zone.as_ref())
+                                    "Built-in · Edited, so it keeps your changes"
+                                })
+                                .class(cosmic::theme::Text::Custom(crate::design::muted_text)),
+                            );
+                            if let Some(description) = builtin::description(&reference.key) {
+                                content = content.push(crate::design::body(description));
+                            }
+                        }
+                        content = content.push(crate::design::body(
+                            match selected.definition.when.event_summary() {
+                                Some(event) => format!("{state} · {event}"),
+                                None => format!(
+                                    "{state} · Next: {}",
+                                    selected.next.as_ref().map_or_else(
+                                        || "—".to_owned(),
+                                        |next| next_moment(calendar, next, selected_zone.as_ref())
+                                    ),
                                 ),
-                            )));
+                            },
+                        ));
                         if let Some(blocked) = &selected.blocked {
                             content = content.push(crate::design::body(blocked));
                         }
-                        content = content.push(
-                            widget::row::with_children(vec![
-                                button("Edit", Action::Edit, !busy),
-                                // Pausing, enabling or running relabels its
-                                // button; the buttons after it stay put.
-                                crate::ui_controls::button::secondary("Pause")
-                                    .instead("Enable…", !selected.enabled)
-                                    .id(question_opener_id(Question::EnableAutomation))
-                                    .on_press_maybe(if selected.enabled {
-                                        (!busy).then_some(Action::Pause)
-                                    } else {
-                                        (!busy && selected.blocked.is_none())
-                                            .then_some(Action::Enable)
-                                    })
-                                    .into(),
+                        let mut actions: Vec<Element<'_, Action>> = vec![
+                            button("Edit", Action::Edit, !busy),
+                            // Pausing, enabling or running relabels its
+                            // button; the buttons after it stay put.
+                            crate::ui_controls::button::secondary("Pause")
+                                .instead("Enable…", !selected.enabled)
+                                .id(question_opener_id(Question::EnableAutomation))
+                                .on_press_maybe(if selected.enabled {
+                                    (!busy).then_some(Action::Pause)
+                                } else {
+                                    (!busy && selected.blocked.is_none()).then_some(Action::Enable)
+                                })
+                                .into(),
+                        ];
+                        // A permission prompt starts it; nothing runs it by
+                        // hand.
+                        if !answers {
+                            actions.push(
                                 crate::ui_controls::button::secondary("Run now…")
                                     .id(question_opener_id(Question::RunAutomationNow))
                                     .instead(
@@ -2889,32 +3270,49 @@ impl State {
                                         .then_some(Action::RunNow),
                                     )
                                     .into(),
-                                crate::ui_controls::button::secondary("Remove…")
-                                    .id(question_opener_id(Question::RemoveAutomation))
-                                    .on_press_maybe(
-                                        (!busy
-                                            && selected.active_firing.is_none()
-                                            && selected.blocked.is_none())
-                                        .then_some(Action::Remove),
-                                    )
-                                    .into(),
-                            ])
-                            .spacing(space::S)
-                            .wrap(),
+                            );
+                        }
+                        actions.push(
+                            crate::ui_controls::button::secondary("Remove…")
+                                .id(question_opener_id(Question::RemoveAutomation))
+                                .on_press_maybe(
+                                    (!busy
+                                        && selected.active_firing.is_none()
+                                        && selected.blocked.is_none())
+                                    .then_some(Action::Remove),
+                                )
+                                .into(),
                         );
+                        if selected.definition.builtin.is_some()
+                            && !builtin::unedited(&selected.definition)
+                        {
+                            actions.push(button("Restore default…", Action::RestoreDefault, !busy));
+                        }
+                        content = content
+                            .push(widget::row::with_children(actions).spacing(space::S).wrap());
                         let open = self.launch_settings_open == Some(selected.id);
                         content = content
-                            .push(crate::design::caption(format!(
-                                "{} · {}",
-                                schedule_description(
-                                    &selected.definition.schedule,
-                                    selected_zone.as_ref(),
-                                    calendar
-                                ),
-                                crate::ui_controls::display_path(
-                                    &selected.definition.agent.target.directory
-                                )
-                            )))
+                            .push(crate::design::caption({
+                                let directory = crate::ui_controls::display_path(
+                                    &selected.definition.agent.target.directory,
+                                );
+                                match &selected.definition.when {
+                                    When::Schedule(schedule) => format!(
+                                        "{} · {directory}",
+                                        schedule_description(
+                                            schedule,
+                                            selected_zone.as_ref(),
+                                            calendar
+                                        )
+                                    ),
+                                    // Where it answers and where its agent
+                                    // runs are different places.
+                                    When::PermissionPrompt { scope } => format!(
+                                        "Answers prompts {} · Runs in {directory}",
+                                        scope.label().to_lowercase()
+                                    ),
+                                }
+                            }))
                             .push(
                                 crate::ui_controls::button::disclosure(
                                     "Show instructions and launch settings",
@@ -2930,6 +3328,13 @@ impl State {
                             ));
                         }
                     }
+                }
+                if let Some(decisions) = self.decisions.as_ref().filter(|decisions| {
+                    self.selected
+                        .as_ref()
+                        .is_some_and(|selected| selected.id == decisions.automation)
+                }) {
+                    content = content.push(self.decisions_view(decisions, calendar, busy));
                 }
                 if self.selected.is_some() || self.all_history {
                     if self.selected.is_some() {
@@ -2969,6 +3374,12 @@ impl State {
                             .icon(crate::ui_controls::Icon::History.handle())
                             .detail(if self.all_history {
                                 "Runs of every automation appear here, newest first."
+                            } else if self
+                                .selected
+                                .as_ref()
+                                .is_some_and(|selected| selected.definition.when.is_event())
+                            {
+                                "Runs appear here when an agent asks for permission while it's enabled."
                             } else {
                                 "Runs appear here when the schedule fires or you choose Run now."
                             }),
@@ -3009,6 +3420,13 @@ impl State {
                             // late start would otherwise shift.
                             crate::automations::Trigger::Scheduled { occurrence } => {
                                 format!("{} · Scheduled", ago(calendar, occurrence.due_ms))
+                            }
+                            crate::automations::Trigger::PermissionPrompts { prompts, .. } => {
+                                format!(
+                                    "{} · {prompts} permission prompt{}",
+                                    ago(calendar, firing.created_ms),
+                                    if *prompts == 1 { "" } else { "s" }
+                                )
                             }
                         };
                         content = content.push(crate::ui_controls::owned(
@@ -3261,6 +3679,101 @@ impl State {
     }
 }
 
+impl State {
+    /// What an automation that answers permission prompts decided: its
+    /// latest decisions, or every one it kept, each opening its session.
+    fn decisions_view<'a>(
+        &'a self,
+        decisions: &'a Decisions,
+        calendar: &Calendar,
+        busy: bool,
+    ) -> Element<'a, Action> {
+        let mut section =
+            widget::column::with_children(vec![crate::design::title("Decisions").into()])
+                .spacing(space::XS);
+        if let Some(error) = &decisions.error {
+            section = section.push(
+                crate::design::caption(error.as_str())
+                    .class(cosmic::theme::Text::Custom(crate::design::destructive_text)),
+            );
+        }
+        let Some(list) = &decisions.list else {
+            return section.into();
+        };
+        if list.is_empty() {
+            return section
+                .push(
+                    crate::design::caption(
+                        "No decisions yet. Each prompt it approves, denies, answers or leaves for you appears here.",
+                    )
+                    .class(cosmic::theme::Text::Custom(crate::design::muted_text)),
+                )
+                .into();
+        }
+        let shown = if decisions.all {
+            list.len()
+        } else {
+            list.len().min(RECENT_DECISIONS)
+        };
+        section = section.extend(list[..shown].iter().map(|decision| {
+            decision_row(
+                decision,
+                self.session_titles.get(&decision.session).cloned(),
+                calendar,
+            )
+        }));
+        if decisions.all || list.len() > RECENT_DECISIONS {
+            section = section.push(
+                crate::ui_controls::button::disclosure(
+                    "Show all decisions",
+                    "Show only the latest",
+                    decisions.all,
+                )
+                .on_press_maybe((!busy).then_some(Action::AllDecisions(!decisions.all))),
+            );
+        }
+        section.into()
+    }
+}
+
+/// One decision: what it did to what the prompt asked, then the session and
+/// its reason, opening the session it answered.
+fn decision_row<'a>(
+    decision: &'a Decision,
+    session: Option<String>,
+    calendar: &Calendar,
+) -> Element<'a, Action> {
+    let mut caption = session.unwrap_or_else(|| "A session not open here".into());
+    let reason = (!decision.reason.is_empty() && decision.outcome != Outcome::Superseded)
+        .then(|| decision.reason.clone());
+    if let Some(reason) = &reason {
+        caption.push_str(" — ");
+        caption.push_str(reason);
+    }
+    let at = crate::ui_controls::recorded_ms(decision.at_ms);
+    let mut row = crate::ui_controls::list_row(
+        None,
+        format!("{} · {}", decision.outcome.label(), decision.asked()),
+    )
+    .caption(caption);
+    if let Some(at) = at {
+        row = row.trailing(
+            crate::design::caption(calendar.compact(at).text)
+                .class(cosmic::theme::Text::Custom(crate::design::muted_text)),
+        );
+    }
+    let row = row.on_press(Action::OpenPromptSession(decision.session));
+    // The caption is cut to one line; the whole reason is a hover away,
+    // with the full time of the decision.
+    match (reason, at.map(|at| calendar.full(at))) {
+        (Some(reason), Some(full)) => {
+            crate::interaction::tooltip(row, crate::interaction::RichTip::new(reason).note(full))
+        }
+        (Some(tip), None) | (None, Some(tip)) => crate::interaction::tooltip(row, tip),
+        (None, None) => row.into(),
+    }
+}
+
 impl Draft {
     fn view<'a>(
         &'a self,
@@ -3323,36 +3836,55 @@ impl Draft {
         .spacing(space::S)
         .width(Length::Fill);
         let mut schedule = widget::column::with_children(vec![
-            crate::design::caption("Repeat").into(),
+            crate::design::caption("Starts").into(),
             crate::ui_controls::field::select(
-                SCHEDULES.to_vec(),
-                Some(self.schedule),
-                Action::Schedule,
+                TRIGGERS.to_vec(),
+                Some(self.trigger),
+                Action::Trigger,
             )
             .into(),
         ])
         .spacing(space::S)
         .width(Length::Fill);
-        if self.schedule == 4 {
-            schedule = schedule.push(input("Five-field cron", &self.cron, Field::Cron));
-        } else {
-            let mut time = Vec::new();
-            if self.schedule != 0 {
-                time.push(input("Hour (0–23)", &self.hour, Field::Hour));
-            }
-            time.push(input("Minute (0–59)", &self.minute, Field::Minute));
-            schedule = schedule.push(widget::row::with_children(time).spacing(space::S));
-            if self.schedule == 3 {
-                schedule = schedule.push(crate::ui_controls::field::select(
-                    WEEKDAYS.to_vec(),
-                    Some(self.weekday),
-                    Action::Weekday,
+        if self.answers_prompts() {
+            schedule = schedule
+                .push(crate::design::caption("Answers prompts from"))
+                .push(crate::ui_controls::field::select(
+                    SCOPES.iter().map(|scope| scope.label()).collect::<Vec<_>>(),
+                    SCOPES.iter().position(|scope| *scope == self.scope),
+                    Action::Scope,
+                ))
+                .push(crate::design::caption(
+                    "Each run is shown the prompts waiting, after its instructions, and answers each as you would or leaves it for you. One answering this project's prompts comes before one answering every project's. A prompt not answered within a minute stays yours.",
                 ));
+        } else {
+            schedule = schedule.push(crate::design::caption("Repeat")).push(
+                crate::ui_controls::field::select(
+                    SCHEDULES.to_vec(),
+                    Some(self.schedule),
+                    Action::Schedule,
+                ),
+            );
+            if self.schedule == 4 {
+                schedule = schedule.push(input("Five-field cron", &self.cron, Field::Cron));
+            } else {
+                let mut time = Vec::new();
+                if self.schedule != 0 {
+                    time.push(input("Hour (0–23)", &self.hour, Field::Hour));
+                }
+                time.push(input("Minute (0–59)", &self.minute, Field::Minute));
+                schedule = schedule.push(widget::row::with_children(time).spacing(space::S));
+                if self.schedule == 3 {
+                    schedule = schedule.push(crate::ui_controls::field::select(
+                        WEEKDAYS.to_vec(),
+                        Some(self.weekday),
+                        Action::Weekday,
+                    ));
+                }
             }
+            schedule = schedule.push(self.timezone_picker()).push(self.next_run());
         }
         schedule = schedule
-            .push(self.timezone_picker())
-            .push(self.next_run())
             .push(crate::design::horizontal_rule())
             .push(
                 crate::ui_controls::field::checkbox(self.reuse)
@@ -3376,7 +3908,7 @@ impl Draft {
                 "When off, open saved conversations from run history.",
             ));
         let work = form_section("Work", "What the agent should do", work.into());
-        let schedule = form_section("Schedule", "When it should run", schedule.into());
+        let schedule = form_section("When", "What starts its runs", schedule.into());
         let layout: Element<'a, Action> = if width >= 820.0 {
             widget::row::with_children(vec![
                 widget::container(work).width(Length::FillPortion(2)).into(),
@@ -3391,13 +3923,28 @@ impl Draft {
                 .spacing(space::L)
                 .into()
         };
-        let mut fields = widget::column::with_children(vec![
+        let mut heading = vec![
             crate::design::heading(if self.base.is_some() {
                 "Edit automation"
             } else {
                 "New automation"
             })
             .into(),
+        ];
+        if let Some(reference) = &self.builtin {
+            heading.push(
+                crate::design::caption(format!(
+                    "Built-in: {}. Your edits are kept when cagents updates its default.",
+                    builtin::name(&reference.key).unwrap_or(&reference.key)
+                ))
+                .class(cosmic::theme::Text::Custom(crate::design::muted_text))
+                .into(),
+            );
+        }
+        let mut fields = widget::column::with_children(vec![
+            widget::column::with_children(heading)
+                .spacing(space::XXS)
+                .into(),
             layout,
             crate::ui_controls::button::disclosure(
                 "Show advanced settings",
@@ -3409,7 +3956,28 @@ impl Draft {
         ])
         .spacing(space::L)
         .width(Length::Fill);
-        if self.advanced {
+        if self.advanced && self.answers_prompts() {
+            // Its agent reads conversation anyone could have put words in, so
+            // it never writes or stops to ask, and a precheck would spend the
+            // minute a prompt waits.
+            fields = fields.push(form_section(
+                "Execution",
+                "Fixed for an automation that answers prompts",
+                crate::design::caption(
+                    match crate::automations::prompts::read_only_mode(provider(self.provider)) {
+                        Some(mode) => format!(
+                            "Runs in {}'s {mode} mode, without a precheck: it reads what agents wrote, so it can't change files or stop to ask.",
+                            provider(self.provider).label()
+                        ),
+                        None => format!(
+                            "{} can't answer permission prompts: only a provider that can run read-only can.",
+                            provider(self.provider).label()
+                        ),
+                    },
+                )
+                .into(),
+            ));
+        } else if self.advanced {
             let mut advanced = widget::column::with_children(vec![
                 input("Permission mode", &self.permission, Field::Permission),
                 crate::design::caption("Leave blank to use the provider default.").into(),
@@ -3442,7 +4010,11 @@ impl Draft {
                 advanced.into(),
             ));
         }
-        fields = fields.push(crate::design::caption("New automations start paused. Changes to schedule or execution settings pause existing automations. Runs never overlap; missed runs older than 15 minutes are skipped."));
+        fields = fields.push(crate::design::caption(if self.answers_prompts() {
+            "New automations start paused. Changes to what starts it or how it runs pause existing automations. Runs never overlap; prompts that arrive during a run wait for the next."
+        } else {
+            "New automations start paused. Changes to schedule or execution settings pause existing automations. Runs never overlap; missed runs older than 15 minutes are skipped."
+        }));
         if let Some(error) = error {
             fields = fields.push(
                 crate::design::body(error).class(cosmic::theme::Text::Custom(|theme| {
@@ -3564,7 +4136,7 @@ fn launch_description<'a>(
         .map(|account| account.label.as_str())
         .unwrap_or("Saved account is unavailable");
     let description = format!(
-        "Provider: {}\nAccount: {}\nProject: {}\nDirectory: {}\nModel: {}\nReasoning effort: {}\nPermissions: {}\nSession: {}\nSchedule: {} ({})\nRevision: {}",
+        "Provider: {}\nAccount: {}\nProject: {}\nDirectory: {}\nModel: {}\nReasoning effort: {}\nPermissions: {}\nSession: {}\n{}\nRevision: {}",
         provider_index(definition.agent.provider)
             .map_or(definition.agent.provider.label(), |index| {
                 AUTOMATION_PROVIDERS[index].label()
@@ -3594,12 +4166,21 @@ fn launch_description<'a>(
         } else {
             "Reuse this automation's agent"
         },
-        definition
-            .schedule
-            .pattern
-            .expression()
-            .unwrap_or_else(|_| "Invalid schedule".into()),
-        definition.schedule.timezone,
+        match &definition.when {
+            When::Schedule(schedule) => format!(
+                "Schedule: {} ({})",
+                schedule
+                    .pattern
+                    .expression()
+                    .unwrap_or_else(|_| "Invalid schedule".into()),
+                schedule.timezone
+            ),
+            When::PermissionPrompt { scope } => format!(
+                "Starts: {} ({})",
+                definition.when.event_summary().unwrap_or_default(),
+                scope.label().to_lowercase()
+            ),
+        },
         automation.revision
     );
     let mut column = widget::column::with_children(vec![
@@ -3635,6 +4216,7 @@ fn progress_label(pending: Pending) -> &'static str {
             "Refreshing run history…"
         }
         Pending::RefreshRun { background: true } => "Refreshing run…",
+        Pending::Decisions { .. } => "Loading decisions…",
     }
 }
 
@@ -3853,6 +4435,19 @@ pub fn schedule_description(
     }
 }
 
+/// What starts an automation's runs, as a person reads it: its schedule in
+/// its own timezone, or the event.
+pub fn when_description(when: &When, calendar: &Calendar) -> String {
+    match when {
+        When::Schedule(schedule) => schedule_description(
+            schedule,
+            jiff::tz::db().get(&schedule.timezone).ok().as_ref(),
+            calendar,
+        ),
+        When::PermissionPrompt { .. } => when.event_summary().unwrap_or_default().to_owned(),
+    }
+}
+
 fn firing_state_label(firing: &Firing, calendar: &Calendar) -> String {
     let state = firing.state_label();
     match &firing.skipped_occurrences {
@@ -3976,10 +4571,11 @@ pub mod test_support {
                     permission_mode: None,
                     reasoning_effort: None,
                 },
-                schedule: Schedule {
+                when: When::Schedule(Schedule {
                     pattern: SchedulePattern::Daily { hour: 9, minute: 0 },
                     timezone: "UTC".into(),
-                },
+                }),
+                builtin: None,
                 visibility: Some(Visibility::Headless),
                 session_mode: SessionMode::Fresh,
                 precheck: None,
@@ -6462,13 +7058,13 @@ mod tests {
         let project = home.join("projects/acme-api");
         selected.definition.agent.target.repository = project.clone();
         selected.definition.agent.target.directory = project;
-        selected.definition.schedule = Schedule {
+        selected.definition.when = When::Schedule(Schedule {
             pattern: SchedulePattern::Weekdays {
                 hour: 8,
                 minute: 30,
             },
             timezone: "America/New_York".into(),
-        };
+        });
         // Use a date before Vancouver's 2026 switch to year-round UTC-7.
         let raw = "2025-12-02T08:30";
         let due: jiff::Timestamp = "2025-12-02T13:30:00Z".parse().unwrap();
@@ -6795,17 +7391,20 @@ mod tests {
             .unwrap()
             .definition(&state.models)
             .unwrap();
-        assert_eq!(saved.schedule.timezone, "America/Vancouver");
+        assert_eq!(saved.when.schedule().unwrap().timezone, "America/Vancouver");
         assert_eq!(saved.agent, existing.definition.agent);
     }
 
     #[test]
     fn a_saved_timezone_keeps_its_spelling_so_a_rename_stays_immaterial() {
         let mut existing = automation();
-        existing.definition.schedule.timezone = "america/vancouver".into();
+        existing.definition.when.schedule_mut().unwrap().timezone = "america/vancouver".into();
         let mut draft = Draft::new(&[], &[], Some(&existing));
         draft.name = "Renamed review".into();
-        assert_eq!(draft.schedule().unwrap(), existing.definition.schedule);
+        assert_eq!(
+            Some(&draft.schedule().unwrap()),
+            existing.definition.when.schedule()
+        );
         // The same zone typed in another case is still the saved one.
         draft.timezone = "America/Vancouver".into();
         assert_eq!(draft.schedule().unwrap().timezone, "america/vancouver");

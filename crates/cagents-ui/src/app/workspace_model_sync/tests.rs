@@ -2411,7 +2411,8 @@ fn first_model_read_uses_moved_native_pane_instead_of_stale_managed_placement() 
     // even when its retained agent record still names the original target.
     use crate::automation_ui::{Action, Effect};
     use crate::automations::{
-        Definition, Firing, FiringState, RunDetail, Schedule, SchedulePattern, SessionMode, Trigger,
+        Definition, Firing, FiringState, RunDetail, Schedule, SchedulePattern, SessionMode,
+        Trigger, When,
     };
     let automation = uuid::Uuid::new_v4();
     let mut automated = agent.clone();
@@ -2422,17 +2423,18 @@ fn first_model_read_uses_moved_native_pane_instead_of_stale_managed_placement() 
             name: "Mailbox".into(),
             prompt: "Review".into(),
             agent: automated.spec.clone(),
-            schedule: Schedule {
+            when: When::Schedule(Schedule {
                 pattern: SchedulePattern::Weekly {
                     weekday: 1,
                     hour: 9,
                     minute: 0,
                 },
                 timezone: "UTC".into(),
-            },
+            }),
             visibility: None,
             session_mode: SessionMode::Reuse,
             precheck: None,
+            builtin: None,
         },
         firing: Firing {
             id: uuid::Uuid::new_v4(),

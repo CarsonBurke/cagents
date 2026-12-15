@@ -885,6 +885,11 @@ this shape (the repository must already be open):
 }
 ```
 
+To answer permission prompts (described below) instead of running on a
+schedule, replace `schedule` with
+`"permission_prompt": { "scope": "everywhere" }`, or `"project"` for the
+definition's own project only.
+
 `reasoning_effort` is optional: omit it, or use `null`, for the provider's
 default, or name a level the model offers, such as `"low"`. In the editor, the
 **Reasoning effort** picker lists the levels the chosen model advertises, as the
@@ -917,45 +922,57 @@ changed settings. After a wait ends, `cagents automation proposal UUID --wait`
 can resume reading that conversation's request. Neither approval nor inspection
 gives a delegated agent permission to change an active schedule.
 
-### Permission reviewer
+### Automations that answer permission prompts
 
-The Permission reviewer is a built-in automation, off until you turn it on at
-the top of the Automations pane or with `cagents permission-reviewer enable`.
-While it is on, an agent answers the permission prompts and questions your
-sessions stop on, as you would: it approves what the session's task clearly
-needs, denies destructive or irreversible actions the task doesn't call for,
-and leaves a prompt for you, with a note, when it can't tell. It only picks one
-of the answers the prompt offers; cagents adds no rules or policy of its own.
+An automation can start when an agent asks for permission instead of on a
+schedule: choose **When an agent asks for permission** under **Starts** in its
+editor. Its runs then answer the permission prompts and questions your sessions
+stop on, in every project or only its own, following its prompt. Each run is
+told the same rules after that prompt: it may only pick one of the answers a
+prompt offers, never grants a permission that lasts beyond that prompt, never
+types a secret, and can leave a prompt for you, with a note. These runs work
+read-only, so only providers with a read-only mode, currently Codex, are
+offered, and they have no shell precheck. When more than one is on, a session's
+prompts go to one for its own project before one for every project.
 
-It never races you. If you answer first, its answer is dropped, and a prompt it
-hasn't decided within about a minute stays for you, as does whatever was already
-waiting when you turned it on. Each decision appears in the session's
-transcript, such as "Approved by Permission reviewer: …", and in the reviewer's
-history. It never grants a lasting permission, such as "Allow for this
-session", and approves a plan only into a mode that asks before each edit;
-those choices stay yours. The reviewer runs on Codex, read-only, and one
-reviewer session is reused until 30 minutes pass without a decision.
+They never race you. If you answer first, the automation's answer is dropped,
+and a prompt it hasn't decided within about a minute stays for you, as does
+whatever was already waiting when you turned it on. Each decision appears in the
+session's transcript, such as "Approved by Permission reviewer: …", and under
+**Decisions** on the automation's page, where selecting one opens its
+session. A waiting prompt says whether an automation is still deciding it or has
+left it for you, and offers **Turn off for this session**, which holds for the
+sessions that resume it; the session's permissions menu has the same switch.
+Only you can change these settings; an agent's request is refused.
 
 ```sh
-cagents permission-reviewer status
-cagents permission-reviewer session SESSION_ID off
-cagents permission-reviewer configure --reuse-minutes 30
-cagents permission-reviewer history --session SESSION_ID
-cagents permission-reviewer disable
+cagents automation session SESSION_ID off
+cagents automation decisions --session SESSION_ID
+cagents automation decisions --automation AUTOMATION_ID --limit 50
 ```
 
-While it is on, a waiting prompt says whether the reviewer is still deciding
-it or has left it for you, and offers **Turn off for this session**, which
-holds for the sessions that resume it. Only you can change these settings; an agent's
-request is refused.
+### Built-in automations
 
-Its card on the Automations pane lists the open sessions it is turned off
-for, each with a switch to turn it back on. The card's decisions name the
-session, what the prompt asked, such as the command, and when; select one to
-open its session, and **Show all decisions** for the rest of its history. The
-reviewer's own sessions, which read its instructions and other sessions'
-prompts, run in a channel of their own that no list of channels shows, and
-they don't appear on the Work board.
+cagents ships ready-made automations you can add and adjust. Each starts off;
+turn it on, edit it, run it or remove it like any automation you wrote.
+
+- **Permission reviewer** answers permission prompts in every project, as you
+  would: it approves what a session's task clearly needs, denies destructive or
+  irreversible actions the task doesn't call for, and leaves a prompt for you
+  when it can't tell. It runs on Codex.
+
+A built-in you haven't edited follows improvements to its default in later
+versions of cagents, keeping your account and visibility. Once you edit it, it
+stays as you left it; its page notes when a newer default exists, and
+**Restore default…** opens the editor with the default filled in, to review and
+save. A removed built-in isn't added back on its own: the Automations list
+offers **Add Permission reviewer** to add it again. If you had turned on the
+earlier Permission reviewer, it is this automation now, still on, with its
+decisions and the sessions you had turned it off for. It keeps answering in one
+conversation, as **Reuse this automation’s idle agent** does, rather than one
+for a set number of minutes, so the earlier reviewer's reuse time doesn't carry
+over. It is added to the first project you have open, and like any automation
+turns off when that project closes; edit it to move it to another.
 
 ## Saved commands
 

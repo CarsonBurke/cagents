@@ -3540,7 +3540,7 @@
         [
           "definition",
           {
-            "Container": "cagents::automations::Definition"
+            "Container": "cagents::automations::visibility_wire::BaselineDefinition"
           }
         ],
         [
@@ -3591,44 +3591,6 @@
           "blocked",
           {
             "Option": "Str"
-          }
-        ]
-      ]
-    },
-    "cagents::automations::Definition": {
-      "Struct": [
-        [
-          "name",
-          "Str"
-        ],
-        [
-          "prompt",
-          "Str"
-        ],
-        [
-          "agent",
-          {
-            "Container": "cagents::agent_execution::Spec"
-          }
-        ],
-        [
-          "schedule",
-          {
-            "Container": "cagents::automations::Schedule"
-          }
-        ],
-        [
-          "session_mode",
-          {
-            "Container": "cagents::automations::SessionMode"
-          }
-        ],
-        [
-          "precheck",
-          {
-            "Option": {
-              "Container": "cagents::automations::Precheck"
-            }
           }
         ]
       ]
@@ -3990,13 +3952,13 @@
         [
           "requested",
           {
-            "Container": "cagents::automations::Definition"
+            "Container": "cagents::automations::visibility_wire::BaselineDefinition"
           }
         ],
         [
           "definition",
           {
-            "Container": "cagents::automations::Definition"
+            "Container": "cagents::automations::visibility_wire::BaselineDefinition"
           }
         ],
         [
@@ -4107,7 +4069,7 @@
               [
                 "definition",
                 {
-                  "Container": "cagents::automations::Definition"
+                  "Container": "cagents::automations::visibility_wire::BaselineDefinition"
                 }
               ]
             ]
@@ -4128,7 +4090,7 @@
               [
                 "definition",
                 {
-                  "Container": "cagents::automations::Definition"
+                  "Container": "cagents::automations::visibility_wire::BaselineDefinition"
                 }
               ]
             ]
@@ -4268,7 +4230,7 @@
               [
                 "definition",
                 {
-                  "Container": "cagents::automations::Definition"
+                  "Container": "cagents::automations::visibility_wire::BaselineDefinition"
                 }
               ]
             ]
@@ -4337,6 +4299,48 @@
                 "before",
                 {
                   "Option": "U64"
+                }
+              ],
+              [
+                "limit",
+                "U64"
+              ]
+            ]
+          }
+        ],
+        [
+          "PromptAnswering",
+          "Unit"
+        ],
+        [
+          "SetSessionPrompts",
+          {
+            "Struct": [
+              [
+                "session",
+                "Bytes"
+              ],
+              [
+                "answered",
+                "Bool"
+              ]
+            ]
+          }
+        ],
+        [
+          "PromptDecisions",
+          {
+            "Struct": [
+              [
+                "automation",
+                {
+                  "Option": "Bytes"
+                }
+              ],
+              [
+                "session",
+                {
+                  "Option": "Bytes"
                 }
               ],
               [
@@ -4425,6 +4429,24 @@
               "Container": "cagents::automations::LifecyclePage"
             }
           }
+        ],
+        [
+          "PromptAnswering",
+          {
+            "Newtype": {
+              "Container": "cagents::automations::prompts::Status"
+            }
+          }
+        ],
+        [
+          "PromptDecisions",
+          {
+            "Newtype": {
+              "Seq": {
+                "Container": "cagents::automations::prompts::Decision"
+              }
+            }
+          }
         ]
       ]
     },
@@ -4433,7 +4455,7 @@
         [
           "definition",
           {
-            "Container": "cagents::automations::Definition"
+            "Container": "cagents::automations::visibility_wire::BaselineDefinition"
           }
         ],
         [
@@ -4687,6 +4709,209 @@
                 "Bytes"
               ]
             ]
+          }
+        ],
+        [
+          "permission_prompts",
+          {
+            "Struct": [
+              [
+                "request",
+                "Bytes"
+              ],
+              [
+                "prompts",
+                "U32"
+              ]
+            ]
+          }
+        ]
+      ]
+    },
+    "cagents::automations::prompts::Coverage": {
+      "Struct": [
+        [
+          "session",
+          "Bytes"
+        ],
+        [
+          "automation",
+          "Bytes"
+        ],
+        [
+          "name",
+          "Str"
+        ],
+        [
+          "on",
+          "Bool"
+        ]
+      ]
+    },
+    "cagents::automations::prompts::Decision": {
+      "Struct": [
+        [
+          "id",
+          "Bytes"
+        ],
+        [
+          "session",
+          "Bytes"
+        ],
+        [
+          "request_id",
+          "Str"
+        ],
+        [
+          "prompt",
+          "Str"
+        ],
+        [
+          "outcome",
+          {
+            "Container": "cagents::automations::prompts::Outcome"
+          }
+        ],
+        [
+          "action",
+          {
+            "Option": "Str"
+          }
+        ],
+        [
+          "reason",
+          "Str"
+        ],
+        [
+          "at_ms",
+          "U64"
+        ],
+        [
+          "reviewer",
+          {
+            "Option": "Bytes"
+          }
+        ],
+        [
+          "summary",
+          "Str"
+        ],
+        [
+          "automation",
+          {
+            "Option": "Bytes"
+          }
+        ],
+        [
+          "firing",
+          {
+            "Option": "Bytes"
+          }
+        ]
+      ]
+    },
+    "cagents::automations::prompts::Left": {
+      "Struct": [
+        [
+          "session",
+          "Bytes"
+        ],
+        [
+          "request_id",
+          "Str"
+        ]
+      ]
+    },
+    "cagents::automations::prompts::Outcome": {
+      "Enum": [
+        [
+          "Approved",
+          "Unit"
+        ],
+        [
+          "Denied",
+          "Unit"
+        ],
+        [
+          "Answered",
+          "Unit"
+        ],
+        [
+          "Deferred",
+          "Unit"
+        ],
+        [
+          "Superseded",
+          "Unit"
+        ],
+        [
+          "TimedOut",
+          "Unit"
+        ],
+        [
+          "Failed",
+          "Unit"
+        ],
+        [
+          "Withdrawn",
+          "Unit"
+        ]
+      ]
+    },
+    "cagents::automations::prompts::Status": {
+      "Struct": [
+        [
+          "sessions",
+          {
+            "Seq": {
+              "Container": "cagents::automations::prompts::Coverage"
+            }
+          }
+        ],
+        [
+          "left",
+          {
+            "Seq": {
+              "Container": "cagents::automations::prompts::Left"
+            }
+          }
+        ]
+      ]
+    },
+    "cagents::automations::visibility_wire::BaselineDefinition": {
+      "Struct": [
+        [
+          "name",
+          "Str"
+        ],
+        [
+          "prompt",
+          "Str"
+        ],
+        [
+          "agent",
+          {
+            "Container": "cagents::agent_execution::Spec"
+          }
+        ],
+        [
+          "schedule",
+          {
+            "Container": "cagents::automations::Schedule"
+          }
+        ],
+        [
+          "session_mode",
+          {
+            "Container": "cagents::automations::SessionMode"
+          }
+        ],
+        [
+          "precheck",
+          {
+            "Option": {
+              "Container": "cagents::automations::Precheck"
+            }
           }
         ]
       ]
@@ -12239,254 +12464,6 @@
         ]
       ]
     },
-    "cagents::permission_review::Decision": {
-      "Struct": [
-        [
-          "id",
-          "Bytes"
-        ],
-        [
-          "session",
-          "Bytes"
-        ],
-        [
-          "request_id",
-          "Str"
-        ],
-        [
-          "prompt",
-          "Str"
-        ],
-        [
-          "outcome",
-          {
-            "Container": "cagents::permission_review::Outcome"
-          }
-        ],
-        [
-          "action",
-          {
-            "Option": "Str"
-          }
-        ],
-        [
-          "reason",
-          "Str"
-        ],
-        [
-          "at_ms",
-          "U64"
-        ],
-        [
-          "reviewer",
-          {
-            "Option": "Bytes"
-          }
-        ],
-        [
-          "summary",
-          "Str"
-        ]
-      ]
-    },
-    "cagents::permission_review::Left": {
-      "Struct": [
-        [
-          "session",
-          "Bytes"
-        ],
-        [
-          "request_id",
-          "Str"
-        ]
-      ]
-    },
-    "cagents::permission_review::Outcome": {
-      "Enum": [
-        [
-          "Approved",
-          "Unit"
-        ],
-        [
-          "Denied",
-          "Unit"
-        ],
-        [
-          "Answered",
-          "Unit"
-        ],
-        [
-          "Deferred",
-          "Unit"
-        ],
-        [
-          "Superseded",
-          "Unit"
-        ],
-        [
-          "TimedOut",
-          "Unit"
-        ],
-        [
-          "Failed",
-          "Unit"
-        ],
-        [
-          "Withdrawn",
-          "Unit"
-        ]
-      ]
-    },
-    "cagents::permission_review::Request": {
-      "Enum": [
-        [
-          "Status",
-          "Unit"
-        ],
-        [
-          "SetEnabled",
-          {
-            "Struct": [
-              [
-                "enabled",
-                "Bool"
-              ]
-            ]
-          }
-        ],
-        [
-          "SetSession",
-          {
-            "Struct": [
-              [
-                "session",
-                "Bytes"
-              ],
-              [
-                "enabled",
-                "Bool"
-              ]
-            ]
-          }
-        ],
-        [
-          "Configure",
-          {
-            "Struct": [
-              [
-                "provider",
-                {
-                  "Container": "cagents::agent::Provider"
-                }
-              ],
-              [
-                "ttl_ms",
-                "U64"
-              ]
-            ]
-          }
-        ],
-        [
-          "History",
-          {
-            "Struct": [
-              [
-                "session",
-                {
-                  "Option": "Bytes"
-                }
-              ],
-              [
-                "limit",
-                "U64"
-              ]
-            ]
-          }
-        ]
-      ]
-    },
-    "cagents::permission_review::Response": {
-      "Enum": [
-        [
-          "Status",
-          {
-            "Newtype": {
-              "Container": "cagents::permission_review::Status"
-            }
-          }
-        ],
-        [
-          "History",
-          {
-            "Newtype": {
-              "Seq": {
-                "Container": "cagents::permission_review::Decision"
-              }
-            }
-          }
-        ]
-      ]
-    },
-    "cagents::permission_review::Reviewer": {
-      "Struct": [
-        [
-          "agent",
-          "Bytes"
-        ],
-        [
-          "last_decision_ms",
-          "U64"
-        ]
-      ]
-    },
-    "cagents::permission_review::Status": {
-      "Struct": [
-        [
-          "enabled",
-          "Bool"
-        ],
-        [
-          "provider",
-          {
-            "Container": "cagents::agent::Provider"
-          }
-        ],
-        [
-          "ttl_ms",
-          "U64"
-        ],
-        [
-          "reviewer",
-          {
-            "Option": {
-              "Container": "cagents::permission_review::Reviewer"
-            }
-          }
-        ],
-        [
-          "disabled_sessions",
-          {
-            "Seq": "Bytes"
-          }
-        ],
-        [
-          "recent",
-          {
-            "Seq": {
-              "Container": "cagents::permission_review::Decision"
-            }
-          }
-        ],
-        [
-          "left",
-          {
-            "Seq": {
-              "Container": "cagents::permission_review::Left"
-            }
-          }
-        ]
-      ]
-    },
     "cagents::project_sessions::ProjectSessionClosure": {
       "Struct": [
         [
@@ -14484,22 +14461,7 @@
         ],
         [
           "PermissionReviewer",
-          {
-            "Struct": [
-              [
-                "authority",
-                {
-                  "Option": "Str"
-                }
-              ],
-              [
-                "operation",
-                {
-                  "Container": "cagents::permission_review::Request"
-                }
-              ]
-            ]
-          }
+          "Unit"
         ],
         [
           "ChatPreparePaneResume",
@@ -16403,12 +16365,8 @@
           }
         ],
         [
-          "permission_reviewer",
-          {
-            "Newtype": {
-              "Container": "cagents::permission_review::Response"
-            }
-          }
+          "PermissionReviewer",
+          "Unit"
         ],
         [
           "chat_local_draft_replaced",

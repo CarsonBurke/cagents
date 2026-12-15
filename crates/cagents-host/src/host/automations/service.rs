@@ -149,7 +149,8 @@ fn process_user(
             let approval = if let Some((_, identity)) = &verified {
                 handle()?;
                 agent_execution::selected_account(&proposal.definition.agent)?;
-                let next = Compiled::new(&proposal.definition.schedule)?.next_after(now()?)?;
+                let next =
+                    next_after(&proposal.definition.when, now()?)?.ok_or(ANSWERING_IS_PERSONS)?;
                 Some((next, identity.clone()))
             } else {
                 None
@@ -240,6 +241,11 @@ fn process_user(
         Request::Cancel { id, firing } => {
             handle()?.cancel(id, firing)?;
             Response::CancellationRequested
+        }
+        request @ (Request::PromptAnswering
+        | Request::SetSessionPrompts { .. }
+        | Request::PromptDecisions { .. }) => {
+            return super::prompts::process(host, request).map_err(Into::into);
         }
     };
     if resolves_attention {
@@ -346,6 +352,9 @@ fn process_hosted(
     };
     match request {
         Request::Propose { request, definition } => {
+            if definition.when.is_event() || definition.builtin.is_some() {
+                return Err(Error::PermissionDenied(ANSWERING_IS_PERSONS.into()));
+            }
             let requested = definition.clone();
             let project = crate::project_location::resolve(
                 &definition.agent.target.repository, Some(&model),
@@ -519,22 +528,57 @@ pub(super) fn enabled(
         // Resolving an explicit saved account fails if that account was removed;
         // enabling never silently substitutes a project's new default account.
         agent_execution::selected_account(&automation.definition.agent)?;
-        Some(Compiled::new(&automation.definition.schedule)?.next_after(now)?)
+        next_after(&automation.definition.when, now)?
     } else {
         None
     };
-    registry
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .set_automation_enabled(id, revision, next, confirmed, now)
+    let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+    if automation.definition.when.is_event() {
+        registry.set_event_automation_enabled(id, revision, enabled, confirmed, now)
+    } else {
+        registry.set_automation_enabled(id, revision, next, confirmed, now)
+    }
 }
+
+/// When a scheduled automation next runs after `now_ms`; none for one an
+/// event starts. Fails for a schedule that can't run.
+pub(super) fn next_after(
+    when: &crate::automations::When,
+    now_ms: u64,
+) -> Result<Option<crate::automations::Occurrence>, String> {
+    when.schedule()
+        .map(|schedule| Compiled::new(schedule)?.next_after(now_ms))
+        .transpose()
+}
+
+/// Why an agent can't ask for an automation that answers permission
+/// prompts, or for a built-in: they answer for the person, who sets them up.
+const ANSWERING_IS_PERSONS: &str =
+    "Only you can set up an automation that answers permission prompts or a built-in one";
 
 fn prepare(
     host: &SharedHost,
+    definition: Definition,
+) -> Result<(Definition, target::Identity), String> {
+    prepare_in(host, definition, true)
+}
+
+/// As [`prepare`], for a built-in added off: one whose provider has no
+/// account yet is still added, and takes the default account when turned on.
+pub(super) fn prepare_builtin(
+    host: &SharedHost,
+    definition: Definition,
+) -> Result<(Definition, target::Identity), String> {
+    prepare_in(host, definition, false)
+}
+
+fn prepare_in(
+    host: &SharedHost,
     mut definition: Definition,
+    account_required: bool,
 ) -> Result<(Definition, target::Identity), String> {
     definition.validate()?;
-    Compiled::new(&definition.schedule)?.next_after(now()?)?;
+    next_after(&definition.when, now()?)?;
     let model = agent_execution::registry(host)?
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -547,7 +591,11 @@ fn prepare(
     let directory = target::open(&definition.agent.target.directory).map_err(|e| e.to_string())?;
     let identity = target::Identity::capture(&directory).map_err(|e| e.to_string())?;
     validate_open_target(host, &definition, &directory, &identity)?;
-    definition.agent.account = Some(agent_execution::selected_account(&definition.agent)?.id());
+    match agent_execution::selected_account(&definition.agent) {
+        Ok(account) => definition.agent.account = Some(account.id()),
+        Err(error) if account_required => return Err(error),
+        Err(_) => {}
+    }
     Ok((definition, identity))
 }
 
@@ -750,10 +798,11 @@ mod tests {
                 name: "Own receipt".into(),
                 prompt: "PRIVATE_AUDIT_PROMPT".into(),
                 agent: accepted.agent.spec.clone(),
-                schedule: Schedule {
+                when: crate::automations::When::Schedule(Schedule {
                     pattern: SchedulePattern::Daily { hour: 0, minute: 0 },
                     timezone: "UTC".into(),
-                },
+                }),
+                builtin: None,
                 visibility: None,
                 session_mode: SessionMode::Fresh,
                 precheck: None,
@@ -943,10 +992,11 @@ mod tests {
                 name: "Moved".into(),
                 prompt: "Check".into(),
                 agent: accepted.agent.spec.clone(),
-                schedule: Schedule {
+                when: crate::automations::When::Schedule(Schedule {
                     pattern: SchedulePattern::Daily { hour: 0, minute: 0 },
                     timezone: "UTC".into(),
-                },
+                }),
+                builtin: None,
                 visibility: None,
                 session_mode: SessionMode::Fresh,
                 precheck: Some(Precheck {
@@ -973,6 +1023,7 @@ mod tests {
                         },
                         None,
                         true,
+                        None,
                         now,
                     )
                     .unwrap();
@@ -1127,10 +1178,11 @@ mod tests {
                     name: "Nightly recap".into(),
                     prompt: "Summarize the day".into(),
                     agent: accepted.agent.spec.clone(),
-                    schedule: Schedule {
+                    when: crate::automations::When::Schedule(Schedule {
                         pattern: SchedulePattern::Daily { hour: 0, minute: 0 },
                         timezone: "UTC".into(),
-                    },
+                    }),
+                    builtin: None,
                     visibility: None,
                     session_mode: SessionMode::Fresh,
                     precheck: None,
