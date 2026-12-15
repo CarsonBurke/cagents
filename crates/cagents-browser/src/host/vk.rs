@@ -10,11 +10,17 @@
 use std::{
     collections::HashMap,
     ffi::CStr,
+    mem::ManuallyDrop,
     os::fd::{AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd, RawFd},
+    time::{Duration, Instant},
 };
 
 use ash::vk;
 use cagents_browser::protocol::{Plane, Rect};
+
+use self::flight::{Fence, Flight};
+
+mod flight;
 
 /// CEF paints BGRA in memory order.
 const FORMAT: vk::Format = vk::Format::B8G8R8A8_UNORM;
@@ -37,6 +43,13 @@ pub struct Target {
     written: bool,
 }
 
+impl Target {
+    /// Whether a copy has filled it, so it holds a frame to show.
+    pub fn written(&self) -> bool {
+        self.written
+    }
+}
+
 /// A CEF frame buffer as the paint callback describes it.
 pub struct Source<'a> {
     pub fd: BorrowedFd<'a>,
@@ -53,30 +66,143 @@ pub struct Overlay<'a> {
     pub at: Rect,
 }
 
+/// Why a frame wasn't copied.
+#[derive(Debug)]
+pub enum CopyError {
+    /// A copy, this one or an earlier one, outlasted its wait, and copies
+    /// have been on the GPU past their waits this long. This frame is
+    /// dropped, and later ones are copied once the GPU catches up.
+    Busy(Duration),
+    /// Copies have been on the GPU past their waits this long, too long to
+    /// wait for.
+    Stuck(Duration),
+    /// The GPU was lost, and copies nothing more.
+    Lost,
+    /// This frame couldn't be copied; later ones may be.
+    Failed(String),
+}
+
+impl std::fmt::Display for CopyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Busy(stuck) | Self::Stuck(stuck) => write!(
+                f,
+                "the GPU has been behind on frame copies for {} seconds",
+                stuck.as_secs()
+            ),
+            Self::Lost => f.write_str("the GPU was lost"),
+            Self::Failed(message) => f.write_str(message),
+        }
+    }
+}
+
+/// An image and the memory bound to it: a CEF buffer imported, or a target
+/// waiting to be freed.
 struct Imported {
     image: vk::Image,
     memory: vk::DeviceMemory,
 }
 
-pub struct Blitter {
+impl Imported {
+    /// # Safety
+    ///
+    /// No submitted work may still use the image, and `device` made it.
+    unsafe fn destroy(self, device: &ash::Device) {
+        // SAFETY: as the caller promises.
+        unsafe {
+            device.destroy_image(self.image, None);
+            device.free_memory(self.memory, None);
+        }
+    }
+}
+
+/// The Vulkan instance, destroyed last.
+struct Instance {
+    raw: ash::Instance,
     _entry: ash::Entry,
-    instance: ash::Instance,
-    physical: vk::PhysicalDevice,
+}
+
+impl Drop for Instance {
+    fn drop(&mut self) {
+        // SAFETY: the device made from it is destroyed first: `Gpu` holds
+        // this after the device, and Rust drops fields in order.
+        unsafe { self.raw.destroy_instance(None) };
+    }
+}
+
+/// The device and the objects every copy shares. A null pool or fence
+/// destroys as nothing, so one dropped partway through
+/// [`Blitter::new`] frees exactly what exists.
+struct Gpu {
     device: ash::Device,
+    /// Owns the one command buffer, which goes with it.
+    pool: vk::CommandPool,
+    fence: vk::Fence,
+    instance: Instance,
+}
+
+impl Fence for Gpu {
+    type Image = Imported;
+
+    fn status(&self) -> Result<bool, vk::Result> {
+        // SAFETY: the fence is this device's.
+        unsafe { self.device.get_fence_status(self.fence) }
+    }
+
+    fn wait(&self, timeout_ns: u64) -> Result<(), vk::Result> {
+        // SAFETY: the fence is this device's.
+        unsafe { self.device.wait_for_fences(&[self.fence], true, timeout_ns) }
+    }
+
+    unsafe fn reset(&self) -> Result<(), vk::Result> {
+        // SAFETY: the fence is this device's, and not pending, as the
+        // caller promises.
+        unsafe { self.device.reset_fences(&[self.fence]) }
+    }
+
+    fn drain(&self) {
+        // SAFETY: waiting on this device; a lost one returns promptly.
+        let _ = unsafe { self.device.device_wait_idle() };
+    }
+
+    unsafe fn destroy(&self, image: Imported) {
+        // SAFETY: this device made it, and nothing uses it, as the caller
+        // promises.
+        unsafe { image.destroy(&self.device) };
+    }
+
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+}
+
+impl Drop for Gpu {
+    fn drop(&mut self) {
+        // SAFETY: whoever drops it has made sure no submitted work is left
+        // (see `Drop for Blitter`); the instance drops after this.
+        unsafe {
+            self.device.destroy_fence(self.fence, None);
+            self.device.destroy_command_pool(self.pool, None);
+            self.device.destroy_device(None);
+        }
+    }
+}
+
+pub struct Blitter {
+    /// Dropped by hand, and not at all while the GPU may still be copying.
+    gpu: ManuallyDrop<Gpu>,
+    physical: vk::PhysicalDevice,
     queue: vk::Queue,
     family: u32,
-    pool: vk::CommandPool,
     command: vk::CommandBuffer,
-    fence: vk::Fence,
     memory_fd: ash::khr::external_memory_fd::Device,
     drm_modifier: ash::ext::image_drm_format_modifier::Device,
     pub name: String,
     /// BGRA8 modifiers this device can write, with their plane counts.
     writable: Vec<(u64, u32)>,
     imports: HashMap<(u64, u64, u64, u32, u32), Imported>,
-    /// A copy never finished, so the fence and command buffer may still be
-    /// in use and nothing more can be copied.
-    stalled: bool,
+    /// Whether the GPU may still use what the last copy touched.
+    flight: Flight<Imported>,
 }
 
 fn has_extension(properties: &[vk::ExtensionProperties], name: &CStr) -> bool {
@@ -104,22 +230,28 @@ impl Blitter {
     /// main device, so the compositor can import what it allocates.
     pub fn new(device: u64) -> Result<Self, String> {
         let wanted = major_minor(device);
-        // SAFETY: plain Vulkan setup; every handle is destroyed in Drop.
+        // SAFETY: plain Vulkan setup. Each handle is owned as soon as it
+        // exists, by `Instance` or `Gpu`, so an early return destroys it.
         unsafe {
             let entry = ash::Entry::load().map_err(|error| format!("load Vulkan: {error}"))?;
             let application =
                 vk::ApplicationInfo::default().api_version(vk::make_api_version(0, 1, 2, 0));
-            let instance = entry
+            let raw = entry
                 .create_instance(
                     &vk::InstanceCreateInfo::default().application_info(&application),
                     None,
                 )
                 .map_err(|error| format!("create a Vulkan instance: {error}"))?;
+            let instance = Instance { raw, _entry: entry };
             let mut chosen = None;
             let mut seen = Vec::new();
-            let physicals = instance.enumerate_physical_devices().unwrap_or_default();
+            let physicals = instance
+                .raw
+                .enumerate_physical_devices()
+                .unwrap_or_default();
             for physical in physicals {
                 let extensions = instance
+                    .raw
                     .enumerate_device_extension_properties(physical)
                     .unwrap_or_default();
                 if !has_extension(&extensions, ash::ext::physical_device_drm::NAME)
@@ -131,7 +263,9 @@ impl Blitter {
                 }
                 let mut drm = vk::PhysicalDeviceDrmPropertiesEXT::default();
                 let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut drm);
-                instance.get_physical_device_properties2(physical, &mut properties);
+                instance
+                    .raw
+                    .get_physical_device_properties2(physical, &mut properties);
                 let name = properties
                     .properties
                     .device_name_as_c_str()
@@ -148,12 +282,12 @@ impl Blitter {
                 }
             }
             let Some((physical, name)) = chosen else {
-                instance.destroy_instance(None);
                 return Err(format!(
                     "no Vulkan device for the compositor's DRM device {wanted:?}; found {seen:?}"
                 ));
             };
             let family = instance
+                .raw
                 .get_physical_device_queue_family_properties(physical)
                 .iter()
                 .position(|family| {
@@ -169,6 +303,7 @@ impl Blitter {
                 .queue_family_index(family)
                 .queue_priorities(&priorities)];
             let device = instance
+                .raw
                 .create_device(
                     physical,
                     &vk::DeviceCreateInfo::default()
@@ -177,46 +312,57 @@ impl Blitter {
                     None,
                 )
                 .map_err(|error| format!("create the Vulkan device: {error}"))?;
-            let queue = device.get_device_queue(family, 0);
-            let pool = device
+            let mut gpu = Gpu {
+                device,
+                pool: vk::CommandPool::null(),
+                fence: vk::Fence::null(),
+                instance,
+            };
+            let queue = gpu.device.get_device_queue(family, 0);
+            gpu.pool = gpu
+                .device
                 .create_command_pool(
                     &vk::CommandPoolCreateInfo::default()
                         .queue_family_index(family)
                         .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
                     None,
                 )
-                .map_err(|error| error.to_string())?;
-            let command = device
+                .map_err(|error| format!("create a command pool: {error}"))?;
+            let command = gpu
+                .device
                 .allocate_command_buffers(
                     &vk::CommandBufferAllocateInfo::default()
-                        .command_pool(pool)
+                        .command_pool(gpu.pool)
                         .command_buffer_count(1),
                 )
-                .map_err(|error| error.to_string())?[0];
-            let fence = device
+                .map_err(|error| format!("allocate a command buffer: {error}"))?[0];
+            gpu.fence = gpu
+                .device
                 .create_fence(&vk::FenceCreateInfo::default(), None)
-                .map_err(|error| error.to_string())?;
-            let writable = modifiers(&instance, physical)
+                .map_err(|error| format!("create a fence: {error}"))?;
+            let writable = modifiers(&gpu.instance.raw, physical)
                 .into_iter()
                 .filter(|(_, _, features)| features.contains(vk::FormatFeatureFlags::TRANSFER_DST))
                 .map(|(modifier, planes, _)| (modifier, planes))
                 .collect();
             Ok(Self {
-                memory_fd: ash::khr::external_memory_fd::Device::new(&instance, &device),
-                drm_modifier: ash::ext::image_drm_format_modifier::Device::new(&instance, &device),
-                _entry: entry,
-                instance,
+                memory_fd: ash::khr::external_memory_fd::Device::new(
+                    &gpu.instance.raw,
+                    &gpu.device,
+                ),
+                drm_modifier: ash::ext::image_drm_format_modifier::Device::new(
+                    &gpu.instance.raw,
+                    &gpu.device,
+                ),
+                gpu: ManuallyDrop::new(gpu),
                 physical,
-                device,
                 queue,
                 family,
-                pool,
                 command,
-                fence,
                 name,
                 writable,
                 imports: HashMap::new(),
-                stalled: false,
+                flight: Flight::default(),
             })
         }
     }
@@ -266,12 +412,15 @@ impl Blitter {
                 .push_next(&mut list)
                 .push_next(&mut external);
             let image = self
+                .gpu
                 .device
                 .create_image(&info, None)
                 .map_err(|error| format!("create a frame buffer: {error}"))?;
-            let requirements = self.device.get_image_memory_requirements(image);
+            let requirements = self.gpu.device.get_image_memory_requirements(image);
             let properties = self
+                .gpu
                 .instance
+                .raw
                 .get_physical_device_memory_properties(self.physical);
             let Some(memory_type) = (0..properties.memory_type_count).find(|index| {
                 requirements.memory_type_bits & (1 << index) != 0
@@ -279,13 +428,13 @@ impl Blitter {
                         .property_flags
                         .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
             }) else {
-                self.device.destroy_image(image, None);
+                self.gpu.device.destroy_image(image, None);
                 return Err("no device-local memory for a frame buffer".into());
             };
             let mut export = vk::ExportMemoryAllocateInfo::default()
                 .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
             let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image);
-            let memory = match self.device.allocate_memory(
+            let memory = match self.gpu.device.allocate_memory(
                 &vk::MemoryAllocateInfo::default()
                     .allocation_size(requirements.size)
                     .memory_type_index(memory_type)
@@ -295,7 +444,7 @@ impl Blitter {
             ) {
                 Ok(memory) => memory,
                 Err(error) => {
-                    self.device.destroy_image(image, None);
+                    self.gpu.device.destroy_image(image, None);
                     return Err(format!("allocate a frame buffer: {error}"));
                 }
             };
@@ -310,10 +459,10 @@ impl Blitter {
                 written: false,
             };
             let destroy = || {
-                self.device.destroy_image(image, None);
-                self.device.free_memory(memory, None);
+                self.gpu.device.destroy_image(image, None);
+                self.gpu.device.free_memory(memory, None);
             };
-            if let Err(error) = self.device.bind_image_memory(image, memory, 0) {
+            if let Err(error) = self.gpu.device.bind_image_memory(image, memory, 0) {
                 destroy();
                 return Err(error.to_string());
             }
@@ -352,7 +501,7 @@ impl Blitter {
                 .iter()
                 .take(plane_count as usize)
                 .map(|aspect| {
-                    let layout = self.device.get_image_subresource_layout(
+                    let layout = self.gpu.device.get_image_subresource_layout(
                         image,
                         vk::ImageSubresource {
                             aspect_mask: *aspect,
@@ -370,24 +519,39 @@ impl Blitter {
         }
     }
 
-    pub fn destroy_target(&self, target: Target) {
-        // SAFETY: copies are synchronous, so no submitted work uses it. The
-        // compositor keeps the memory alive through its own DMA-BUF reference.
-        unsafe {
-            self.device.destroy_image(target.image, None);
-            self.device.free_memory(target.memory, None);
-        }
+    /// Frees a target, or keeps it until the copy in flight finishes. The
+    /// compositor keeps the memory alive through its own DMA-BUF reference.
+    pub fn destroy_target(&mut self, target: Target) {
+        self.free(Imported {
+            image: target.image,
+            memory: target.memory,
+        });
     }
 
     /// Forgets imported CEF buffers, which a new frame size replaces.
     pub fn forget_imports(&mut self) {
-        for (_, imported) in self.imports.drain() {
-            // SAFETY: copies are synchronous, so nothing uses them.
-            unsafe {
-                self.device.destroy_image(imported.image, None);
-                self.device.free_memory(imported.memory, None);
-            }
+        for imported in std::mem::take(&mut self.imports).into_values() {
+            self.free(imported);
         }
+    }
+
+    /// Destroys an image and its memory now if no copy may still use them,
+    /// or else once it finishes.
+    fn free(&mut self, image: Imported) {
+        self.flight.free(&*self.gpu, image);
+    }
+
+    /// Whether a copy can be made now, checked without waiting. Check it
+    /// before allocating for a frame, which a stalled GPU would only hold.
+    /// Once the GPU catches up, it also frees what waited for it.
+    pub fn ready(&mut self) -> Result<(), CopyError> {
+        self.flight.ready(&*self.gpu)
+    }
+
+    /// A copy may still be on the GPU, so [`Blitter::ready`] has something
+    /// to settle. Checked without asking the device.
+    pub fn copying(&self) -> bool {
+        self.flight.copying()
     }
 
     unsafe fn import(&self, source: &Source<'_>) -> Result<Imported, String> {
@@ -424,14 +588,14 @@ impl Blitter {
         // SAFETY: the caller passes a live DMA-BUF; the image and memory are
         // destroyed on every error path or owned by the result.
         unsafe {
-            let image = self.device.create_image(&info, None).map_err(|error| {
+            let image = self.gpu.device.create_image(&info, None).map_err(|error| {
                 format!("import a frame (modifier {:#x}): {error}", source.modifier)
             })?;
-            let requirements = self.device.get_image_memory_requirements(image);
+            let requirements = self.gpu.device.get_image_memory_requirements(image);
             let duplicate = match source.fd.try_clone_to_owned() {
                 Ok(fd) => fd,
                 Err(error) => {
-                    self.device.destroy_image(image, None);
+                    self.gpu.device.destroy_image(image, None);
                     return Err(error.to_string());
                 }
             };
@@ -445,14 +609,14 @@ impl Blitter {
                 Err(_) => 0,
             };
             if types == 0 {
-                self.device.destroy_image(image, None);
+                self.gpu.device.destroy_image(image, None);
                 return Err("no memory type imports the frame".into());
             }
             let mut import = vk::ImportMemoryFdInfoKHR::default()
                 .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT)
                 .fd(duplicate.as_raw_fd());
             let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image);
-            let memory = match self.device.allocate_memory(
+            let memory = match self.gpu.device.allocate_memory(
                 &vk::MemoryAllocateInfo::default()
                     .allocation_size(requirements.size)
                     .memory_type_index(types.trailing_zeros())
@@ -462,24 +626,19 @@ impl Blitter {
             ) {
                 Ok(memory) => memory,
                 Err(error) => {
-                    self.device.destroy_image(image, None);
+                    self.gpu.device.destroy_image(image, None);
                     return Err(format!("import a frame's memory: {error}"));
                 }
             };
             // A successful import owns the descriptor.
             let _ = duplicate.into_raw_fd();
-            if let Err(error) = self.device.bind_image_memory(image, memory, 0) {
-                self.device.destroy_image(image, None);
-                self.device.free_memory(memory, None);
+            if let Err(error) = self.gpu.device.bind_image_memory(image, memory, 0) {
+                self.gpu.device.destroy_image(image, None);
+                self.gpu.device.free_memory(memory, None);
                 return Err(error.to_string());
             }
             Ok(Imported { image, memory })
         }
-    }
-
-    /// Whether a copy never finished, so no more can be made.
-    pub fn stalled(&self) -> bool {
-        self.stalled
     }
 
     /// Copies `regions` of a CEF frame into `target`, then `overlay` over it,
@@ -491,18 +650,17 @@ impl Blitter {
         target: &mut Target,
         regions: &[Rect],
         overlay: Option<Overlay<'_>>,
-    ) -> Result<(), String> {
-        if self.stalled {
-            return Err("the GPU stopped copying frames".into());
-        }
-        let (device, inode) = identity(source.fd.as_raw_fd());
+    ) -> Result<(), CopyError> {
+        self.ready()?;
+        let (device, inode) = identity(source.fd)
+            .map_err(|error| CopyError::Failed(format!("identify a frame's buffer: {error}")))?;
         let key = (device, inode, source.modifier, source.width, source.height);
         if !self.imports.contains_key(&key) {
             if self.imports.len() >= MAX_IMPORTS {
                 self.forget_imports();
             }
             // SAFETY: the paint callback's descriptor is live for this call.
-            let imported = unsafe { self.import(source)? };
+            let imported = unsafe { self.import(source) }.map_err(CopyError::Failed)?;
             self.imports.insert(key, imported);
         }
         let image = self.imports[&key].image;
@@ -511,35 +669,26 @@ impl Blitter {
         // buffers' implicit fences.
         wait_for_fences(source.fd.as_raw_fd(), DMA_BUF_SYNC_READ);
         wait_for_fences(target.fd.as_raw_fd(), DMA_BUF_SYNC_WRITE);
-        // SAFETY: one command buffer, recorded and waited for here.
+        // SAFETY: no copy is in flight (settled above), so the command buffer
+        // and fence are free to record and submit.
         unsafe {
             record(
-                &self.device,
+                &self.gpu.device,
                 self.command,
                 self.family,
                 image,
                 target,
                 regions,
                 overlay.as_ref(),
-            )?;
+            )
+            .map_err(CopyError::Failed)?;
             let commands = [self.command];
-            self.device
-                .queue_submit(
-                    self.queue,
-                    &[vk::SubmitInfo::default().command_buffers(&commands)],
-                    self.fence,
-                )
-                .map_err(|error| format!("submit a frame copy: {error}"))?;
-            if let Err(error) = self
-                .device
-                .wait_for_fences(&[self.fence], true, 1_000_000_000)
-            {
-                self.stalled = true;
-                return Err(format!("wait for a frame copy: {error}"));
-            }
-            self.device
-                .reset_fences(&[self.fence])
-                .map_err(|error| error.to_string())?;
+            let submitted = self.gpu.device.queue_submit(
+                self.queue,
+                &[vk::SubmitInfo::default().command_buffers(&commands)],
+                self.gpu.fence,
+            );
+            self.flight.submitted(&*self.gpu, submitted)?;
         }
         target.written = true;
         Ok(())
@@ -575,13 +724,11 @@ fn modifiers(
     }
 }
 
-fn identity(fd: RawFd) -> (u64, u64) {
-    // SAFETY: fstat writes into a zeroed struct.
-    unsafe {
-        let mut status: libc::stat = std::mem::zeroed();
-        libc::fstat(fd, &mut status);
-        (status.st_dev, status.st_ino)
-    }
+/// The device and inode of a DMA-BUF, which name the buffer however many
+/// descriptors refer to it.
+fn identity(fd: BorrowedFd<'_>) -> rustix::io::Result<(u64, u64)> {
+    let status = rustix::fs::fstat(fd)?;
+    Ok((status.st_dev, status.st_ino))
 }
 
 const DMA_BUF_SYNC_READ: u32 = 1;
@@ -828,13 +975,33 @@ unsafe fn record(
 
 impl Drop for Blitter {
     fn drop(&mut self) {
-        self.forget_imports();
-        // SAFETY: nothing is in flight: every copy waited for its fence.
-        unsafe {
-            self.device.destroy_fence(self.fence, None);
-            self.device.destroy_command_pool(self.pool, None);
-            self.device.destroy_device(None);
-            self.instance.destroy_instance(None);
+        if !self.flight.release(&*self.gpu) {
+            // Destroying what the GPU may still use is undefined; the
+            // process is ending, and its exit frees them.
+            eprintln!("cagents-browser: the GPU never finished a frame copy; its objects are left");
+            return;
         }
+        self.forget_imports();
+        // SAFETY: the GPU uses nothing, so the device and everything made
+        // from it can go, and `gpu` is not used again.
+        unsafe { ManuallyDrop::drop(&mut self.gpu) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::fd::AsFd;
+
+    use super::*;
+
+    #[test]
+    fn a_buffer_is_known_by_its_file_whatever_descriptor_names_it() {
+        let (one, _) = std::io::pipe().unwrap();
+        let (other, _) = std::io::pipe().unwrap();
+        let one = OwnedFd::from(one);
+        let again = one.try_clone().unwrap();
+        let id = identity(one.as_fd()).unwrap();
+        assert_eq!(identity(again.as_fd()).unwrap(), id);
+        assert_ne!(identity(OwnedFd::from(other).as_fd()).unwrap(), id);
     }
 }
