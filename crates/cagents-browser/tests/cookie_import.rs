@@ -68,10 +68,8 @@ impl Host {
         };
         host.send(&Request::Hello {
             protocol: wire::PROTOCOL_VERSION,
-            display: wire::Display {
-                main_device: 0,
-                formats: Vec::new(),
-            },
+            // Frames, which nothing here looks at, in shared memory.
+            display: None,
         });
         match host.next(Duration::from_secs(30)) {
             Event::Ready { protocol, .. } => assert_eq!(protocol, wire::PROTOCOL_VERSION),
@@ -327,6 +325,7 @@ fn a_lax_or_strict_login_survives_a_restart_and_the_offer_is_made_once() {
         focused: true,
         profile: None,
         driven: false,
+        software: true,
     });
     let sent = headers
         .recv_timeout(Duration::from_secs(30))

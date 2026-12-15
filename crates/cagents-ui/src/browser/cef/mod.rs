@@ -1839,6 +1839,7 @@ mod tests {
             connected: HashSet::new(),
             presenter: None,
             panes: 0,
+            software: false,
             import: None,
             imports: 7,
             offer: None,
