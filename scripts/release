@@ -1039,13 +1039,18 @@ start_next_version() {
     [[ ! -d $worktree ]] || repository_git worktree remove --force "$worktree"
 }
 
-# An ended provider exercises the source daemon even when the cut runs the
-# staged updater. Read the published tag, which can differ from a local tag,
-# without changing refs or FETCH_HEAD. A failed lookup cannot establish that
-# the source lacks the capability.
-source_supports_ended_provider() {
+# What the published source can rehearse, in SOURCE_ENDED_PROVIDER and
+# SOURCE_PERMISSION_REVIEWER. An ended provider exercises the source daemon
+# even when the cut runs the staged updater; the source declares it. A source
+# with the Permission reviewer's own command (0.2.9 to 0.2.12, before #7964
+# made it a built-in automation) turns it on before the update. Read the
+# published tag, which can differ from a local tag, without changing refs or
+# FETCH_HEAD. A failed lookup cannot establish that the source lacks either.
+inspect_published_source() {
     local version=v$1 ref=refs/tags/v$1 marker=scripts/release-rehearsal-capabilities.txt
+    local reviewer=crates/cagents-cli/src/control/permission_review.rs
     local advertised tag entry capabilities
+    SOURCE_ENDED_PROVIDER=false SOURCE_PERMISSION_REVIEWER=false
     local -x GIT_NO_REPLACE_OBJECTS=1
     advertised=$(repository_git ls-remote --exit-code --refs origin "$ref") \
         || fail "cannot read published source tag $version from origin"
@@ -1053,16 +1058,19 @@ source_supports_ended_provider() {
     [[ $tag =~ ^([a-f0-9]{40}|[a-f0-9]{64})$ && $advertised == "$tag"$'\t'"$ref" ]] \
         || fail "unexpected response for published source tag $version"
     fetch_cut_objects <<< "$tag" || fail "cannot fetch published source tag $version from origin"
+    entry=$(repository_git ls-tree --full-tree "$tag^{commit}" -- "$reviewer") \
+        || fail "cannot inspect the Permission reviewer in published source tag $version"
+    [[ -z $entry ]] || SOURCE_PERMISSION_REVIEWER=true
     entry=$(repository_git ls-tree --full-tree "$tag^{commit}" -- "$marker") \
         || fail "cannot inspect rehearsal capabilities in published source tag $version"
     case $entry in
-        "") return 1 ;;
+        "") return 0 ;;
         "100644 blob "*|"100755 blob "*) ;;
         *) fail "invalid rehearsal capabilities file in published source tag $version" ;;
     esac
     capabilities=$(repository_git cat-file blob "$tag^{commit}:$marker") \
         || fail "cannot read rehearsal capabilities in published source tag $version"
-    [[ $'\n'$capabilities$'\n' == *$'\nended-provider\n'* ]]
+    [[ $'\n'$capabilities$'\n' != *$'\nended-provider\n'* ]] || SOURCE_ENDED_PROVIDER=true
 }
 
 require_draft_harness_on_main() {
@@ -1084,7 +1092,8 @@ require_draft_harness_on_main() {
 # draft the release workflow left and serve it as it would be published.
 rehearse() {
     local bundle=$BUNDLES/$VERSION sha previous root started mode=in-app files=() incoming status
-    local source=bundle metadata=release-metadata.json generation state reason ended_provider=false
+    local source=bundle metadata=release-metadata.json generation state reason ended_provider permission_reviewer
+    local SOURCE_ENDED_PROVIDER SOURCE_PERMISSION_REVIEWER
     local harness_sha
     local -x GIT_NO_REPLACE_OBJECTS=1
     if [[ $FROM_DRAFT == true ]]; then
@@ -1125,11 +1134,12 @@ rehearse() {
     [[ $previous =~ $VERSION_PATTERN && $previous != "$VERSION" \
         && $(printf '%s\n%s\n' "$previous" "$VERSION" | sort -V | tail -n1) == "$VERSION" ]] \
         || fail "the newest published release is $previous, not older than $VERSION; there is nothing to rehearse"
-    if source_supports_ended_provider "$previous"; then
-        ended_provider=true
-    else
-        printf 'Source %s does not declare ended-provider support. Running the normal upgrade cases.\n' "$previous"
-    fi
+    inspect_published_source "$previous"
+    ended_provider=$SOURCE_ENDED_PROVIDER permission_reviewer=$SOURCE_PERMISSION_REVIEWER
+    [[ $ended_provider == true ]] \
+        || printf 'Source %s does not declare ended-provider support. Running the normal upgrade cases.\n' "$previous"
+    [[ $permission_reviewer == false ]] \
+        || printf 'Source %s has its own Permission reviewer; the rehearsal turns it on before the update.\n' "$previous"
     # ssh would drop an empty argument, and the host's shell parses the rest.
     root=${REHEARSAL_ROOT:--}
     [[ $root =~ ^[A-Za-z0-9_./-]+$ && $REHEARSAL_PARENTS =~ ^[A-Za-z0-9_./:-]+$ ]] \
@@ -1155,7 +1165,7 @@ HOST
     fi
     status=0
     on_host "$sha" "$VERSION" "$previous" "$GITHUB_REPOSITORY" "$root" "$mode" "$REHEARSAL_PARENTS" "$incoming" \
-        "$source" "$metadata" "$ended_provider" "$harness_sha" <<'HOST' || status=$?
+        "$source" "$metadata" "$ended_provider" "$harness_sha" "$permission_reviewer" <<'HOST' || status=$?
 # Parsed whole before it runs, so nothing it starts reads the rest of it.
 main() {
 set -euo pipefail
@@ -1170,7 +1180,7 @@ main_run() {
 local repository=$PWD sha=$2 version=$3 previous=$4 github=$5 root=$6 mode=$7 cache=~/.cache/cagents-release-rehearsal
 local new=$cache/cut-$3 old=$cache/$4 harness=$PWD/.worktrees/.rehearse-release status=0
 local feed=$cache/feed-$3 path=() parents parent report update marker before kept
-local source=${10} metadata=${11} ended_provider=${12} harness_sha=${13} digest
+local source=${10} metadata=${11} ended_provider=${12} harness_sha=${13} permission_reviewer=${14} digest
 local -x GIT_NO_REPLACE_OBJECTS=1
 # The nearest .git above a path, or nothing.
 git_above() {
@@ -1266,6 +1276,9 @@ if git -C "$repository" cat-file -e "$sha:crates/ceditor/build.rs" 2>/dev/null; 
 fi
 if [[ $ended_provider == true ]]; then
     path=(--ended-provider "${path[@]}")
+fi
+if [[ $permission_reviewer == true ]]; then
+    path=(--permission-reviewer "${path[@]}")
 fi
 if [[ -e $root ]]; then
     echo "Replacing the earlier rehearsal in $root."

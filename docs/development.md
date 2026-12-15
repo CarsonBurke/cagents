@@ -3925,6 +3925,23 @@ two things:
 
 All three options record what they found in `records/after/carried.json`.
 
+`--permission-reviewer` rehearses the Permission reviewer becoming a built-in
+automation (#7964). Use it with a source that still has the reviewer's own
+`cagents permission-reviewer` command (0.2.9 through 0.2.12). Through that
+command, the seed sets a 45-minute reuse time and turns the reviewer on. It
+then opens `codex-reviewed`, a Codex chat in the `Permission rehearsal`
+channel. Its turn asks to run the tests and waits for approval. The offline
+Codex peer plays the reviewer agent too, and the reviewer approves the
+request. The seed turns the reviewer off for that chat and requires an open
+reviewer agent. After the update, NEW must have the built-in Permission
+reviewer, enabled, with the 45-minute reuse time. It must keep the decision
+and opt-out, and every agent the old reviewer kept open must be closed. The
+comparison accepts only the closing of those agents, their conversations and
+their channel. Every other seeded chat, agent and terminal must survive as
+usual. The evidence is in `permission-reviewer.json` and
+`records/after/permission-reviewer.json`. The option needs the seeded Codex
+chat and a completed update.
+
 Use `--codex-pause 90` to keep the offline Codex turn active at the update
 prompt. `--codex-never-confirm-interrupt` acknowledges interruption without a
 completion receipt; `--codex-never-confirm-close` retains the connection to
