@@ -139,28 +139,26 @@ fn run(args: &Args, app: &mut App, channel: &Arc<Channel>) -> Result<(), String>
     Ok(())
 }
 
-/// The store the person's profile keeps its cookie key in: the one it is
-/// pinned to unless the session bus says it can't be used, then the best the
-/// desktop offers. A change is pinned, so the profile's cookies are read under
-/// the store they were written under from then on.
+/// The store the person's profile keeps its cookie key in this launch, as
+/// [`keyring::choose`] decides, with the pin it leaves.
 fn password_store(profile: &Path) -> PasswordStore {
     let mut state = ProfileState::load(profile);
-    let probe = keyring::detect(keyring::kde_desktop(), keyring::DEADLINE);
-    let store = keyring::choose(state.password_store, probe);
-    if state.password_store != Some(store) {
-        if let Some(pinned) = state.password_store {
-            eprintln!(
-                "cagents-browser: the profile's password store changed from {} to {}; cookies stored under {0} can't be read",
-                pinned.switch(),
-                store.switch()
-            );
-        }
-        state.password_store = Some(store);
+    let kde = keyring::kde_desktop();
+    let probe = keyring::detect(kde, state.password_store, keyring::DEADLINE);
+    let choice = keyring::choose(state.password_store, probe, kde);
+    if choice.store != choice.pin.unwrap_or(choice.store) {
+        eprintln!(
+            "cagents-browser: the profile's keyring, {}, can't be used now; cookies stored under it can't be read until it can",
+            state.password_store.map_or("none", PasswordStore::switch),
+        );
+    }
+    if state.password_store != choice.pin {
+        state.password_store = choice.pin;
         if let Err(error) = state.save(profile) {
             eprintln!("cagents-browser: could not pin the profile's password store: {error}");
         }
     }
-    store
+    choice.store
 }
 
 /// The host's end of the socket pair, set to close on exec at once so no

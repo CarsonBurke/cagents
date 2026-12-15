@@ -11,11 +11,14 @@
 //! asks the session bus first, asking nothing that prompts, and names the
 //! store with `--password-store`.
 //!
-//! Cookies written under one store can't be read under another: a keyring's
-//! key is not the built-in one, and KWallet's is not the Secret Service's.
-//! The store a profile used is therefore pinned in it (see
-//! [`crate::profile_state`]) and kept until the probe says it is unusable,
-//! and a change is reported so the person can import their sign-ins again.
+//! Every store also reads the values written under `basic` (Chromium's `v10`
+//! prefix), but a keyring's key reads only what was written under it
+//! (`v11`): KWallet's isn't the Secret Service's. So a profile is pinned to
+//! the first keyring it uses (see [`crate::profile_state`]) and never moved
+//! to another. While its keyring can't be used without a prompt, the profile
+//! runs on the built-in key for that launch, can't read the cookies it
+//! stored under the keyring, and keeps the pin, so they come back with the
+//! keyring.
 
 use std::time::Duration;
 
@@ -51,26 +54,95 @@ impl PasswordStore {
     pub fn keyring(self) -> bool {
         self != Self::Basic
     }
+
+    fn kwallet(self) -> bool {
+        matches!(self, Self::KWallet5 | Self::KWallet6)
+    }
+}
+
+/// Which keyrings Chromium could use now without a prompt beyond unlocking.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Usable {
+    /// The Secret Service's `default` alias names a collection.
+    pub libsecret: bool,
+    /// KWallet 6 is enabled and its network wallet exists.
+    pub kwallet6: bool,
+    /// KWallet 5 is enabled and its network wallet exists.
+    pub kwallet5: bool,
+}
+
+impl Usable {
+    fn contains(self, store: PasswordStore) -> bool {
+        match store {
+            PasswordStore::Basic => true,
+            PasswordStore::Libsecret => self.libsecret,
+            PasswordStore::KWallet5 => self.kwallet5,
+            PasswordStore::KWallet6 => self.kwallet6,
+        }
+    }
+
+    /// The keyring a new profile uses: KWallet on KDE, as KDE's Chromium
+    /// does, and otherwise the Secret Service.
+    fn best(self, kde: bool) -> PasswordStore {
+        use PasswordStore::*;
+        let order: &[PasswordStore] = if kde {
+            &[KWallet6, KWallet5, Libsecret]
+        } else {
+            &[Libsecret]
+        };
+        order
+            .iter()
+            .copied()
+            .find(|store| self.contains(*store))
+            .unwrap_or(Basic)
+    }
 }
 
 /// What the session bus said.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Probe {
-    /// The best store the desktop offers now.
-    Found(PasswordStore),
-    /// The bus didn't answer in time or failed partway, so nothing is known.
+    Found(Usable),
+    /// There is no session bus, or it didn't answer in time, so nothing is
+    /// known.
     Unknown,
 }
 
-/// The store to use, given the one the profile was pinned to and what the
-/// probe found. A pinned store is kept while it is the desktop's best: an
-/// unknown probe keeps it too, since a bus slow at login says nothing about
-/// the keyring. A change is made only on the probe's word.
-pub fn choose(pinned: Option<PasswordStore>, probe: Probe) -> PasswordStore {
+/// The store a launch uses, and the store the profile is pinned to after it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Choice {
+    pub store: PasswordStore,
+    pub pin: Option<PasswordStore>,
+}
+
+/// What a launch uses, given the profile's pin and the probe.
+///
+/// - A profile with no pin, or pinned to `basic`, takes the best keyring
+///   there is, losing nothing: a keyring store still reads `basic` values.
+///   Without a probe it stays on `basic` unpinned, to take a keyring later.
+/// - A profile pinned to a keyring keeps it while it is usable or nothing
+///   is known. When the probe finds it unusable, the launch uses `basic`
+///   rather than a store that would prompt, and the pin stays.
+pub fn choose(pinned: Option<PasswordStore>, probe: Probe, kde: bool) -> Choice {
     match (pinned, probe) {
-        (_, Probe::Found(found)) => found,
-        (Some(pinned), Probe::Unknown) => pinned,
-        (None, Probe::Unknown) => PasswordStore::Basic,
+        (Some(pinned), Probe::Found(usable)) if pinned.keyring() => Choice {
+            store: if usable.contains(pinned) {
+                pinned
+            } else {
+                PasswordStore::Basic
+            },
+            pin: Some(pinned),
+        },
+        (_, Probe::Found(usable)) => {
+            let best = usable.best(kde);
+            Choice {
+                store: best,
+                pin: Some(best),
+            }
+        }
+        (pinned, Probe::Unknown) => Choice {
+            store: pinned.unwrap_or(PasswordStore::Basic),
+            pin: pinned,
+        },
     }
 }
 
@@ -87,66 +159,65 @@ pub fn kde_desktop() -> bool {
     })
 }
 
-/// Probes the session bus in `DBUS_SESSION_BUS_ADDRESS`, on a runtime of its
-/// own that is gone when this returns, so no thread outlives it.
-pub fn detect(kde: bool, deadline: Duration) -> Probe {
+/// Probes the session bus in `DBUS_SESSION_BUS_ADDRESS` within `deadline`,
+/// on a runtime of its own that is gone when this returns, so no thread
+/// outlives it. KWallet is asked about only on KDE or when `pinned` is one
+/// of its stores, so the probe starts no wallet on another desktop.
+pub fn detect(kde: bool, pinned: Option<PasswordStore>, deadline: Duration) -> Probe {
     let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
     else {
         return Probe::Unknown;
     };
-    runtime.block_on(async {
-        let connection = match tokio::time::timeout(deadline, zbus::Connection::session()).await {
-            Ok(Ok(connection)) => connection,
-            // No session bus at all: nothing could keep a key.
-            Ok(Err(_)) => return Probe::Found(PasswordStore::Basic),
-            Err(_) => return Probe::Unknown,
-        };
-        probe(&connection, kde, deadline).await
-    })
+    let wallets = kde || pinned.is_some_and(PasswordStore::kwallet);
+    let probe = runtime.block_on(within(deadline, zbus::Connection::session(), wallets));
+    runtime.shutdown_timeout(Duration::from_millis(100));
+    probe
 }
 
-/// Probes the bus `connection` is on. Nothing asked here prompts: whether a
-/// service has an owner or can be started, whether KWallet is enabled and
-/// which wallets exist, and which collection the Secret Service's `default`
-/// alias names. Starting a service that is activatable doesn't prompt
-/// either; unlocking or creating a keyring would, and is never asked.
-pub async fn probe(connection: &zbus::Connection, kde: bool, deadline: Duration) -> Probe {
-    match tokio::time::timeout(deadline, find(connection, kde)).await {
-        Ok(Ok(store)) => Probe::Found(store),
-        Ok(Err(_)) | Err(_) => Probe::Unknown,
+/// Connects with `connection` and asks it which keyrings are usable, all
+/// within `deadline`.
+pub async fn within(
+    deadline: Duration,
+    connection: impl Future<Output = zbus::Result<zbus::Connection>>,
+    wallets: bool,
+) -> Probe {
+    let probe = tokio::time::timeout(deadline, async {
+        let connection = connection.await.ok()?;
+        Some(usable(&connection, wallets).await)
+    });
+    match probe.await {
+        Ok(Some(usable)) => Probe::Found(usable),
+        Ok(None) | Err(_) => Probe::Unknown,
+    }
+}
+
+/// Which keyrings the bus `connection` is on offers, asking KWallet only
+/// when `wallets`. Nothing asked here prompts: whether a service has an
+/// owner or can be started, whether KWallet is enabled and which wallets
+/// exist, and which collection the Secret Service's `default` alias names.
+/// Starting a service that is activatable doesn't prompt either; unlocking
+/// or creating a keyring would, and is never asked. A service that fails to
+/// answer counts as unusable.
+pub async fn usable(connection: &zbus::Connection, wallets: bool) -> Usable {
+    let bus = Bus(connection);
+    let wallet = async |service: &str, path: &str| {
+        wallets
+            && bus.available(service).await
+            && wallet_exists(connection, service, path)
+                .await
+                .unwrap_or(false)
+    };
+    Usable {
+        kwallet6: wallet("org.kde.kwalletd6", "/modules/kwalletd6").await,
+        kwallet5: wallet("org.kde.kwalletd5", "/modules/kwalletd5").await,
+        libsecret: bus.available(SECRETS).await
+            && default_collection(connection).await.unwrap_or(false),
     }
 }
 
 const SECRETS: &str = "org.freedesktop.secrets";
-
-async fn find(connection: &zbus::Connection, kde: bool) -> zbus::Result<PasswordStore> {
-    let bus = Bus(connection);
-    // KDE's Chromium keeps its key in KWallet, so a profile here does too.
-    if kde {
-        for (service, path, store) in [
-            (
-                "org.kde.kwalletd6",
-                "/modules/kwalletd6",
-                PasswordStore::KWallet6,
-            ),
-            (
-                "org.kde.kwalletd5",
-                "/modules/kwalletd5",
-                PasswordStore::KWallet5,
-            ),
-        ] {
-            if bus.available(service).await? && wallet_exists(connection, service, path).await? {
-                return Ok(store);
-            }
-        }
-    }
-    if bus.available(SECRETS).await? && default_collection(connection).await? {
-        return Ok(PasswordStore::Libsecret);
-    }
-    Ok(PasswordStore::Basic)
-}
 
 struct Bus<'a>(&'a zbus::Connection);
 
@@ -170,13 +241,12 @@ impl Bus<'_> {
     }
 
     /// Whether `name` has an owner or the bus can start one.
-    async fn available(&self, name: &str) -> zbus::Result<bool> {
-        Ok(self.call::<_, bool>("NameHasOwner", &name).await?
+    async fn available(&self, name: &str) -> bool {
+        matches!(self.call::<_, bool>("NameHasOwner", &name).await, Ok(true))
             || self
                 .call::<_, Vec<String>>("ListActivatableNames", &())
-                .await?
-                .iter()
-                .any(|activatable| activatable == name))
+                .await
+                .is_ok_and(|activatable| activatable.iter().any(|known| known == name))
     }
 }
 
@@ -233,15 +303,83 @@ mod tests {
 
     use super::*;
 
+    const NONE: Usable = Usable {
+        libsecret: false,
+        kwallet6: false,
+        kwallet5: false,
+    };
+    const SECRETS_ONLY: Usable = Usable {
+        libsecret: true,
+        ..NONE
+    };
+    const EVERY: Usable = Usable {
+        libsecret: true,
+        kwallet6: true,
+        kwallet5: true,
+    };
+
+    fn choice(store: PasswordStore, pin: Option<PasswordStore>) -> Choice {
+        Choice { store, pin }
+    }
+
     #[test]
-    fn a_pinned_store_holds_until_the_probe_says_otherwise() {
+    fn a_new_profile_takes_the_desktop_s_keyring_and_pins_it() {
         use PasswordStore::*;
-        assert_eq!(choose(None, Probe::Unknown), Basic);
-        assert_eq!(choose(None, Probe::Found(Libsecret)), Libsecret);
-        assert_eq!(choose(Some(KWallet6), Probe::Unknown), KWallet6);
-        assert_eq!(choose(Some(Libsecret), Probe::Found(Libsecret)), Libsecret);
-        assert_eq!(choose(Some(Libsecret), Probe::Found(Basic)), Basic);
-        assert_eq!(choose(Some(Basic), Probe::Found(KWallet5)), KWallet5);
+        assert_eq!(
+            choose(None, Probe::Found(NONE), false),
+            choice(Basic, Some(Basic))
+        );
+        assert_eq!(
+            choose(None, Probe::Found(EVERY), false),
+            choice(Libsecret, Some(Libsecret))
+        );
+        assert_eq!(
+            choose(None, Probe::Found(EVERY), true),
+            choice(KWallet6, Some(KWallet6))
+        );
+        assert_eq!(
+            choose(None, Probe::Found(SECRETS_ONLY), true),
+            choice(Libsecret, Some(Libsecret))
+        );
+        // Unpinned, so a keyring found later is still taken.
+        assert_eq!(choose(None, Probe::Unknown, false), choice(Basic, None));
+    }
+
+    #[test]
+    fn the_built_in_key_gives_way_to_a_keyring_which_still_reads_its_cookies() {
+        use PasswordStore::*;
+        assert_eq!(
+            choose(Some(Basic), Probe::Found(SECRETS_ONLY), false),
+            choice(Libsecret, Some(Libsecret))
+        );
+        assert_eq!(
+            choose(Some(Basic), Probe::Unknown, true),
+            choice(Basic, Some(Basic))
+        );
+    }
+
+    #[test]
+    fn a_keyring_pin_is_never_moved_and_an_unusable_keyring_is_never_asked() {
+        use PasswordStore::*;
+        // Usable, or nothing known: the pinned keyring.
+        assert_eq!(
+            choose(Some(Libsecret), Probe::Found(EVERY), true),
+            choice(Libsecret, Some(Libsecret))
+        );
+        assert_eq!(
+            choose(Some(KWallet5), Probe::Unknown, false),
+            choice(KWallet5, Some(KWallet5))
+        );
+        // Unusable: the built-in key for this launch, the pin kept, and no
+        // other keyring, whose key couldn't read the profile's cookies.
+        assert_eq!(
+            choose(Some(Libsecret), Probe::Found(NONE), false),
+            choice(Basic, Some(Libsecret))
+        );
+        assert_eq!(
+            choose(Some(KWallet6), Probe::Found(SECRETS_ONLY), true),
+            choice(Basic, Some(KWallet6))
+        );
     }
 
     #[test]
@@ -306,14 +444,6 @@ mod tests {
                 address: address.trim().to_owned(),
                 _directory: directory,
             }
-        }
-
-        async fn connect(&self) -> zbus::Connection {
-            zbus::connection::Builder::address(self.address.as_str())
-                .unwrap()
-                .build()
-                .await
-                .unwrap()
         }
     }
 
@@ -422,19 +552,22 @@ mod tests {
         }
     }
 
+    async fn probe(bus: &PrivateBus, wallets: bool, deadline: Duration) -> Probe {
+        let connection = async {
+            zbus::connection::Builder::address(bus.address.as_str())?
+                .build()
+                .await
+        };
+        within(deadline, connection, wallets).await
+    }
+
     #[test]
-    fn a_bus_without_a_keyring_keeps_the_built_in_key() {
+    fn a_bus_without_a_keyring_offers_none_and_no_bus_is_unknown() {
         let bus = PrivateBus::start();
         runtime().block_on(async {
-            let connection = bus.connect().await;
-            assert_eq!(
-                probe(&connection, false, DEADLINE).await,
-                Probe::Found(PasswordStore::Basic)
-            );
-            assert_eq!(
-                probe(&connection, true, DEADLINE).await,
-                Probe::Found(PasswordStore::Basic)
-            );
+            assert_eq!(probe(&bus, true, DEADLINE).await, Probe::Found(NONE));
+            let refused = within(DEADLINE, async { Err(zbus::Error::Unsupported) }, false);
+            assert_eq!(refused.await, Probe::Unknown);
         });
     }
 
@@ -450,17 +583,13 @@ mod tests {
                 secrets(None, &calls),
             )
             .await;
-            let connection = bus.connect().await;
-            assert_eq!(
-                probe(&connection, false, DEADLINE).await,
-                Probe::Found(PasswordStore::Basic)
-            );
+            assert_eq!(probe(&bus, false, DEADLINE).await, Probe::Found(NONE));
         });
         assert_eq!(*calls.lock().unwrap(), ["ReadAlias"]);
     }
 
     #[test]
-    fn a_default_collection_is_used_locked_or_not_without_unlocking_it() {
+    fn a_default_collection_is_usable_locked_or_not_without_unlocking_it() {
         let bus = PrivateBus::start();
         let calls = Calls::default();
         runtime().block_on(async {
@@ -471,65 +600,57 @@ mod tests {
                 secrets(Some("/org/freedesktop/secrets/collection/login"), &calls),
             )
             .await;
-            let connection = bus.connect().await;
             assert_eq!(
-                probe(&connection, false, DEADLINE).await,
-                Probe::Found(PasswordStore::Libsecret)
+                probe(&bus, false, DEADLINE).await,
+                Probe::Found(SECRETS_ONLY)
             );
         });
         assert_eq!(*calls.lock().unwrap(), ["ReadAlias"]);
     }
 
+    async fn wallet(
+        bus: &PrivateBus,
+        version: u8,
+        wallets: &[&str],
+        calls: &Calls,
+    ) -> zbus::Connection {
+        serve(
+            bus,
+            &format!("org.kde.kwalletd{version}"),
+            &format!("/modules/kwalletd{version}"),
+            Wallet {
+                wallets: wallets.iter().map(|wallet| (*wallet).to_owned()).collect(),
+                calls: calls.clone(),
+            },
+        )
+        .await
+    }
+
     #[test]
-    fn kde_uses_its_wallet_only_once_the_network_wallet_exists() {
-        let bus = PrivateBus::start();
+    fn a_wallet_is_usable_once_its_network_wallet_exists_and_is_never_opened() {
         let calls = Calls::default();
+        {
+            // Never set up: opening it would start KWallet's setup.
+            let bus = PrivateBus::start();
+            runtime().block_on(async {
+                let _wallet = wallet(&bus, 6, &[], &calls).await;
+                assert_eq!(probe(&bus, true, DEADLINE).await, Probe::Found(NONE));
+            });
+        }
+        let bus = PrivateBus::start();
         runtime().block_on(async {
-            let _secrets = serve(
-                &bus,
-                SECRETS,
-                "/org/freedesktop/secrets",
-                secrets(Some("/org/freedesktop/secrets/collection/login"), &calls),
-            )
-            .await;
-            let connection = bus.connect().await;
-            {
-                // A wallet never set up: opening it would start KWallet's
-                // setup, so the Secret Service is used.
-                let _wallet = serve(
-                    &bus,
-                    "org.kde.kwalletd6",
-                    "/modules/kwalletd6",
-                    Wallet {
-                        wallets: Vec::new(),
-                        calls: calls.clone(),
-                    },
-                )
-                .await;
-                assert_eq!(
-                    probe(&connection, true, DEADLINE).await,
-                    Probe::Found(PasswordStore::Libsecret)
-                );
-            }
-            let _wallet = serve(
-                &bus,
-                "org.kde.kwalletd5",
-                "/modules/kwalletd5",
-                Wallet {
-                    wallets: vec!["kdewallet".into()],
-                    calls: calls.clone(),
-                },
-            )
-            .await;
+            let _wallet = wallet(&bus, 5, &["kdewallet"], &calls).await;
             assert_eq!(
-                probe(&connection, true, DEADLINE).await,
-                Probe::Found(PasswordStore::KWallet5)
+                probe(&bus, true, DEADLINE).await,
+                Probe::Found(Usable {
+                    kwallet5: true,
+                    ..NONE
+                })
             );
-            // Elsewhere the desktop's Chromium uses the Secret Service.
-            assert_eq!(
-                probe(&connection, false, DEADLINE).await,
-                Probe::Found(PasswordStore::Libsecret)
-            );
+            // Off KDE, with no wallet pinned, no wallet is asked about.
+            let asked = calls.lock().unwrap().len();
+            assert_eq!(probe(&bus, false, DEADLINE).await, Probe::Found(NONE));
+            assert_eq!(calls.lock().unwrap().len(), asked);
         });
         let calls = calls.lock().unwrap();
         assert!(!calls.contains(&"open"), "no wallet was opened: {calls:?}");
@@ -540,10 +661,9 @@ mod tests {
         let bus = PrivateBus::start();
         runtime().block_on(async {
             let _secrets = serve(&bus, SECRETS, "/org/freedesktop/secrets", Stalled).await;
-            let connection = bus.connect().await;
             let started = std::time::Instant::now();
             assert_eq!(
-                probe(&connection, false, Duration::from_millis(200)).await,
+                probe(&bus, false, Duration::from_millis(200)).await,
                 Probe::Unknown
             );
             assert!(started.elapsed() < Duration::from_secs(2));
