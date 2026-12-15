@@ -104,9 +104,9 @@ impl Mounted {
 #[test]
 fn alternate_screen_wheel_sends_one_key_tap_per_row() {
     let mut terminal = Mounted::new();
-    Arc::make_mut(&mut terminal.widget.snapshot)
-        .scroll
-        .alternate_screen = true;
+    let mut snapshot = (*terminal.widget.handle.frame()).clone();
+    snapshot.scroll.alternate_screen = true;
+    terminal.widget.snapshot_override = Some(Arc::new(snapshot));
     terminal.widget.scroll_size = 2;
     terminal.send(Event::Mouse(mouse::Event::WheelScrolled {
         delta: ScrollDelta::Lines { x: 0.0, y: -1.0 },

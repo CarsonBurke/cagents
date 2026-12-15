@@ -3760,10 +3760,12 @@ mod tests {
                 300.0,
                 id,
                 |_| {
-                    iced::widget::Space::new()
-                        .width(Length::Fill)
-                        .height(Length::Fill)
-                        .into()
+                    workspace_widget::CardElement::Live(
+                        iced::widget::Space::new()
+                            .width(Length::Fill)
+                            .height(Length::Fill)
+                            .into(),
+                    )
                 },
                 workspace_widget::card_widget_id,
                 workspace_widget::Events {

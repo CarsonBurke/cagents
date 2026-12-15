@@ -1215,7 +1215,11 @@ impl Cagents {
     /// The toggle of the pane's inspector. It is mounted once per pane, so
     /// it keeps its identity, its focus and its tooltip whether it floats
     /// over the pane's content or ends the open inspector's toolbar.
-    pub(super) fn pane_inspector_toggle(&self, card: CardId, open: bool) -> Element<'_, Message> {
+    pub(super) fn pane_inspector_toggle(
+        &self,
+        card: CardId,
+        open: bool,
+    ) -> Element<'static, Message> {
         let label = workspace_widget::shortcut_tooltip(
             workspace_widget::GlobalShortcut::ToggleInspector,
             &self.settings.keyboard_shortcuts,
@@ -1242,6 +1246,52 @@ impl Cagents {
     /// The tree keeps one shape whatever the inspector does, so opening or
     /// closing it never remounts the pane's content and loses its scroll
     /// offset or focus.
+    /// Same tree shape as [`Self::with_pane_inspector`] while the inspector is
+    /// closed (`pane_inspector_layout(card).is_none()`), returning an owned
+    /// `'static` element so retained panes avoid rebuilding on unchanged frames.
+    pub(super) fn with_closed_pane_inspector(
+        &self,
+        card: CardId,
+        content: Element<'static, Message>,
+        toolbar_hosts_toggle: bool,
+    ) -> Element<'static, Message> {
+        let railed = self.pane_inspectors.is_railed(card);
+        let space = || -> Element<'static, Message> { iced::widget::Space::new().into() };
+        let no_splitter = || -> Element<'static, Message> {
+            iced::widget::Space::new()
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into()
+        };
+        let (docked, splitter, front): (
+            Element<'static, Message>,
+            Element<'static, Message>,
+            Element<'static, Message>,
+        ) = if railed {
+            (self.inspector_rail(card), no_splitter(), space())
+        } else if toolbar_hosts_toggle {
+            (space(), no_splitter(), space())
+        } else {
+            let toggle = widget::container(
+                widget::container(self.pane_inspector_toggle(card, false))
+                    .class(cosmic::theme::Container::custom(floating_toggle_style)),
+            )
+            .padding(
+                Padding::ZERO
+                    .top(TOGGLE_INSET)
+                    .right(self.card_trailing_gap(card) + CARD_PADDING),
+            )
+            .align_x(Alignment::End)
+            .align_y(Alignment::Start)
+            .width(Length::Fill)
+            .height(Length::Shrink);
+            (space(), no_splitter(), toggle.into())
+        };
+        let row = crate::interaction::with_inspector(content, docked);
+        let front = crate::interaction::layer(splitter, front);
+        crate::interaction::layer(row, front)
+    }
+
     pub(super) fn with_pane_inspector<'a>(
         &'a self,
         card: CardId,

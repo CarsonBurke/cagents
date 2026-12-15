@@ -24,17 +24,22 @@ struct Residency;
 
 /// Called after reclaiming named state, before parking a tree. Traversal stops
 /// at each boundary: dropping its children releases the whole presentation.
-pub(crate) fn release_parked(tree: &mut Tree) {
+/// Returns `true` if any gated presentation subtree released children.
+pub(crate) fn release_parked(tree: &mut Tree) -> bool {
     trace_allocator("before_workspace_park");
-    if release_parked_children(tree) {
+    let released = release_parked_children(tree);
+    if released {
         trace_global_font_sources();
     }
+    released
 }
 
-fn release_parked_children(tree: &mut Tree) -> bool {
+pub(crate) fn release_parked_children(tree: &mut Tree) -> bool {
     if tree.tag == tree::Tag::of::<Residency>() {
         let released = !tree.children.is_empty();
         tree.children = Vec::new();
+        released
+    } else if let Some(released) = crate::retained_subtree::release_parked_node(tree) {
         released
     } else {
         let mut released = false;

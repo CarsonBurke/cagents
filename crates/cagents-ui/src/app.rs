@@ -76,6 +76,7 @@ mod operation_recovery_ui;
 mod palette_ui;
 mod pane_follow;
 mod pane_inspector;
+mod pane_retention;
 mod pr_checkout_ui;
 mod project_ui;
 #[cfg(any(test, feature = "development"))]
@@ -13277,16 +13278,8 @@ impl Cagents {
         Task::batch(tasks)
     }
 
-    fn workspace_card_view(
-        &self,
-        id: CardId,
-        focused: bool,
-        splitter: bool,
-    ) -> Element<'_, Message> {
-        if !crate::performance::ui_trace::enabled() {
-            return self.card_view(id, focused, splitter);
-        }
-        let label = match self.cards.get(&id) {
+    fn card_trace_label(&self, id: CardId) -> &'static str {
+        match self.cards.get(&id) {
             None => "pane absent",
             Some(CardRuntime::Loading) => "pane loading",
             Some(CardRuntime::Failed(_)) => "pane failed",
@@ -13301,10 +13294,324 @@ impl Cagents {
             Some(CardRuntime::Accounts) => "pane accounts",
             Some(CardRuntime::Automations) => "pane automations",
             Some(CardRuntime::Work) => "pane work",
+        }
+    }
+
+    #[cfg(test)]
+    fn workspace_card_view(
+        &self,
+        id: CardId,
+        focused: bool,
+        splitter: bool,
+    ) -> workspace_widget::CardElement<'_, Message> {
+        let env = self.global_pane_env(splitter);
+        self.workspace_card_element(id, focused, env)
+    }
+
+    fn terminal_content_view(
+        &self,
+        id: CardId,
+        handle: &TerminalSurface,
+        card: Option<&CardState>,
+        chrome: Option<&CardChrome>,
+        card_focused: bool,
+    ) -> Element<'static, Message> {
+        let terminal = handle.terminal_id();
+        let find = self.terminal_find.get(&id).filter(|find| find.open);
+        let drop_target = handle.clone();
+        let terminal = crate::file_drop::target(
+            TerminalWidget::new(handle.clone())
+                .review_boundary(
+                    self.terminal_review_input.clone(),
+                    self.terminal_review_card.is_some(),
+                    self.terminal_review_card == Some(id),
+                    self.terminal_review_revision,
+                    move |active| Message::TerminalReviewMode {
+                        card: id,
+                        terminal,
+                        active,
+                    },
+                )
+                .accessible_name(format!(
+                    "Terminal {}",
+                    card.map_or_else(
+                        || "Terminal".to_owned(),
+                        |card| card.title.chars().take(80).collect::<String>()
+                    )
+                ))
+                .selection_reset(
+                    self.terminal_find
+                        .get(&id)
+                        .map_or(0, |find| find.selection_reset),
+                )
+                .select_all_request(
+                    self.terminal_find
+                        .get(&id)
+                        .map_or(0, |find| find.select_all_request),
+                )
+                .width_settled(self.workspace.width_is_settled(id))
+                .on_context(move |point, selection, link| {
+                    Message::TerminalFind(terminal_ui::Action::Context(id, point, selection, link))
+                })
+                .on_paste(move |text| Message::TerminalFind(terminal_ui::Action::Paste(id, text)))
+                // A device's program can't read this computer's
+                // clipboard for an image on Ctrl+V; a local one can.
+                .on_clipboard_paste(crate::device::is_remote(), move |request| {
+                    Message::TerminalTransfer(terminal_transfer::Action::Requested(id, request))
+                })
+                .on_copy(move |range| terminal_ui::copy_selection(id, range))
+                .find_matches(find.map(|find| (find.matches.clone(), find.selected)))
+                .working_directory(
+                    self.terminal_working_directories
+                        .get(&id)
+                        .cloned()
+                        .or_else(|| {
+                            card.and_then(|card| match &card.kind {
+                                CardKind::Terminal(session) => {
+                                    Some(session.launch.working_directory.clone())
+                                }
+                                _ => None,
+                            })
+                        })
+                        .unwrap_or_else(|| STARTING_DIRECTORY.clone()),
+                )
+                .read_only(
+                    self.ended_terminal(id).is_some()
+                        || self.terminal_close_pending(id)
+                        || (card_focused && self.automation_pane_needs_open(id)),
+                )
+                .on_read_only_submit(
+                    (self.ended_terminal(id).is_some() && !self.terminal_close_pending(id))
+                        .then_some(Message::RelaunchFromEndedScreen(id)),
+                )
+                .id(chrome.map_or_else(
+                    || workspace_widget::card_focus_id(id),
+                    |chrome| chrome.focus_id.clone(),
+                ))
+                .font_size(self.settings.terminal_font_size)
+                .font_family(&self.settings.terminal_font_family)
+                .line_height(self.settings.terminal_line_height)
+                .padding(self.settings.terminal_padding)
+                .scroll_size(self.settings.terminal_scroll_size)
+                .scroll_speed(self.settings.terminal_scroll_speed)
+                .cursor_style(self.settings.terminal_cursor_style)
+                .scale_factor(effective_surface_scale(
+                    self.window_scale_factor,
+                    self.settings.ui_scale,
+                ))
+                .model_focused(card_focused && !find.is_some_and(|find| find.focused))
+                .on_shortcut(move |event| {
+                    let keyboard::Event::KeyPressed {
+                        key,
+                        physical_key,
+                        modifiers,
+                        ..
+                    } = event
+                    else {
+                        return None;
+                    };
+                    crate::interaction::font_zoom_chord(&key, physical_key, modifiers).map(
+                        |delta| Message::ZoomFont {
+                            card: id,
+                            delta,
+                            editor: false,
+                        },
+                    )
+                })
+                .on_focus(Message::PaneWidgetFocused(id))
+                .on_open_link(move |url, gesture| Message::OpenLink(id, url, gesture))
+                .on_command_error(move |error| Message::TerminalError {
+                    card: id,
+                    message: error.to_string(),
+                }),
+            ("terminal", id),
+            // A dialog over the workspace owns the pointer as well as the
+            // keyboard, so a drop aimed through it is refused rather than
+            // typed into a shell the reader cannot see.
+            self.ended_terminal(id).is_none()
+                && !self.terminal_close_pending(id)
+                && !self.pane_content_inputs_blocked(id),
+            // The terminal widget sends keys directly, possibly before
+            // the app handles the messages from this event batch.
+            move |payload| match drop_target.reserve_input() {
+                Ok(input) => Message::TerminalDropped {
+                    card: id,
+                    payload,
+                    input,
+                },
+                Err(error) => Message::TerminalError {
+                    card: id,
+                    message: error.to_string(),
+                },
+            },
+        );
+        let terminal = crate::ui_controls::popover_menu(
+            terminal,
+            self.terminal_menu(id),
+            widget::popover::Position::Point(
+                self.terminal_context
+                    .as_ref()
+                    .filter(|context| context.card == id)
+                    .map_or(iced::Point::ORIGIN, |context| context.point),
+            ),
+            // A right click opens it on the terminal, which keeps the
+            // keyboard after Escape.
+            crate::ui_controls::Close::new(
+                Message::TerminalFind(terminal_ui::Action::CloseContext(id)),
+                self.card_keyboard_focus(id),
+                move |opener| {
+                    Message::TerminalFind(terminal_ui::Action::DismissContext(id, opener))
+                },
+            ),
+        );
+        let mut heads = Vec::new();
+        if let Some(notice) = self.terminal_save_notice(id, false) {
+            heads.push(notice);
+        }
+        if let Some(strip) = self.terminal_find_view(id) {
+            heads.push(strip);
+        }
+        // What the agent in this terminal asked the person for
+        // outside the terminal, such as scheduled work, heads it.
+        if let Some(requests) = self.automation_request_heads(id) {
+            heads.push(requests);
+        }
+        // The heads share one place, so their coming and going does
+        // not move the terminal to another place in the tree, which
+        // would reset its widget state.
+        let mut content = vec![widget::column::with_children(heads).into()];
+        // Laid over the terminal rather than above it, so waiting
+        // does not resize the agent that is still running in it. The
+        // stack is there either way, so the terminal's widget keeps
+        // its state as the progress comes and goes.
+        content.push(
+            iced::widget::stack![terminal]
+                .extend(self.terminal_switch_progress(id))
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into(),
+        );
+        widget::column::with_children(content)
+            .height(Length::Fill)
+            .into()
+    }
+
+    fn terminal_footer_view(
+        &self,
+        id: CardId,
+        closing_terminal: bool,
+        pane_offers_actions: bool,
+    ) -> Option<Element<'static, Message>> {
+        if let Some(session) = self.ended_terminal(id).filter(|_| !closing_terminal) {
+            // Under the final screen, where the reader's eye already is when
+            // the output stops: the last lines it printed stay in view.
+            Some(self.ended_terminal_footer(id, session, pane_offers_actions))
+        } else if !closing_terminal
+            && let Some(CardRuntime::Terminal(handle)) = self.cards.get(&id)
+            && let Some(at) = handle
+                .agent_activity()
+                .and_then(|activity| activity.last_scheduled_at)
+        {
+            let when = jiff::Timestamp::from_millisecond(at as i64)
+                .map(|when| when.to_zoned(jiff::tz::TimeZone::system()))
+                .map(|when| when.strftime("%b %-d, %H:%M").to_string())
+                .unwrap_or_else(|_| crate::chat::clock_label(at));
+            Some(
+                widget::container(design::caption(format!("Last scheduled run at {when}")))
+                    .padding([space::XXS, space::S])
+                    .into(),
+            )
+        } else {
+            None
+        }
+    }
+
+    fn wrap_card_chrome<'a>(
+        &self,
+        id: CardId,
+        card: Option<&CardState>,
+        chrome: Option<&CardChrome>,
+        attention: bool,
+        show_resize_splitter: bool,
+        surface: Element<'a, Message>,
+    ) -> Element<'a, Message> {
+        // The pane's opaque surface, under its content and its inspector's
+        // slot alike. The window's own background is translucent while the
+        // system theme is frosted, so a slot left bare around a floating
+        // card would show the desktop through it as a lighter column.
+        let surface: Element<'a, Message> = widget::container(surface)
+            .class(cosmic::theme::Container::custom(move |theme| {
+                iced::widget::container::Style {
+                    background: Some(iced::Background::Color(pane_surface(theme.cosmic()))),
+                    ..Default::default()
+                }
+            }))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into();
+        // The attention frame goes around the whole pane, its inspector
+        // included, and over both, so the inspector's surface cannot hide
+        // it. It stops short of the trailing rule layered over it, which
+        // would otherwise hide its right side. It is always mounted, so
+        // attention coming and going never remounts the pane.
+        let surface = crate::interaction::layer(
+            surface,
+            design::attention_frame(attention, show_resize_splitter),
+        );
+        let edge: Element<'a, Message> = if card.is_some() {
+            if show_resize_splitter {
+                let limits = self.workspace.card_resize_limits(id);
+                let width = self
+                    .workspace
+                    .geometry()
+                    .card(id)
+                    .map_or(limits.minimum, |card| card.width());
+                let maximum = limits.maximum;
+                let minimum = limits.minimum;
+                let label: std::borrow::Cow<'static, str> = match chrome {
+                    Some(chrome) => std::borrow::Cow::Owned(chrome.resize_name.clone()),
+                    None => card.map_or(
+                        std::borrow::Cow::Borrowed("Resize terminal pane"),
+                        |state| std::borrow::Cow::Owned(self.card_display_title(state).to_owned()),
+                    ),
+                };
+                Splitter::new(
+                    chrome.map_or_else(
+                        || card_control_id(id, "resize"),
+                        |chrome| chrome.resize_id.clone(),
+                    ),
+                    label,
+                    width,
+                    minimum,
+                    maximum,
+                    SplitterEdge::Trailing,
+                    self.modal_is_open() || self.pane_layout_write_held(id),
+                    move |width| Message::ResizeCard { card: id, width },
+                    move || Message::ResizeCardFinished(id),
+                )
+                .default_width(
+                    self.settings.default_column_fraction * self.workspace.viewport_width(),
+                )
+                .into()
+            } else {
+                iced::widget::Space::new().into()
+            }
+        } else if show_resize_splitter {
+            widget::container(crate::design::vertical_rule())
+                .center_x(Length::Fixed(crate::splitter::WIDTH))
+                .height(Length::Fill)
+                .into()
+        } else {
+            iced::widget::Space::new().into()
         };
-        let _part =
-            crate::performance::ui_trace::part(crate::performance::ui_trace::Phase::View, label);
-        crate::performance::ui_trace::region(label, self.card_view(id, focused, splitter))
+        crate::interaction::layer(
+            surface,
+            widget::container(edge)
+                .align_x(Alignment::End)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into(),
+        )
     }
 
     fn card_view<'a>(
@@ -13575,188 +13882,7 @@ impl Cagents {
                 message => message,
             }),
             Some(CardRuntime::Terminal(handle)) => {
-                let terminal = handle.terminal_id();
-                let find = self.terminal_find.get(&id).filter(|find| find.open);
-                let drop_target = handle.clone();
-                let terminal = crate::file_drop::target(
-                    TerminalWidget::new(handle.clone())
-                        .review_boundary(
-                            self.terminal_review_input.clone(),
-                            self.terminal_review_card.is_some(),
-                            self.terminal_review_card == Some(id),
-                            self.terminal_review_revision,
-                            move |active| Message::TerminalReviewMode {
-                                card: id,
-                                terminal,
-                                active,
-                            },
-                        )
-                        .accessible_name(format!(
-                            "Terminal {}",
-                            card.map_or_else(
-                                || "Terminal".to_owned(),
-                                |card| card.title.chars().take(80).collect::<String>()
-                            )
-                        ))
-                        .selection_reset(
-                            self.terminal_find
-                                .get(&id)
-                                .map_or(0, |find| find.selection_reset),
-                        )
-                        .select_all_request(
-                            self.terminal_find
-                                .get(&id)
-                                .map_or(0, |find| find.select_all_request),
-                        )
-                        .width_settled(self.workspace.width_is_settled(id))
-                        .on_context(move |point, selection, link| {
-                            Message::TerminalFind(terminal_ui::Action::Context(
-                                id, point, selection, link,
-                            ))
-                        })
-                        .on_paste(move |text| {
-                            Message::TerminalFind(terminal_ui::Action::Paste(id, text))
-                        })
-                        // A device's program can't read this computer's
-                        // clipboard for an image on Ctrl+V; a local one can.
-                        .on_clipboard_paste(crate::device::is_remote(), move |request| {
-                            Message::TerminalTransfer(terminal_transfer::Action::Requested(
-                                id, request,
-                            ))
-                        })
-                        .on_copy(move |range| terminal_ui::copy_selection(id, range))
-                        .find_matches(find.map(|find| (find.matches.clone(), find.selected)))
-                        .working_directory(
-                            self.terminal_working_directories
-                                .get(&id)
-                                .cloned()
-                                .or_else(|| {
-                                    card.and_then(|card| match &card.kind {
-                                        CardKind::Terminal(session) => {
-                                            Some(session.launch.working_directory.clone())
-                                        }
-                                        _ => None,
-                                    })
-                                })
-                                .unwrap_or_else(|| STARTING_DIRECTORY.clone()),
-                        )
-                        .read_only(
-                            self.ended_terminal(id).is_some()
-                                || self.terminal_close_pending(id)
-                                || (card_focused && self.automation_pane_needs_open(id)),
-                        )
-                        .on_read_only_submit(
-                            (self.ended_terminal(id).is_some() && !self.terminal_close_pending(id))
-                                .then_some(Message::RelaunchFromEndedScreen(id)),
-                        )
-                        .id(chrome.map_or_else(
-                            || workspace_widget::card_focus_id(id),
-                            |chrome| chrome.focus_id.clone(),
-                        ))
-                        .font_size(self.settings.terminal_font_size)
-                        .font_family(&self.settings.terminal_font_family)
-                        .line_height(self.settings.terminal_line_height)
-                        .padding(self.settings.terminal_padding)
-                        .scroll_size(self.settings.terminal_scroll_size)
-                        .scroll_speed(self.settings.terminal_scroll_speed)
-                        .cursor_style(self.settings.terminal_cursor_style)
-                        .scale_factor(effective_surface_scale(
-                            self.window_scale_factor,
-                            self.settings.ui_scale,
-                        ))
-                        .model_focused(card_focused && !find.is_some_and(|find| find.focused))
-                        .on_shortcut(move |event| {
-                            let keyboard::Event::KeyPressed {
-                                key,
-                                physical_key,
-                                modifiers,
-                                ..
-                            } = event
-                            else {
-                                return None;
-                            };
-                            crate::interaction::font_zoom_chord(&key, physical_key, modifiers).map(
-                                |delta| Message::ZoomFont {
-                                    card: id,
-                                    delta,
-                                    editor: false,
-                                },
-                            )
-                        })
-                        .on_focus(Message::PaneWidgetFocused(id))
-                        .on_open_link(move |url, gesture| Message::OpenLink(id, url, gesture))
-                        .on_command_error(move |error| Message::TerminalError {
-                            card: id,
-                            message: error.to_string(),
-                        }),
-                    ("terminal", id),
-                    // A dialog over the workspace owns the pointer as well as the
-                    // keyboard, so a drop aimed through it is refused rather than
-                    // typed into a shell the reader cannot see.
-                    self.ended_terminal(id).is_none()
-                        && !self.terminal_close_pending(id)
-                        && !self.pane_content_inputs_blocked(id),
-                    // The terminal widget sends keys directly, possibly before
-                    // the app handles the messages from this event batch.
-                    move |payload| match drop_target.reserve_input() {
-                        Ok(input) => Message::TerminalDropped {
-                            card: id,
-                            payload,
-                            input,
-                        },
-                        Err(error) => Message::TerminalError {
-                            card: id,
-                            message: error.to_string(),
-                        },
-                    },
-                );
-                let terminal = crate::ui_controls::popover_menu(
-                    terminal,
-                    self.terminal_menu(id),
-                    widget::popover::Position::Point(
-                        self.terminal_context
-                            .as_ref()
-                            .filter(|context| context.card == id)
-                            .map_or(iced::Point::ORIGIN, |context| context.point),
-                    ),
-                    // A right click opens it on the terminal, which keeps the
-                    // keyboard after Escape.
-                    crate::ui_controls::Close::new(
-                        Message::TerminalFind(terminal_ui::Action::CloseContext(id)),
-                        self.card_keyboard_focus(id),
-                        move |opener| {
-                            Message::TerminalFind(terminal_ui::Action::DismissContext(id, opener))
-                        },
-                    ),
-                );
-                let mut heads = Vec::new();
-                if let Some(notice) = self.terminal_save_notice(id, false) {
-                    heads.push(notice);
-                }
-                if let Some(strip) = self.terminal_find_view(id) {
-                    heads.push(strip);
-                }
-                // What the agent in this terminal asked the person for
-                // outside the terminal, such as scheduled work, heads it.
-                if let Some(requests) = self.automation_request_heads(id) {
-                    heads.push(requests);
-                }
-                // The heads share one place, so their coming and going does
-                // not move the terminal to another place in the tree, which
-                // would reset its widget state.
-                let mut content = vec![widget::column::with_children(heads).into()];
-                // Laid over the terminal rather than above it, so waiting
-                // does not resize the agent that is still running in it. The
-                // stack is there either way, so the terminal's widget keeps
-                // its state as the progress comes and goes.
-                content.push(
-                    iced::widget::stack![terminal]
-                        .extend(self.terminal_switch_progress(id))
-                        .width(Length::Fill)
-                        .height(Length::Fill)
-                        .into(),
-                );
-                widget::column::with_children(content).height(Length::Fill).into()
+                self.terminal_content_view(id, handle, card, chrome, card_focused)
             }
             #[cfg(feature = "integrated-browser")]
             // The page's native surface draws over the application, so an
@@ -14219,25 +14345,8 @@ impl Cagents {
         // process ended.
         let pane_offers_actions = self.terminal_retry_pending(id)
             || matches!(self.cards.get(&id), Some(CardRuntime::Failed(_)));
-        if let Some(session) = self.ended_terminal(id).filter(|_| !closing_terminal) {
-            // Under the final screen, where the reader's eye already is when
-            // the output stops: the last lines it printed stay in view.
-            rows.push(self.ended_terminal_footer(id, session, pane_offers_actions));
-        } else if !closing_terminal
-            && let Some(CardRuntime::Terminal(handle)) = self.cards.get(&id)
-            && let Some(at) = handle
-                .agent_activity()
-                .and_then(|activity| activity.last_scheduled_at)
-        {
-            let when = jiff::Timestamp::from_millisecond(at as i64)
-                .map(|when| when.to_zoned(jiff::tz::TimeZone::system()))
-                .map(|when| when.strftime("%b %-d, %H:%M").to_string())
-                .unwrap_or_else(|_| crate::chat::clock_label(at));
-            rows.push(
-                widget::container(design::caption(format!("Last scheduled run at {when}")))
-                    .padding([space::XXS, space::S])
-                    .into(),
-            );
+        if let Some(footer) = self.terminal_footer_view(id, closing_terminal, pane_offers_actions) {
+            rows.push(footer);
         }
         let surface: Element<'a, Message> =
             widget::container(widget::column::with_children(rows).height(Length::Fill))
@@ -14264,83 +14373,7 @@ impl Cagents {
         } else {
             surface
         };
-        // The pane's opaque surface, under its content and its inspector's
-        // slot alike. The window's own background is translucent while the
-        // system theme is frosted, so a slot left bare around a floating
-        // card would show the desktop through it as a lighter column.
-        let surface: Element<'a, Message> = widget::container(surface)
-            .class(cosmic::theme::Container::custom(move |theme| {
-                iced::widget::container::Style {
-                    background: Some(iced::Background::Color(pane_surface(theme.cosmic()))),
-                    ..Default::default()
-                }
-            }))
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .into();
-        // The attention frame goes around the whole pane, its inspector
-        // included, and over both, so the inspector's surface cannot hide
-        // it. It stops short of the trailing rule layered over it, which
-        // would otherwise hide its right side. It is always mounted, so
-        // attention coming and going never remounts the pane.
-        let surface = crate::interaction::layer(
-            surface,
-            design::attention_frame(attention, show_resize_splitter),
-        );
-        let edge: Element<'a, Message> = if card.is_some() {
-            if show_resize_splitter {
-                let limits = self.workspace.card_resize_limits(id);
-                let width = self
-                    .workspace
-                    .geometry()
-                    .card(id)
-                    .map_or(limits.minimum, |card| card.width());
-                let maximum = limits.maximum;
-                let minimum = limits.minimum;
-                Splitter::new(
-                    chrome.map_or_else(
-                        || card_control_id(id, "resize"),
-                        |chrome| chrome.resize_id.clone(),
-                    ),
-                    chrome.map_or_else(
-                        || {
-                            card.map_or("Resize terminal pane", |state| {
-                                self.card_display_title(state)
-                            })
-                        },
-                        |chrome| chrome.resize_name.as_str(),
-                    ),
-                    width,
-                    minimum,
-                    maximum,
-                    SplitterEdge::Trailing,
-                    self.modal_is_open() || self.pane_layout_write_held(id),
-                    move |width| Message::ResizeCard { card: id, width },
-                    move || Message::ResizeCardFinished(id),
-                )
-                .default_width(
-                    self.settings.default_column_fraction * self.workspace.viewport_width(),
-                )
-                .into()
-            } else {
-                iced::widget::Space::new().into()
-            }
-        } else if show_resize_splitter {
-            widget::container(crate::design::vertical_rule())
-                .center_x(Length::Fixed(crate::splitter::WIDTH))
-                .height(Length::Fill)
-                .into()
-        } else {
-            iced::widget::Space::new().into()
-        };
-        crate::interaction::layer(
-            surface,
-            widget::container(edge)
-                .align_x(Alignment::End)
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .into(),
-        )
+        self.wrap_card_chrome(id, card, chrome, attention, show_resize_splitter, surface)
     }
 
     fn synchronize_sidebar_selection(&mut self) {
@@ -19697,6 +19730,7 @@ impl Application for Cagents {
                 .padding(space::XL)
                 .into()
         } else {
+            let pane_env = self.global_pane_env(has_multiple_panes);
             workspace_widget::view(
                 &self.workspace,
                 &self.settings.keyboard_shortcuts,
@@ -19705,15 +19739,7 @@ impl Application for Cagents {
                 &self.input_trace,
                 self.workspace.viewport_width(),
                 self.workspace_scroll_id.clone(),
-                move |context| {
-                    let pane =
-                        self.workspace_card_view(context.id, context.focused, has_multiple_panes);
-                    if self.slots_shown() {
-                        self.slot_frame(context.id, pane)
-                    } else {
-                        pane
-                    }
-                },
+                move |context| self.workspace_card_element(context.id, context.focused, pane_env),
                 // `sync_chrome` keeps an entry for every durable card the
                 // strip holds, so the fallback is only reachable for a card
                 // the workspace holds but the durable model does not.

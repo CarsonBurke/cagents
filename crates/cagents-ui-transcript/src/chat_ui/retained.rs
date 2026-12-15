@@ -51,12 +51,7 @@ pub fn kept<'a, Message: 'static>(
     })
 }
 
-/// Bracket an exchange so an operation that changes descendant layout can
-/// discard its cached node, including changes made during a layout pass.
-pub enum LayoutInvalidation {
-    Enter,
-    Exit { changed: bool },
-}
+pub use cagents_ui_kit::retained_subtree::LayoutInvalidation;
 
 struct Retained<'a, Message> {
     fingerprint: u64,

@@ -1139,6 +1139,75 @@ impl Cagents {
             .spacing(space::XS)
             .into()
     }
+    fn hash_diagnostic_intent(intent: &DiagnosticIntent, hasher: &mut impl std::hash::Hasher) {
+        use std::hash::Hash as _;
+        intent.source.hash_fields(hasher);
+        intent.incident.hash(hasher);
+        intent.code.hash(hasher);
+        intent.exit.is_some().hash(hasher);
+        if let Some(exit) = &intent.exit {
+            exit.code.hash(hasher);
+            exit.signal.hash(hasher);
+            exit.occurred_at_unix_ms.hash(hasher);
+        }
+    }
+
+    pub(super) fn hash_terminal_diagnostic_controls(
+        &self,
+        card: CardId,
+        hasher: &mut impl std::hash::Hasher,
+    ) {
+        use std::hash::Hash as _;
+        let diagnostic = self.diagnostic_intent(card);
+        diagnostic.is_some().hash(hasher);
+        if let Some(intent) = &diagnostic {
+            Self::hash_diagnostic_intent(intent, hasher);
+        }
+        let no_transcript = self.terminal_creation_without_transcript(card);
+        no_transcript.hash(hasher);
+        self.terminal_failure
+            .probes
+            .get(&card)
+            .is_some_and(|probe| probe.pending)
+            .hash(hasher);
+        let transcript = (!no_transcript)
+            .then(|| self.transcript_intent(card))
+            .flatten();
+        transcript.is_some().hash(hasher);
+        if let Some(intent) = &transcript {
+            Self::hash_diagnostic_intent(&intent.diagnostic, hasher);
+            intent.operation.hash(hasher);
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn seed_pending_transcript_probe_for_test(
+        &mut self,
+        card: CardId,
+        session: &TerminalSession,
+    ) -> uuid::Uuid {
+        let operation = uuid::Uuid::new_v4();
+        let failures = self
+            .terminal_failure
+            .probes
+            .get(&card)
+            .map_or(0, |probe| probe.failures);
+        self.terminal_failure.probes.insert(
+            card,
+            Probe {
+                activation: None,
+                operation,
+                session: session.clone(),
+                saved_context: None,
+                available: false,
+                pending: true,
+                retry_at: Instant::now(),
+                failures,
+            },
+        );
+        operation
+    }
+
     pub(super) fn terminal_diagnostic_controls(&self, card: CardId) -> Element<'static, Message> {
         let intent = self.diagnostic_intent(card).map(Box::new);
         let copy = crate::ui_controls::button::secondary("Copy details")

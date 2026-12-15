@@ -356,6 +356,9 @@ fn clear_channel_gesture(tree: &mut Tree) {
         state.channel_candidate = None;
         state.suppress_release |= state.drag.take().is_some();
     }
+    if let Some(inner) = crate::retained_subtree::inner_tree_mut(tree) {
+        clear_channel_gesture(inner);
+    }
     for child in &mut tree.children {
         clear_channel_gesture(child);
     }

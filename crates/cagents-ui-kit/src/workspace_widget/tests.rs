@@ -2210,10 +2210,12 @@ fn wheel_scrolls_card_content_without_moving_the_workspace() {
         400.0,
         widget::Id::unique(),
         |_| {
-            widget::scrollable(widget::Space::new().width(Length::Fill).height(2_000.0))
-                .height(Length::Fill)
-                .on_scroll(|viewport| Observation::Content(viewport.absolute_offset().y))
-                .into()
+            CardElement::Live(
+                widget::scrollable(widget::Space::new().width(Length::Fill).height(2_000.0))
+                    .height(Length::Fill)
+                    .on_scroll(|viewport| Observation::Content(viewport.absolute_offset().y))
+                    .into(),
+            )
         },
         card_widget_id,
         Events {
@@ -2367,7 +2369,7 @@ fn keys_typed_while_the_camera_travels_reach_the_pane_it_is_travelling_to() {
         &InputTrace::default(),
         400.0,
         widget::Id::unique(),
-        |context| Element::new(KeyProbe(context.id)),
+        |context| CardElement::Live(Element::new(KeyProbe(context.id))),
         card_widget_id,
         // Whatever the strip reports about itself is not a key press.
         Events {
@@ -2562,10 +2564,12 @@ fn a_reported_viewport_width_is_not_reported_twice_in_one_frame() {
                 workspace.viewport_width(),
                 scroll_id.clone(),
                 |_| {
-                    widget::Space::new()
-                        .width(Length::Fill)
-                        .height(Length::Fill)
-                        .into()
+                    CardElement::Live(
+                        widget::Space::new()
+                            .width(Length::Fill)
+                            .height(Length::Fill)
+                            .into(),
+                    )
                 },
                 card_widget_id,
                 Events {
@@ -2845,7 +2849,7 @@ fn opening_card_contents_are_built_before_their_space_is_ready() {
             widget::Id::unique(),
             |context| {
                 built.borrow_mut().push(context.id);
-                widget::Space::new().into()
+                CardElement::Live(widget::Space::new().into())
             },
             card_widget_id,
             Events {
@@ -2904,10 +2908,10 @@ fn composed_workspace_view_exposes_only_visible_card_bodies_to_a_screen_reader()
         VIEWPORT_WIDTH,
         widget::Id::unique(),
         |context| {
-            Element::new(AccessibleProbe {
+            CardElement::Live(Element::new(AccessibleProbe {
                 node: probe_id(context.id),
                 expected_virtual_offset: Vector::ZERO,
-            })
+            }))
         },
         card_widget_id,
         Events {
@@ -4062,7 +4066,7 @@ fn restored_camera_initializes_native_scroll_once_before_the_first_frame() {
         &InputTrace::default(),
         VIEWPORT,
         scroll_id.clone(),
-        |_| Element::new(OverlayProbe),
+        |_| CardElement::Live(Element::new(OverlayProbe)),
         card_widget_id,
         Events {
             viewport: |_| (),
@@ -4446,4 +4450,305 @@ fn run_command_is_cmd_p_on_macos() {
         global_shortcut(&press, &shortcuts, FocusedPane::Terminal),
         None
     );
+}
+
+#[test]
+fn virtual_strip_retained_card_parks_releases_gated_state_and_unfocuses_on_remount() {
+    use cosmic::iced::advanced::widget::operation;
+    use std::cell::RefCell;
+    use std::sync::{Arc, Weak};
+
+    struct ResidencyProbe(Rc<RefCell<Weak<()>>>);
+    impl Widget<(), Theme, Renderer> for ResidencyProbe {
+        fn tag(&self) -> tree::Tag {
+            tree::Tag::of::<Arc<()>>()
+        }
+        fn state(&self) -> tree::State {
+            let owner = Arc::new(());
+            *self.0.borrow_mut() = Arc::downgrade(&owner);
+            tree::State::new(owner)
+        }
+        fn size(&self) -> Size<Length> {
+            Size::new(Length::Fill, Length::Fixed(10.0))
+        }
+        fn layout(&mut self, _: &mut Tree, _: &Renderer, limits: &layout::Limits) -> layout::Node {
+            layout::Node::new(Size::new(limits.max().width, 10.0))
+        }
+        fn draw(
+            &self,
+            _: &Tree,
+            _: &mut Renderer,
+            _: &Theme,
+            _: &renderer::Style,
+            _: Layout<'_>,
+            _: mouse::Cursor,
+            _: &Rectangle,
+        ) {
+        }
+    }
+
+    let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+    const VIEWPORT: f32 = 400.0;
+    const HEIGHT: f32 = 300.0;
+
+    let mut workspace = Workspace::default();
+    workspace.resize_viewport(VIEWPORT);
+    let ids: Vec<CardId> = (0..8).map(|_| CardId::new()).collect();
+    for (index, id) in ids.iter().copied().enumerate() {
+        workspace
+            .add_card(
+                WorkspaceCard::new(id, format!("Card {index}"), CardWidth::Fixed(400.0)).unwrap(),
+                index,
+                index == 0,
+            )
+            .unwrap();
+    }
+    let first = ids[0];
+    let last = *ids.last().unwrap();
+    let input_id = widget::Id::new("retained-card-0-input");
+
+    let gated_first = Rc::new(RefCell::new(Weak::new()));
+    let persistent_first = Rc::new(RefCell::new(Weak::new()));
+    let first_builds = Rc::new(Cell::new(0usize));
+    let shortcuts = linux_shortcuts();
+    let input_trace = InputTrace::default();
+    let scroll_id = widget::Id::unique();
+
+    #[allow(clippy::too_many_arguments)]
+    fn make<'a>(
+        workspace: &'a Workspace,
+        shortcuts: &'a KeyboardShortcuts,
+        input_trace: &InputTrace,
+        scroll_id: &widget::Id,
+        first: CardId,
+        input_id: &widget::Id,
+        gated_first: &Rc<RefCell<Weak<()>>>,
+        persistent_first: &Rc<RefCell<Weak<()>>>,
+        first_builds: &Rc<Cell<usize>>,
+    ) -> Element<'a, ()> {
+        let gated_first = Rc::clone(gated_first);
+        let persistent_first = Rc::clone(persistent_first);
+        let first_builds = Rc::clone(first_builds);
+        let input_id = input_id.clone();
+        view(
+            workspace,
+            shortcuts,
+            FocusedPane::Other,
+            false,
+            input_trace,
+            VIEWPORT,
+            scroll_id.clone(),
+            move |context| {
+                let id = context.id;
+                let gated_first = Rc::clone(&gated_first);
+                let persistent_first = Rc::clone(&persistent_first);
+                let first_builds = Rc::clone(&first_builds);
+                let input_id = input_id.clone();
+                // Fingerprint depends only on card identity, so unchanged frames
+                // and remounts share the exact same fingerprint.
+                let fp = if id == first { 1u64 } else { 2u64 };
+                CardElement::retained(fp, move || {
+                    if id == first {
+                        first_builds.set(first_builds.get() + 1);
+                        widget::column::with_children(vec![
+                            widget::text_input("prompt", "").id(input_id).into(),
+                            crate::ui_memory::gate(Element::new(ResidencyProbe(gated_first))),
+                            Element::new(ResidencyProbe(persistent_first)),
+                        ])
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                        .into()
+                    } else {
+                        widget::Space::new()
+                            .width(Length::Fill)
+                            .height(Length::Fill)
+                            .into()
+                    }
+                })
+            },
+            card_widget_id,
+            Events {
+                viewport: |_| (),
+                reads_on_scroll: |_| false,
+                rests_on: None,
+                withheld: ShortcutSet::EMPTY,
+            },
+        )
+    }
+
+    let limits = layout::Limits::new(Size::new(VIEWPORT, HEIGHT), Size::new(VIEWPORT, HEIGHT));
+    let mut tree = {
+        let mut element = make(
+            &workspace,
+            &shortcuts,
+            &input_trace,
+            &scroll_id,
+            first,
+            &input_id,
+            &gated_first,
+            &persistent_first,
+            &first_builds,
+        );
+        let mut tree = Tree::new(&element);
+        let node = element
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &limits);
+        assert_eq!(first_builds.get(), 1);
+
+        // Focus the text input inside the retained first card.
+        element.as_widget_mut().operate(
+            &mut tree,
+            Layout::new(&node),
+            &renderer,
+            &mut operation::focusable::focus::<()>(input_id.clone()),
+        );
+        tree
+    };
+
+    let old_gated = gated_first.borrow().clone();
+    let old_persistent = persistent_first.borrow().clone();
+    assert!(old_gated.upgrade().is_some());
+    assert!(old_persistent.upgrade().is_some());
+
+    #[derive(Default)]
+    struct Focused(Vec<widget::Id>);
+    impl Operation for Focused {
+        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+            operate(self);
+        }
+        fn focusable(
+            &mut self,
+            id: Option<&widget::Id>,
+            _: Rectangle,
+            state: &mut dyn operation::Focusable,
+        ) {
+            if state.is_focused()
+                && let Some(id) = id
+            {
+                self.0.push(id.clone());
+            }
+        }
+    }
+    let focused_ids = |el: &mut Element<'_, ()>, tree: &mut Tree, node: &layout::Node| {
+        let mut probe = Focused::default();
+        el.as_widget_mut()
+            .operate(tree, Layout::new(node), &renderer, &mut probe);
+        probe.0
+    };
+
+    let diff_like_ui = |tree: &mut Tree, element: &mut Element<'_, ()>| {
+        tree::NAMED.with(|cache| *cache.borrow_mut() = tree.take_all_named());
+        tree.diff(element.as_widget_mut());
+        cosmic::iced::runtime::user_interface::restore_cached_named_states(tree);
+        tree::NAMED.with(|cache| cache.borrow_mut().clear());
+    };
+
+    // Another unchanged frame does NOT rebuild card 0 and keeps focus.
+    {
+        let mut element = make(
+            &workspace,
+            &shortcuts,
+            &input_trace,
+            &scroll_id,
+            first,
+            &input_id,
+            &gated_first,
+            &persistent_first,
+            &first_builds,
+        );
+        diff_like_ui(&mut tree, &mut element);
+        let node = element
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &limits);
+        assert_eq!(first_builds.get(), 1);
+        assert_eq!(
+            focused_ids(&mut element, &mut tree, &node),
+            [input_id.clone()]
+        );
+    }
+
+    // Move focus and camera to the far end of the strip so card 0 leaves the
+    // mounted band and gets parked in `VirtualStripState::detached`.
+    workspace.focus(last).unwrap();
+    let far_offset = workspace.geometry().max_offset(VIEWPORT);
+    workspace.native_scroll(far_offset, VIEWPORT);
+    assert!(
+        !workspace
+            .projection(VIEWPORT)
+            .mounted_ids()
+            .any(|id| id == first),
+        "card 0 must leave the mounted band"
+    );
+    {
+        let mut element = make(
+            &workspace,
+            &shortcuts,
+            &input_trace,
+            &scroll_id,
+            first,
+            &input_id,
+            &gated_first,
+            &persistent_first,
+            &first_builds,
+        );
+        diff_like_ui(&mut tree, &mut element);
+        let _ = element
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &limits);
+    }
+
+    assert!(
+        old_gated.upgrade().is_none(),
+        "parking a retained card must release inner ui_memory::gate state"
+    );
+    assert!(
+        old_persistent.upgrade().is_some(),
+        "parking a retained card must preserve non-gated inner state"
+    );
+
+    // Scroll camera back to card 0 WITHOUT focusing card 0 (last stays focused):
+    // card 0 remounts, rebuilds its gated state, and unfocuses its stale input!
+    workspace.native_scroll(0.0, VIEWPORT);
+    assert!(
+        workspace
+            .projection(VIEWPORT)
+            .mounted_ids()
+            .any(|id| id == first),
+        "card 0 must remount"
+    );
+    {
+        let mut element = make(
+            &workspace,
+            &shortcuts,
+            &input_trace,
+            &scroll_id,
+            first,
+            &input_id,
+            &gated_first,
+            &persistent_first,
+            &first_builds,
+        );
+        diff_like_ui(&mut tree, &mut element);
+        let node = element
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &limits);
+
+        assert_eq!(
+            first_builds.get(),
+            2,
+            "remounting after park must rebuild card 0 to repopulate gated state"
+        );
+        assert!(
+            gated_first.borrow().upgrade().is_some(),
+            "gated state must be repopulated on remount"
+        );
+        assert!(
+            old_persistent.upgrade().is_some(),
+            "non-gated state must survive remount"
+        );
+        assert!(
+            focused_ids(&mut element, &mut tree, &node).is_empty(),
+            "remounting an unfocused retained card must unfocus its stale input"
+        );
+    }
 }

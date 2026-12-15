@@ -525,6 +525,31 @@ impl Cagents {
             .collect()
     }
 
+    pub(super) fn hash_automation_request_heads(
+        &self,
+        card: CardId,
+        hasher: &mut impl std::hash::Hasher,
+    ) {
+        use std::hash::Hash as _;
+        if self.automation_approval.available.is_empty() {
+            0usize.hash(hasher);
+            return;
+        }
+        let mut count = 0usize;
+        for proposal in self.automation_approval.requests_in(card) {
+            count += 1;
+            proposal.id.hash(hasher);
+            proposal.revision.hash(hasher);
+            proposal.definition.name.hash(hasher);
+            self.review_message(proposal).is_some().hash(hasher);
+        }
+        if count > 0 {
+            let today = jiff::Zoned::now().date();
+            (today.year(), today.month(), today.day()).hash(hasher);
+        }
+        count.hash(hasher);
+    }
+
     /// The requests a terminal pane shows above its terminal. Past one
     /// request they scroll, so they never take the terminal's room, and
     /// with it the running agent's rows.

@@ -347,11 +347,27 @@ impl Cagents {
         !self.terminal_save.entries.is_empty()
     }
 
+    pub(super) fn hash_terminal_save_notice(
+        &self,
+        card: CardId,
+        hasher: &mut impl std::hash::Hasher,
+    ) {
+        use std::hash::Hash as _;
+        if let Some(entry) = self.terminal_save.entries.get(&card) {
+            true.hash(hasher);
+            self.terminal_save.revision().hash(hasher);
+            entry.retry.is_some().hash(hasher);
+            entry.failure.error.reason.hash(hasher);
+        } else {
+            false.hash(hasher);
+        }
+    }
+
     pub(super) fn terminal_save_notice(
         &self,
         card: CardId,
         popup: bool,
-    ) -> Option<Element<'_, Message>> {
+    ) -> Option<Element<'static, Message>> {
         let entry = self.terminal_save.entries.get(&card)?;
         let CardKind::Terminal(session) = &entry.failure.reservation.pane.kind else {
             return None;
@@ -397,10 +413,10 @@ impl Cagents {
             } else {
                 TITLE.into()
             }),
-            notice_surface_details(severity, &entry.failure.error.reason),
+            notice_surface_details(severity, entry.failure.error.reason.clone()),
         ];
         if let Some(reason) = wait_reason {
-            details.push(notice_surface_details(severity, reason));
+            details.push(notice_surface_details(severity, reason.to_owned()));
         }
         Some(notice_surface(
             severity,

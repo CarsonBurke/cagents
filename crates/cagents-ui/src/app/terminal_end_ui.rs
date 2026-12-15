@@ -257,6 +257,15 @@ impl std::fmt::Debug for TerminalSource {
     }
 }
 
+pub(super) fn hash_launch_recipe(launch: &LaunchRecipe, hasher: &mut impl std::hash::Hasher) {
+    use std::hash::Hash as _;
+    launch.program.hash(hasher);
+    launch.arguments.hash(hasher);
+    launch.working_directory.hash(hasher);
+    launch.environment.hash(hasher);
+    launch.unset_environment.hash(hasher);
+}
+
 impl TerminalSource {
     fn new(card: CardId, session: &TerminalSession) -> Self {
         Self {
@@ -264,6 +273,13 @@ impl TerminalSource {
             terminal: session.id,
             launch: session.launch.clone(),
         }
+    }
+
+    pub(super) fn hash_fields(&self, hasher: &mut impl std::hash::Hasher) {
+        use std::hash::Hash as _;
+        self.card.hash(hasher);
+        self.terminal.hash(hasher);
+        hash_launch_recipe(&self.launch, hasher);
     }
 
     pub(super) fn current(app: &Cagents, card: CardId) -> Option<Self> {
@@ -465,6 +481,39 @@ impl Cagents {
         self.retained_outputs.insert(terminal, outcome);
         // The primary action stays mounted when the screen is unavailable.
         Task::none()
+    }
+
+    pub(super) fn hash_ended_terminal_footer(
+        &self,
+        card: CardId,
+        session: &TerminalSession,
+        pane_offers_actions: bool,
+        hasher: &mut impl std::hash::Hasher,
+    ) {
+        use std::hash::Hash as _;
+        let report = terminal_end_report(session);
+        report.status.hash(hasher);
+        report.headline.hash(hasher);
+        std::mem::discriminant(&report.outcome).hash(hasher);
+        report.at_unix_ms.hash(hasher);
+        if report.at_unix_ms.is_some_and(|at| at > 0) {
+            // `time_caption(&Calendar::now(), at)` formats relative to today's
+            // local date ("Today at …", "Yesterday at …").
+            let today = jiff::Zoned::now().date();
+            (today.year(), today.month(), today.day()).hash(hasher);
+        }
+        session.id.hash(hasher);
+        hash_launch_recipe(&session.launch, hasher);
+        session.transcript_path.hash(hasher);
+        pane_offers_actions.hash(hasher);
+        if !pane_offers_actions {
+            let relaunch = self.terminal_relaunch(card, session);
+            std::mem::discriminant(&relaunch).hash(hasher);
+            self.terminal_relaunch_may_open_conversation(card, session)
+                .hash(hasher);
+            terminal_process_name(session).as_ref().hash(hasher);
+            self.hash_terminal_diagnostic_controls(card, hasher);
+        }
     }
 
     /// The footer an ended terminal shows under its final screen: how the

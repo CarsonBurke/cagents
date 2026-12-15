@@ -1545,6 +1545,62 @@ pub struct Events<ViewportMessage, ReadsOnScroll> {
     pub withheld: ShortcutSet,
 }
 
+/// What a card's view produces for [`VirtualStrip`].
+///
+/// `Live` rebuilds and diffs every frame. `Retained` wraps the card's body in
+/// a [`crate::retained_subtree::RetainedSubtree`] keyed by `fingerprint`,
+/// keeping `CardSurface`, `id_container`, and any enclosing `ui_trace::region`
+/// live outside the retained boundary.
+pub enum CardElement<'a, Message> {
+    Live(Element<'a, Message>),
+    Retained {
+        fingerprint: u64,
+        build: Box<dyn FnOnce() -> Element<'static, Message> + 'a>,
+    },
+}
+
+impl<'a, Message: 'static> CardElement<'a, Message> {
+    /// Builds a retained card entry that invokes `build` only on initial mount,
+    /// when `fingerprint` changes, or on remount after parking.
+    pub fn retained(
+        fingerprint: u64,
+        build: impl FnOnce() -> Element<'static, Message> + 'a,
+    ) -> Self {
+        Self::Retained {
+            fingerprint,
+            build: Box::new(build),
+        }
+    }
+
+    /// Converts this card entry into its inner widget element.
+    pub fn into_element(self) -> Element<'a, Message> {
+        match self {
+            Self::Live(element) => element,
+            Self::Retained { fingerprint, build } => {
+                crate::retained_subtree::view(fingerprint, build)
+            }
+        }
+    }
+
+    /// Wraps this card in a [`crate::performance::ui_trace::region`] outside
+    /// any retained subtree when UI tracing is active.
+    pub fn traced(self, label: &'static str) -> Self {
+        if !crate::performance::ui_trace::enabled() {
+            return self;
+        }
+        Self::Live(crate::performance::ui_trace::region(
+            label,
+            self.into_element(),
+        ))
+    }
+}
+
+impl<'a, Message> From<Element<'a, Message>> for CardElement<'a, Message> {
+    fn from(element: Element<'a, Message>) -> Self {
+        Self::Live(element)
+    }
+}
+
 /// Renders the workspace strip.
 ///
 /// `viewport_width` is the width the strip is laid out against. It is a
@@ -1575,7 +1631,7 @@ pub fn view<'a, Message, BuildCard, ContainerId, ViewportMessage, ReadsOnScroll>
 ) -> Element<'a, Message>
 where
     Message: Clone + 'static,
-    BuildCard: Fn(CardViewContext) -> Element<'a, Message> + 'a,
+    BuildCard: Fn(CardViewContext) -> CardElement<'a, Message> + 'a,
     ContainerId: Fn(CardId) -> widget::Id + 'a,
     ViewportMessage: Fn(WorkspaceViewportEvent) -> Message + Clone + 'a,
     ReadsOnScroll: Fn(CardId) -> bool,
@@ -1602,8 +1658,10 @@ where
                         id: card.id,
                         focused,
                     };
-                    let content =
-                        cosmic::widget::id_container(build_card(context), container_id(card.id));
+                    let content = cosmic::widget::id_container(
+                        build_card(context).into_element(),
+                        container_id(card.id),
+                    );
                     let on_screen = mounted.visibility == VisibilityClass::Visible;
                     Some(VirtualCard {
                         id: card.id,
@@ -2360,7 +2418,7 @@ impl<Message> Widget<Message, Theme, Renderer> for VirtualStrip<'_, Message> {
             for (id, mut child) in previous_band.iter().copied().zip(children.drain(..)) {
                 reclaim_named_states(&mut child);
                 if !self.cards.iter().any(|card| card.id == id) {
-                    crate::ui_memory::release_parked(&mut child);
+                    crate::retained_subtree::release_parked(&mut child);
                 }
                 state.detached.insert(id, child);
             }
