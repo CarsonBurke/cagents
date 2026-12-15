@@ -988,8 +988,8 @@ mod tests {
     /// A button taller than its content draws it on its middle, between its
     /// padding, so a label in a fixed-height row, tab or chip is centred
     /// without each caller stretching its content to the button (#7894). A
-    /// button that shrinks to its content, and content taller than the button,
-    /// keep it where they were.
+    /// button that shrinks to its content, and content clamped to the button's
+    /// height, keep it where they were.
     #[test]
     fn a_fixed_height_button_centres_its_content() {
         use cosmic::iced::Size;
@@ -1022,7 +1022,7 @@ mod tests {
             (Length::Fixed(28.0), [4.0, 8.0], 16.0, 6.0),
             // Shrinking to the content leaves nothing to share.
             (Length::Shrink, [4.0, 8.0], 16.0, 4.0),
-            // Content taller than the button starts at its top, not above it.
+            // Content clamped to the button's height fills it from its top.
             (Length::Fixed(20.0), [0.0, 8.0], 30.0, 0.0),
         ] {
             let (button, content) = lay_out(height, padding, content);
