@@ -136,10 +136,13 @@ struct CanonicalRoots {
     /// `(known_roots_generation, worktree_paths_generation)` at the last full
     /// owner reconciliation.
     synced_owners: Option<(u64, u64)>,
-    /// Set when a passive `Folder` load seeds a brand-new folder root ahead of
-    /// `refresh_sidebar_worktree_panes`, so that pass still rebuilds cached
-    /// ownership and attention for the new boundary.
-    folder_boundary_pending: bool,
+    /// Forms a repository load's worker read for paths that are not roots
+    /// yet. A load must not make its paths roots itself: panes this window
+    /// alone kept in a strip are adopted right after the load, against the
+    /// roots they were shown under, and a newly opened nested Folder would
+    /// otherwise claim them from their strip. The forms are used once the
+    /// paths become known the ordinary way, without a `realpath` here.
+    loaded: HashMap<PathBuf, Option<PathBuf>>,
     /// Whether the forms were taken for a remote device, where paths are
     /// never resolved here.
     remote: bool,
@@ -181,6 +184,12 @@ impl KnownWorktreeRoots {
         if self.roots.contains(&root) {
             return false;
         }
+        if let Some(resolved) = self.canonical.loaded.remove(&root)
+            && !self.canonical.remote
+        {
+            self.admit_resolved(root, resolved);
+            return true;
+        }
         self.canonical.pending.push(root.clone());
         self.canonical
             .directory_aliases
@@ -188,6 +197,46 @@ impl KnownWorktreeRoots {
         self.canonical.synced_owners = None;
         self.generation = crate::revision::next_revision();
         self.roots.insert(root)
+    }
+
+    /// Adds `path` as a root under the form a worker already resolved.
+    fn admit_resolved(&mut self, path: PathBuf, resolved: Option<PathBuf>) {
+        self.generation = crate::revision::next_revision();
+        self.canonical
+            .directory_aliases
+            .retain(|_, canonical| canonical.is_some());
+        self.canonical.synced_owners = None;
+        let form = match resolved {
+            Some(form) => {
+                self.canonical
+                    .canonical_of
+                    .insert(path.clone(), form.clone());
+                form
+            }
+            None => {
+                self.canonical.unresolved.insert(path.clone());
+                path.clone()
+            }
+        };
+        let aliases = self.canonical.roots.entry(form).or_default();
+        if !aliases.contains(&path) {
+            aliases.push(path.clone());
+        }
+        self.roots.insert(path);
+    }
+
+    /// Keeps a repository load's worker-resolved forms: known roots take
+    /// theirs at once, and other paths keep theirs until they become roots.
+    pub(super) fn seed_loaded_paths(&mut self, paths: &HashMap<PathBuf, Option<PathBuf>>) {
+        if paths.is_empty() || crate::device::is_remote() {
+            return;
+        }
+        let (known, awaiting): (HashMap<_, _>, HashMap<_, _>) = paths
+            .iter()
+            .map(|(path, resolved)| (path.clone(), resolved.clone()))
+            .partition(|(path, _)| self.roots.contains(path));
+        self.seed_canonical_paths(&known);
+        self.canonical.loaded.extend(awaiting);
     }
 
     /// Seeds canonical forms already resolved on a background repository worker
@@ -204,32 +253,8 @@ impl KnownWorktreeRoots {
             };
         }
         for (path, resolved) in paths {
-            let is_new = !self.roots.contains(path);
-            if is_new {
-                self.roots.insert(path.clone());
-                self.generation = crate::revision::next_revision();
-                self.canonical
-                    .directory_aliases
-                    .retain(|_, canonical| canonical.is_some());
-                self.canonical.synced_owners = None;
-                match resolved {
-                    Some(form) => {
-                        self.canonical
-                            .canonical_of
-                            .insert(path.clone(), form.clone());
-                        let aliases = self.canonical.roots.entry(form.clone()).or_default();
-                        if !aliases.contains(path) {
-                            aliases.push(path.clone());
-                        }
-                    }
-                    None => {
-                        self.canonical.unresolved.insert(path.clone());
-                        let aliases = self.canonical.roots.entry(path.clone()).or_default();
-                        if !aliases.contains(path) {
-                            aliases.push(path.clone());
-                        }
-                    }
-                }
+            if !self.roots.contains(path) {
+                self.admit_resolved(path.clone(), resolved.clone());
                 continue;
             }
             match resolved {
@@ -397,6 +422,7 @@ impl KnownWorktreeRoots {
         let canonical = &mut self.canonical;
         for path in changed {
             canonical.canonical_of.remove(path);
+            canonical.loaded.remove(path);
         }
         canonical
             .directory_aliases
@@ -1938,24 +1964,17 @@ impl Cagents {
         }
     }
 
-    /// Admits canonical paths resolved on the repository load worker after the
+    /// Keeps the canonical forms the repository load worker read, after the
     /// sidebar row index has absorbed any row/birth-time replacements, so the
-    /// worker's freshly read canonical forms are kept rather than rebound.
-    pub(super) fn seed_loaded_worktree_paths(
-        &mut self,
-        paths: &HashMap<PathBuf, Option<PathBuf>>,
-        folder_root: Option<&Path>,
-    ) {
+    /// worker's freshly read forms are kept rather than rebound. The paths
+    /// become roots only when ownership next admits them, as before the
+    /// worker read their forms.
+    pub(super) fn seed_loaded_worktree_paths(&mut self, paths: &HashMap<PathBuf, Option<PathBuf>>) {
         if paths.is_empty() {
             return;
         }
-        let new_folder = folder_root.is_some_and(|root| !self.known_worktree_roots.contains(root));
         self.refresh_worktree_paths();
-        self.known_worktree_roots.seed_canonical_paths(paths);
-        if new_folder {
-            self.known_worktree_roots.canonical.folder_boundary_pending = true;
-        }
-        self.refresh_worktree_paths();
+        self.known_worktree_roots.seed_loaded_paths(paths);
     }
 
     /// Refresh which worktree rows hold an open pane after state changes,
@@ -1978,12 +1997,10 @@ impl Cagents {
         // Rebuild owners immediately from cached/lexical paths and resolve any
         // uncached aliases off the UI thread so projection never blocks on disk.
         let mut background_owners = Task::none();
-        let new_folder_root =
-            std::mem::take(&mut self.known_worktree_roots.canonical.folder_boundary_pending)
-                || self.sidebar_model.projects.iter().any(|project| {
-                    project.kind == ProjectKind::Folder
-                        && !self.known_worktree_roots.contains(&project.repository)
-                });
+        let new_folder_root = self.sidebar_model.projects.iter().any(|project| {
+            project.kind == ProjectKind::Folder
+                && !self.known_worktree_roots.contains(&project.repository)
+        });
         if new_folder_root {
             #[cfg(test)]
             terminal_output_tests::record_folder_root_refresh();
