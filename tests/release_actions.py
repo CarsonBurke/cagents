@@ -636,7 +636,7 @@ class ReleaseActions(unittest.TestCase):
         fork = self.git("rev-parse", "HEAD")
         maintenance = self.git("commit-tree", f"{fork}^{{tree}}", "-p", fork, "-m", "fix: maintenance only")
         self.git("tag", "-fa", "v0.2.3", "-m", "maintenance release", maintenance)
-        self.git("commit", "-qm", "fix(release): improve the release gate", "--allow-empty")
+        self.git("commit", "-qm", "fix(update): verify a release before offering it", "--allow-empty")
         sha = self.git("rev-parse", "HEAD")
         dist = self.root / "prepared-dist"
         notes = self.root / "old-notes.md"
@@ -649,7 +649,7 @@ class ReleaseActions(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.outputs(), {"valid": "true"})
         refreshed = json.loads(metadata.read_bytes())
-        self.assertEqual(refreshed, original | {"notes": "### Fixed\n- Improve the release gate\n"})
+        self.assertEqual(refreshed, original | {"notes": "### Fixed\n- Verify a release before offering it\n"})
 
         (dist / f"cagents-{VERSION}-{TARGET}.tar.gz").write_bytes(b"different bytes\n")
         result = self.run_step(step, sha)

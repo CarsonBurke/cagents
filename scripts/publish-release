@@ -818,17 +818,23 @@ NEWEST_EARLIER=
 if ((${#EARLIER[@]})); then NEWEST_EARLIER=${EARLIER[-1]%% *}; fi
 LINUX_RESTART=' --restart-daemon'
 if [[ $NEWEST_EARLIER == v0.2.4 ]]; then LINUX_RESTART=; fi
+# The signed notes lead with the summary the tagged source had. The body
+# leads with SUMMARY instead, so it takes only their changes after it.
+if [[ -n $SUMMARY ]]; then
+    CHANGES=$("$ROOT_DIR/scripts/release-metadata" commit-notes --metadata "$DIST_DIR/release-metadata.json" \
+        --version "$VERSION") || fail "cannot read the changes in the notes of $TAG"
+fi
 {
     printf '%s\n%s\n\n' "$RELEASE_MARKER" "$BUNDLE_MARKER"
     # Commit subjects and summaries can name people; quoted, a name notifies no one.
     {
         if [[ -n $SUMMARY ]]; then
             printf '%s\n' "$SUMMARY"
-            if [[ -n $(jq -r '.notes' "$DIST_DIR/release-metadata.json") ]]; then
-                printf '\n## Every change\n\n'
-            fi
+            if [[ -n $CHANGES ]]; then printf '\n## Every change\n\n%s\n' "$CHANGES"; fi
+            printf '\n'
+        else
+            jq -r '.notes' "$DIST_DIR/release-metadata.json"
         fi
-        jq -r '.notes' "$DIST_DIR/release-metadata.json"
     } | sed -E 's/(^|[[:space:](])@([A-Za-z0-9][-A-Za-z0-9]*)/\1`@\2`/g'
     cat <<EOF
 

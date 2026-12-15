@@ -462,6 +462,24 @@ class ReleaseCut(unittest.TestCase):
                          [f"pin {self.feature}", f"unpin {self.feature}"] * 2)
         self.assertFalse((self.root / "bundles/0.2.4.partial").exists())
 
+    def test_cut_signs_the_notes_it_prints_led_by_the_tagged_summary(self):
+        (self.repo / "website").mkdir()
+        (self.repo / "website/releases.json").write_text(json.dumps([{
+            "tag": "v0.2.4", "date": "2026-01-02", "headline": "Share chats.", "new": ["Share a chat."]}]))
+        summarized = self.commit("Summarize 0.2.4 for the website")
+        self.git("push", "-q", "origin", "main")
+        self.bundle(summarized)
+        result = self.release("cut", "--key", str(self.root / "key"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        notes = json.loads((self.root / "bundles/0.2.4/release-metadata.json").read_text())["notes"]
+        self.assertTrue(notes.startswith(
+            "Share chats\\.\n\n### New\n- Share a chat\\.\n\n"
+            "[Release notes for v0.2.4 on the website](https://cagents.carsonburke.com/releases/#v0.2.4)\n\n"
+            "## Every change\n\n### New\n- Something people asked for\n\n### Fixed\n- Something that broke\n"), notes)
+        printed = result.stdout.split(". Its notes:\n\n", 1)[1]
+        self.assertTrue(printed.startswith("".join(f"  {line}\n" for line in notes.splitlines())),
+                        printed)
+
     def test_a_bundle_changed_after_it_was_built_is_refused(self):
         dist = self.bundle(self.fix)
         (dist / "install.sh").write_text("#!/bin/sh\nsomething else\n")
@@ -1242,7 +1260,7 @@ exec /usr/bin/git "$@"
         self.git("-c", "user.email=fixture@example.invalid", "-c", "user.name=fixture",
                  "tag", "-f", "-a", "v0.2.3", "-m", "last release", maintenance, cwd=self.origin)
         self.git("tag", "-a", "v0.2.3", "-m", "stale local tag", self.fix)
-        candidate = self.commit("perf(release): qualify bundles faster")
+        candidate = self.commit("perf(chat): draw long transcripts faster")
         self.git("push", "-q", "origin", "main")
         self.git("update-ref", "refs/remotes/origin/main", self.fix)
         self.bundle(candidate)
@@ -1256,7 +1274,7 @@ exec /usr/bin/git "$@"
         normal = self.release("cut", "--commit", candidate)
         self.assertEqual(normal.returncode, 0, normal.stderr)
         metadata = json.loads((self.root / "bundles/0.2.4/release-metadata.json").read_text())
-        self.assertEqual(metadata["notes"], "### Fixed\n- Something that broke\n\n### Faster\n- Qualify bundles faster\n")
+        self.assertEqual(metadata["notes"], "### Fixed\n- Something that broke\n\n### Faster\n- Draw long transcripts faster\n")
         dry_notes = dry.stdout.split(". Its notes:\n\n", 1)[1]
         self.assertEqual(dry_notes.splitlines()[:len(metadata["notes"].splitlines())],
                          [f"  {line}" for line in metadata["notes"].splitlines()])
