@@ -122,8 +122,8 @@ pub fn default(key: &str, target: agent_execution::Target) -> Option<Definition>
 }
 
 /// Whether `definition` is still exactly the default it began as, apart from
-/// where it runs, the account it runs on and how it is shown, which every
-/// install chooses for itself.
+/// where it runs, the account it runs on, how it is shown and how long it
+/// reuses its agent, which every install chooses for itself.
 pub fn unedited(definition: &Definition) -> bool {
     let Some(reference) = &definition.builtin else {
         return false;
@@ -144,13 +144,13 @@ fn same_default(default: &Definition, definition: &Definition) -> bool {
         && agent == default.agent
         && definition.when == default.when
         && definition.session_mode == default.session_mode
-        && definition.reuse_minutes == default.reuse_minutes
         && definition.precheck == default.precheck
 }
 
 /// The latest default for a built-in the person never edited, keeping where
-/// it runs, its account and how it is shown. `None` when it is current, was
-/// edited, or isn't a built-in.
+/// it runs, its account and how it is shown, and a reuse time the person
+/// chose rather than the one its version came with. `None` when it is
+/// current, was edited, or isn't a built-in.
 pub fn upgraded(definition: &Definition) -> Option<Definition> {
     let reference = definition.builtin.as_ref()?;
     let latest = latest(&reference.key)?;
@@ -160,6 +160,15 @@ pub fn upgraded(definition: &Definition) -> Option<Definition> {
     let mut upgraded = default_at(&reference.key, latest, definition.agent.target.clone())?;
     upgraded.agent.account = definition.agent.account.clone();
     upgraded.visibility = definition.visibility;
+    let came_with = default_at(
+        &reference.key,
+        reference.version,
+        definition.agent.target.clone(),
+    )?
+    .reuse_minutes;
+    if definition.reuse_minutes != came_with && upgraded.session_mode == SessionMode::Reuse {
+        upgraded.reuse_minutes = definition.reuse_minutes;
+    }
     Some(upgraded)
 }
 
@@ -218,7 +227,7 @@ mod tests {
     }
 
     #[test]
-    fn an_unedited_first_reviewer_takes_the_reuse_time_and_an_edited_one_keeps_its_own() {
+    fn an_unedited_first_reviewer_takes_the_reuse_time_unless_it_chose_its_own() {
         let mut first = default_at(PERMISSION_REVIEWER, 1, target()).unwrap();
         first.agent.account = Some("codex/system".parse().unwrap());
         first.visibility = Some(Visibility::Headfull);
@@ -231,12 +240,15 @@ mod tests {
         assert!(unedited(&next));
         assert_eq!(upgraded(&next), None);
 
-        // A reuse time is one of the person's edits, kept over the default.
-        let mut edited = default(PERMISSION_REVIEWER, target()).unwrap();
-        edited.reuse_minutes = Some(5);
-        assert!(!unedited(&edited));
+        // A reuse time the person chose is theirs, like the account: it
+        // doesn't count as an edit, and it outlasts newer defaults.
+        let mut chosen = default(PERMISSION_REVIEWER, target()).unwrap();
+        chosen.reuse_minutes = Some(5);
+        assert!(unedited(&chosen));
         first.reuse_minutes = Some(5);
-        assert_eq!(upgraded(&first), None);
+        let next = upgraded(&first).unwrap();
+        assert_eq!(next.reuse_minutes, Some(5));
+        assert!(unedited(&next));
     }
 
     #[test]

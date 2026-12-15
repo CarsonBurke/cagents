@@ -387,6 +387,11 @@ impl Handle {
             }
         };
         let mut unretired = self.0.unretired.lock().unwrap_or_else(|p| p.into_inner());
+        // A full pass forgets the agents it has since stopped or let go, so
+        // a later failure for one is reported again.
+        if only.is_none() {
+            unretired.retain(|agent| done.failed.iter().any(|(failed, _)| failed == agent));
+        }
         for (agent, error) in &done.failed {
             if unretired.insert(*agent) {
                 tracing::warn!(

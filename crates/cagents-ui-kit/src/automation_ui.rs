@@ -770,11 +770,17 @@ impl Draft {
         let Some(default) = builtin::default(&key, target) else {
             return false;
         };
-        let (account, chosen, visibility) = (self.account, self.account_chosen, self.visibility);
+        let (account, chosen, visibility, reuse_minutes) = (
+            self.account,
+            self.account_chosen,
+            self.visibility,
+            self.reuse_minutes,
+        );
         self.fill(&default);
         self.account = account;
         self.account_chosen = chosen;
         self.visibility = visibility;
+        self.reuse_minutes = reuse_minutes;
         self.preselect_account();
         true
     }

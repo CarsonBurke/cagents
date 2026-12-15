@@ -982,10 +982,10 @@ turn it on, edit it, run it or remove it like any automation you wrote.
   when it can't tell. It runs on Codex.
 
 A built-in you haven't edited follows improvements to its default in later
-versions of cagents, keeping your account and visibility. Once you edit it, it
-stays as you left it; its page notes when a newer default exists, and
-**Restore default…** opens the editor with the default filled in, to review and
-save. A removed built-in isn't added back on its own: the Automations list
+versions of cagents, keeping your account, visibility and reuse time. Once you
+edit anything else, it stays as you left it; its page notes when a newer
+default exists, and **Restore default…** opens the editor with the default
+filled in, keeping those three, to review and save. A removed built-in isn't added back on its own: the Automations list
 offers **Add Permission reviewer** to add it again. If you had turned on the
 earlier Permission reviewer, it is this automation now, still on, with its
 decisions, its reuse time and the sessions you had turned it off for. By

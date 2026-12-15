@@ -7,8 +7,8 @@
 //! The Permission reviewer was its own feature before it was a built-in: what
 //! it kept in its own file is carried over once, when its built-in is added,
 //! so it stays on if it was on, and keeps its history, its reuse time and the
-//! sessions it was turned off for. The file stays where it is, so a downgrade finds the
-//! reviewer as it left it.
+//! sessions it was turned off for. The file stays where it is, so a downgrade
+//! finds the reviewer as it left it.
 
 use std::path::{Path, PathBuf};
 
