@@ -106,7 +106,12 @@ pub(super) fn sessions_with_placement(
     if !everything {
         leave_out_prompt_answerers(host, &mut listing.sessions)?;
     }
-    let placement = std::mem::take(&mut listing.placement);
+    let mut placement = std::mem::take(&mut listing.placement);
+    placement.retain(|session, _| {
+        listing
+            .members()
+            .any(|member| member.session.id == *session)
+    });
     Ok(crate::agent_execution::directory::SessionsWithPlacement {
         context: listing_context(listing),
         placement,

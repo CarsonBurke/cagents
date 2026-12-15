@@ -6513,26 +6513,6 @@ fn a_prompt_answering_automations_sessions_list_only_when_everything_is_asked_fo
         .unwrap();
     dispatch_accepted(&host, accepted.clone()).unwrap();
     settled(&host, accepted.run.id);
-    // Only Codex may answer prompts, so the fixture's run becomes a prompt
-    // answerer's in its stored definition rather than through validation.
-    {
-        let registry = registry(&host).unwrap();
-        let registry = registry.lock().unwrap();
-        let mut answering = registry.automation(automation.id).unwrap();
-        answering.definition.when = crate::automations::When::PermissionPrompt {
-            scope: crate::automations::PromptScope::Project,
-        };
-        registry
-            .fixture_connection()
-            .execute(
-                "UPDATE automations SET record=?2 WHERE id=?1",
-                rusqlite::params![
-                    automation.id.to_string(),
-                    serde_json::to_string(&answering).unwrap()
-                ],
-            )
-            .unwrap();
-    }
     let session = |agent| {
         registry(&host)
             .unwrap()
@@ -6554,14 +6534,45 @@ fn a_prompt_answering_automations_sessions_list_only_when_everything_is_asked_fo
         .unwrap() else {
             panic!("sessions reply");
         };
-        listing
+        let listed = listing
             .context
             .sessions
             .sessions
             .iter()
             .map(|member| member.session.id)
-            .collect::<Vec<_>>()
+            .collect::<Vec<_>>();
+        assert!(
+            listing
+                .placement
+                .keys()
+                .all(|session| listed.contains(session))
+        );
+        listed
     };
+    assert!(
+        listed(Scope::Project(project.clone())).contains(&answering),
+        "a scheduled automation's session lists in its project"
+    );
+    // Only Codex may answer prompts, so the fixture's run becomes a prompt
+    // answerer's in its stored definition rather than through validation.
+    {
+        let registry = registry(&host).unwrap();
+        let registry = registry.lock().unwrap();
+        let mut answering = registry.automation(automation.id).unwrap();
+        answering.definition.when = crate::automations::When::PermissionPrompt {
+            scope: crate::automations::PromptScope::Project,
+        };
+        registry
+            .fixture_connection()
+            .execute(
+                "UPDATE automations SET record=?2 WHERE id=?1",
+                rusqlite::params![
+                    automation.id.to_string(),
+                    serde_json::to_string(&answering).unwrap()
+                ],
+            )
+            .unwrap();
+    }
     for scope in [
         Scope::Containing(project.clone()),
         Scope::Project(project.clone()),
