@@ -145,13 +145,37 @@ struct SuffixKey {
     closing_activity: Option<(Icon, String, u64)>,
 }
 
+/// Tracks the allocation identity of an `Arc<T>` without keeping its payload
+/// alive after replacement. Holding a `Weak<T>` prevents the `ArcInner` slot
+/// from being freed and reused at the same address while `self` lives, so
+/// [`Self::matches`] is immune to ABA reuse with zero atomic RMWs on hit.
+struct WeakArcIdentity<T>(Option<Weak<T>>);
+
+impl<T> Default for WeakArcIdentity<T> {
+    fn default() -> Self {
+        Self(None)
+    }
+}
+
+impl<T> WeakArcIdentity<T> {
+    fn matches(&self, current: &Arc<T>) -> bool {
+        self.0.as_ref().is_some_and(|weak| {
+            weak.strong_count() > 0 && std::ptr::eq(weak.as_ptr(), Arc::as_ptr(current))
+        })
+    }
+
+    fn record(&mut self, current: &Arc<T>) {
+        if !self.matches(current) {
+            self.0 = Some(Arc::downgrade(current));
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Eq)]
 struct TranscriptKey {
     global: GlobalKey,
     prefix: PrefixKey,
     suffix: SuffixKey,
-    snapshot_ptr: usize,
-    prose_layout_ptr: usize,
     turns_stamp: revised::Stamp,
     cache_stamp: revised::Stamp,
     presentation_revision: u64,
@@ -169,7 +193,6 @@ struct TranscriptKey {
     figures_version: u64,
     page_previews_version: u64,
     edit_previews_version: u64,
-    agent_addresses_ptr: usize,
     closing_answer_hash: Option<u64>,
     closing_footer_hash: Option<u64>,
     live_tail: (bool, Option<u64>),
@@ -214,10 +237,10 @@ struct TurnMemoEntry {
 /// transcript.
 pub(in crate::app::chat_ui) struct TranscriptMemo {
     key: Option<TranscriptKey>,
-    snapshot_pin: Weak<Snapshot>,
-    prose_layout_pin: Weak<logical_prose::Layout>,
+    snapshot_id: WeakArcIdentity<Snapshot>,
+    prose_layout_id: WeakArcIdentity<logical_prose::Layout>,
     prose_layout_had_continuations: bool,
-    agent_addresses_pin: Weak<BTreeMap<String, String>>,
+    agent_addresses_id: WeakArcIdentity<BTreeMap<String, String>>,
     global: Option<GlobalKey>,
     turns: Vec<TurnMemoEntry>,
     item_to_turns: HashMap<usize, Vec<usize>>,
@@ -242,10 +265,10 @@ impl Default for TranscriptMemo {
     fn default() -> Self {
         Self {
             key: None,
-            snapshot_pin: Weak::new(),
-            prose_layout_pin: Weak::new(),
+            snapshot_id: WeakArcIdentity::default(),
+            prose_layout_id: WeakArcIdentity::default(),
             prose_layout_had_continuations: false,
-            agent_addresses_pin: Weak::new(),
+            agent_addresses_id: WeakArcIdentity::default(),
             global: None,
             turns: Vec::new(),
             item_to_turns: HashMap::new(),
@@ -1080,16 +1103,10 @@ impl Runtime {
             self.snapshot.items.len(),
         );
 
-        let snapshot_ptr = Arc::as_ptr(&self.snapshot) as usize;
-        let prose_layout_ptr = Arc::as_ptr(&self.prose_layout) as usize;
-        let agent_addresses_ptr = Arc::as_ptr(&self.agent_addresses) as usize;
-
         let key = TranscriptKey {
             global: global.clone(),
             prefix: prefix_key,
             suffix: suffix_key,
-            snapshot_ptr,
-            prose_layout_ptr,
             turns_stamp: self.turns.stamp(),
             cache_stamp: self.cache.stamp(),
             presentation_revision: self.presentation_revision,
@@ -1107,7 +1124,6 @@ impl Runtime {
             figures_version: self.figures.version(),
             page_previews_version: self.page_previews.version(),
             edit_previews_version: edit_card::previews_version(),
-            agent_addresses_ptr,
             closing_answer_hash,
             closing_footer_hash,
             live_tail,
@@ -1116,9 +1132,9 @@ impl Runtime {
 
         // O(1) steady-state fast path: nothing affecting the main transcript changed.
         if memo.key.as_ref() == Some(&key)
-            && memo.snapshot_pin.as_ptr() == Arc::as_ptr(&self.snapshot)
-            && memo.prose_layout_pin.as_ptr() == Arc::as_ptr(&self.prose_layout)
-            && memo.agent_addresses_pin.as_ptr() == Arc::as_ptr(&self.agent_addresses)
+            && memo.snapshot_id.matches(&self.snapshot)
+            && memo.prose_layout_id.matches(&self.prose_layout)
+            && memo.agent_addresses_id.matches(&self.agent_addresses)
         {
             #[cfg(test)]
             {
@@ -1134,15 +1150,12 @@ impl Runtime {
         let dirty = self.dirty_transcript_items.borrow_mut().take();
         let prev_key = memo.key.as_ref();
 
-        let snapshot_changed = prev_key.is_none_or(|prev| {
-            prev.snapshot_ptr != key.snapshot_ptr
-                || memo.snapshot_pin.as_ptr() != Arc::as_ptr(&self.snapshot)
-        });
+        let snapshot_changed = prev_key.is_none() || !memo.snapshot_id.matches(&self.snapshot);
         let cache_changed = prev_key.is_none_or(|prev| prev.cache_stamp != key.cache_stamp);
-        let prose_layout_changed = prev_key.is_none_or(|prev| {
-            prev.prose_layout_ptr != key.prose_layout_ptr
-                || memo.prose_layout_pin.as_ptr() != Arc::as_ptr(&self.prose_layout)
-        });
+        let prose_layout_changed =
+            prev_key.is_none() || !memo.prose_layout_id.matches(&self.prose_layout);
+        let agent_addresses_changed =
+            prev_key.is_none() || !memo.agent_addresses_id.matches(&self.agent_addresses);
         let has_continuations = !self.prose_layout.continuations.is_empty();
 
         // Any disclosure/cache/snapshot mutation not accounted for by a synced
@@ -1176,10 +1189,7 @@ impl Runtime {
         let prefix_changed = prev_key.is_none_or(|prev| prev.prefix != key.prefix);
         let suffix_changed = prev_key.is_none_or(|prev| prev.suffix != key.suffix);
 
-        let new_subagents_fp = if rebuild_all
-            || snapshot_changed
-            || prev_key.is_none_or(|prev| prev.agent_addresses_ptr != key.agent_addresses_ptr)
-        {
+        let new_subagents_fp = if rebuild_all || snapshot_changed || agent_addresses_changed {
             if self.snapshot.subagents.is_empty() {
                 hash_value(&(Arc::as_ptr(&self.agent_addresses) as usize))
             } else {
@@ -1423,10 +1433,10 @@ impl Runtime {
             // Nothing changed at all (e.g. metadata-only provider heartbeat).
             if dirty_turns.is_empty() && !turn_count_changed && !prefix_changed && !suffix_changed {
                 memo.key = Some(key);
-                memo.snapshot_pin = Arc::downgrade(&self.snapshot);
-                memo.prose_layout_pin = Arc::downgrade(&self.prose_layout);
+                memo.snapshot_id.record(&self.snapshot);
+                memo.prose_layout_id.record(&self.prose_layout);
                 memo.prose_layout_had_continuations = has_continuations;
-                memo.agent_addresses_pin = Arc::downgrade(&self.agent_addresses);
+                memo.agent_addresses_id.record(&self.agent_addresses);
                 memo.last_subagents_fp = new_subagents_fp;
                 return TranscriptBuild {
                     descriptors: Rc::clone(&memo.descriptors),
@@ -1684,10 +1694,10 @@ impl Runtime {
         memo.last_closing_answer = closing_answer.map(str::to_owned);
         memo.last_subagents_fp = new_subagents_fp;
         memo.global = Some(global);
-        memo.snapshot_pin = Arc::downgrade(&self.snapshot);
-        memo.prose_layout_pin = Arc::downgrade(&self.prose_layout);
+        memo.snapshot_id.record(&self.snapshot);
+        memo.prose_layout_id.record(&self.prose_layout);
         memo.prose_layout_had_continuations = has_continuations;
-        memo.agent_addresses_pin = Arc::downgrade(&self.agent_addresses);
+        memo.agent_addresses_id.record(&self.agent_addresses);
 
         memo.key = Some(key);
         self.mark_snapshot_synced();
