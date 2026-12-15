@@ -9035,7 +9035,10 @@ impl FoldedContents {
 struct ProjectIdentityDetails<'a> {
     contents: Option<&'a str>,
     scheduled: Option<&'a str>,
-    activity: Option<crate::agent::ActivityState>,
+    /// What the header's trailing indicator shows, which its name says in
+    /// the words the indicator's tooltip does, as a channel or pane row's
+    /// name says its own.
+    attention: AttentionSummary,
 }
 
 /// A project header's identity row: its icon and its name, across the whole
@@ -9065,13 +9068,10 @@ fn project_identity_row(
         name.push_str(", ");
         name.push_str(contents);
     }
-    match details.activity {
-        Some(state) if state.waits_on_user() => {
-            name.push_str(", agent ");
-            name.push_str(agent_wait_name(state));
-        }
-        Some(crate::agent::ActivityState::Working) => name.push_str(", agent working"),
-        _ => {}
+    let attention = details.attention.description();
+    if !attention.is_empty() {
+        name.push_str(", ");
+        name.push_str(&attention);
     }
     if let Some(scheduled) = details.scheduled {
         name.push_str(", ");
@@ -9866,15 +9866,6 @@ fn project_view<'a>(
         };
         FoldedContents::of(entity.channels.len(), others, noun)
     });
-    let activity = if project.state.worktree_display(project_id)
-        == crate::settings::SidebarWorktrees::Hidden
-        || project.state.filter == SidebarFilter::Attention
-        || (expanded && entity.kind == ProjectKind::Folder)
-    {
-        header_attention.activity()
-    } else {
-        None
-    };
     let project_identity = project_identity_row(
         entity,
         selection == Some(SidebarSelection::Project(project_id)),
@@ -9886,7 +9877,7 @@ fn project_view<'a>(
                 .as_ref()
                 .map(|contents| contents.described.as_str()),
             scheduled,
-            activity,
+            attention: header_attention,
         },
     );
 
@@ -9933,10 +9924,12 @@ fn project_view<'a>(
         .spacing(space::XS)
         .align_y(Alignment::Center)
         .width(Length::Fill);
+    // The badge and the indicator sit beside the header's control rather
+    // than in it, and its name already says both, so assistive technology
+    // hears them once, as part of the control they describe.
     if let Some(contents) = contents {
-        identity = identity.push(crate::ui_controls::count_badge(
-            contents.badge,
-            Default::default(),
+        identity = identity.push(crate::ui_controls::decorative(
+            crate::ui_controls::count_badge(contents.badge, Default::default()),
         ));
     }
     // The adjacent identity's tooltip shows the project path.
@@ -9952,7 +9945,7 @@ fn project_view<'a>(
             crate::interaction::tooltip(scheduled_status().element, scheduled_line(scheduled))
         })
     }) {
-        identity = identity.push(indicator);
+        identity = identity.push(crate::ui_controls::decorative(indicator));
     }
     let header = project_header_row(
         identity.into(),

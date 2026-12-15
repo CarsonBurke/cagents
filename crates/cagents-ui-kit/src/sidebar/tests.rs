@@ -2025,7 +2025,8 @@ fn worktree_display_rolls_up_strongest_attention_without_opening_group() {
     assert!(
         names
             .iter()
-            .any(|name| name.contains("Cagents") && name.contains("agent waiting for your input"))
+            .any(|name| name.starts_with("Open project Cagents")
+                && name.contains("1 waiting for your input"))
     );
 }
 
@@ -2468,12 +2469,20 @@ fn hidden_checkouts_leave_folders_and_unowned_news_alone() {
     let (mut model, mut state, [idle, unread, _]) = hidden_checkouts_scene();
 
     // The unread news shows once: on its pane's row, or on the header
-    // while a search leaves that row out. An unread badge carries its
-    // count as text; the working badge beside Build has none.
+    // while a search leaves that row out. A row's unread badge carries its
+    // count as text; the header's, beside its control, is said by the
+    // control's name instead. The working badge beside Build has none.
     let renderer = headless_renderer();
     let unread_badges = |state: &SidebarState| {
         let names = accessible_names(&renderer, project_list(&model, state, false, false));
-        let badges = names.iter().filter(|name| *name == "1").count();
+        let badges = names
+            .iter()
+            .filter(|name| {
+                *name == "1"
+                    || (name.starts_with("Open project ")
+                        && name.ends_with(", 1 unread conversation"))
+            })
+            .count();
         (badges, names)
     };
     let (badges, names) = unread_badges(&state);
@@ -9095,7 +9104,7 @@ fn attention_keeps_a_waiting_pane_visible_beside_a_working_pane() {
     let collapsed_name = format!("{}, 2 worktrees", model.projects[0].chrome.open_name);
     let names = accessible_names(&headless_renderer(), collapsed);
     assert!(
-        names.contains(&format!("{collapsed_name}, agent waiting for your input")),
+        names.contains(&format!("{collapsed_name}, 1 waiting for your input")),
         "the collapsed project button describes its waiting indicator: {names:?}"
     );
     // The working pane's own row, under In progress, draws a spinner;
@@ -9110,12 +9119,16 @@ fn attention_keeps_a_waiting_pane_visible_beside_a_working_pane() {
         !draws_work_spinner(&project_section(&model, &all, project, false)),
         "All and Attention share the waiting priority"
     );
+    // Its name says the same wait, which the header still marks there.
+    let names = accessible_names(
+        &headless_renderer(),
+        project_section(&model, &all, project, false),
+    );
     assert!(
-        accessible_names(
-            &headless_renderer(),
-            project_section(&model, &all, project, false)
-        )
-        .contains(&collapsed_name)
+        names.contains(&format!(
+            "{collapsed_name}, 1 waiting for your input, 1 working"
+        )),
+        "{names:?}"
     );
     state.apply(&SidebarAction::ToggleProject(project));
     for compact in [false, true] {
@@ -9472,7 +9485,7 @@ fn attention_rows_show_why_they_are_listed_never_the_work_spinner() {
     let names = accessible_names(&headless_renderer(), header);
     assert!(
         names.contains(&format!(
-            "{}, 1 channel, 2 worktrees",
+            "{}, 1 channel, 2 worktrees, 1 unread conversation",
             model.projects[0].chrome.open_name
         )),
         "{names:?}"
@@ -11694,9 +11707,9 @@ fn folder_root_panes_list_as_pane_rows_in_attention() {
         .apply(&SidebarAction::ToggleProject(folder.id));
     let (rows, _) = sidebar.attention_frame();
     assert!(
-        rows.iter()
-            .any(|(name, _)| name == &format!("{plain}, 1 channel, agent waiting for your input")),
-        "the collapsed header aggregates the child's outstanding wait"
+        rows.iter().any(|(name, _)| name
+            == &format!("{plain}, 1 channel, 1 waiting for your input, 1 unread conversation")),
+        "the collapsed header aggregates the child's outstanding wait: {rows:?}"
     );
     assert!(
         !rows
@@ -11859,12 +11872,17 @@ fn folder_root_attention_is_rendered_and_filtered_without_a_child_worktree() {
         .state
         .observe_agent_update(card, key.project_id, key.worktree_id);
     let (unread_rows, unread_image) = sidebar.attention_frame();
-    assert!(unread_rows.iter().any(|(name, _)| name == &plain));
+    // The header's name says the count it draws beside its control, which
+    // is not read again on its own.
     assert_eq!(
-        unread_rows.iter().filter(|(name, _)| name == "1").count(),
+        unread_rows
+            .iter()
+            .filter(|(name, _)| name == &format!("{plain}, 1 unread conversation"))
+            .count(),
         1,
-        "the rendered Folder root has exactly one unread count"
+        "the rendered Folder root has exactly one unread count: {unread_rows:?}"
     );
+    assert!(!unread_rows.iter().any(|(name, _)| name == "1"));
     assert_ne!(
         quiet_image, unread_image,
         "the actual expanded Folder frame must paint its unread indicator"
@@ -11875,7 +11893,7 @@ fn folder_root_attention_is_rendered_and_filtered_without_a_child_worktree() {
         key.worktree_id,
         Activity::new(Provider::Omp, ActivityState::Working),
     );
-    let working = format!("{plain}, agent working");
+    let working = format!("{plain}, 1 working, 1 unread conversation");
     let (rows, _) = sidebar.attention_frame();
     assert_eq!(rows.iter().filter(|(name, _)| name == &working).count(), 1);
     sidebar
@@ -12185,22 +12203,24 @@ fn folder_root_attention_does_not_duplicate_children_or_change_git_headers() {
     let (rows, _) = sidebar.attention_frame();
     assert!(
         rows.iter()
-            .any(|(name, _)| name == &format!("{plain}, agent working"))
+            .any(|(name, _)| name == &format!("{plain}, 1 working, 1 unread conversation"))
     );
     assert!(
         !rows
             .iter()
-            .any(|(name, _)| name == &format!("{plain}, agent waiting for your input")),
+            .any(|(name, _)| name.starts_with(&plain) && name.contains("waiting for your input")),
         "expanded root does not repeat the child's aggregate wait"
     );
     assert!(
         rows.iter()
             .any(|(name, _)| name.starts_with("Open channel Child work"))
     );
+    // The root's count is said by the header's name, the channel's is its
+    // row's own.
     assert_eq!(
         rows.iter().filter(|(name, _)| name == "1").count(),
-        2,
-        "expanded Folder root and channel each render only their own unread count"
+        1,
+        "expanded Folder root and channel each render only their own unread count: {rows:?}"
     );
     assert!(
         !rows.iter().any(|(name, _)| name == "2"),
@@ -12215,11 +12235,11 @@ fn folder_root_attention_does_not_duplicate_children_or_change_git_headers() {
     let (rows, _) = sidebar.attention_frame();
     assert!(
         rows.iter()
-            .any(|(name, _)| name == &format!("{plain}, agent working"))
+            .any(|(name, _)| name == &format!("{plain}, 1 working, 1 unread conversation"))
     );
     assert_eq!(
         rows.iter().filter(|(name, _)| name == "1").count(),
-        2,
+        1,
         "with checkouts hidden, the root and channel still render only their own unread count"
     );
     assert!(!rows.iter().any(|(name, _)| name == "2"));
@@ -12232,17 +12252,19 @@ fn folder_root_attention_does_not_duplicate_children_or_change_git_headers() {
         .apply(&SidebarAction::ToggleProject(folder.id));
     let (rows, _) = sidebar.attention_frame();
     assert!(
-        rows.iter()
-            .any(|(name, _)| name == &format!("{plain}, 1 channel, agent waiting for your input")),
-        "collapsed header retains the existing full-project aggregate"
+        rows.iter().any(|(name, _)| name
+            .starts_with(&format!("{plain}, 1 channel, 1 waiting for your input, "))
+            && name.ends_with(" unread conversations")),
+        "collapsed header retains the existing full-project aggregate: {rows:?}"
     );
     // The same header policy for Git is unchanged: expanded worktree rows
     // own the news, while a collapsed Attention header aggregates it.
     sidebar.model.projects[0].kind = ProjectKind::Git;
     let (rows, _) = sidebar.attention_frame();
     assert!(
-        rows.iter()
-            .any(|(name, _)| name == &format!("{plain}, 1 channel, agent waiting for your input"))
+        rows.iter().any(|(name, _)| name
+            .starts_with(&format!("{plain}, 1 channel, 1 waiting for your input, "))),
+        "{rows:?}"
     );
     sidebar
         .state
@@ -12252,7 +12274,7 @@ fn folder_root_attention_does_not_duplicate_children_or_change_git_headers() {
     assert!(
         !rows
             .iter()
-            .any(|(name, _)| name == &format!("{plain}, agent working"))
+            .any(|(name, _)| name.starts_with(&plain) && name.contains("working"))
     );
 }
 
