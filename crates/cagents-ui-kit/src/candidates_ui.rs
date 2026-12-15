@@ -39,7 +39,8 @@ use crate::{
     settings::PullRequestFilter,
     sidebar::SidebarProject,
     ui_controls::{
-        Close, Icon, badge, icon_button, owned, placeholder, popover, popover_item,
+        Close, Icon, badge, icon_button, owned, placeholder, pointer_moves_focus, popover,
+        popover_choice, popover_item,
         search_toggle::{Event as SearchEvent, Ids as SearchIds, SearchToggle},
     },
     work_ui::Layout,
@@ -1331,28 +1332,29 @@ pub fn pull_request_filter_picker<'a, Message: Clone + 'static>(
     let anchor = crate::interaction::tooltip(anchor, current.label());
     let choose = messages.choose;
     let content = (open && !modal_open).then(|| {
-        widget::column::with_children(
-            PullRequestFilter::ALL
-                .into_iter()
-                .map(|filter| {
-                    popover_item(
-                        match filter {
-                            PullRequestFilter::Any => Icon::Grid,
-                            PullRequestFilter::With => Icon::PullRequest,
-                            PullRequestFilter::Without => Icon::DraftPullRequest,
-                        }
-                        .handle(),
-                        filter.label(),
-                        note.unwrap_or_default(),
-                        choose(filter),
-                    )
-                    .selected(current == filter)
-                    .into()
-                })
-                .collect::<Vec<_>>(),
+        pointer_moves_focus(
+            widget::column::with_children(
+                PullRequestFilter::ALL
+                    .into_iter()
+                    .map(|filter| {
+                        popover_choice(
+                            match filter {
+                                PullRequestFilter::Any => Icon::Grid,
+                                PullRequestFilter::With => Icon::PullRequest,
+                                PullRequestFilter::Without => Icon::DraftPullRequest,
+                            }
+                            .handle(),
+                            filter.label(),
+                            note.unwrap_or_default(),
+                            current == filter,
+                            choose(filter),
+                        )
+                        .into()
+                    })
+                    .collect::<Vec<_>>(),
+            )
+            .width(MENU_WIDTH),
         )
-        .width(MENU_WIDTH)
-        .into()
     });
     popover(
         anchor,
@@ -1748,36 +1750,40 @@ impl<'a> View<'a> {
         let state = self.state;
         let eligible = state.steward_targets().len();
         let selected = state.selection.len();
-        let picker = self.picker(
-            STEWARD_CONTROL_ID,
-            "Steward".to_owned(),
-            "Queue the selection for your steward automation",
-            Some(Icon::CheckRunning),
-            move || {
-                let scope = if eligible == selected {
-                    String::new()
-                } else {
-                    format!(" {eligible} of the {selected} selected are open and not queued.")
-                };
+        let rows = move || {
+            let scope = if eligible == selected {
+                String::new()
+            } else {
+                format!(" {eligible} of the {selected} selected are open and not queued.")
+            };
+            let soft = format!("Your steward automation keeps it moving, without merging.{scope}");
+            let merge = format!("Your steward automation takes it through to merge.{scope}");
+            pointer_moves_focus(
                 widget::column::with_children(vec![
                     popover_item(
                         Icon::CheckRunning.handle(),
                         "Steward",
-                        format!("Your steward automation keeps it moving, without merging.{scope}"),
+                        soft,
                         Action::Steward(StewardMode::Soft),
                     )
                     .into(),
                     popover_item(
                         Icon::MergedPullRequest.handle(),
                         "Steward to merge",
-                        format!("Your steward automation takes it through to merge.{scope}"),
+                        merge,
                         Action::Steward(StewardMode::Merge),
                     )
                     .into(),
                 ])
-                .width(MENU_WIDTH)
-                .into()
-            },
+                .width(MENU_WIDTH),
+            )
+        };
+        let picker = self.picker(
+            STEWARD_CONTROL_ID,
+            "Steward".to_owned(),
+            "Queue the selection for your steward automation",
+            Some(Icon::CheckRunning),
+            rows,
             Action::StewardMenu,
             eligible > 0,
         );
@@ -1807,30 +1813,32 @@ impl<'a> View<'a> {
             move || {
                 let mut items = vec![owned(
                     None::<PathBuf>,
-                    popover_item(
+                    popover_choice(
                         Icon::Grid.handle(),
                         "All projects",
                         candidates(state.candidates.len()),
+                        state.project.is_none(),
                         Action::Project(None),
-                    )
-                    .selected(state.project.is_none()),
+                    ),
                 )];
                 items.extend(projects.into_iter().map(|(project, name, count)| {
                     let selected = state.project.as_ref() == Some(&project);
                     owned(
                         Some(project.clone()),
-                        popover_item(
+                        popover_choice(
                             Icon::Folder.handle(),
                             name,
                             candidates(count),
+                            selected,
                             Action::Project(Some(project)),
-                        )
-                        .selected(selected),
+                        ),
                     )
                 }));
-                widget::scrollable(widget::column::with_children(items).width(MENU_WIDTH))
-                    .height(Length::Shrink)
-                    .into()
+                widget::scrollable(pointer_moves_focus(
+                    widget::column::with_children(items).width(MENU_WIDTH),
+                ))
+                .height(Length::Shrink)
+                .into()
             },
             Action::ProjectMenu,
             enabled,
@@ -1860,27 +1868,28 @@ impl<'a> View<'a> {
             "Sort candidates",
             None,
             move || {
-                widget::column::with_children(
-                    Sort::ALL
-                        .into_iter()
-                        .map(|sort| {
-                            popover_item(
-                                Icon::Filter.handle(),
-                                sort.label(),
-                                match sort {
-                                    Sort::Newest => "Filed most recently first",
-                                    Sort::Oldest => "Filed longest ago first",
-                                    Sort::Updated => "Changed most recently first",
-                                },
-                                Action::Sort(sort),
-                            )
-                            .selected(state.sort == sort)
-                            .into()
-                        })
-                        .collect::<Vec<_>>(),
+                pointer_moves_focus(
+                    widget::column::with_children(
+                        Sort::ALL
+                            .into_iter()
+                            .map(|sort| {
+                                popover_choice(
+                                    Icon::Filter.handle(),
+                                    sort.label(),
+                                    match sort {
+                                        Sort::Newest => "Filed most recently first",
+                                        Sort::Oldest => "Filed longest ago first",
+                                        Sort::Updated => "Changed most recently first",
+                                    },
+                                    state.sort == sort,
+                                    Action::Sort(sort),
+                                )
+                                .into()
+                            })
+                            .collect::<Vec<_>>(),
+                    )
+                    .width(MENU_WIDTH),
                 )
-                .width(MENU_WIDTH)
-                .into()
             },
             Action::SortMenu,
             true,

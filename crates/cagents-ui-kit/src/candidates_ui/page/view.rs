@@ -24,7 +24,10 @@ use crate::{
     design::{self, Tone, space},
     diff_view::{DiffPalette, DiffRowKind, RenderedDiff, styled_line_spans},
     repository::ChangeKind,
-    ui_controls::{Close, Icon, badge, icon_button, owned, placeholder, popover, popover_item},
+    ui_controls::{
+        Close, Icon, badge, icon_button, owned, placeholder, pointer_moves_focus, popover,
+        popover_choice, popover_item,
+    },
 };
 
 /// What the page needs of the window to draw.
@@ -354,9 +357,7 @@ impl Page {
                     .into(),
                 );
             }
-            widget::column::with_children(items)
-                .width(DESTINATION_WIDTH)
-                .into()
+            pointer_moves_focus(widget::column::with_children(items).width(DESTINATION_WIDTH))
         });
         popover(
             anchor,
@@ -1004,13 +1005,13 @@ impl Page {
                 Some(_) if candidate.session_ended => Some("Its session has ended"),
                 Some(_) => None,
             };
-            let author = popover_item(
+            let author = popover_choice(
                 Icon::Chat.handle(),
                 self.destination_label(candidate, Destination::Author),
                 author_reason.unwrap_or("The agent that filed it, in its own conversation"),
+                destination == Destination::Author,
                 Action::Destination(Destination::Author),
-            )
-            .selected(destination == Destination::Author);
+            );
             items.push(if author_reason.is_some() {
                 author.on_press_maybe(None).into()
             } else {
@@ -1018,30 +1019,28 @@ impl Page {
             });
             items.push(design::horizontal_rule());
             items.push(
-                popover_item(
+                popover_choice(
                     Icon::Plus.handle(),
                     "A new session",
                     "In its worktree and channel, on a provider chosen for you",
+                    destination == Destination::New(None),
                     Action::Destination(Destination::New(None)),
                 )
-                .selected(destination == Destination::New(None))
                 .into(),
             );
             for provider in Provider::ALL {
                 items.push(owned(
                     provider as u8 as u64,
-                    popover_item(
+                    popover_choice(
                         crate::ui_controls::provider_icon(provider),
                         format!("A new {} session", provider.label()),
                         "In its worktree and channel",
+                        destination == Destination::New(Some(provider)),
                         Action::Destination(Destination::New(Some(provider))),
-                    )
-                    .selected(destination == Destination::New(Some(provider))),
+                    ),
                 ));
             }
-            widget::column::with_children(items)
-                .width(DESTINATION_WIDTH)
-                .into()
+            pointer_moves_focus(widget::column::with_children(items).width(DESTINATION_WIDTH))
         });
         (anchor.into(), content)
     }
