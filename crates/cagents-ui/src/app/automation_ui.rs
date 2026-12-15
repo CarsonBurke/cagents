@@ -195,7 +195,11 @@ impl Cagents {
         } else {
             None
         };
-        match self.automation_ui.update(action) {
+        let effect = self.automation_ui.update(action);
+        if let Some(automation) = self.automation_ui.take_opened() {
+            self.acknowledge_automation_pauses(automation);
+        }
+        match effect {
             None if self.automation_ui.question().is_some()
                 && self.automation_ui.question() != was_asking =>
             {

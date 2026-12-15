@@ -205,3 +205,45 @@ fn automations_counts_unread_automation_notices() {
     snapshot(&mut app, Vec::new());
     assert_eq!(app.sidebar_state.automation_attention(), 0);
 }
+
+/// Opening a paused automation in the Automations list is the user seeing
+/// its pause: every notice of it stops counting at once, and stays
+/// acknowledged while the daemon's snapshot catches up. Others still count.
+#[test]
+fn opening_a_paused_automation_acknowledges_its_pauses() {
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    drop(app.update_notifications(Action::HostBound(proof("automation-opened"))));
+    let mut again = notice(0);
+    again.id = uuid::Uuid::from_u128(100);
+    again.event.target = Target::Automation {
+        id: automation(0),
+        sequence: 43,
+    };
+    let notices = vec![notice(0), again.clone(), notice(1)];
+    let snapshot = |app: &mut Cagents, notices: Vec<crate::notifications::Notice>| {
+        drop(app.update_notifications(Action::Snapshot(Snapshot {
+            notices,
+            diagnostic: None,
+        })));
+    };
+    snapshot(&mut app, notices.clone());
+    assert_eq!(app.sidebar_state.automation_attention(), 2);
+
+    drop(app.update_automation_ui(crate::automation_ui::Action::Select(automation(0))));
+    for id in [notice(0).id, again.id] {
+        assert!(app.notification_ui.acknowledged_for_test(id));
+    }
+    no_ack(&app, notice(1).id);
+    assert_eq!(app.sidebar_state.automation_attention(), 1);
+    assert_eq!(
+        app.notification_ui.pending.lock().unwrap().acknowledged,
+        BTreeSet::from([notice(0).id, again.id]),
+    );
+    // The daemon's next snapshot may still predate the acknowledgement.
+    snapshot(&mut app, notices);
+    assert_eq!(app.sidebar_state.automation_attention(), 1);
+
+    // Opening one with nothing unseen acknowledges nothing else.
+    drop(app.update_automation_ui(crate::automation_ui::Action::Select(automation(2))));
+    no_ack(&app, notice(1).id);
+}

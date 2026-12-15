@@ -859,6 +859,10 @@ pub fn section_tabs<A: Clone>(
         .collect()
 }
 
+/// A list row's status for a pause the system made that nobody has looked
+/// at, in the words the Automations control counts it in.
+const UNSEEN_PAUSE: &str = "Paused until you act";
+
 struct LifecycleNotice {
     id: Uuid,
     sequence: u64,
@@ -920,6 +924,13 @@ pub struct State {
     turned_off: BTreeSet<Provider>,
     /// The commands agents asked to save, counted on the Commands tab.
     command_requests: usize,
+    /// The automations the system paused that the user hasn't looked at
+    /// since, which Automations counts. Their rows carry the unread mark
+    /// until one is opened.
+    unseen_pauses: BTreeSet<Uuid>,
+    /// The automation the user last opened from the list, until the
+    /// application takes it; see [`State::take_opened`].
+    opened: Option<Uuid>,
 }
 
 impl State {
@@ -1464,6 +1475,20 @@ impl State {
         self.command_requests = count;
     }
 
+    /// The automations the system paused until the user acts, whose pause
+    /// nobody has looked at yet: each is marked in the list until it is
+    /// opened.
+    pub fn set_unseen_pauses(&mut self, automations: BTreeSet<Uuid>) {
+        self.unseen_pauses = automations;
+    }
+
+    /// The automation the user opened since the last call, if any: one they
+    /// selected, not one a poll read again, and not a selection held back
+    /// while they decide about an unsaved draft.
+    pub fn take_opened(&mut self) -> Option<Uuid> {
+        self.opened.take()
+    }
+
     pub fn update(&mut self, action: Action) -> Option<Effect> {
         // The application answers it before this view sees it.
         if matches!(action, Action::ShowCommands) {
@@ -1979,6 +2004,7 @@ impl State {
                 self.history_status = HistoryStatus::Unrequested;
                 self.history_next = None;
                 self.run = None;
+                self.opened = Some(id);
                 return self.request(Pending::Show, Request::Show { id });
             }
             Action::Edit => {
@@ -2689,16 +2715,30 @@ impl State {
                             .selected
                             .as_ref()
                             .is_some_and(|selected| selected.id == row.id);
+                        // A pause the system made and nobody has looked at
+                        // is what Automations counts: it says so, with the
+                        // unread mark, until the row is opened.
+                        let unseen_pause = !row.enabled && self.unseen_pauses.contains(&row.id);
+                        let status: Element<'_, Action> = if unseen_pause {
+                            widget::row::with_children(vec![
+                                crate::sidebar::attention_mark(
+                                    crate::sidebar::AttentionState::Unread,
+                                    crate::design::ROW_ICON_SIZE,
+                                ),
+                                crate::design::caption(UNSEEN_PAUSE).into(),
+                            ])
+                            .spacing(space::XXS)
+                            .align_y(cosmic::iced::Alignment::Center)
+                            .into()
+                        } else {
+                            crate::design::caption(if row.enabled { "Enabled" } else { "Paused" })
+                                .into()
+                        };
                         let mut row_content = widget::column::with_children(vec![
                             widget::button::custom(
                                 widget::column::with_children(vec![
                                     crate::design::heading(&row.name).into(),
-                                    crate::design::caption(if row.enabled {
-                                        "Enabled"
-                                    } else {
-                                        "Paused"
-                                    })
-                                    .into(),
+                                    status,
                                     crate::design::caption(crate::ui_controls::display_path(
                                         &row.directory,
                                     ))
@@ -2712,7 +2752,15 @@ impl State {
                                 ])
                                 .spacing(space::XS),
                             )
-                            .name(format!("Select automation {}", row.name))
+                            .name(if unseen_pause {
+                                format!(
+                                    "Select automation {}, {}",
+                                    row.name,
+                                    UNSEEN_PAUSE.to_lowercase()
+                                )
+                            } else {
+                                format!("Select automation {}", row.name)
+                            })
                             .class(crate::sidebar::sidebar_button_style(selected))
                             .selected(selected)
                             .padding(space::S)
@@ -4799,6 +4847,77 @@ mod tests {
         assert!(state.draft_dirty());
         assert_eq!(state.draft.as_ref().unwrap().name, "Unsaved revision of A");
         assert_unsaved_form(&state);
+    }
+
+    /// A pause the system made that nobody has looked at is marked on its
+    /// row, in its name too, and opening that automation is reported once.
+    #[test]
+    fn an_unseen_pause_is_marked_until_its_automation_is_opened() {
+        use cosmic::iced::advanced::{Layout, layout, mouse, widget::Tree};
+        let names = |state: &State| {
+            let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+            let mut element = state.view();
+            let mut tree = Tree::new(element.as_widget());
+            let node = element.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(
+                    cosmic::iced::Size::ZERO,
+                    cosmic::iced::Size::new(900.0, 700.0),
+                ),
+            );
+            let nodes = element.as_widget().a11y_nodes(
+                Layout::new(&node),
+                &tree,
+                mouse::Cursor::Unavailable,
+            );
+            nodes
+                .root()
+                .iter()
+                .chain(nodes.children())
+                .filter_map(|node| node.node().label().map(str::to_owned))
+                .collect::<Vec<_>>()
+        };
+        let paused = automation();
+        let mut enabled = automation();
+        enabled.enabled = true;
+        enabled.definition.name = "Weekly audit".into();
+        let mut state = State {
+            rows: vec![paused.summary(None), enabled.summary(None)],
+            list_status: ListStatus::Loaded,
+            ..Default::default()
+        };
+        let quiet = names(&state);
+        assert!(
+            quiet.contains(&"Select automation Daily review".to_owned()),
+            "{quiet:?}"
+        );
+
+        // An enabled automation the system has since resumed isn't marked.
+        state.set_unseen_pauses(BTreeSet::from([paused.id, enabled.id]));
+        let marked = names(&state);
+        assert!(
+            marked.contains(&"Select automation Daily review, paused until you act".to_owned()),
+            "{marked:?}"
+        );
+        assert!(
+            marked.contains(&"Select automation Weekly audit".to_owned()),
+            "{marked:?}"
+        );
+        assert!(
+            Outline::of(&state, 900.0, 700.0)
+                .texts
+                .iter()
+                .any(|(text, _)| text == UNSEEN_PAUSE)
+        );
+
+        assert_eq!(state.take_opened(), None);
+        assert!(matches!(
+            state.update(Action::Select(paused.id)),
+            Some(Effect::Request { request: Request::Show { id }, .. }) if id == paused.id
+        ));
+        assert_eq!(state.take_opened(), Some(paused.id));
+        assert_eq!(state.take_opened(), None, "taken once");
     }
 
     #[test]
