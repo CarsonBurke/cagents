@@ -899,23 +899,51 @@ fn dismissing_asks_once_then_deletes_the_worktrees_of_those_dismissed() {
     ));
 }
 
-/// #7925: in a pane beside a chat, the toolbar's controls wrap beneath the
-/// title rather than run past the pane's edge.
+/// #7925, #7962: in a pane beside a chat, the header's controls wrap
+/// beneath the title, and the pickers beneath the Open and Closed tabs,
+/// rather than run past the pane's edge or take the tabs' room.
 #[test]
-fn every_toolbar_control_stays_whole_inside_a_narrow_pane() {
-    let state = listed(vec![candidate(1, "Fix the login redirect", 1)]);
+fn every_header_control_stays_whole_inside_a_narrow_pane() {
+    let mut state = listed(vec![
+        candidate(1, "Fix the login redirect", 1),
+        candidate(2, "Cache the board", 2),
+    ]);
     let shortcuts = crate::settings::KeyboardShortcuts::default();
-    let view = View {
-        state: &state,
-        modal_open: false,
-        shortcuts: &shortcuts,
+    let whole = |state: &State| {
+        let view = View {
+            state,
+            modal_open: false,
+            shortcuts: &shortcuts,
+        };
+        crate::ui_controls::accessibility_probe::assert_controls_whole(
+            || view.header(),
+            1200.0,
+            &[900.0, 360.0, 285.0],
+        )
     };
-    let names = crate::ui_controls::accessibility_probe::assert_controls_whole(
-        || view.toolbar(),
-        1200.0,
-        &[900.0, 360.0, 285.0],
-    );
-    for expected in ["Board", "Worktrees", "Candidates", "Read candidates again"] {
-        assert!(names.iter().any(|name| name == expected), "{names:?}");
+    let names = whole(&state);
+    for expected in [
+        "Board",
+        "Worktrees",
+        "Candidates",
+        "Read candidates again",
+        "Candidates waiting for review",
+        "Candidates that became pull requests",
+        "Filter by pull request",
+        "Sort candidates",
+    ] {
+        assert!(
+            names.iter().any(|name| name.starts_with(expected)),
+            "{expected}: {names:?}"
+        );
+    }
+    // With a candidate selected, what can be done to it stays whole too.
+    state.update(Action::Check(id(1)));
+    let names = whole(&state);
+    for expected in ["Select all", "Dismiss…", "Clear selection"] {
+        assert!(
+            names.iter().any(|name| name.starts_with(expected)),
+            "{expected}: {names:?}"
+        );
     }
 }

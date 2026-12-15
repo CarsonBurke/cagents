@@ -41,8 +41,12 @@ pub struct ViewTab<'a, Message> {
 /// hovered. Nothing else belongs in the row; a view's own options live in the
 /// pane's header, beside the identity they act on.
 ///
-/// `compact` tightens each tab's inset for a narrow pane. The row clips
-/// rather than spilling past the pane if its words still do not fit.
+/// `compact` tightens each tab's inset for a narrow pane. Tabs that still do
+/// not fit wrap onto a line beneath, each whole, and the row is only as wide
+/// as its tabs, so the controls after it in a [`pane_toolbar`] can share
+/// its line. Only a tab wider than the pane by itself is clipped.
+///
+/// [`pane_toolbar`]: crate::ui_controls::pane_toolbar
 pub fn view_tabs<'a, Message: Clone + 'a>(
     tabs: Vec<ViewTab<'a, Message>>,
     compact: bool,
@@ -70,13 +74,13 @@ fn tab_row<'a, Message: Clone + 'a>(
     // A tab's count comes, grows and goes with what its view holds; while
     // the pointer is on the row, the tabs keep their widths so none slides
     // under it.
-    let row = crate::interaction::hover_hold::held_row(
+    let row = crate::interaction::hover_hold::held_wrapping_row(
         tabs.into_iter()
             .map(|tab| tab_button(tab, compact, returns))
             .collect(),
         space::XS,
     );
-    widget::container(row).width(Length::Fill).clip(true).into()
+    widget::container(row).clip(true).into()
 }
 
 /// One tab of a [`quiet_tab`] strip.
@@ -444,6 +448,48 @@ fn tab_style(selected: bool, radius: f32) -> cosmic::theme::Button {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #7962: a pane's view tabs that don't fit its width wrap beneath one
+    /// another, each whole, as a candidate's Conversation, Commits and Files
+    /// changed do in a pane beside a chat, rather than clip the last.
+    #[test]
+    fn view_tabs_wrap_whole_in_a_narrow_pane() {
+        let tabs = || {
+            view_tabs::<()>(
+                [
+                    ("Conversation", "What happened", Some("12")),
+                    ("Commits", "The commits its base does not have", Some("3")),
+                    ("Files changed", "What it changes", Some("27")),
+                ]
+                .into_iter()
+                .enumerate()
+                .map(|(index, (label, description, count))| ViewTab {
+                    label: label.into(),
+                    description: description.into(),
+                    count: count
+                        .map(|count| (count.into(), crate::ui_controls::CountTone::Neutral)),
+                    selected: index == 0,
+                    id: None,
+                    on_press: (index != 0).then_some(()),
+                })
+                .collect(),
+                true,
+            )
+        };
+        let names = crate::ui_controls::accessibility_probe::assert_controls_whole(
+            tabs,
+            1200.0,
+            &[360.0, 285.0, 160.0],
+        );
+        assert_eq!(names.len(), 3, "{names:?}");
+        let wide = crate::ui_controls::accessibility_probe::control_bounds(tabs(), 1200.0);
+        let narrow = crate::ui_controls::accessibility_probe::control_bounds(tabs(), 160.0);
+        assert!(
+            wide.iter().all(|(_, bounds)| bounds.y == wide[0].1.y),
+            "one line when they fit: {wide:?}"
+        );
+        assert!(narrow[2].1.y > narrow[0].1.y, "{narrow:?}");
+    }
 
     #[test]
     fn only_the_selected_tab_draws_the_selected_fill() {

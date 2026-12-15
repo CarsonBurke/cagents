@@ -1124,21 +1124,21 @@ impl State {
                 .on_press_maybe(new)
                 .into()
         };
-        let mut row = widget::row::with_capacity(3)
-            .spacing(space::S)
-            .align_y(Alignment::Center)
-            .height(Length::Fixed(crate::design::PRIMARY_CONTROL_SIZE))
-            .push(crate::ui_controls::nested_view_tabs(
-                self.view_tabs(),
-                compact,
-            ));
+        // Tabs that need the room keep it: the controls move beneath.
+        let mut toolbar = crate::ui_controls::pane_toolbar(crate::ui_controls::nested_view_tabs(
+            self.view_tabs(),
+            compact,
+        ))
+        .spacing(space::S)
+        .line_spacing(space::XS)
+        .line_height(crate::design::PRIMARY_CONTROL_SIZE);
         if busy {
-            row = row.push(crate::ui_controls::activity_spinner(
+            toolbar = toolbar.push(crate::ui_controls::activity_spinner(
                 14.0,
                 crate::design::muted_color,
             ));
         }
-        widget::container(row.push(button))
+        widget::container(toolbar.push(button))
             .padding([space::S, space::L])
             .width(Length::Fill)
             .into()

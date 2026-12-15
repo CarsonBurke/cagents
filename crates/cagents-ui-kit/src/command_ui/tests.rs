@@ -364,3 +364,26 @@ fn the_commands_view_heads_the_pane_with_the_automation_views_tabs() {
     );
     assert_eq!(tabs[2].description, "Saved commands");
 }
+
+/// #7962: in a pane beside a chat, the view tabs keep their room, and New
+/// command moves beneath them rather than run past the pane's edge.
+#[test]
+fn every_header_control_stays_whole_inside_a_narrow_pane() {
+    let state = State::default();
+    let names = crate::ui_controls::accessibility_probe::assert_controls_whole_at(
+        |width| state.header(width),
+        1200.0,
+        &[900.0, 360.0, 285.0, 220.0],
+    );
+    for expected in [
+        "Automations and their schedules",
+        "Runs of every automation",
+        "Saved commands",
+        "New command",
+    ] {
+        assert!(
+            names.iter().any(|name| name.starts_with(expected)),
+            "{expected}: {names:?}"
+        );
+    }
+}

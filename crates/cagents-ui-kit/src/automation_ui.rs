@@ -2456,12 +2456,6 @@ impl State {
             .filter(|_| busy)
             .map(|(_, pending)| progress_label(pending));
         let Some(trail) = trail else {
-            row = row
-                .push(crate::ui_controls::nested_view_tabs(
-                    self.view_tabs(busy),
-                    compact,
-                ))
-                .push(self.refresh_control(progress));
             let new = (!busy).then_some(Action::New);
             // A narrow pane keeps one row by naming the command in its
             // tooltip instead of its label.
@@ -2474,7 +2468,17 @@ impl State {
                     .on_press_maybe(new)
                     .into()
             };
-            return widget::container(row.push(button))
+            // Tabs that need the room keep it: the controls move beneath.
+            let toolbar = crate::ui_controls::pane_toolbar(crate::ui_controls::nested_view_tabs(
+                self.view_tabs(busy),
+                compact,
+            ))
+            .push(self.refresh_control(progress))
+            .push(button)
+            .spacing(space::S)
+            .line_spacing(space::XS)
+            .line_height(crate::design::PRIMARY_CONTROL_SIZE);
+            return widget::container(toolbar)
                 .padding([space::S, space::L])
                 .width(Length::Fill)
                 .into();
@@ -4984,6 +4988,31 @@ mod tests {
         );
         assert!(empty.field.is_none());
         assert!(empty.text("Automations").y < empty.text("No automations yet").y);
+    }
+
+    /// #7962: in a pane beside a chat, the view tabs keep their room, and
+    /// Refresh and New automation move beneath them rather than run past
+    /// the pane's edge.
+    #[test]
+    fn every_header_control_stays_whole_inside_a_narrow_pane() {
+        let state = State::default();
+        let names = crate::ui_controls::accessibility_probe::assert_controls_whole_at(
+            |width| state.header(false, width),
+            1200.0,
+            &[900.0, 360.0, 285.0, 220.0],
+        );
+        for expected in [
+            "Automations and their schedules",
+            "Runs of every automation",
+            "Saved commands",
+            "Refresh automations",
+            "New automation",
+        ] {
+            assert!(
+                names.iter().any(|name| name.starts_with(expected)),
+                "{expected}: {names:?}"
+            );
+        }
     }
 
     #[test]

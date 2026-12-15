@@ -1570,19 +1570,21 @@ impl<'a> View<'a> {
             true,
         );
         // While anything is selected, what can be done to it takes the
-        // filters' place, as a forge's list does.
+        // filters' place, as a forge's list does. In a pane beside a chat,
+        // the pickers move beneath the tabs rather than take their room.
         let options = if state.selection.is_empty() {
-            widget::row::with_children(vec![
-                self.select_all_box(),
-                widget::container(tabs).width(Length::Fill).into(),
-                self.pull_request_picker(),
-                self.sort_picker(),
-            ])
+            crate::ui_controls::pane_toolbar(
+                widget::row::with_children(vec![self.select_all_box(), tabs])
+                    .spacing(space::S)
+                    .align_y(Alignment::Center),
+            )
+            .push(self.pull_request_picker())
+            .push(self.sort_picker())
         } else {
             self.selection_bar()
         }
         .spacing(space::S)
-        .align_y(Alignment::Center);
+        .line_spacing(space::XS);
         let mut header =
             widget::column::with_children(vec![toolbar, options.into()]).spacing(space::XS);
         if let Some(error) = &state.error {
@@ -1691,17 +1693,19 @@ impl<'a> View<'a> {
 
     /// What can be done to the selection: how many are selected, stewarding
     /// and dismissing them, and clearing it.
-    fn selection_bar(&self) -> widget::Row<'a, Action, cosmic::Theme> {
+    /// What can be done to the selection: what is selected at the start,
+    /// the commands at the end, beneath it in a narrow pane.
+    fn selection_bar(&self) -> crate::ui_controls::PaneToolbar<'a, Action> {
         let state = self.state;
         let count = state.selection.len();
-        let mut parts = vec![
+        let mut selected = vec![
             self.select_all_box(),
             design::body(format!("{count} selected"))
                 .wrapping(iced::widget::text::Wrapping::None)
                 .into(),
         ];
         if !state.selection.covers(&state.row_ids) {
-            parts.push(
+            selected.push(
                 widget::button::custom(
                     design::caption(format!("Select all {}", state.row_ids.len()))
                         .class(cosmic::theme::Text::Custom(design::accent_text))
@@ -1713,24 +1717,29 @@ impl<'a> View<'a> {
                 .into(),
             );
         }
-        parts.push(iced::widget::Space::new().width(Length::Fill).into());
+        let mut toolbar = crate::ui_controls::pane_toolbar(
+            widget::row::with_children(selected)
+                .spacing(space::S)
+                .align_y(Alignment::Center),
+        );
         match state.bulk {
-            Some(bulk) => parts.push(
-                widget::row::with_children(vec![
-                    crate::ui_controls::activity_spinner(14.0, design::muted_color),
-                    design::caption(match bulk {
-                        Bulk::Steward(_) => "Queuing…",
-                        Bulk::Dismiss { .. } => "Dismissing…",
-                    })
-                    .class(cosmic::theme::Text::Custom(design::muted_text))
-                    .into(),
-                ])
-                .spacing(space::XS)
-                .align_y(Alignment::Center)
-                .into(),
-            ),
+            Some(bulk) => {
+                toolbar = toolbar.push(
+                    widget::row::with_children(vec![
+                        crate::ui_controls::activity_spinner(14.0, design::muted_color),
+                        design::caption(match bulk {
+                            Bulk::Steward(_) => "Queuing…",
+                            Bulk::Dismiss { .. } => "Dismissing…",
+                        })
+                        .class(cosmic::theme::Text::Custom(design::muted_text))
+                        .into(),
+                    ])
+                    .spacing(space::XS)
+                    .align_y(Alignment::Center),
+                )
+            }
             None => {
-                parts.push(self.steward_picker());
+                toolbar = toolbar.push(self.steward_picker());
                 let dismissable = state.dismiss_targets().len();
                 let dismiss = crate::ui_controls::button::secondary("Dismiss…")
                     .icon(Icon::ClosedPullRequest.handle())
@@ -1739,20 +1748,18 @@ impl<'a> View<'a> {
                             .then_some(Action::DismissSelected)
                             .and_then(|action| self.gated(action)),
                     );
-                parts.push(if dismissable == 0 {
+                toolbar = toolbar.push(if dismissable == 0 {
                     crate::interaction::tooltip(dismiss, "Only open candidates can be dismissed")
                 } else {
                     dismiss.into()
                 });
             }
         }
-        parts.push(
+        toolbar.push(
             icon_button(Icon::Close, "Clear selection")
                 .chord(Some("Escape"))
-                .on_press_maybe(self.gated(Action::ClearSelection))
-                .into(),
-        );
-        widget::row::with_children(parts)
+                .on_press_maybe(self.gated(Action::ClearSelection)),
+        )
     }
 
     fn steward_picker(&self) -> Element<'a, Action> {
