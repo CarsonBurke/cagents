@@ -134,6 +134,9 @@ struct Shown {
     size: (u32, u32),
     focus_moved: bool,
     focused: Option<widget::Id>,
+    /// Whether the compositor last said the surface has the keyboard. Only
+    /// a surface that once had it can be said to have lost it.
+    keyboard: Option<bool>,
 }
 
 #[derive(Clone, Debug)]
@@ -657,6 +660,7 @@ impl Cagents {
             size: modal_size.unwrap_or_default(),
             focus_moved: false,
             focused: None,
+            keyboard: None,
         });
         // The surface takes the size its content lays out at; it opens at
         // this estimate of it, its width as the content sets it.
@@ -950,6 +954,32 @@ impl Cagents {
         }
     }
 
+    /// The compositor says surface `window` has the keyboard, or lost it.
+    /// `Some` with whether it had the keyboard before, when it is the
+    /// overlay's surface, which the palette or a rename is drawn in.
+    pub(super) fn note_overlay_keyboard(
+        &mut self,
+        window: window::Id,
+        focused: bool,
+    ) -> Option<bool> {
+        let shown = self
+            .chrome_popup
+            .shown
+            .as_mut()
+            .filter(|shown| shown.surface == window && shown.shows == Shows::Overlay)?;
+        Some(shown.keyboard.replace(focused) == Some(true))
+    }
+
+    /// Whether the overlay's surface has the keyboard, or is shown and has
+    /// yet to be told: the keyboard on its way to a surface just opened has
+    /// not been lost, however slowly the compositor hands it over.
+    pub(super) fn overlay_has_keyboard(&self) -> bool {
+        self.chrome_popup
+            .shown
+            .as_ref()
+            .is_some_and(|shown| shown.shows == Shows::Overlay && shown.keyboard != Some(false))
+    }
+
     /// Whether the open rename's draft is the reader's own rather than the
     /// title it opened with: its surface has opened before, or text was
     /// typed into it before it had.
@@ -1109,6 +1139,32 @@ pub(super) mod tests {
         let shown = app.chrome_popup.shown.as_ref().unwrap();
         assert_eq!((shown.shows, shown.surface), (Shows::Overlay, surface));
         assert!(app.palette.is_open());
+    }
+
+    /// The palette in a surface of its own closes once the application
+    /// loses the keyboard, not as the keyboard moves from the window to
+    /// its surface, however late the surface is told it has it.
+    #[test]
+    fn the_palettes_surface_closes_it_only_once_the_keyboard_leaves_the_app() {
+        use crate::app::refresh_ui::Action as Refresh;
+        let _surfaces = WithSurfaces::on();
+        let mut app = surface_app();
+        let main = window::Id::RESERVED;
+        app.core.set_main_window_id(Some(main));
+        drop(app.update(Message::RefreshUi(Refresh::Focused(main, true))));
+        drop(app.update_palette(PaletteAction::Open));
+        let surface = show_overlay(&mut app);
+        // The window lets the keyboard go before the surface is told.
+        drop(app.update(Message::RefreshUi(Refresh::Focused(main, false))));
+        drop(app.update(Message::Palette(PaletteAction::KeyboardLeft)));
+        assert!(app.palette.is_open(), "the keyboard is on its way");
+        drop(app.update(Message::RefreshUi(Refresh::Focused(surface, true))));
+        drop(app.update(Message::Palette(PaletteAction::KeyboardLeft)));
+        assert!(app.palette.is_open());
+        // Gone to another application, it closes.
+        drop(app.update(Message::RefreshUi(Refresh::Focused(surface, false))));
+        drop(app.update(Message::Palette(PaletteAction::KeyboardLeft)));
+        assert!(!app.palette.is_open());
     }
 
     /// A surface slow to open draws that one opening in the window; the
@@ -1895,6 +1951,7 @@ pub(super) mod tests {
             size: (0, 0),
             focus_moved: false,
             focused: None,
+            keyboard: None,
         }
     }
 

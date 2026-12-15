@@ -38,6 +38,10 @@ pub(super) struct State {
     command_run: Option<command_run::Flow>,
     /// Counts the pages the palette has opened on, for [`Page`].
     pages: u64,
+    /// How far the results are scrolled, and how tall their view is, as
+    /// they last reported them, which decide the rows built.
+    scroll: f32,
+    viewport: f32,
     /// Whether the search field has just answered an Enter, which it
     /// captures as every focused widget does. The press reaches the window
     /// after the field's message, and is the palette's own to act on; any
@@ -72,6 +76,7 @@ impl State {
     fn open_page(&mut self, query: String) {
         self.refusal = None;
         self.query = Some(query);
+        self.scroll = 0.0;
         self.pages = self.pages.wrapping_add(1);
     }
 
@@ -187,7 +192,21 @@ pub enum Action {
     /// The move picker on other projects' channels alone.
     MovePaneElsewhere(CardId),
     Close,
+    /// A press beyond the palette, or the window losing the keyboard to
+    /// another application: closes the palette, or cancels the shortcut
+    /// being recorded as Escape does.
+    Dismiss,
+    /// The application's window or the palette's surface lost the keyboard
+    /// a moment ago: unless one of them has it back, as one does when the
+    /// keyboard only moved between them, the palette closes, as VS Code's
+    /// does once it loses focus.
+    KeyboardLeft,
     Query(String),
+    /// The results were scrolled to `offset` in a view `viewport` tall.
+    Scrolled {
+        offset: f32,
+        viewport: f32,
+    },
     /// Enter pressed in the search field; see [`State::query_entered`].
     QueryEntered,
     Run(MessageBox),
@@ -317,11 +336,37 @@ impl EntryIdentity {
     }
 }
 
+/// How long after the keyboard leaves the window, or the palette's surface,
+/// it may take to arrive in the other.
+const KEYBOARD_SETTLES: Duration = Duration::from_millis(150);
+
 const ROW_HEIGHT: f32 = 40.0;
 /// The widths of the palette and of the shortcut recorder it becomes.
 const PALETTE_WIDTH: f32 = 560.0;
 const RECORDER_WIDTH: f32 = 480.0;
 const ROW_SPACING: f32 = space::XXS;
+/// The tallest the results grow before they scroll.
+const RESULTS_HEIGHT: f32 = 360.0;
+/// The results' rows, one height so that only those in and near view are
+/// built, however many the palette offers.
+const ROWS: crate::interaction::UniformRows = crate::interaction::UniformRows {
+    height: ROW_HEIGHT,
+    gap: ROW_SPACING,
+    padding: 0.0,
+    rail_in_padding: true,
+};
+
+/// How many results PageUp and PageDown move by: a view of them, less the
+/// one kept in view from the page before.
+const PAGE: usize = (RESULTS_HEIGHT / (ROW_HEIGHT + ROW_SPACING)) as usize - 1;
+
+/// Where a key other than Up or Down moves the selection.
+#[derive(Clone, Copy, Debug)]
+enum Jump {
+    First,
+    Last,
+    Page { backwards: bool },
+}
 
 /// The results' list box, which the search field controls.
 fn results_id() -> widget::Id {
@@ -429,23 +474,103 @@ fn score_lowered(lowered_label: &str, lowered_query: &str) -> Option<usize> {
     crate::search_match::score(lowered_label, lowered_query)
 }
 
-fn highlighted_label(label: &str, query: &str, moving: bool) -> Element<'static, Message> {
-    if query.is_empty() {
-        return crate::ui_controls::fade_text(label.to_owned())
-            .width(Length::Fill)
-            .into();
+/// A result's label: what choosing it does, such as "Focus pane: ", and
+/// where its pane or channel is, after the last " · ", are muted, so the
+/// name reads first; the query's matches are marked wherever they fall.
+fn highlighted_label(
+    label: &str,
+    query: &str,
+    moving: bool,
+    placed: bool,
+) -> Element<'static, Message> {
+    let marks = label_marks(label, query, moving, placed);
+    let mut text = crate::ui_controls::fade_text(label.to_owned()).width(Length::Fill);
+    let muted = cosmic::theme::Text::Custom(design::muted_text);
+    let accent = cosmic::theme::Text::Custom(design::accent_text);
+    for (range, matched) in marks {
+        text = if matched {
+            text.highlight(&[range], accent)
+        } else {
+            text.tint(range, muted)
+        };
     }
+    widget::container(text)
+        .width(Length::Fill)
+        .clip(true)
+        .class(design::transparent())
+        .into()
+}
+
+/// The stretches of `label` [`highlighted_label`] sets apart, in order:
+/// `true` for a match of `query`, `false` for a muted verb or place.
+fn label_marks(
+    label: &str,
+    query: &str,
+    moving: bool,
+    placed: bool,
+) -> Vec<(std::ops::Range<usize>, bool)> {
     let searchable = search_label(label, moving);
     let offset = label.len() - searchable.len();
-    let matches = matching::highlighted_ranges(searchable, query, offset);
-    widget::container(
-        crate::ui_controls::fade_text(label.to_owned())
-            .highlight(&matches, cosmic::theme::Text::Custom(design::accent_text)),
-    )
-    .width(Length::Fill)
-    .clip(true)
-    .class(design::transparent())
-    .into()
+    let matches = if query.is_empty() {
+        Vec::new()
+    } else {
+        matching::highlighted_ranges(searchable, query, offset)
+    };
+    let mut marks = Vec::with_capacity(matches.len() * 2 + 2);
+    if offset > 0 {
+        marks.push((0..offset, false));
+    }
+    let place = placed
+        .then(|| label.rfind(" · "))
+        .flatten()
+        .filter(|start| *start >= offset)
+        .unwrap_or(label.len());
+    let mut muted_from = place;
+    for range in matches {
+        // The place is muted around the matches within it.
+        if range.start > muted_from {
+            marks.push((muted_from..range.start, false));
+        }
+        muted_from = muted_from.max(range.end);
+        marks.push((range, true));
+    }
+    if muted_from < label.len() {
+        marks.push((muted_from..label.len(), false));
+    }
+    marks
+}
+
+/// The glyph a built-in command's result leads with.
+fn command_icon(command: Command) -> crate::ui_controls::Icon {
+    use crate::ui_controls::Icon;
+    match command {
+        Command::ToggleProjects => Icon::Sidebar,
+        Command::FilterAttention => Icon::Filter,
+        Command::ToggleCheckouts | Command::OpenWorktrees => Icon::Worktree,
+        Command::OpenProject => Icon::OpenFolder,
+        Command::RenamePane => Icon::Rename,
+        Command::NewThread => Icon::Chat,
+        Command::ChatAccount => Icon::Avatar,
+        Command::ChatModel => Icon::Agent,
+        Command::ChatPermissions => Icon::Permission,
+        Command::Dictate => Icon::Microphone,
+        Command::ToggleInspector | Command::ToggleAllInspectors => Icon::SplitPanel,
+        Command::OpenSettings => Icon::Settings,
+        Command::MovePaneLeft => Icon::ChevronLeft,
+        Command::MovePaneRight => Icon::ChevronRight,
+        Command::ReopenPane => Icon::Undo,
+        Command::NewTerminal => Icon::Terminal,
+        Command::NewChannel => Icon::ChannelAdd,
+        Command::ClonePane => Icon::Copy,
+        Command::CloseFocusedCard => Icon::Close,
+        Command::FocusProjectSearch | Command::FindInPane => Icon::Search,
+        Command::FitPanes | Command::CyclePaneWidth => Icon::ZoomFit,
+        Command::CycleWorkspace(_) => Icon::Repeat,
+        Command::ReviewToggleViewed => Icon::Check,
+        command if command.assigned_slot().is_some() => Icon::Grid,
+        Command::ToggleWorkspace => Icon::Grid,
+        _ => Icon::Jump,
+    }
 }
 
 /// The palette's and the rename field's card. A `Card`'s fill is
@@ -482,30 +607,9 @@ pub(super) fn overlay_card() -> cosmic::theme::Container<'static> {
 /// technology can give it. Tab keeps to the search field (see
 /// `palette_owns_keyboard`), so the fill is the one current row.
 fn palette_row_style(selected: bool) -> cosmic::theme::Button {
-    fn appearance(
-        selected: bool,
-        hover: bool,
-        focused: bool,
-        theme: &cosmic::Theme,
-    ) -> widget::button::Style {
-        let mut accent = design::accent_color(theme);
-        accent.a = if selected { 0.18 } else { 0.08 };
-        crate::ui_controls::focus_ring(
-            widget::button::Style {
-                background: (selected || hover).then_some(iced::Background::Color(accent)),
-                border_radius: design::RADIUS_S.into(),
-                ..design::button_style()
-            },
-            focused,
-            theme,
-        )
-    }
-    cosmic::theme::Button::Custom {
-        active: Box::new(move |focused, theme| appearance(selected, false, focused, theme)),
-        disabled: Box::new(move |theme| appearance(selected, false, false, theme)),
-        hovered: Box::new(move |focused, theme| appearance(selected, true, focused, theme)),
-        pressed: Box::new(move |focused, theme| appearance(true, true, focused, theme)),
-    }
+    // The sidebar's rows: the selection a fill of the text's ink, the
+    // pointer's row half as strong, so it never reads as a second selection.
+    sidebar::sidebar_button_style(selected)
 }
 
 impl Cagents {
@@ -623,15 +727,7 @@ impl Cagents {
                 if self.workspace_inputs_blocked() {
                     return Task::none();
                 }
-                self.chrome_ui.close();
-                self.palette.command_run = None;
-                self.palette.open_page(String::new());
-                self.palette.reset_mode();
-                self.refresh_palette();
-                self.capture_first_palette_entry();
-                iced::widget::operation::focus(widget::Id::new("palette.query"))
-                    .map(cosmic::Action::App)
-                    .chain(self.reveal_palette_selection())
+                self.show_palette_page(String::new())
             }
             Action::OpenCommands => {
                 // Pressed again, the control that opened the commands closes
@@ -644,23 +740,13 @@ impl Cagents {
                 if self.modal_is_open() {
                     return Task::none();
                 }
-                self.chrome_ui.close();
-                self.palette.command_run = None;
-                self.palette.open_page("/".into());
-                self.palette.reset_mode();
-                self.refresh_palette();
-                self.capture_first_palette_entry();
+                let focus = self.show_palette_page("/".into());
                 // A window that could not read the list yet tries again.
                 let read = if self.commands.catalog == crate::command_ui::Catalog::Read {
                     Task::none()
                 } else {
                     self.update_commands(super::command_ui::Action::Changed)
                 };
-                let query = widget::Id::new("palette.query");
-                let focus = iced::widget::operation::focus(query.clone())
-                    .chain(widget::text_input::move_cursor_to_end(query))
-                    .map(cosmic::Action::App)
-                    .chain(self.reveal_palette_selection());
                 Task::batch([focus, read])
             }
             Action::SavedCommand(action) => self.update_command_run(action),
@@ -702,6 +788,29 @@ impl Cagents {
                     .focused()
                     .map_or_else(Task::none, |card| self.focus_pane_keyboard(card))
             }
+            Action::Dismiss => {
+                if self.palette_records_keys() {
+                    self.cancel_palette_recording()
+                } else if self.palette.is_open() {
+                    self.update_palette(Action::Close)
+                } else {
+                    Task::none()
+                }
+            }
+            Action::KeyboardLeft => {
+                // A saved command's argument being typed stays for the
+                // reader's return, as from copying what to type into it.
+                // Nor does a shortcut being recorded end, as when the chord
+                // was one the desktop answers by taking the keyboard.
+                if self.application_has_keyboard()
+                    || self.palette.command_run.is_some()
+                    || self.palette_records_keys()
+                {
+                    Task::none()
+                } else {
+                    self.update_palette(Action::Dismiss)
+                }
+            }
             Action::Query(query) => {
                 // A query opens a closed palette, which holds no entries yet.
                 if self.palette.query.is_none() {
@@ -717,6 +826,11 @@ impl Cagents {
             }
             Action::QueryEntered => {
                 self.palette.query_entered = true;
+                Task::none()
+            }
+            Action::Scrolled { offset, viewport } => {
+                self.palette.scroll = offset;
+                self.palette.viewport = viewport;
                 Task::none()
             }
             Action::Run(MessageBox(message)) => self.run_palette_command(*message),
@@ -1050,11 +1164,7 @@ impl Cagents {
                 return None;
             }
             if is_escape_press(event) {
-                self.palette.recording = None;
-                self.palette.filtering_key = false;
-                self.palette.reassign = None;
-                self.palette.recording_error = None;
-                return Some((self.return_recorder_focus(), Projection::Full));
+                return Some((self.cancel_palette_recording(), Projection::Full));
             }
             // A pending Reassign is reached with the keyboard: Tab and
             // Shift+Tab move focus to it rather than being recorded, which
@@ -1154,6 +1264,17 @@ impl Cagents {
             return Some((Task::none(), Projection::Unchanged));
         }
         self.palette.query.as_ref()?;
+        // The shortcut that opened the palette closes it again, and the
+        // other one goes to its page, as in VS Code or Zed.
+        if let Some(command @ (Command::CommandPalette | Command::RunSavedCommand)) =
+            workspace_widget::global_shortcut(
+                event,
+                &self.settings.keyboard_shortcuts,
+                self.focused_pane(),
+            )
+        {
+            return Some((self.toggle_palette(command), Projection::Full));
+        }
         if let Some(answer) = self.command_run_key(event, captured) {
             return Some(answer);
         }
@@ -1232,6 +1353,36 @@ impl Cagents {
                 Projection::Full,
             ));
         }
+        // PageUp and PageDown move a page of results at a time; Home and End
+        // go to the first and last, while the field has no text for its
+        // caret to move through, and with Ctrl (Cmd on macOS) always.
+        if let keyboard::Event::KeyPressed {
+            key: keyboard::Key::Named(key),
+            modifiers,
+            ..
+        } = event
+        {
+            use keyboard::key::Named;
+            let typed = self
+                .palette
+                .query
+                .as_deref()
+                .is_some_and(|query| !query.is_empty());
+            let jump = match (key, *modifiers) {
+                (Named::PageUp, keyboard::Modifiers::NONE) => Some(Jump::Page { backwards: true }),
+                (Named::PageDown, keyboard::Modifiers::NONE) => {
+                    Some(Jump::Page { backwards: false })
+                }
+                (Named::Home, keyboard::Modifiers::COMMAND) => Some(Jump::First),
+                (Named::End, keyboard::Modifiers::COMMAND) => Some(Jump::Last),
+                (Named::Home, keyboard::Modifiers::NONE) if !typed => Some(Jump::First),
+                (Named::End, keyboard::Modifiers::NONE) if !typed => Some(Jump::Last),
+                _ => None,
+            };
+            if let Some(jump) = jump {
+                return Some((self.jump_palette_selection(jump), Projection::Unchanged));
+            }
+        }
         if let keyboard::Event::KeyPressed {
             key: keyboard::Key::Named(key),
             modifiers,
@@ -1255,6 +1406,79 @@ impl Cagents {
         Some((Task::none(), Projection::Unchanged))
     }
 
+    /// The window or the palette's surface lost the keyboard: once the
+    /// compositor has had a moment to give it to the other, see whether the
+    /// application still has it. A keyboard moving between the window and
+    /// the surface leaves one, then enters the other.
+    pub(super) fn palette_may_have_lost_keyboard(&self) -> Task<Message> {
+        if !self.palette.is_open() {
+            return Task::none();
+        }
+        cosmic::task::future(async {
+            tokio::time::sleep(KEYBOARD_SETTLES).await;
+            Message::Palette(Action::KeyboardLeft)
+        })
+    }
+
+    /// Whether the window, or the palette's surface, has the keyboard.
+    fn application_has_keyboard(&self) -> bool {
+        #[cfg(feature = "integrated-browser")]
+        if self.overlay_has_keyboard() {
+            return true;
+        }
+        self.refresh_ui.focused
+    }
+
+    /// Stops recording a shortcut, or waiting for a key to filter by, and
+    /// gives the keyboard back to the control that started it.
+    fn cancel_palette_recording(&mut self) -> Task<Message> {
+        self.palette.recording = None;
+        self.palette.filtering_key = false;
+        self.palette.reassign = None;
+        self.palette.recording_error = None;
+        self.return_recorder_focus()
+    }
+
+    /// Opens the palette's results on `query`, from closed or from any of
+    /// its other pages, with the keyboard in its field.
+    fn show_palette_page(&mut self, query: String) -> Task<Message> {
+        self.chrome_ui.close();
+        self.palette.command_run = None;
+        self.palette.open_page(query);
+        self.palette.reset_mode();
+        self.refresh_palette();
+        self.capture_first_palette_entry();
+        let field = widget::Id::new("palette.query");
+        iced::widget::operation::focus(field.clone())
+            .chain(widget::text_input::move_cursor_to_end(field))
+            .map(cosmic::Action::App)
+            .chain(self.reveal_palette_selection())
+    }
+
+    /// Whether the open palette shows everything it searches, as its own
+    /// shortcut opens it, rather than the saved commands or a picker.
+    fn palette_shows_everything(&self) -> bool {
+        self.palette.command_run.is_none()
+            && !self.palette_is_picker()
+            && self
+                .palette
+                .query
+                .as_deref()
+                .is_some_and(|query| palette_query(query).0 != Some('/'))
+    }
+
+    /// `command`'s shortcut, pressed while the palette is open: on the page
+    /// it opens, it closes the palette; on another, it goes to its page.
+    fn toggle_palette(&mut self, command: Command) -> Task<Message> {
+        match command {
+            Command::CommandPalette if self.palette_shows_everything() => {
+                self.update_palette(Action::Close)
+            }
+            Command::CommandPalette => self.show_palette_page(String::new()),
+            _ => self.update_palette(Action::OpenCommands),
+        }
+    }
+
     /// Moves the selection to the next result, or the previous one,
     /// wrapping around, and scrolls it into view.
     fn step_palette_selection(&mut self, backwards: bool) -> Task<Message> {
@@ -1267,6 +1491,31 @@ impl Cagents {
             (None, true) => count - 1,
             (Some(index), false) => (index + 1) % count,
             (Some(index), true) => (index + count - 1) % count,
+        };
+        let selected = self
+            .palette
+            .results()
+            .nth(next)
+            .and_then(|entry| entry.identity.clone());
+        self.palette.selected = selected;
+        self.reveal_palette_selection()
+    }
+
+    /// Moves the selection by a page of results, or to the first or the
+    /// last, without wrapping, and scrolls it into view.
+    fn jump_palette_selection(&mut self, jump: Jump) -> Task<Message> {
+        let count = self.palette.matches.len();
+        if count == 0 {
+            return Task::none();
+        }
+        let current = self.selected_palette_index();
+        let next = match jump {
+            Jump::First => 0,
+            Jump::Last => count - 1,
+            Jump::Page { backwards: true } => current.map_or(0, |index| index.saturating_sub(PAGE)),
+            Jump::Page { backwards: false } => {
+                current.map_or(0, |index| (index + PAGE).min(count - 1))
+            }
         };
         let selected = self
             .palette
@@ -1389,6 +1638,11 @@ impl Cagents {
     /// Matches the results already built against the query.
     fn filter_palette(&mut self) {
         let matches = self.palette_matches(&self.palette.entries);
+        // With nothing to list, the results' scrollable goes, and comes back
+        // at the top.
+        if matches.is_empty() {
+            self.palette.scroll = 0.0;
+        }
         self.palette.matches = matches;
     }
 
@@ -1487,7 +1741,7 @@ impl Cagents {
     /// Puts the keyboard back where the palette or rename open over the
     /// window had it: their surface, opening, had none to take it.
     #[cfg(feature = "integrated-browser")]
-    pub(super) fn refocus_window_overlay(&self) -> Task<Message> {
+    pub(super) fn refocus_window_overlay(&mut self) -> Task<Message> {
         if let Some(focus) = self.command_run_focus() {
             return focus;
         }
@@ -1513,16 +1767,28 @@ impl Cagents {
         }
     }
 
-    fn reveal_palette_selection(&self) -> Task<Message> {
-        self.selected_palette_index()
-            .map_or_else(Task::none, |index| {
-                crate::interaction::reveal_list_selection(
-                    widget::Id::new("palette.commands"),
-                    index,
-                    ROW_HEIGHT,
-                    ROW_SPACING,
-                )
-            })
+    /// Scrolls the results just far enough to show the selection. The
+    /// offset they will report is taken at once, so the frame drawn before
+    /// they report it builds the rows scrolled to rather than blank room.
+    fn reveal_palette_selection(&mut self) -> Task<Message> {
+        let Some(index) = self.selected_palette_index() else {
+            return Task::none();
+        };
+        let palette = &mut self.palette;
+        if palette.viewport > 0.0 {
+            palette.scroll = ROWS.reveal(
+                index,
+                palette.viewport,
+                palette.matches.len(),
+                palette.scroll,
+            );
+        }
+        crate::interaction::reveal_list_selection(
+            widget::Id::new("palette.commands"),
+            index,
+            ROWS.height,
+            ROWS.gap,
+        )
     }
 
     fn palette_pane_entries(&self) -> Vec<(String, Detail, Message)> {
@@ -1677,7 +1943,9 @@ impl Cagents {
             Some(crate::agent::ActivityState::Waiting) if unread => "◌ Waiting · Unread",
             Some(crate::agent::ActivityState::Waiting) => "◌ Waiting",
             _ if unread => "• Unread",
-            _ => "Idle",
+            // An idle pane says nothing, so the panes doing something, or
+            // waiting on the reader, stand out among the rest.
+            _ => "",
         }
     }
 
@@ -1933,85 +2201,18 @@ impl Cagents {
         let selected = self.selected_palette_index();
         let moving = self.palette_is_picker();
         let (_, needle) = palette_mode_query(query, moving);
-        let mut highlighted = None;
-        let rows: Vec<Element<'_, Message>> = self
-            .palette
-            .results()
-            .enumerate()
-            .filter_map(|(index, entry)| {
-                let identity = entry.identity.clone()?;
-                let label = entry.label.as_str();
-                let hold = self.palette_workspace_hold_reason(&entry.message);
-                let detail: Element<'_, Message> = match (hold, &entry.detail) {
-                    (Some(reason), _) => design::caption(reason).into(),
-                    (None, Detail::Shortcut { chords, .. }) => crate::interaction::chords_caps(
-                        chords
-                            .iter()
-                            .map(|chord| crate::interaction::KeyChord::new(chord.as_str())),
-                    ),
-                    (None, detail) => design::caption(self.palette_detail(detail))
-                        .wrapping(iced::widget::text::Wrapping::None)
-                        .into(),
-                };
-                let is_selected = selected == Some(index);
-                let mut cells = vec![highlighted_label(label, needle, moving), detail];
-                // The highlighted channel or pane says how to open it in a
-                // new slot while the workspace shows, or that it has no room
-                // for another.
-                if is_selected && let Some(hint) = self.palette_new_slot_hint(&identity) {
-                    cells.push(match hint {
-                        NewSlotHint::Chord => {
-                            crate::interaction::key_hints([(&[NEW_SLOT_CHORD][..], "new slot")])
-                        }
-                        NewSlotHint::Full => design::caption(SLOTS_FULL).into(),
-                    });
-                }
-                let row = widget::row::with_children(cells)
-                    .spacing(space::M)
-                    .align_y(Alignment::Center);
-                let id = identity.widget_id();
-                if is_selected {
-                    highlighted = Some(id.clone());
-                }
-                let button: Element<'_, Message> = widget::button::custom(
-                    widget::container(row)
-                        .height(Length::Fill)
-                        .align_y(Alignment::Center),
-                )
-                .id(id)
-                .name(label)
-                .class(palette_row_style(is_selected))
-                // A row's highlight spans the search field's width and its
-                // label starts on the field's text column, past the column
-                // the field's glyph takes, while its shortcut ends the row's
-                // inset from the trailing edge; see `design::list`.
-                .padding(
-                    iced::Padding::from([0.0, design::list::INSET])
-                        .left(design::list::label_offset()),
-                )
-                .width(Length::Fill)
-                .height(ROW_HEIGHT)
-                .on_press_maybe(hold.is_none().then(|| {
-                    Message::Palette(Action::Run(MessageBox(Box::new(entry.message.clone()))))
-                }))
-                .into();
-                // Shift+Enter on a row an assistive technology focused edits
-                // its saved command, as it does from the field.
-                let edit = match &entry.message {
-                    Message::Palette(Action::SavedCommand(command_run::Action::Choose(id))) => {
-                        Some(Message::Palette(Action::SavedCommand(
-                            command_run::Action::EditCommand(*id),
-                        )))
-                    }
-                    _ => None,
-                };
-                Some(row::owned(
-                    identity,
-                    crate::ui_controls::listbox::option(button, is_selected),
-                    edit,
-                ))
-            })
-            .collect();
+        let highlighted = selected
+            .and_then(|index| self.palette.results().nth(index))
+            .and_then(|entry| entry.identity.as_ref())
+            .map(EntryIdentity::widget_id);
+        let count = self.palette.matches.len();
+        // Only the rows in and near view are built, so a palette of
+        // thousands of panes and workspaces costs what one of ten does, on
+        // every frame the window draws while it is open.
+        let rows = ROWS.options(self.palette.scroll, RESULTS_HEIGHT, count, |index| {
+            let entry = &self.palette.entries[self.palette.matches[index]];
+            self.palette_row(index, count, entry, selected == Some(index), needle, moving)
+        });
         let placeholder: Cow<'_, str> = match self.palette.slot_pick {
             Some(slots::Pick::Add) => "Choose a pane for a new slot…".into(),
             Some(pick) => match self.picked_slot(pick) {
@@ -2031,24 +2232,24 @@ impl Cagents {
             // Focus stays in the field while the keys move the highlight, so
             // the field names the highlighted result to a screen reader.
             .combobox(results_id(), highlighted);
-        let mut rows = rows;
         let caption = |text: String| -> Element<'_, Message> {
             widget::container(design::caption(text))
-                .padding(iced::Padding::ZERO.left(design::list::label_offset()))
+                .padding(
+                    design::list::edge_padding(space::XS, space::XS).left(design::list::label_x()),
+                )
                 .into()
         };
-        if rows.is_empty() {
-            rows.push(caption(self.palette_empty_caption(query).to_owned()));
-        }
+        let mut captions = Vec::new();
         // The saved commands' own state leads them: still being read, or
         // unreadable, the list beneath is not all there is.
         if let Some(status) = self.command_catalog_caption(query) {
-            rows.insert(0, caption(status));
+            captions.push(caption(status));
+        }
+        if count == 0 {
+            captions.push(caption(self.palette_empty_caption(query).to_owned()));
         }
         let rows = crate::ui_controls::listbox::listbox(
-            widget::column::with_children(rows)
-                .spacing(ROW_SPACING)
-                .padding(design::list::scroll_padding(0.0)),
+            widget::container(rows).padding(design::list::scroll_padding(0.0)),
             results_id(),
             "Results",
         );
@@ -2075,19 +2276,34 @@ impl Cagents {
         // The field and the rows share the list grid: one edge for the
         // field's border and the rows' highlights, with the thumb in the
         // trailing gutter; see `design::list`.
-        let mut column = vec![
+        // The captions go with the field, so the results that follow keep
+        // their place, and their scroll, as a caption comes and goes.
+        let mut head = vec![
             widget::container(input)
                 .padding(design::list::edge_padding(0.0, 0.0))
                 .into(),
-            widget::container(crate::interaction::overflow_fade_y(
-                widget::scrollable(rows)
-                    .id(widget::Id::new("palette.commands"))
-                    .height(Length::Shrink),
-                design::component_base,
-            ))
-            .max_height(360)
-            .into(),
         ];
+        head.extend(captions);
+        let mut column: Vec<Element<'_, Message>> =
+            vec![widget::column::with_children(head).spacing(space::S).into()];
+        if count > 0 {
+            column.push(
+                widget::container(crate::interaction::overflow_fade_y(
+                    widget::scrollable(rows)
+                        .id(widget::Id::new("palette.commands"))
+                        .on_scroll(|viewport| {
+                            Message::Palette(Action::Scrolled {
+                                offset: viewport.absolute_offset().y,
+                                viewport: viewport.bounds().height,
+                            })
+                        })
+                        .height(Length::Shrink),
+                    design::component_base,
+                ))
+                .max_height(RESULTS_HEIGHT)
+                .into(),
+            );
+        }
         // The reason a result was refused stands over the keys, both on the
         // field glyph's column.
         fn foot(line: Element<'_, Message>) -> Element<'_, Message> {
@@ -2104,6 +2320,134 @@ impl Cagents {
                 .class(overlay_card())
                 .into(),
         )
+    }
+
+    /// Result `index` of `count`: its kind's glyph, its label with the
+    /// query's matches marked, and what it says beside it, such as its
+    /// shortcut or its pane's activity.
+    fn palette_row<'a>(
+        &'a self,
+        index: usize,
+        count: usize,
+        entry: &'a Entry,
+        is_selected: bool,
+        needle: &str,
+        moving: bool,
+    ) -> Element<'a, Message> {
+        let Some(identity) = entry.identity.clone() else {
+            return iced::widget::Space::new().height(ROW_HEIGHT).into();
+        };
+        let label = entry.label.as_str();
+        let hold = self.palette_workspace_hold_reason(&entry.message);
+        let detail: Option<Element<'_, Message>> = match (hold, &entry.detail) {
+            (Some(reason), _) => Some(design::caption(reason).into()),
+            (None, Detail::Shortcut { chords, .. }) if chords.is_empty() => None,
+            (None, Detail::Shortcut { chords, .. }) => {
+                Some(crate::interaction::chords_caps(chords.iter().map(
+                    |chord| crate::interaction::KeyChord::new(chord.as_str()),
+                )))
+            }
+            (None, detail) => Some(self.palette_detail(detail))
+                .filter(|text| !text.is_empty())
+                .map(|text| {
+                    design::caption(text)
+                        .wrapping(iced::widget::text::Wrapping::None)
+                        .into()
+                }),
+        };
+        let placed = matches!(
+            identity,
+            EntryIdentity::Pane(_)
+                | EntryIdentity::Workspace(_)
+                | EntryIdentity::MovePane(..)
+                | EntryIdentity::SlotPane(..)
+        );
+        let icon = widget::container(
+            widget::icon(self.palette_entry_icon(&entry.message)).size(design::ROW_ICON_SIZE),
+        )
+        .class(design::transparent())
+        .center_x(Length::Fixed(design::list::ICON))
+        .center_y(Length::Fill);
+        let mut cells = vec![highlighted_label(label, needle, moving, placed)];
+        cells.extend(detail);
+        // The highlighted channel or pane says how to open it in a new slot
+        // while the workspace shows, or that it has no room for another.
+        if is_selected && let Some(hint) = self.palette_new_slot_hint(&identity) {
+            cells.push(match hint {
+                NewSlotHint::Chord => {
+                    crate::interaction::key_hints([(&[NEW_SLOT_CHORD][..], "new slot")])
+                }
+                NewSlotHint::Full => design::caption(SLOTS_FULL).into(),
+            });
+        }
+        let row = widget::row::with_children(vec![
+            icon.into(),
+            widget::row::with_children(cells)
+                .spacing(space::M)
+                .align_y(Alignment::Center)
+                .into(),
+        ])
+        .spacing(design::list::GAP)
+        .align_y(Alignment::Center);
+        let button: Element<'_, Message> =
+            widget::button::custom(
+                widget::container(row)
+                    .height(Length::Fill)
+                    .align_y(Alignment::Center),
+            )
+            .id(identity.widget_id())
+            .name(label)
+            .class(palette_row_style(is_selected))
+            // A row's highlight spans the search field's width, its glyph sits
+            // in the column the field's own takes and its label starts on the
+            // field's text column, while its shortcut ends the row's inset from
+            // the trailing edge; see `design::list`.
+            .padding([0.0, design::list::INSET])
+            .width(Length::Fill)
+            .height(ROW_HEIGHT)
+            .on_press_maybe(hold.is_none().then(|| {
+                Message::Palette(Action::Run(MessageBox(Box::new(entry.message.clone()))))
+            }))
+            .into();
+        // Shift+Enter on a row an assistive technology focused edits its
+        // saved command, as it does from the field.
+        let edit = match &entry.message {
+            Message::Palette(Action::SavedCommand(command_run::Action::Choose(id))) => Some(
+                Message::Palette(Action::SavedCommand(command_run::Action::EditCommand(*id))),
+            ),
+            _ => None,
+        };
+        row::owned(
+            identity,
+            crate::ui_controls::listbox::option_of(button, is_selected, index, count),
+            edit,
+        )
+    }
+
+    /// The glyph a result leads with: the kind of thing choosing it goes to
+    /// or runs, so a mixed list of commands, panes and workspaces scans by
+    /// kind before it is read.
+    fn palette_entry_icon(&self, message: &Message) -> widget::icon::Handle {
+        use crate::ui_controls::Icon;
+        match message {
+            Message::Palette(Action::FocusPane(card))
+            | Message::Slots(slots::Action::Choose { card, .. }) => return self.card_icon(*card),
+            Message::Sidebar(SidebarAction::ActivateRow(activation)) => match activation.row() {
+                SelectionRow::Channel(_) => Icon::Channel,
+                SelectionRow::Worktree(..) => Icon::Worktree,
+                _ => Icon::Folder,
+            },
+            Message::MovePaneToChannel { .. } => Icon::Channel,
+            Message::Palette(Action::SavedCommand(command_run::Action::New)) => Icon::Plus,
+            Message::Palette(Action::SavedCommand(command_run::Action::Manage)) => Icon::Edit,
+            Message::Palette(Action::SavedCommand(_)) => Icon::Command,
+            Message::ResumeConversation(_) => Icon::History,
+            Message::Sidebar(SidebarAction::OpenWork) => Icon::Board,
+            Message::Repository(_) => Icon::Warning,
+            Message::RunCommand(command) => command_icon(*command),
+            _ => Icon::Jump,
+        }
+        .handle()
     }
 
     /// The reason the highlighted result was refused, while it still holds:
@@ -2952,7 +3296,9 @@ mod tests {
     fn empty_palette_enter_restores_retained_settings_input_like_escape() {
         use iced::advanced::widget::Tree;
 
-        for dismiss in [Action::Submit, Action::Close] {
+        // Enter on nothing, Escape, and a press beyond it or the window
+        // losing the keyboard, all give the keyboard back alike.
+        for dismiss in [Action::Submit, Action::Close, Action::Dismiss] {
             let mut app = super::super::tests::context_inspector_test_app(true);
             let card = app.workspace.focused().unwrap();
             app.cards.insert(card, CardRuntime::Settings);
@@ -2988,6 +3334,406 @@ mod tests {
                 message, Message::SettingsSearchChanged(value) if value == "x"
             )));
         }
+    }
+
+    fn palette_shortcut(character: &str, shift: bool) -> Message {
+        let mut modifiers = keyboard::Modifiers::CTRL;
+        if shift {
+            modifiers |= keyboard::Modifiers::SHIFT;
+        }
+        let code = match character {
+            "p" => keyboard::key::Code::KeyP,
+            other => panic!("no code for {other}"),
+        };
+        super::super::tests::KeyPress::character(character)
+            .modified(&if shift {
+                character.to_uppercase()
+            } else {
+                character.to_owned()
+            })
+            .code(code)
+            .modifiers(modifiers)
+            .message(false)
+    }
+
+    /// The window's whole view, laid out at 1200 by 900, takes one press of
+    /// `button` at `at`; what the press and its release publish is
+    /// returned, leaving out the hover that moving there reports.
+    fn press_in_window(
+        app: &Cagents,
+        at: iced::Point,
+        button: iced::mouse::Button,
+    ) -> Vec<Message> {
+        use iced::{
+            Size,
+            advanced::clipboard,
+            mouse,
+            runtime::user_interface::{Cache, UserInterface},
+        };
+        let mut renderer = super::super::tests::headless_renderer();
+        let mut ui = UserInterface::build(
+            app.view(),
+            Size::new(1200.0, 900.0),
+            Cache::default(),
+            &mut renderer,
+        );
+        let mut messages = Vec::new();
+        let cursor = mouse::Cursor::Available(at);
+        let _ = ui.update(
+            &[iced::Event::Mouse(mouse::Event::CursorMoved {
+                position: at,
+            })],
+            cursor,
+            &mut renderer,
+            &mut clipboard::Null,
+            &mut messages,
+        );
+        messages.clear();
+        let _ = ui.update(
+            &[
+                iced::Event::Mouse(mouse::Event::ButtonPressed(button)),
+                iced::Event::Mouse(mouse::Event::ButtonReleased(button)),
+            ],
+            cursor,
+            &mut renderer,
+            &mut clipboard::Null,
+            &mut messages,
+        );
+        messages
+    }
+
+    #[test]
+    fn a_press_beyond_the_palette_only_closes_it() {
+        let mut app = super::super::tests::context_inspector_test_app(true);
+        let left = iced::mouse::Button::Left;
+        let closed = press_in_window(&app, iced::Point::new(600.0, 450.0), left);
+        drop(app.update(Message::Palette(Action::Open)));
+        assert!(app.palette.is_open());
+        // On its search field, near the window's top, a press is its own.
+        let field = iced::Point::new(600.0, 2.0 * design::HEADER_HEIGHT + 20.0);
+        let inside = press_in_window(&app, field, left);
+        assert!(
+            !inside
+                .iter()
+                .any(|message| matches!(message, Message::Palette(Action::Dismiss))),
+            "{inside:?}"
+        );
+        // Over the pane below it, the sidebar and the status bar, it closes
+        // the palette and does nothing else, whatever it was over.
+        for at in [
+            iced::Point::new(600.0, 750.0),
+            iced::Point::new(20.0, 450.0),
+            iced::Point::new(600.0, 890.0),
+        ] {
+            // Whichever button: a right press asks nothing beneath for its
+            // menu, nor does a middle one paste there.
+            for button in [
+                left,
+                iced::mouse::Button::Right,
+                iced::mouse::Button::Middle,
+            ] {
+                let outside = press_in_window(&app, at, button);
+                assert!(
+                    matches!(outside.as_slice(), [Message::Palette(Action::Dismiss)]),
+                    "{button:?} at {at:?}: {outside:?}, with the palette closed: {closed:?}"
+                );
+            }
+        }
+        let card = app.workspace.focused();
+        drop(app.update(Message::Palette(Action::Dismiss)));
+        assert!(!app.palette.is_open());
+        assert_eq!(app.workspace.focused(), card, "the pane in use stays so");
+        // Closed, the window answers presses as it did.
+        assert!(
+            !press_in_window(&app, iced::Point::new(600.0, 450.0), left)
+                .iter()
+                .any(|message| matches!(message, Message::Palette(_)))
+        );
+    }
+
+    #[test]
+    fn a_dismissal_cancels_a_shortcut_being_recorded() {
+        let mut app = super::super::tests::context_inspector_test_app(true);
+        let before = app.settings.keyboard_shortcuts.clone();
+        drop(app.update(Message::Palette(Action::Record(
+            SettingsField::ShortcutCommandPalette,
+        ))));
+        assert!(app.palette.is_open() && app.palette_records_keys());
+        drop(app.update(Message::Palette(Action::Dismiss)));
+        assert!(!app.palette.is_open() && !app.palette_records_keys());
+        assert_eq!(app.settings.keyboard_shortcuts, before);
+        // Nothing open, a stray dismissal changes nothing.
+        drop(app.update(Message::Palette(Action::Dismiss)));
+        assert!(!app.palette.is_open());
+    }
+
+    #[test]
+    fn the_palette_shortcut_closes_its_own_page_and_switches_from_another() {
+        let mut app = super::super::tests::context_inspector_test_app(true);
+        let everything = |app: &Cagents| app.palette.query.as_deref() == Some("");
+        drop(app.update(palette_shortcut("p", true)));
+        assert!(everything(&app));
+        // Held, it repeats nothing.
+        drop(
+            app.update(
+                super::super::tests::KeyPress::character("p")
+                    .modified("P")
+                    .code(keyboard::key::Code::KeyP)
+                    .modifiers(keyboard::Modifiers::CTRL | keyboard::Modifiers::SHIFT)
+                    .repeat(true)
+                    .message(false),
+            ),
+        );
+        assert!(everything(&app));
+        drop(app.update(palette_shortcut("p", true)));
+        assert!(!app.palette.is_open(), "pressed again, it closes");
+
+        // A typed query is still the palette's own page.
+        drop(app.update(palette_shortcut("p", true)));
+        drop(app.update(Message::Palette(Action::Query("@pane".into()))));
+        drop(app.update(palette_shortcut("p", true)));
+        assert!(!app.palette.is_open());
+
+        // From the saved commands, it goes to everything; their own
+        // shortcut goes back to them, and pressed there closes them.
+        drop(app.update(palette_shortcut("p", false)));
+        assert!(app.palette_shows_commands());
+        drop(app.update(palette_shortcut("p", true)));
+        assert!(everything(&app) && !app.palette_shows_commands());
+        drop(app.update(palette_shortcut("p", false)));
+        assert!(app.palette_shows_commands());
+        drop(app.update(palette_shortcut("p", false)));
+        assert!(!app.palette.is_open());
+    }
+
+    #[test]
+    fn losing_the_keyboard_closes_the_palette_unless_it_comes_back() {
+        let mut app = super::super::tests::context_inspector_test_app(true);
+        let main = window::Id::RESERVED;
+        app.core.set_main_window_id(Some(main));
+        drop(app.update(Message::RefreshUi(
+            super::super::refresh_ui::Action::Focused(main, true),
+        )));
+        drop(app.update(Message::Palette(Action::Open)));
+        // The keyboard leaves and comes straight back, as it does through a
+        // passing compositor surface: the palette stays.
+        drop(app.update(Message::RefreshUi(
+            super::super::refresh_ui::Action::Focused(main, false),
+        )));
+        assert!(
+            app.palette.is_open(),
+            "it waits to see where the keyboard goes"
+        );
+        drop(app.update(Message::RefreshUi(
+            super::super::refresh_ui::Action::Focused(main, true),
+        )));
+        drop(app.update(Message::Palette(Action::KeyboardLeft)));
+        assert!(app.palette.is_open());
+        // Gone to another application, it closes.
+        drop(app.update(Message::RefreshUi(
+            super::super::refresh_ui::Action::Focused(main, false),
+        )));
+        drop(app.update(Message::Palette(Action::KeyboardLeft)));
+        assert!(!app.palette.is_open());
+    }
+
+    #[test]
+    fn page_home_and_end_move_the_selection_without_wrapping() {
+        let mut app = super::super::tests::context_inspector_test_app(true);
+        drop(app.update(Message::Palette(Action::Open)));
+        let count = app.palette.matches.len();
+        assert!(count > 2 * PAGE, "the fixture offers pages of results");
+        let press =
+            |app: &mut Cagents, key: keyboard::key::Named, modifiers: keyboard::Modifiers| {
+                let event = super::super::tests::KeyPress::named(key)
+                    .modifiers(modifiers)
+                    .event();
+                drop(app.palette_key_event(&event).expect("the palette's key"));
+                app.selected_palette_index()
+            };
+        use keyboard::key::Named;
+        let none = keyboard::Modifiers::empty();
+        assert_eq!(app.selected_palette_index(), Some(0));
+        assert_eq!(press(&mut app, Named::PageDown, none), Some(PAGE));
+        assert_eq!(press(&mut app, Named::PageDown, none), Some(2 * PAGE));
+        assert_eq!(press(&mut app, Named::PageUp, none), Some(PAGE));
+        assert_eq!(press(&mut app, Named::End, none), Some(count - 1));
+        assert_eq!(
+            press(&mut app, Named::PageDown, none),
+            Some(count - 1),
+            "a page step stops at the end rather than wrapping"
+        );
+        assert_eq!(
+            press(&mut app, Named::ArrowDown, none),
+            Some(0),
+            "Down wraps"
+        );
+        assert_eq!(
+            press(&mut app, Named::ArrowUp, none),
+            Some(count - 1),
+            "Up wraps"
+        );
+        assert_eq!(press(&mut app, Named::Home, none), Some(0));
+        assert_eq!(press(&mut app, Named::PageUp, none), Some(0));
+        // With text in the field, Home and End move its caret, and Ctrl
+        // reaches the ends of the results.
+        drop(app.update(Message::Palette(Action::Query("e".into()))));
+        let count = app.palette.matches.len();
+        assert_eq!(press(&mut app, Named::End, none), Some(0));
+        let command = keyboard::Modifiers::COMMAND;
+        assert_eq!(press(&mut app, Named::End, command), Some(count - 1));
+        assert_eq!(press(&mut app, Named::Home, none), Some(count - 1));
+        assert_eq!(press(&mut app, Named::Home, command), Some(0));
+    }
+
+    /// The keys reveal the result they move to in the frame they move, from
+    /// the view the results last reported, so the rows built are the ones
+    /// scrolled to rather than blank room until the scroll reports.
+    #[test]
+    fn the_keyboard_scrolls_the_results_it_builds_to_the_selection() {
+        let mut app = super::super::tests::context_inspector_test_app(true);
+        drop(app.update(Message::Palette(Action::Open)));
+        let entries: Vec<_> = (0..600)
+            .map(|index| {
+                app.palette_entry(
+                    (
+                        format!("Open workspace: {index}"),
+                        Detail::Text(String::new()),
+                        // Each its own result, as panes are.
+                        Message::Palette(Action::FocusPane(CardId::new())),
+                    ),
+                    false,
+                    false,
+                )
+            })
+            .collect();
+        app.palette.entries = entries;
+        app.palette.matches = (0..600).collect();
+        // The results stand in for the workspace's, which a projection
+        // would build again, so they are told of their view directly.
+        drop(app.update_palette(Action::Scrolled {
+            offset: 0.0,
+            viewport: RESULTS_HEIGHT,
+        }));
+        let key = |app: &mut Cagents, key: keyboard::key::Named| {
+            let event = super::super::tests::KeyPress::named(key).event();
+            drop(app.palette_key_event(&event).expect("the palette's key"));
+        };
+        let shows = |app: &Cagents| {
+            let selected = app.selected_palette_index().unwrap();
+            let scroll = app.palette.scroll;
+            let top = ROWS.top(selected);
+            assert!(
+                top >= scroll && top + ROWS.height <= scroll + RESULTS_HEIGHT,
+                "result {selected} at {top} is outside {scroll}..{}",
+                scroll + RESULTS_HEIGHT
+            );
+            let built = ROWS.built(scroll, RESULTS_HEIGHT, 600);
+            assert!(built.contains(&selected), "{built:?}");
+            assert!(built.len() < 40, "only the rows near view: {built:?}");
+            selected
+        };
+        for _ in 0..40 {
+            key(&mut app, keyboard::key::Named::PageDown);
+        }
+        assert!(shows(&app) > 100);
+        // Up from the first wraps to the last, a long way down.
+        key(&mut app, keyboard::key::Named::Home);
+        assert_eq!(shows(&app), 0);
+        key(&mut app, keyboard::key::Named::ArrowUp);
+        assert_eq!(shows(&app), 599);
+        key(&mut app, keyboard::key::Named::ArrowDown);
+        assert_eq!(shows(&app), 0);
+        // A new page of the palette starts from the top again.
+        drop(app.update(Message::Palette(Action::Open)));
+        assert_eq!(app.palette.scroll, 0.0);
+    }
+
+    #[test]
+    fn a_label_mutes_its_verb_and_place_around_the_matches() {
+        let label = "Focus pane: Build · cagents";
+        fn text<'a>(label: &'a str, query: &str, placed: bool) -> Vec<(&'a str, bool)> {
+            label_marks(label, query, false, placed)
+                .into_iter()
+                .map(|(range, matched)| (&label[range], matched))
+                .collect()
+        }
+        assert_eq!(
+            text(label, "", true),
+            [("Focus pane: ", false), (" · cagents", false)]
+        );
+        assert_eq!(
+            text(label, "cag", true),
+            [
+                ("Focus pane: ", false),
+                (" · ", false),
+                ("cag", true),
+                ("ents", false)
+            ]
+        );
+        assert_eq!(
+            text(label, "bui", true),
+            [
+                ("Focus pane: ", false),
+                ("Bui", true),
+                (" · cagents", false)
+            ]
+        );
+        // A command has no place to mute, and its matches stand alone.
+        assert_eq!(text("New terminal", "term", false), [("term", true)]);
+    }
+
+    #[test]
+    fn many_results_build_only_the_rows_in_and_near_view() {
+        use iced::advanced::{Layout, layout, widget::Operation, widget::Tree};
+        use iced::{Rectangle, Size};
+        struct Rows(usize);
+        impl Operation for Rows {
+            fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+                operate(self);
+            }
+            fn focusable(
+                &mut self,
+                _id: Option<&widget::Id>,
+                _bounds: Rectangle,
+                _state: &mut dyn iced::advanced::widget::operation::Focusable,
+            ) {
+                self.0 += 1;
+            }
+        }
+        let mut app = super::super::tests::context_inspector_test_app(true);
+        drop(app.update(Message::Palette(Action::Open)));
+        let entries: Vec<_> = (0..5_000)
+            .map(|index| {
+                app.palette_entry(
+                    (
+                        format!("Open workspace: {index}"),
+                        Detail::Text(String::new()),
+                        Message::RunCommand(Command::NewTerminal),
+                    ),
+                    false,
+                    false,
+                )
+            })
+            .collect();
+        app.palette.entries = entries;
+        app.palette.matches = (0..5_000).collect();
+        let renderer = super::super::tests::headless_renderer();
+        let mut element = app.palette_surface().unwrap();
+        let mut tree = Tree::new(element.as_widget());
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, Size::new(1000.0, 1600.0)),
+        );
+        let mut rows = Rows(0);
+        element
+            .as_widget_mut()
+            .operate(&mut tree, Layout::new(&node), &renderer, &mut rows);
+        // The field, and three views of rows at most.
+        let view = (RESULTS_HEIGHT / (ROW_HEIGHT + ROW_SPACING)).ceil() as usize;
+        assert!(rows.0 <= 1 + 3 * view + 2, "{} focusable controls", rows.0);
+        assert!(rows.0 > view, "{} focusable controls", rows.0);
     }
 
     fn settings_focus_fixture() -> Cagents {

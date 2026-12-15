@@ -1510,6 +1510,40 @@ pub fn layer<'a, Message: 'a>(
     })
 }
 
+/// `content`, a transient surface such as the command palette, over the
+/// rest of its region, which is inert while it is up: a press of any button
+/// there, or a touch, only `dismiss`es it, as a palette in VS Code or Zed
+/// closes on a click away, and nothing beneath answers the press or shows a
+/// hover meanwhile. Placed as the front of a layer, such as
+/// [`focus_holding_layer`], the press's release stays with the front too,
+/// so it opens no context menu beneath once the surface has closed. Wrap
+/// the surface itself in [`opaque`] so its own presses, such as on its
+/// padding, stay with it rather than reaching the backdrop.
+///
+/// With no `dismiss`, as while a dialog beneath has the reader's attention,
+/// presses beyond `content` go on to what they are over; `content` keeps
+/// its state either way.
+pub fn click_away<'a, Message: Clone + 'a>(
+    content: impl Into<Element<'a, Message>>,
+    dismiss: Option<Message>,
+) -> Element<'a, Message> {
+    let space = || {
+        cosmic::iced::widget::Space::new()
+            .width(Length::Fill)
+            .height(Length::Fill)
+    };
+    let backdrop = match dismiss {
+        Some(dismiss) => opaque(
+            widget::mouse_area(space())
+                .on_press(dismiss.clone())
+                .on_right_press(dismiss.clone())
+                .on_middle_press(dismiss),
+        ),
+        None => space().into(),
+    };
+    layer(backdrop, content.into())
+}
+
 /// `front` over `base` as [`layer`] does, but while `holds_focus`, as for
 /// the command palette, the keyboard stays with `front`: a press on `base`
 /// still does what it would, but no control there keeps keyboard focus from
@@ -1585,7 +1619,49 @@ struct Layers<'a, Message> {
     front_holds_focus: bool,
 }
 
+/// A press the front of a [`Layers`] took, whose release is the front's too.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Held {
+    Button(mouse::Button),
+    Finger(cosmic::iced::touch::Finger),
+}
+
+impl Held {
+    fn pressed(event: &Event) -> Option<Self> {
+        use cosmic::iced::touch;
+        match event {
+            Event::Mouse(mouse::Event::ButtonPressed(button)) => Some(Self::Button(*button)),
+            Event::Touch(touch::Event::FingerPressed { id, .. }) => Some(Self::Finger(*id)),
+            _ => None,
+        }
+    }
+
+    fn released(event: &Event) -> Option<Self> {
+        use cosmic::iced::touch;
+        match event {
+            Event::Mouse(mouse::Event::ButtonReleased(button)) => Some(Self::Button(*button)),
+            Event::Touch(
+                touch::Event::FingerLifted { id, .. } | touch::Event::FingerLost { id, .. },
+            ) => Some(Self::Finger(*id)),
+            _ => None,
+        }
+    }
+}
+
+/// The presses the front of a [`Layers`] took and hasn't seen let go. Their
+/// releases go to the front alone, even once it has closed: a press that
+/// dismissed it, such as a right press beyond the command palette, would
+/// otherwise end in the base, where a release opens a context menu.
+#[derive(Default)]
+struct FrontPresses(Vec<Held>);
+
 impl<Message> Widget<Message, Theme, Renderer> for Layers<'_, Message> {
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::of::<FrontPresses>()
+    }
+    fn state(&self) -> tree::State {
+        tree::State::new(FrontPresses::default())
+    }
     fn children(&self) -> Vec<Tree> {
         self.children.iter().map(Tree::new).collect()
     }
@@ -1660,6 +1736,48 @@ impl<Message> Widget<Message, Theme, Renderer> for Layers<'_, Message> {
         shell: &mut Shell<'_, Message>,
         viewport: &Rectangle,
     ) {
+        let taken = &mut tree.state.downcast_mut::<FrontPresses>().0;
+        // A release the window never saw, as the pointer left it or the
+        // window lost the keyboard, is given up on.
+        if matches!(
+            event,
+            Event::Mouse(mouse::Event::CursorLeft) | Event::Window(window::Event::Unfocused)
+        ) {
+            taken.clear();
+        }
+        if let Some(released) = Held::released(event)
+            && let Some(at) = taken.iter().position(|held| *held == released)
+        {
+            taken.swap_remove(at);
+            let front = layout
+                .children()
+                .nth(1)
+                .expect("layer front")
+                .with_virtual_offset(layout.virtual_offset());
+            self.children[1].as_widget_mut().update(
+                &mut tree.children[1],
+                event,
+                front,
+                cursor,
+                renderer,
+                clipboard,
+                shell,
+                viewport,
+            );
+            shell.capture_event();
+            return;
+        }
+        let pressed = Held::pressed(event);
+        // A press says its button was let go of since, wherever that went,
+        // as when an overlay or a covering layer above took the release.
+        if let Some(pressed) = pressed {
+            tree.state
+                .downcast_mut::<FrontPresses>()
+                .0
+                .retain(|held| *held != pressed);
+        }
+        let pressed = pressed.filter(|_| !shell.is_event_captured());
+        let mut front_took = false;
         if self.front_exclusive
             && matches!(
                 event,
@@ -1822,6 +1940,7 @@ impl<Message> Widget<Message, Theme, Renderer> for Layers<'_, Message> {
             child.as_widget_mut().update(
                 tree, event, layout, cursor, renderer, clipboard, shell, viewport,
             );
+            front_took |= index == 1 && shell.is_event_captured();
             if self.front_exclusive || shell.is_event_captured() {
                 break 'dispatch;
             }
@@ -1833,6 +1952,12 @@ impl<Message> Widget<Message, Theme, Renderer> for Layers<'_, Message> {
                     != mouse::Interaction::None
             {
                 cursor = cursor.levitate();
+            }
+        }
+        if front_took && let Some(pressed) = pressed {
+            let taken = &mut tree.state.downcast_mut::<FrontPresses>().0;
+            if !taken.contains(&pressed) {
+                taken.push(pressed);
             }
         }
         let Some(front_focus) = front_focus else {
@@ -6731,6 +6856,135 @@ mod tests {
             if holds_focus {
                 assert_eq!(focused_controls(&mut tips), [Id::new("held.query")]);
             }
+        }
+    }
+
+    /// A press that closed the front, as a right press beyond the command
+    /// palette does, ends with the front: its release opens no context menu
+    /// beneath, which a menu opens on the release. The front's own presses
+    /// release as they always did, and once it is gone, the base's do too.
+    #[test]
+    fn a_press_the_front_took_releases_there_even_once_it_closed() {
+        use cosmic::iced::{advanced::clipboard, advanced::layout};
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Seen {
+            Dismiss,
+            BaseRelease(mouse::Button),
+            FrontRelease,
+        }
+        let view = |open: bool| {
+            let base = widget::mouse_area(
+                cosmic::iced::widget::Space::new()
+                    .width(Length::Fill)
+                    .height(Length::Fill),
+            )
+            .on_release(Seen::BaseRelease(mouse::Button::Left))
+            .on_right_release(Seen::BaseRelease(mouse::Button::Right))
+            .on_middle_release(Seen::BaseRelease(mouse::Button::Middle));
+            let front: Element<'_, Seen> = if open {
+                click_away(
+                    widget::mouse_area(cosmic::iced::widget::Space::new().width(40).height(40))
+                        .on_release(Seen::FrontRelease),
+                    Some(Seen::Dismiss),
+                )
+            } else {
+                cosmic::iced::widget::Space::new().into()
+            };
+            focus_holding_layer(base.into(), front, open)
+        };
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let mut element = view(true);
+        let mut tree = Tree::new(element.as_widget());
+        let send = |element: &mut Element<'_, Seen>, tree: &mut Tree, event, at: Point| {
+            let node = element.as_widget_mut().layout(
+                tree,
+                &renderer,
+                &layout::Limits::new(Size::ZERO, Size::new(400.0, 300.0)),
+            );
+            let mut published = Vec::new();
+            let mut shell = Shell::new(&mut published);
+            element.as_widget_mut().update(
+                tree,
+                &event,
+                Layout::new(&node),
+                mouse::Cursor::Available(at),
+                &renderer,
+                &mut clipboard::Null,
+                &mut shell,
+                &Rectangle::new(Point::ORIGIN, Size::new(400.0, 300.0)),
+            );
+            published
+        };
+        let beyond = Point::new(200.0, 200.0);
+        let press = |button| Event::Mouse(mouse::Event::ButtonPressed(button));
+        let release = |button| Event::Mouse(mouse::Event::ButtonReleased(button));
+        for button in [
+            mouse::Button::Right,
+            mouse::Button::Left,
+            mouse::Button::Middle,
+        ] {
+            element = view(true);
+            tree.diff(element.as_widget_mut());
+            assert_eq!(
+                send(&mut element, &mut tree, press(button), beyond),
+                [Seen::Dismiss]
+            );
+            // The press closed the front before its release arrives.
+            element = view(false);
+            tree.diff(element.as_widget_mut());
+            assert_eq!(
+                send(&mut element, &mut tree, release(button), beyond),
+                [],
+                "the {button:?} release of the dismissing press reached the base"
+            );
+            // The next click beneath is the base's, release and all.
+            let _ = send(&mut element, &mut tree, press(button), beyond);
+            assert_eq!(
+                send(&mut element, &mut tree, release(button), beyond),
+                [Seen::BaseRelease(button)]
+            );
+        }
+        // A press on the front itself releases there.
+        element = view(true);
+        tree.diff(element.as_widget_mut());
+        let on_front = Point::new(20.0, 20.0);
+        let _ = send(
+            &mut element,
+            &mut tree,
+            press(mouse::Button::Left),
+            on_front,
+        );
+        assert_eq!(
+            send(
+                &mut element,
+                &mut tree,
+                release(mouse::Button::Left),
+                on_front
+            ),
+            [Seen::FrontRelease]
+        );
+        // A release that never came, as when the pointer left the window or
+        // something above took it, is not waited for: the next click beneath
+        // is the base's.
+        for lost in [Some(Event::Mouse(mouse::Event::CursorLeft)), None] {
+            element = view(true);
+            tree.diff(element.as_widget_mut());
+            let _ = send(&mut element, &mut tree, press(mouse::Button::Right), beyond);
+            element = view(false);
+            tree.diff(element.as_widget_mut());
+            if let Some(lost) = lost {
+                let _ = send(&mut element, &mut tree, lost, beyond);
+            }
+            let _ = send(&mut element, &mut tree, press(mouse::Button::Right), beyond);
+            assert_eq!(
+                send(
+                    &mut element,
+                    &mut tree,
+                    release(mouse::Button::Right),
+                    beyond
+                ),
+                [Seen::BaseRelease(mouse::Button::Right)]
+            );
         }
     }
 
