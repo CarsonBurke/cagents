@@ -14166,3 +14166,199 @@ fn symbol_information_dismisses_from_its_close_action() {
     assert!(runtime.language.hover_items().is_empty());
     assert!(runtime.language.hover_at.is_none());
 }
+
+/// The first and last pixel rows of `element`, drawn `width` x `height` on
+/// the dark palette, that carry ink in `columns`: pixels that differ from the
+/// element's own background at its far right edge on the same row.
+fn ink_rows(
+    mut element: Element<'_, RepositoryAction>,
+    (width, height): (u32, u32),
+    columns: Range<u32>,
+) -> (usize, usize) {
+    use cosmic::iced::advanced::renderer::{Headless, Style};
+    use cosmic::iced::{Color, Rectangle, Size};
+
+    let mut renderer = headless_renderer();
+    let mut tree = Tree::new(element.as_widget());
+    let viewport = Rectangle::with_size(Size::new(width as f32, height as f32));
+    let node = element.as_widget_mut().layout(
+        &mut tree,
+        &renderer,
+        &layout::Limits::new(Size::ZERO, viewport.size()),
+    );
+    element.as_widget().draw(
+        &tree,
+        &mut renderer,
+        &cosmic::Theme::dark(),
+        &Style::default(),
+        Layout::new(&node),
+        iced::mouse::Cursor::Unavailable,
+        &viewport,
+    );
+    let pixels = renderer.screenshot(Size::new(width, height), 1.0, Color::BLACK);
+    let pixel = |x: u32, y: u32| {
+        let at = ((y * width + x) * 4) as usize;
+        [pixels[at], pixels[at + 1], pixels[at + 2]]
+    };
+    let inked: Vec<usize> = (0..height)
+        .filter(|&y| {
+            let background = pixel(width - 1, y);
+            columns.clone().any(|x| {
+                pixel(x, y)
+                    .iter()
+                    .zip(background)
+                    .any(|(ink, ground)| ink.abs_diff(ground) > 48)
+            })
+        })
+        .map(|y| y as usize)
+        .collect();
+    (
+        *inked.first().expect("something drew in those columns"),
+        *inked.last().unwrap(),
+    )
+}
+
+/// The row height, and the pixel rows a fold row's label inks, at
+/// `font_size` and `line_height`.
+fn fold_label_ink(font_size: f32, line_height: f32) -> (f32, (usize, usize)) {
+    let card = CardId::new();
+    let (mut runtime, _) = diff_runtime(card);
+    runtime.editor_font_size = font_size;
+    runtime.line_height = line_height;
+    load_fresh_diff(&mut runtime, card, two_change_model());
+    let model = runtime.diff_model().expect("the fixture computed a diff");
+    let DisplayRow::Fold { fold, rows } = runtime
+        .diff_layout()
+        .unwrap()
+        .folded(DiffMode::Inline)
+        .row(0)
+    else {
+        panic!("the fixture opens on a fold");
+    };
+    let row_height = runtime.diff_typography().line_height;
+    let width = 600;
+    let gutter = 44.0;
+    let element = diff_fold_row(
+        card,
+        &runtime,
+        model,
+        DiffFold {
+            fold,
+            hidden: rows,
+            discussions: 1,
+        },
+        gutter,
+        width as f32,
+    );
+    // The label's columns, right of the gutter that holds the reveals.
+    let label = (gutter + DIFF_MARKER_WIDTH + 2.0 * DIFF_ROW_PADDING).ceil() as u32;
+    let ink = ink_rows(element, (width, row_height.ceil() as u32), label..width / 2);
+    (row_height, ink)
+}
+
+/// A folded run's label sits on the middle of its row at every editor size
+/// and line height, and none of it is cut off.
+///
+/// The label used to keep the body preset's 21px line box at 12px and add
+/// 2px of padding above it, so in a row no taller than that it was squeezed
+/// and drawn from the top: low, with its descenders clipped. Ink is not
+/// symmetric about a font's em box, so the check is that its offset from the
+/// row's middle is the same in short rows as in tall ones.
+#[test]
+fn a_folded_runs_label_is_centred_in_its_row() {
+    let measured: Vec<_> = [
+        (14.0, 1.5),
+        (14.0, 1.2),
+        (13.0, 1.4),
+        (14.0, 2.0),
+        (18.0, 2.0),
+    ]
+    .into_iter()
+    .map(|(size, line_height)| {
+        let (row, ink) = fold_label_ink(size, line_height);
+        (size, line_height, row, ink)
+    })
+    .collect();
+    for &(size, line_height, row, (first, last)) in &measured {
+        assert!(
+            first > 0 && (last as f32) < row.ceil() - 1.0,
+            "at {size}px x {line_height} the label is cut off: ink {first}..={last} in a {row}px row; all: {measured:?}"
+        );
+    }
+    let offsets: Vec<f32> = measured
+        .iter()
+        .map(|&(_, _, row, (first, last))| (first + last) as f32 / 2.0 - (row - 1.0) / 2.0)
+        .collect();
+    let (low, high) = offsets
+        .iter()
+        .fold((f32::MAX, f32::MIN), |(low, high), &offset| {
+            (low.min(offset), high.max(offset))
+        });
+    assert!(
+        high - low <= 1.5,
+        "the label moves within its row as the row's height changes: {offsets:?} for {measured:?}"
+    );
+}
+
+/// A diff row's line number sits on the middle of its row, as its code does,
+/// at any editor size and line height, and where a plain row's does when
+/// it can be pressed to comment.
+///
+/// It used to keep the caption's 17px line box at the top of the row, above
+/// the code's centred line, and a comment target, being a button, lays its
+/// content out from its top too.
+#[test]
+fn a_diff_rows_line_number_is_centred_in_its_row() {
+    let card = CardId::new();
+    let (mut runtime, _) = diff_runtime(card);
+    let model = two_change_model();
+    let row = model
+        .inline_rows
+        .iter()
+        .find(|row| row.old_line == Some(128))
+        .expect("the fixture has line 128");
+    let gutter = 44.0;
+    let mut offsets = Vec::new();
+    for (size, line_height) in [(14.0, 1.5), (14.0, 1.2), (14.0, 2.0), (18.0, 2.0)] {
+        runtime.editor_font_size = size;
+        runtime.line_height = line_height;
+        let typography = runtime.diff_typography();
+        let height = typography.line_height.ceil() as u32;
+        let ink = |action: Option<RepositoryAction>| {
+            ink_rows(
+                inline_diff_row_with_review(
+                    row,
+                    &model.syntax,
+                    gutter,
+                    200.0,
+                    0.0,
+                    action,
+                    typography,
+                ),
+                (2 * gutter as u32 + 260, height),
+                // The new side's number: a context row takes comments there.
+                gutter as u32..2 * gutter as u32,
+            )
+        };
+        let plain = ink(None);
+        assert_eq!(
+            ink(Some(RepositoryAction::NextChange { card })),
+            plain,
+            "at {size}px x {line_height} a commentable number moved"
+        );
+        assert!(
+            plain.0 > 0 && plain.1 + 1 < height as usize,
+            "at {size}px x {line_height} the number {plain:?} is cut off in {height}px"
+        );
+        offsets.push((plain.0 + plain.1) as f32 / 2.0 - (typography.line_height - 1.0) / 2.0);
+    }
+    let (low, high) = offsets
+        .iter()
+        .fold((f32::MAX, f32::MIN), |(low, high), &offset| {
+            (low.min(offset), high.max(offset))
+        });
+    assert!(
+        high - low <= 1.5,
+        "the number moves within its row as the row's height changes: {offsets:?}"
+    );
+}
