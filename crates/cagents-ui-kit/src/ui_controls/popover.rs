@@ -28,6 +28,8 @@ use crate::design::{self, space};
 pub struct Close<Message> {
     outside: Message,
     dismiss: Message,
+    /// Where Escape returns the keyboard.
+    opener: widget::Id,
     /// Whether Escape dismisses it wherever the keyboard is, rather than
     /// only from inside it.
     from_anywhere: bool,
@@ -57,7 +59,8 @@ impl<Message> Close<Message> {
     ) -> Self {
         Self {
             outside,
-            dismiss: dismiss(opener),
+            dismiss: dismiss(opener.clone()),
+            opener,
             from_anywhere: true,
             closes: Outside::BeyondAnchor,
         }
@@ -97,11 +100,12 @@ impl<Message> Close<Message> {
 /// click would ring the opener for a reader who isn't on the keyboard, so
 /// then a later Tab only continues from it, as it would from focus there.
 ///
-/// Nor is focus returned while a surface such as the command palette holds
-/// the keyboard over the window: the popover closed because it took its
-/// place, and the keyboard is the surface's.
+/// Nor is focus returned to the opener of a popover that a surface such as
+/// the command palette closed as it took the keyboard over the window, while
+/// it holds it: the popover closed because the surface took its place, and
+/// the keyboard is the surface's. Any other popover's opener takes it back.
 pub fn return_focus<T>(opener: widget::Id) -> iced::Task<T> {
-    if crate::interaction::front_holds_keyboard() {
+    if crate::interaction::closed_beneath_front(&opener) {
         return iced::Task::none();
     }
     if crate::interaction::pointer_pressed_last() {
@@ -219,6 +223,7 @@ pub fn menu_anchor<'a, Message: Clone + 'a>(
     Element::new(Dismissal {
         content: anchor.into(),
         outside: close,
+        opener: None,
         closes: Outside::Menu,
         holds_keys: true,
         placed: None,
@@ -326,6 +331,7 @@ pub fn surface_popover<'a, Message: Clone + 'a>(
     Element::new(Dismissal {
         content: anchor.into(),
         outside: placed.is_some().then_some(close.outside),
+        opener: Some(close.opener),
         closes: close.closes,
         holds_keys: false,
         placed,
@@ -418,6 +424,7 @@ pub fn surface_overlay_anchor<'a, Message: Clone + 'a>(
     Element::new(Dismissal {
         content: anchor.into(),
         outside: None,
+        opener: None,
         closes: Outside::BeyondAnchor,
         holds_keys: false,
         placed,
@@ -1047,6 +1054,8 @@ struct Dismissal<'a, Message> {
     content: Element<'a, Message>,
     /// The message that closes the open popover; `None` while it is closed.
     outside: Option<Message>,
+    /// Where Escape returns the keyboard from the popover, if it does.
+    opener: Option<widget::Id>,
     closes: Outside,
     /// While it is open, key presses stop here, short of the content: a
     /// menu drawn as its own surface takes no keyboard focus, and the
@@ -1268,10 +1277,14 @@ impl<Message: Clone> iced::advanced::Widget<Message, cosmic::Theme, cosmic::Rend
         viewport: &iced::Rectangle,
     ) {
         // Asked to close by what took its place, it closes as a press
-        // outside closes it.
+        // outside closes it, and its opener doesn't take the keyboard back
+        // from what did.
         if tree.state.downcast_mut::<HeldKeys>().3.take()
             && let Some(outside) = &self.outside
         {
+            if let Some(opener) = &self.opener {
+                crate::interaction::closed_by_front(opener.clone());
+            }
             shell.publish(outside.clone());
         }
         let over_anchor = cursor.is_over(layout.bounds());
@@ -1746,6 +1759,7 @@ fn framed<'a, Message: Clone + 'static>(
     let Close {
         outside,
         dismiss,
+        opener,
         from_anywhere,
         closes,
     } = close;
@@ -1769,6 +1783,7 @@ fn framed<'a, Message: Clone + 'static>(
     Element::new(Dismissal {
         content: popup.into(),
         outside: open.then_some(outside),
+        opener: Some(opener),
         closes,
         holds_keys: false,
         placed: None,

@@ -7,6 +7,8 @@
 //! come back as the front closed, as a chat's account picker did after a
 //! click away from the palette, and take a second click to close. So as the
 //! front opens it asks each of them to close, as a press outside it would.
+//! A COSMIC dropdown's open menu closes too: it offers its state while open
+//! (see `vendor/libcosmic/PATCH.md`).
 
 use super::*;
 
@@ -48,25 +50,46 @@ impl Operation for CloseRaised {
         if let Some(raised) = state.downcast_mut::<Raised>() {
             raised.asked = true;
             self.asked += 1;
+        } else if let Some(dropdown) = state.downcast_mut::<widget::dropdown::State>() {
+            // A dropdown's menu has no message to close with; it closes
+            // itself, as it does when its control loses the keyboard.
+            widget::dropdown::operation::Dropdown::close(dropdown);
+            self.asked += 1;
         }
     }
 }
 
 thread_local! {
-    /// Whether a front holds the keyboard over the window, as the command
-    /// palette does: see [`front_holds_keyboard`].
-    static FRONT_HOLDS_KEYBOARD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The openers of the popovers a front that holds the keyboard over the
+    /// window, such as the command palette, closed: see
+    /// [`closed_beneath_front`].
+    static CLOSED_BENEATH_FRONT: std::cell::RefCell<Vec<Id>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// Whether a front, such as the command palette, holds the keyboard over the
-/// window, so nothing beneath it is to take the keyboard back: a popup it
-/// closed hands no focus back to its opener.
-pub fn front_holds_keyboard() -> bool {
-    FRONT_HOLDS_KEYBOARD.with(std::cell::Cell::get)
+/// Records that a front holding the keyboard closed the popover `opener`
+/// opened, so that closing hands the keyboard back to no one: it is the
+/// front's.
+pub(crate) fn closed_by_front(opener: Id) {
+    CLOSED_BENEATH_FRONT.with_borrow_mut(|closed| {
+        if !closed.contains(&opener) {
+            closed.push(opener);
+        }
+    });
 }
 
-pub(super) fn set_front_holds_keyboard(holds: bool) {
-    FRONT_HOLDS_KEYBOARD.with(|cell| cell.set(holds));
+/// Whether the popover `opener` opened was closed by a front that still
+/// holds the keyboard over the window, such as the command palette, so its
+/// opener isn't to take the keyboard back. Every other popover's opener
+/// may, a dialog's over the front included.
+pub(crate) fn closed_beneath_front(opener: &Id) -> bool {
+    CLOSED_BENEATH_FRONT.with_borrow(|closed| closed.contains(opener))
+}
+
+/// The front let go of the keyboard, or is gone: the popovers it closed are
+/// ordinary again, to be opened and closed as ever.
+pub(super) fn front_released() {
+    CLOSED_BENEATH_FRONT.with_borrow_mut(Vec::clear);
 }
 
 /// `content`, a backdrop over which every press, of any button, including

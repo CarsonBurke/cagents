@@ -27,7 +27,8 @@ mod context_menu;
 mod keyed_list;
 mod raised;
 pub(crate) use raised::Raised;
-pub use raised::{dismissing_backdrop, front_holds_keyboard};
+pub use raised::dismissing_backdrop;
+pub(crate) use raised::{closed_beneath_front, closed_by_front};
 mod list_navigation;
 pub use list_navigation::{UniformRows, reveal_list_selection, selection_offset};
 mod reveal_focus;
@@ -1664,7 +1665,7 @@ impl Drop for FrontPresses {
     /// place in the view, holds it no longer.
     fn drop(&mut self) {
         if self.1 {
-            raised::set_front_holds_keyboard(false);
+            raised::front_released();
         }
     }
 }
@@ -1752,7 +1753,9 @@ impl<Message> Widget<Message, Theme, Renderer> for Layers<'_, Message> {
     ) {
         let held = &mut tree.state.downcast_mut::<FrontPresses>().1;
         if std::mem::replace(held, self.front_holds_focus) != self.front_holds_focus {
-            raised::set_front_holds_keyboard(self.front_holds_focus);
+            if !self.front_holds_focus {
+                raised::front_released();
+            }
             // A popup raised beneath, such as a chat's account picker, would
             // wait hidden for the front to close and come back then, to be
             // closed with a second click: the front takes its place instead.
@@ -8440,11 +8443,13 @@ mod tests {
         published
     }
 
-    /// A popup the window raised, such as a chat's account picker or a
-    /// composer's menu, closes as a front such as the command palette takes
-    /// the keyboard over it, as a press outside it would close it, so it
-    /// doesn't wait hidden beneath to come back as the front closes. A
-    /// popover it closes hands the keyboard back to no opener meanwhile.
+    /// A popup the window raised, such as a chat's account picker, a
+    /// composer's menu or a dropdown's menu, closes as a front such as the
+    /// command palette takes the keyboard over it, as a press outside it
+    /// would close it, so it doesn't wait hidden beneath to come back as the
+    /// front closes. A popover it closed hands the keyboard back to its
+    /// opener only once the front has let go of it; any other popover's
+    /// opener, such as one in a dialog over the front, takes it back as ever.
     #[test]
     fn a_front_taking_the_keyboard_closes_the_popups_raised_beneath() {
         #[derive(Clone, Debug, PartialEq)]
@@ -8452,6 +8457,18 @@ mod tests {
             PickerOutside,
             PickerEscape,
             ComposerClosed,
+            Chose(usize),
+        }
+        /// How many dropdown menus are open in the tree it runs over.
+        #[derive(Default)]
+        struct OpenDropdowns(usize);
+        impl Operation for OpenDropdowns {
+            fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+                visit(self);
+            }
+            fn custom(&mut self, _: Option<&Id>, _: Rectangle, state: &mut dyn std::any::Any) {
+                self.0 += usize::from(state.is::<widget::dropdown::State>());
+            }
         }
         let view = |front_open: bool, popups_open: bool| {
             let content = || -> Element<'_, Seen> {
@@ -8460,6 +8477,9 @@ mod tests {
                     .height(40)
                     .into()
             };
+            let dropdown =
+                crate::ui_controls::field::select(&["Light", "Dark"][..], Some(0), Seen::Chose)
+                    .width(120);
             let picker = crate::ui_controls::popover(
                 widget::button::text("Account"),
                 popups_open.then(content),
@@ -8476,6 +8496,7 @@ mod tests {
                 Seen::ComposerClosed,
             );
             let base = widget::column::with_children(vec![
+                dropdown.into(),
                 widget::Space::new().height(100).into(),
                 picker,
                 composer,
@@ -8487,6 +8508,22 @@ mod tests {
             };
             focus_holding_layer(base.into(), front, front_open)
         };
+        let open_dropdowns = |element: &mut Element<'_, Seen>, tree: &mut Tree| {
+            let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+            let node = element.as_widget_mut().layout(
+                tree,
+                &renderer,
+                &layout::Limits::new(Size::ZERO, Size::new(400.0, 300.0)),
+            );
+            let mut open = OpenDropdowns::default();
+            element
+                .as_widget_mut()
+                .operate(tree, Layout::new(&node), &renderer, &mut open);
+            open.0
+        };
+        let focus_returns = |opener: &'static str| {
+            crate::ui_controls::return_focus::<()>(Id::new(opener)).units() > 0
+        };
         let redraw = Event::Window(window::Event::RedrawRequested(
             cosmic::iced::time::Instant::now(),
         ));
@@ -8494,18 +8531,32 @@ mod tests {
         let mut element = view(false, true);
         let mut tree = Tree::new(element.as_widget());
         assert_eq!(sent(&mut element, &mut tree, &redraw, away), []);
-        assert!(!front_holds_keyboard());
+        let on_dropdown = Point::new(10.0, 10.0);
+        let press = Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
+        let _ = sent(&mut element, &mut tree, &press, on_dropdown);
+        assert_eq!(
+            open_dropdowns(&mut element, &mut tree),
+            1,
+            "a click opened it"
+        );
+        assert!(focus_returns("raised.opener"));
         element = view(true, true);
         tree.diff(element.as_widget_mut());
         let mut closed = sent(&mut element, &mut tree, &redraw, away);
         closed.sort_by_key(|seen| format!("{seen:?}"));
         assert_eq!(closed, [Seen::ComposerClosed, Seen::PickerOutside]);
-        assert!(front_holds_keyboard(), "a closed popover returns no focus");
-        let returned: cosmic::iced::Task<()> =
-            crate::ui_controls::return_focus(Id::new("raised.opener"));
+        assert_eq!(
+            open_dropdowns(&mut element, &mut tree),
+            0,
+            "the dropdown closed"
+        );
         assert!(
-            returned.units() == 0,
+            !focus_returns("raised.opener"),
             "no focus goes back beneath the front"
+        );
+        assert!(
+            focus_returns("dialog.opener"),
+            "a popover the front didn't close returns focus as ever"
         );
         // Asked once: the app closed them, and nothing more is asked.
         element = view(true, false);
@@ -8519,17 +8570,20 @@ mod tests {
         tree.diff(element.as_widget_mut());
         assert_eq!(sent(&mut element, &mut tree, &redraw, away), []);
         assert!(
-            !front_holds_keyboard(),
+            focus_returns("raised.opener"),
             "the keyboard is the window's again"
         );
         // A front whose window closed while it held the keyboard holds it
         // no longer.
-        element = view(true, false);
+        element = view(true, true);
         tree.diff(element.as_widget_mut());
         let _ = sent(&mut element, &mut tree, &redraw, away);
-        assert!(front_holds_keyboard());
+        assert!(!focus_returns("raised.opener"));
         drop((element, tree));
-        assert!(!front_holds_keyboard(), "a closed window's front let go");
+        assert!(
+            focus_returns("raised.opener"),
+            "a closed window's front let go"
+        );
     }
 
     /// A press of any button beyond a transient surface, Back and Forward

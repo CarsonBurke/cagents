@@ -358,6 +358,12 @@ where
                 tree.state.downcast_mut::<State>(),
             );
         }
+        // An open menu offers its state, so an operation can close it
+        // through `operation::Dropdown`.
+        let state = tree.state.downcast_mut::<State>();
+        if state.is_open.load(Ordering::SeqCst) && !state.close_operation {
+            operation.custom(self.id.as_ref(), layout.bounds(), state);
+        }
     }
 
     fn id(&self) -> Option<Id> {
