@@ -1,20 +1,23 @@
-// The link preview cards for feature pages and the download page: the page's name and summary
-// beside its lead screenshot, in the site's dark theme, as one HTML document
+// The link preview cards for feature pages and the download page: the page's
+// name and summary beside its lead screenshot, or the download page's beside
+// the home page's hero window, in the site's dark theme, as one HTML document
 // with its fonts and images inlined. scripts/og-images.mjs draws each into
 // public/og/NAME.png and records a digest of the document it drew, so the
 // tests can tell when an image no longer matches its page.
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { features } from "./features.js";
+import { HERO_RENDERS } from "./hero-render.js";
 import { escapeHtml } from "./html.js";
 import { SOCIAL_IMAGE_SIZE } from "./seo.js";
 
 export const DIGESTS = "public/og/digests.json";
 
-// Every page with a preview of its own: the feature pages, and the download page.
+// Every page with a preview of its own: the feature pages, with their lead
+// screenshot's dark capture, and the download page, with the hero window.
 export const PREVIEWS = {
   ...features,
-  download: { name: "Download cagents", summary: "For x86_64 Linux and Apple Silicon Macs, with install commands and checksums.", screenshot: "workspace" },
+  download: { name: "Download cagents", summary: "For x86_64 Linux and Apple Silicon Macs, with install commands and checksums.", image: HERO_RENDERS.dark },
 };
 
 const dataUrl = (root, path, type) => `data:${type};base64,${readFileSync(new URL(path, root)).toString("base64")}`;
@@ -73,7 +76,7 @@ export function previewCard(root, key) {
   const fonts = ["regular", "semibold", "bold"].map((weight, index) =>
     `@font-face { font-family: "Open Sans"; font-weight: ${[400, 600, 700][index]}; src: url(${dataUrl(root, `public/fonts/open-sans-${weight}.woff2`, "font/woff2")}); }`);
   const brand = dataUrl(root, "public/icon.svg", "image/svg+xml");
-  const screenshot = dataUrl(root, `src/screens/${feature.screenshot}-dark.webp`, "image/webp");
+  const screenshot = dataUrl(root, feature.image ?? `src/screens/${feature.screenshot}-dark.webp`, "image/webp");
   const html = cardHtml({ ...feature, screenshot, fonts, brand });
   return { html, digest: createHash("sha256").update(html).digest("hex") };
 }

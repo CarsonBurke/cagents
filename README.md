@@ -16,8 +16,8 @@
 > This product is in beta. Expect bugs.
 
 <picture>
-  <source media="(prefers-color-scheme: light)" srcset="website/src/screens/workspace-light.webp">
-  <img src="website/src/screens/workspace-dark.webp" width="1600" alt="The project sidebar beside a channel with two agents: Claude Code has fixed a token refresh race and opened a pull request, while Codex runs the full test suite against its plan.">
+  <source media="(prefers-color-scheme: light)" srcset="website/renders/hero-light.webp">
+  <img src="website/renders/hero-dark.webp" width="1245" alt="A cagents channel where Claude Code, working to its pinned plan, adds webhook retries with backoff while Codex reviews the change, beside the project sidebar and each account's remaining allowance.">
 </picture>
 
 The development environment built around agents. Run Claude Code,

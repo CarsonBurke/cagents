@@ -9,7 +9,8 @@ import { renderSitePage } from "../lib/page.js";
 import { pages } from "../lib/pages.js";
 import { PLATFORMS } from "../lib/release.js";
 import { loadCurated, releaseNotes } from "../lib/releases.js";
-import { loadScreens, renderPage, sharedThemes } from "../lib/screens.js";
+import { HERO_ALT, HERO_DIGEST, HERO_RENDERS, HERO_SCALE, heroDigest, windowRules } from "../lib/hero-render.js";
+import { loadScreens, renderPage, sharedThemes, webpSize } from "../lib/screens.js";
 
 const root = new URL("../", import.meta.url);
 const repository = new URL("../", root);
@@ -34,8 +35,7 @@ test("every screenshot screens.json lists is shown on some page", () => {
   const shown = new Set(Object.values(pages).flatMap(({ source }) =>
     [...readFileSync(new URL(source, root), "utf8").matchAll(/<!--(?:screenshot:([a-z0-9-]+?)(?::eager)?|compare:([a-z0-9-]+?):([a-z0-9-]+?))-->/g)]
       .flatMap((names) => names.slice(1).filter(Boolean))));
-  // A preview-only capture draws a page's link preview, not its body.
-  assert.deepEqual(Object.keys(screens).filter((name) => !screens[name].previewOnly && !shown.has(name)), []);
+  assert.deepEqual(Object.keys(screens).filter((name) => !shown.has(name)), []);
 });
 
 test("every screenshot has both formats in every theme it lists, at a sensible weight", () => {
@@ -75,7 +75,7 @@ test("each screenshot links directly to its fallback image", () => {
       linked.add(path);
     }
   }
-  assert.equal(linked.size, Object.values(screens).filter((screen) => !screen.previewOnly).length);
+  assert.equal(linked.size, Object.keys(screens).length);
 });
 
 // GitHub's anchor for a Markdown heading.
@@ -160,7 +160,7 @@ test("the README's screenshots are in the repository", () => {
   for (const path of paths) assert.ok(existsSync(new URL(path, repository)), `${path} is missing`);
 });
 
-test("the README opens with the homepage hero's headline, lede and capture", () => {
+test("the README opens with the homepage hero's headline and lede", () => {
   const readme = readFileSync(new URL("README.md", repository), "utf8");
   const words = (text) => text.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
   const headline = words(source.match(/<h1 id="hero-title">([\s\S]*?)<\/h1>/)[1]);
@@ -170,9 +170,48 @@ test("the README opens with the homepage hero's headline, lede and capture", () 
   assert.equal(words(tagline[1]), headline);
   const intro = readme.split("</picture>")[1].trim().split(/\n\s*\n/)[0];
   assert.equal(words(intro), lede);
-  const alt = readme.match(/<img src="website\/src\/screens\/workspace-[a-z]+\.webp"[^>]*alt="([^"]*)"/);
-  assert.ok(alt, "the README shows the workspace capture");
-  assert.equal(alt[1], screens.workspace.alt);
+});
+
+test("the README's picture is the hero window, rendered from the hero as it is now", () => {
+  const readme = readFileSync(new URL("README.md", repository), "utf8");
+  const picture = readme.match(/<picture>([\s\S]*?)<\/picture>/)[1];
+  assert.equal(picture.match(/<source media="\(prefers-color-scheme: light\)" srcset="([^"]+)">/)?.[1], `website/${HERO_RENDERS.light}`);
+  const image = picture.match(/<img src="([^"]+)" width="(\d+)" alt="([^"]*)">/);
+  assert.ok(image, "the README's picture has a fallback image");
+  const [, src, width, alt] = image;
+  assert.equal(src, `website/${HERO_RENDERS.dark}`);
+  assert.equal(alt, HERO_ALT);
+  const sizes = Object.values(HERO_RENDERS).map((path) => webpSize(readFileSync(new URL(path, root))));
+  assert.deepEqual(sizes[1], sizes[0], "both renders are the same size");
+  assert.equal(Number(width), Math.round(sizes[0].width / HERO_SCALE));
+  const { digest } = JSON.parse(readFileSync(new URL(HERO_DIGEST, root), "utf8"));
+  assert.equal(digest, heroDigest(root), "the hero renders are out of date: run npm run hero-renders, then npm run og-images");
+});
+
+test("the hero renders' digest takes the styles that can reach the window, not the rest of the page's", () => {
+  const css = `@charset "utf-8";
+    /* page */ .nav { color: red; }
+    @font-face { font-family: x; src: url(x.woff2); }
+    :root { --page: blue; --sans: var(--face), sans-serif; --face: x; --line: red }
+    @media (prefers-color-scheme: light) { :root { --page: white; } }
+    .a-window .i, /* the nav's too */ .nav-item { width: 16px; color: var(--line); }
+    .a-window { font-family: var(--sans); }
+    @media (max-width: 640px) { .nav { gap: 0; } .hero-frame { aspect-ratio: 4 / 5; } }
+    @supports (container-type: inline-size) { @container (min-width: 1px) { .a-tab { gap: 2px; } } }
+    @media (hover: none) { .nav { gap: 1px; } }
+    .hero-copy { margin: 0; }
+    @keyframes a-spin { to { transform: rotate(1turn); } }
+    @keyframes fade { to { opacity: 0; } }`;
+  assert.deepEqual(windowRules(css).map((rule) => rule.replace(/\s+/g, " ")), [
+    ":root{--sans: var(--face), sans-serif;--face: x;--line: red}",
+    "@font-face{font-family: x; src: url(x.woff2);}",
+    ".a-window .i, .nav-item{width: 16px; color: var(--line);}",
+    ".a-window{font-family: var(--sans);}",
+    "@media (max-width: 640px){.hero-frame{aspect-ratio: 4 / 5;}}",
+    "@supports (container-type: inline-size){@container (min-width: 1px){.a-tab{gap: 2px;}}}",
+    "@keyframes a-spin{to { transform: rotate(1turn); }}",
+  ]);
+  assert.throws(() => windowRules(".a-x { content: \"}\" } .a-y {}"), /unmatched/);
 });
 
 // Made-up captures with the given themes, without reading any files.

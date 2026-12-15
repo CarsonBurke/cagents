@@ -8,7 +8,8 @@
     "build": "npm test && vite build",
     "test": "node --test",
     "preview": "vite preview",
-    "og-images": "node scripts/og-images.mjs"
+    "og-images": "node scripts/og-images.mjs",
+    "hero-renders": "node scripts/hero-renders.mjs"
   },
   "devDependencies": {
     "playwright-core": "^1.65.1",
