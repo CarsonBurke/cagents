@@ -30307,7 +30307,9 @@ fn composer_menu_names_commands_and_skills_into_the_draft() {
     assert!(chat_runtime(&app, card).composer_search_focused);
     drop(app.handle_chat_ui(Action::ComposerSearchFocus(target, false)));
     assert!(!chat_runtime(&app, card).composer_search_focused);
-    drop(app.handle_chat_ui(Action::ComposerSearchFocus(target, true)));
+    // Typing there, however the keyboard came back, gives it the key again.
+    drop(app.handle_chat_ui(Action::ComposerActionsQuery(target, String::new())));
+    assert!(chat_runtime(&app, card).composer_search_focused);
 
     // Enter in the search chooses the first entry it lists: an empty
     // draft takes the command at its head.

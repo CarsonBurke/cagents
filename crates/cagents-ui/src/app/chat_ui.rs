@@ -24002,6 +24002,9 @@ impl Cagents {
             Action::ComposerActionsQuery(target, query) => {
                 if let Some(runtime) = self.chat_runtime_mut(target) {
                     runtime.composer_actions_query = query;
+                    // Typing there says the search has the keyboard, which
+                    // Shift+Tab back into it does not report.
+                    runtime.composer_search_focused = true;
                 }
             }
             Action::ComposerSearchFocus(target, focused) => {
@@ -24090,6 +24093,10 @@ impl Cagents {
                 if let Some(runtime) = self.chat_runtime_mut(target) {
                     runtime.composer_actions = true;
                     runtime.branch_picker = open;
+                    // The fork chooser replaces the search without its
+                    // reporting the keyboard gone, and Back returns to the
+                    // menu with the search unfocused.
+                    runtime.composer_search_focused = false;
                     if open {
                         runtime.changes.close();
                     }
