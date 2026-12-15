@@ -13570,10 +13570,10 @@ fn attachment_paths_are_exact_and_relative_to_the_provider_cwd() {
     .concat();
     std::fs::write(provider_cwd.join("tree-real-expanded.png"), &child).unwrap();
     let block = |name: &str| {
-        attachment_block(
-            &crate::chat::protocol::file_references::absolute(&provider_cwd, Path::new(name)),
-            MAX_IMAGE_SIDE,
-        )
+        attachment_block(&crate::chat::protocol::file_references::absolute(
+            &provider_cwd,
+            Path::new(name),
+        ))
     };
     let concrete = inline(block("tree-real-expanded.png").unwrap());
     assert_eq!(concrete["type"], "image");
@@ -13615,25 +13615,22 @@ fn a_file_claude_takes_inline_goes_inline_and_any_other_by_its_path() {
     };
     let text = "a".repeat(64 * 1024);
     let notes = file("notes.txt", text.as_bytes(), 0);
-    let block = inline(attachment_block(&notes, MAX_IMAGE_SIDE).unwrap());
+    let block = inline(attachment_block(&notes).unwrap());
     assert_eq!(block["type"], "document");
     assert_eq!(block["source"]["media_type"], "text/plain");
     assert_eq!(block["source"]["data"].as_str(), Some(text.as_str()));
     // A document's title is its path, for the agent and the transcript.
     assert_eq!(block["title"].as_str(), notes.to_str());
     let paper = file("paper.pdf", b"%PDF-1.7\n", 0);
-    let pdf = inline(attachment_block(&paper, MAX_IMAGE_SIDE).unwrap());
+    let pdf = inline(attachment_block(&paper).unwrap());
     assert_eq!(pdf["source"]["media_type"], "application/pdf");
     assert_eq!(pdf["title"].as_str(), paper.to_str());
     let png = inline(
-        attachment_block(
-            &file(
-                "shot.png",
-                crate::chat::protocol::file_references::tests::PIXEL,
-                0,
-            ),
-            MAX_IMAGE_SIDE,
-        )
+        attachment_block(&file(
+            "shot.png",
+            crate::chat::protocol::file_references::tests::PIXEL,
+            0,
+        ))
         .unwrap(),
     );
     assert_eq!(png["type"], "image");
@@ -13660,13 +13657,13 @@ fn a_file_claude_takes_inline_goes_inline_and_any_other_by_its_path() {
         file("damaged.png", b"\x89PNG\r\n\x1a\n\x00\x00", 0),
     ] {
         assert!(
-            matches!(attachment_block(&path, MAX_IMAGE_SIDE), Ok(Route::Path)),
+            matches!(attachment_block(&path), Ok(Route::Path)),
             "{}",
             path.display()
         );
     }
     // Only something that isn't a file is refused.
-    assert!(attachment_block(directory.path(), MAX_IMAGE_SIDE).is_err());
+    assert!(attachment_block(directory.path()).is_err());
 }
 
 /// An .xlsx goes to Claude as its exact absolute path, which Claude reads
@@ -19816,7 +19813,7 @@ fn a_document_in_a_deep_folder_is_titled_with_its_name() {
     std::fs::create_dir_all(&deep).unwrap();
     let path = deep.join("notes.txt");
     std::fs::write(&path, "notes").unwrap();
-    let block = inline(attachment_block(&path, MAX_IMAGE_SIDE).unwrap());
+    let block = inline(attachment_block(&path).unwrap());
     assert_eq!(block["title"], "notes.txt");
 }
 
@@ -19856,33 +19853,26 @@ fn every_file_of_a_large_prompt_keeps_its_read_grant() {
     );
 }
 
-/// Once a conversation could carry more images than Claude's API takes at
-/// full size, a larger image goes by its path instead of failing the
-/// request and every later one.
+/// An image larger than Claude's API takes in a request of many images is
+/// scaled to fit inline, so a conversation of any number of images stays
+/// valid; one past what the API takes at all goes by its path.
 #[test]
-fn a_large_image_goes_by_path_once_the_conversation_carries_many_images() {
+fn a_large_image_is_scaled_to_fit_inline() {
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("wide.png");
-    image::RgbImage::new(MANY_IMAGE_SIDE + 1, 1)
-        .save(&path)
+    let wide = directory.path().join("wide.png");
+    image::RgbaImage::new(INLINE_IMAGE_SIDE * 2, 10)
+        .save(&wide)
         .unwrap();
-    let mut adapter = Claude {
-        ready: true,
-        ..Default::default()
-    };
-    let attach = || vec![crate::chat::Attachment::file(path.clone())];
-    let first = adapter
-        .send_prompt("Look".into(), attach(), PromptMode::Send)
+    let block = inline(attachment_block(&wide).unwrap());
+    assert_eq!(block["type"], "image");
+    let data = STANDARD
+        .decode(block["source"]["data"].as_str().unwrap())
         .unwrap();
-    assert_eq!(first.writes[0]["message"]["content"][1]["type"], "image");
-    assert_eq!(adapter.inline_images, 1);
-    adapter.inline_images = MANY_IMAGES;
-    adapter.activity = Default::default();
-    let later = adapter
-        .send_prompt("Look again".into(), attach(), PromptMode::Send)
+    let scaled = image::load_from_memory(&data).unwrap();
+    assert_eq!((scaled.width(), scaled.height()), (INLINE_IMAGE_SIDE, 5));
+    let huge = directory.path().join("huge.png");
+    image::GrayImage::new(MAX_IMAGE_SIDE + 1, 1)
+        .save(&huge)
         .unwrap();
-    assert_eq!(
-        later.writes[0]["message"]["content"][1]["text"],
-        crate::chat::protocol::file_references::caption(&path).unwrap()
-    );
+    assert!(matches!(attachment_block(&huge), Ok(Route::Path)));
 }
