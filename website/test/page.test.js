@@ -162,7 +162,7 @@ test("the README's screenshots are in the repository", () => {
 
 test("the README opens with the homepage hero's headline, lede and capture", () => {
   const readme = readFileSync(new URL("README.md", repository), "utf8");
-  const words = (text) => text.replace(/<[^>]+>/g, "").replace(/\s+/g, " ").trim();
+  const words = (text) => text.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
   const headline = words(source.match(/<h1 id="hero-title">([\s\S]*?)<\/h1>/)[1]);
   const lede = words(source.match(/<p class="lede">([\s\S]*?)<\/p>/)[1]);
   const tagline = readme.match(/<h1 align="center">[\s\S]*?<\/h1>\s*<p align="center">([\s\S]*?)<\/p>/);
