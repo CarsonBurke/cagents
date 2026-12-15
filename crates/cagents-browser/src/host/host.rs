@@ -444,6 +444,7 @@ pub fn handle(request: Option<Request>) {
                 },
                 Vec::new(),
             );
+            crate::import::offer();
         }
         Request::Open {
             pane,
@@ -499,6 +500,9 @@ pub fn handle(request: Option<Request>) {
                 }),
             }
         }
+        Request::ImportCookies { job } => crate::import::start(job),
+        Request::CancelImport { job } => crate::import::cancel(job),
+        Request::ImportOffered => crate::import::offered(),
         Request::Back { pane } => {
             if let Some(browser) = browser(pane) {
                 browser.go_back();

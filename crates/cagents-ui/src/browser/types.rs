@@ -425,6 +425,11 @@ pub enum BrowserEvent {
     },
     /// Whether an agent's DevTools connection is on the page now.
     AgentConnected(bool),
+    /// The engine's profile asks for the person to be offered an import of
+    /// their sign-ins from another browser. Only CEF, whose profile keeps
+    /// them, asks; it does once per profile, and again when its keyring is
+    /// lost. Answer with [`super::BrowserHandle::import_offered`].
+    OfferImport(super::ImportOffer),
     Error(BrowserError),
     Crashed {
         reason: String,

@@ -281,6 +281,40 @@ pub fn attached_bytes(fd: &OwnedFd, max: usize) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// The bytes of an attached memfd that holds secrets, refused when there are
+/// more than `max` or it isn't sealed against change. Read into a buffer
+/// sized once from the sealed length, so no copy is left behind, and zeroed
+/// when dropped.
+pub fn attached_secret(fd: &OwnedFd, max: usize) -> io::Result<zeroize::Zeroizing<Vec<u8>>> {
+    use rustix::fs::SealFlags;
+
+    let sealed = SealFlags::SHRINK | SealFlags::GROW | SealFlags::WRITE;
+    if !rustix::fs::fcntl_get_seals(fd)?.contains(sealed) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "the attachment isn't sealed",
+        ));
+    }
+    let size = usize::try_from(rustix::fs::fstat(fd)?.st_size)
+        .ok()
+        .filter(|size| *size <= max)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("the attachment is over {max} bytes"),
+            )
+        })?;
+    let mut bytes = zeroize::Zeroizing::new(vec![0; size]);
+    let mut read = 0;
+    while read < size {
+        match rustix::io::pread(fd, &mut bytes[read..], read as u64)? {
+            0 => return Err(io::ErrorKind::UnexpectedEof.into()),
+            more => read += more,
+        }
+    }
+    Ok(bytes)
+}
+
 #[cfg(test)]
 mod tests {
     use std::{fs::File, io::Read, io::Seek, io::Write};

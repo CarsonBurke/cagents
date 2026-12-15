@@ -13,8 +13,7 @@ page's pointer shape, and open a page's own drop-down lists over it. Text
 copied, cut or pasted in a page goes to and from the system clipboard, and
 a page's file input opens the system's file dialog.
 
-Touch input is dropped. Cookie import is refused, and a page's popup
-becomes a new-window request. A hibernated pane reopens at its last
+Touch input is dropped, and a page's popup becomes a new-window request. A hibernated pane reopens at its last
 address but without its back and forward history. Only text reaches the
 clipboard: a page that copies an image is refused, and pages can't read
 the clipboard with `navigator.clipboard.read` or `readText`. A paste is plain
@@ -86,8 +85,19 @@ Chromium's subprocesses.
   the pin, so that those Chromium kept may be read again once the keyring
   is back. A bus that doesn't answer in time changes nothing. The probe
   asks only about a pinned keyring, or else about the keyrings in the order
-  above up to the first usable one, so it starts no daemon it wouldn't use. The snapshot host keeps `basic`: its
-  profile is in memory and never signed in.
+  above up to the first usable one, so it starts no daemon it wouldn't use.
+  The snapshot host keeps `basic`: its profile is in memory and never
+  signed in.
+- Sign-ins imported from another browser (see
+  [Importing browser logins](browser-import.md)) are set in the person's
+  global request context, never an agent's profile, and persist like any
+  cookie the profile stores, session cookies included: panes are restored
+  across launches, so the host keeps session cookies. The UI sends them in
+  a sealed memfd attached to the request. The host sets them a chunk at a
+  time, writes them to disk, and reports how many Chromium accepted and
+  skipped. The profile's state records when the person was offered the
+  import: the host asks the UI to offer it once for a new profile, and
+  again each time a launch can't use the pinned keyring.
 - When the host exits, every open CEF pane shows that the browser stopped,
   and why when the host can tell: it couldn't start, its CEF runtime is
   missing, or it speaks another version's protocol. The next pane to open

@@ -29,7 +29,7 @@ pub use download::{FetchFailure, FetchMode, FetchProgress, Fetched, fetch_docume
 pub use engine::ProcessShutdown;
 pub use fallback::{CapabilityProbe, RawWaylandSubsurfaceFactory, WaylandSubsurfaceFactory};
 pub use handle::BrowserHandle;
-pub use import::{ImportReport, ImportRequest};
+pub use import::{ImportOffer, ImportReport, ImportRequest};
 pub(crate) use types::InitialCookieSite;
 pub use types::{
     BackendSelection, BrowserBackend, BrowserError, BrowserEvent, BrowserInput, BrowserKeyLocation,
@@ -66,6 +66,29 @@ pub fn separates_profiles() -> bool {
         return separates;
     }
     cef::selected()
+}
+
+/// Whether imported sign-ins persist in the person's profile, which says
+/// when to offer an import ([`BrowserEvent::OfferImport`]), as CEF's does.
+/// Servo's last the application session.
+pub fn imports_persist() -> bool {
+    #[cfg(test)]
+    if let Some(persist) = IMPORTS_PERSIST.with(std::cell::Cell::get) {
+        return persist;
+    }
+    cef::selected()
+}
+
+#[cfg(test)]
+thread_local! {
+    static IMPORTS_PERSIST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Answers [`imports_persist`] on this thread as CEF (`true`) or Servo
+/// (`false`) would, or as the selected engine does again (`None`).
+#[cfg(test)]
+pub(crate) fn assume_imports_persist(persist: Option<bool>) {
+    IMPORTS_PERSIST.with(|cell| cell.set(persist));
 }
 
 #[cfg(test)]

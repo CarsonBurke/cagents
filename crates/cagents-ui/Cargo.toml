@@ -176,3 +176,5 @@ cagents-ui-composer = { path = "../cagents-ui-composer", features = ["test-suppo
 cagents-ui-kit = { path = "../cagents-ui-kit", features = ["test-support"] }
 cagents-ui-transcript = { path = "../cagents-ui-transcript", features = ["test-support"] }
 tokio = { version = "1.47", features = ["test-util"] }
+# Builds imported cookies in the browser's tests.
+zeroize = "1.8"

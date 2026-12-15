@@ -10,6 +10,7 @@
 mod client;
 mod devtools;
 mod host;
+mod import;
 mod profiles;
 mod render;
 mod shm;
@@ -110,7 +111,9 @@ fn run(args: &Args, app: &mut App, channel: &Arc<Channel>) -> Result<(), String>
     let snapshots = snapshot::role();
     // The snapshot host keeps nothing on disk, so the built-in key does.
     if !snapshots {
-        client::set_password_store(password_store(&profile));
+        let (store, offer) = password_store(&profile);
+        client::set_password_store(store);
+        import::set_profile(profile.clone(), store, offer);
     }
     let settings = Settings {
         no_sandbox: i32::from(!snapshots),
@@ -124,6 +127,10 @@ fn run(args: &Args, app: &mut App, channel: &Arc<Channel>) -> Result<(), String>
         } else {
             path(&profile.join("Default"))
         },
+        // The UI restores its panes across launches, as a browser restoring
+        // its last session does, so their session cookies, imported
+        // sign-ins among them, last as long.
+        persist_session_cookies: i32::from(!snapshots),
         log_file: path(&profile.join("cef.log")),
         log_severity: LogSeverity::WARNING,
         background_color: 0xffff_ffff,
@@ -165,25 +172,27 @@ fn run(args: &Args, app: &mut App, channel: &Arc<Channel>) -> Result<(), String>
 }
 
 /// The store the person's profile keeps its cookie key in this launch, as
-/// [`keyring::choose`] decides, with the pin it leaves.
-fn password_store(profile: &Path) -> PasswordStore {
+/// [`keyring::choose`] decides, and whether the person should be offered an
+/// import of their sign-ins.
+fn password_store(profile: &Path) -> (PasswordStore, Option<wire::ImportOffer>) {
     let mut state = ProfileState::load(profile);
+    let before = state.clone();
     let kde = keyring::kde_desktop();
     let probe = keyring::detect(kde, state.password_store, keyring::DEADLINE);
     let choice = keyring::choose(state.password_store, probe, kde);
-    if choice.store != choice.pin.unwrap_or(choice.store) {
+    if choice.pin.is_some_and(|pin| pin != choice.store) {
         eprintln!(
             "cagents-browser: the profile's keyring, {}, can't be used now; cookies stored under it can't be read until it can",
             state.password_store.map_or("none", PasswordStore::switch),
         );
     }
-    if state.password_store != choice.pin {
-        state.password_store = choice.pin;
-        if let Err(error) = state.save(profile) {
-            eprintln!("cagents-browser: could not pin the profile's password store: {error}");
-        }
+    let offer = state.choose(choice);
+    if state != before
+        && let Err(error) = state.save(profile)
+    {
+        eprintln!("cagents-browser: could not save the profile's state: {error}");
     }
-    choice.store
+    (choice.store, offer)
 }
 
 /// The host's end of the socket pair, set to close on exec at once so no
@@ -249,9 +258,16 @@ fn runtime_directory() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(env!("CAGENTS_CEF_DIR")))
 }
 
-/// The request with the text it carries in a memfd, if it does.
+/// The request with the text it carries in a memfd, if it does, or with
+/// the cookies it carries set aside.
 fn with_attachment(received: Received<Request>) -> Option<Request> {
     let Received { mut message, fds } = received;
+    // An import's cookies are read here, off the message loop, and kept
+    // apart from the request, which never holds a value.
+    if let Request::ImportCookies { job } = message {
+        import::receive(job, fds.first());
+        return Some(message);
+    }
     let Some(fd) = fds.first() else {
         return Some(message);
     };

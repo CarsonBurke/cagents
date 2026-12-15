@@ -62,12 +62,22 @@ wrap_app! {
                 command_line.append_switch(Some(&CefString::from(crate::devtools::SWITCH)));
             }
             let switches = if crate::snapshot::role() { crate::snapshot::SWITCHES } else { SWITCHES };
+            // Tests run the pane host with no compositor and no GPU: pages
+            // load and run, and nothing is painted.
+            let headless = std::env::var_os(wire::HEADLESS_ENV).is_some();
             for (name, value) in switches {
+                let value = match (*name, value) {
+                    ("ozone-platform", _) if headless => &Some("headless"),
+                    _ => value,
+                };
                 let name = CefString::from(*name);
                 match value {
                     Some(value) => command_line.append_switch_with_value(Some(&name), Some(&CefString::from(*value))),
                     None => command_line.append_switch(Some(&name)),
                 }
+            }
+            if headless {
+                command_line.append_switch(Some(&CefString::from("disable-gpu")));
             }
             if !crate::snapshot::role() {
                 let store = PASSWORD_STORE.get().copied().unwrap_or(PasswordStore::Basic);

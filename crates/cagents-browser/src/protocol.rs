@@ -47,6 +47,10 @@ pub const SOFTWARE_FRAMES: &str = "software";
 /// drive their panes through. See `cagents::browser_agent::devtools`.
 pub const DEVTOOLS_ENV: &str = "CAGENTS_BROWSER_DEVTOOLS";
 
+/// Set, for tests only, to run the pane host with no compositor and no GPU:
+/// its panes load pages and paint nothing.
+pub const HEADLESS_ENV: &str = "CAGENTS_BROWSER_HEADLESS";
+
 /// The longest DevTools target identifier [`Event::Target`] carries.
 pub const MAX_TARGET_ID: usize = 128;
 
@@ -436,6 +440,50 @@ pub enum Request {
         job: u64,
         view: SnapshotView,
     },
+    /// Sets the cookies attached, in a sealed memfd laid out as
+    /// [`crate::cookies`] describes, in the person's profile, never an
+    /// agent's, and answers with [`Event::CookiesImported`] for `job`. They
+    /// persist with the profile. One import runs at a time; another asked
+    /// for meanwhile fails.
+    ImportCookies {
+        job: u64,
+    },
+    /// Stops import `job` after the cookies already set. Its answer says it
+    /// was cancelled.
+    CancelImport {
+        job: u64,
+    },
+    /// The person was offered the import [`Event::OfferImport`] asked for,
+    /// so the profile doesn't ask again until its password store changes.
+    ImportOffered,
+}
+
+/// How an import went.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "result", rename_all = "snake_case")]
+pub enum ImportOutcome {
+    /// `accepted` cookies, for `sites` distinct hosts, were set; Chromium
+    /// refused `skipped`, as for a prefix or public-suffix rule. A
+    /// cancelled import set only some.
+    Imported {
+        accepted: u32,
+        skipped: u32,
+        sites: u32,
+        cancelled: bool,
+    },
+    /// Nothing was set; `reason` is for the person using the app.
+    Failed { reason: String },
+}
+
+/// Why the pane host asks the UI to offer the person an import.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImportOffer {
+    /// The profile has never offered one.
+    New,
+    /// The profile's cookies were encrypted with the desktop keyring, which
+    /// can't be used now, so they can't be read until it can.
+    KeyringLost,
 }
 
 /// How a snapshot lays its page out and how much of it the image holds.
@@ -698,6 +746,17 @@ pub enum Event {
         job: u64,
         outcome: SnapshotOutcome,
     },
+    /// The answer to [`Request::ImportCookies`] `job`.
+    CookiesImported {
+        job: u64,
+        outcome: ImportOutcome,
+    },
+    /// Sent once after [`Event::Ready`] by a pane host whose profile should
+    /// offer the person an import of their sign-ins from another browser,
+    /// until the UI says it did with [`Request::ImportOffered`].
+    OfferImport {
+        reason: ImportOffer,
+    },
 }
 
 /// The longest scheme [`Event::Refused`] carries.
@@ -807,6 +866,10 @@ impl Event {
             | Self::Snapshot {
                 outcome: SnapshotOutcome::Failed { reason: text, .. },
                 ..
+            }
+            | Self::CookiesImported {
+                outcome: ImportOutcome::Failed { reason: text },
+                ..
             } => clip(text, MAX_TEXT),
             Self::Address { url, .. } | Self::Popup { url: Some(url), .. } => clip(url, MAX_URL),
             Self::ContextMenu { link, image, .. } => {
@@ -859,7 +922,11 @@ impl Event {
             | Self::SoftwareNeeded { pane, .. }
             | Self::Closed { pane } => Some(*pane),
             Self::Failed { pane, .. } => *pane,
-            Self::Ready { .. } | Self::Pong { .. } | Self::Snapshot { .. } => None,
+            Self::Ready { .. }
+            | Self::Pong { .. }
+            | Self::Snapshot { .. }
+            | Self::CookiesImported { .. }
+            | Self::OfferImport { .. } => None,
         }
     }
 }
@@ -1053,6 +1120,49 @@ mod tests {
         let mut short = "short".to_owned();
         clip(&mut short, 5);
         assert_eq!(short, "short");
+    }
+
+    #[test]
+    fn imports_are_asked_for_and_answered_outside_any_pane() {
+        for (request, text) in [
+            (
+                Request::ImportCookies { job: 3 },
+                r#"{"type":"import_cookies","job":3}"#,
+            ),
+            (
+                Request::CancelImport { job: 3 },
+                r#"{"type":"cancel_import","job":3}"#,
+            ),
+            (Request::ImportOffered, r#"{"type":"import_offered"}"#),
+        ] {
+            assert_eq!(serde_json::to_string(&request).unwrap(), text);
+            assert_eq!(serde_json::from_str::<Request>(text).unwrap(), request);
+        }
+        let imported = Event::CookiesImported {
+            job: 3,
+            outcome: ImportOutcome::Imported {
+                accepted: 10,
+                skipped: 2,
+                sites: 4,
+                cancelled: false,
+            },
+        };
+        let offer = Event::OfferImport {
+            reason: ImportOffer::KeyringLost,
+        };
+        for event in [imported, offer] {
+            let text = serde_json::to_string(&event).unwrap();
+            assert_eq!(serde_json::from_str::<Event>(&text).unwrap(), event);
+            assert_eq!(event.pane(), None);
+        }
+        let failed = Event::CookiesImported {
+            job: 3,
+            outcome: ImportOutcome::Failed {
+                reason: "x".repeat(MAX_MESSAGE),
+            },
+        }
+        .bounded();
+        assert!(serde_json::to_vec(&failed).unwrap().len() <= MAX_MESSAGE);
     }
 
     #[test]

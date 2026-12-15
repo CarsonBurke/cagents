@@ -1,8 +1,11 @@
 # Importing browser logins
 
-The integrated browser offers **Import browser logins** when its first tab opens.
-Choose **Skip** to continue without reading any installed browser profile. Open
-the same flow later from **Settings → Links → Browser logins**.
+The integrated browser offers **Import browser logins** when its first tab
+opens. With CEF (`CAGENTS_BROWSER_ENGINE=cef`) the offer is made once for the
+in-app browser's profile, and again if the desktop keyring that protects its
+saved logins becomes unavailable; with Servo it is made once per application
+session. Choose **Skip** to continue without reading any installed browser
+profile. Open the same flow later from **Settings → Links → Browser logins**.
 
 **Scan local profiles** grants access to local profile metadata and cookie
 databases. The scan lists browsers, profiles, and cookie hosts; it does not
@@ -10,11 +13,13 @@ decrypt values. All discovered sites start selected. Deselect any site or whole
 profile before choosing **Import selected**. Selecting no sites is allowed.
 When profiles contain the same cookie, the first selected profile wins.
 
-Selected cookies are installed in the shared in-app browser runtime. Reload a
-tab to use the imported login; tabs opened later share the same jar. The import
-lasts for the current application session. It does not change the source browser,
-copy saved passwords, or import localStorage. Some services require another
-sign-in even with their cookies present.
+Selected cookies are installed in the in-app browser's own profile, which every
+tab the person opens shares and agents' pages never see. Reload a tab to use
+the imported login. With CEF the profile keeps them across launches, encrypted
+as Chromium encrypts its other cookies (see [the CEF engine](browser-cef.md));
+with Servo they last for the current application session. The import does not
+change the source browser, copy saved passwords, or import localStorage. Some
+services require another sign-in even with their cookies present.
 
 On Linux the importer discovers these browsers and channels:
 
@@ -72,10 +77,14 @@ again. A retryable error appears only when they keep changing.
 
 Cookie values never enter daemon IPC, logs, or crash messages. The importer
 passes them directly from the local extraction worker to the UI process's
-browser engine. Normal browsing subsequently sends cookies to their destination
+browser engine. For CEF, the UI writes them to a sealed memfd, zeroing the
+buffer, and attaches it to the import request to its browser host, which
+zeroes what it read once Chromium has them; no message or `Debug` output
+carries a value. Normal browsing subsequently sends cookies to their destination
 sites according to browser policy. Host-only versus domain cookies, paths,
 secure and HTTP-only flags, and expiration are retained, and so is SameSite,
-which the embedded engine enforces (see `vendor/servo-net/README.cagents.md`).
+which the embedded engine enforces (for Servo, see
+`vendor/servo-net/README.cagents.md`).
 Cookies with an unset or unrecognized SameSite value and `SameSite=None`
 cookies without Secure are skipped. Partitioned cookies and Firefox container
 cookies are also skipped to preserve their scope. The import reports unsupported
@@ -138,6 +147,15 @@ logs complete Cookie headers at info level during browsing.
 
 The engine imports a bounded number of cookies per turn, allowing input and
 close events between chunks. Cancellation requires confirmation and retains
-already imported cookies, which the result makes explicit. Servo's cookie
-policy remains authoritative: only cookies observed in its jar after insertion
-count as imported.
+already imported cookies, which the result makes explicit. The engine's cookie
+policy remains authoritative: only cookies it accepts count as imported. Servo's
+count is the cookies observed in its jar after insertion; CEF's is the cookies
+Chromium's cookie manager reports as set, in the person's global request
+context only. CEF writes them to disk before it reports the result.
+
+`mise run test:cef` covers CEF's side for real: the
+`crates/cagents-browser/tests/cookie_import.rs` test imports Lax, Strict and
+session cookies into a headless browser host, restarts it, and checks that a
+page is sent them, that a cookie Chromium refuses is counted as skipped, that
+the offer isn't made again, and that no value reaches the host's output or
+CEF's log.
