@@ -908,11 +908,6 @@ impl SidebarChannel {
         if !self.has_panes {
             name.push_str(", no open panes");
         }
-        // The attention line counts unread conversations; the flag speaks
-        // only for news it doesn't count.
-        if self.unread && self.attention.unread == 0 {
-            name.push_str(", unread agent update");
-        }
         // The members already say who is working, waiting or stopped by a
         // usage limit, so the attention line adds only what they don't:
         // unread news, a failure, or an agent the members leave out.
@@ -11776,9 +11771,9 @@ fn worktree_accessible_name(
     } else {
         worktree.chrome.paneless_accessible_name.to_string()
     };
-    // Every agent in it, counted by what it is doing, in the words the
-    // row's mark says on hover, as channel and pane rows say theirs: three
-    // working are not one, and one waiting doesn't hide the rest at work.
+    // Every agent in it, counted by what it is doing, as channel and pane
+    // rows count theirs: three working are not one, and one waiting doesn't
+    // hide the rest at work.
     let news = attention.description();
     if !news.is_empty() {
         name.push_str(", ");

@@ -17684,3 +17684,23 @@ fn automations_counts_automations_paused_until_the_user_acts() {
         assert_eq!(renamed, plain, "{mode:?}");
     }
 }
+
+/// A channel's unread news is said once, as the conversations it counts,
+/// not again as an unread agent update (#7954).
+#[test]
+fn a_channel_says_its_unread_news_once() {
+    let name = SidebarChannel::new(
+        ChannelId::new(),
+        "Chat".into(),
+        false,
+        None,
+        true,
+        1,
+        true,
+        0,
+    )
+    .accessible_name_for_test()
+    .to_owned();
+    assert!(name.contains("1 unread conversation"), "{name}");
+    assert!(!name.contains("unread agent update"), "{name}");
+}
