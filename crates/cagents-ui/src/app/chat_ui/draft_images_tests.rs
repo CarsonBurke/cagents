@@ -204,16 +204,14 @@ fn a_key_keeps_the_keyboard_in_the_tray_and_the_x_returns_it_to_the_message() {
     });
 }
 
+/// A Claude draft takes any number of images: a deleted reference pasted
+/// back into a draft of 30 brings its image back.
 #[test]
-fn undoing_a_removal_at_the_attachment_limit_brings_back_the_image_it_removed() {
+fn a_reference_pasted_back_into_a_draft_of_thirty_images_brings_its_image() {
     let _admission = attachment_draft::test_admission();
     chat::attachment_assets::with_test_image(|first| {
-        let limit = chat::AttachmentRules::for_provider(Provider::Claude)
-            .max_count
-            .unwrap();
         let mut images = vec![first];
-        images
-            .extend((2..=limit).map(|n| chat::attachment_assets::test_image(&format!("{n}.png"))));
+        images.extend((2..=30).map(|n| chat::attachment_assets::test_image(&format!("{n}.png"))));
         let waiting = chat::attachment_assets::test_image("waiting.png");
         let mut app = crate::app::tests::context_inspector_test_app(false);
         let card = draft_chat_for_provider(&mut app, Provider::Claude);
@@ -225,37 +223,20 @@ fn undoing_a_removal_at_the_attachment_limit_brings_back_the_image_it_removed() 
             assert!(runtime.finish_attachment_insert(&ticket, "", vec![image.clone()]));
         };
         insert(runtime, &waiting);
-        for image in &images[..limit - 1] {
+        for image in &images {
             insert(runtime, image);
         }
-        // The reader deletes one reference, and another image fills the
-        // chat to its limit.
+        assert_eq!(runtime.attachments.len(), 31);
         caret_after(runtime, &token(&waiting));
         edit(runtime, text_editor::Edit::Backspace);
-        let draft = runtime.composer.text();
-        caret_after(runtime, &draft);
-        insert(runtime, &images[limit - 1]);
         assert_eq!(runtime.attachments, images);
 
-        // Pasting the deleted reference back leaves it text, and says why.
         let draft = runtime.composer.text();
         caret_after(runtime, &draft);
         edit(runtime, text_editor::Edit::Paste(Arc::new(token(&waiting))));
-        assert_eq!(runtime.attachments, images);
-        let note = runtime.composer_note().map(str::to_owned).unwrap();
-        assert!(note.contains(&waiting.label()), "{note}");
-
-        // Removing a tile doesn't let the refused image in, so undoing the
-        // removal brings back exactly the image it removed.
-        drop(app.handle_chat_ui(Action::RemoveAttachment(target, 0, Removal::Pointer)));
-        assert_eq!(chat_runtime(&app, card).attachments, images[1..]);
-        drop(app.handle_chat_ui(Action::ComposerUndo(target, false)));
-        assert_eq!(chat_runtime(&app, card).attachments, images);
-        assert_eq!(
-            chat_runtime(&app, card).composer_note(),
-            None,
-            "the reader has moved on from the refusal"
-        );
+        assert_eq!(runtime.attachments.len(), 31);
+        assert!(runtime.attachments.contains(&waiting));
+        assert_eq!(runtime.composer_note(), None);
     });
 }
 
@@ -1273,13 +1254,12 @@ fn copying_a_reference_into_another_draft_brings_its_image() {
     });
 }
 
+/// A copied image pasted into a Claude draft already holding 30 files
+/// attaches with its reference, and undo takes both back out.
 #[test]
-fn an_image_a_full_draft_refused_from_a_paste_comes_back_with_its_reference_once_there_is_room() {
+fn a_copied_image_pasted_into_a_draft_of_thirty_files_attaches_with_its_reference() {
     let _admission = attachment_draft::test_admission();
     chat::attachment_assets::with_test_image(|image| {
-        let limit = chat::AttachmentRules::for_provider(Provider::Claude)
-            .max_count
-            .unwrap();
         let mut app = crate::app::tests::context_inspector_test_app(false);
         let source = draft_with_images(&mut app, "Here ", &[image.clone()]);
         let reference = token(&image);
@@ -1288,10 +1268,9 @@ fn an_image_a_full_draft_refused_from_a_paste_comes_back_with_its_reference_once
         place(&mut app, source, start + reference.len(), Some(start));
         drop(app.handle_chat_ui(Action::ComposerCopied(source)));
 
-        // A Claude draft already holding its limit of files.
         let card = draft_chat_for_provider(&mut app, Provider::Claude);
         let other = chat_runtime(&app, card).target;
-        let files: Vec<PathBuf> = (0..limit)
+        let files: Vec<PathBuf> = (0..30)
             .map(|n| PathBuf::from(format!("/project/notes-{n}.txt")))
             .collect();
         app.chat_runtime_mut(other).unwrap().attach(files);
@@ -1299,37 +1278,14 @@ fn an_image_a_full_draft_refused_from_a_paste_comes_back_with_its_reference_once
         drop(app.handle_chat_ui(Action::PastedText(ticket, Ok(Some(reference.clone())))));
         let runtime = app.chat_runtime_mut(other).unwrap();
         assert_eq!(runtime.composer.text(), reference);
-        assert_eq!(runtime.attachments.len(), limit);
-        let note = runtime.composer_note().map(str::to_owned).unwrap();
-        assert!(note.contains("attachment limit"), "{note}");
-
-        // Removing a file is a step of its own: undo brings the file back
-        // first, then takes the paste out.
-        drop(app.handle_chat_ui(Action::RemoveAttachment(other, 0, Removal::Pointer)));
-        let runtime = app.chat_runtime_mut(other).unwrap();
-        assert_eq!(runtime.attachments.len(), limit - 1);
-        assert!(runtime.undo_composer(false));
-        assert_eq!(runtime.attachments.len(), limit);
-        assert!(!runtime.attachments.contains(&image));
-        assert!(runtime.undo_composer(false));
-        assert_eq!(runtime.composer.text(), "");
-        // Redoing the paste into the full draft still leaves the image out,
-        // and redoing the file's removal makes room without slipping it in:
-        // that step never touched the reference.
-        assert!(runtime.undo_composer(true));
-        assert_eq!(runtime.composer.text(), reference);
-        assert!(!runtime.attachments.contains(&image));
-        assert!(runtime.undo_composer(true));
-        assert_eq!(runtime.composer.text(), reference);
-        assert_eq!(runtime.attachments.len(), limit - 1);
-        // A step that brings the reference back now brings its image.
-        runtime.composer_action(text_editor::Action::SelectAll);
-        edit(runtime, text_editor::Edit::Backspace);
-        assert_eq!(runtime.composer.text(), "");
-        assert!(runtime.undo_composer(false));
-        assert_eq!(runtime.composer.text(), reference);
-        assert_eq!(runtime.attachments.len(), limit);
+        assert_eq!(runtime.attachments.len(), 31);
         assert!(runtime.attachments.contains(&image));
+        assert_eq!(runtime.composer_note(), None);
+
+        assert!(runtime.undo_composer(false));
+        assert_eq!(runtime.composer.text(), "");
+        assert_eq!(runtime.attachments.len(), 30);
+        assert!(!runtime.attachments.contains(&image));
     });
 }
 

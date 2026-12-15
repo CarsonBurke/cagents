@@ -70,23 +70,63 @@ pub(super) fn path(text: &str) -> Option<String> {
     path.starts_with('/').then_some(path)
 }
 
-/// `text` without the sentences it ends with, one per line, and the paths
+/// [`caption`] for a stored image that goes by its path, after the
+/// `[Image N]` label the message names it by, so the agent can tell which
+/// numbered image the path is. For a provider whose prompt is one string.
+pub(super) fn labeled_caption(
+    reference: Option<&ImageReference>,
+    path: &Path,
+) -> Result<String, String> {
+    let caption = caption(path)?;
+    match reference {
+        Some(reference) => Ok(format!(
+            "{} {caption}",
+            super::image_references::caption(reference)?
+        )),
+        None => Ok(caption),
+    }
+}
+
+/// A file a one-string prompt ends by naming: its path, and the label it
+/// went by when it was a stored image.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Trailing {
+    pub label: Option<String>,
+    pub path: String,
+}
+
+/// The file one line of a one-string prompt names, as
+/// [`labeled_caption`] writes it.
+fn trailing(line: &str) -> Option<Trailing> {
+    if let Some(path) = path(line) {
+        return Some(Trailing { label: None, path });
+    }
+    let end = line.strip_prefix("[Image ")?.find("] ")? + "[Image ".len() + 1;
+    super::image_references::label_number(&line[..end])?;
+    let path = path(&line[end + 1..])?;
+    Some(Trailing {
+        label: Some(line[..end].to_owned()),
+        path,
+    })
+}
+
+/// `text` without the sentences it ends with, one per line, and the files
 /// they hand the agent, in order. For a provider whose prompt is one string.
-pub(super) fn split_trailing(text: &str) -> (&str, Vec<String>) {
+pub(super) fn split_trailing(text: &str) -> (&str, Vec<Trailing>) {
     let mut rest = text;
-    let mut paths = Vec::new();
+    let mut files = Vec::new();
     loop {
         let (head, last) = rest.rsplit_once('\n').unwrap_or(("", rest));
-        match path(last) {
+        match trailing(last) {
             Some(found) if !rest.is_empty() => {
-                paths.push(found);
+                files.push(found);
                 rest = head;
             }
             _ => break,
         }
     }
-    paths.reverse();
-    (rest, paths)
+    files.reverse();
+    (rest, files)
 }
 
 /// What the transcript shows for a file handed over by `path`: the file
@@ -174,20 +214,35 @@ pub(super) mod tests {
 
     #[test]
     fn trailing_captions_split_from_the_message_in_order() {
+        let file = |path: &str| Trailing {
+            label: None,
+            path: path.into(),
+        };
         let a = caption_of(Path::new("/w/a.xlsx"));
         let b = caption_of(Path::new("/w/b.zip"));
         let text = format!("Summarize these\n{a}\n{b}");
         assert_eq!(
             split_trailing(&text),
+            ("Summarize these", vec![file("/w/a.xlsx"), file("/w/b.zip")])
+        );
+        assert_eq!(split_trailing(&a), ("", vec![file("/w/a.xlsx")]));
+        // A stored image keeps the label it went by.
+        let labeled = format!("Compare [Image 3]\n[Image 3] {a}");
+        assert_eq!(
+            split_trailing(&labeled),
             (
-                "Summarize these",
-                vec!["/w/a.xlsx".into(), "/w/b.zip".into()]
+                "Compare [Image 3]",
+                vec![Trailing {
+                    label: Some("[Image 3]".into()),
+                    path: "/w/a.xlsx".into(),
+                }]
             )
         );
-        assert_eq!(split_trailing(&a), ("", vec!["/w/a.xlsx".into()]));
         // A caption in the middle of the message is what the reader wrote.
         let middle = format!("{a}\nthen this");
         assert_eq!(split_trailing(&middle), (middle.as_str(), vec![]));
         assert_eq!(split_trailing("plain"), ("plain", vec![]));
+        assert_eq!(split_trailing(&format!("[Image] {a}")).1, vec![]);
+        assert_eq!(split_trailing(&format!("[Image 07] {a}")).1, vec![]);
     }
 }

@@ -137,3 +137,20 @@ stays centred, and a row's label stays at its leading edge.
 
 `ui_controls::button::tests::a_fixed_height_button_centres_its_content`
 covers it.
+
+# An open dropdown offers its state to operations
+
+`Dropdown::operate` reported its state only through `Operation::focusable`,
+so nothing outside the widget could close an open menu: the
+`operation::Dropdown` trait had no way in, since upstream's `close` and
+`open` operations are commented out. While its menu is open, and not already
+closing, it now also offers its `State` through `Operation::custom`, where an
+operation can downcast it and call `operation::Dropdown::close`. cagents
+closes a dropdown left open beneath the command palette this way (cagents
+#7972). A closed dropdown offers nothing, so an operation that closes every
+open popup it meets counts only the open ones. `operation::Dropdown::close`
+also retires the open menu's keyboard, as losing focus does, so a menu drawn
+as its own surface stops answering keys at once.
+
+`interaction::tests::a_front_taking_the_keyboard_closes_a_dropdown_beneath`
+in `crates/cagents-ui-kit/src/interaction.rs` covers it.

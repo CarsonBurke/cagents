@@ -10,9 +10,9 @@ use crate::agent::claude::{element, model_only_note, stop_record, without_prefac
 use crate::chat;
 use crate::chat::activity::{ParentActivity, RunActivity, TurnBoundary, TurnStart};
 use crate::chat::{
-    AgentAddress, Answer, Attachment, AttachmentRules, Capabilities, Choice, Command,
-    CommandAction, DeliveryKind, Event, Field, Item, ItemContent, Launch, Model, Phase, PromptMode,
-    Request, Role, Skill, SkillReach, SlashCommand, ToolStatus, Usage, clock_label,
+    AgentAddress, Answer, Attachment, Capabilities, Choice, Command, CommandAction, DeliveryKind,
+    Event, Field, Item, ItemContent, Launch, Model, Phase, PromptMode, Request, Role, Skill,
+    SkillReach, SlashCommand, ToolStatus, Usage, clock_label,
 };
 use crate::fs_watch::{FileWatch, FileWatches};
 use base64::Engine as _;
@@ -55,11 +55,16 @@ const MAX_TOOLS: usize = 512;
 const MAX_SKILL_LOADS: usize = 32;
 /// Files handed over by path whose reads are granted; see `attached_files`.
 const MAX_ATTACHED_FILES: usize = 256;
-const ATTACHMENTS: AttachmentRules = AttachmentRules::for_provider(Provider::Claude);
 /// The largest image Claude's API takes inline.
 const MAX_IMAGE: u64 = 5 * 1024 * 1024;
 /// The most pixels Claude's API takes on either side of an image.
 const MAX_IMAGE_SIDE: u32 = 8000;
+/// The most pixels an image put inline has on either side. Claude's API
+/// holds every image in a request carrying more than 20 to this, and each
+/// request carries the whole conversation, so a larger image is scaled to
+/// fit, as Claude Code scales an image it reads, rather than failing every
+/// later request once the conversation holds that many.
+const INLINE_IMAGE_SIDE: u32 = 2000;
 /// The largest PDF sent inline. Claude's API takes up to 32 MB in a request,
 /// but a larger document goes by its path, where the agent reads the pages
 /// it needs rather than carrying every page in the conversation.
@@ -67,6 +72,17 @@ const MAX_INLINE_PDF: u64 = 10 * 1024 * 1024;
 /// The largest text file sent inline; a longer one the agent reads by path.
 const MAX_INLINE_TEXT: u64 = 256 * 1024;
 const MAX_PAYLOAD: usize = 30 * 1024 * 1024;
+/// Room kept beside a prompt's content for the frame that carries it, so
+/// attachments put inline never push the serialized frame past
+/// [`MAX_PAYLOAD`].
+const FRAME_ROOM: usize = 64 * 1024;
+/// The most images and documents one prompt carries inline; any more go by
+/// their paths. Claude's API takes 100 in a request (600 with a 1M context),
+/// counting those earlier in the conversation, and holds every image in a
+/// request with more than 20 to a smaller size; Claude Code leaves out the
+/// oldest past its limit. Claude Code's Read scales each image it opens by
+/// path to fit, so a prompt of any number of files stays within both.
+const MAX_INLINE_MEDIA: usize = 20;
 const HISTORY_PAGE: u64 = 4 * 1024 * 1024;
 const STOP_REPLY_GRACE: Duration = Duration::from_secs(5);
 const IDLE_RESULT_GRACE: Duration = Duration::from_secs(5);
@@ -2836,6 +2852,14 @@ impl Claude {
             Some(fired.new_id()),
         )
     }
+    /// Bytes of queued messages Claude Code has yet to take.
+    fn retained_bytes(&self) -> usize {
+        self.submissions
+            .values()
+            .map(|submission| submission.deferred_bytes)
+            .sum()
+    }
+
     /// Writes a prompt; `courier` marks one the courier steered in, and `id`
     /// is the ID to give it in place of a new random one.
     fn submit_prompt(
@@ -2860,7 +2884,7 @@ impl Claude {
         if self.submissions.len() >= chat::QueuedMessage::LIMIT {
             return Err("Too many pending Claude messages".into());
         }
-        if text.len() > MAX_TEXT || attachments.len() > ATTACHMENTS.max_count.unwrap() {
+        if text.len() > MAX_TEXT {
             return Err("Claude prompt exceeds the native transport limit".into());
         }
         if text.trim().is_empty() && attachments.is_empty() {
@@ -2874,6 +2898,16 @@ impl Claude {
         let mut content = vec![json!({"type":"text", "text":text})];
         let mut payload_size = encoded_len(&content)?;
         let mut by_path = Vec::new();
+        let mut inline_media = 0;
+        // A queued message shares the retained input limit with those
+        // already waiting, so what goes inline must fit beside them; the
+        // rest goes by path rather than refusing the message.
+        let inline_budget = if mode == PromptMode::Send {
+            MAX_PAYLOAD
+        } else {
+            MAX_PAYLOAD.saturating_sub(self.retained_bytes())
+        }
+        .saturating_sub(FRAME_ROOM);
         for attachment in super::image_references::ordered(&text, &attachments)? {
             let attachment = crate::chat::attachment_assets::resolve(attachment)?;
             let path = super::file_references::absolute(&self.cwd, &attachment.path);
@@ -2893,13 +2927,19 @@ impl Claude {
                 .unwrap_or(0);
             // What doesn't fit beside what is already inline goes by its
             // path, rather than refusing the whole prompt.
-            let block = match attachment_block(&path)? {
+            let route = if inline_media < MAX_INLINE_MEDIA {
+                attachment_block(&path)?
+            } else {
+                Route::Path
+            };
+            let block = match route {
                 Route::Inline(block)
                     if payload_size
                         .saturating_add(encoded_len(&block)? + 1)
                         .saturating_add(marker_size)
-                        < MAX_PAYLOAD =>
+                        < inline_budget =>
                 {
+                    inline_media += 1;
                     block
                 }
                 Route::Inline(_) | Route::Path => {
@@ -2941,12 +2981,7 @@ impl Claude {
         }
         let deferred_bytes = if mode != PromptMode::Send {
             let bytes = encoded_len(&frame)?;
-            let retained: usize = self
-                .submissions
-                .values()
-                .map(|submission| submission.deferred_bytes)
-                .sum();
-            if bytes > MAX_PAYLOAD.saturating_sub(retained) {
+            if bytes > MAX_PAYLOAD.saturating_sub(self.retained_bytes()) {
                 return Err("Claude queued messages exceed the 30 MiB retained input limit; wait for delivery or remove a queued message".into());
             }
             bytes
@@ -2956,12 +2991,18 @@ impl Claude {
         for attachment in &attachments {
             crate::chat::attachment_assets::retain(attachment)?;
         }
-        for path in by_path {
-            self.attached_files.retain(|known| *known != path);
-            self.attached_files.push_back(path);
-            if self.attached_files.len() > MAX_ATTACHED_FILES {
-                self.attached_files.pop_front();
-            }
+        // Every file this prompt hands over keeps its grant, however many
+        // there are; only older prompts' files make way.
+        let mut seen = HashSet::new();
+        let fresh: Vec<PathBuf> = by_path
+            .into_iter()
+            .filter(|path| seen.insert(path.clone()))
+            .collect();
+        let keep = MAX_ATTACHED_FILES.max(fresh.len());
+        self.attached_files.retain(|known| !seen.contains(known));
+        self.attached_files.extend(fresh);
+        while self.attached_files.len() > keep {
+            self.attached_files.pop_front();
         }
         self.suggestion_turn = None;
         step.events.push(Event::PromptSuggestionCleared);
@@ -3992,7 +4033,10 @@ impl Claude {
                             // A structured owned-image claim cannot authorize
                             // a coincident local path after receipt failure.
                             // Self-contained actual inline pixels remain safe.
-                            unverified.insert(index + 1, format!("{} is unavailable on this device: its owned image receipt could not be verified. Use the originating device or attach the image again.", super::image_references::claimed_label(marker, &path)));
+                            unverified.insert(
+                                index + 1,
+                                super::image_references::unverified(marker, &path),
+                            );
                         }
                     }
                 }
@@ -4630,16 +4674,29 @@ impl Claude {
                         started_at: None,
                         at: None,
                     })),
-                    "document" => step.events.push(Event::Item(Item {
-                        id: format!("{id}:{index}"),
-                        role: content_role,
-                        content: ItemContent::Image {
-                            reference: None,
-                            path: String::new(),
-                            description: format!("Claude document: {}", string(block, "title")),
+                    // A document cagents put inline is titled with its
+                    // path, so its chip opens the file like one sent by path.
+                    "document" => step.events.push(Event::Item(match string(block, "title") {
+                        title if title.starts_with('/') => {
+                            let mut item = super::file_references::item(
+                                format!("{id}:{index}"),
+                                title.to_owned(),
+                                None,
+                            );
+                            item.role = content_role;
+                            item
+                        }
+                        title => Item {
+                            id: format!("{id}:{index}"),
+                            role: content_role,
+                            content: ItemContent::Image {
+                                reference: None,
+                                path: String::new(),
+                                description: format!("Claude document: {title}"),
+                            },
+                            started_at: None,
+                            at: None,
                         },
-                        started_at: None,
-                        at: None,
                     })),
                     other => {
                         self.warn_unknown("content", other);
@@ -10592,6 +10649,55 @@ enum Route {
     Path,
 }
 
+/// `bytes`, an image larger than [`INLINE_IMAGE_SIDE`] on a side, turned
+/// upright as its EXIF orientation says and scaled to fit within it: as PNG
+/// where that is within [`MAX_IMAGE`], otherwise as JPEG. An animated image
+/// keeps its first frame. `None` where it doesn't decode or still doesn't
+/// fit.
+fn scaled_to_fit(bytes: &[u8]) -> Option<(&'static str, Vec<u8>)> {
+    use image::ImageDecoder as _;
+    let mut decoder = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?
+        .into_decoder()
+        .ok()?;
+    let orientation = decoder
+        .orientation()
+        .unwrap_or(image::metadata::Orientation::NoTransforms);
+    let mut image = image::DynamicImage::from_decoder(decoder).ok()?;
+    image.apply_orientation(orientation);
+    // Area sampling, as the transcript's previews scale, is fast and sharp
+    // enough for a downscale of this size.
+    let image = image.thumbnail(INLINE_IMAGE_SIDE, INLINE_IMAGE_SIDE);
+    let encode = |image: &image::DynamicImage, format| {
+        let mut encoded = std::io::Cursor::new(Vec::new());
+        image.write_to(&mut encoded, format).ok()?;
+        let encoded = encoded.into_inner();
+        (encoded.len() as u64 <= MAX_IMAGE).then_some(encoded)
+    };
+    encode(&image, image::ImageFormat::Png)
+        .map(|png| ("image/png", png))
+        .or_else(|| {
+            let opaque = image::DynamicImage::ImageRgb8(image.to_rgb8());
+            encode(&opaque, image::ImageFormat::Jpeg).map(|jpeg| ("image/jpeg", jpeg))
+        })
+}
+
+/// A conservative bound on the document title Claude's API takes.
+const MAX_DOCUMENT_TITLE: usize = 500;
+
+/// A document's title: its absolute path, or its name where the path is
+/// longer than Claude takes, which keeps the request valid at the cost of
+/// the transcript's chip opening it.
+fn document_title(path: &Path) -> String {
+    let full = path.to_string_lossy();
+    if full.chars().count() <= MAX_DOCUMENT_TITLE {
+        return full.into_owned();
+    }
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    name.chars().take(MAX_DOCUMENT_TITLE).collect()
+}
+
 /// Inline what Claude's API takes as a content block, within its limits: an
 /// image, a PDF or a short UTF-8 text file. Any other file, a spreadsheet or
 /// an archive or a larger document, goes by its path, as it would for a
@@ -10648,19 +10754,29 @@ fn attachment_block(path: &Path) -> Result<Route, String> {
     Ok(Route::Inline(match (media, pdf) {
         // An image whose header doesn't read, or that is larger than Claude
         // takes, would fail this request and every later one.
-        (Some(_), _) => match super::file_references::image_type(&bytes, MAX_IMAGE_SIDE) {
+        (Some(_), _) => match super::file_references::image_type(&bytes, INLINE_IMAGE_SIDE) {
             Some(media) => {
                 json!({"type":"image", "source":{"type":"base64", "media_type":media, "data":encoded()}})
             }
-            None => return Ok(Route::Path),
+            None => match super::file_references::image_type(&bytes, MAX_IMAGE_SIDE)
+                .and_then(|_| scaled_to_fit(&bytes))
+            {
+                Some((media, scaled)) => {
+                    let data = base64::engine::general_purpose::STANDARD.encode(scaled);
+                    json!({"type":"image", "source":{"type":"base64", "media_type":media, "data":data}})
+                }
+                None => return Ok(Route::Path),
+            },
         },
+        // A document is titled with its absolute path: the agent knows
+        // where the file is, and the transcript's chip can open it.
         (None, true) => {
-            json!({"type":"document", "source":{"type":"base64", "media_type":"application/pdf", "data":encoded()}})
+            json!({"type":"document", "title":document_title(path), "source":{"type":"base64", "media_type":"application/pdf", "data":encoded()}})
         }
         // Text has no NUL; a binary file can still be valid UTF-8.
         (None, false) => match std::str::from_utf8(&bytes) {
             Ok(text) if !text.contains('\0') => {
-                json!({"type":"document", "title":path.file_name().unwrap_or_default().to_string_lossy(), "source":{"type":"text", "media_type":"text/plain", "data":text}})
+                json!({"type":"document", "title":document_title(path), "source":{"type":"text", "media_type":"text/plain", "data":text}})
             }
             _ => return Ok(Route::Path),
         },

@@ -635,7 +635,8 @@ pub struct State {
     search_request: BrowserRequest,
     browser_query: String,
     browser_keys: BTreeMap<u64, (String, String)>,
-    browser_viewport: (f32, f32),
+    /// Where the list of pull requests is scrolled, and how tall its view.
+    browser_viewport: crate::interaction::ListScroll,
     browser_filter: BrowserFilter,
     browser_held_at: u64,
     browser_lapse: Option<(u64, iced::task::Handle)>,
@@ -882,7 +883,7 @@ impl State {
             search_request: BrowserRequest::default(),
             browser_query: String::new(),
             browser_keys: BTreeMap::new(),
-            browser_viewport: (0.0, 480.0),
+            browser_viewport: crate::interaction::ListScroll::default(),
             browser_filter: BrowserFilter::default(),
             browser_held_at: 0,
             browser_lapse: None,
@@ -938,7 +939,7 @@ impl State {
         self.search = None;
         self.browser_query.clear();
         self.browser_keys.clear();
-        self.browser_viewport.0 = 0.0;
+        self.browser_viewport.reset();
         self.browser_filter = BrowserFilter::default();
         self.browser_lapse = None;
         let closed = self.close();
@@ -1202,7 +1203,7 @@ impl State {
                 if !changed {
                     return ActionTask::none();
                 }
-                self.browser_viewport.0 = 0.0;
+                self.browser_viewport.reset();
                 // A search for older text is obsolete, and so is its error.
                 // The open list it filters locally is unaffected.
                 self.search_request.cancel();
@@ -1234,13 +1235,13 @@ impl State {
                 }
             }
             Action::BrowserViewport { offset, height } => {
-                self.browser_viewport = (offset, height);
+                self.browser_viewport.reported(offset, height);
                 ActionTask::none()
             }
             Action::BrowserFilterIndex(index) => {
                 if let Some(filter) = BrowserFilter::ALL.get(index) {
                     self.browser_filter = *filter;
-                    self.browser_viewport.0 = 0.0;
+                    self.browser_viewport.reset();
                 }
                 iced::widget::operation::scroll_to(
                     widget::Id::new("pr.browser"),
@@ -3116,6 +3117,8 @@ impl State {
         let query = self.browser_query.trim().to_lowercase();
         let search = self.current_search();
         let mut browser_count = 0;
+        // How many of the rows are built only in and near view.
+        let mut windowed = 0;
         let mut has_matching_rows = false;
         let mut rows: Vec<Element<'a, Action>> = match &self.list {
             ListState::Idle | ListState::Loading if search.is_none() => {
@@ -3140,10 +3143,11 @@ impl State {
                 let matches = self.browser_matches();
                 browser_count = matches.len();
                 has_matching_rows = !matches.is_empty();
-                let window = browser_row_window(
+                windowed = matches.len();
+                let window = BROWSER_ROWS.built(
+                    self.browser_viewport.offset(),
+                    self.browser_view(),
                     matches.len(),
-                    self.browser_viewport.0,
-                    self.browser_viewport.1,
                 );
                 let mut rows: Vec<Element<'a, Action>> = vec![
                     widget::Space::new()
@@ -3232,23 +3236,25 @@ impl State {
             );
         }
         let count = browser_count;
-        let list: Element<'a, Action> = widget::scrollable(
-            widget::container(widget::column::with_children(rows))
-                .padding(design::with_vertical_rail(Padding::from([
-                    space::XS,
-                    space::S,
-                ])))
-                .width(Length::Fill),
-        )
-        .id(widget::Id::new("pr.browser"))
-        .on_scroll(|viewport| Action::BrowserViewport {
-            offset: viewport.absolute_offset().y,
-            height: viewport.bounds().height,
-        })
-        .class(cosmic::style::iced::Scrollable::Minimal)
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .into();
+        // Scrolling is told only when it would build other rows, not on
+        // every frame it moves.
+        let list: Element<'a, Action> = BROWSER_ROWS.report_scroll(
+            widget::scrollable(
+                widget::container(widget::column::with_children(rows))
+                    .padding(design::with_vertical_rail(Padding::from([
+                        space::XS,
+                        space::S,
+                    ])))
+                    .width(Length::Fill),
+            )
+            .id(widget::Id::new("pr.browser"))
+            .class(cosmic::style::iced::Scrollable::Minimal)
+            .width(Length::Fill)
+            .height(Length::Fill),
+            &self.browser_viewport,
+            windowed,
+            |offset, height| Action::BrowserViewport { offset, height },
+        );
         let controls = widget::column::with_children(vec![
             crate::ui_controls::field::search("Search title, #123, @author", &self.browser_query)
                 .on_input(Action::BrowserQuery)
@@ -5037,7 +5043,7 @@ pub(crate) mod tests {
         });
         state.list_request.last_refresh = Some(Instant::now());
         state.search_request.last_refresh = Some(Instant::now() - Duration::from_secs(31));
-        state.browser_viewport.0 = 800.0;
+        state.browser_viewport.scroll_to(800.0);
         api.search_pages.lock().unwrap().extend([
             PullRequestPage {
                 pull_requests: (2..=51).map(pull_request).collect(),
@@ -5081,7 +5087,7 @@ pub(crate) mod tests {
             "a search refresh leaves the open list alone"
         );
         assert_eq!(state.browser_query, "needle");
-        assert_eq!(state.browser_viewport.0, 800.0);
+        assert_eq!(state.browser_viewport.offset(), 800.0);
     }
 
     #[test]
@@ -5834,9 +5840,9 @@ pub(crate) mod tests {
         assert_eq!(visible(&state).len(), 101);
         assert!(state.listed_target(7).is_none());
         // Whitespace does not restart a search or move the viewport.
-        state.browser_viewport.0 = 300.0;
+        state.browser_viewport.scroll_to(300.0);
         drop(state.update(Action::BrowserQuery("  ".into())));
-        assert_eq!(state.browser_viewport.0, 300.0);
+        assert_eq!(state.browser_viewport.offset(), 300.0);
     }
 
     #[test]
@@ -6795,18 +6801,27 @@ pub(crate) mod tests {
     }
 }
 
-fn browser_row_window(total: usize, offset: f32, height: f32) -> std::ops::Range<usize> {
-    const OVERSCAN: usize = 8;
-    let height = height.max(0.0);
-    let offset = offset
-        .max(0.0)
-        .min((total as f32 * design::PULL_REQUEST_BROWSER_ROW_HEIGHT - height).max(0.0));
-    let first = (offset / design::PULL_REQUEST_BROWSER_ROW_HEIGHT).floor() as usize;
-    let start = first.saturating_sub(OVERSCAN).min(total);
-    let end =
-        (first + (height / design::PULL_REQUEST_BROWSER_ROW_HEIGHT).ceil() as usize + OVERSCAN)
-            .min(total);
-    start..end
+/// The pull request list's rows, which it builds only in and near view. Its
+/// container holds the padding and the scrollbar's rail.
+const BROWSER_ROWS: crate::interaction::UniformRows = crate::interaction::UniformRows {
+    height: design::PULL_REQUEST_BROWSER_ROW_HEIGHT,
+    gap: 0.0,
+    padding: 0.0,
+    rail_in_padding: true,
+};
+
+/// How tall the pull request list's view is taken to be before it first
+/// says.
+const BROWSER_VIEW: f32 = 480.0;
+
+impl State {
+    /// How tall the pull request list's view is, as it last said.
+    fn browser_view(&self) -> f32 {
+        match self.browser_viewport.view() {
+            view if view > 0.0 => view,
+            _ => BROWSER_VIEW,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -6814,14 +6829,18 @@ mod browser_window_tests {
     use super::*;
     #[test]
     fn loaded_pr_window_is_bounded_and_reaches_the_end() {
-        let window = browser_row_window(
-            10_000,
-            5000.0 * design::PULL_REQUEST_BROWSER_ROW_HEIGHT,
-            480.0,
+        let row = design::PULL_REQUEST_BROWSER_ROW_HEIGHT;
+        let window = BROWSER_ROWS.built(5000.0 * row, BROWSER_VIEW, 10_000);
+        // A view's worth either side of the view.
+        assert!(
+            window.len() as f32 <= 3.0 * BROWSER_VIEW / row + 2.0,
+            "{window:?}"
         );
-        assert!(window.len() <= 26);
         assert!(window.contains(&5000));
-        assert_eq!(browser_row_window(10_000, f32::MAX, 480.0).end, 10_000);
-        assert!(browser_row_window(0, 10.0, 480.0).is_empty());
+        assert_eq!(
+            BROWSER_ROWS.built(f32::MAX, BROWSER_VIEW, 10_000).end,
+            10_000
+        );
+        assert!(BROWSER_ROWS.built(10.0, BROWSER_VIEW, 0).is_empty());
     }
 }

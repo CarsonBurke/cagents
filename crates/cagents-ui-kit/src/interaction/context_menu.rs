@@ -202,7 +202,7 @@ impl<Message: Clone + 'static> Widget<Message, Theme, Renderer> for MenuSurface<
             return;
         }
         let mut raised = Raised::default();
-        raised.offer(layout.bounds(), operation);
+        raised.offer(layout.bounds(), None, operation);
         if raised.take() {
             tree.state.downcast_mut::<MenuItems>().open = false;
             tree.children = vec![self.native_tree()];

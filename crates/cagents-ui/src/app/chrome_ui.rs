@@ -90,9 +90,9 @@ pub(super) struct State {
     /// When the hold that opened the workspace switcher began, which names
     /// the hold to the messages and timers that belong to it.
     pub(super) workspace_preview_since: Option<Instant>,
-    /// Where the switcher's list was last scrolled to, so following the
-    /// selection moves it no further than the selection requires.
-    pub(super) workspace_switcher_scroll: f32,
+    /// Where the switcher's list is scrolled, so following the selection
+    /// moves it no further than the selection requires.
+    pub(super) workspace_switcher_scroll: crate::interaction::ListScroll,
     pub(super) workspace_switcher_rows: Vec<workspace_switcher::Row>,
     /// The panes of the workspace the switcher highlights.
     pub(super) workspace_switcher_panes: workspace_switcher::Panes,

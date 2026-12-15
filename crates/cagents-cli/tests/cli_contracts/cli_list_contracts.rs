@@ -1306,6 +1306,11 @@ fn session_listings_show_every_session_the_daemon_sends() {
     assert_eq!(titles.len(), 2);
     assert!(titles.contains(&serde_json::json!("Fixture session")));
     assert!(titles.contains(&serde_json::json!("Permission reviewer")));
+    // This daemon predates the count of what a listing left out.
+    assert!(
+        default["data"].get("answerers_left_out").is_none(),
+        "{default}"
+    );
 }
 
 /// Sessions on five accounts: one without a label, one with its own, two

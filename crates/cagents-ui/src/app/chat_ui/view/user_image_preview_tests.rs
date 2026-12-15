@@ -58,6 +58,20 @@ struct Clicked {
 /// click its actual image button using its rendered focusable bounds. The
 /// pinned Iced hover wrapper forwards operations/input, but not accessibility.
 fn click_prompt(renderer: &cosmic::Renderer, runtime: &Runtime, item: &chat::Item) -> Clicked {
+    // The preview button hugs its rendered image. The message-copy footer is
+    // a compact icon button, smaller than any fixture image.
+    click_prompt_controls(renderer, runtime, item, |bounds| {
+        bounds.width > 48.0 && bounds.height > 48.0
+    })
+}
+
+/// [`click_prompt`] for the controls `clicked` picks out by their bounds.
+fn click_prompt_controls(
+    renderer: &cosmic::Renderer,
+    runtime: &Runtime,
+    item: &chat::Item,
+    clicked: impl Fn(&Rectangle) -> bool,
+) -> Clicked {
     #[derive(Default)]
     struct Prompt {
         texts: Vec<String>,
@@ -93,12 +107,10 @@ fn click_prompt(renderer: &cosmic::Renderer, runtime: &Runtime, item: &chat::Ite
         &layout::Limits::new(Size::ZERO, viewport.size()),
     );
     let prompt = operated(&mut element, &mut tree, &node, renderer, Prompt::default());
-    // The preview button hugs its rendered image. The message-copy footer is
-    // a compact icon button, smaller than any fixture image.
     let previews: Vec<_> = prompt
         .controls
         .iter()
-        .filter(|bounds| bounds.width > 48.0 && bounds.height > 48.0)
+        .filter(|bounds| clicked(bounds))
         .copied()
         .collect();
     let mut messages = Vec::new();
@@ -295,9 +307,25 @@ fn a_file_attached_by_its_path_shows_its_name_and_type() {
     let cached = &runtime.cache[&item.id];
     assert!(cached.image_source.is_none() && cached.image_item.is_none());
     let renderer = crate::app::tests::headless_renderer();
+    // The chip is the control that opens the file: as wide as its name and
+    // as tall as a chip, unlike the message's compact Copy.
     let Clicked {
-        texts, messages, ..
-    } = click_prompt(&renderer, &runtime, &item);
+        texts,
+        messages,
+        previews: chips,
+        ..
+    } = click_prompt_controls(&renderer, &runtime, &item, |bounds| {
+        bounds.height >= ATTACHMENT_CHIP - 0.5 && bounds.width > ATTACHMENT_CHIP
+    });
+    assert_eq!(chips.len(), 1, "{chips:?}");
+    assert!(
+        matches!(
+            messages.as_slice(),
+            [Message::ChatUi(Action::OpenAttachedFile(target, row))]
+                if *target == runtime.target && row.id == item.id
+        ),
+        "{messages:?}"
+    );
     assert!(texts.iter().any(|text| text == "XLSX"), "{texts:?}");
     assert!(
         texts.iter().any(|text| text.contains("Q3 budget")),
@@ -307,10 +335,6 @@ fn a_file_attached_by_its_path_shows_its_name_and_type() {
         !texts.iter().any(|text| text.contains("Preview")),
         "{texts:?}"
     );
-    assert!(!messages.iter().any(|message| matches!(
-        message,
-        Message::ChatUi(Action::OpenImage(..) | Action::LoadImage(..))
-    )));
     assert_eq!(
         file_name_and_type("Q3 budget.xlsx"),
         ("Q3 budget", Some("XLSX".into()))

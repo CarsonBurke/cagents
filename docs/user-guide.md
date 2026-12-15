@@ -935,6 +935,12 @@ read-only, so only providers with a read-only mode, currently Codex, are
 offered, and they have no shell precheck. When more than one is on, a session's
 prompts go to one for its own project before one for every project.
 
+One that answers in every project belongs to no single project; its row in the
+Automations list says **Every project**. Its agent runs in an open project,
+and when that project closes it moves to another open one and keeps answering.
+It turns off only when you close the last open project, and moves to the next
+project you open, still off until you turn it on.
+
 They never race you. If you answer first, the automation's answer is dropped,
 and a prompt it hasn't decided within about a minute stays for you, as does
 whatever was already waiting when you turned it on. Each decision appears in the
@@ -975,8 +981,7 @@ earlier Permission reviewer, it is this automation now, still on, with its
 decisions and the sessions you had turned it off for. It keeps answering in one
 conversation, as **Reuse this automation’s idle agent** does, rather than one
 for a set number of minutes, so the earlier reviewer's reuse time doesn't carry
-over. It is added to the first project you have open, and like any automation
-turns off when that project closes; edit it to move it to another.
+over. It is added to the first project you have open.
 
 ## Saved commands
 

@@ -274,9 +274,11 @@ impl Operation for AgentSchedule {
 
 /// A session listing, as `ls` or `ls --channel` reads it, that says how many
 /// sessions of automations that answer permission prompts it left out, and
-/// lists them too when `answerers` asks. The baseline `SessionsWithPlacement`
-/// and `Members` reads leave them out silently, except a `SessionsWithPlacement`
-/// read of every project, which lists them.
+/// lists them too when `answerers` asks. Only `answerers` decides: a read of
+/// [`Scope::All`](crate::agent_execution::directory::Scope::All) without it
+/// leaves them out too. The baseline `SessionsWithPlacement` and `Members`
+/// reads leave them out silently, except a `SessionsWithPlacement` read of
+/// every project, which lists them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionListing {
     pub authority: crate::agent_execution::Authority,
@@ -1496,7 +1498,11 @@ mod tests {
             directory::{Listed, Listing, ListingWithAnswerers, Members},
         };
         // Recorded with CAGENTS_RECORD_WIRE_FORMAT=1; the payload never
-        // changes shape afterwards.
+        // changes shape afterwards. A capability fixture holds one request and
+        // one response, so this records the channel form; the scope form's
+        // `Listed::Scope` and `Listing::Sessions` are the baseline reads' own
+        // types. `answerers_left_out` is sent whatever `answerers` asked; it
+        // counts only what a read without them left out.
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/wire-formats/capabilities/agent.session_listing.v1.json");
         let proof = HostSessionProof {

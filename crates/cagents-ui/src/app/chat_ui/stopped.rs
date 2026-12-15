@@ -424,7 +424,7 @@ impl Runtime {
             ));
         }
         if self.can_send_after_idle_resume() {
-            return self.draft_images_refusal();
+            return None;
         }
         let stopped = self.disconnected || self.provider_stopped();
         if stopped || self.capacity_refused() {
@@ -443,16 +443,14 @@ impl Runtime {
                     .into(),
             ));
         }
-        self.provider_coming_up()
-            .then(|| {
-                (
-                    SendRefusal::Starting,
-                    format!(
-                        "{provider} is still starting. Try sending in a moment; your message is kept."
-                    ),
-                )
-            })
-            .or_else(|| self.draft_images_refusal())
+        self.provider_coming_up().then(|| {
+            (
+                SendRefusal::Starting,
+                format!(
+                    "{provider} is still starting. Try sending in a moment; your message is kept."
+                ),
+            )
+        })
     }
 
     /// The step the pane above shows as the way back to a provider that

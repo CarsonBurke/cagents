@@ -1168,8 +1168,8 @@ fn compact_project_identity_and_waiting_badge_are_deterministic() {
             crate::agent::ActivityState::Waiting,
         ),
     );
-    let attention = compact_project_attention(&project, &state);
-    let (activity, unread) = (attention.activity, attention.summary.unread != 0);
+    let attention = state.project_attention(project.id);
+    let (activity, unread) = (attention.activity(), attention.unread != 0);
     assert_eq!(activity, Some(crate::agent::ActivityState::Waiting));
     assert!(
         attention_indicator::<SidebarAction>(AttentionSummary::card(activity, unread, None))
@@ -1188,10 +1188,12 @@ fn compact_project_identity_and_waiting_badge_are_deterministic() {
         ),
     );
     assert!(
-        names
-            .iter()
-            .any(|name| name.contains(&project.name)
-                && name.contains("agent is waiting for your input")),
+        names.iter().any(|name| name.contains(&project.name)
+            && name.contains(&format!(
+                "\n{}: clean, 1 agent waiting for your input\n",
+                project.worktrees[0].label()
+            ))
+            && name.ends_with("\n1 agent waiting for your input")),
         "{names:?}"
     );
 }
@@ -2026,7 +2028,7 @@ fn worktree_display_rolls_up_strongest_attention_without_opening_group() {
         names
             .iter()
             .any(|name| name.starts_with("Open project Cagents")
-                && name.contains("1 waiting for your input"))
+                && name.contains("1 agent waiting for your input"))
     );
 }
 
@@ -5117,6 +5119,57 @@ fn a_paneless_worktree_says_so_to_assistive_technology() {
         ..WorktreeRowState::default()
     };
     assert!(!worktree_accessible_name(&row, &with_panes).contains("no open panes"));
+}
+
+/// A worktree row's name counts every agent in it by what it is doing, in
+/// the words its mark's tooltip says (#7954): three at work are not "agent
+/// working", one waiting doesn't hide the others still working, and unread
+/// news is said once.
+#[test]
+fn a_worktree_name_counts_each_agent_by_what_it_is_doing() {
+    let row = worktree(1, "feature", false);
+    let named = |attention: AttentionSummary| {
+        let state = WorktreeRowState {
+            attention,
+            unread: attention.unread != 0,
+            activity: attention.activity(),
+            has_panes: true,
+            scheduled: None,
+        };
+        let name = worktree_accessible_name(&row, &state).into_owned();
+        assert_eq!(
+            name.strip_prefix(&*row.chrome.accessible_name),
+            Some(format!(", {}", attention.description()).as_str()),
+            "{name}"
+        );
+        name
+    };
+    assert!(
+        named(AttentionSummary {
+            working: 3,
+            ..AttentionSummary::default()
+        })
+        .ends_with(", 3 agents working")
+    );
+    assert!(
+        named(AttentionSummary {
+            working: 2,
+            waiting: 1,
+            question: 1,
+            ..AttentionSummary::default()
+        })
+        .ends_with(", 1 agent waiting for your answer, 2 agents working")
+    );
+    let news = named(AttentionSummary {
+        working: 1,
+        unread: 1,
+        ..AttentionSummary::default()
+    });
+    assert!(
+        news.ends_with(", 1 agent working, 1 unread conversation"),
+        "{news}"
+    );
+    assert!(!news.contains("unread agent update"), "{news}");
 }
 
 /// A row with no indicator keeps no room for one, so its label reaches the
@@ -9101,7 +9154,7 @@ fn attention_keeps_a_waiting_pane_visible_beside_a_working_pane() {
     let collapsed_name = format!("{}, 2 worktrees", model.projects[0].chrome.open_name);
     let names = accessible_names(&headless_renderer(), collapsed);
     assert!(
-        names.contains(&format!("{collapsed_name}, 1 waiting for your input")),
+        names.contains(&format!("{collapsed_name}, 1 agent waiting for your input")),
         "the collapsed project button describes its waiting indicator: {names:?}"
     );
     // The working pane's own row, under In progress, draws a spinner;
@@ -9123,7 +9176,7 @@ fn attention_keeps_a_waiting_pane_visible_beside_a_working_pane() {
     );
     assert!(
         names.contains(&format!(
-            "{collapsed_name}, 1 waiting for your input, 1 working"
+            "{collapsed_name}, 1 agent waiting for your input, 1 agent working"
         )),
         "{names:?}"
     );
@@ -9281,10 +9334,10 @@ fn attention_lists_working_rows_last_under_in_progress() {
     }
     let names = accessible_names(&renderer, project_list(&model, &state, false, false));
     for name in [
-        "Open pane Agent in main, 1 waiting for your input",
+        "Open pane Agent in main, 1 agent waiting for your input",
         "Collapse In progress, 2 agents working",
-        "Open channel Investigate in Cagents, 1 working",
-        "Open pane Agent in Cagents › fix-sidebar, 1 working",
+        "Open channel Investigate in Cagents, 1 agent working",
+        "Open pane Agent in Cagents › fix-sidebar, 1 agent working",
     ] {
         assert!(names.iter().any(|known| known == name), "{name}: {names:?}");
     }
@@ -9318,8 +9371,12 @@ fn attention_lists_working_rows_last_under_in_progress() {
                 .any(|name| name == "Expand In progress, 2 agents working"),
             "compact={compact}: {names:?}"
         );
+        // Folded, the In progress rows are gone; the project header still
+        // counts the work in its checkouts.
         assert!(
-            !names.iter().any(|name| name.ends_with(", 1 working")),
+            !names
+                .iter()
+                .any(|name| name.starts_with("Open ") && name.ends_with(", 1 agent working")),
             "compact={compact}: {names:?}"
         );
     }
@@ -9544,9 +9601,12 @@ fn in_progress_rows_say_where_they_are() {
     let renderer = headless_renderer();
     let names = accessible_names(&renderer, project_list(&model, &state, false, false));
     for name in [
-        format!("Open pane Agent in Cagents › {}, 1 working", main.label()),
         format!(
-            "Open pane Agent in Cagents › {}, 1 working",
+            "Open pane Agent in Cagents › {}, 1 agent working",
+            main.label()
+        ),
+        format!(
+            "Open pane Agent in Cagents › {}, 1 agent working",
             feature.label()
         ),
         "Collapse In progress, 2 agents working".to_owned(),
@@ -11662,7 +11722,7 @@ fn folder_root_panes_list_as_pane_rows_in_attention() {
         ]
     );
     let plain = format!("Open project {}", folder.name);
-    let pane = "Open pane Agent, 1 working, 1 unread conversation";
+    let pane = "Open pane Agent, 1 agent working, 1 unread conversation";
     let (rows, _) = sidebar.attention_frame();
     assert!(
         rows.iter().any(|(name, _)| name == &plain),
@@ -11699,7 +11759,7 @@ fn folder_root_panes_list_as_pane_rows_in_attention() {
     let (rows, _) = sidebar.attention_frame();
     assert!(
         rows.iter()
-            .any(|(name, _)| name == "Open pane Agent, 1 working, read")
+            .any(|(name, _)| name == "Open pane Agent, 1 agent working, read")
     );
     assert!(
         rows.iter()
@@ -11711,7 +11771,9 @@ fn folder_root_panes_list_as_pane_rows_in_attention() {
     let (rows, _) = sidebar.attention_frame();
     assert!(
         rows.iter().any(|(name, _)| name
-            == &format!("{plain}, 1 channel, 1 waiting for your input, 1 unread conversation")),
+            == &format!(
+                "{plain}, 1 channel, 1 agent waiting for your input, 1 unread conversation"
+            )),
         "the collapsed header aggregates the child's outstanding wait: {rows:?}"
     );
     assert!(
@@ -11724,7 +11786,7 @@ fn folder_root_panes_list_as_pane_rows_in_attention() {
         body(&sidebar.model, &sidebar.state, true, false),
     );
     assert!(compact.iter().any(|name| name.starts_with(&folder.name)
-        && name.contains("An agent is waiting for your input")
+        && name.contains("1 agent waiting for your input")
         && !name.ends_with(", read")));
     sidebar
         .state
@@ -11896,7 +11958,7 @@ fn folder_root_attention_is_rendered_and_filtered_without_a_child_worktree() {
         key.worktree_id,
         Activity::new(Provider::Omp, ActivityState::Working),
     );
-    let working = format!("{plain}, 1 working, 1 unread conversation");
+    let working = format!("{plain}, 1 agent working, 1 unread conversation");
     let (rows, _) = sidebar.attention_frame();
     assert_eq!(rows.iter().filter(|(name, _)| name == &working).count(), 1);
     sidebar
@@ -11908,7 +11970,7 @@ fn folder_root_attention_is_rendered_and_filtered_without_a_child_worktree() {
         rows.iter().any(|(name, _)| name == &plain)
             && rows
                 .iter()
-                .any(|(name, _)| name == "Open pane Agent, 1 working, 1 unread conversation"),
+                .any(|(name, _)| name == "Open pane Agent, 1 agent working, 1 unread conversation"),
         "root unread lists the Folder with its pane under it: {rows:?}"
     );
     sidebar
@@ -11922,7 +11984,7 @@ fn folder_root_attention_is_rendered_and_filtered_without_a_child_worktree() {
     );
     assert!(
         rows.iter()
-            .any(|(name, _)| name == "Open pane Agent in Cagents, 1 working"),
+            .any(|(name, _)| name == "Open pane Agent in Cagents, 1 agent working"),
         "it is in progress instead: {rows:?}"
     );
     sidebar.state.set_agent_activity(
@@ -11935,7 +11997,7 @@ fn folder_root_attention_is_rendered_and_filtered_without_a_child_worktree() {
     let (rows, _) = sidebar.attention_frame();
     assert!(
         rows.iter()
-            .any(|(name, _)| name == "Open pane Agent, 1 waiting for your input")
+            .any(|(name, _)| name == "Open pane Agent, 1 agent waiting for your input")
     );
     let compact_names = accessible_names(
         &sidebar.renderer,
@@ -11947,7 +12009,7 @@ fn folder_root_attention_is_rendered_and_filtered_without_a_child_worktree() {
             .any(|name| name.starts_with(&sidebar.model.projects[0].name))
             && compact_names
                 .iter()
-                .any(|name| name == "Open pane Agent, 1 waiting for your input"),
+                .any(|name| name == "Open pane Agent, 1 agent waiting for your input"),
         "the compact rail lists the Folder and its waiting pane: {compact_names:?}"
     );
     sidebar.state.apply(&SidebarAction::ToggleControls);
@@ -12206,7 +12268,7 @@ fn folder_root_attention_does_not_duplicate_children_or_change_git_headers() {
     let (rows, _) = sidebar.attention_frame();
     assert!(
         rows.iter()
-            .any(|(name, _)| name == &format!("{plain}, 1 working, 1 unread conversation"))
+            .any(|(name, _)| name == &format!("{plain}, 1 agent working, 1 unread conversation"))
     );
     assert!(
         !rows
@@ -12241,7 +12303,7 @@ fn folder_root_attention_does_not_duplicate_children_or_change_git_headers() {
     let (rows, _) = sidebar.attention_frame();
     assert!(
         rows.iter()
-            .any(|(name, _)| name == &format!("{plain}, 1 working, 1 unread conversation"))
+            .any(|(name, _)| name == &format!("{plain}, 1 agent working, 1 unread conversation"))
     );
     assert_eq!(
         rows.iter()
@@ -12260,7 +12322,8 @@ fn folder_root_attention_does_not_duplicate_children_or_change_git_headers() {
         .state
         .apply(&SidebarAction::ToggleProject(folder.id));
     let (rows, _) = sidebar.attention_frame();
-    let collapsed = format!("{plain}, 1 channel, 1 waiting for your input, 2 unread conversations");
+    let collapsed =
+        format!("{plain}, 1 channel, 1 agent waiting for your input, 2 unread conversations");
     assert!(
         rows.iter().any(|(name, _)| name == &collapsed),
         "collapsed header retains the existing full-project aggregate: {rows:?}"
@@ -17620,4 +17683,24 @@ fn automations_counts_automations_paused_until_the_user_acts() {
             .collect();
         assert_eq!(renamed, plain, "{mode:?}");
     }
+}
+
+/// A channel's unread news is said once, as the conversations it counts,
+/// not again as an unread agent update (#7954).
+#[test]
+fn a_channel_says_its_unread_news_once() {
+    let name = SidebarChannel::new(
+        ChannelId::new(),
+        "Chat".into(),
+        false,
+        None,
+        true,
+        1,
+        true,
+        0,
+    )
+    .accessible_name_for_test()
+    .to_owned();
+    assert!(name.contains("1 unread conversation"), "{name}");
+    assert!(!name.contains("unread agent update"), "{name}");
 }

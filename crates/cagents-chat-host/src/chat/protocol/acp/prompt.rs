@@ -4,7 +4,8 @@
 //! `promptCapabilities` say it reads them and it is within the inline limit,
 //! after the text, which then ends with the same ordered image list OMP is
 //! given, so a replayed history can tell which receipt each image was. Any
-//! other file, and an image that can't go inline, goes as a
+//! other file, and an image that can't go inline or is past those the list
+//! captions, goes as a
 //! `resource_link`, which every ACP agent must accept; the agent reads it
 //! with its own tools.
 use super::super::image_references;
@@ -27,12 +28,6 @@ pub(super) fn build(
     next_id: &mut dyn FnMut() -> String,
 ) -> Result<Prompt, String> {
     let ordered = image_references::ordered(text, attachments)?;
-    image_references::check_image_count(
-        ordered
-            .iter()
-            .filter(|attachment| attachment.reference.is_some())
-            .count(),
-    )?;
     let mut message = text.to_owned();
     let mut images = Vec::new();
     let mut image_items = Vec::new();
@@ -64,6 +59,8 @@ pub(super) fn build(
         let size = std::fs::metadata(&path)
             .map_err(|error| format!("Cannot attach {}: {error}", path.display()))?
             .len();
+        // Past the images the list captions, the rest go as links.
+        let images_accepted = images_accepted && listed.len() < image_references::MAX_IMAGE_LIST;
         if mime.is_some() && images_accepted && size <= max_image_bytes {
             std::fs::File::open(&path)
                 .map_err(|error| format!("Cannot attach {}: {error}", path.display()))?

@@ -84,10 +84,8 @@ pub(super) struct State {
     attempts: u64,
     queue_queries: HashMap<CardId, u64>,
     pub(super) error: Option<String>,
-    /// How far the list is scrolled, and how tall its view is, as it last
-    /// reported them, which decide the rows it builds.
-    scroll: f32,
-    viewport: f32,
+    /// Where the list is scrolled, and how tall its view is.
+    results: crate::interaction::ListScroll,
     /// The row the reader chose. With no choice, highlight the best match.
     selected: Option<usize>,
     /// The chosen conversation's last reply, parsed for its preview.
@@ -1147,9 +1145,14 @@ impl Cagents {
     fn reveal_resume_selection(&mut self) -> Task<Message> {
         let state = &mut self.resume_ui;
         let selected = state.selected_index();
-        if state.viewport > 0.0 {
-            state.scroll =
-                view::ROWS.reveal(selected, state.viewport, state.visible.len(), state.scroll);
+        let results = &mut state.results;
+        if results.view() > 0.0 {
+            results.scroll_to(view::ROWS.reveal(
+                selected,
+                results.view(),
+                state.visible.len(),
+                results.current(),
+            ));
         }
         iced::advanced::widget::operate(RevealSelection { selected }).map(cosmic::Action::App)
     }
@@ -1335,7 +1338,7 @@ impl Cagents {
         state.error = None;
         state.withdrawn = None;
         state.indexing = Some((0, 0));
-        state.scroll = 0.0;
+        state.results.reset();
         state.selected = None;
         let generation = state.generation;
         state.cancel = Arc::default();
@@ -1539,8 +1542,7 @@ impl Cagents {
                 Task::none()
             }
             Action::Scrolled { offset, viewport } => {
-                self.resume_ui.scroll = offset;
-                self.resume_ui.viewport = viewport;
+                self.resume_ui.results.reported(offset, viewport);
                 Task::none()
             }
             Action::Indexed(generation, progress) => {
@@ -2271,7 +2273,7 @@ impl Cagents {
     /// Lists the rows the query and scope admit, from the first.
     fn refilter_resume(&mut self) {
         let state = &mut self.resume_ui;
-        state.scroll = 0.0;
+        state.results.reset();
         state.selected = None;
         let (visible, counts) = resume_matches(&state.rows, &state.query, state.scope.as_ref());
         state.visible = visible;
@@ -5664,7 +5666,7 @@ mod tests {
         }
         let selected = app.resume_ui.selected_index();
         assert_eq!(selected, 320);
-        let scroll = app.resume_ui.scroll;
+        let scroll = app.resume_ui.results.offset();
         let top = view::ROWS.top(selected);
         assert!(
             top >= scroll && top + view::ROWS.height <= scroll + viewport,
@@ -5676,7 +5678,7 @@ mod tests {
         assert!(built.len() < 40, "only the rows near view: {built:?}");
         // A new search starts from the top again.
         drop(app.update_resume(Action::Query(String::new())));
-        assert_eq!(app.resume_ui.scroll, 0.0);
+        assert_eq!(app.resume_ui.results.offset(), 0.0);
     }
 
     #[test]
@@ -6943,7 +6945,8 @@ mod tests {
             (0..120).map(|_| saved(directory.path())).collect(),
         );
         // The list's view, as it reports it once drawn.
-        app.resume_ui.viewport = 400.0;
+        let offset = app.resume_ui.results.offset();
+        app.resume_ui.results.reported(offset, 400.0);
         let check = |app: &Cagents| {
             let renderer = crate::app::tests::headless_renderer();
             let mut element = app.resume_dialog().expect("the picker is open");

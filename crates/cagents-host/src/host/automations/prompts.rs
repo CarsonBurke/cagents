@@ -140,6 +140,28 @@ struct Work {
     /// Whether every built-in automation was added, as it is once a project
     /// is open.
     seeded: bool,
+    /// Why each automation that couldn't move to an open project last
+    /// failed, so a failure repeated at every look is reported once.
+    move_failures: BTreeMap<Uuid, String>,
+}
+
+impl Work {
+    /// Keeps watching for one that moved, as the edit it now is, and
+    /// reports a failure to move once until it changes.
+    fn note_moves(&mut self, moves: &super::service::Moves) {
+        for moved in &moves.moved {
+            if self.armed.get(&moved.id) == Some(&moved.from) {
+                self.armed.insert(moved.id, moved.to);
+            }
+            self.move_failures.remove(&moved.id);
+        }
+        for (id, error) in &moves.failed {
+            if self.move_failures.get(id) != Some(error) {
+                tracing::warn!(%error, automation = %id, "an automation answering prompts in every project can't move to an open project yet");
+                self.move_failures.insert(*id, error.clone());
+            }
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -286,6 +308,13 @@ impl Handle {
                 work.seeded = super::builtins::seed(host);
             }
         }
+        // One answering in every project whose project closed moves to an
+        // open one, still watching.
+        let moves = super::service::move_stranded(host).unwrap_or_else(|error| {
+            tracing::warn!(%error, "cannot look for automations to move to an open project");
+            Default::default()
+        });
+        self.work().note_moves(&moves);
         let (answerers, opt_outs) = {
             let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
             (registry.prompt_answerers()?, registry.prompt_opt_outs()?)
@@ -1266,4 +1295,52 @@ fn answer_session(
         work.finish(!matches!(result, Err(Rejection::Refused(_))));
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        super::service::{Moved, Moves},
+        Work,
+    };
+    use uuid::Uuid;
+
+    #[test]
+    fn a_moved_automation_keeps_watching_and_a_repeated_failure_is_noted_once() {
+        let (moved, other, stuck) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let mut work = Work::default();
+        work.armed.insert(moved, 3);
+        work.armed.insert(other, 7);
+        let failed = Moves {
+            moved: Vec::new(),
+            failed: vec![(stuck, "busy".into())],
+        };
+        work.note_moves(&failed);
+        work.note_moves(&failed);
+        assert_eq!(
+            work.move_failures.get(&stuck).map(String::as_str),
+            Some("busy")
+        );
+        work.note_moves(&Moves {
+            moved: vec![
+                Moved {
+                    id: moved,
+                    from: 3,
+                    to: 4,
+                },
+                Moved {
+                    id: stuck,
+                    from: 1,
+                    to: 2,
+                },
+            ],
+            failed: Vec::new(),
+        });
+        // Still watching, at the edit it now is, so what it was deciding
+        // stays its own; one not watching isn't started by moving.
+        assert_eq!(work.armed.get(&moved), Some(&4));
+        assert_eq!(work.armed.get(&other), Some(&7));
+        assert_eq!(work.armed.get(&stuck), None);
+        assert!(work.move_failures.is_empty());
+    }
 }

@@ -6851,42 +6851,36 @@ fn file_changes(value: &Value) -> Result<Vec<FileChange>, String> {
 ///
 /// Codex gives an added or deleted file's content where an update gives its
 /// patch, and a patch is what every reader of a change expects, so content
-/// becomes the one hunk that adds or removes all of it. A change already
-/// given as hunks that add up is kept as it is.
+/// becomes the one hunk that adds or removes all of it. It is always content,
+/// even when it reads as a patch, as a `.patch` file someone adds does.
 fn content_patch(before: &str, after: &str) -> String {
-    let given = if before.is_empty() { after } else { before };
-    if given.is_empty()
-        || (given.starts_with("@@ ") && crate::unified_diff::counts(given).is_some())
-    {
-        return given.to_owned();
-    }
     // Listed whole rather than compared, as only one side has lines.
     crate::unified_diff::unified(before, after, "", 0)
 }
 /// The lines a file change added and removed, as `+line` and `-line`. A
-/// patch is read from its hunks; a change Codex gives as the file's content,
-/// as it may for a file it added or deleted, is every line of it.
+/// patch is read from its hunks; a file Codex added or deleted is given as
+/// its content, every line of which it added or removed, however it reads.
 fn changed_lines(diff: &str, kind: Option<&str>) -> Vec<String> {
-    let hunks = if diff.starts_with("@@") {
-        Some(0)
-    } else {
-        diff.find("\n@@").map(|at| at + 1)
-    };
-    match hunks {
-        Some(start) => diff[start..]
-            .lines()
-            .filter(|line| line.starts_with('+') || line.starts_with('-'))
-            .map(str::to_owned)
-            .collect(),
+    let sign = match kind {
+        Some("add") => '+',
+        Some("delete") => '-',
         _ => {
-            let sign = match kind {
-                Some("add") => '+',
-                Some("delete") => '-',
-                _ => return Vec::new(),
+            let start = if diff.starts_with("@@") {
+                0
+            } else {
+                match diff.find("\n@@") {
+                    Some(at) => at + 1,
+                    None => return Vec::new(),
+                }
             };
-            diff.lines().map(|line| format!("{sign}{line}")).collect()
+            return diff[start..]
+                .lines()
+                .filter(|line| line.starts_with('+') || line.starts_with('-'))
+                .map(str::to_owned)
+                .collect();
         }
-    }
+    };
+    diff.lines().map(|line| format!("{sign}{line}")).collect()
 }
 
 /// The files a turn's cumulative diff changed, one per `diff --git` section,

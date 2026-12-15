@@ -8302,13 +8302,13 @@ fn workspace_switcher_home_end_hover_and_stale_actions_use_the_frozen_hold() {
     assert!(!app.workspace_switcher_shows_row(0));
     drop(app.update(key(keyboard::key::Named::Home)));
     assert_eq!(app.workspace_history.cycle_index(), Some(0));
-    assert_eq!(app.chrome_ui.workspace_switcher_scroll, 0.0);
+    assert_eq!(app.chrome_ui.workspace_switcher_scroll.current(), 0.0);
     drop(app.update(Message::WorkspaceSwitcherSelected {
         since: first_hold,
         index: 15,
     }));
     assert_eq!(app.workspace_history.cycle_index(), Some(15));
-    assert!(app.chrome_ui.workspace_switcher_scroll > 0.0);
+    assert!(app.chrome_ui.workspace_switcher_scroll.current() > 0.0);
     assert!(app.workspace_switcher_row_clear_of_fades(15));
     let current_scope = app.active_workspace_destination().unwrap();
     let saved_during_preview = app.persistent_workspace();
@@ -8341,18 +8341,20 @@ fn workspace_switcher_steps_from_where_the_wheel_left_the_list() {
     drop(app.update(Message::WorkspaceSwitcherScrolled {
         since,
         offset: 40.0,
+        viewport: 300.0,
     }));
     app.cycle_right();
     assert_eq!(app.workspace_history.cycle_index(), Some(2));
     assert!(app.workspace_switcher_shows_row(2));
     // Row 2 is in view where the wheel left the list, so it stays put.
-    assert_eq!(app.chrome_ui.workspace_switcher_scroll, 40.0);
+    assert_eq!(app.chrome_ui.workspace_switcher_scroll.current(), 40.0);
     // A scroll reported for an earlier hold moves nothing.
     drop(app.update(Message::WorkspaceSwitcherScrolled {
         since: since - Duration::from_secs(1),
         offset: 0.0,
+        viewport: 300.0,
     }));
-    assert_eq!(app.chrome_ui.workspace_switcher_scroll, 40.0);
+    assert_eq!(app.chrome_ui.workspace_switcher_scroll.current(), 40.0);
 }
 
 #[test]

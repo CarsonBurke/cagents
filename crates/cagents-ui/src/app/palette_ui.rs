@@ -42,10 +42,8 @@ pub(super) struct State {
     run_aside: Option<command_run::Flow>,
     /// Counts the pages the palette has opened on, for [`Page`].
     pages: u64,
-    /// How far the results are scrolled, and how tall their view is, as
-    /// they last reported them, which decide the rows built.
-    scroll: f32,
-    viewport: f32,
+    /// Where the results are scrolled, and how tall their view is.
+    results: crate::interaction::ListScroll,
     /// Whether the search field has just answered an Enter, which it
     /// captures as every focused widget does. The press reaches the window
     /// after the field's message, and is the palette's own to act on; any
@@ -80,7 +78,7 @@ impl State {
     fn open_page(&mut self, query: String) {
         self.refusal = None;
         self.query = Some(query);
-        self.scroll = 0.0;
+        self.results.reset();
         self.pages = self.pages.wrapping_add(1);
     }
 
@@ -847,8 +845,7 @@ impl Cagents {
                 Task::none()
             }
             Action::Scrolled { offset, viewport } => {
-                self.palette.scroll = offset;
-                self.palette.viewport = viewport;
+                self.palette.results.reported(offset, viewport);
                 Task::none()
             }
             Action::Run(MessageBox(message)) => self.run_palette_command(*message),
@@ -1663,7 +1660,7 @@ impl Cagents {
         // With nothing to list, the results' scrollable goes, and comes back
         // at the top.
         if matches.is_empty() {
-            self.palette.scroll = 0.0;
+            self.palette.results.reset();
         }
         self.palette.matches = matches;
     }
@@ -1797,13 +1794,14 @@ impl Cagents {
             return Task::none();
         };
         let palette = &mut self.palette;
-        if palette.viewport > 0.0 {
-            palette.scroll = ROWS.reveal(
+        let results = &mut palette.results;
+        if results.view() > 0.0 {
+            results.scroll_to(ROWS.reveal(
                 index,
-                palette.viewport,
+                results.view(),
                 palette.matches.len(),
-                palette.scroll,
-            );
+                results.current(),
+            ));
         }
         crate::interaction::reveal_list_selection(
             widget::Id::new("palette.commands"),
@@ -2231,10 +2229,15 @@ impl Cagents {
         // Only the rows in and near view are built, so a palette of
         // thousands of panes and workspaces costs what one of ten does, on
         // every frame the window draws while it is open.
-        let rows = ROWS.options(self.palette.scroll, RESULTS_HEIGHT, count, |index| {
-            let entry = &self.palette.entries[self.palette.matches[index]];
-            self.palette_row(index, count, entry, selected == Some(index), needle, moving)
-        });
+        let rows = ROWS.options(
+            self.palette.results.offset(),
+            RESULTS_HEIGHT,
+            count,
+            |index| {
+                let entry = &self.palette.entries[self.palette.matches[index]];
+                self.palette_row(index, count, entry, selected == Some(index), needle, moving)
+            },
+        );
         let placeholder: Cow<'_, str> = match self.palette.slot_pick {
             Some(slots::Pick::Add) => "Choose a pane for a new slot…".into(),
             Some(pick) => match self.picked_slot(pick) {
@@ -2320,8 +2323,7 @@ impl Cagents {
                         design::component_base,
                     ))
                     .max_height(RESULTS_HEIGHT),
-                    self.palette.scroll,
-                    self.palette.viewport,
+                    &self.palette.results,
                     count,
                     |offset, viewport| Message::Palette(Action::Scrolled { offset, viewport }),
                 ),
@@ -3679,7 +3681,7 @@ mod tests {
         };
         let shows = |app: &Cagents| {
             let selected = app.selected_palette_index().unwrap();
-            let scroll = app.palette.scroll;
+            let scroll = app.palette.results.offset();
             let top = ROWS.top(selected);
             assert!(
                 top >= scroll && top + ROWS.height <= scroll + RESULTS_HEIGHT,
@@ -3704,7 +3706,7 @@ mod tests {
         assert_eq!(shows(&app), 0);
         // A new page of the palette starts from the top again.
         drop(app.update(Message::Palette(Action::Open)));
-        assert_eq!(app.palette.scroll, 0.0);
+        assert_eq!(app.palette.results.offset(), 0.0);
     }
 
     #[test]

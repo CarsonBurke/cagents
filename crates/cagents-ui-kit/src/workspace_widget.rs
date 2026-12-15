@@ -1025,6 +1025,53 @@ pub fn focus_card_if_outside<Message: Send + 'static>(
     })
 }
 
+/// Returns the keyboard to `target` where it is still drawn, and to
+/// `fallback` where it is not, as closing a panel returns it to the
+/// control that opened it, which may since have gone.
+pub fn focus_or<Message: Send + 'static>(
+    target: widget::Id,
+    fallback: widget::Id,
+) -> Task<Message> {
+    use cosmic::iced::advanced::widget::operation::{Outcome, focusable};
+    use cosmic::iced::core::id::IdEq;
+
+    struct Find {
+        target: widget::Id,
+        fallback: widget::Id,
+        present: bool,
+    }
+
+    impl<Message: Send + 'static> Operation<Message> for Find {
+        fn focusable(
+            &mut self,
+            id: Option<&widget::Id>,
+            _bounds: Rectangle,
+            _state: &mut dyn cosmic::iced::advanced::widget::operation::Focusable,
+        ) {
+            self.present |= id.is_some_and(|id| IdEq::eq(&id.0, &self.target.0));
+        }
+
+        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<Message>)) {
+            operate(self);
+        }
+
+        fn finish(&self) -> Outcome<Message> {
+            let to = if self.present {
+                &self.target
+            } else {
+                &self.fallback
+            };
+            Outcome::Chain(Box::new(focusable::focus(to.clone())))
+        }
+    }
+
+    cosmic::iced::advanced::widget::operate(Find {
+        target,
+        fallback,
+        present: false,
+    })
+}
+
 /// Hover activation hands the keyboard to the pane under the pointer, but
 /// only from somewhere inside `workspace` or from nowhere: a field outside
 /// the strip, such as sidebar search, keeps what is being typed into it.
