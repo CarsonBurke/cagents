@@ -231,6 +231,7 @@ impl KnownWorktreeRoots {
         if paths.is_empty() || crate::device::is_remote() {
             return;
         }
+        self.leave_remote_forms();
         let (known, awaiting): (HashMap<_, _>, HashMap<_, _>) = paths
             .iter()
             .map(|(path, resolved)| (path.clone(), resolved.clone()))
@@ -239,12 +240,8 @@ impl KnownWorktreeRoots {
         self.canonical.loaded.extend(awaiting);
     }
 
-    /// Seeds canonical forms already resolved on a background repository worker
-    /// so the UI thread never re-canonicalizes them on reload or selection.
-    pub(super) fn seed_canonical_paths(&mut self, paths: &HashMap<PathBuf, Option<PathBuf>>) {
-        if paths.is_empty() || crate::device::is_remote() {
-            return;
-        }
+    /// Drops forms taken for a remote device, so every root resolves here again.
+    fn leave_remote_forms(&mut self) {
         if self.canonical.remote {
             self.canonical = CanonicalRoots {
                 pending: self.roots.iter().cloned().collect(),
@@ -252,6 +249,15 @@ impl KnownWorktreeRoots {
                 ..CanonicalRoots::default()
             };
         }
+    }
+
+    /// Seeds canonical forms already resolved on a background repository worker
+    /// so the UI thread never re-canonicalizes them on reload or selection.
+    pub(super) fn seed_canonical_paths(&mut self, paths: &HashMap<PathBuf, Option<PathBuf>>) {
+        if paths.is_empty() || crate::device::is_remote() {
+            return;
+        }
+        self.leave_remote_forms();
         for (path, resolved) in paths {
             if !self.roots.contains(path) {
                 self.admit_resolved(path.clone(), resolved.clone());
@@ -5738,6 +5744,45 @@ mod tests {
         assert_eq!(UI_CANONICALIZE_CALLS.with(|calls| calls.get()), 0);
         assert_eq!(app.worktree_owners[&shell.id], alias_folder);
         assert!(app.channel_ui.pending_worktree_owners.is_none());
+    }
+
+    #[test]
+    fn loaded_paths_become_roots_only_when_admitted_and_keep_their_worker_forms() {
+        let mut known = KnownWorktreeRoots::default();
+        let existing = PathBuf::from("/tmp/loaded-existing");
+        let alias = PathBuf::from("/tmp/loaded-alias");
+        let real = PathBuf::from("/tmp/loaded-real");
+        known.insert(existing.clone());
+        let generation = known.generation();
+
+        known.seed_loaded_paths(&HashMap::from([
+            (existing.clone(), Some(existing.clone())),
+            (alias.clone(), Some(real.clone())),
+        ]));
+        assert!(
+            !known.contains(&alias),
+            "a load must not make its paths roots ahead of strip adoption"
+        );
+        assert_eq!(known.generation(), generation);
+        assert_eq!(
+            known.cached_canonical(&existing, false),
+            Some(Some(existing.clone())),
+            "a known root takes its fresh form at once"
+        );
+
+        known.canonical.pending.clear();
+        assert!(known.insert(alias.clone()));
+        assert!(known.contains(&alias));
+        assert_ne!(known.generation(), generation);
+        assert!(
+            known.canonical.pending.is_empty(),
+            "an admitted path uses the worker's form instead of resolving here"
+        );
+        assert_eq!(
+            known.cached_canonical(&alias, false),
+            Some(Some(real.clone()))
+        );
+        assert_eq!(known.aliases(&real), std::slice::from_ref(&alias));
     }
 
     #[test]
