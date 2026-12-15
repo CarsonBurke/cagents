@@ -23,7 +23,7 @@ use super::{
     content::CookieRequest,
     fallback::{FallbackSurface, WaylandSubsurfaceFactory},
     handle::{CoalescedCommands, Command, CommandMailbox, EventBus},
-    history::{HistoryStep, NavigationState},
+    history::{HistoryStep, LoadReason, NavigationState},
     input,
     lifecycle::LifecycleMachine,
 };
@@ -1040,6 +1040,17 @@ fn read_document_cookies(servo: &servo::Servo, request: CookieRequest) {
     }
 }
 
+/// Servo opens a page the card navigates to with the destination's cookie
+/// site, and an entry it revisits with an opaque one, as no document led to it.
+impl From<LoadReason> for InitialCookieSite {
+    fn from(reason: LoadReason) -> Self {
+        match reason {
+            LoadReason::Navigate => Self::Destination,
+            LoadReason::Revisit => Self::Opaque,
+        }
+    }
+}
+
 /// Moves a live webview one entry back (`-1`) or forward (`1`) in the card's
 /// history, returning whether there was an entry to move to.
 fn traverse_webview(
@@ -1284,7 +1295,9 @@ impl CardSession {
         let navigation = self.navigation.borrow();
         restore.url = navigation.url().clone();
         (restore.history, restore.history_index) = navigation.entries();
-        restore.initial_cookie_site = navigation.unsent_cookie_site(&restore.url);
+        restore.initial_cookie_site = navigation
+            .unsent_load(&restore.url)
+            .map_or(InitialCookieSite::Opaque, InitialCookieSite::from);
     }
 }
 
@@ -1436,14 +1449,14 @@ impl servo::WebViewDelegate for BrowserDelegate {
         self.guard(|| {
             let (waiting, entries, current) = {
                 let mut navigation = self.navigation.borrow_mut();
-                let waiting = navigation.servo_history_changed(entries, current);
+                let waiting = navigation.engine_history_changed(entries, current);
                 let (entries, current) = navigation.entries();
                 (waiting, entries, current)
             };
-            if let Some((url, cookie_site)) = waiting {
-                match cookie_site {
-                    InitialCookieSite::Destination => webview.load(url),
-                    InitialCookieSite::Opaque => webview.load_with_opaque_cookie_site(url),
+            if let Some((url, reason)) = waiting {
+                match reason {
+                    LoadReason::Navigate => webview.load(url),
+                    LoadReason::Revisit => webview.load_with_opaque_cookie_site(url),
                 }
             }
             self.events
@@ -2293,14 +2306,14 @@ mod tests {
         });
         // Servo went back within its own list rather than loading the first
         // page again as a third entry.
-        assert_eq!(navigation.borrow().servo_entries(), both.as_slice());
+        assert_eq!(navigation.borrow().engine_entries(), both.as_slice());
         assert!(!traverse_webview(&webview, &navigation, -1));
 
         assert!(traverse_webview(&webview, &navigation, 1));
         spin_until("Forward", &|history, loaded| {
             *history == (both.clone(), 1) && loaded && webview.url() == Some(second.clone())
         });
-        assert_eq!(navigation.borrow().servo_entries(), both.as_slice());
+        assert_eq!(navigation.borrow().engine_entries(), both.as_slice());
         assert!(!traverse_webview(&webview, &navigation, 1));
 
         // Two addresses entered in quick succession: Servo ignores a load
