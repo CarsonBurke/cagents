@@ -38072,3 +38072,121 @@ fn only_the_primarys_panes_attach_through_reopening_admission() {
         );
     }
 }
+
+/// Claude Code's to-do list is the plan the card above the transcript pins,
+/// so its call draws no row of its own; one that failed changed nothing and
+/// says so, and another provider's tool of that name is only a tool.
+#[test]
+fn claude_to_do_list_draws_the_plan_card_instead_of_a_row() {
+    let todo = |id: &str, status: chat::ToolStatus| chat::Item {
+        id: id.into(),
+        role: chat::Role::Assistant,
+        content: ItemContent::Tool {
+            name: "TodoWrite".into(),
+            input: r#"{"todos":[{"content":"Fix it","status":"in_progress"}]}"#.into(),
+            output: String::new(),
+            status,
+        },
+        started_at: None,
+        at: None,
+    };
+    let items = |status| {
+        vec![
+            (*item("prompt", chat::Role::User, text("Fix the drift"))).clone(),
+            todo("todo", status),
+            (*item(
+                "run",
+                chat::Role::Assistant,
+                ItemContent::Command {
+                    label: String::new(),
+                    command: "cargo test".into(),
+                    working_directory: String::new(),
+                    action: chat::CommandAction::Run,
+                    status: chat::ToolStatus::Succeeded,
+                    exit_code: Some(0),
+                    duration_ms: None,
+                    output: String::new(),
+                },
+            ))
+            .clone(),
+            (*item("answer", chat::Role::Assistant, text("Fixed."))).clone(),
+        ]
+    };
+    let placed = |provider, status| {
+        let (mut runtime, _handle) = live_runtime(provider, items(status));
+        runtime.refresh();
+        runtime
+            .turns
+            .iter()
+            .flat_map(|turn| turn.steps.iter().chain(&turn.prose))
+            .map(|placed| runtime.snapshot.items[placed.index].id.clone())
+            .collect::<Vec<_>>()
+    };
+    let drawn = placed(Provider::Claude, chat::ToolStatus::Succeeded);
+    assert!(!drawn.contains(&"todo".to_owned()), "{drawn:?}");
+    assert!(drawn.contains(&"run".to_owned()), "{drawn:?}");
+    let running = placed(Provider::Claude, chat::ToolStatus::Running);
+    assert!(!running.contains(&"todo".to_owned()), "{running:?}");
+    let failed = placed(Provider::Claude, chat::ToolStatus::Failed);
+    assert!(failed.contains(&"todo".to_owned()), "{failed:?}");
+    let other = placed(Provider::Codex, chat::ToolStatus::Succeeded);
+    assert!(other.contains(&"todo".to_owned()), "{other:?}");
+}
+
+/// The plan's step in hand spins only in the turn that last changed the
+/// plan; a later turn, which may be about anything else, points at it. A
+/// finished plan is put away once a later turn starts, and a subagent's
+/// transcript doesn't show the lead's plan.
+#[test]
+fn the_pinned_plan_belongs_to_the_turn_that_changed_it() {
+    use chat::PlanState::{Active, Done, Pending};
+    let steps = |states: &[chat::PlanState]| {
+        states
+            .iter()
+            .enumerate()
+            .map(|(index, status)| chat::PlanStep {
+                text: format!("Step {index}"),
+                status: *status,
+            })
+            .collect::<Vec<_>>()
+    };
+    let (mut runtime, handle) = live_runtime(Provider::Codex, Vec::new());
+    runtime.refresh();
+    assert_eq!(runtime.plan_shown(), None, "no plan, no card");
+    publish_runtime(&mut runtime, &handle, |snapshot| {
+        snapshot.busy = true;
+        snapshot.turn_generation = 1;
+        snapshot.plan = steps(&[Done, Active, Pending]);
+    });
+    assert_eq!(runtime.plan_shown(), Some(true), "its own turn works on it");
+    publish_runtime(&mut runtime, &handle, |snapshot| snapshot.busy = false);
+    assert_eq!(runtime.plan_shown(), Some(false));
+    // A new turn that leaves the plan as it was points at the step.
+    publish_runtime(&mut runtime, &handle, |snapshot| {
+        snapshot.busy = true;
+        snapshot.turn_generation = 2;
+    });
+    assert_eq!(runtime.plan_shown(), Some(false));
+    publish_runtime(&mut runtime, &handle, |snapshot| {
+        snapshot.plan = steps(&[Done, Done, Active]);
+    });
+    assert_eq!(
+        runtime.plan_shown(),
+        Some(true),
+        "until it changes the plan"
+    );
+    runtime.selected_subagent = Some("child".into());
+    assert_eq!(runtime.plan_shown(), None, "a subagent's transcript");
+    runtime.selected_subagent = None;
+    // A finished plan stays through the turn that finished it.
+    publish_runtime(&mut runtime, &handle, |snapshot| {
+        snapshot.plan = steps(&[Done, Done, Done]);
+        snapshot.busy = false;
+    });
+    assert_eq!(runtime.plan_shown(), Some(false));
+    publish_runtime(&mut runtime, &handle, |snapshot| {
+        snapshot.busy = true;
+        snapshot.turn_generation = 3;
+    });
+    assert_eq!(runtime.plan_shown(), None, "and is put away after it");
+}

@@ -1343,6 +1343,12 @@ struct Claude {
     /// Skill calls whose output is the instructions they loaded, which the
     /// call's "Launching skill" result must not replace. Bounded by `tools`.
     loaded_skills: HashSet<ScopedId>,
+    /// The conversation's own calls that change its plan, by call ID, until
+    /// their results say whether they did. Bounded by `MAX_TOOLS`.
+    plan_calls: HashMap<String, PlanCall>,
+    /// The conversation's to-do list as Claude Code's task tools built it,
+    /// which is its plan.
+    plan_tasks: PlanTasks,
     tool_inputs: HashMap<ScopedId, String>,
     tool_input_order: VecDeque<ScopedId>,
     dismissed_denials: VecDeque<String>,
@@ -4175,13 +4181,17 @@ impl Claude {
                                 self.edit_tools
                                     .insert(ScopedId::new(child, &tool_id), name.into());
                             }
-                            // The conversation's own to-do list is its plan,
-                            // replaced whole by each call; a subagent's is
-                            // its own and not the conversation's.
+                            // The conversation's own to-do list is its plan;
+                            // a subagent's is its own and not the
+                            // conversation's. Its result says whether the
+                            // call changed it.
                             if child.is_none()
-                                && let Some(steps) = todo_plan(name, input)
+                                && let Some(call) = PlanCall::of(name, input)
                             {
-                                step.events.push(Event::Plan { steps });
+                                if self.plan_calls.len() >= MAX_TOOLS {
+                                    self.plan_calls.clear();
+                                }
+                                self.plan_calls.insert(tool_id.clone(), call);
                             }
                             if name == "Skill" {
                                 let call = ScopedId::new(child, &tool_id);
@@ -4242,6 +4252,24 @@ impl Claude {
                         } else {
                             &Value::Null
                         };
+                        // A call that changed the conversation's plan
+                        // publishes it once it succeeds; a refused or
+                        // failed one changed nothing.
+                        if child.is_none() {
+                            let plan_call = self.plan_calls.remove(&tool_id).or_else(|| {
+                                call.as_ref()
+                                    .and_then(|call| PlanCall::of(call.name, call.input))
+                            });
+                            if let Some(plan_call) = plan_call.filter(|_| !failed)
+                                && let Some(steps) = self.plan_tasks.apply(
+                                    plan_call,
+                                    structured,
+                                    &content_text(&block["content"]),
+                                )
+                            {
+                                step.events.push(Event::Plan { steps });
+                            }
+                        }
                         let kind = self.tools.get(&key).map(|tool| tool.kind);
                         let needs_call = previous.is_none() || kind == Some(ToolKind::Placeholder);
                         let recovered = if needs_call {
@@ -6462,9 +6490,15 @@ impl Adapter for Claude {
                 // An earlier page replays launches whose agents settled long
                 // ago; which agents are still running is already known.
                 let running = self.background_agents.clone();
+                // Nor does it change the plan the newer history left: its
+                // tasks were created before the ones the plan already has.
+                let plan_tasks = std::mem::take(&mut self.plan_tasks);
+                let plan_calls = std::mem::take(&mut self.plan_calls);
                 let replay = history
                     .page()
                     .and_then(|frames| self.replay_history_page(&frames));
+                self.plan_tasks = plan_tasks;
+                self.plan_calls = plan_calls;
                 let step = match replay {
                     Ok(step) => step,
                     Err(error) => {
@@ -6861,6 +6895,8 @@ impl Claude {
                 skill_loads,
                 attached_files,
                 loaded_skills,
+                plan_calls,
+                plan_tasks,
                 tool_inputs,
                 tool_input_order,
                 dismissed_denials,
@@ -9788,31 +9824,145 @@ fn commentary_item(id: String, text: String) -> Item {
         at: None,
     }
 }
-/// The plan a call of Claude's `TodoWrite` publishes: its whole to-do list,
-/// each item's text with its state. `None` for any other tool, or a call
-/// whose list has not arrived.
-fn todo_plan(name: &str, input: &Value) -> Option<Vec<chat::PlanStep>> {
-    if name != "TodoWrite" {
-        return None;
-    }
-    let todos = input["todos"].as_array()?;
-    Some(
-        todos
-            .iter()
-            .filter_map(|todo| {
-                let text = todo["content"].as_str()?.trim();
-                (!text.is_empty()).then(|| chat::PlanStep {
-                    text: text.to_owned(),
-                    status: match todo["status"].as_str() {
-                        Some("completed") => chat::PlanState::Done,
-                        Some("in_progress") => chat::PlanState::Active,
-                        _ => chat::PlanState::Pending,
-                    },
-                })
-            })
-            .collect(),
-    )
+/// A call of one of Claude Code's to-do tools, which together keep the
+/// conversation's plan: `TodoWrite` replaces the whole list, and its
+/// successors `TaskCreate` and `TaskUpdate` add one task or change one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PlanCall {
+    Replace(Vec<chat::PlanStep>),
+    Create {
+        subject: String,
+    },
+    Update {
+        id: String,
+        subject: Option<String>,
+        /// `None` leaves the status; `Some(None)` deletes the task.
+        status: Option<Option<chat::PlanState>>,
+    },
 }
+
+/// A to-do item's state as Claude Code names it.
+fn todo_state(status: &str) -> chat::PlanState {
+    match status {
+        "completed" => chat::PlanState::Done,
+        "in_progress" => chat::PlanState::Active,
+        _ => chat::PlanState::Pending,
+    }
+}
+
+/// A task's ID, which Claude Code writes as a string and older calls may
+/// write as a number.
+fn task_id(value: &Value) -> Option<String> {
+    match value {
+        Value::String(id) if !id.trim().is_empty() => Some(id.trim().to_owned()),
+        Value::Number(id) => Some(id.to_string()),
+        _ => None,
+    }
+}
+
+impl PlanCall {
+    /// What a call of `name` with `input` does to the plan. `None` for any
+    /// other tool, or a call whose input has not arrived.
+    fn of(name: &str, input: &Value) -> Option<Self> {
+        let text = |value: &Value| {
+            value
+                .as_str()
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .map(str::to_owned)
+        };
+        match name {
+            "TodoWrite" => Some(Self::Replace(
+                input["todos"]
+                    .as_array()?
+                    .iter()
+                    .filter_map(|todo| {
+                        Some(chat::PlanStep {
+                            text: text(&todo["content"])?,
+                            status: todo_state(todo["status"].as_str().unwrap_or_default()),
+                        })
+                    })
+                    .collect(),
+            )),
+            "TaskCreate" => Some(Self::Create {
+                subject: text(&input["subject"])?,
+            }),
+            "TaskUpdate" => Some(Self::Update {
+                id: task_id(&input["taskId"])?,
+                subject: text(&input["subject"]),
+                status: input["status"]
+                    .as_str()
+                    .map(|status| (status != "deleted").then(|| todo_state(status))),
+            }),
+            _ => None,
+        }
+    }
+}
+
+/// The tasks Claude Code's `TaskCreate` and `TaskUpdate` keep, in the order
+/// they were created, as the conversation's plan.
+#[derive(Debug, Default)]
+struct PlanTasks {
+    tasks: Vec<(String, chat::PlanStep)>,
+}
+
+impl PlanTasks {
+    /// Apply a call that succeeded with the structured result `result` and
+    /// the text `said`, returning the plan it leaves when it changed one.
+    fn apply(&mut self, call: PlanCall, result: &Value, said: &str) -> Option<Vec<chat::PlanStep>> {
+        match call {
+            PlanCall::Replace(steps) => return Some(steps),
+            PlanCall::Create { subject } => {
+                // Claude Code numbers the task in its result:
+                // {"task":{"id":"1",…}}, or "Task #1 created successfully".
+                let id = task_id(&result["task"]["id"]).or_else(|| {
+                    let rest = said.trim().strip_prefix("Task #")?;
+                    let digits = rest.split(|c: char| !c.is_ascii_digit()).next()?;
+                    (!digits.is_empty()).then(|| digits.to_owned())
+                })?;
+                let step = chat::PlanStep {
+                    text: subject,
+                    status: chat::PlanState::Pending,
+                };
+                match self.tasks.iter_mut().find(|(known, _)| *known == id) {
+                    Some((_, known)) => *known = step,
+                    None => {
+                        if self.tasks.len() >= MAX_PLAN_TASKS {
+                            self.tasks.remove(0);
+                        }
+                        self.tasks.push((id, step));
+                    }
+                }
+            }
+            PlanCall::Update {
+                id,
+                subject,
+                status,
+            } => {
+                let at = self.tasks.iter().position(|(known, _)| *known == id)?;
+                match status {
+                    Some(None) => {
+                        self.tasks.remove(at);
+                    }
+                    status => {
+                        let step = &mut self.tasks[at].1;
+                        if let Some(subject) = subject {
+                            step.text = subject;
+                        }
+                        if let Some(Some(status)) = status {
+                            step.status = status;
+                        }
+                    }
+                }
+            }
+        }
+        Some(self.tasks.iter().map(|(_, step)| step.clone()).collect())
+    }
+}
+
+/// The most tasks a conversation's plan keeps; past it the oldest go.
+const MAX_PLAN_TASKS: usize = 256;
+
 /// Map a Claude tool call onto the transcript's richer variants.
 ///
 /// Only Claude's own built-in tools are classified, because the tool's name is

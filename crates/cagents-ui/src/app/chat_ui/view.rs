@@ -6650,12 +6650,29 @@ impl Runtime {
     /// wrote about it. It is a card of its own, headed by how far along it is;
     /// its steps scroll under that heading past [`PLAN_CEILING`], so a plan
     /// cannot take the pane from the conversation it is about.
+    ///
+    /// The plan is the lead's, so a subagent's transcript doesn't show it.
+    /// Only the turn that last changed the plan is at work on its step in
+    /// hand: a later turn may be about anything else until it changes the
+    /// plan again. A finished plan is put away once a later turn starts.
     fn plan_view(&self) -> Option<Element<'_, Message>> {
+        let working = self.plan_shown()?;
+        Some(plan_card(&self.snapshot.plan, working))
+    }
+
+    /// Whether the pinned plan is drawn, and if so whether the agent is at
+    /// work on its step in hand; see [`Self::plan_view`].
+    pub(super) fn plan_shown(&self) -> Option<bool> {
         let plan = self.snapshot.plan.as_slice();
-        if plan.is_empty() {
+        if plan.is_empty() || self.selected_subagent.is_some() {
             return None;
         }
-        Some(plan_card(plan, works_on_plan(&self.snapshot)))
+        let current = self.plan_turn == self.snapshot.turn_generation;
+        let finished = plan.iter().all(|step| step.status == chat::PlanState::Done);
+        if finished && !current {
+            return None;
+        }
+        Some(current && works_on_plan(&self.snapshot))
     }
 
     /// The submit modes the send controls expose, in the order the keyboard
@@ -10733,8 +10750,12 @@ const PLAN_STEP_LINES: usize = 2;
 /// Whether the agent is at work on its plan's step in hand. A turn that
 /// ended, or one waiting on the reader, leaves the step pointed at instead:
 /// a spinner there would say work goes on that doesn't.
+/// A turn kept open only by background commands is not at work on it either.
 fn works_on_plan(snapshot: &chat::Snapshot) -> bool {
-    snapshot.busy && !snapshot.waiting && snapshot.requests.is_empty()
+    snapshot.busy
+        && !snapshot.waiting
+        && snapshot.requests.is_empty()
+        && snapshot.detail != chat::WAITING_ON_BACKGROUND_WORK
 }
 
 /// What stands before a plan step's text.

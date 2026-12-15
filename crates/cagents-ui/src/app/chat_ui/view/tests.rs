@@ -15872,6 +15872,10 @@ fn the_step_in_hand_spins_only_while_the_agent_works_on_it() {
         actions: vec![],
     });
     assert!(!works_on_plan(&snapshot));
+    snapshot.requests.clear();
+    // Nor is a turn kept open only by its background commands.
+    snapshot.detail = chat::WAITING_ON_BACKGROUND_WORK.into();
+    assert!(!works_on_plan(&snapshot));
 }
 
 #[test]

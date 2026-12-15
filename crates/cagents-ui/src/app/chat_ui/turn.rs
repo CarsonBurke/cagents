@@ -708,6 +708,12 @@ pub(super) fn group<'c, T: Borrow<Item>>(
         {
             continue;
         }
+        // The plan card shows what the agent's plan now says, so its call
+        // publishing the plan would only say "Updated the plan" again. A
+        // question asked after it still ends the group, so that call stays.
+        if presented.publishes_plan(item) && !asked_after.contains(item.id.as_str()) {
+            continue;
+        }
         thinking_in = None;
         if !renders(&item.content) {
             if matches!(item.content, ItemContent::Text { thinking: true, .. }) {
@@ -1177,6 +1183,11 @@ pub(super) trait Presented<'c> {
     /// `item` delivers, by the ID its conversation lists it under.
     fn reported_by(&self, _item: &Item) -> Option<&'c str> {
         None
+    }
+    /// Whether `item` is the agent publishing its plan, which the pinned
+    /// plan card above the transcript already shows, so it draws no row.
+    fn publishes_plan(&self, _item: &Item) -> bool {
+        false
     }
 }
 

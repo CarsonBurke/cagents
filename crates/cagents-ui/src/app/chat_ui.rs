@@ -3202,6 +3202,19 @@ impl<'c> turn::Presented<'c> for Grouping<'c> {
     fn listed(&self, address: &str) -> Option<&'c str> {
         self.addresses.get(address).map(String::as_str)
     }
+    fn publishes_plan(&self, item: &chat::Item) -> bool {
+        // Claude Code's to-do list is the conversation's plan, whether
+        // written whole or a task at a time (a subagent's is in that agent's
+        // own transcript, not here). A call that failed or was refused
+        // changed nothing, so it keeps its row to say so.
+        self.provider == Provider::Claude
+            && matches!(
+                &item.content,
+                ItemContent::Tool { name, status, .. }
+                    if matches!(name.as_str(), "TodoWrite" | "TaskCreate" | "TaskUpdate")
+                        && !matches!(status, chat::ToolStatus::Failed | chat::ToolStatus::Denied)
+            )
+    }
     fn reported_by(&self, item: &chat::Item) -> Option<&'c str> {
         let ItemContent::Delivery {
             kind,
@@ -4779,6 +4792,10 @@ pub(super) struct Runtime {
     /// When a cancel that would also stop background subagents was pressed,
     /// until it is pressed again or lapses.
     pub(super) interrupt_armed: Option<Instant>,
+    /// The turn in which the pinned plan last changed, as the snapshot's
+    /// `turn_generation` counts turns: only that turn is at work on its step
+    /// in hand, and a finished plan is put away once a later turn starts.
+    pub(super) plan_turn: u64,
     drop_hover: bool,
     file_suggestions: file_suggestions::State,
     pub(super) target: Target,
@@ -6651,6 +6668,7 @@ impl Runtime {
             find_navigation: find_navigation::State::default(),
             copy_feedback: None,
             interrupt_armed: None,
+            plan_turn: 0,
             drop_hover: false,
             cache: HashMap::new(),
             child_cache: HashMap::new(),
@@ -8835,6 +8853,11 @@ impl Runtime {
         // Hidden publications number new children too, so a child keeps the
         // number it first appeared with for as long as it stays listed.
         self.child_ordinals.observe(&snapshot.subagents);
+        // A plan first seen, restored with the conversation or published
+        // while this window was away, counts as the current turn's.
+        if snapshot.plan != self.snapshot.plan {
+            self.plan_turn = snapshot.turn_generation;
+        }
         let now = chat::now_ms().unwrap_or_default();
         // Details of a run that is no longer scheduled are not shown again
         // should another of its name be.

@@ -354,10 +354,17 @@ fn a_reopened_conversation_works_to_the_last_to_do_list_it_wrote() {
             ]}}
         ]}})
     };
-    let fixture = Fixture::of(3, |index| match index {
+    let taken = |states: [&str; 2]| {
+        json!({"type":"user","message":{"role":"user","content":[
+            {"type":"tool_result","tool_use_id":format!("todo-{}", states.join("-")),"content":"Todos have been modified successfully."}
+        ]}})
+    };
+    let fixture = Fixture::of(5, |index| match index {
         0 => json!({"type":"user","message":{"role":"user","content":"Fix the race"}}),
         1 => todos(["in_progress", "pending"]),
-        _ => todos(["completed", "in_progress"]),
+        2 => taken(["in_progress", "pending"]),
+        3 => todos(["completed", "in_progress"]),
+        _ => taken(["completed", "in_progress"]),
     });
     let (_, mut adapter) = create(&fixture.launch).unwrap();
     let initial = adapter.initialize().unwrap();
