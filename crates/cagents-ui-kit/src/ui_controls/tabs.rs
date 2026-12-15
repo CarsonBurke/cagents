@@ -338,14 +338,16 @@ fn tab_button<'a, Message: Clone + 'a>(
 /// description, as a [`view_tabs`] count is.
 ///
 /// The selected pill publishes nothing; choosing the view on screen is not
-/// an intent. The row clips rather than spilling past a narrow pane.
+/// an intent. In a pane too narrow for every pill, the pills that do not
+/// fit start another line rather than being cut off at its edge.
 pub fn pill_tabs<'a, Message: Clone + 'a>(tabs: Vec<ViewTab<'a, Message>>) -> Element<'a, Message> {
-    let row = crate::interaction::hover_hold::held_row(
+    let row = crate::interaction::hover_hold::held_wrapping_row(
         tabs.into_iter().map(pill_tab).collect(),
         space::XXS,
     );
+    // One line of pills keeps a dense row's height.
     widget::container(row)
-        .center_y(design::DENSE_ROW_HEIGHT)
+        .padding([(design::DENSE_ROW_HEIGHT - PILL_TAB_HEIGHT) / 2.0, 0.0])
         .width(Length::Fill)
         .clip(true)
         .into()
@@ -453,42 +455,44 @@ mod tests {
     /// another, each whole, as a candidate's Conversation, Commits and Files
     /// changed do in a pane beside a chat, rather than clip the last.
     #[test]
-    fn view_tabs_wrap_whole_in_a_narrow_pane() {
-        let tabs = || {
-            view_tabs::<()>(
-                [
-                    ("Conversation", "What happened", Some("12")),
-                    ("Commits", "The commits its base does not have", Some("3")),
-                    ("Files changed", "What it changes", Some("27")),
-                ]
-                .into_iter()
-                .enumerate()
-                .map(|(index, (label, description, count))| ViewTab {
-                    label: label.into(),
-                    description: description.into(),
-                    count: count
-                        .map(|count| (count.into(), crate::ui_controls::CountTone::Neutral)),
-                    selected: index == 0,
-                    id: None,
-                    on_press: (index != 0).then_some(()),
-                })
-                .collect(),
-                true,
-            )
-        };
-        let names = crate::ui_controls::accessibility_probe::assert_controls_whole(
-            tabs,
-            1200.0,
-            &[360.0, 285.0, 160.0],
-        );
-        assert_eq!(names.len(), 3, "{names:?}");
-        let wide = crate::ui_controls::accessibility_probe::control_bounds(tabs(), 1200.0);
-        let narrow = crate::ui_controls::accessibility_probe::control_bounds(tabs(), 160.0);
-        assert!(
-            wide.iter().all(|(_, bounds)| bounds.y == wide[0].1.y),
-            "one line when they fit: {wide:?}"
-        );
-        assert!(narrow[2].1.y > narrow[0].1.y, "{narrow:?}");
+    fn view_tabs_and_pills_wrap_whole_in_a_narrow_pane() {
+        fn tabs() -> Vec<ViewTab<'static, ()>> {
+            [
+                ("Conversation", "What happened", Some("12")),
+                ("Commits", "The commits its base does not have", Some("3")),
+                ("Files changed", "What it changes", Some("27")),
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(index, (label, description, count))| ViewTab {
+                label: label.into(),
+                description: description.into(),
+                count: count.map(|count| (count.into(), crate::ui_controls::CountTone::Neutral)),
+                selected: index == 0,
+                id: None,
+                on_press: (index != 0).then_some(()),
+            })
+            .collect()
+        }
+        let rows: [(&str, fn() -> Element<'static, ()>); 2] = [
+            ("view tabs", || view_tabs(tabs(), true)),
+            ("pill tabs", || pill_tabs(tabs())),
+        ];
+        for (kind, row) in rows {
+            let names = crate::ui_controls::accessibility_probe::assert_controls_whole(
+                row,
+                1200.0,
+                &[360.0, 285.0, 160.0],
+            );
+            assert_eq!(names.len(), 3, "{kind}: {names:?}");
+            let wide = crate::ui_controls::accessibility_probe::control_bounds(row(), 1200.0);
+            let narrow = crate::ui_controls::accessibility_probe::control_bounds(row(), 160.0);
+            assert!(
+                wide.iter().all(|(_, bounds)| bounds.y == wide[0].1.y),
+                "{kind}: one line when they fit: {wide:?}"
+            );
+            assert!(narrow[2].1.y > narrow[0].1.y, "{kind}: {narrow:?}");
+        }
     }
 
     #[test]

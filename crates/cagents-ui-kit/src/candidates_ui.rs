@@ -1573,10 +1573,20 @@ impl<'a> View<'a> {
         // filters' place, as a forge's list does. In a pane beside a chat,
         // the pickers move beneath the tabs rather than take their room.
         let options = if state.selection.is_empty() {
+            // Tabs wrapped onto two lines keep the box beside their first.
+            let inset =
+                (design::PRIMARY_CONTROL_SIZE - crate::ui_controls::view_tab_height(true)) / 2.0;
             crate::ui_controls::pane_toolbar(
-                widget::row::with_children(vec![self.select_all_box(), tabs])
-                    .spacing(space::S)
-                    .align_y(Alignment::Center),
+                widget::row::with_children(vec![
+                    self.select_all_box(),
+                    widget::container(tabs)
+                        .padding(Padding {
+                            top: inset,
+                            ..Padding::ZERO
+                        })
+                        .into(),
+                ])
+                .spacing(space::S),
             )
             .push(self.pull_request_picker())
             .push(self.sort_picker())
@@ -1584,7 +1594,8 @@ impl<'a> View<'a> {
             self.selection_bar()
         }
         .spacing(space::S)
-        .line_spacing(space::XS);
+        .line_spacing(space::XS)
+        .line_height(design::PRIMARY_CONTROL_SIZE);
         let mut header =
             widget::column::with_children(vec![toolbar, options.into()]).spacing(space::XS);
         if let Some(error) = &state.error {
@@ -1691,8 +1702,6 @@ impl<'a> View<'a> {
         }
     }
 
-    /// What can be done to the selection: how many are selected, stewarding
-    /// and dismissing them, and clearing it.
     /// What can be done to the selection: what is selected at the start,
     /// the commands at the end, beneath it in a narrow pane.
     fn selection_bar(&self) -> crate::ui_controls::PaneToolbar<'a, Action> {
