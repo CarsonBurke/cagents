@@ -361,19 +361,30 @@ impl Local {
         })
     }
 
-    /// The newest glibc symbol version any executable in this build needs,
-    /// with the executable that needs it.
+    /// The newest glibc symbol version any executable or library in this
+    /// build needs, with the file that needs it: the browser host's runtime
+    /// in `bin/browser/` included.
     fn required_glibc(&self) -> io::Result<Option<(Vec<u32>, String)>> {
+        let bin = self.root.join("bin");
         let mut newest: Option<(Vec<u32>, String)> = None;
-        for entry in fs::read_dir(self.root.join("bin"))? {
-            let entry = entry?;
-            if !entry.file_type()?.is_file() {
-                continue;
-            }
-            let name = entry.file_name().to_string_lossy().into_owned();
-            for version in glibc_versions(&entry.path())? {
-                if newest.as_ref().is_none_or(|(known, _)| version > *known) {
-                    newest = Some((version, name.clone()));
+        let mut directories = vec![bin.clone()];
+        while let Some(directory) = directories.pop() {
+            for entry in fs::read_dir(directory)? {
+                let entry = entry?;
+                let kind = entry.file_type()?;
+                if kind.is_dir() {
+                    directories.push(entry.path());
+                    continue;
+                }
+                if !kind.is_file() {
+                    continue;
+                }
+                let path = entry.path();
+                for version in glibc_versions(&path)? {
+                    if newest.as_ref().is_none_or(|(known, _)| version > *known) {
+                        let name = path.strip_prefix(&bin).unwrap_or(&path);
+                        newest = Some((version, name.to_string_lossy().into_owned()));
+                    }
                 }
             }
         }

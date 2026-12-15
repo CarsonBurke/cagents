@@ -49,6 +49,7 @@
   "macOS installer publication": 1,
   "macOS disk image": 2,
   "hosted identity record": 1,
+  "pinned CEF distribution": 1,
   "pinned sherpa-onnx libraries": 1,
   "formatter": 31,
   "validation checkout": 6,

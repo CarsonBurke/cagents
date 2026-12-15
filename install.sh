@@ -1468,8 +1468,20 @@ validate_version_members() {
     awk -v top="$1" -v installed="$2" -v prepared="$PREPARED_MARKER" -v retained="$RETAINED_MARKER" \
         -v staged="$LOCAL_CANDIDATE_MARKER" -v source="$LOCAL_SOURCE_MARKER" \
         -v local_archive="$LOCAL_STAGE_ARCHIVE_MARKER" -v local_first="$LOCAL_FIRST_INSTALL_MARKER" '
+    # The CEF browser host and the Chromium runtime it loads: plain names in
+    # bin/browser/ and locale packs in bin/browser/locales/. Their names
+    # follow the pinned CEF distribution, so another CEF version can name
+    # other files; the archive inventory admits only regular files and
+    # directories.
+    function browser(path,   rest) {
+        if (substr(path, 1, length(top "/bin/browser/")) != top "/bin/browser/") return 0
+        rest = substr(path, length(top "/bin/browser/") + 1)
+        return rest == "" || rest == "locales/" ||
+            (rest != "locales" && rest ~ /^[A-Za-z0-9][A-Za-z0-9._-]*$/) ||
+            rest ~ /^locales\/[A-Za-z0-9][A-Za-z0-9._-]*$/
+    }
     function allowed(path) {
-        return path == top "/" ||
+        return path == top "/" || browser(path) ||
             path == top "/bin/" ||
             path == top "/bin/cagents" ||
             path == top "/bin/cagents-ui" ||
@@ -1499,6 +1511,7 @@ validate_version_members() {
             path == top "/share/doc/cagents/" ||
             path == top "/share/doc/cagents/LICENSE" ||
             path == top "/share/doc/cagents/THIRD-PARTY-NOTICES" ||
+            path == top "/share/doc/cagents/CEF-CREDITS.html" ||
             (installed && (path == top "/.deferred-owner.json" ||
                 path == top "/" prepared || path == top "/" retained ||
                 path == top "/" staged || path == top "/" source ||
@@ -1524,10 +1537,29 @@ validate_version_members() {
     $0 == top "/bin/ceditor" { editor = 1 }
     $0 == top "/share/applications/io.github.cagents.ceditor.desktop" { editor_desktop = 1 }
     $0 == top "/share/icons/hicolor/scalable/apps/io.github.cagents.ceditor.svg" { editor_icon = 1 }
+    # Releases from before the CEF host, and the browserless archive, have no
+    # browser/ directory; one that has it carries the host, what Chromium
+    # cannot start without, and the licenses of what libcef contains. A kept
+    # tree is held only to what every CEF version names alike, so a newer
+    # installer still recognizes, and prunes, one from another CEF version.
+    browser($0) { browser_tree = 1 }
+    $0 == top "/share/doc/cagents/CEF-CREDITS.html" { browser_credits = 1 }
+    $0 == top "/bin/browser/" { browser_found[1] = 1 }
+    $0 == top "/bin/browser/cagents-browser" { browser_found[2] = 1 }
+    $0 == top "/bin/browser/libcef.so" { browser_found[3] = 1 }
+    $0 == top "/bin/browser/locales/" { browser_found[4] = 1 }
+    $0 == top "/bin/browser/icudtl.dat" { browser_found[5] = 1 }
+    $0 == top "/bin/browser/v8_context_snapshot.bin" { browser_found[6] = 1 }
+    $0 == top "/bin/browser/resources.pak" { browser_found[7] = 1 }
+    $0 == top "/bin/browser/chrome_100_percent.pak" { browser_found[8] = 1 }
+    $0 == top "/bin/browser/chrome_200_percent.pak" { browser_found[9] = 1 }
+    $0 == top "/bin/browser/locales/en-US.pak" { browser_found[10] = 1 }
     END {
         for (i = 1; i <= 11; i++) if (!required[i]) exit 1
         if (dictate != notices) exit 1
         if (editor != editor_desktop || editor != editor_icon) exit 1
+        if (browser_tree) for (i = 1; i <= (installed ? 4 : 10); i++) if (!browser_found[i]) exit 1
+        if (browser_tree != browser_credits) exit 1
     }
     '
 }
@@ -1783,7 +1815,7 @@ prune_installed_versions() (
                 split(line, field, /[ \t]+/)
                 if (field[1] == "Uid:") owned = (field[3] == ENVIRON["CAGENTS_RETENTION_UID"])
                 if (field[1] == "State:") live = (field[2] !~ /^[ZXx]$/)
-                if (field[1] == "Name:") candidate = (field[2] == "ceditor" || field[2] ~ /^cagents(d|-ui|-dictate|-uninsta)?$/)
+                if (field[1] == "Name:") candidate = (field[2] == "ceditor" || field[2] ~ /^cagents(d|-ui|-dictate|-browser|-uninsta)?$/)
             }
             close(status)
             if (owned && live && candidate) hidden = 1
@@ -2306,6 +2338,12 @@ if [ -e "$INSTALL_STAGE/$TOP_LEVEL/bin/cagents-dictate" ]; then
 fi
 if [ -e "$INSTALL_STAGE/$TOP_LEVEL/bin/ceditor" ]; then
     chmod 0755 "$INSTALL_STAGE/$TOP_LEVEL/bin/ceditor"
+fi
+if [ -d "$INSTALL_STAGE/$TOP_LEVEL/bin/browser" ]; then
+    # Chromium loads its libraries and data; only the host itself runs.
+    find "$INSTALL_STAGE/$TOP_LEVEL/bin/browser" -type d -exec chmod 0755 {} +
+    find "$INSTALL_STAGE/$TOP_LEVEL/bin/browser" -type f -exec chmod 0644 {} +
+    chmod 0755 "$INSTALL_STAGE/$TOP_LEVEL/bin/browser/cagents-browser"
 fi
 find "$INSTALL_STAGE/$TOP_LEVEL/share" -type d -exec chmod 0755 {} +
 find "$INSTALL_STAGE/$TOP_LEVEL/share" -type f -exec chmod 0644 {} +

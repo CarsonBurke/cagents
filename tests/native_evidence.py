@@ -1595,7 +1595,7 @@ class Evidence(unittest.TestCase):
         prepared = cef_dist.directory(root)
         prepared.mkdir(parents=True)
         (prepared / "archive.json").write_text(
-            json.dumps({"sha256": cef_dist.SHA256[cef_dist.target()[1]]})
+            json.dumps({"sha256": cef_dist.SHA256[cef_dist.target()[1]], "files": {}})
         )
         self.env["CEF_PATH"] = str(root)
         self.run_tool("build", "after", str(checkout), "--cef")
