@@ -125,7 +125,7 @@ impl Blitter {
                     None,
                 )
                 .map_err(|error| format!("create a Vulkan instance: {error}"))?;
-            match Self::open(entry, instance.clone(), wanted) {
+            match Self::open(&entry, instance.clone(), wanted) {
                 Ok(blitter) => Ok(blitter),
                 Err(message) => {
                     instance.destroy_instance(None);
@@ -136,9 +136,10 @@ impl Blitter {
     }
 
     /// Opens the device for `wanted` on `instance`, which the caller
-    /// destroys if this fails. What this creates before failing it destroys.
+    /// destroys if this fails, while `entry` still holds the loader. What
+    /// this creates before failing it destroys.
     unsafe fn open(
-        entry: ash::Entry,
+        entry: &ash::Entry,
         instance: ash::Instance,
         wanted: (u32, u32),
     ) -> Result<Self, String> {
@@ -221,7 +222,7 @@ impl Blitter {
             Ok(Self {
                 memory_fd: ash::khr::external_memory_fd::Device::new(&instance, &device),
                 drm_modifier: ash::ext::image_drm_format_modifier::Device::new(&instance, &device),
-                _entry: entry,
+                _entry: entry.clone(),
                 instance,
                 physical,
                 device,
@@ -416,7 +417,7 @@ impl Blitter {
     /// Whether no copy is pending. A stalled copy whose fence has since
     /// signalled has finished: what was kept for it is freed and the fence
     /// reset, so copies go on. Never blocks.
-    fn settle(&mut self) -> bool {
+    pub fn settle(&mut self) -> bool {
         if !self.stalled {
             return true;
         }
@@ -523,11 +524,6 @@ impl Blitter {
         }
     }
 
-    /// Whether a copy hasn't finished, so no more can be made until it has.
-    pub fn stalled(&mut self) -> bool {
-        !self.settle()
-    }
-
     /// Copies `regions` of a CEF frame into `target`, then `overlay` over it,
     /// and waits for the copy, so CEF may reuse its buffer when the paint
     /// callback returns.
@@ -575,7 +571,18 @@ impl Blitter {
                     &[vk::SubmitInfo::default().command_buffers(&commands)],
                     self.fence,
                 )
-                .map_err(|error| format!("submit a frame copy: {error}"))?;
+                .map_err(|error| {
+                    // A submission that failed for want of memory never ran;
+                    // after any other failure it may still use what it named.
+                    if !matches!(
+                        error,
+                        vk::Result::ERROR_OUT_OF_HOST_MEMORY
+                            | vk::Result::ERROR_OUT_OF_DEVICE_MEMORY
+                    ) {
+                        self.stalled = true;
+                    }
+                    format!("submit a frame copy: {error}")
+                })?;
             if let Err(error) = self
                 .device
                 .wait_for_fences(&[self.fence], true, 1_000_000_000)
@@ -946,8 +953,10 @@ impl Drop for Blitter {
             }
         {
             // The GPU may still be running the copy: leak the device and
-            // everything on it rather than free them under it.
+            // everything on it, and the loader they need, rather than free
+            // them under it.
             eprintln!("cagents-browser: a frame copy never finished; leaving its device open");
+            std::mem::forget(self._entry.clone());
             return;
         }
         self.stalled = false;
