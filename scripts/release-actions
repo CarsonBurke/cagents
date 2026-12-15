@@ -313,9 +313,40 @@ require_tests() {
 PREPARED_RUNS=5
 PREPARED_JOB_LISTS=10
 
+# When JOB ran and finished in RUN's ATTEMPT at COMMIT, if it succeeded there,
+# as a tab-separated pair.
+qualified_job_span() {
+    local run=$1 attempt=$2 job=$3 commit=$4
+    gh api --method GET "repos/$REPOSITORY/actions/runs/$run/attempts/$attempt/jobs" -F per_page=100 \
+        | jq -r --arg job "$job" --arg sha "$commit" --argjson run "$run" --argjson attempt "$attempt" '
+            [.jobs[] | select(.name == $job and .run_id == $run and .run_attempt == $attempt
+                and .head_sha == $sha and .status == "completed" and .conclusion == "success"
+                and (.started_at | type) == "string" and (.completed_at | type) == "string")]
+            | select(length == 1) | .[0] | [.started_at, .completed_at] | @tsv
+        '
+}
+
+# Reuse the one unexpired qualified-PLATFORM-ATTEMPT artifact of RUN made at
+# COMMIT on main in this repository, if there is one: write its run and
+# artifact IDs and succeed.
+reuse_qualified_artifact() {
+    local run=$1 attempt=$2 platform=$3 label=$4 commit=$5 repository_id=$6 name artifact
+    name=qualified-$platform-$attempt
+    artifact=$(gh api --method GET "repos/$REPOSITORY/actions/runs/$run/artifacts" -f "name=$name" \
+        | jq -r --arg name "$name" --arg sha "$commit" --argjson run "$run" --argjson repo "$repository_id" '
+            [.artifacts[] | select(.name == $name and .expired == false and (.workflow_run as $source
+                | $source.id == $run and $source.repository_id == $repo and $source.head_repository_id == $repo
+                and $source.head_sha == $sha and $source.head_branch == "main"))]
+            | select(length == 1) | .[0].id
+        ') || fail "cannot list prepared release artifacts for run $run"
+    [[ $artifact =~ ^[1-9][0-9]*$ ]] || return 1
+    output "run_id=$run" "artifact_id=$artifact"
+    notice "Reusing the verified $label bundle for $commit from release run $run, attempt $attempt."
+}
+
 prepared_bundle() {
     local commit=$1 platform=${2:-linux} repository_id=${GITHUB_REPOSITORY_ID:-} runs run attempts attempt
-    local qualified name artifact label job lists=0
+    local job label span pending origin lists=0
     [[ $commit =~ ^[0-9a-f]{40}$ && $repository_id =~ ^[1-9][0-9]*$ ]] \
         || fail 'prepared-bundle needs a full commit SHA and GITHUB_REPOSITORY_ID'
     case $platform in
@@ -337,35 +368,31 @@ prepared_bundle() {
         ') || fail 'cannot list prepared release builds'
     while IFS=$'\t' read -r run attempts; do
         [[ $run =~ ^[1-9][0-9]*$ && $attempts =~ ^[1-9][0-9]*$ ]] || continue
-        # The newest attempt in which the platform's job succeeded uploaded the
-        # artifact. A later attempt's listing may carry that job over from an
-        # earlier one, so the job's own attempt names the artifact.
-        qualified=
+        # Each attempt lists every job of the run under its own number, those
+        # it did not rerun included, with their original start and end. A
+        # success belongs to the earliest of the consecutive attempts listing
+        # it with the same times: the one that ran it and uploaded its artifact.
+        pending= origin=
         for ((attempt = attempts; attempt >= 1 && lists < PREPARED_JOB_LISTS; attempt--)); do
             lists=$((lists + 1))
-            qualified=$(gh api --method GET "repos/$REPOSITORY/actions/runs/$run/attempts/$attempt/jobs" -F per_page=100 \
-                | jq -r --arg job "$job" --arg sha "$commit" --argjson run "$run" --argjson attempt "$attempt" '
-                    [.jobs[] | select(.name == $job and .run_id == $run and .head_sha == $sha
-                        and .status == "completed" and .conclusion == "success"
-                        and ((.run_attempt // $attempt) | type == "number" and . >= 1 and . <= $attempt))
-                        | .run_attempt // $attempt]
-                    | max // empty
-                ') || fail "cannot list the jobs of prepared release run $run attempt $attempt"
-            [[ -z $qualified ]] || break
+            span=$(qualified_job_span "$run" "$attempt" "$job" "$commit") \
+                || fail "cannot list the jobs of prepared release run $run attempt $attempt"
+            if [[ -n $pending && $span == "$pending" ]]; then
+                origin=$attempt
+                continue
+            fi
+            if [[ -n $pending ]] \
+                && reuse_qualified_artifact "$run" "$origin" "$platform" "$label" "$commit" "$repository_id"; then
+                return
+            fi
+            pending=$span origin=$attempt
         done
-        [[ $qualified =~ ^[1-9][0-9]*$ ]] || continue
-        name=qualified-$platform-$qualified
-        artifact=$(gh api --method GET "repos/$REPOSITORY/actions/runs/$run/artifacts" -f "name=$name" \
-            | jq -r --arg name "$name" --arg sha "$commit" --argjson run "$run" --argjson repo "$repository_id" '
-                [.artifacts[] | select(.name == $name and .expired == false and (.workflow_run as $source
-                    | $source.id == $run and $source.repository_id == $repo and $source.head_repository_id == $repo
-                    and $source.head_sha == $sha and $source.head_branch == "main"))]
-                | select(length == 1) | .[0].id
-            ') || fail "cannot list prepared release artifacts for run $run"
-        [[ $artifact =~ ^[1-9][0-9]*$ ]] || continue
-        output "run_id=$run" "artifact_id=$artifact"
-        notice "Reusing the verified $label bundle for $commit from release run $run, attempt $qualified."
-        return
+        # Out of attempts or of the listing budget, the earliest attempt read
+        # is the best known origin; its artifact's name settles it.
+        if [[ -n $pending ]] \
+            && reuse_qualified_artifact "$run" "$origin" "$platform" "$label" "$commit" "$repository_id"; then
+            return
+        fi
     done <<< "$runs"
     notice "No prepared $label bundle for $commit. Building and smoke-testing the tag."
 }

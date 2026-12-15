@@ -826,30 +826,34 @@ The workflow's jobs:
   Release run from this repository's `main` branch at the exact tagged commit
   whose "Qualify the Linux bundle" job succeeded, whatever became of its Apple
   Silicon job or the run as a whole. It reads the jobs of each attempt, newest
-  first, to find the attempt in which that job succeeded, so rerunning only a
-  cancelled or failed Apple Silicon job keeps the Linux bundle of the attempt
-  that built it. It considers the five newest such runs, reading at most ten
-  attempts' jobs between them, and takes the newest qualification. It selects
-  that attempt's unexpired artifact by ID, checks all Linux assets and
-  checksums, including both AppImage names, and generates notes from the
-  current tags. When the prepared artifact is
+  first, to find the attempt that ran that job. A rerun attempt lists the jobs
+  it did not rerun under its own number with their original start and end, so
+  a success belongs to the earliest of the consecutive attempts listing it
+  with the same times.
+  Rerunning only a cancelled or failed Apple Silicon job therefore keeps the
+  Linux bundle of the attempt that built it. It considers the five newest
+  such runs, reading at most ten attempts' jobs between them, and takes the
+  newest qualification. It selects that attempt's unexpired artifact by ID,
+  checks all Linux assets and checksums, including both AppImage names, and
+  generates notes from the current tags. When the prepared artifact is
   missing or fails verification, it builds, packages and smoke-tests the
   admitted commit with `scripts/build-release-linux`. A cold build and smoke
   took 96 minutes in a workflow rehearsal. Prepare Linux before pushing the
   tag to move that time off the signing path.
   [November 24 rehearsal](https://github.com/CarsonBurke/cagents/actions/runs/45322015183)
 - **build-macos** has no signing secrets. Like **build**, it first looks for
-  the unexpired `qualified-macos-*` artifact of the attempt in which a manual
-  Release run's (`verify_macos=true`) "Qualify the Apple Silicon bundle" job
-  succeeded, from this repository's `main` branch at the exact tagged commit,
-  whatever became of its Linux job. It selects the artifact by ID, verifies its asset inventory,
-  `SHA256SUMS-macos`, disk image alias and mounted disk image (code signature,
-  version metadata, launcher, bundled archive and installer), and reuses it
-  without rebuilding when every check passes. When no valid prepared artifact
-  exists, it exports the admitted commit on an Apple Silicon runner, builds and
-  smoke-tests the archive and verifies the disk image. Its artifact contains
-  the archive, installer, checksums, and both disk image names. The app bundle
-  uses macOS ad hoc code signing.
+  the unexpired `qualified-macos-*` artifact of the attempt that ran a
+  successful "Qualify the Apple Silicon bundle" job in a manual Release run
+  (`verify_macos=true`) from this repository's `main` branch at the exact
+  tagged commit, whatever became of its Linux job. It selects the artifact by
+  ID, verifies its asset inventory, `SHA256SUMS-macos`, disk image alias and
+  mounted disk image (code signature, version metadata, launcher, bundled
+  archive and installer), and reuses it without rebuilding when every check
+  passes. When no valid prepared artifact exists, it exports the admitted
+  commit on an Apple Silicon runner, builds and smoke-tests the archive and
+  verifies the disk image. Its artifact contains the archive, installer,
+  checksums, and both disk image names. The app bundle uses macOS ad hoc code
+  signing.
 - **sign** takes both artifacts by ID and verifies them as one inventory before
   signing its metadata. The `release` environment exposes `RELEASE_SIGNING_KEY`
   to this job's signing step on `v*` tags. The step uses memory-backed storage
