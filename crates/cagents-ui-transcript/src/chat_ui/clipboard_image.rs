@@ -405,10 +405,18 @@ fn send_file(
 }
 
 /// Resolved once: the attachment row asks for every attachment on each redraw.
+/// Tests keep their pastes in a folder of their own, never the person's.
 fn cache_directory() -> Option<&'static Path> {
     static DIRECTORY: OnceLock<Option<PathBuf>> = OnceLock::new();
     DIRECTORY
         .get_or_init(|| {
+            #[cfg(test)]
+            return tempfile::Builder::new()
+                .prefix("cagents-test-pastes-")
+                .tempdir()
+                .ok()
+                .map(|directory| directory.keep().join("chat-pasted-images"));
+            #[cfg(not(test))]
             crate::instance::project_dirs().map(|dirs| dirs.cache_dir().join("chat-pasted-images"))
         })
         .as_deref()
@@ -606,14 +614,14 @@ mod tests {
         }
     }
 
-    /// A clipboard image past what the image store keeps isn't refused: it
-    /// is kept, whole, as a private file in the paste cache named for the
-    /// type its bytes start as, and attached by that path, for a terminal
-    /// as for a chat.
     /// The large-paste tests each look for their own large file in the
     /// shared paste cache.
     static LARGE_PASTES: Mutex<()> = Mutex::new(());
 
+    /// A clipboard image past what the image store keeps isn't refused: it
+    /// is kept, whole, as a private file in the paste cache named for the
+    /// type its bytes start as, and attached by that path, for a terminal
+    /// as for a chat.
     #[test]
     fn a_clipboard_image_past_the_store_bound_attaches_by_its_path() {
         use std::os::unix::fs::PermissionsExt;
