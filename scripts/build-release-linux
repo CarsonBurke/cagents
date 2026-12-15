@@ -9,6 +9,8 @@ OUTPUT=${CAGENTS_DIST_DIR:-"$ROOT_DIR/dist"}
 REF=
 NOTES=
 TIMINGS=false
+BUILD_SHARD=
+ASSEMBLE_SHARDS=
 BASE_URL=https://cdimage.ubuntu.com/ubuntu-base/releases/22.04/release/ubuntu-base-22.04.5-base-amd64.tar.gz
 source "$ROOT_DIR/scripts/release-build-cache"
 
@@ -19,15 +21,21 @@ fail() {
 
 while (($#)); do
     case $1 in
-        --ref|--output|--notes)
+        --ref|--output|--notes|--build-shard|--assemble-shards)
             (($# >= 2)) && [[ -n $2 ]] || fail "$1 requires a value"
-            case $1 in --ref) REF=$2 ;; --output) OUTPUT=$2 ;; --notes) NOTES=$2 ;; esac
+            case $1 in
+                --ref) REF=$2 ;;
+                --output) OUTPUT=$2 ;;
+                --notes) NOTES=$2 ;;
+                --build-shard) BUILD_SHARD=$2 ;;
+                --assemble-shards) ASSEMBLE_SHARDS=$2 ;;
+            esac
             shift 2
             ;;
         --timings) TIMINGS=true; shift ;;
         --help)
             printf '%s\n' \
-                'Usage: scripts/build-release-linux [--ref REF] [--output DIR] [--notes FILE] [--timings]' \
+                'Usage: scripts/build-release-linux [--ref REF] [--output DIR] [--notes FILE] [--timings] [--build-shard SHARD | --assemble-shards DIR]' \
                 'Build and verify Linux releases locally in rootless Ubuntu 22.04.' \
                 'REF defaults to v<Cargo.toml version>; only committed source is exported.' \
                 'DIR defaults to CAGENTS_DIST_DIR or dist and must be empty.' \
@@ -104,10 +112,26 @@ esac
 PROTOCOL=$(git -C "$ROOT_DIR" show "$SOURCE_COMMIT:src/terminal/ipc.rs") || fail 'source ref has no src/terminal/ipc.rs'
 PROTOCOL=$(sed -n 's/^pub const PROTOCOL_VERSION: u16 = \([0-9]*\);$/\1/p' <<< "$PROTOCOL")
 [[ $PROTOCOL =~ ^[1-9][0-9]*$ ]] || fail 'cannot read the source daemon protocol'
+if [[ -n $BUILD_SHARD && -n $ASSEMBLE_SHARDS ]]; then
+    fail '--build-shard and --assemble-shards are mutually exclusive'
+fi
+if [[ -n $BUILD_SHARD ]]; then
+    case $BUILD_SHARD in full-ui|core|browserless-ui) ;; *) fail "unknown --build-shard: $BUILD_SHARD" ;; esac
+    [[ -z $NOTES ]] || fail '--notes cannot be used with --build-shard'
+fi
+if [[ -n $ASSEMBLE_SHARDS ]]; then
+    while [[ $ASSEMBLE_SHARDS == */ && $ASSEMBLE_SHARDS != / ]]; do
+        ASSEMBLE_SHARDS=${ASSEMBLE_SHARDS%/}
+    done
+    [[ -n $ASSEMBLE_SHARDS && ! -L $ASSEMBLE_SHARDS && -d $ASSEMBLE_SHARDS ]] \
+        || fail "invalid --assemble-shards directory: $ASSEMBLE_SHARDS"
+    ASSEMBLE_SHARDS=$(realpath -- "$ASSEMBLE_SHARDS")
+    [[ $TIMINGS == false ]] || fail '--timings cannot be used with --assemble-shards'
+fi
 if [[ -n $NOTES ]]; then
     [[ -f $NOTES ]] || fail "release notes not found: $NOTES"
     NOTES=$(realpath -- "$NOTES")
-elif [[ $(git -C "$ROOT_DIR" rev-parse --is-shallow-repository) != false ]]; then
+elif [[ -z $BUILD_SHARD && $(git -C "$ROOT_DIR" rev-parse --is-shallow-repository) != false ]]; then
     fail 'automatic release notes need full history; fetch it or pass --notes FILE'
 fi
 for file in scripts/package-linux.sh scripts/package-ceditor-linux.sh install.sh; do
@@ -135,9 +159,12 @@ reclaim_release_runs "$NOTES"
 
 # Validate or provision the smoke runtime before starting the build. Runtime
 # preparation can use the network; artifact execution below runs offline.
-stage_started=$SECONDS
-SMOKE_ROOTFS=$("$ROOT_DIR/scripts/prepare-release-smoke-rootfs")
-printf '%s: smoke runtime ready in %ss\n' "$PROGRAM" "$((SECONDS - stage_started))"
+SMOKE_ROOTFS=
+if [[ -z $BUILD_SHARD ]]; then
+    stage_started=$SECONDS
+    SMOKE_ROOTFS=$("$ROOT_DIR/scripts/prepare-release-smoke-rootfs")
+    printf '%s: smoke runtime ready in %ss\n' "$PROGRAM" "$((SECONDS - stage_started))"
+fi
 
 stage_started=$SECONDS
 WORK=$(mktemp -d "$CACHE/run.XXXXXX")
@@ -202,12 +229,61 @@ if [[ ! -f $CACHE/rootfs/opt/.cagents-release-provisioned-v7 ]]; then
         --setenv LANG C.UTF-8 --chdir / -- /bin/bash /release-build --provision
 fi
 # Mount destinations must exist before making the base rootfs read-only.
-mkdir -p "$CACHE/rootfs"/{source,dist,cargo,target}
+for mount_dir in source dist cargo target ghostty-vt; do
+    [[ ! -L $CACHE/rootfs/$mount_dir ]] || fail "unsafe rootfs mount point: $mount_dir"
+done
+mkdir -p "$CACHE/rootfs"/{source,dist,cargo,target,ghostty-vt}
 
-for directory in cargo target source source.git; do
+for directory in cargo target source source.git ghostty-vt; do
     [[ ! -L $CACHE/$directory ]] || fail "cache $directory must not be a symlink"
     mkdir -p -- "$CACHE/$directory"
 done
+ghostty_cache=$CACHE/ghostty-vt
+if [[ -n ${CAGENTS_RELEASE_GHOSTTY_CACHE_DIR:-} ]]; then
+    ghostty_arg=$CAGENTS_RELEASE_GHOSTTY_CACHE_DIR
+    while [[ $ghostty_arg == */ && $ghostty_arg != / ]]; do
+        ghostty_arg=${ghostty_arg%/}
+    done
+    [[ -n $ghostty_arg && ! -L $ghostty_arg ]] \
+        || fail "CAGENTS_RELEASE_GHOSTTY_CACHE_DIR must not be a symlink: $CAGENTS_RELEASE_GHOSTTY_CACHE_DIR"
+    mkdir -p -- "$ghostty_arg"
+    ghostty_cache=$(realpath -- "$ghostty_arg")
+    [[ -d $ghostty_cache && ! -L $ghostty_cache \
+        && $(stat -c %u "$ghostty_cache") == "$CALLER_UID" \
+        && $(stat -c %a "$ghostty_cache") == 700 ]] \
+        || fail "CAGENTS_RELEASE_GHOSTTY_CACHE_DIR must be owned by the caller with mode 0700: $ghostty_cache"
+fi
+sherpa_environment=()
+if [[ -n ${CAGENTS_RELEASE_SHERPA_CACHE_DIR:-} ]]; then
+    sherpa_arg=$CAGENTS_RELEASE_SHERPA_CACHE_DIR
+    while [[ $sherpa_arg == */ && $sherpa_arg != / ]]; do
+        sherpa_arg=${sherpa_arg%/}
+    done
+    [[ -n $sherpa_arg && ! -L $sherpa_arg ]] \
+        || fail "CAGENTS_RELEASE_SHERPA_CACHE_DIR must not be a symlink: $CAGENTS_RELEASE_SHERPA_CACHE_DIR"
+    [[ ! -L $CACHE/rootfs/sherpa-onnx ]] || fail 'unsafe sherpa-onnx mount point'
+    mkdir -p -- "$sherpa_arg"
+    sherpa_cache=$(realpath -- "$sherpa_arg")
+    [[ -d $sherpa_cache && ! -L $sherpa_cache \
+        && $(stat -c %u "$sherpa_cache") == "$CALLER_UID" \
+        && $(stat -c %a "$sherpa_cache") == 700 ]] \
+        || fail "CAGENTS_RELEASE_SHERPA_CACHE_DIR must be owned by the caller with mode 0700: $sherpa_cache"
+    mkdir -p -- "$CACHE/rootfs/sherpa-onnx"
+    sherpa_environment=(
+        --bind "$sherpa_cache" /sherpa-onnx
+        --setenv CAGENTS_SHERPA_ONNX_CACHE_DIR /sherpa-onnx
+    )
+fi
+shards_environment=()
+release_build_args=()
+if [[ -n $BUILD_SHARD ]]; then
+    release_build_args=(--build-shard "$BUILD_SHARD")
+elif [[ -n $ASSEMBLE_SHARDS ]]; then
+    [[ ! -L $CACHE/rootfs/shards ]] || fail 'unsafe shards mount point'
+    mkdir -p -- "$CACHE/rootfs/shards"
+    shards_environment=(--ro-bind "$ASSEMBLE_SHARDS" /shards)
+    release_build_args=(--assemble-shards /shards)
+fi
 sccache_environment=()
 if [[ -n ${CAGENTS_RELEASE_SCCACHE_DIR:-} || -n ${CAGENTS_RELEASE_SCCACHE_BIN:-} ]]; then
     [[ -n ${CAGENTS_RELEASE_SCCACHE_DIR:-} && -n ${CAGENTS_RELEASE_SCCACHE_BIN:-} ]] \
@@ -270,6 +346,7 @@ run_release_phase bwrap --unshare-user --uid "$CALLER_UID" --gid "$CALLER_GID" \
     --ro-bind "$WORK/passwd" /etc/passwd --ro-bind "$WORK/group" /etc/group \
     --bind "$CACHE/source" /source --bind "$WORK/dist" /dist \
     --bind "$CACHE/cargo" /cargo --bind "$CACHE/target" /target \
+    --bind "$ghostty_cache" /ghostty-vt \
     --ro-bind "$WORK/release-build" /release-build \
     --setenv PATH /opt/rust/bin:/opt/zig:/opt/git/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     --setenv HOME /home/builder --setenv USER builder --setenv LOGNAME builder \
@@ -278,15 +355,23 @@ run_release_phase bwrap --unshare-user --uid "$CALLER_UID" --gid "$CALLER_GID" \
     --setenv XDG_CACHE_HOME /home/builder/.cache --setenv XDG_STATE_HOME /home/builder/.local/state \
     --setenv XDG_RUNTIME_DIR /run/user/$CALLER_UID \
     --setenv CARGO_HOME /cargo --setenv CARGO_TARGET_DIR /target \
+    --setenv GHOSTTY_VT_CACHE_DIR /ghostty-vt \
     --setenv CARGO_BUILD_JOBS "$JOBS" --setenv CAGENTS_DIST_DIR /dist \
     --setenv CAGENTS_RELEASE_TARGET x86_64-unknown-linux-gnu \
+    "${sherpa_environment[@]}" \
     "${sccache_environment[@]}" \
     "${timing_environment[@]}" \
+    "${shards_environment[@]}" \
     --setenv SOURCE_COMMIT "$SOURCE_COMMIT" --setenv SOURCE_REF "$REF" \
     --setenv SOURCE_DATE_EPOCH "$SOURCE_DATE_EPOCH" \
     --setenv CC /usr/bin/clang --setenv CXX /usr/bin/clang++ --setenv LIBCLANG_PATH /usr/lib/llvm-14/lib \
-    --chdir /source -- /bin/bash /release-build
+    --chdir /source -- /bin/bash /release-build "${release_build_args[@]}"
 printf '%s: artifacts built and checked in %ss\n' "$PROGRAM" "$((SECONDS - stage_started))"
+if [[ -n $BUILD_SHARD ]]; then
+    cp -a -- "$WORK/dist/." "$OUTPUT/"
+    printf 'Built Linux release shard %s: %s\n' "$BUILD_SHARD" "$OUTPUT"
+    exit 0
+fi
 stage_started=$SECONDS
 VERSION=$version
 smoke_args=(--dist "$WORK/dist" --version "$VERSION" --rootfs "$SMOKE_ROOTFS")

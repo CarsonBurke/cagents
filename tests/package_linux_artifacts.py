@@ -440,6 +440,99 @@ with Path(os.environ['MOCK_CALLS']).open('a') as output:
             self.assertRegex(report, r"(?m)^build_seconds=[0-9]+$")
             self.assertRegex(report, r"(?m)^editor_build_seconds=[0-9]+$")
 
+    def test_sharded_release_builds_and_assembles_exact_variant_packages(self):
+        shards = self.directory / "shards"
+        shards.mkdir()
+        sherpa_cache = self.directory / "custom-sherpa"
+        env = dict(self.environment, MOCK_RELEASE_PIPELINE="1",
+                   CAGENTS_SHERPA_ONNX_CACHE_DIR=str(sherpa_cache))
+        for shard in ("full-ui", "core", "browserless-ui"):
+            result = subprocess.run(
+                [str(self.checkout / "scripts/package-release-linux"),
+                 "--build-shard", shard, "--output", str(shards)],
+                cwd=self.checkout, env=env, capture_output=True, text=True, timeout=HANG_GUARD,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+        # Only the core shard fetches sherpa-onnx, using the configured cache path.
+        self.assertEqual((self.directory / "sherpa-calls").read_text().splitlines(),
+                         [str(sherpa_cache)])
+        builds = self.builds()
+        products = [args[args.index("--bin") + 1] if "--bin" in args else "ceditor" for args in builds]
+        self.assertEqual(sorted(products), sorted([*PRODUCTS, *PRODUCTS[:3]]))
+        self.assertEqual([product for product, args in zip(products, builds) if "tokio/signal" in args],
+                         ["ceditor"])
+        self.assertEqual([Path(args[-1]).parent.name for args in self.events("objdump")],
+                         ["full", "browserless"])
+        self.assertEqual(sum(1 for args in self.events("cargo") if args[0] == "tree"), 2)
+
+        # Simulate actions/download-artifact dropping POSIX execute bits.
+        for path in shards.rglob("*"):
+            if path.is_file():
+                path.chmod(0o644)
+
+        assemble = subprocess.run(
+            [str(self.checkout / "scripts/package-release-linux"),
+             "--assemble-shards", str(shards)],
+            cwd=self.checkout, env=env, capture_output=True, text=True, timeout=HANG_GUARD,
+        )
+        self.assertEqual(assemble.returncode, 0, assemble.stdout + assemble.stderr)
+        # Assembly must not invoke Cargo (no cold Servo git clone on empty CARGO_HOME).
+        self.assertEqual(sum(1 for args in self.events("cargo") if args[0] == "tree"), 2)
+
+        def archive_bytes(product, prefix, names):
+            path = self.dist / f"{product}-{VERSION}-{NATIVE}.tar.gz"
+            with tarfile.open(path, "r:gz") as archive:
+                return {name: archive.extractfile(f"{product}-{VERSION}/{prefix}{name}").read()
+                        for name in names}
+
+        full = archive_bytes("cagents", "bin/", PRODUCTS)
+        browserless = archive_bytes("cagents-browserless", "bin/", PRODUCTS[:-1])
+        editor = archive_bytes("ceditor", f"lib/ceditor/releases/{VERSION}/bin/",
+                               ("cagents", "cagentsd", "ceditor"))
+        for product in PRODUCTS[:3]:
+            self.assertIn(b"# variant: full\n", full[product])
+            self.assertIn(b"# variant: browserless\n", browserless[product])
+        self.assertEqual(full["cagents-dictate"], browserless["cagents-dictate"])
+        self.assertEqual(full["ceditor"], editor["ceditor"])
+        for product in ("cagents", "cagentsd"):
+            self.assertEqual(browserless[product], editor[product])
+        for package in ("cagents", "cagents-browserless"):
+            report = (self.dist / f"{package}-{VERSION}-sizes.txt").read_text()
+            self.assertRegex(report, r"(?m)^build_seconds=[0-9]+$")
+            self.assertRegex(report, r"(?m)^editor_build_seconds=[0-9]+$")
+            self.assertRegex(report, r"(?m)^resolved_package_ids=[1-9][0-9]*$")
+
+        # Reject invalid shard and --only combinations cleanly.
+        bad_shard = subprocess.run(
+            [str(self.checkout / "scripts/package-release-linux"),
+             "--build-shard", "bogus", "--output", str(shards)],
+            cwd=self.checkout, env=env, capture_output=True, text=True, timeout=HANG_GUARD,
+        )
+        self.assertNotEqual(bad_shard.returncode, 0)
+        bad_only = subprocess.run(
+            [str(self.checkout / "scripts/package-linux.sh"),
+             "--variant", "browserless", "--stage", str(self.directory / "bad-stage"),
+             "--only", "ceditor"],
+            cwd=self.checkout, env=env, capture_output=True, text=True, timeout=HANG_GUARD,
+        )
+        self.assertNotEqual(bad_only.returncode, 0)
+        glob_only = subprocess.run(
+            [str(self.checkout / "scripts/package-linux.sh"),
+             "--variant", "full", "--stage", str(self.directory / "glob-stage"),
+             "--only", "cagents*"],
+            cwd=self.checkout, env=env, capture_output=True, text=True, timeout=HANG_GUARD,
+        )
+        self.assertNotEqual(glob_only.returncode, 0)
+        missing_shards = self.directory / "incomplete-shards"
+        missing_shards.mkdir()
+        bad_assemble = subprocess.run(
+            [str(self.checkout / "scripts/package-release-linux"),
+             "--assemble-shards", str(missing_shards)],
+            cwd=self.checkout, env=env, capture_output=True, text=True, timeout=HANG_GUARD,
+        )
+        self.assertNotEqual(bad_assemble.returncode, 0)
+
     def test_release_rejects_non_baseline_instructions_in_the_linked_ghostty_archive(self):
         for mnemonic, instruction in (
             ("vpxord", "   0:\t62 f1 7d 29 ef c0\t vpxord %ymm0,%ymm0,%ymm0{%k1}\n"),

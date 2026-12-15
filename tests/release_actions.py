@@ -98,14 +98,24 @@ sha256sum < "$3/release-metadata.json" | cut -d' ' -f1
 class ReleaseWorkflow(unittest.TestCase):
     def test_the_hosted_workflow_requires_the_exact_commit_status_before_signing(self):
         release_jobs = jobs()
-        admit, build, macos, sign = (release_jobs[name] for name in ("admit", "build", "build-macos", "sign"))
+        admit, linux_shard, build, macos, sign = (
+            release_jobs[name] for name in ("admit", "build-linux-shard", "build", "build-macos", "sign")
+        )
         gate = next(step for step in admit.split("      - name:") if "scripts/release-actions require-tests" in step)
         self.assertIn("if: steps.admit.outputs.sign == 'true'", gate)
         self.assertIn("COMMIT: ${{ steps.admit.outputs.commit }}", gate)
         self.assertIn('run: scripts/release-actions require-tests "$COMMIT"', gate)
         self.assertNotIn("continue-on-error:", gate)
         self.assertIn("statuses: read", admit)
-        self.assertIn("needs: admit", build)
+        self.assertIn("actions: read", admit)
+        self.assertIn("prepared_linux: ${{ steps.prepared-linux.outputs.artifact_id }}", admit)
+        self.assertIn("needs: admit", linux_shard)
+        self.assertIn("needs.admit.result == 'success'", linux_shard)
+        self.assertIn("needs.admit.outputs.prepared_linux == ''", linux_shard)
+        self.assertNotIn("RELEASE_SIGNING_KEY", linux_shard)
+        for shard in ("full-ui", "core", "browserless-ui"):
+            self.assertIn(f"shard: {shard}", linux_shard)
+        self.assertIn("needs: [admit, build-linux-shard]", build)
         self.assertIn("needs.admit.result == 'success'", build)
         self.assertIn("needs: [admit, build, build-macos]", sign)
         self.assertIn("needs.admit.result == 'success'", sign)
@@ -168,6 +178,12 @@ class ReleaseWorkflow(unittest.TestCase):
 
         # Release caches fail open (continue-on-error) and never run when reusing a bundle.
         for job_name, expected_keys in (
+            ("build-linux-shard", (
+                "release-linux-rootfs-v1-",
+                "release-linux-sccache-v2-",
+                "release-linux-ghostty-vt-v1-",
+                "release-linux-sherpa-onnx-v1-",
+            )),
             ("build", ("release-smoke-rootfs-v1-", "release-linux-rootfs-v1-", "release-linux-sccache-v1-")),
             ("build-macos", ("release-macos-sccache-v1-",)),
             ("publish", ("release-smoke-rootfs-v1-",)),
@@ -181,6 +197,21 @@ class ReleaseWorkflow(unittest.TestCase):
                     self.assertIn("@55cc8345863c7cc4c66a329aec7e433d2d1c52a9", block)
                     if job_name in ("build", "build-macos"):
                         self.assertIn("steps.reuse.outputs.valid != 'true'", block)
+        self.assertIn("run: .github/release-runner-setup\n", jobs()["build-linux-shard"])
+        self.assertIn("--build-shard \"$SHARD\"", jobs()["build-linux-shard"])
+        self.assertIn("name: linux-shard-${{ matrix.shard }}\n", jobs()["build-linux-shard"])
+        self.assertIn("overwrite: true", jobs()["build-linux-shard"])
+        self.assertIn("--assemble-shards \"$SHARDS_DIR\"", jobs()["build"])
+        for shard in ("full-ui", "core", "browserless-ui"):
+            self.assertIn(f"name: linux-shard-{shard}\n", jobs()["build"])
+        self.assertIn(
+            "CAGENTS_RELEASE_SCCACHE_BIN: ${{ needs.build-linux-shard.result != 'success' && format('{0}/sccache-bin/sccache', env.CAGENTS_WORK_ROOT) || '' }}",
+            jobs()["build"],
+        )
+        self.assertIn(
+            "CAGENTS_RELEASE_SCCACHE_DIR: ${{ needs.build-linux-shard.result != 'success' && format('{0}/sccache', env.CAGENTS_WORK_ROOT) || '' }}",
+            jobs()["build"],
+        )
         self.assertIn("run: .github/release-runner-setup\n", jobs()["build"])
         self.assertIn("run: .github/release-runner-setup --smoke-only\n", jobs()["publish"])
         self.assertIn("CAGENTS_SMOKE_WORK_DIR: ${{ env.CAGENTS_WORK_ROOT }}/tmp", jobs()["build"])
