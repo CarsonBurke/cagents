@@ -660,6 +660,20 @@ fn existing_listener_handshake_waits_out_restoration_with_and_without_checkpoint
     const CHILD: &str = "CAGENTS_TEST_EXISTING_DAEMON_RESTORE";
     const TEST: &str = "terminal::startup::tests::existing_listener_handshake_waits_out_restoration_with_and_without_checkpoint";
     let Ok(checkpoint) = std::env::var(CHILD) else {
+        struct FixtureChild {
+            checkpoint: &'static str,
+            child: Option<std::process::Child>,
+            _root: tempfile::TempDir,
+        }
+        impl Drop for FixtureChild {
+            fn drop(&mut self) {
+                if let Some(mut child) = self.child.take() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
+        }
+        let mut children = Vec::new();
         for checkpoint in [
             "absent",
             "damaged",
@@ -683,11 +697,24 @@ fn existing_listener_handshake_waits_out_restoration_with_and_without_checkpoint
             if let Some(authority) = std::env::var_os(crate::agent_execution::AUTHORITY_ENV) {
                 command.env(crate::agent_execution::AUTHORITY_ENV, authority);
             }
-            assert!(
-                command.status().unwrap().success(),
-                "{checkpoint} checkpoint fixture failed"
-            );
+            children.push(FixtureChild {
+                checkpoint,
+                child: Some(command.spawn().unwrap()),
+                _root: root,
+            });
         }
+        let mut failures = Vec::new();
+        for fixture in &mut children {
+            let status = fixture.child.take().unwrap().wait().unwrap();
+            if !status.success() {
+                failures.push(format!("{} ({status})", fixture.checkpoint));
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "checkpoint fixture(s) failed: {}",
+            failures.join(", ")
+        );
         return;
     };
     let upgrade = crate::instance::project_dirs()
