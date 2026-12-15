@@ -6,6 +6,11 @@
 //! compositor imports, and copies each frame's changed regions into one
 //! before the callback returns. Measured in issue #5557, a copy takes 0.6 to
 //! 1.7 ms of the callback.
+//!
+//! A copy that doesn't finish within a second may still run on the GPU, and
+//! read the imported frame and the overlay and write the target. Until its
+//! fence signals, nothing it may use is freed: what would be is kept, and
+//! freed once a later call finds the fence signalled (issue #7805).
 
 use std::{
     collections::HashMap,
@@ -74,9 +79,13 @@ pub struct Blitter {
     /// BGRA8 modifiers this device can write, with their plane counts.
     writable: Vec<(u64, u32)>,
     imports: HashMap<(u64, u64, u64, u32, u32), Imported>,
-    /// A copy never finished, so the fence and command buffer may still be
-    /// in use and nothing more can be copied.
+    /// A copy didn't finish when waited for, so it may still use the fence,
+    /// the command buffer and the images it named, and no other copy can be
+    /// made until its fence signals.
     stalled: bool,
+    /// Images, and their memory, freed while a stalled copy might still use
+    /// them: freed once it has finished.
+    retired: Vec<(vk::Image, vk::DeviceMemory)>,
 }
 
 fn has_extension(properties: &[vk::ExtensionProperties], name: &CStr) -> bool {
@@ -104,7 +113,8 @@ impl Blitter {
     /// main device, so the compositor can import what it allocates.
     pub fn new(device: u64) -> Result<Self, String> {
         let wanted = major_minor(device);
-        // SAFETY: plain Vulkan setup; every handle is destroyed in Drop.
+        // SAFETY: plain Vulkan setup. The instance is destroyed here if
+        // anything after it fails, and in Drop otherwise.
         unsafe {
             let entry = ash::Entry::load().map_err(|error| format!("load Vulkan: {error}"))?;
             let application =
@@ -115,6 +125,26 @@ impl Blitter {
                     None,
                 )
                 .map_err(|error| format!("create a Vulkan instance: {error}"))?;
+            match Self::open(&entry, instance.clone(), wanted) {
+                Ok(blitter) => Ok(blitter),
+                Err(message) => {
+                    instance.destroy_instance(None);
+                    Err(message)
+                }
+            }
+        }
+    }
+
+    /// Opens the device for `wanted` on `instance`, which the caller
+    /// destroys if this fails, while `entry` still holds the loader. What
+    /// this creates before failing it destroys.
+    unsafe fn open(
+        entry: &ash::Entry,
+        instance: ash::Instance,
+        wanted: (u32, u32),
+    ) -> Result<Self, String> {
+        // SAFETY: as `new`; the device is destroyed here on failure.
+        unsafe {
             let mut chosen = None;
             let mut seen = Vec::new();
             let physicals = instance.enumerate_physical_devices().unwrap_or_default();
@@ -148,7 +178,6 @@ impl Blitter {
                 }
             }
             let Some((physical, name)) = chosen else {
-                instance.destroy_instance(None);
                 return Err(format!(
                     "no Vulkan device for the compositor's DRM device {wanted:?}; found {seen:?}"
                 ));
@@ -177,25 +206,14 @@ impl Blitter {
                     None,
                 )
                 .map_err(|error| format!("create the Vulkan device: {error}"))?;
+            let (pool, command, fence) = match commands(&device, family) {
+                Ok(made) => made,
+                Err(message) => {
+                    device.destroy_device(None);
+                    return Err(message);
+                }
+            };
             let queue = device.get_device_queue(family, 0);
-            let pool = device
-                .create_command_pool(
-                    &vk::CommandPoolCreateInfo::default()
-                        .queue_family_index(family)
-                        .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
-                    None,
-                )
-                .map_err(|error| error.to_string())?;
-            let command = device
-                .allocate_command_buffers(
-                    &vk::CommandBufferAllocateInfo::default()
-                        .command_pool(pool)
-                        .command_buffer_count(1),
-                )
-                .map_err(|error| error.to_string())?[0];
-            let fence = device
-                .create_fence(&vk::FenceCreateInfo::default(), None)
-                .map_err(|error| error.to_string())?;
             let writable = modifiers(&instance, physical)
                 .into_iter()
                 .filter(|(_, _, features)| features.contains(vk::FormatFeatureFlags::TRANSFER_DST))
@@ -204,7 +222,7 @@ impl Blitter {
             Ok(Self {
                 memory_fd: ash::khr::external_memory_fd::Device::new(&instance, &device),
                 drm_modifier: ash::ext::image_drm_format_modifier::Device::new(&instance, &device),
-                _entry: entry,
+                _entry: entry.clone(),
                 instance,
                 physical,
                 device,
@@ -217,6 +235,7 @@ impl Blitter {
                 writable,
                 imports: HashMap::new(),
                 stalled: false,
+                retired: Vec::new(),
             })
         }
     }
@@ -370,24 +389,52 @@ impl Blitter {
         }
     }
 
-    pub fn destroy_target(&self, target: Target) {
-        // SAFETY: copies are synchronous, so no submitted work uses it. The
-        // compositor keeps the memory alive through its own DMA-BUF reference.
-        unsafe {
-            self.device.destroy_image(target.image, None);
-            self.device.free_memory(target.memory, None);
-        }
+    /// Frees a buffer, once no copy may still write it. The compositor
+    /// keeps the memory alive through its own DMA-BUF reference.
+    pub fn destroy_target(&mut self, target: Target) {
+        self.free(target.image, target.memory);
     }
 
     /// Forgets imported CEF buffers, which a new frame size replaces.
     pub fn forget_imports(&mut self) {
-        for (_, imported) in self.imports.drain() {
-            // SAFETY: copies are synchronous, so nothing uses them.
-            unsafe {
-                self.device.destroy_image(imported.image, None);
-                self.device.free_memory(imported.memory, None);
+        let imports: Vec<_> = self.imports.drain().map(|(_, imported)| imported).collect();
+        for imported in imports {
+            self.free(imported.image, imported.memory);
+        }
+    }
+
+    /// Frees `image` and `memory` now if no copy may still use them, and
+    /// otherwise once the stalled copy has finished.
+    fn free(&mut self, image: vk::Image, memory: vk::DeviceMemory) {
+        if self.settle() {
+            // SAFETY: no submitted work is pending, so nothing uses them.
+            unsafe { destroy(&self.device, image, memory) };
+        } else {
+            self.retired.push((image, memory));
+        }
+    }
+
+    /// Whether no copy is pending. A stalled copy whose fence has since
+    /// signalled has finished: what was kept for it is freed and the fence
+    /// reset, so copies go on. Never blocks.
+    pub fn settle(&mut self) -> bool {
+        if !self.stalled {
+            return true;
+        }
+        // SAFETY: querying and resetting a fence nothing waits on; the
+        // retired objects are no longer used once it has signalled.
+        unsafe {
+            if self.device.get_fence_status(self.fence) != Ok(true)
+                || self.device.reset_fences(&[self.fence]).is_err()
+            {
+                return false;
+            }
+            for (image, memory) in self.retired.drain(..) {
+                destroy(&self.device, image, memory);
             }
         }
+        self.stalled = false;
+        true
     }
 
     unsafe fn import(&self, source: &Source<'_>) -> Result<Imported, String> {
@@ -477,11 +524,6 @@ impl Blitter {
         }
     }
 
-    /// Whether a copy never finished, so no more can be made.
-    pub fn stalled(&self) -> bool {
-        self.stalled
-    }
-
     /// Copies `regions` of a CEF frame into `target`, then `overlay` over it,
     /// and waits for the copy, so CEF may reuse its buffer when the paint
     /// callback returns.
@@ -492,10 +534,10 @@ impl Blitter {
         regions: &[Rect],
         overlay: Option<Overlay<'_>>,
     ) -> Result<(), String> {
-        if self.stalled {
+        if !self.settle() {
             return Err("the GPU stopped copying frames".into());
         }
-        let (device, inode) = identity(source.fd.as_raw_fd());
+        let (device, inode) = identity(source.fd.as_raw_fd())?;
         let key = (device, inode, source.modifier, source.width, source.height);
         if !self.imports.contains_key(&key) {
             if self.imports.len() >= MAX_IMPORTS {
@@ -529,7 +571,18 @@ impl Blitter {
                     &[vk::SubmitInfo::default().command_buffers(&commands)],
                     self.fence,
                 )
-                .map_err(|error| format!("submit a frame copy: {error}"))?;
+                .map_err(|error| {
+                    // A submission that failed for want of memory never ran;
+                    // after any other failure it may still use what it named.
+                    if !matches!(
+                        error,
+                        vk::Result::ERROR_OUT_OF_HOST_MEMORY
+                            | vk::Result::ERROR_OUT_OF_DEVICE_MEMORY
+                    ) {
+                        self.stalled = true;
+                    }
+                    format!("submit a frame copy: {error}")
+                })?;
             if let Err(error) = self
                 .device
                 .wait_for_fences(&[self.fence], true, 1_000_000_000)
@@ -537,9 +590,11 @@ impl Blitter {
                 self.stalled = true;
                 return Err(format!("wait for a frame copy: {error}"));
             }
-            self.device
-                .reset_fences(&[self.fence])
-                .map_err(|error| error.to_string())?;
+            if let Err(error) = self.device.reset_fences(&[self.fence]) {
+                // The next call resets it again before any copy.
+                self.stalled = true;
+                return Err(format!("reset a frame copy's fence: {error}"));
+            }
         }
         target.written = true;
         Ok(())
@@ -575,12 +630,70 @@ fn modifiers(
     }
 }
 
-fn identity(fd: RawFd) -> (u64, u64) {
+/// The device and inode of a CEF frame's DMA-BUF, which name it in the
+/// import cache. One that can't be stated has no name to cache it by.
+fn identity(fd: RawFd) -> Result<(u64, u64), String> {
     // SAFETY: fstat writes into a zeroed struct.
     unsafe {
         let mut status: libc::stat = std::mem::zeroed();
-        libc::fstat(fd, &mut status);
-        (status.st_dev, status.st_ino)
+        if libc::fstat(fd, &mut status) != 0 {
+            return Err(format!(
+                "identify a frame's buffer: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok((status.st_dev, status.st_ino))
+    }
+}
+
+/// Creates the command pool, its one command buffer and the copy fence,
+/// destroying what it made if a later step fails.
+unsafe fn commands(
+    device: &ash::Device,
+    family: u32,
+) -> Result<(vk::CommandPool, vk::CommandBuffer, vk::Fence), String> {
+    // SAFETY: the pool is destroyed on failure, with the buffer it holds.
+    unsafe {
+        let pool = device
+            .create_command_pool(
+                &vk::CommandPoolCreateInfo::default()
+                    .queue_family_index(family)
+                    .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
+                None,
+            )
+            .map_err(|error| format!("create a command pool: {error}"))?;
+        let made = device
+            .allocate_command_buffers(
+                &vk::CommandBufferAllocateInfo::default()
+                    .command_pool(pool)
+                    .command_buffer_count(1),
+            )
+            .map_err(|error| format!("allocate a command buffer: {error}"))
+            .and_then(|buffers| {
+                let fence = device
+                    .create_fence(&vk::FenceCreateInfo::default(), None)
+                    .map_err(|error| format!("create a fence: {error}"))?;
+                Ok((buffers[0], fence))
+            });
+        match made {
+            Ok((command, fence)) => Ok((pool, command, fence)),
+            Err(message) => {
+                device.destroy_command_pool(pool, None);
+                Err(message)
+            }
+        }
+    }
+}
+
+/// Destroys an image and frees its memory.
+///
+/// # Safety
+/// No pending work may use either.
+unsafe fn destroy(device: &ash::Device, image: vk::Image, memory: vk::DeviceMemory) {
+    // SAFETY: the caller's.
+    unsafe {
+        device.destroy_image(image, None);
+        device.free_memory(memory, None);
     }
 }
 
@@ -826,10 +939,33 @@ unsafe fn record(
     }
 }
 
+/// How long dropping the blitter waits for a stalled copy.
+const DROP_WAIT_NS: u64 = 1_000_000_000;
+
 impl Drop for Blitter {
     fn drop(&mut self) {
+        // SAFETY: waiting on the fence a stalled copy signals.
+        if self.stalled
+            && unsafe {
+                self.device
+                    .wait_for_fences(&[self.fence], true, DROP_WAIT_NS)
+                    .is_err()
+            }
+        {
+            // The GPU may still be running the copy: leak the device and
+            // everything on it, and the loader they need, rather than free
+            // them under it.
+            eprintln!("cagents-browser: a frame copy never finished; leaving its device open");
+            std::mem::forget(self._entry.clone());
+            return;
+        }
+        self.stalled = false;
         self.forget_imports();
-        // SAFETY: nothing is in flight: every copy waited for its fence.
+        for (image, memory) in std::mem::take(&mut self.retired) {
+            // SAFETY: the fence has signalled, so nothing uses them.
+            unsafe { destroy(&self.device, image, memory) };
+        }
+        // SAFETY: nothing is in flight: the last copy's fence has signalled.
         unsafe {
             self.device.destroy_fence(self.fence, None);
             self.device.destroy_command_pool(self.pool, None);
