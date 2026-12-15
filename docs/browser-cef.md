@@ -33,6 +33,20 @@ Chromium's subprocesses.
   frame, it copies the changed regions on the compositor's GPU with Vulkan
   into a pool of three DMA-BUFs it shares with the UI, then tells the UI
   which buffer to show.
+- Where that GPU path is unavailable, Chromium draws each frame in
+  software instead, and the host copies the changed regions into a pool of
+  three buffers in shared memory, sealed memfds the UI's compositor maps
+  through `wl_shm`. The host chooses this for every pane when the desktop
+  imports no DMA-BUFs, no Vulkan device matches the compositor's, or that
+  device writes no layout the compositor imports. A pane opened on the GPU
+  path is reopened at its address with software frames, as every pane
+  opened after it is, when the desktop refuses its buffers, the host can't
+  copy its frames, or no frame arrives from Chromium's GPU process within
+  three seconds of its page loading, before any pane has had one. That
+  last happens in a nested session on Wayland, where Chromium can't
+  allocate the buffers it shares (issue #7844). Setting
+  `CAGENTS_BROWSER_FRAMES=software` forces software frames, for tests and
+  native evidence of that path.
 - In the UI, one client thread serves every CEF pane. It imports the
   buffers through `zwp_linux_dmabuf_v1` on a Wayland queue of its own and
   attaches them to the pane's child surface, which is placed and clipped as
@@ -53,8 +67,8 @@ Chromium's subprocesses.
   and why when the host can tell: it couldn't start, its CEF runtime is
   missing, or it speaks another version's protocol. The next pane to open
   starts a new host.
-- A pane whose frames can't be shown, because the desktop refuses the
-  buffers or the GPU can't copy them, stops with that reason rather than
+- A pane whose software frames can't be shown, because the host can't
+  allocate or fill their buffers, stops with that reason rather than
   staying blank.
 - The host turns each key into what Chromium expects on Linux: the DOM key
   and code, the Windows key code pages still read, and the text it types.

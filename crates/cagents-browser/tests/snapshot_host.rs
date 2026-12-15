@@ -70,10 +70,7 @@ impl Host {
             .send(
                 &Request::Hello {
                     protocol: wire::PROTOCOL_VERSION,
-                    display: wire::Display {
-                        main_device: 0,
-                        formats: Vec::new(),
-                    },
+                    display: None,
                 },
                 &[],
             )

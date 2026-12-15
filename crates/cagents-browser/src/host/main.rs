@@ -12,6 +12,7 @@ mod devtools;
 mod host;
 mod profiles;
 mod render;
+mod shm;
 mod snapshot;
 mod vk;
 

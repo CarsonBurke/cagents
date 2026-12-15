@@ -230,6 +230,30 @@ pub fn sealed_bytes(name: &str, bytes: &[u8]) -> io::Result<OwnedFd> {
     Ok(fd)
 }
 
+/// A memfd of `len` zeroed bytes for a frame buffer in shared memory,
+/// sealed against resizing, so the compositor that maps it can rely on its
+/// length while the host keeps writing frames into it.
+pub fn frame_memory(len: u64) -> io::Result<OwnedFd> {
+    use rustix::fs::{MemfdFlags, SealFlags};
+    let fd = rustix::fs::memfd_create(
+        "cagents-browser-frame",
+        MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING,
+    )?;
+    rustix::fs::ftruncate(&fd, len)?;
+    rustix::fs::fcntl_add_seals(&fd, SealFlags::SHRINK | SealFlags::GROW | SealFlags::SEAL)?;
+    Ok(fd)
+}
+
+/// Whether `fd` is memory of at least `len` bytes that can't shrink, as
+/// [`frame_memory`] makes: a compositor that maps it faults past its end,
+/// and ends the connection of whoever shared it.
+pub fn holds_frame(fd: &OwnedFd, len: u64) -> io::Result<bool> {
+    let seals = rustix::fs::fcntl_get_seals(fd)?;
+    let size = rustix::fs::fstat(fd)?.st_size;
+    Ok(seals.contains(rustix::fs::SealFlags::SHRINK)
+        && u64::try_from(size).is_ok_and(|size| size >= len))
+}
+
 /// The text of an attached memfd, refused when it is longer than `max`
 /// bytes or isn't UTF-8.
 pub fn attached_text(fd: &OwnedFd, max: usize) -> io::Result<String> {
@@ -367,6 +391,22 @@ mod tests {
         drop(ui);
         assert!(host.recv::<Event>().unwrap().is_some());
         assert!(host.recv::<Event>().unwrap().is_none());
+    }
+
+    #[test]
+    fn frame_memory_keeps_its_length_and_only_that_is_accepted() {
+        let fd = frame_memory(4096).unwrap();
+        assert!(holds_frame(&fd, 4096).unwrap());
+        assert!(!holds_frame(&fd, 4097).unwrap(), "longer than it is");
+        assert!(rustix::fs::ftruncate(&fd, 16).is_err(), "it can't shrink");
+        assert!(
+            rustix::io::pwrite(&fd, b"x", 0).is_ok(),
+            "frames are written into it"
+        );
+        // Memory that could shrink under the compositor is refused.
+        let loose = tempfile();
+        loose.set_len(4096).unwrap();
+        assert!(!holds_frame(&OwnedFd::from(loose), 4096).unwrap());
     }
 
     #[test]

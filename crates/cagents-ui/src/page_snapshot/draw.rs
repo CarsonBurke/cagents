@@ -333,10 +333,7 @@ impl Host {
         };
         let hello = Request::Hello {
             protocol: wire::PROTOCOL_VERSION,
-            display: wire::Display {
-                main_device: 0,
-                formats: Vec::new(),
-            },
+            display: None,
         };
         let greeted = host
             .channel

@@ -90,6 +90,8 @@ struct HostTask {
     release: Option<(PaneId, u64)>,
     /// Lets an agent profile's context go, at the release's generation.
     forget: Option<(agent::Profile, u64)>,
+    /// Checks that a pane's GPU frames arrived.
+    frames: Option<PaneId>,
 }
 
 wrap_task! {
@@ -105,6 +107,8 @@ wrap_task! {
                 host::release_held(pane, Some(generation));
             } else if let Some((profile, generation)) = &self.task.forget {
                 host::forget_profile(profile, *generation);
+            } else if let Some(pane) = self.task.frames {
+                host::check_frames(pane);
             } else {
                 host::handle(self.task.request.clone());
             }
@@ -119,6 +123,7 @@ pub fn task(request: Option<Request>) -> Task {
         quit: false,
         release: None,
         forget: None,
+        frames: None,
     })
 }
 
@@ -129,6 +134,7 @@ pub fn release_task(pane: PaneId, generation: u64) -> Task {
         quit: false,
         release: Some((pane, generation)),
         forget: None,
+        frames: None,
     })
 }
 
@@ -140,6 +146,18 @@ pub fn forget_task(profile: agent::Profile, generation: u64) -> Task {
         quit: false,
         release: None,
         forget: Some((profile, generation)),
+        frames: None,
+    })
+}
+
+/// Checks that pane `pane`'s GPU frames arrived: see [`host::check_frames`].
+pub fn frames_task(pane: PaneId) -> Task {
+    TaskBuilder::new(HostTask {
+        request: None,
+        quit: false,
+        release: None,
+        forget: None,
+        frames: Some(pane),
     })
 }
 
@@ -150,6 +168,7 @@ pub fn quit_task() -> Task {
         quit: true,
         release: None,
         forget: None,
+        frames: None,
     })
 }
 
@@ -204,14 +223,28 @@ wrap_render_handler! {
         fn on_paint(
             &self,
             _browser: Option<&mut Browser>,
-            _type_: PaintElementType,
-            _dirty_rects: Option<&[Rect]>,
-            _buffer: *const u8,
-            _width: ::std::os::raw::c_int,
-            _height: ::std::os::raw::c_int,
+            type_: PaintElementType,
+            dirty_rects: Option<&[Rect]>,
+            buffer: *const u8,
+            width: ::std::os::raw::c_int,
+            height: ::std::os::raw::c_int,
         ) {
-            // Software frames mean the GPU path is off; phase 4 of #5557 adds a
-            // fallback for them. Until then the pane shows nothing.
+            let (Ok(width), Ok(height)) = (u32::try_from(width), u32::try_from(height)) else {
+                return;
+            };
+            let len = (width as usize).saturating_mul(height as usize).saturating_mul(4);
+            if buffer.is_null() || len == 0 {
+                return;
+            }
+            // SAFETY: CEF passes a BGRA frame of `width` by `height` pixels,
+            // rows packed, valid for the length of the callback.
+            let bytes = unsafe { std::slice::from_raw_parts(buffer, len) };
+            let frame = cagents_browser::frames::Pixels {
+                bytes,
+                stride: width as usize * 4,
+                size: wire::Size::new(width, height),
+            };
+            host::painted_in_memory(self.pane.0, type_ == PaintElementType::POPUP, dirty_rects.unwrap_or(&[]), &frame);
         }
 
         fn on_accelerated_paint(
@@ -389,6 +422,9 @@ wrap_load_handler! {
         ) {
             let pane = self.pane.0;
             host::send(Event::Loading { pane, loading: is_loading == 1 }, Vec::new());
+            if is_loading == 0 {
+                host::loaded(pane);
+            }
             if let Some(browser) = browser.and_then(|browser| browser.host()) {
                 send_history(pane, &browser);
             }
