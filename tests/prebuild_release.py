@@ -531,7 +531,7 @@ class Prebuild(unittest.TestCase):
         build_marker = checkout / self.cache / ".cagents-release-cache"
         smoke_marker = prebuild.SMOKE_CACHE / ".cagents-release-smoke-cache"
         for marker, prefix in ((build_marker, "cagents-local-release-v1"),
-                               (smoke_marker, "cagents-release-smoke-v5")):
+                               (smoke_marker, "cagents-release-smoke-v6")):
             marker.parent.mkdir(mode=0o700)
             (marker.parent / ".lock").touch(mode=0o600)
             pending = marker.with_name(f"{marker.name}.pending")

@@ -30,6 +30,12 @@ the matched Cagents binaries. Both cagents packages ship the dictation helper
 sherpa-onnx libraries that `scripts/sherpa-onnx-libs` verifies. The builder and
 the publisher require the helper and its notices for sources that include it.
 
+The full archive, Debian package and AppImage also ship the CEF browser host
+with the Chromium runtime it loads; see
+[CEF browser panes](browser-cef.md#packaging). The builder keeps the pinned
+CEF distribution in the cache's `cef/` directory, so only the first build
+downloads it.
+
 The full package and standalone archive share one Ceditor build. Release
 qualification builds Ceditor with the browserless UI's Tokio features so Cargo
 can reuse their common libraries. The standalone archive uses private copies
@@ -53,7 +59,7 @@ Before compiling, the builder validates the runtime cache or provisions it with
 network access using `scripts/prepare-release-smoke-rootfs`. Every artifact
 execution uses a separate networkless namespace with private user state. The
 runtime cache defaults to
-`$XDG_CACHE_HOME/cagents-release-smoke/ubuntu-24.04-amd64-v5` (or under `~/.cache`),
+`$XDG_CACHE_HOME/cagents-release-smoke/ubuntu-24.04-amd64-v6` (or under `~/.cache`),
 and `CAGENTS_RELEASE_SMOKE_CACHE` overrides it. Each cache keeps one pinned base
 archive and one provisioned runtime image. The next preparation reclaims scratch
 directories left by interrupted preparations while it holds the cache lock.
@@ -963,6 +969,6 @@ Debian variants depend on `tzdata`; portable Linux installations also need that
 package (or the distribution's equivalent zoneinfo database). The build and
 offline runtime images install it explicitly, including UTC and named regional
 zones, so minimal images exercise the same schedule contract as desktops. The
-runtime smoke cache uses provisioning version 4, which adds ALSA for the
-dictation helper; choose a new cache directory (`CAGENTS_RELEASE_SMOKE_CACHE`)
-when upgrading a previously prepared image.
+runtime smoke cache uses provisioning version 6, which adds the libraries the
+CEF browser host loads; its default directory changes with the version, and a
+`CAGENTS_RELEASE_SMOKE_CACHE` prepared for an older version must be replaced.

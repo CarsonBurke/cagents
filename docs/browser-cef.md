@@ -237,6 +237,33 @@ built against. The build host and this computer use the same path, so the
 development runner prepares the distribution here too before it starts the
 host.
 
-Packaging the runtime, the macOS bundle, touch, the per-pane DevTools
-bridge for agents and removing Servo follow in later
-phases of #5557.
+## Packaging
+
+The full Linux archive, Debian package and AppImage ship the host in
+`bin/browser/` (`/usr/libexec/cagents/browser/` in the package), beside the
+runtime `scripts/cef-dist` prepared: libcef, Chromium's data and resource
+files, the Vulkan loader, SwiftShader and `locales/`. They leave out the
+SUID `chrome-sandbox`, the headers and the marker; CEF's `CREDITS.html`
+ships as `share/doc/cagents/CEF-CREDITS.html`. The browserless package has
+no host.
+
+`scripts/package-linux.sh` builds the host in its own Cargo invocation with
+`CAGENTS_CEF_RUNPATH=origin`, so its RUNPATH is exactly `$ORIGIN` and it
+names no directory of the build machine. Before packaging the runtime it runs
+`scripts/cef-dist verify`, which checks every file against the SHA-256 the
+preparation recorded, and it checks that every ELF in the tree stays within
+the glibc 2.35 baseline. The package's Depends come from the libraries those
+ELFs name as NEEDED and do not find beside them, mapped through
+`packaging/cef-runtime-depends`; the packager fails on a library the table
+leaves out and on an entry nothing needs. The release builder runs the
+shipped host, cross-checks the Depends with `dpkg-shlibdeps`, and the offline
+Ubuntu 24.04 smoke installs the package and runs the host there.
+
+The release builder keeps the prepared distribution in its cache's `cef/`
+directory, and the release workflow caches it by `scripts/cef-dist`'s hash. A
+sharded release builds the host in the `browserless-ui` shard, beside the
+editor; the assembling job prepares the same pinned distribution and verifies
+it before packaging.
+
+The macOS bundle, touch, the per-pane DevTools bridge for agents and removing
+Servo follow in later phases of #5557.

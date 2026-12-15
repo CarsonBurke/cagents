@@ -12,6 +12,10 @@ PROFILE=${CAGENTS_CARGO_PROFILE:-release}
 ARCHIVE_ONLY=0
 EDITOR_DESKTOP_ID=io.github.cagents.ceditor
 BINARIES='cagents cagents-ui cagentsd cagents-dictate'
+# The full variant's CEF browser host and the Chromium runtime it loads live
+# in bin/browser/, beside the shipped CEF distribution (scripts/cef-dist).
+# This table maps each library they need from the system to its package.
+BROWSER_DEPENDS=$ROOT_DIR/packaging/cef-runtime-depends
 STAGE=
 PACKAGE_STAGE=
 REUSE_DICTATE=
@@ -77,7 +81,7 @@ if [ -n "$ONLY_PRODUCTS" ]; then
     for item in $ONLY_PRODUCTS; do
         case $item in
             cagents|cagentsd|cagents-ui|cagents-dictate) ;;
-            ceditor) [ "$VARIANT" = full ] || fail '--only ceditor requires --variant full' ;;
+            ceditor|cagents-browser) [ "$VARIANT" = full ] || fail "--only $item requires --variant full" ;;
             *) set +f; IFS=$old_ifs; fail "unknown --only product: $item" ;;
         esac
     done
@@ -150,7 +154,7 @@ case $VARIANT in
     *) fail "unknown package variant: $VARIANT" ;;
 esac
 
-for command in awk cargo date gzip install mktemp mv readelf sed sha256sum sort strip tar touch wc; do
+for command in awk cargo date gzip install mktemp mv od readelf sed sha256sum sort strip tar touch tr wc; do
     command -v "$command" >/dev/null 2>&1 || fail "required command not found: $command"
 done
 [ "$ARCHIVE_ONLY" = 1 ] || command -v dpkg-deb >/dev/null 2>&1 || fail 'required command not found: dpkg-deb'
@@ -162,6 +166,7 @@ fi
 
 BUILD_SECONDS=skipped
 EDITOR_BUILD_SECONDS=0
+BROWSER_BUILD_SECONDS=0
 if [ -n "$PACKAGE_STAGE" ]; then
     CLI_BINARY=$PACKAGE_STAGE/cagents
     HOST_BINARY=$PACKAGE_STAGE/cagentsd
@@ -169,9 +174,14 @@ if [ -n "$PACKAGE_STAGE" ]; then
     DICTATE_BINARY=$PACKAGE_STAGE/cagents-dictate
     if [ "$VARIANT" = full ]; then
         EDITOR_BINARY=$PACKAGE_STAGE/ceditor
+        BROWSER_BINARY=$PACKAGE_STAGE/cagents-browser
         EDITOR_BUILD_SECONDS=$(cat "$PACKAGE_STAGE/editor-build-seconds")
+        BROWSER_BUILD_SECONDS=$(cat "$PACKAGE_STAGE/browser-build-seconds")
         case $EDITOR_BUILD_SECONDS in
             ''|*[!0-9]*) fail 'invalid staged editor build time' ;;
+        esac
+        case $BROWSER_BUILD_SECONDS in
+            ''|*[!0-9]*) fail 'invalid staged browser host build time' ;;
         esac
     fi
     BUILD_SECONDS=$(cat "$PACKAGE_STAGE/build-seconds")
@@ -299,6 +309,18 @@ elif [ "${CAGENTS_SKIP_BUILD:-0}" != 1 ]; then
         EDITOR_BINARY=$(build_target ceditor --package ceditor "$@" --bin ceditor)
         EDITOR_BUILD_SECONDS=$(($(date +%s) - EDITOR_BUILD_STARTED))
     fi
+    if [ "$VARIANT" = full ] && want_product cagents-browser; then
+        # Its own invocation: the host alone resolves CEF. Its RUNPATH is
+        # exactly $ORIGIN, naming no directory of this machine, and the
+        # vendored cef-dll-sys prepares the pinned distribution it links.
+        BROWSER_BUILD_STARTED=$(date +%s)
+        CAGENTS_CEF_RUNPATH=origin
+        export CAGENTS_CEF_RUNPATH
+        BROWSER_BINARY=$(build_target cagents-browser --no-default-features -p cagents-browser \
+            --features engine --bin cagents-browser)
+        unset CAGENTS_CEF_RUNPATH
+        BROWSER_BUILD_SECONDS=$(($(date +%s) - BROWSER_BUILD_STARTED))
+    fi
     BUILD_FINISHED=$(date +%s)
     BUILD_SECONDS=$((BUILD_FINISHED - BUILD_STARTED))
 else
@@ -308,8 +330,10 @@ else
     UI_BINARY=$TARGET_DIR/$PROFILE/cagents-ui
     DICTATE_BINARY=$TARGET_DIR/$PROFILE/cagents-dictate
     EDITOR_BINARY=$TARGET_DIR/$PROFILE/ceditor
+    BROWSER_BINARY=$TARGET_DIR/$PROFILE/cagents-browser
     if [ "$VARIANT" = full ]; then
         EDITOR_BUILD_SECONDS=skipped
+        BROWSER_BUILD_SECONDS=skipped
     fi
 fi
 
@@ -335,7 +359,8 @@ if [ "$ARCHIVE_ONLY" = 0 ] && [ -z "$PACKAGE_STAGE" ] && { [ -z "$ONLY_PRODUCTS"
         RESOLVED_PACKAGE_IDS=$(
             cargo tree --manifest-path "$ROOT_DIR/Cargo.toml" --locked \
                 -p cagents-cli -p cagents-host -p cagents-ui -p cagents-dictate -p ceditor \
-                --features cagents-ui/integrated-browser,cagents-dictate/engine \
+                -p cagents-browser \
+                --features cagents-ui/integrated-browser,cagents-dictate/engine,cagents-browser/engine \
                 --edges normal --prefix none |
                 sed -e 's/ (\*)$//' -e '/^$/d' |
                 LC_ALL=C sort -u |
@@ -352,6 +377,9 @@ if want_product cagents-dictate; then [ -x "$DICTATE_BINARY" ] || fail "missing 
 if [ "$VARIANT" = full ] && want_product ceditor; then
     [ -x "$EDITOR_BINARY" ] || fail "missing release binary: $EDITOR_BINARY"
 fi
+if [ "$VARIANT" = full ] && want_product cagents-browser; then
+    [ -x "$BROWSER_BINARY" ] || fail "missing release binary: $BROWSER_BINARY"
+fi
 if [ -n "$STAGE" ]; then
     mkdir -- "$STAGE"
     # Cargo may overwrite a reported executable the next time its name
@@ -363,6 +391,10 @@ if [ -n "$STAGE" ]; then
     if [ "$VARIANT" = full ] && want_product ceditor; then
         cp --reflink=auto -- "$EDITOR_BINARY" "$STAGE/ceditor"
         printf '%s\n' "$EDITOR_BUILD_SECONDS" > "$STAGE/editor-build-seconds"
+    fi
+    if [ "$VARIANT" = full ] && want_product cagents-browser; then
+        cp --reflink=auto -- "$BROWSER_BINARY" "$STAGE/cagents-browser"
+        printf '%s\n' "$BROWSER_BUILD_SECONDS" > "$STAGE/browser-build-seconds"
     fi
     printf '%s\n' "$BUILD_SECONDS" > "$STAGE/build-seconds"
     if [ -z "$ONLY_PRODUCTS" ] || want_product cagents-ui; then
@@ -387,6 +419,17 @@ if [ "${CAGENTS_SKIP_BUILD:-0}" = 1 ] || [ -n "$PACKAGE_STAGE" ]; then
     require_prebuilt_version cagents-dictate "$DICTATE_BINARY"
     if [ "$VARIANT" = full ]; then
         require_prebuilt_version ceditor "$EDITOR_BINARY"
+    fi
+fi
+# The CEF runtime the full package ships beside the browser host, exactly as
+# scripts/cef-dist prepared and recorded it.
+if [ "$VARIANT" = full ]; then
+    CEF_RUNTIME=$("$SCRIPT_DIR/cef-dist" verify) \
+        || fail 'the CEF distribution is not as scripts/cef-dist prepared it'
+    if [ "${CAGENTS_SKIP_BUILD:-0}" = 1 ] || [ -n "$PACKAGE_STAGE" ]; then
+        # Its RUNPATH is $ORIGIN; until it is packaged beside its runtime,
+        # the loader finds libcef there only through the search path.
+        (export LD_LIBRARY_PATH="$CEF_RUNTIME"; require_prebuilt_version cagents-browser "$BROWSER_BINARY")
     fi
 fi
 
@@ -434,6 +477,62 @@ fi
 # alone must retain the normal release stripping behavior.
 if [ "${CAGENTS_SKIP_STRIP:-0}" != 1 ]; then
     (cd "$BIN_DIR" && strip --strip-unneeded $BINARIES)
+fi
+
+# The browser host and, beside it, the CEF runtime exactly as scripts/cef-dist
+# prepared and recorded it: one flat directory of plain names and its
+# locales/, the layout install.sh accepts. Not the SUID chrome-sandbox, the
+# headers, or the marker; CEF's credits go with the other notices.
+BROWSER_ELFS=
+BROWSER_RUNTIME_BYTES=0
+if [ "$VARIANT" = full ]; then
+    BROWSER_DIR=$BIN_DIR/browser
+    install -d -m 0755 "$BROWSER_DIR" "$BROWSER_DIR/locales"
+    install -m 0755 "$BROWSER_BINARY" "$BROWSER_DIR/cagents-browser"
+    if [ "${CAGENTS_SKIP_STRIP:-0}" != 1 ]; then
+        strip --strip-unneeded "$BROWSER_DIR/cagents-browser"
+    fi
+    install -m 0644 "$CEF_RUNTIME/CREDITS.html" "$SHARE_DIR/doc/cagents/CEF-CREDITS.html"
+    stage_browser_file() {
+        case $2 in
+            [!A-Za-z0-9]*|*[!A-Za-z0-9._-]*) fail "unsupported CEF runtime file name: $1/$2" ;;
+        esac
+        [ -f "$CEF_RUNTIME/$1/$2" ] && [ ! -L "$CEF_RUNTIME/$1/$2" ] \
+            || fail "the CEF runtime has $1/$2, which is not a regular file"
+        [ ! -e "$BROWSER_DIR/$1/$2" ] || fail "the CEF runtime would replace $1/$2"
+        install -m 0644 "$CEF_RUNTIME/$1/$2" "$BROWSER_DIR/$1/$2"
+    }
+    for entry in "$CEF_RUNTIME"/* "$CEF_RUNTIME"/.[!.]* "$CEF_RUNTIME"/..?*; do
+        [ -e "$entry" ] || [ -L "$entry" ] || continue
+        name=${entry##*/}
+        case $name in
+            archive.json|chrome-sandbox|CREDITS.html|include) continue ;;
+        esac
+        if [ "$name" = locales ] && [ -d "$entry" ] && [ ! -L "$entry" ]; then
+            for locale in "$entry"/* "$entry"/.[!.]* "$entry"/..?*; do
+                [ -e "$locale" ] || [ -L "$locale" ] || continue
+                stage_browser_file locales "${locale##*/}"
+            done
+        else
+            stage_browser_file . "$name"
+        fi
+    done
+    for required in libcef.so icudtl.dat v8_context_snapshot.bin resources.pak \
+        chrome_100_percent.pak chrome_200_percent.pak locales/en-US.pak; do
+        [ -f "$BROWSER_DIR/$required" ] || fail "the CEF runtime has no $required"
+    done
+    # Every ELF the host loads from here, the host first.
+    BROWSER_ELFS=browser/cagents-browser
+    for file in "$BROWSER_DIR"/*; do
+        [ -f "$file" ] && [ "${file##*/}" != cagents-browser ] || continue
+        if [ "$(od -An -tx1 -N4 "$file" | tr -d ' \t\n')" = 7f454c46 ]; then
+            BROWSER_ELFS="$BROWSER_ELFS browser/${file##*/}"
+        fi
+        BROWSER_RUNTIME_BYTES=$((BROWSER_RUNTIME_BYTES + $(wc -c < "$file")))
+    done
+    for file in "$BROWSER_DIR"/locales/*; do
+        BROWSER_RUNTIME_BYTES=$((BROWSER_RUNTIME_BYTES + $(wc -c < "$file")))
+    done
 fi
 
 # Inspect the exact bytes about to enter both package formats, including
@@ -503,9 +602,9 @@ fi
 # packager host version or unrelated exported version definitions.
 GLIBC_REQUIREMENTS=$WORK_DIR/glibc-requirements
 printf '%s\n' 2.35 > "$GLIBC_REQUIREMENTS"
-for binary in $BINARIES; do
-    VERSION_INFO=$WORK_DIR/$binary-version-info
-    VERSION_ERRORS=$WORK_DIR/$binary-version-errors
+for binary in $BINARIES $BROWSER_ELFS; do
+    VERSION_INFO=$WORK_DIR/$(printf '%s' "$binary" | tr / -)-version-info
+    VERSION_ERRORS=$VERSION_INFO-errors
     LC_ALL=C readelf --wide --version-info "$BIN_DIR/$binary" \
         > "$VERSION_INFO" 2> "$VERSION_ERRORS" \
         || fail "cannot inspect glibc requirements for $binary"
@@ -537,6 +636,78 @@ LC_ALL=C sort -Vu "$GLIBC_REQUIREMENTS" > "$WORK_DIR/glibc-sorted" \
 GLIBC_MINIMUM=$(sed -n '$p' "$WORK_DIR/glibc-sorted") \
     || fail 'cannot select required glibc version'
 [ -n "$GLIBC_MINIMUM" ] || fail 'no minimum glibc version was determined'
+
+# The browser tree loads from the system only what its ELFs name as NEEDED
+# and do not find beside them. Each such library maps to the Debian package
+# that ships it (Ubuntu 22.04's name; 24.04's renamed packages provide it).
+# An unmapped library fails rather than shipping an unmet dependency, and an
+# entry no ELF needs any more fails rather than requiring a stale package.
+BROWSER_PACKAGES=
+if [ -n "$BROWSER_ELFS" ]; then
+    BROWSER_NEEDED=$WORK_DIR/browser-needed
+    : > "$BROWSER_NEEDED"
+    for binary in $BROWSER_ELFS; do
+        DYNAMIC=$WORK_DIR/$(printf '%s' "$binary" | tr / -)-dynamic
+        LC_ALL=C readelf --wide --dynamic "$BIN_DIR/$binary" > "$DYNAMIC" 2> "$DYNAMIC-errors" \
+            || fail "cannot inspect the dynamic section of $binary"
+        [ ! -s "$DYNAMIC-errors" ] || fail "readelf reported an invalid dynamic section in $binary"
+        # The host must find libcef and its resources only beside itself; a
+        # library CEF ships may name its own directory and nothing else.
+        is_host=0
+        if [ "$binary" = browser/cagents-browser ]; then is_host=1; fi
+        LC_ALL=C awk -v host="$is_host" '
+            /^Dynamic section at offset / { sections++; next }
+            $2 == "(RPATH)" { bad = 1 }
+            $2 == "(RUNPATH)" {
+                if ($0 !~ /Library runpath: \[\$ORIGIN\]$/) bad = 1
+                runpath++
+            }
+            $2 == "(NEEDED)" {
+                if ($0 !~ /Shared library: \[[A-Za-z0-9][A-Za-z0-9._+-]*\]$/) { bad = 1; next }
+                soname = $0
+                sub(/.*Shared library: \[/, "", soname)
+                sub(/\]$/, "", soname)
+                print soname
+                needed++
+            }
+            END { if (bad || sections != 1 || !needed || runpath > 1 || (host && runpath != 1)) exit 1 }
+        ' "$DYNAMIC" >> "$BROWSER_NEEDED" || {
+            # A development build of the host finds libcef through the CEF
+            # distribution's path; a prebuilt one must be built for release.
+            [ "$binary" != browser/cagents-browser ] \
+                || fail "the browser host needs a RUNPATH of exactly \$ORIGIN, no RPATH and readable NEEDED libraries; build it with CAGENTS_CEF_RUNPATH=origin"
+            fail "$binary has an unexpected RUNPATH, an RPATH, or no readable NEEDED libraries"
+        }
+    done
+    ls -A "$BIN_DIR/browser" > "$WORK_DIR/browser-shipped" || fail 'cannot list the browser tree'
+    LC_ALL=C awk '
+        FILENAME == ARGV[1] { shipped[$0] = 1; next }
+        FILENAME == ARGV[2] { if (!($0 in shipped)) needed[$0] = 1; next }
+        /^[[:space:]]*(#|$)/ { next }
+        {
+            if (NF != 2 || $1 !~ /^[A-Za-z0-9][A-Za-z0-9._+-]*$/ ||
+                $2 !~ /^[a-z0-9][a-z0-9+.-]+$/ || ($1 in package)) {
+                print "malformed or repeated entry: " $0 > "/dev/stderr"; bad = 1; next
+            }
+            package[$1] = $2
+        }
+        END {
+            for (soname in needed) {
+                if (soname in package) wanted[package[soname]] = 1
+                else { print "no package for " soname > "/dev/stderr"; bad = 1 }
+            }
+            for (soname in package) if (!(soname in needed)) {
+                print "no browser ELF needs " soname > "/dev/stderr"; bad = 1
+            }
+            if (bad) exit 1
+            for (name in wanted) print name
+        }
+    ' "$WORK_DIR/browser-shipped" "$BROWSER_NEEDED" "$BROWSER_DEPENDS" > "$WORK_DIR/browser-packages" \
+        || fail "the browser libraries and $BROWSER_DEPENDS disagree; map each library its ELFs need"
+    BROWSER_PACKAGES=$(LC_ALL=C sort "$WORK_DIR/browser-packages") \
+        || fail 'cannot sort the browser packages'
+    [ -n "$BROWSER_PACKAGES" ] || fail 'the browser tree needs no system packages'
+fi
 
 sed \
     -e "s/^Name=cagents\$/Name=$PACKAGE_NAME/" \
@@ -602,6 +773,14 @@ for binary in $BINARIES; do
     install -m 0755 "$BIN_DIR/$binary" "$DEB_ROOT/usr/libexec/$PACKAGE_NAME/$binary"
 done
 install -m 0644 "$BIN_DIR/.cagents-ui-lease-v1" "$DEB_ROOT/usr/libexec/$PACKAGE_NAME/.cagents-ui-lease-v1"
+if [ -n "$BROWSER_ELFS" ]; then
+    # The same tree, beside the UI that starts the host.
+    cp -R -- "$BIN_DIR/browser" "$DEB_ROOT/usr/libexec/$PACKAGE_NAME/browser"
+    find "$DEB_ROOT/usr/libexec/$PACKAGE_NAME/browser" -type d -exec chmod 0755 {} +
+    find "$DEB_ROOT/usr/libexec/$PACKAGE_NAME/browser" -type f -exec chmod 0644 {} +
+    chmod 0755 "$DEB_ROOT/usr/libexec/$PACKAGE_NAME/browser/cagents-browser"
+    install -m 0644 "$SHARE_DIR/doc/cagents/CEF-CREDITS.html" "$DEB_ROOT/usr/share/doc/$PACKAGE_NAME/CEF-CREDITS.html"
+fi
 DAEMON_DIGEST=$(sha256sum "$DEB_ROOT/usr/libexec/$PACKAGE_NAME/cagentsd")
 DAEMON_DIGEST=${DAEMON_DIGEST%% *}
 printf '%s %s\n' "$PROTOCOL_VERSION" "$DAEMON_DIGEST" > "$DEB_ROOT/usr/libexec/$PACKAGE_NAME/.cagents-daemon-protocol"
@@ -638,12 +817,19 @@ install -m 0644 "$SHARE_DIR/metainfo/$DESKTOP_ID.metainfo.xml" "$DEB_ROOT/usr/sh
 } > "$DEB_ROOT/usr/share/doc/$PACKAGE_NAME/copyright"
 chmod 0644 "$DEB_ROOT/usr/share/doc/$PACKAGE_NAME/copyright"
 
+DEPENDS="ca-certificates, tzdata, curl, git (>= 2.36), libsecret-tools, libc6 (>= $GLIBC_MINIMUM), libfontconfig1, libfreetype6, libgcc-s1, libstdc++6, libwayland-client0, libxkbcommon0, libasound2, zlib1g$EXTRA_DEPENDS"
+for package in $BROWSER_PACKAGES; do
+    case ", $DEPENDS," in
+        *", $package,"*|*", $package ("*) ;;
+        *) DEPENDS="$DEPENDS, $package" ;;
+    esac
+done
 cat > "$DEB_ROOT/DEBIAN/control" <<EOF
 Package: $PACKAGE_NAME
 Version: $VERSION
 Architecture: $DEB_ARCH
 Maintainer: cagents contributors <maintainers@cagents.dev>
-Depends: ca-certificates, tzdata, curl, git (>= 2.36), libsecret-tools, libc6 (>= $GLIBC_MINIMUM), libfontconfig1, libfreetype6, libgcc-s1, libstdc++6, libwayland-client0, libxkbcommon0, libasound2, zlib1g$EXTRA_DEPENDS
+Depends: $DEPENDS
 Recommends: gh
 Section: devel
 Priority: optional
@@ -666,7 +852,7 @@ SOURCE_DATE_EPOCH=$SOURCE_DATE_EPOCH dpkg-deb --root-owner-group --build "$DEB_R
 printf '%s archive and Debian package took %ss\n' "$VARIANT" "$(($(date +%s) - PACKAGE_STARTED))"
 
 INSTALLED_BYTES=0
-for binary in $BINARIES; do
+for binary in $BINARIES ${BROWSER_ELFS:+browser/cagents-browser}; do
     binary_bytes=$(wc -c < "$BIN_DIR/$binary")
     INSTALLED_BYTES=$((INSTALLED_BYTES + binary_bytes))
 done
@@ -678,7 +864,9 @@ target=$RELEASE_TARGET
 resolved_package_ids=$RESOLVED_PACKAGE_IDS
 build_seconds=$BUILD_SECONDS
 editor_build_seconds=$EDITOR_BUILD_SECONDS
+browser_build_seconds=$BROWSER_BUILD_SECONDS
 installed_binary_bytes=$INSTALLED_BYTES
+browser_runtime_bytes=$BROWSER_RUNTIME_BYTES
 portable_archive_bytes=$ARCHIVE_BYTES
 debian_package_bytes=$DEB_BYTES
 EOF
@@ -712,5 +900,5 @@ else
         "$DIST_DIR/$SIZE_NAME" \
         "$DIST_DIR/$CHECKSUM_NAME"
 fi
-printf 'Measurements (%s): %s resolved package IDs; build %s seconds; installed binaries %s bytes; archive %s bytes; deb %s bytes\n' \
-    "$VARIANT" "$RESOLVED_PACKAGE_IDS" "$BUILD_SECONDS" "$INSTALLED_BYTES" "$ARCHIVE_BYTES" "$DEB_BYTES"
+printf 'Measurements (%s): %s resolved package IDs; build %s seconds; installed binaries %s bytes; browser runtime %s bytes; archive %s bytes; deb %s bytes\n' \
+    "$VARIANT" "$RESOLVED_PACKAGE_IDS" "$BUILD_SECONDS" "$INSTALLED_BYTES" "$BROWSER_RUNTIME_BYTES" "$ARCHIVE_BYTES" "$DEB_BYTES"

@@ -96,6 +96,10 @@ for manifest in crates/cagents-host/Cargo.toml crates/cagents-cli/Cargo.toml; do
         manifests+=("$manifest")
     fi
 done
+# The CEF browser host carries the product version once releases ship it.
+if git -C "$ROOT_DIR" cat-file -e "$SOURCE_COMMIT:packaging/cef-runtime-depends" 2>/dev/null; then
+    manifests+=(crates/cagents-browser/Cargo.toml)
+fi
 for manifest in "${manifests[@]}"; do
     source_version=$(git -C "$ROOT_DIR" show "$SOURCE_COMMIT:$manifest" \
         | sed -n '/^\[package\]/,/^\[/{s/^version = "\([^"]*\)"/\1/p;}')
@@ -238,7 +242,7 @@ fi
 # This namespace maps the host caller to root, not a subordinate UID range.
 # Ubuntu fakeroot handles package ownership for otherwise unmapped system users.
 # A separate namespace below maps that same caller to their ordinary nonzero UID.
-if [[ ! -f $CACHE/rootfs/opt/.cagents-release-provisioned-v7 ]]; then
+if [[ ! -f $CACHE/rootfs/opt/.cagents-release-provisioned-v8 ]]; then
     run_release_phase bwrap --unshare-user --uid 0 --gid 0 --unshare-pid --unshare-ipc --unshare-uts \
         --die-with-parent --new-session --clearenv \
         --bind "$CACHE/rootfs" / --proc /proc --dev /dev --bind "$WORK/provision-tmp" /tmp --tmpfs /run \
@@ -249,10 +253,10 @@ if [[ ! -f $CACHE/rootfs/opt/.cagents-release-provisioned-v7 ]]; then
         --setenv LANG C.UTF-8 --chdir / -- /bin/bash /release-build --provision
 fi
 # Mount destinations must exist before making the base rootfs read-only.
-for mount_dir in source dist cargo target ghostty-vt; do
+for mount_dir in source dist cargo target ghostty-vt cef; do
     [[ ! -L $CACHE/rootfs/$mount_dir ]] || fail "unsafe rootfs mount point: $mount_dir"
 done
-mkdir -p "$CACHE/rootfs"/{source,dist,cargo,target,ghostty-vt}
+mkdir -p "$CACHE/rootfs"/{source,dist,cargo,target,ghostty-vt,cef}
 
 for directory in cargo target source source.git ghostty-vt; do
     [[ ! -L $CACHE/$directory ]] || fail "cache $directory must not be a symlink"
@@ -341,6 +345,32 @@ if [[ -n ${CAGENTS_RELEASE_SCCACHE_DIR:-} || -n ${CAGENTS_RELEASE_SCCACHE_BIN:-}
         --setenv SCCACHE_SERVER_UDS /tmp/sccache.sock
     )
 fi
+# The full package ships the CEF browser host and the runtime scripts/cef-dist
+# prepares from its pinned archive. The sandbox's /var/tmp is this run's
+# scratch, so keep the prepared distribution in the cache, as Cargo's is, or
+# in CAGENTS_RELEASE_CEF_CACHE_DIR, which outlives the release cache.
+cef_environment=()
+if git -C "$ROOT_DIR" cat-file -e "$SOURCE_COMMIT:scripts/cef-dist" 2>/dev/null; then
+    if [[ -n ${CAGENTS_RELEASE_CEF_CACHE_DIR:-} ]]; then
+        cef_arg=$CAGENTS_RELEASE_CEF_CACHE_DIR
+        while [[ $cef_arg == */ && $cef_arg != / ]]; do
+            cef_arg=${cef_arg%/}
+        done
+        [[ -n $cef_arg && ! -L $cef_arg ]] \
+            || fail "CAGENTS_RELEASE_CEF_CACHE_DIR must not be a symlink: $CAGENTS_RELEASE_CEF_CACHE_DIR"
+        mkdir -p -- "$cef_arg"
+        cef_cache=$(realpath -- "$cef_arg")
+        [[ -d $cef_cache && ! -L $cef_cache \
+            && $(stat -c %u "$cef_cache") == "$CALLER_UID" \
+            && $(stat -c %a "$cef_cache") == 700 ]] \
+            || fail "CAGENTS_RELEASE_CEF_CACHE_DIR must be owned by the caller with mode 0700: $cef_cache"
+    else
+        [[ ! -L $CACHE/cef ]] || fail 'cache cef must not be a symlink'
+        mkdir -p -- "$CACHE/cef"
+        cef_cache=$CACHE/cef
+    fi
+    cef_environment=(--bind "$cef_cache" /cef --setenv CEF_PATH /cef)
+fi
 timing_environment=()
 if [[ $TIMINGS == true ]]; then
     [[ ! -L $CACHE/rootfs/timings ]] || fail 'unsafe timing reports directory'
@@ -386,6 +416,7 @@ run_release_phase bwrap --unshare-user --uid "$CALLER_UID" --gid "$CALLER_GID" \
     --setenv CAGENTS_RELEASE_TARGET x86_64-unknown-linux-gnu \
     "${sherpa_environment[@]}" \
     "${sccache_environment[@]}" \
+    "${cef_environment[@]}" \
     "${timing_environment[@]}" \
     "${shards_environment[@]}" \
     --setenv SOURCE_COMMIT "$SOURCE_COMMIT" --setenv SOURCE_REF "$REF" \
@@ -407,6 +438,10 @@ if ! git -C "$ROOT_DIR" cat-file -e "$SOURCE_COMMIT:crates/ceditor/build.rs" 2>/
 fi
 if git -C "$ROOT_DIR" cat-file -e "$SOURCE_COMMIT:scripts/package-appimage" 2>/dev/null; then
     smoke_args+=(--appimage)
+fi
+# The CEF browser host ships with the table of the libraries it loads.
+if ! git -C "$ROOT_DIR" cat-file -e "$SOURCE_COMMIT:packaging/cef-runtime-depends" 2>/dev/null; then
+    smoke_args+=(--without-browser-host)
 fi
 run_release_phase "$ROOT_DIR/scripts/smoke-release-artifacts" "${smoke_args[@]}"
 printf '%s: artifact smoke completed in %ss\n' "$PROGRAM" "$((SECONDS - stage_started))"

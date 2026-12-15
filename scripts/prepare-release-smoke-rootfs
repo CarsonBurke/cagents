@@ -4,11 +4,11 @@ set -euo pipefail
 
 PROGRAM=prepare-release-smoke-rootfs
 RECOVER_CACHE_IDENTITY=0
-CACHE=${CAGENTS_RELEASE_SMOKE_CACHE:-"${XDG_CACHE_HOME:-$HOME/.cache}/cagents-release-smoke/ubuntu-24.04-amd64-v5"}
+CACHE=${CAGENTS_RELEASE_SMOKE_CACHE:-"${XDG_CACHE_HOME:-$HOME/.cache}/cagents-release-smoke/ubuntu-24.04-amd64-v6"}
 BASE_URL=https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release/ubuntu-base-24.04.3-base-amd64.tar.gz
 BASE_SHA256=6bc2cde3930ad088b3bb46fa45279e96d25bc3810f209850ecbe4722711874f9
-CACHE_ID="cagents-release-smoke-v5 ubuntu-24.04.3 amd64 $BASE_SHA256"
-PROVISION_MARKER=.cagents-release-smoke-provisioned-v5
+CACHE_ID="cagents-release-smoke-v6 ubuntu-24.04.3 amd64 $BASE_SHA256"
+PROVISION_MARKER=.cagents-release-smoke-provisioned-v6
 fail() { printf '%s: %s\n' "$PROGRAM" "$*" >&2; exit 1; }
 while (($#)); do
     case $1 in
@@ -22,7 +22,7 @@ while (($#)); do
                 'Downloads the pinned official base and installs runtime packages using network-enabled bubblewrap.' \
                 '--recover-cache-identity repairs an interrupted cache marker without provisioning the rootfs.' \
                 'Prints the prepared rootfs path. Artifact smoke uses it offline and never installs on the host.' \
-                'DIR defaults to CAGENTS_RELEASE_SMOKE_CACHE or ${XDG_CACHE_HOME:-$HOME/.cache}/cagents-release-smoke/ubuntu-24.04-amd64-v5.'
+                'DIR defaults to CAGENTS_RELEASE_SMOKE_CACHE or ${XDG_CACHE_HOME:-$HOME/.cache}/cagents-release-smoke/ubuntu-24.04-amd64-v6.'
             exit 0 ;;
         *) fail "unknown argument: $1" ;;
     esac
@@ -126,10 +126,15 @@ FAKEROOTDONTTRYCHOWN=1 /usr/bin/fakeroot-sysv -- /bin/sh -ec '
 '
 # Ubuntu 24.04 ships ALSA as libasound2t64, which provides the packages'
 # libasound2 dependency; libasound2 itself is only a virtual package there.
+# The same holds for the other t64 packages the CEF browser host's libraries
+# come from (packaging/cef-runtime-depends).
 apt-get -o Dir::Bin::dpkg=/usr/local/sbin/cagents-dpkg install --yes --no-install-recommends \
     ca-certificates tzdata curl git libsecret-tools libc6 libegl1 libfontconfig1 libfreetype6 libgcc-s1 libstdc++6 \
     libwayland-client0 libxkbcommon0 libasound2t64 zlib1g xdg-utils jq fakeroot libfakeroot \
-    dbus weston fonts-dejavu-core
+    dbus weston fonts-dejavu-core \
+    libatk1.0-0t64 libatk-bridge2.0-0t64 libatspi2.0-0t64 libcairo2 libcups2t64 libdbus-1-3 libexpat1 \
+    libgbm1 libglib2.0-0t64 libnspr4 libnss3 libpango-1.0-0 libudev1 libx11-6 libxcb1 \
+    libxcomposite1 libxdamage1 libxext6 libxfixes3 libxrandr2
 dpkg --compare-versions "$(dpkg-query -W -f='${Version}' git)" ge 2.36
 audit=$(dpkg --audit)
 [[ -z $audit ]] || { printf '%s\n' "$audit" >&2; exit 1; }

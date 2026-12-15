@@ -45,7 +45,15 @@ def archive(path: Path, root: str, files: dict[str, bytes], executables: set[str
             output.addfile(info)
 
 
-def cagents_archive(path: Path, product: str, version: str, desktop: str):
+# The full archive's browser tree, from a source with packaging/cef-runtime-depends.
+BROWSER_TREE = ("bin/browser/cagents-browser", "bin/browser/libcef.so", "bin/browser/libvulkan.so.1",
+                "bin/browser/icudtl.dat", "bin/browser/v8_context_snapshot.bin",
+                "bin/browser/resources.pak", "bin/browser/chrome_100_percent.pak",
+                "bin/browser/chrome_200_percent.pak", "bin/browser/locales/en-US.pak",
+                "share/doc/cagents/CEF-CREDITS.html")
+
+
+def cagents_archive(path: Path, product: str, version: str, desktop: str, browser: bool = False):
     files = {name: b"x" for name in (
         "bin/cagents", "bin/cagents-ui", "bin/cagentsd", "bin/.cagents-ui-lease-v1",
         f"share/applications/{desktop}.desktop", f"share/autostart/{desktop}.Daemon.desktop",
@@ -57,6 +65,9 @@ def cagents_archive(path: Path, product: str, version: str, desktop: str):
     if product == "cagents":
         files["bin/cagents-uninstall"] = b"x"
         executables.add("bin/cagents-uninstall")
+        if browser:
+            files.update(dict.fromkeys(BROWSER_TREE, b"x"))
+            executables.add("bin/browser/cagents-browser")
     else:
         links["bin/cagents-browserless"] = "cagents"
     archive(path, f"{product}-{version}", files, executables, links)
@@ -230,7 +241,9 @@ class PublisherSignatures(unittest.TestCase):
                      "check-update-sources", "protocol_contract_source.py"):
             shutil.copy2(ROOT / "scripts" / name, scripts / name)
         # Artifact smoke has its own suite; here it only must be reached.
-        (scripts / "smoke-release-artifacts").write_text("#!/bin/sh\nexit 0\n")
+        self.smoke_calls = self.directory / "smoke-calls"
+        (scripts / "smoke-release-artifacts").write_text(
+            f"#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{self.smoke_calls}'\n")
         (scripts / "smoke-release-artifacts").chmod(0o755)
         self.git("init", "-q")
         self.origin = self.directory / "origin.git"
@@ -251,7 +264,8 @@ class PublisherSignatures(unittest.TestCase):
                               capture_output=True, env=self.environment, timeout=HANG_GUARD).stdout
 
     def release(self, version: str, trusted: list[str], generation: int = 2, *,
-                protocol: int = 9, qualified: tuple[int, ...] = (), retired: tuple[int, ...] = ()):
+                protocol: int = 9, qualified: tuple[int, ...] = (), retired: tuple[int, ...] = (),
+                browser_host: bool = False):
         """Commits and tags a source of VERSION that trusts the TRUSTED keys,
         of trust GENERATION, which sources before generations do not name."""
         feed = self.checkout / "src/update/feed.rs"
@@ -274,6 +288,13 @@ class PublisherSignatures(unittest.TestCase):
             "pub(crate) const RETIRED_SOURCES: &[(u16, &str)] = &[\n"
             + retired_sources + "];\n"
         )
+        if browser_host:
+            table = self.checkout / "packaging/cef-runtime-depends"
+            table.parent.mkdir(parents=True, exist_ok=True)
+            table.write_text("libc.so.6 libc6\n")
+            manifest = self.checkout / "crates/cagents-browser/Cargo.toml"
+            manifest.parent.mkdir(parents=True, exist_ok=True)
+            manifest.write_text(f'[package]\nname = "cagents-browser"\nversion = "{version}"\n')
         keys = self.checkout / "src/update/release-keys.pub"
         keys.parent.mkdir(parents=True, exist_ok=True)
         keys.write_text("# trusted\n" + "".join(
@@ -284,12 +305,13 @@ class PublisherSignatures(unittest.TestCase):
         self.git("tag", "-a", f"v{version}", "-m", f"v{version}")
 
     def bundle(self, version: str, signers: list[str], variant: str = "", macos: bool = False,
-               android: bool = False, appimage: bool = False) -> Path:
+               android: bool = False, appimage: bool = False, browser: bool = False) -> Path:
         """A complete bundle of VERSION, its metadata signed by SIGNERS in
         order; another VARIANT is another build of it. MACOS, ANDROID and
         APPIMAGE add their platform assets."""
         dist = Path(tempfile.mkdtemp(prefix=f"dist-{version}-", dir=self.directory))
-        cagents_archive(dist / f"cagents-{version}-{TARGET}.tar.gz", "cagents", version, "dev.cagents.Cagents")
+        cagents_archive(dist / f"cagents-{version}-{TARGET}.tar.gz", "cagents", version, "dev.cagents.Cagents",
+                        browser)
         cagents_archive(dist / f"cagents-browserless-{version}-{TARGET}.tar.gz", "cagents-browserless", version,
                         "dev.cagents.Cagents.Browserless")
         editor_archive(dist / f"ceditor-{version}-{TARGET}.tar.gz", version)
@@ -512,6 +534,22 @@ class PublisherSignatures(unittest.TestCase):
                            "not a signature by a key the tagged source trusts")
         # Offline verification cannot fetch the bridge, so it must be given.
         self.assertRefused(self.verify("0.2.5", self.bundle("0.2.5", ["new"])), "--bridge")
+
+    def test_a_release_with_the_browser_host_must_ship_its_tree_and_smoke_it(self):
+        bridge = ["--bridge", str(self.bundle("0.2.4", ["old"]))]
+        self.smoke_calls.unlink(missing_ok=True)
+        self.assertEqual(self.verify("0.2.5", self.bundle("0.2.5", ["new"]), *bridge).returncode, 0)
+        self.assertIn("--without-browser-host", self.smoke_calls.read_text())
+        # A source from before the host must not ship the tree.
+        self.assertRefused(self.verify("0.2.5", self.bundle("0.2.5", ["new"], browser=True), *bridge),
+                           "unexpected, missing, or duplicate archive members")
+        self.release("0.2.6", ["old", "new"], browser_host=True)
+        self.assertRefused(self.verify("0.2.6", self.bundle("0.2.6", ["new"]), *bridge),
+                           "unexpected, missing, or duplicate archive members")
+        self.smoke_calls.unlink()
+        result = self.verify("0.2.6", self.bundle("0.2.6", ["new"], browser=True), *bridge)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("--without-browser-host", self.smoke_calls.read_text())
 
     def test_a_bridge_must_be_the_bridge_releases_metadata_signed_for_the_builds_before_it(self):
         release = self.bundle("0.2.5", ["new"])

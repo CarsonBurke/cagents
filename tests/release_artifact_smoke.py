@@ -33,7 +33,7 @@ BUILD_CACHE_ID = (
     "242cd8898b33ea806ef5f13b1076ed7c76f9f989d18384452f7166692438ff1a\n"
 )
 SMOKE_CACHE_ID = (
-    "cagents-release-smoke-v5 ubuntu-24.04.3 amd64 "
+    "cagents-release-smoke-v6 ubuntu-24.04.3 amd64 "
     "6bc2cde3930ad088b3bb46fa45279e96d25bc3810f209850ecbe4722711874f9\n"
 )
 # Bounds only a hang; a passing wait returns as soon as its event arrives.
@@ -84,6 +84,15 @@ class SmokeBoundary(unittest.TestCase):
             "    if os.environ.get('SMOKE_CONTRACT_NO_DICTATE') not in ('all', artifact):\n"
             "        helper='d' if artifact==os.environ.get('SMOKE_CONTRACT_OTHER_DICTATE') else letter\n"
             "        report+=f'{helper * 64}  cagents-dictate\\n'\n"
+            "    browser=sys.argv[sys.argv.index('CAGENTS_SMOKE_BROWSER_HOST')+1]=='1'\n"
+            "    if browser and letter=='a' and os.environ.get('SMOKE_CONTRACT_NO_BROWSER') != artifact:\n"
+            "        host='e' if artifact==os.environ.get('SMOKE_CONTRACT_OTHER_BROWSER') else letter\n"
+            "        report+=f'{host * 64}  browser/cagents-browser\\n'\n"
+            "        if os.environ.get('SMOKE_CONTRACT_NO_LIBCEF') != artifact:\n"
+            "            libcef='f' if artifact==os.environ.get('SMOKE_CONTRACT_OTHER_LIBCEF') else letter\n"
+            "            report+=f'{libcef * 64}  browser/libcef.so\\n'\n"
+            "    if artifact==os.environ.get('SMOKE_CONTRACT_BROWSER_FIRST'):\n"
+            "        report=f'{letter * 64}  browser/cagents-browser\\n'+report\n"
             "    if artifact==os.environ.get('SMOKE_CONTRACT_BAD_PAYLOAD'):\n"
             "        report=report.replace('cagentsd\\n', 'cagents-ui\\n')\n"
             "    pathlib.Path(scratch, 'payload.sha256').write_text(report)\n"
@@ -318,6 +327,31 @@ class SmokeBoundary(unittest.TestCase):
             self.assertEqual(arguments[arguments.index("CAGENTS_SMOKE_BUNDLED_EDITOR") + 1], "0")
         self.assert_clean()
 
+    def test_full_packages_must_ship_the_same_browser_host(self):
+        for fault in ("SMOKE_CONTRACT_OTHER_BROWSER", "SMOKE_CONTRACT_NO_BROWSER", "SMOKE_CONTRACT_OTHER_LIBCEF"):
+            with self.subTest(fault=fault):
+                result = self.invoke(**{fault: ARTIFACTS[2]})
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(f"{ARTIFACTS[2]} ships different executable bytes from {ARTIFACTS[0]}",
+                              result.stderr)
+                self.assert_clean()
+        for fault in ("SMOKE_CONTRACT_BROWSER_FIRST", "SMOKE_CONTRACT_NO_LIBCEF"):
+            with self.subTest(fault=fault):
+                result = self.invoke(**{fault: ARTIFACTS[0]})
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(f"{ARTIFACTS[0]} produced no valid payload digests", result.stderr)
+                self.assert_clean()
+
+    def test_releases_from_before_the_browser_host_smoke_without_it(self):
+        result = self.invoke(arguments=["--dist", str(self.dist), "--version", VERSION,
+                                        "--rootfs", str(self.base), "--without-browser-host"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        recorded = self.recorded()
+        self.assertEqual(len(recorded), len(ARTIFACTS))
+        for arguments in recorded:
+            self.assertEqual(arguments[arguments.index("CAGENTS_SMOKE_BROWSER_HOST") + 1], "0")
+        self.assert_clean()
+
     def test_same_version_editor_with_different_bytes_fails_the_release_smoke(self):
         (self.dist / APPIMAGE).write_text("boundary fixture only\n")
         (self.dist / APPIMAGE_ALIAS).hardlink_to(self.dist / APPIMAGE)
@@ -497,7 +531,7 @@ class SmokeBoundary(unittest.TestCase):
         smoke_cache = self.directory / "old-runtime-cache"
         smoke_cache.mkdir(mode=0o700)
         marker = smoke_cache / ".cagents-release-smoke-cache"
-        marker.write_text(SMOKE_CACHE_ID.replace("v5", "v4", 1))
+        marker.write_text(SMOKE_CACHE_ID.replace("v6", "v5", 1))
         build_cache = self.directory / "build-cache"
         output = self.directory / "release-output"
 
@@ -729,7 +763,7 @@ class SmokeBoundary(unittest.TestCase):
         marker.write_text(SMOKE_CACHE_ID)
         (smoke_cache / "ubuntu-base.tar.gz").touch()
         (smoke_cache / "rootfs/opt").mkdir(parents=True)
-        (smoke_cache / "rootfs/opt/.cagents-release-smoke-provisioned-v5").write_text(SMOKE_CACHE_ID)
+        (smoke_cache / "rootfs/opt/.cagents-release-smoke-provisioned-v6").write_text(SMOKE_CACHE_ID)
         checksum = self.bin / "sha256sum"
         checksum.write_text("#!/bin/sh\ncat >/dev/null\n")
         checksum.chmod(0o755)
@@ -798,13 +832,13 @@ signal.pause()
         cache = self.build_cache()
         (cache / "ubuntu-base.tar.gz").touch()
         (cache / "rootfs/opt").mkdir(parents=True)
-        (cache / "rootfs/opt/.cagents-release-provisioned-v7").write_text("provisioned\n")
+        (cache / "rootfs/opt/.cagents-release-provisioned-v8").write_text("provisioned\n")
         smoke_cache = self.directory / "smoke-cache"
         smoke_cache.mkdir(mode=0o700)
         (smoke_cache / ".cagents-release-smoke-cache").write_text(SMOKE_CACHE_ID)
         (smoke_cache / "ubuntu-base.tar.gz").touch()
         (smoke_cache / "rootfs/opt").mkdir(parents=True)
-        (smoke_cache / "rootfs/opt/.cagents-release-smoke-provisioned-v5").write_text(SMOKE_CACHE_ID)
+        (smoke_cache / "rootfs/opt/.cagents-release-smoke-provisioned-v6").write_text(SMOKE_CACHE_ID)
         checksum = self.bin / "sha256sum"
         checksum.write_text("#!/bin/sh\ncat >/dev/null\n")
         checksum.chmod(0o755)
@@ -898,13 +932,13 @@ signal.pause()
         cache = self.build_cache()
         (cache / "ubuntu-base.tar.gz").touch()
         (cache / "rootfs/opt").mkdir(parents=True)
-        (cache / "rootfs/opt/.cagents-release-provisioned-v7").write_text("provisioned\n")
+        (cache / "rootfs/opt/.cagents-release-provisioned-v8").write_text("provisioned\n")
         smoke_cache = self.directory / "smoke-cache"
         smoke_cache.mkdir(mode=0o700)
         (smoke_cache / ".cagents-release-smoke-cache").write_text(SMOKE_CACHE_ID)
         (smoke_cache / "ubuntu-base.tar.gz").touch()
         (smoke_cache / "rootfs/opt").mkdir(parents=True)
-        (smoke_cache / "rootfs/opt/.cagents-release-smoke-provisioned-v5").write_text(SMOKE_CACHE_ID)
+        (smoke_cache / "rootfs/opt/.cagents-release-smoke-provisioned-v6").write_text(SMOKE_CACHE_ID)
         checksum = self.bin / "sha256sum"
         checksum.write_text("#!/bin/sh\ncat >/dev/null\n")
         checksum.chmod(0o755)
@@ -943,6 +977,10 @@ signal.pause()
         (nested_cache / ".cagents-release-cache").write_text(
             (cache / ".cagents-release-cache").read_text()
         )
+        cef_dir = self.directory / "cef-cache"
+        cef_dir.mkdir(mode=0o700)
+        cef_link = self.directory / "cef-link"
+        cef_link.symlink_to(cef_dir)
 
         invalid = [
             (["--ref", "HEAD", "--output", str(self.directory / "o1"), "--build-shard", "bogus"], {},
@@ -981,6 +1019,10 @@ signal.pause()
             (["--ref", "HEAD", "--output", str(self.directory / "o13"), "--build-shard", "core",
               "--timings-dir", str(self.directory)], {},
              "--timings-dir must not overlap --output"),
+            (["--ref", "HEAD", "--output", str(self.directory / "o14"), "--build-shard", "browserless-ui"],
+             {"CAGENTS_RELEASE_CEF_CACHE_DIR": f"{cef_link}/"}, "must not be a symlink"),
+            (["--ref", "HEAD", "--output", str(self.directory / "o15"), "--build-shard", "browserless-ui"],
+             {"CAGENTS_RELEASE_CEF_CACHE_DIR": str(ghostty_open)}, "mode 0700"),
         ]
         for args, extra, expected in invalid:
             with self.subTest(args=args, extra=extra):
@@ -999,6 +1041,7 @@ signal.pause()
                     "--build-shard", "core", "--timings-dir", str(timings_dir)],
             CAGENTS_RELEASE_GHOSTTY_CACHE_DIR=str(ghostty_dir),
             CAGENTS_RELEASE_SHERPA_CACHE_DIR=str(sherpa_dir),
+            CAGENTS_RELEASE_CEF_CACHE_DIR=str(cef_dir),
         )
         self.assertEqual(result.returncode, 17, result.stderr)
         (bwrap_args,) = self.recorded()
@@ -1014,6 +1057,10 @@ signal.pause()
         self.assertEqual(forwarded["GHOSTTY_VT_CACHE_DIR"], "/ghostty-vt")
         self.assertEqual(forwarded["CAGENTS_SHERPA_ONNX_CACHE_DIR"], "/sherpa-onnx")
         self.assertEqual(forwarded["CAGENTS_RELEASE_CARGO_TIMINGS_DIR"], "/timings")
+        # A source with scripts/cef-dist links and ships the CEF distribution
+        # the caller keeps, or else the release cache's.
+        self.assertIn(("--bind", str(cef_dir.resolve()), "/cef"), binds)
+        self.assertEqual(forwarded["CEF_PATH"], "/cef")
 
         # --assemble-shards mounts shards read-only at /shards and passes --assemble-shards /shards.
         self.calls.unlink()
@@ -1028,6 +1075,7 @@ signal.pause()
         assemble_binds = [(assemble_args[i], assemble_args[i + 1], assemble_args[i + 2])
                           for i, arg in enumerate(assemble_args) if arg in ("--bind", "--ro-bind")]
         self.assertIn(("--ro-bind", str(shards_dir.resolve()), "/shards"), assemble_binds)
+        self.assertIn(("--bind", str(cache / "cef"), "/cef"), assemble_binds)
 
     def test_preparation_respects_existing_cache_lock_before_fetching(self):
         cache = self.directory / "locked-cache"

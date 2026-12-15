@@ -153,6 +153,15 @@ jobs:
         with:
           path: ${{ env.CAGENTS_WORK_ROOT }}/ghostty-vt
           key: release-linux-ghostty-vt-v1-${{ hashFiles('crates/ghostty-vt-sys/upstream/SHA256SUMS', 'crates/ghostty-vt-sys/build.rs', 'packaging/release-build') }}
+      - name: Restore the prepared CEF distribution
+        id: cef-cache
+        # The shard that builds the CEF browser host links the distribution.
+        if: matrix.shard == 'browserless-ui'
+        continue-on-error: true
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.CAGENTS_WORK_ROOT }}/cef
+          key: release-linux-cef-v1-${{ hashFiles('scripts/cef-dist') }}
       - name: Restore the Linux sherpa-onnx cache
         id: sherpa-cache
         if: matrix.shard == 'core'
@@ -168,11 +177,12 @@ jobs:
           SCCACHE_CACHE_OUTCOME: ${{ steps.sccache-cache.outcome }}
           GHOSTTY_CACHE_OUTCOME: ${{ steps.ghostty-cache.outcome }}
           SHERPA_CACHE_OUTCOME: ${{ steps.sherpa-cache.outcome }}
+          CEF_CACHE_OUTCOME: ${{ steps.cef-cache.outcome }}
         run: |
           work="$CAGENTS_WORK_ROOT"
           if [[ $ROOTFS_CACHE_OUTCOME != success || $ROOTFS_CACHE_HIT != true \
               || ! -s $work/release-cache/.cagents-release-cache \
-              || ! -f $work/release-cache/rootfs/opt/.cagents-release-provisioned-v7 ]]; then
+              || ! -f $work/release-cache/rootfs/opt/.cagents-release-provisioned-v8 ]]; then
             rm -rf -- "$work/release-cache"
           fi
           if [[ $SCCACHE_CACHE_OUTCOME != success ]]; then
@@ -184,6 +194,13 @@ jobs:
           if [[ $SHERPA_CACHE_OUTCOME != success ]]; then
             rm -rf -- "$work/sherpa-onnx"
           fi
+          # scripts/cef-dist prepares again a copy that lost or changed a
+          # file, and the packager verifies every file it ships.
+          if [[ $CEF_CACHE_OUTCOME != success ]]; then
+            rm -rf -- "$work/cef"
+          fi
+          mkdir -p "$work/cef"
+          chmod 700 "$work/cef"
           for dir in "$work/release-cache" "$work/sccache" "$work/ghostty-vt" "$work/sherpa-onnx"; do
             if [[ -d $dir ]]; then chmod 700 "$dir"; fi
           done
@@ -203,6 +220,7 @@ jobs:
         env:
           CAGENTS_RELEASE_CACHE: ${{ env.CAGENTS_WORK_ROOT }}/release-cache
           CAGENTS_RELEASE_GHOSTTY_CACHE_DIR: ${{ env.CAGENTS_WORK_ROOT }}/ghostty-vt
+          CAGENTS_RELEASE_CEF_CACHE_DIR: ${{ env.CAGENTS_WORK_ROOT }}/cef
           CAGENTS_RELEASE_SHERPA_CACHE_DIR: ${{ env.CAGENTS_WORK_ROOT }}/sherpa-onnx
           CAGENTS_RELEASE_SCCACHE_BIN: ${{ env.CAGENTS_WORK_ROOT }}/sccache-bin/sccache
           CAGENTS_RELEASE_SCCACHE_DIR: ${{ env.CAGENTS_WORK_ROOT }}/sccache
@@ -248,6 +266,13 @@ jobs:
         with:
           path: ${{ env.CAGENTS_WORK_ROOT }}/sherpa-onnx
           key: release-linux-sherpa-onnx-v1-${{ hashFiles('scripts/sherpa-onnx-libs') }}
+      - name: Save the prepared CEF distribution
+        if: matrix.shard == 'browserless-ui' && steps.cef-cache.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.CAGENTS_WORK_ROOT }}/cef
+          key: release-linux-cef-v1-${{ hashFiles('scripts/cef-dist') }}
       - name: Keep the Linux build shard
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -371,6 +396,14 @@ jobs:
             ${{ env.CAGENTS_WORK_ROOT }}/release-cache/rootfs
             ${{ env.CAGENTS_WORK_ROOT }}/release-cache/.cagents-release-cache
           key: release-linux-rootfs-v1-${{ hashFiles('scripts/release-build-cache', 'packaging/release-build', 'packaging/appimage/prepare-runtime') }}
+      - name: Restore the prepared CEF distribution
+        id: cef-cache
+        if: steps.reuse.outputs.valid != 'true'
+        continue-on-error: true
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.CAGENTS_WORK_ROOT }}/cef
+          key: release-linux-cef-v1-${{ hashFiles('scripts/cef-dist') }}
       - name: Restore the Linux compilation cache
         id: sccache-cache
         if: steps.reuse.outputs.valid != 'true' && needs.build-linux-shard.result != 'success'
@@ -395,6 +428,7 @@ jobs:
           ROOTFS_CACHE_HIT: ${{ steps.rootfs-cache.outputs.cache-hit }}
           SCCACHE_CACHE_OUTCOME: ${{ steps.sccache-cache.outcome }}
           SHARDS_BUILT: ${{ needs.build-linux-shard.result == 'success' && 'true' || 'false' }}
+          CEF_CACHE_OUTCOME: ${{ steps.cef-cache.outcome }}
         run: |
           work="$CAGENTS_WORK_ROOT"
           # Discard any cache directory whose restore failed or lacks its
@@ -402,12 +436,12 @@ jobs:
           # restored release-cache/cargo/ after a rootfs-cache miss).
           if [[ $SMOKE_CACHE_OUTCOME != success || $SMOKE_CACHE_HIT != true \
               || ! -s $work/smoke-cache/.cagents-release-smoke-cache \
-              || ! -f $work/smoke-cache/rootfs/opt/.cagents-release-smoke-provisioned-v5 ]]; then
+              || ! -f $work/smoke-cache/rootfs/opt/.cagents-release-smoke-provisioned-v6 ]]; then
             rm -rf -- "$work/smoke-cache"
           fi
           if [[ $ROOTFS_CACHE_OUTCOME != success || $ROOTFS_CACHE_HIT != true \
               || ! -s $work/release-cache/.cagents-release-cache \
-              || ! -f $work/release-cache/rootfs/opt/.cagents-release-provisioned-v7 ]]; then
+              || ! -f $work/release-cache/rootfs/opt/.cagents-release-provisioned-v8 ]]; then
             rm -rf -- "$work/release-cache"
           fi
           if [[ $SHARDS_BUILT != true ]]; then
@@ -434,10 +468,18 @@ jobs:
               if [[ -d $dir ]]; then chmod 700 "$dir"; fi
             done
           fi
+          # scripts/cef-dist prepares again a copy that lost or changed a
+          # file, and the packager verifies every file it ships.
+          if [[ $CEF_CACHE_OUTCOME != success ]]; then
+            rm -rf -- "$work/cef"
+          fi
+          mkdir -p "$work/cef"
+          chmod 700 "$work/cef"
       - name: Build, package and smoke-test the release source
         if: steps.reuse.outputs.valid != 'true'
         env:
           CAGENTS_RELEASE_CACHE: ${{ env.CAGENTS_WORK_ROOT }}/release-cache
+          CAGENTS_RELEASE_CEF_CACHE_DIR: ${{ env.CAGENTS_WORK_ROOT }}/cef
           CAGENTS_RELEASE_SMOKE_CACHE: ${{ env.CAGENTS_WORK_ROOT }}/smoke-cache
           CAGENTS_SMOKE_WORK_DIR: ${{ env.CAGENTS_WORK_ROOT }}/tmp
           CAGENTS_RELEASE_SCCACHE_BIN: ${{ needs.build-linux-shard.result != 'success' && format('{0}/sccache-bin/sccache', env.CAGENTS_WORK_ROOT) || '' }}
@@ -476,6 +518,13 @@ jobs:
             ${{ env.CAGENTS_WORK_ROOT }}/release-cache/rootfs
             ${{ env.CAGENTS_WORK_ROOT }}/release-cache/.cagents-release-cache
           key: release-linux-rootfs-v1-${{ hashFiles('scripts/release-build-cache', 'packaging/release-build', 'packaging/appimage/prepare-runtime') }}
+      - name: Save the prepared CEF distribution
+        if: steps.reuse.outputs.valid != 'true' && steps.cef-cache.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.CAGENTS_WORK_ROOT }}/cef
+          key: release-linux-cef-v1-${{ hashFiles('scripts/cef-dist') }}
       - name: Save the Linux compilation cache
         if: steps.reuse.outputs.valid != 'true' && needs.build-linux-shard.result != 'success' && steps.sccache-cache.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
         continue-on-error: true
@@ -1076,7 +1125,7 @@ jobs:
         run: |
           if [[ $SMOKE_CACHE_OUTCOME != success || $SMOKE_CACHE_HIT != true \
               || ! -s $CAGENTS_RELEASE_SMOKE_CACHE/.cagents-release-smoke-cache \
-              || ! -f $CAGENTS_RELEASE_SMOKE_CACHE/rootfs/opt/.cagents-release-smoke-provisioned-v5 ]]; then
+              || ! -f $CAGENTS_RELEASE_SMOKE_CACHE/rootfs/opt/.cagents-release-smoke-provisioned-v6 ]]; then
             rm -rf -- "$CAGENTS_RELEASE_SMOKE_CACHE"
           fi
           if [[ -d $CAGENTS_RELEASE_SMOKE_CACHE ]]; then chmod 700 "$CAGENTS_RELEASE_SMOKE_CACHE"; fi

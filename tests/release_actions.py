@@ -221,9 +221,15 @@ class ReleaseWorkflow(unittest.TestCase):
                 "release-linux-rootfs-v1-",
                 "release-linux-sccache-v2-",
                 "release-linux-ghostty-vt-v1-",
+                "release-linux-cef-v1-",
                 "release-linux-sherpa-onnx-v1-",
             )),
-            ("build", ("release-smoke-rootfs-v1-", "release-linux-rootfs-v1-", "release-linux-sccache-v1-")),
+            ("build", (
+                "release-smoke-rootfs-v1-",
+                "release-linux-rootfs-v1-",
+                "release-linux-cef-v1-",
+                "release-linux-sccache-v1-",
+            )),
             ("build-macos-shard", (
                 "release-macos-sccache-v2-",
                 "release-macos-ghostty-vt-v1-zig0.17.1-",
