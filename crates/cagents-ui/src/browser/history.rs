@@ -1,55 +1,72 @@
-//! One browser card's back/forward history while it has a live webview.
+//! One browser card's back/forward history while it has a live page.
 //!
-//! Servo keeps its own session history for each webview, and only that history
-//! can be traversed natively: a page that is in it comes back through
-//! [`servo::WebView::go_back`] and [`servo::WebView::go_forward`]. A card can
-//! show more than Servo holds, though. A restored card starts Servo on its
+//! A browser engine keeps its own session history for each page it shows,
+//! and only that history can be traversed natively: an entry the engine holds
+//! comes back through the engine's own back and forward. A card can show more
+//! than the engine holds, though. A restored card starts the engine on its
 //! current entry alone while it shows every entry it saved, and stepping
-//! outside what Servo holds has to load the neighbouring entry as a fresh page.
+//! outside what the engine holds has to load the neighbouring entry as a fresh
+//! page.
 //!
-//! The card's history is therefore Servo's list framed by entries Servo does
-//! not have: `back ++ servo[window_start..] ++ forward`. Entries in Servo before
-//! `window_start` are pages the card's history has since replaced, which Servo
-//! still holds because an embedder cannot remove them.
+//! The card's history is therefore the engine's list framed by entries the
+//! engine does not have: `back ++ engine[window_start..] ++ forward`. Entries
+//! in the engine's list before `window_start` are pages the card's history has
+//! since replaced, which the engine still holds because an embedder cannot
+//! remove them.
 //!
-//! Servo ignores a page load requested while another is still loading, so the
-//! card issues one at a time. A page requested meanwhile waits, shown at its
-//! place in the history, and is loaded once Servo commits the one in flight.
+//! An engine may ignore a page load requested while another is still loading,
+//! as Servo does, so the card issues one at a time. A page requested meanwhile
+//! waits, shown at its place in the history, and is loaded once the engine
+//! commits the one in flight.
 
 use url::Url;
-
-use super::InitialCookieSite;
 
 /// How to carry out a traversal that [`NavigationState::traverse`] accepted.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum HistoryStep {
-    /// Servo holds the target entry: traverse its own history by one entry.
+    /// The engine holds the target entry: traverse its own history by one
+    /// entry.
     Back,
     Forward,
-    /// Servo does not hold the target entry: load it as a new page.
+    /// The engine does not hold the target entry: load it as a new page.
     Load(Url),
-    /// The target waits for the load Servo is still carrying out.
+    /// The target waits for the load the engine is still carrying out.
     Wait,
+}
+
+/// Why the card loads a page the engine has not committed yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum LoadReason {
+    /// The card navigates to a new address, as a new entry after the current
+    /// one.
+    Navigate,
+    /// The card returns to one of its entries the engine does not hold, with
+    /// no document it was reached from. A later navigation while this load
+    /// still waits replaces it with [`LoadReason::Navigate`].
+    Revisit,
 }
 
 #[derive(Debug)]
 pub(super) struct NavigationState {
-    /// The page the card shows, which Servo reports separately from history.
+    /// The page the card shows, which the engine reports separately from
+    /// history.
     url: Url,
-    /// Entries before Servo's window, which Servo does not hold.
+    /// Entries before the engine's window, which the engine does not hold.
     back: Vec<Url>,
-    /// Entries after Servo's list, which Servo does not hold. A new navigation
-    /// discards them, as it discards Servo's own forward entries.
+    /// Entries after the engine's list, which the engine does not hold. A new
+    /// navigation discards them, as it discards the engine's own forward
+    /// entries.
     forward: Vec<Url>,
-    /// Servo's history as last reported, and its current entry. The index
-    /// moves ahead of the report when this card asks Servo to traverse, so a
-    /// second Back pressed before Servo answers counts from the first.
-    servo: Vec<Url>,
-    servo_index: usize,
-    /// Where the card's history begins within `servo`.
+    /// The engine's history as last reported, and its current entry. The
+    /// index moves ahead of the report when this card asks the engine to
+    /// traverse, so a second Back pressed before the engine answers counts
+    /// from the first.
+    engine: Vec<Url>,
+    engine_index: usize,
+    /// Where the card's history begins within `engine`.
     window_start: usize,
-    /// A page this card asked Servo to load, shown at its place in the history
-    /// until Servo reports the entry it committed for it.
+    /// A page this card asked the engine to load, shown at its place in the
+    /// history until the engine reports the entry it committed for it.
     pending: Option<PendingLoad>,
     /// The saved scroll offset applies once, to the page the card restored.
     restore_scroll: bool,
@@ -58,21 +75,21 @@ pub(super) struct NavigationState {
 #[derive(Debug)]
 struct PendingLoad {
     url: Url,
-    cookie_site: InitialCookieSite,
-    /// Set when the load continues from the current entry of Servo's window,
-    /// which Servo then keeps in front of the new entry. Without it, Servo's
-    /// report starts a new window at the committed entry.
+    reason: LoadReason,
+    /// Set when the load continues from the current entry of the engine's
+    /// window, which the engine then keeps in front of the new entry. Without
+    /// it, the engine's report starts a new window at the committed entry.
     window_start: Option<usize>,
-    /// The entry of Servo's list the load was issued from. Servo commits it
-    /// as the entry after that one, discarding any after it.
+    /// The entry of the engine's list the load was issued from. The engine
+    /// commits it as the entry after that one, discarding any after it.
     from: usize,
-    /// The card asked for `url` after Servo began loading another page, so
-    /// Servo has yet to be asked for it.
+    /// The card asked for `url` after the engine began loading another page,
+    /// so the engine has yet to be asked for it.
     waiting: bool,
 }
 
 impl NavigationState {
-    /// The history of a card whose webview is about to load entry `index`, or
+    /// The history of a card whose page is about to load entry `index`, or
     /// `url` alone when it saved no history.
     pub(super) fn restored(url: &Url, history: &[Url], index: usize) -> Self {
         let history = if history.is_empty() {
@@ -85,12 +102,12 @@ impl NavigationState {
         Self {
             back: history[..index].to_vec(),
             forward: history[index + 1..].to_vec(),
-            servo: Vec::new(),
-            servo_index: 0,
+            engine: Vec::new(),
+            engine_index: 0,
             window_start: 0,
             pending: Some(PendingLoad {
                 url: url.clone(),
-                cookie_site: InitialCookieSite::Opaque,
+                reason: LoadReason::Revisit,
                 window_start: None,
                 from: 0,
                 waiting: false,
@@ -108,11 +125,13 @@ impl NavigationState {
         self.url = url;
     }
 
-    pub(super) fn unsent_cookie_site(&self, url: &Url) -> InitialCookieSite {
+    /// Why the card will load `url`, if `url` waits behind the engine's load
+    /// in flight; `None` once the engine has been asked for it.
+    pub(super) fn unsent_load(&self, url: &Url) -> Option<LoadReason> {
         self.pending
             .as_ref()
             .filter(|pending| pending.waiting && &pending.url == url)
-            .map_or(InitialCookieSite::Opaque, |pending| pending.cookie_site)
+            .map(|pending| pending.reason)
     }
 
     /// Every entry the card shows, and the index of the current one, bounded as
@@ -126,12 +145,12 @@ impl NavigationState {
     fn all_entries(&self) -> (Vec<Url>, usize) {
         let window: &[Url] = match &self.pending {
             Some(pending) => std::slice::from_ref(&pending.url),
-            None => &self.servo[self.window_start..],
+            None => &self.engine[self.window_start..],
         };
         let current = self.back.len()
             + match self.pending {
                 Some(_) => 0,
-                None => self.servo_index - self.window_start,
+                None => self.engine_index - self.window_start,
             };
         let entries = self
             .back
@@ -153,17 +172,17 @@ impl NavigationState {
         self.url = entries[target].clone();
         if let Some(pending) = &mut self.pending {
             pending.url = self.url.clone();
-            pending.cookie_site = InitialCookieSite::Opaque;
+            pending.reason = LoadReason::Revisit;
             pending.window_start = None;
             pending.waiting = true;
             self.back = entries[..target].to_vec();
             self.forward = entries[target + 1..].to_vec();
             return Some(HistoryStep::Wait);
         }
-        if let Some(servo_target) = self.servo_index.checked_add_signed(delta)
-            && (self.window_start..self.servo.len()).contains(&servo_target)
+        if let Some(engine_target) = self.engine_index.checked_add_signed(delta)
+            && (self.window_start..self.engine.len()).contains(&engine_target)
         {
-            self.servo_index = servo_target;
+            self.engine_index = engine_target;
             return Some(if delta < 0 {
                 HistoryStep::Back
             } else {
@@ -174,24 +193,25 @@ impl NavigationState {
         self.forward = entries[target + 1..].to_vec();
         self.pending = Some(PendingLoad {
             url: self.url.clone(),
-            cookie_site: InitialCookieSite::Opaque,
+            reason: LoadReason::Revisit,
             window_start: None,
-            from: self.servo_index,
+            from: self.engine_index,
             waiting: false,
         });
         Some(HistoryStep::Load(self.url.clone()))
     }
 
     /// Records a page the card loads as a new entry after the current one,
-    /// returning whether to ask Servo for it now. A page that has not loaded
-    /// yet is replaced by this one, which waits for Servo to finish it.
+    /// returning whether to ask the engine for it now. A page that has not
+    /// loaded yet is replaced by this one, which waits for the engine to
+    /// finish it.
     #[must_use]
     pub(super) fn navigate(&mut self, url: Url) -> bool {
         self.forward.clear();
         self.url = url.clone();
         if let Some(pending) = &mut self.pending {
             pending.url = url;
-            pending.cookie_site = InitialCookieSite::Destination;
+            pending.reason = LoadReason::Navigate;
             pending.window_start = None;
             pending.waiting = true;
             return false;
@@ -201,42 +221,43 @@ impl NavigationState {
         self.back = entries;
         self.pending = Some(PendingLoad {
             url,
-            cookie_site: InitialCookieSite::Destination,
+            reason: LoadReason::Navigate,
             window_start: Some(self.window_start),
-            from: self.servo_index,
+            from: self.engine_index,
             waiting: false,
         });
         true
     }
 
-    /// Applies Servo's report of its history for this webview, returning a
+    /// Applies the engine's report of its history for this page, returning a
     /// page that was waiting and should now be loaded.
     #[must_use]
-    pub(super) fn servo_history_changed(
+    pub(super) fn engine_history_changed(
         &mut self,
         entries: Vec<Url>,
         current: usize,
-    ) -> Option<(Url, InitialCookieSite)> {
+    ) -> Option<(Url, LoadReason)> {
         let last = entries.len().checked_sub(1)?;
         let current = current.min(last);
-        // A traversal leaves Servo's list as it was, and a redirect or
+        // A traversal leaves the engine's list as it was, and a redirect or
         // `history.replaceState` rewrites only the current entry.
-        let same_list = entries.len() == self.servo.len()
+        let same_list = entries.len() == self.engine.len()
             && entries
                 .iter()
-                .zip(&self.servo)
+                .zip(&self.engine)
                 .enumerate()
                 .all(|(index, (new, old))| {
-                    new == old || (index == current && current == self.servo_index)
+                    new == old || (index == current && current == self.engine_index)
                 });
-        // While a load is pending, Servo still reports the page it replaces:
-        // a Back that was already under way, or that page's own script. Only
-        // the entry the load adds after the one it was issued from, or the
-        // first report of a new webview, commits it. That entry can repeat
-        // the URL Servo held there before, so the list may look unchanged.
+        // While a load is pending, the engine still reports the page it
+        // replaces: a Back that was already under way, or that page's own
+        // script. Only the entry the load adds after the one it was issued
+        // from, or the engine's first report for this page, commits it. That
+        // entry can repeat the URL the engine held there before, so the list
+        // may look unchanged.
         let committed = match self.pending.take() {
             Some(pending)
-                if self.servo.is_empty()
+                if self.engine.is_empty()
                     || (current == pending.from + 1 && entries.len() == current + 1) =>
             {
                 Some(pending)
@@ -248,25 +269,25 @@ impl NavigationState {
         };
         match committed {
             Some(pending) if pending.waiting => {
-                // Servo committed a page the card has since moved away from.
-                // It is not part of the card's history; the page that waited
-                // is next.
-                self.servo = entries;
-                self.servo_index = current;
+                // The engine committed a page the card has since moved away
+                // from. It is not part of the card's history; the page that
+                // waited is next.
+                self.engine = entries;
+                self.engine_index = current;
                 self.window_start = current;
                 self.pending = Some(PendingLoad {
                     url: pending.url.clone(),
-                    cookie_site: pending.cookie_site,
+                    reason: pending.reason,
                     window_start: None,
                     from: current,
                     waiting: false,
                 });
-                return Some((pending.url, pending.cookie_site));
+                return Some((pending.url, pending.reason));
             }
             Some(pending) => {
-                // What Servo holds in front of the committed page is the
+                // What the engine holds in front of the committed page is the
                 // card's history only when the load continued the window and
-                // Servo kept the window's entries up to it.
+                // the engine kept the window's entries up to it.
                 self.window_start = current;
                 if let Some(start) = pending.window_start
                     && let Some(kept) = current.checked_sub(start)
@@ -287,7 +308,7 @@ impl NavigationState {
                 // The page a typed load continues from rewrote its own entry,
                 // which the card holds as the last entry behind the load.
                 if same_list
-                    && current == self.servo_index
+                    && current == self.engine_index
                     && let Some(PendingLoad {
                         window_start: Some(_),
                         ..
@@ -304,19 +325,19 @@ impl NavigationState {
         if self.pending.is_none() {
             self.url = entries[current].clone();
         }
-        self.servo = entries;
-        self.servo_index = current;
+        self.engine = entries;
+        self.engine_index = current;
         None
     }
 
-    /// Servo's history as last reported.
+    /// The engine's history as last reported.
     #[cfg(test)]
-    pub(super) fn servo_entries(&self) -> &[Url] {
-        &self.servo
+    pub(super) fn engine_entries(&self) -> &[Url] {
+        &self.engine
     }
 
     /// Whether the page that just finished loading is the restored one, whose
-    /// saved scroll offset should now be applied. True once per webview.
+    /// saved scroll offset should now be applied. True once per page.
     pub(super) fn take_restore_scroll(&mut self) -> bool {
         std::mem::take(&mut self.restore_scroll)
     }
@@ -338,16 +359,16 @@ mod tests {
         NavigationState::restored(&history[index], history, index)
     }
 
-    /// Applies a report from Servo that leaves no waiting page to load.
+    /// Applies a report from the engine that leaves no waiting page to load.
     fn report(state: &mut NavigationState, paths: &[&str], current: usize) {
-        assert_eq!(state.servo_history_changed(urls(paths), current), None);
+        assert_eq!(state.engine_history_changed(urls(paths), current), None);
     }
 
     fn shown(state: &NavigationState) -> (Vec<Url>, usize) {
         state.entries()
     }
 
-    /// A fresh card on `a`, with Servo's first report in.
+    /// A fresh card on `a`, with the engine's first report in.
     fn started_on_a() -> NavigationState {
         let mut state = restored(&urls(&["a"]), 0);
         report(&mut state, &["a"], 0);
@@ -355,7 +376,7 @@ mod tests {
     }
 
     #[test]
-    fn a_followed_link_can_be_traversed_back_and_forward_in_servo() {
+    fn a_followed_link_can_be_traversed_back_and_forward_in_the_engine() {
         let mut state = started_on_a();
         // The page navigates by itself: no command from the card announced it.
         report(&mut state, &["a", "b"], 1);
@@ -376,7 +397,7 @@ mod tests {
     }
 
     #[test]
-    fn a_second_back_before_servo_answers_counts_from_the_first() {
+    fn a_second_back_before_the_engine_answers_counts_from_the_first() {
         let mut state = started_on_a();
         report(&mut state, &["a", "b"], 1);
         report(&mut state, &["a", "b", "c"], 2);
@@ -389,10 +410,10 @@ mod tests {
     }
 
     #[test]
-    fn a_restored_card_loads_entries_servo_does_not_hold() {
+    fn a_restored_card_loads_entries_the_engine_does_not_hold() {
         let mut state = restored(&urls(&["a", "b", "c"]), 1);
         assert_eq!(shown(&state), (urls(&["a", "b", "c"]), 1));
-        // Servo knows only the page it was started on.
+        // The engine knows only the page it was started on.
         report(&mut state, &["b"], 0);
         assert_eq!(shown(&state), (urls(&["a", "b", "c"]), 1));
 
@@ -402,8 +423,8 @@ mod tests {
         assert_eq!(shown(&state), (urls(&["a", "b", "c"]), 0));
         assert_eq!(state.traverse(-1), None);
 
-        // `b` is in Servo, but before the page that replaced it: loading it
-        // again keeps the card's order instead of Servo's.
+        // `b` is in the engine, but before the page that replaced it: loading it
+        // again keeps the card's order instead of the engine's.
         assert_eq!(state.traverse(1), Some(HistoryStep::Load(url("b"))));
         report(&mut state, &["b", "a", "b"], 2);
         assert_eq!(shown(&state), (urls(&["a", "b", "c"]), 1));
@@ -444,12 +465,12 @@ mod tests {
         report(&mut state, &["a", "typed"], 1);
         assert_eq!(shown(&state), (urls(&["a", "typed"]), 1));
         assert_eq!(state.traverse(1), None);
-        // Servo kept `a` in front of the typed page, so Back traverses to it.
+        // The engine kept `a` in front of the typed page, so Back traverses to it.
         assert_eq!(state.traverse(-1), Some(HistoryStep::Back));
     }
 
     #[test]
-    fn navigating_from_a_loaded_entry_keeps_the_entries_servo_lacks() {
+    fn navigating_from_a_loaded_entry_keeps_the_entries_the_engine_lacks() {
         let mut state = restored(&urls(&["a", "b"]), 1);
         report(&mut state, &["b"], 0);
         assert!(state.navigate(url("typed")));
@@ -468,16 +489,16 @@ mod tests {
     }
 
     #[test]
-    fn a_back_servo_reports_while_a_load_is_pending_does_not_commit_it() {
+    fn a_back_the_engine_reports_while_a_load_is_pending_does_not_commit_it() {
         let mut state = restored(&urls(&["a", "b"]), 1);
         report(&mut state, &["b"], 0);
         report(&mut state, &["b", "d"], 1);
         assert_eq!(shown(&state), (urls(&["a", "b", "d"]), 2));
-        // Two quick Backs: the first is Servo's, the second leaves its list.
+        // Two quick Backs: the first is the engine's, the second leaves its list.
         assert_eq!(state.traverse(-1), Some(HistoryStep::Back));
         assert_eq!(state.traverse(-1), Some(HistoryStep::Load(url("a"))));
 
-        // Servo reports the first Back only after the second was asked for.
+        // The engine reports the first Back only after the second was asked for.
         report(&mut state, &["b", "d"], 0);
         assert_eq!(shown(&state), (urls(&["a", "b", "d"]), 0));
         assert_eq!(state.url(), &url("a"));
@@ -487,7 +508,7 @@ mod tests {
     }
 
     #[test]
-    fn a_page_rewriting_its_entry_while_a_typed_load_is_pending_keeps_servo_history() {
+    fn a_page_rewriting_its_entry_while_a_typed_load_is_pending_keeps_the_engine_history() {
         let mut state = started_on_a();
         report(&mut state, &["a", "b"], 1);
         assert!(state.navigate(url("x")));
@@ -504,28 +525,19 @@ mod tests {
     fn a_page_typed_while_another_loads_waits_for_it() {
         let mut state = started_on_a();
         assert!(state.navigate(url("x")));
-        // Servo would ignore a second load, so the card holds it back.
+        // An engine may ignore a second load, so the card holds it back.
         assert!(!state.navigate(url("y")));
         assert_eq!(shown(&state), (urls(&["a", "y"]), 1));
         assert_eq!(state.url(), &url("y"));
-        assert_eq!(
-            state.unsent_cookie_site(&url("y")),
-            InitialCookieSite::Destination
-        );
-        assert_eq!(
-            state.unsent_cookie_site(&url("x")),
-            InitialCookieSite::Opaque
-        );
+        assert_eq!(state.unsent_load(&url("y")), Some(LoadReason::Navigate));
+        assert_eq!(state.unsent_load(&url("x")), None);
 
-        // Servo commits the first page, and the waiting one is loaded next.
+        // The engine commits the first page, and the waiting one is loaded next.
         assert_eq!(
-            state.servo_history_changed(urls(&["a", "x"]), 1),
-            Some((url("y"), InitialCookieSite::Destination))
+            state.engine_history_changed(urls(&["a", "x"]), 1),
+            Some((url("y"), LoadReason::Navigate))
         );
-        assert_eq!(
-            state.unsent_cookie_site(&url("y")),
-            InitialCookieSite::Opaque
-        );
+        assert_eq!(state.unsent_load(&url("y")), None);
         assert_eq!(shown(&state), (urls(&["a", "y"]), 1));
         report(&mut state, &["a", "x", "y"], 2);
         assert_eq!(shown(&state), (urls(&["a", "y"]), 1));
@@ -534,7 +546,7 @@ mod tests {
     }
 
     #[test]
-    fn a_second_back_across_entries_servo_lacks_waits_for_the_first() {
+    fn a_second_back_across_entries_the_engine_lacks_waits_for_the_first() {
         let mut state = restored(&urls(&["a", "b", "c"]), 2);
         report(&mut state, &["c"], 0);
         assert_eq!(state.traverse(-1), Some(HistoryStep::Load(url("b"))));
@@ -542,8 +554,8 @@ mod tests {
         assert_eq!(shown(&state), (urls(&["a", "b", "c"]), 0));
 
         assert_eq!(
-            state.servo_history_changed(urls(&["c", "b"]), 1),
-            Some((url("a"), InitialCookieSite::Opaque))
+            state.engine_history_changed(urls(&["c", "b"]), 1),
+            Some((url("a"), LoadReason::Revisit))
         );
         assert_eq!(shown(&state), (urls(&["a", "b", "c"]), 0));
         report(&mut state, &["c", "b", "a"], 2);
@@ -557,8 +569,8 @@ mod tests {
         let mut state = restored(&urls(&["a", "b", "c"]), 2);
         assert_eq!(state.traverse(-1), Some(HistoryStep::Wait));
         assert_eq!(
-            state.servo_history_changed(urls(&["c"]), 0),
-            Some((url("b"), InitialCookieSite::Opaque))
+            state.engine_history_changed(urls(&["c"]), 0),
+            Some((url("b"), LoadReason::Revisit))
         );
         report(&mut state, &["c", "b"], 1);
         assert_eq!(shown(&state), (urls(&["a", "b", "c"]), 1));
@@ -566,7 +578,7 @@ mod tests {
     }
 
     #[test]
-    fn a_load_servo_commits_over_an_identical_entry_still_commits() {
+    fn a_load_the_engine_commits_over_an_identical_entry_still_commits() {
         // A restored page links back to the entry saved before it.
         let mut state = restored(&urls(&["home", "article"]), 1);
         report(&mut state, &["article"], 0);
@@ -575,7 +587,7 @@ mod tests {
         assert_eq!(state.traverse(-1), Some(HistoryStep::Back));
         report(&mut state, &["article", "home"], 0);
         assert_eq!(state.traverse(-1), Some(HistoryStep::Load(url("home"))));
-        // Servo's list after the load equals the one before it.
+        // The engine's list after the load equals the one before it.
         report(&mut state, &["article", "home"], 1);
         assert_eq!(shown(&state), (urls(&["home", "article", "home"]), 0));
 

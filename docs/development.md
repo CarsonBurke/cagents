@@ -1366,9 +1366,12 @@ ExecStart=/absolute/path/to/cagents/scripts/prebuild-release --repository /absol
 TimeoutStartSec=infinity
 ```
 
-Then run `systemctl --user daemon-reload`; it needs no timer. The service owns
-the detached `.worktrees/.prebuild` checkout. Its offline regression is
-`python3 -I -B tests/prebuild_release.py -v`.
+Then run `systemctl --user daemon-reload`; it needs no timer. Like the sentinel,
+`scripts/prebuild-release` keeps `.worktrees/prebuild-release-runner` at
+`origin/main` and hands each run over to the copy there so merged fixes take
+effect automatically (`CAGENTS_PREBUILD_HANDED_OVER=1` runs the checkout's own
+copy instead). The service also owns the detached `.worktrees/.prebuild`
+checkout. Its offline regression is `python3 -I -B tests/prebuild_release.py -v`.
 
 ### Building on another host
 

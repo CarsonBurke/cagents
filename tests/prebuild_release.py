@@ -119,6 +119,9 @@ class Prebuild(unittest.TestCase):
             "CAGENTS_BUILD_LOCK": str(self.lock), "PATH": f"{bin_directory}:{os.environ['PATH']}"})
         environment.start()
         self.addCleanup(environment.stop)
+        hand_over_patch = patch.object(prebuild, "hand_over", lambda *_: None)
+        hand_over_patch.start()
+        self.addCleanup(hand_over_patch.stop)
         for name, value in (("WATCH_SECONDS", 0.05), ("GRACE_SECONDS", 10), ("BACKOFF_SECONDS", 600),
                             ("SMOKE_CACHE", self.root / "smoke-cache")):
             patcher = patch.object(prebuild, name, value)
@@ -1119,6 +1122,156 @@ class Prebuild(unittest.TestCase):
             self.assertEqual(prebuild.main(), 0)
         self.assertEqual(self.run_once(), 0)
         self.assertTrue(v2_cache.is_dir())
+
+
+class HandOverTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory(prefix="cagents-prebuild-handover-")
+        self.addCleanup(self.directory.cleanup)
+        root = Path(self.directory.name)
+        self.origin = root / "origin"
+        self.repo = root / "repo"
+        self.runner = self.repo / ".worktrees" / prebuild.RUNNER
+        self.origin.mkdir()
+        self.git("init", "-q", "-b", "main", cwd=self.origin)
+        self.publish("first")
+        self.git("clone", "-q", str(self.origin), str(self.repo))
+
+    def git(self, *args, cwd=None):
+        return subprocess.run(["git", "-c", "user.email=fixture@example.invalid", "-c", "user.name=Fixture",
+                               *args], cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
+
+    def publish(self, version):
+        script = self.origin / "scripts/prebuild-release"
+        script.parent.mkdir(exist_ok=True)
+        lock = "$(dirname \"$0\")/../../.prebuild-release-runner.lock"
+        script.write_text(f"#!/bin/sh\nflock -n -x \"{lock}\" true && held=free || held=held\n"
+                          f"echo {version} \"$CAGENTS_PREBUILD_HANDED_OVER\" $held \"$@\"\n")
+        script.chmod(0o755)
+        self.git("add", "-A", cwd=self.origin)
+        self.git("commit", "-qm", version, cwd=self.origin)
+
+    def fetch(self):
+        self.git("fetch", "-q", "origin", "main", cwd=self.repo)
+
+    def runner_copy(self):
+        found = prebuild.newest_runner(self.repo)
+        self.assertIsNotNone(found)
+        self.addCleanup(found[1].close)
+        return found
+
+    def test_the_runner_follows_fetched_main(self):
+        script, lock = self.runner_copy()
+        self.assertEqual(script, self.runner / "scripts/prebuild-release")
+        self.assertIn("first", script.read_text())
+        lock.close()
+        self.publish("second")
+        self.fetch()
+        script, _ = self.runner_copy()
+        self.assertIn("second", script.read_text())
+        self.assertEqual(self.git("rev-parse", "HEAD", cwd=self.runner),
+                         self.git("rev-parse", "origin/main", cwd=self.repo))
+
+    def test_it_fetches_main_once_an_interval_has_passed(self):
+        _, lock = self.runner_copy()
+        lock.close()
+        self.publish("second")
+        script, lock = self.runner_copy()
+        self.assertIn("first", script.read_text())
+        lock.close()
+        stamp = self.repo / f".worktrees/.{prebuild.RUNNER}.fetched"
+        past = time.time() - prebuild.MAIN_FETCH_INTERVAL
+        os.utime(stamp, (past, past))
+        script, _ = self.runner_copy()
+        self.assertIn("second", script.read_text())
+
+    def test_a_removed_runner_is_checked_out_again(self):
+        _, lock = self.runner_copy()
+        lock.close()
+        shutil.rmtree(self.runner)
+        script, _ = self.runner_copy()
+        self.assertIn("first", script.read_text())
+
+    def test_a_running_prebuilder_keeps_its_copy_in_place(self):
+        self.runner_copy()
+        self.publish("second")
+        self.fetch()
+        script, _ = self.runner_copy()
+        self.assertIn("first", script.read_text())
+
+    def test_main_without_the_prebuilder_or_with_symlink_runs_this_one(self):
+        script = self.origin / "scripts/prebuild-release"
+        script.unlink()
+        self.git("commit", "-qam", "removed", cwd=self.origin)
+        self.fetch()
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            self.assertIsNone(prebuild.newest_runner(self.repo))
+        self.assertEqual(stdout.getvalue(), "")
+        self.assertIn("running this checkout's prebuilder", stderr.getvalue())
+
+        script.symlink_to("/bin/true")
+        self.git("add", "-A", cwd=self.origin)
+        self.git("commit", "-qm", "symlinked", cwd=self.origin)
+        self.fetch()
+        with patch("sys.stderr"):
+            self.assertIsNone(prebuild.newest_runner(self.repo))
+
+        # Non-executable prebuild-release is refused.
+        script.unlink()
+        script.write_text("#!/bin/sh\necho nonexec\n")
+        script.chmod(0o644)
+        self.git("add", "-A", cwd=self.origin)
+        self.git("commit", "-qm", "nonexec", cwd=self.origin)
+        self.fetch()
+        with patch("sys.stderr"):
+            self.assertIsNone(prebuild.newest_runner(self.repo))
+
+        # Symlinked runner worktree directory is refused without modifying its target.
+        outside = Path(self.directory.name) / "outside-checkout"
+        outside.mkdir()
+        self.git("init", "-q", "-b", "main", cwd=outside)
+        (outside / "sentinel.txt").write_text("keep\n")
+        shutil.rmtree(self.runner, ignore_errors=True)
+        self.runner.symlink_to(outside)
+        with patch("sys.stderr"):
+            self.assertIsNone(prebuild.newest_runner(self.repo))
+        self.assertEqual((outside / "sentinel.txt").read_text(), "keep\n")
+
+    def test_absent_origin_main_and_failed_fetch_fall_back_cleanly(self):
+        # Failed fetch still runs previously fetched origin/main.
+        self.git("remote", "set-url", "origin", str(Path(self.directory.name) / "missing.git"), cwd=self.repo)
+        script, lock = self.runner_copy()
+        self.assertIn("first", script.read_text())
+        lock.close()
+
+        # Repo with no origin/main ref at all falls back to local checkout on stderr only.
+        local_only = Path(self.directory.name) / "local-only"
+        local_only.mkdir()
+        self.git("init", "-q", "-b", "main", cwd=local_only)
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            self.assertIsNone(prebuild.newest_runner(local_only))
+        self.assertEqual(stdout.getvalue(), "")
+        self.assertIn("running this checkout's prebuilder", stderr.getvalue())
+
+    def hand_over(self, environment):
+        program = ("import importlib.machinery, importlib.util, sys\n"
+                   f"loader = importlib.machinery.SourceFileLoader('prebuild', {PROGRAM_PATH!r})\n"
+                   "spec = importlib.util.spec_from_loader(loader.name, loader)\n"
+                   "prebuild = importlib.util.module_from_spec(spec)\n"
+                   "loader.exec_module(prebuild)\n"
+                   "sys.argv = ['prebuild-release', '--repository', sys.argv[1], 'status']\n"
+                   "prebuild.hand_over(prebuild.Path(sys.argv[2]))\n"
+                   "print('not handed over')\n")
+        return subprocess.run([sys.executable, "-c", program, str(self.repo), str(self.repo)],
+                              env=environment, check=True, capture_output=True, text=True).stdout
+
+    def test_a_run_continues_as_mains_prebuilder_once(self):
+        environment = {name: value for name, value in os.environ.items()
+                       if name != prebuild.HANDED_OVER}
+        self.assertEqual(self.hand_over(environment), f"first 1 held --repository {self.repo} status\n")
+        self.assertEqual(self.hand_over(environment | {prebuild.HANDED_OVER: "1"}), "not handed over\n")
 
 
 class Waited(Exception):

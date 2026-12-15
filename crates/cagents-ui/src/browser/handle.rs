@@ -14,9 +14,8 @@ use url::Url;
 
 use super::{
     BrowserError, BrowserEvent, BrowserInput, BrowserMouseButton, BrowserRestoreState, ButtonState,
-    DelegateRequest, DelegateRequestId, PhysicalViewport, SurfacePlacement, TouchState,
+    DelegateRequest, DelegateRequestId, PhysicalViewport, SurfacePlacement, TouchState, engine,
     fallback::{SubsurfacePosition, WaylandSubsurfaceFactory},
-    runtime,
 };
 
 const COMMAND_CAPACITY: usize = 64;
@@ -620,9 +619,8 @@ impl BrowserHandle {
     pub fn import_cookies(&self, request: super::ImportRequest) -> Result<(), BrowserError> {
         self.mailbox.send(Command::Import(request))
     }
-    /// Registers a browser card on the shared Servo engine thread, or the
-    /// CEF client thread when CEF is selected, starting that thread if it is
-    /// not already running.
+    /// Registers a browser card on the selected engine's thread, starting that
+    /// thread if it is not already running.
     ///
     /// `agent` names the agent's pane this is, whose page runs in the
     /// agent's profile, apart from the person's; only an engine that
@@ -653,7 +651,7 @@ impl BrowserHandle {
         let mailbox = CommandMailbox::new();
         let events = EventBus::new();
         let (teardown, teardown_done) = crossbeam_channel::bounded(0);
-        let registration = runtime::Registration {
+        let registration = engine::Registration {
             mailbox: mailbox.clone(),
             events: events.clone(),
             restore,
@@ -661,13 +659,7 @@ impl BrowserHandle {
             fallback_factory: fallback,
             teardown,
         };
-        if super::cef::selected() {
-            super::cef::register(registration, agent)?;
-        } else if agent.is_some() {
-            return Err(BrowserError::Host(super::AGENT_ENGINE_NEEDED.into()));
-        } else {
-            runtime::register(registration)?;
-        }
+        engine::register(registration, agent)?;
         Ok(Self {
             mailbox,
             events,
@@ -918,7 +910,7 @@ impl BrowserHandle {
         let Some(teardown) = self.teardown.take() else {
             return;
         };
-        if runtime::on_engine_thread() {
+        if engine::on_engine_thread() {
             return;
         }
         // Disconnection is the ordinary end of this wait: the engine drops

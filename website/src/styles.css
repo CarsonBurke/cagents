@@ -3016,9 +3016,10 @@ main:has(> .closing:last-child) + .footer {
   height: 14px;
 }
 
-/* The tightest pane keeps the context ring without its figure, as the app's
-   footer does. */
-.a-slot[data-second] .a-context span:not(.a-ring) {
+/* A pane narrower than 600 pixels, as each of a split pair is, shows the
+   account by its allowance ring alone, as the app's footer does; the model
+   and the context figure stay. */
+.a-slot:not(.a-solo) .a-owner {
   display: none;
 }
 
@@ -3353,16 +3354,6 @@ main:has(> .closing:last-child) + .footer {
   margin: 0;
 }
 
-.a-chips > .a-branch {
-  flex: 0 1 auto;
-  min-width: 0;
-}
-
-.a-branch > span {
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
 .a-status .a-right {
   margin-left: auto;
 }
@@ -3397,7 +3388,13 @@ main:has(> .closing:last-child) + .footer {
     transform: scale(calc(100cqw / 440px));
   }
 
-  .hero-frame :is(.a-corner, .a-end, .a-controls, .a-status, .a-sidebar, .a-branch) {
+  .hero-frame :is(.a-corner, .a-end, .a-controls, .a-status, .a-sidebar) {
+    display: none;
+  }
+
+  /* A 440 pixel pane has the app's narrow footer: the account's ring
+     stands without its name. */
+  .hero-frame .a-owner {
     display: none;
   }
 

@@ -9,7 +9,7 @@ use crate::app::dialog_ui::tests::key_press;
 
 mod completion_choices;
 
-/// `runtime` drawn `width` wide with `shortcuts`: settled, with no branch,
+/// `runtime` drawn `width` wide with `shortcuts`: settled, with no
 /// account choice or offers, accepting drops and able to start fresh.
 pub(super) fn view_with<'a>(
     runtime: &'a Runtime,
@@ -23,10 +23,7 @@ pub(super) fn view_with<'a>(
         shortcuts,
         width,
         0.0,
-        Place {
-            branch: None,
-            works_in: None,
-        },
+        Place { works_in: None },
         true,
         None,
         vec![],
@@ -869,10 +866,7 @@ fn saved_history_composer_offers_attachment_in_its_actions_without_enabling_send
             &shortcuts,
             600.0,
             0.0,
-            Place {
-                branch: None,
-                works_in: None,
-            },
+            Place { works_in: None },
             true,
             None,
             vec![],
@@ -6827,24 +6821,6 @@ pub(super) fn lay_out(
     accounts: Option<ChatAccounts>,
     roles: &[&str],
 ) -> Laid {
-    lay_out_on(
-        runtime,
-        width,
-        accounts,
-        roles,
-        Some("feature/a-long-branch-name"),
-    )
-}
-
-/// [`lay_out`] on `branch`, or in a place with no branch to show, such as a
-/// detached worktree.
-fn lay_out_on(
-    runtime: &Runtime,
-    width: f32,
-    accounts: Option<ChatAccounts>,
-    roles: &[&str],
-    branch: Option<&str>,
-) -> Laid {
     use iced::advanced::{
         Layout,
         widget::{Operation, operation::Focusable},
@@ -6888,10 +6864,7 @@ fn lay_out_on(
         &shortcuts,
         width,
         0.0,
-        Place {
-            branch: branch.map(Into::into),
-            works_in: None,
-        },
+        Place { works_in: None },
         true,
         accounts,
         vec![],
@@ -7389,12 +7362,11 @@ fn footer_starts_and_ends_beneath_the_composer_glyphs() {
         (runtime, handle)
     };
     for width in [320.0_f32, 470.0, 900.0] {
-        // A draft's account is a picker. Leading the row, as it does where
-        // there is no branch to show, its glyph starts beneath the `+`,
-        // inside its own padding, and its hover background stays inside
-        // the composer's edge.
+        // A draft's account is a picker. Leading the row, its glyph starts
+        // beneath the `+`, inside its own padding, and its hover background
+        // stays inside the composer's edge.
         let (runtime, _handle) = draft();
-        let laid = lay_out_on(&runtime, width, Some(fixture_accounts()), &roles, None);
+        let laid = lay_out(&runtime, width, Some(fixture_accounts()), &roles);
         let picker = laid.controls["chat-account-picker"];
         assert!(
             (picker.x + CONTROL_PADDING[1] - glyph_left(&laid)).abs() <= 1.0,
@@ -7420,29 +7392,28 @@ fn footer_starts_and_ends_beneath_the_composer_glyphs() {
             permissions.x + permissions.width <= laid.footer.x + laid.footer.width - step::GAP_M,
             "hover background stays in the column at {width}: {permissions:?}"
         );
-        // A branch, where one is shown, leads in the picker's place: its
-        // icon, then its name.
+        // Once the conversation starts the account is a label, its glyph
+        // where the picker's was.
+        let (runtime, _handle) = furnished_runtime();
         let laid = lay_out(&runtime, width, Some(fixture_accounts()), &roles);
         if FooterFit::for_width(width) == FooterFit::Wide {
-            let branch = laid
+            // A wide footer names the account beside its glyph, which leads
+            // the row beneath `+`.
+            let name = laid
                 .placed_text
                 .iter()
                 .find(|(bounds, text)| {
-                    text.starts_with("feature/") && laid.footer.contains(bounds.center())
+                    text.starts_with("Synthetic account") && laid.footer.contains(bounds.center())
                 })
-                .unwrap_or_else(|| panic!("branch shown at {width}"))
+                .unwrap_or_else(|| panic!("account named at {width}"))
                 .0;
-            let icon_left = branch.x - 12.0 - step::GAP_XS;
+            let icon_left = name.x - f32::from(design::COMPACT_ICON_SIZE) - step::GAP_XS;
             assert!(
                 (icon_left - glyph_left(&laid)).abs() <= 1.0,
-                "branch starts beneath `+` at {width}: {icon_left} vs {}",
+                "account glyph starts beneath `+` at {width}: {icon_left} vs {}",
                 glyph_left(&laid)
             );
         } else {
-            // Once the conversation starts the account is a label, its
-            // glyph where the picker's was.
-            let (runtime, _handle) = furnished_runtime();
-            let laid = lay_out(&runtime, width, Some(fixture_accounts()), &roles);
             let account = laid
                 .footer_names
                 .iter()

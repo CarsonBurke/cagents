@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -176,6 +177,89 @@ class ReleaseWorkflow(unittest.TestCase):
                     self.assertIn("@55cc8345863c7cc4c66a329aec7e433d2d1c52a9", block)
                     if job_name in ("build", "build-macos"):
                         self.assertIn("steps.reuse.outputs.valid != 'true'", block)
+        self.assertIn("run: .github/release-runner-setup\n", jobs()["build"])
+        self.assertIn("run: .github/release-runner-setup --smoke-only\n", jobs()["publish"])
+        self.assertIn("CAGENTS_SMOKE_WORK_DIR: ${{ env.CAGENTS_WORK_ROOT }}/tmp", jobs()["build"])
+        self.assertIn("CAGENTS_SMOKE_WORK_DIR: ${{ env.CAGENTS_WORK_ROOT }}/tmp", jobs()["publish"])
+
+    def test_release_runner_setup_smoke_only_and_default_modes(self):
+        script = ROOT / ".github/release-runner-setup"
+        bad_setup = subprocess.run(
+            [str(script), "--unknown"], capture_output=True, text=True, timeout=HANG_GUARD,
+        )
+        self.assertEqual(bad_setup.returncode, 2)
+        self.assertIn("unknown argument: --unknown", bad_setup.stderr)
+
+        def run_setup(args, *, mnt_avail_k, root_avail_k, post_purge_root_avail_k=None):
+            temp = tempfile.TemporaryDirectory(prefix="runner-setup-")
+            self.addCleanup(temp.cleanup)
+            root = Path(temp.name)
+            stub_bin = root / "bin"
+            stub_bin.mkdir()
+            calls = root / "calls.log"
+            purged = root / "purged"
+            gh_env = root / "github.env"
+            gh_env.write_text("")
+            (stub_bin / "sudo").write_text(
+                f"#!/bin/sh\nprintf '%s\\n' \"$*\" >> {shlex.quote(str(calls))}\n"
+                f"case \"$1\" in rm) : > {shlex.quote(str(purged))} ;; esac\n"
+            )
+            (stub_bin / "mountpoint").write_text(
+                f"#!/bin/sh\nexit {0 if mnt_avail_k > 0 else 1}\n"
+            )
+            after_root = root_avail_k if post_purge_root_avail_k is None else post_purge_root_avail_k
+            (stub_bin / "df").write_text(
+                "#!/bin/sh\n"
+                "case \"$*\" in\n"
+                f"  *' /mnt') printf 'Avail\\n%s\\n' {mnt_avail_k} ;;\n"
+                f"  *' /') if [ -e {shlex.quote(str(purged))} ]; then printf 'Avail\\n%s\\n' {after_root}; "
+                f"else printf 'Avail\\n%s\\n' {root_avail_k}; fi ;;\n"
+                "  *) exit 0 ;;\n"
+                "esac\n"
+            )
+            (stub_bin / "free").write_text("#!/bin/sh\nexit 0\n")
+            for tool in ("sudo", "mountpoint", "df", "free"):
+                (stub_bin / tool).chmod(0o755)
+            env = {
+                "PATH": f"{stub_bin}:{os.environ['PATH']}",
+                "GITHUB_ENV": str(gh_env),
+            }
+            result = subprocess.run(
+                [str(script), *args], env=env, capture_output=True, text=True, timeout=HANG_GUARD,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return calls.read_text().splitlines(), gh_env.read_text().splitlines()
+
+        # Default mode: purges unused toolchains and creates 8G swap on /mnt/cagents.
+        full_calls, full_env = run_setup([], mnt_avail_k=65_000_000, root_avail_k=15_000_000)
+        self.assertIn("sysctl -q -w kernel.apparmor_restrict_unprivileged_userns=0", full_calls)
+        self.assertIn("apt-get -qq install -y bubblewrap", full_calls)
+        self.assertTrue(any(c.startswith("rm -rf /usr/share/dotnet") for c in full_calls))
+        self.assertTrue(any(c.startswith("fallocate -l 8G /mnt/cagents.swap") for c in full_calls))
+        self.assertIn("CAGENTS_WORK_ROOT=/mnt/cagents", full_env)
+
+        # Default mode re-measures / after purging so a larger post-purge / wins over /mnt.
+        post_purge_calls, post_purge_env = run_setup(
+            [], mnt_avail_k=30_000_000, root_avail_k=20_000_000, post_purge_root_avail_k=45_000_000,
+        )
+        self.assertTrue(any(c.startswith("rm -rf /usr/share/dotnet") for c in post_purge_calls))
+        self.assertIn("CAGENTS_WORK_ROOT=/var/cagents", post_purge_env)
+
+        # --smoke-only with >=20 GiB free on /mnt: skips both toolchain purge and swap.
+        smoke_calls, smoke_env = run_setup(["--smoke-only"], mnt_avail_k=65_000_000, root_avail_k=15_000_000)
+        self.assertIn("sysctl -q -w kernel.apparmor_restrict_unprivileged_userns=0", smoke_calls)
+        self.assertIn("apt-get -qq install -y bubblewrap", smoke_calls)
+        self.assertFalse(any(c.startswith("rm -rf ") for c in smoke_calls))
+        self.assertFalse(any("swap" in c for c in smoke_calls))
+        self.assertIn("CAGENTS_WORK_ROOT=/mnt/cagents", smoke_env)
+
+        # --smoke-only when both /mnt and / are <20 GiB: purges / and selects /var/cagents once larger.
+        low_calls, low_env = run_setup(
+            ["--smoke-only"], mnt_avail_k=18_000_000, root_avail_k=14_000_000, post_purge_root_avail_k=38_000_000,
+        )
+        self.assertTrue(any(c.startswith("rm -rf /usr/share/dotnet") for c in low_calls))
+        self.assertFalse(any("swap" in c for c in low_calls))
+        self.assertIn("CAGENTS_WORK_ROOT=/var/cagents", low_env)
 
     def test_sign_and_publish_use_the_same_complete_artifact(self):
         release_jobs = jobs()

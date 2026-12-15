@@ -1,3 +1,13 @@
+//! Browser cards rendered by Servo, the default engine.
+//!
+//! One shared, dedicated engine thread owns a single `servo::Servo` and one
+//! `WebView` per browser card. Each webview keeps its own rendering context, so
+//! it renders directly into its own child `wl_surface` while the constellation,
+//! resource threads and font/image caches behind the engine are shared.
+
+mod input;
+mod surface;
+
 use std::{
     any::Any,
     cell::{Cell, RefCell},
@@ -16,15 +26,16 @@ use euclid::Scale;
 use servo::RenderingContext as _;
 use url::Url;
 
+use self::surface::FallbackSurface;
 use super::{
-    BackendSelection, BrowserBackend, BrowserError, BrowserEvent, BrowserInput, BrowserLifecycle,
-    BrowserRestoreState, DelegateRequest, DelegateRequestId, InitialCookieSite, InputMethodState,
-    PhysicalViewport, SurfacePlacement,
+    AgentPane, BackendSelection, BrowserBackend, BrowserError, BrowserEvent, BrowserInput,
+    BrowserLifecycle, BrowserRestoreState, DelegateRequest, DelegateRequestId, InitialCookieSite,
+    InputMethodState, PhysicalViewport, SurfacePlacement,
     content::CookieRequest,
-    fallback::{FallbackSurface, WaylandSubsurfaceFactory},
+    engine::Registration,
+    fallback::WaylandSubsurfaceFactory,
     handle::{CoalescedCommands, Command, CommandMailbox, EventBus},
-    history::{HistoryStep, NavigationState},
-    input,
+    history::{HistoryStep, LoadReason, NavigationState},
     lifecycle::LifecycleMachine,
 };
 
@@ -58,20 +69,6 @@ fn select_timeout(visible: bool, animating: bool) -> Option<Duration> {
     }
 }
 
-/// Registration of one browser card on the shared Servo engine thread.
-pub(crate) struct Registration {
-    pub mailbox: Arc<CommandMailbox>,
-    pub events: Arc<EventBus>,
-    pub restore: BrowserRestoreState,
-    pub visible: bool,
-    pub fallback_factory: Option<Arc<dyn WaylandSubsurfaceFactory>>,
-    /// Held by the engine for as long as this card owns any Servo or Wayland
-    /// resource. Nothing is ever sent on it: `BrowserHandle::shutdown` waits for
-    /// the paired receiver to disconnect, which is what replaces joining a
-    /// per-card thread.
-    pub teardown: Sender<()>,
-}
-
 /// The process keeps its engine parked between cards, but must join it before
 /// C++ process destructors run. In particular SpiderMonkey's static mutexes
 /// cannot be destroyed while its runtime is still alive on a detached thread.
@@ -92,19 +89,12 @@ static ENGINE: Mutex<EngineRegistry> = Mutex::new(EngineRegistry {
 });
 static ENGINE_GENERATIONS: AtomicU64 = AtomicU64::new(1);
 
-/// Final-process cleanup, installed around the native application's run loop.
+/// Stops the parked engine and waits for Servo's own shutdown on its owning
+/// thread, at the end of the process: see [`ProcessShutdown`].
 ///
-/// Individual card/window teardown must still release Wayland parents first.
-/// This guard then stops the parked engine and waits for Servo's own shutdown
-/// on its owning thread, before main returns to C/C++ process destructors.
-/// Closing the last tab deliberately does not perform this irreversible step.
-pub struct ProcessShutdown;
-
-impl Drop for ProcessShutdown {
-    fn drop(&mut self) {
-        shutdown_registry(&ENGINE);
-        super::cef::shutdown();
-    }
+/// [`ProcessShutdown`]: super::ProcessShutdown
+pub(super) fn shutdown() {
+    shutdown_registry(&ENGINE);
 }
 
 fn shutdown_registry(registry: &Mutex<EngineRegistry>) {
@@ -127,10 +117,6 @@ fn shutdown_registry(registry: &Mutex<EngineRegistry>) {
     }
 }
 
-pub(crate) fn on_engine_thread() -> bool {
-    crate::runtime_state::on_browser_engine_thread()
-}
-
 /// Hands a card to the shared engine thread, starting that thread if no engine
 /// is currently live.
 ///
@@ -140,7 +126,15 @@ pub(crate) fn on_engine_thread() -> bool {
 /// instance and the GL surface are genuinely per card, and those stay per card:
 /// each webview keeps its own `RenderingContext`, so Servo gives it its own
 /// painter and its own Wayland subsurface.
-pub(crate) fn register(registration: Registration) -> Result<(), BrowserError> {
+///
+/// Servo has one profile for every page, so it opens no agent's pane.
+pub(super) fn register(
+    registration: Registration,
+    agent: Option<AgentPane>,
+) -> Result<(), BrowserError> {
+    if agent.is_some() {
+        return Err(BrowserError::Host(super::AGENT_ENGINE_NEEDED.into()));
+    }
     let mut slot = lock_registry();
     if slot.shutting_down {
         return Err(BrowserError::ThreadStopped);
@@ -1040,6 +1034,18 @@ fn read_document_cookies(servo: &servo::Servo, request: CookieRequest) {
     }
 }
 
+/// Servo opens a page the card navigates to with the destination's cookie
+/// site. An entry the card revisits has no document that led to it, so Servo
+/// opens it with an opaque one.
+impl From<LoadReason> for InitialCookieSite {
+    fn from(reason: LoadReason) -> Self {
+        match reason {
+            LoadReason::Navigate => Self::Destination,
+            LoadReason::Revisit => Self::Opaque,
+        }
+    }
+}
+
 /// Moves a live webview one entry back (`-1`) or forward (`1`) in the card's
 /// history, returning whether there was an entry to move to.
 fn traverse_webview(
@@ -1284,7 +1290,9 @@ impl CardSession {
         let navigation = self.navigation.borrow();
         restore.url = navigation.url().clone();
         (restore.history, restore.history_index) = navigation.entries();
-        restore.initial_cookie_site = navigation.unsent_cookie_site(&restore.url);
+        restore.initial_cookie_site = navigation
+            .unsent_load(&restore.url)
+            .map_or(InitialCookieSite::Opaque, InitialCookieSite::from);
     }
 }
 
@@ -1436,14 +1444,14 @@ impl servo::WebViewDelegate for BrowserDelegate {
         self.guard(|| {
             let (waiting, entries, current) = {
                 let mut navigation = self.navigation.borrow_mut();
-                let waiting = navigation.servo_history_changed(entries, current);
+                let waiting = navigation.engine_history_changed(entries, current);
                 let (entries, current) = navigation.entries();
                 (waiting, entries, current)
             };
-            if let Some((url, cookie_site)) = waiting {
-                match cookie_site {
-                    InitialCookieSite::Destination => webview.load(url),
-                    InitialCookieSite::Opaque => webview.load_with_opaque_cookie_site(url),
+            if let Some((url, reason)) = waiting {
+                match reason {
+                    LoadReason::Navigate => webview.load(url),
+                    LoadReason::Revisit => webview.load_with_opaque_cookie_site(url),
                 }
             }
             self.events
@@ -2057,14 +2065,17 @@ mod tests {
 
         let events = EventBus::new();
         let (teardown, teardown_done) = crossbeam_channel::bounded(0);
-        register(Registration {
-            mailbox: CommandMailbox::new(),
-            events: events.clone(),
-            restore: restore_state(),
-            visible: true,
-            fallback_factory: None,
-            teardown,
-        })
+        register(
+            Registration {
+                mailbox: CommandMailbox::new(),
+                events: events.clone(),
+                restore: restore_state(),
+                visible: true,
+                fallback_factory: None,
+                teardown,
+            },
+            None,
+        )
         .expect("a dead registry entry must be replaced, not reported as failure");
 
         // A replacement engine really ran this card: with no Wayland factory it
@@ -2100,14 +2111,17 @@ mod tests {
         let _registry = engine_test_lock();
         let open = |events: Arc<EventBus>| {
             let (teardown, teardown_done) = crossbeam_channel::bounded(0);
-            register(Registration {
-                mailbox: CommandMailbox::new(),
-                events,
-                restore: restore_state(),
-                visible: true,
-                fallback_factory: None,
-                teardown,
-            })
+            register(
+                Registration {
+                    mailbox: CommandMailbox::new(),
+                    events,
+                    restore: restore_state(),
+                    visible: true,
+                    fallback_factory: None,
+                    teardown,
+                },
+                None,
+            )
             .expect("registration reaches a live engine");
             assert!(
                 matches!(
@@ -2293,14 +2307,14 @@ mod tests {
         });
         // Servo went back within its own list rather than loading the first
         // page again as a third entry.
-        assert_eq!(navigation.borrow().servo_entries(), both.as_slice());
+        assert_eq!(navigation.borrow().engine_entries(), both.as_slice());
         assert!(!traverse_webview(&webview, &navigation, -1));
 
         assert!(traverse_webview(&webview, &navigation, 1));
         spin_until("Forward", &|history, loaded| {
             *history == (both.clone(), 1) && loaded && webview.url() == Some(second.clone())
         });
-        assert_eq!(navigation.borrow().servo_entries(), both.as_slice());
+        assert_eq!(navigation.borrow().engine_entries(), both.as_slice());
         assert!(!traverse_webview(&webview, &navigation, 1));
 
         // Two addresses entered in quick succession: Servo ignores a load

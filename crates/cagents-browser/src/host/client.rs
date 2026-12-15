@@ -2,11 +2,12 @@
 
 use std::{
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
 };
 
 use cagents_browser::{
     agent,
+    keyring::PasswordStore,
     protocol::{self as wire, Event, PaneId, Request},
 };
 use cef::*;
@@ -26,10 +27,17 @@ const SWITCHES: &[(&str, Option<&str>)] = &[
         "enable-features",
         Some("Vulkan,DefaultANGLEVulkan,VulkanFromANGLE"),
     ),
-    // Until the keyring probe arrives (issue #5557, phase 4): Chromium's own
-    // detection can open a keyring password dialog that blocks cookies.
-    ("password-store", Some("basic")),
 ];
+
+/// The store the person's profile keeps its cookie key in, which the pane
+/// host chooses before CEF starts. Chromium's own choice could open a
+/// keyring password dialog that holds every cookie until it is answered.
+static PASSWORD_STORE: OnceLock<PasswordStore> = OnceLock::new();
+
+/// Names the password store for the browser process's command line.
+pub fn set_password_store(store: PasswordStore) {
+    let _ = PASSWORD_STORE.set(store);
+}
 
 #[derive(Clone)]
 struct Application;
@@ -60,6 +68,13 @@ wrap_app! {
                     Some(value) => command_line.append_switch_with_value(Some(&name), Some(&CefString::from(*value))),
                     None => command_line.append_switch(Some(&name)),
                 }
+            }
+            if !crate::snapshot::role() {
+                let store = PASSWORD_STORE.get().copied().unwrap_or(PasswordStore::Basic);
+                command_line.append_switch_with_value(
+                    Some(&CefString::from("password-store")),
+                    Some(&CefString::from(store.switch())),
+                );
             }
         }
 
