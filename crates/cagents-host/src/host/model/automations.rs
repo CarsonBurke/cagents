@@ -2317,7 +2317,7 @@ impl Registry {
                 .map_err(|e| e.to_string())?;
             if another_open {
                 return Err(
-                    "The automation is moving to an open project; it answers once it has".into(),
+                    "The automation's project closed; it moves to an open project once its idle agent has closed".into(),
                 );
             }
         }

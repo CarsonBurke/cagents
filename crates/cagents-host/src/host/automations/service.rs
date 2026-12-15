@@ -577,9 +577,9 @@ pub(super) struct Moves {
 /// Moves each automation answering prompts in every project whose own
 /// project closed to the first open project, keeping it on or off. One
 /// still running moves at a later look, as does one whose idle agent can't
-/// be closed yet, reported in [`Moves::failed`]. With no project open there is nowhere to move: closing the last
-/// one turned them off. The caller holds shared control admission and is
-/// the only one starting their runs.
+/// be closed yet, reported in [`Moves::failed`]. With no project open there
+/// is nowhere to move: closing the last one turned them off. The caller
+/// holds shared control admission and is the only one starting their runs.
 pub(super) fn move_stranded(host: &SharedHost) -> Result<Moves, String> {
     let registry = agent_execution::registry(host)?;
     let (stranded, project) = {
