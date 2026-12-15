@@ -2146,6 +2146,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
             );
         }
         drop(read_part);
+        let _relayout_stand_ins = flow_layout::hold_relayout_stand_ins();
         let content_part = layout_part("anchored content");
         let layouts_before = virtualized::column_layouts();
         let changes_before = virtualized::layout_change_epoch();

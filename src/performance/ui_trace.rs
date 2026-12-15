@@ -52,6 +52,10 @@ pub enum Phase {
 }
 
 pub fn enabled() -> bool {
+    #[cfg(any(test, feature = "test-support"))]
+    if FORCE_ENABLED.with(Cell::get) {
+        return true;
+    }
     #[cfg(feature = "development")]
     {
         static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -118,6 +122,23 @@ impl Entry {
 /// total without adding to it.
 pub fn part(phase: Phase, label: &'static str) -> Scope {
     Scope(enabled().then(|| Entry::new(phase, Box::from(label), false)))
+}
+
+/// Records an observed duration under `(phase, label)` without adding to the
+/// phase's UI-thread busy total or logging a slow UI-thread call (for example,
+/// how long visible long text waited for its off-thread layout).
+pub fn sample(phase: Phase, label: &'static str, duration: Duration) {
+    if !enabled() {
+        return;
+    }
+    RECORDER.with_borrow_mut(|recorder| {
+        recorder
+            .labels
+            .entry((phase, Box::from(label)))
+            .or_default()
+            .add(duration);
+        recorder.roll();
+    });
 }
 
 /// Times one `update`, named by its message's variants, such as
@@ -193,12 +214,48 @@ impl Drop for Scope {
 }
 
 thread_local! {
+    #[cfg(any(test, feature = "test-support"))]
+    static FORCE_ENABLED: Cell<bool> = const { Cell::new(false) };
     static UPDATE_DEPTH: Cell<usize> = const { Cell::new(0) };
     /// The outermost update's message, which names its projection.
     static UPDATE_LABEL: RefCell<Box<str>> = RefCell::new(Box::from(""));
     static RECORDER: RefCell<Recorder> = RefCell::new(Recorder::new());
     /// Moments waiting for the next presented frame, by what they began.
     static AWAITING_FRAME: RefCell<Vec<(&'static str, Instant)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Runs `f` with tracing enabled on the current thread and returns every
+/// recorded `(phase, label)`'s `(count, total, max)`.
+#[cfg(any(test, feature = "test-support"))]
+pub fn capture_labels(f: impl FnOnce()) -> HashMap<(Phase, Box<str>), (u64, Duration, Duration)> {
+    struct Restore {
+        was_enabled: bool,
+        previous: Option<Recorder>,
+    }
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            FORCE_ENABLED.with(|flag| flag.set(self.was_enabled));
+            if let Some(previous) = self.previous.take() {
+                RECORDER.with_borrow_mut(|recorder| *recorder = previous);
+            }
+        }
+    }
+    let previous =
+        RECORDER.with_borrow_mut(|recorder| std::mem::replace(recorder, Recorder::new()));
+    let was_enabled = FORCE_ENABLED.with(|flag| flag.replace(true));
+    let mut guard = Restore {
+        was_enabled,
+        previous: Some(previous),
+    };
+    f();
+    FORCE_ENABLED.with(|flag| flag.set(guard.was_enabled));
+    let recorded = RECORDER
+        .with_borrow_mut(|recorder| std::mem::replace(recorder, guard.previous.take().unwrap()));
+    recorded
+        .labels
+        .into_iter()
+        .map(|(key, stat)| (key, (stat.count, stat.total, stat.max)))
+        .collect()
 }
 
 /// Logs, when the shell next presents a frame, how long it has been since

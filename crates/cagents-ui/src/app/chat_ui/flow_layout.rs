@@ -25,32 +25,213 @@ struct Entries {
 }
 pub(super) type Handle = Rc<RefCell<Entry>>;
 
+#[derive(Default)]
+struct RedrawState {
+    frame: u64,
+    last_scroll_y: Option<f32>,
+    /// `-1` when scrolling up, `+1` when scrolling down (default `+1`).
+    direction: i8,
+}
+
+#[derive(Default)]
+struct NearbyPass {
+    seen_visible: bool,
+    above: Vec<Handle>,
+    below: Vec<Handle>,
+}
+
 thread_local! {
     // Weak UI-thread handles let temporary approval/readers receive results
     // without retaining parked paragraphs or requiring a CachedItem owner.
     static REQUESTS: RefCell<HashMap<u64,std::rc::Weak<RefCell<Entry>>>> = RefCell::default();
-    // Requests for rows mounted around the viewport, from a transcript
-    // column's redraw until its end, when the column publishes them.
-    static NEARBY: RefCell<Vec<(Target, Request)>> = const { RefCell::new(Vec::new()) };
+    // Per-target redraw frame counter and travel direction, used to reset
+    // placeholder grace windows when text leaves view and to prioritize
+    // nearby look-ahead in the direction of travel.
+    static REDRAW: RefCell<HashMap<Target, RedrawState>> = RefCell::default();
+    // Set for the duration of one transcript column's `RedrawRequested` pass.
+    static ACTIVE_REDRAW: std::cell::Cell<Option<(Target, u64)>> = const { std::cell::Cell::new(None) };
+    // Entries mounted around the viewport, collected during the column's
+    // nearby pass and published after visible rows' requests.
+    static NEARBY: RefCell<NearbyPass> = RefCell::default();
+    // Active multi-pass relayout depth (e.g. `scroll::Anchor::layout` on
+    // resize) and the Flow layouts temporarily evicted between pass 1 and pass 2
+    // of the same layout. Always cleared when the outermost guard drops so
+    // genuinely evicted rows never retain geometry past `layout()`.
+    static RELAYOUT_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static RELAYOUT_STAND_INS: RefCell<HashMap<(Target, u64, usize), Arc<Prepared>>> = RefCell::default();
+}
+
+/// Scoped guard around a multi-pass layout (such as `scroll::Anchor::layout`
+/// during a window resize) that lets a Flow block temporarily evicted on pass 1
+/// and immediately re-mounted on pass 2 keep its previous Flow layout as a
+/// visual stand-in instead of flashing blank.
+pub(super) struct RelayoutStandIns;
+
+pub(super) fn hold_relayout_stand_ins() -> RelayoutStandIns {
+    RELAYOUT_DEPTH.with(|depth| depth.set(depth.get() + 1));
+    RelayoutStandIns
+}
+
+impl Drop for RelayoutStandIns {
+    fn drop(&mut self) {
+        let remaining = RELAYOUT_DEPTH.with(|depth| {
+            let next = depth.get().saturating_sub(1);
+            depth.set(next);
+            next
+        });
+        if remaining == 0 {
+            RELAYOUT_STAND_INS.with(|stashed| stashed.borrow_mut().clear());
+        }
+    }
+}
+
+/// Stashes a Flow layout dropped during an active multi-pass relayout so a
+/// re-mounted widget for the same logical block in the next pass can use it as
+/// a stand-in. Does nothing outside [`hold_relayout_stand_ins`].
+pub(super) fn stash_relayout_stand_in(
+    target: Target,
+    identity: u64,
+    start: usize,
+    prepared: Arc<Prepared>,
+) {
+    if RELAYOUT_DEPTH.with(|depth| depth.get() > 0) {
+        RELAYOUT_STAND_INS.with(|stashed| {
+            stashed
+                .borrow_mut()
+                .insert((target, identity, start), prepared);
+        });
+    }
+}
+
+/// Recovers a Flow layout stashed earlier in the same multi-pass relayout.
+pub(super) fn take_relayout_stand_in(
+    target: Target,
+    identity: u64,
+    start: usize,
+) -> Option<Arc<Prepared>> {
+    if RELAYOUT_DEPTH.with(|depth| depth.get() == 0) {
+        return None;
+    }
+    RELAYOUT_STAND_INS.with(|stashed| stashed.borrow_mut().remove(&(target, identity, start)))
 }
 
 /// The longest source a row mounted around the viewport, but outside it,
 /// shapes before it scrolls into view. Shaping takes milliseconds up to here,
 /// so the layout is usually ready by the time the row is seen; a longer one
-/// would occupy the one Flow worker, and hold its geometry, for a row the
-/// reader may never reach, so it waits until it is seen.
+/// would occupy a Flow worker, and hold its geometry, for a row the reader
+/// may never reach, so it waits until it is seen.
 const NEARBY_BYTES: usize = 64 * 1024;
 
-/// Queues `request`, for a row mounted around the viewport, until the column
-/// that visited it publishes it after its visible rows' requests.
-pub(super) fn queue_nearby(target: Target, request: Request) {
-    NEARBY.with(|nearby| nearby.borrow_mut().push((target, request)));
+/// Marks the start of a transcript column's redraw pass for `target`.
+pub(super) fn begin_redraw(target: Target) {
+    let frame = REDRAW.with(|redraw| {
+        let mut redraw = redraw.borrow_mut();
+        if redraw.len() >= 64 && !redraw.contains_key(&target) {
+            let live: HashSet<Target> = REQUESTS.with(|requests| {
+                requests
+                    .borrow()
+                    .values()
+                    .filter_map(|entry| entry.upgrade()?.borrow().target)
+                    .collect()
+            });
+            redraw.retain(|existing, _| live.contains(existing));
+        }
+        let state = redraw.entry(target).or_default();
+        let next = state.frame.wrapping_add(1);
+        state.frame = if next == 0 { 1 } else { next };
+        state.frame
+    });
+    ACTIVE_REDRAW.with(|active| active.set(Some((target, frame))));
+    NEARBY.with(|nearby| {
+        let mut nearby = nearby.borrow_mut();
+        nearby.seen_visible = false;
+        nearby.above.clear();
+        nearby.below.clear();
+    });
 }
 
-/// Publishes the requests [`queue_nearby`] has queued since it last did.
+/// The active column redraw frame for `target`, if inside its redraw pass.
+pub(super) fn active_redraw_frame(target: Target) -> Option<u64> {
+    ACTIVE_REDRAW.with(|active| active.get().filter(|(t, _)| *t == target).map(|(_, f)| f))
+}
+
+/// The most recent column redraw frame observed for `target`, if any.
+pub(super) fn current_redraw_frame(target: Target) -> Option<u64> {
+    REDRAW.with(|redraw| {
+        redraw
+            .borrow()
+            .get(&target)
+            .map(|state| state.frame)
+            .filter(|&frame| frame != 0)
+    })
+}
+
+/// Records the scroll container's vertical offset for `target`, updating its
+/// travel direction so look-ahead shapes rows ahead of the reader first.
+pub(super) fn note_scroll(target: Target, scroll_y: f32) {
+    REDRAW.with(|redraw| {
+        let mut redraw = redraw.borrow_mut();
+        let state = redraw.entry(target).or_default();
+        if let Some(previous) = state.last_scroll_y
+            && (scroll_y - previous).abs() > 1.0
+        {
+            state.direction = if scroll_y < previous { -1 } else { 1 };
+        }
+        state.last_scroll_y = Some(scroll_y);
+    });
+}
+
+/// Marks that the column's top-to-bottom nearby traversal has reached the
+/// visible viewport, so entries visited afterward lie below it.
+pub(super) fn note_nearby_visible() {
+    NEARBY.with(|nearby| nearby.borrow_mut().seen_visible = true);
+}
+
+/// Queues `entry`, for a row mounted around the viewport, until the column
+/// that visited it publishes its nearby requests after visible rows' requests.
+pub(super) fn queue_nearby_entry(entry: &Handle) {
+    let has_active_pass = ACTIVE_REDRAW.with(|active| active.get().is_some());
+    NEARBY.with(|nearby| {
+        let mut nearby = nearby.borrow_mut();
+        if has_active_pass && !nearby.seen_visible {
+            nearby.above.push(entry.clone());
+        } else {
+            nearby.below.push(entry.clone());
+        }
+    });
+}
+
+/// Publishes the nearby requests collected since the column's redraw began,
+/// ordered in the direction of travel and closest to the viewport first.
 pub(super) fn publish_nearby(shell: &mut iced::advanced::Shell<'_, Message>) {
-    for (target, request) in NEARBY.with(|nearby| std::mem::take(&mut *nearby.borrow_mut())) {
-        shell.publish(action(Action::FlowRequest(target, request)));
+    let active = ACTIVE_REDRAW.with(|active| active.take());
+    let direction = active
+        .and_then(|(target, _)| {
+            REDRAW.with(|redraw| redraw.borrow().get(&target).map(|state| state.direction))
+        })
+        .unwrap_or(1);
+    let (mut above, below) = NEARBY.with(|nearby| {
+        let mut nearby = nearby.borrow_mut();
+        nearby.seen_visible = false;
+        (
+            std::mem::take(&mut nearby.above),
+            std::mem::take(&mut nearby.below),
+        )
+    });
+    // `Visit` walks top-to-bottom: reversing `above` puts the row closest to
+    // the top edge of the viewport first, matching `below` (closest to bottom
+    // edge first).
+    above.reverse();
+    let ordered = if direction < 0 {
+        above.into_iter().chain(below)
+    } else {
+        below.into_iter().chain(above)
+    };
+    for (order, entry) in ordered.enumerate() {
+        let order = u32::try_from(order).unwrap_or(u32::MAX);
+        if let Some((target, request)) = entry.borrow_mut().request_nearby_ordered(order) {
+            shell.publish(action(Action::FlowRequest(target, request)));
+        }
     }
 }
 pub(super) fn find(target: Target, request: &Request) -> Option<Handle> {
@@ -76,6 +257,12 @@ pub(super) struct Entry {
     /// Whether the outstanding request is for a row outside the viewport,
     /// which waits behind seen rows for a worker.
     nearby: bool,
+    /// Priority rank assigned during the last nearby pass (smaller = closer to
+    /// the viewport in the direction of travel).
+    nearby_order: u32,
+    /// The column redraw frame on which this entry was last seen in the
+    /// viewport (`None` if requested outside a column redraw pass).
+    seen_frame: Option<u64>,
     deferred: Option<u64>,
     failed: bool,
     ready: Option<Arc<Prepared>>,
@@ -352,6 +539,8 @@ impl Cache {
             attempt: 0,
             requested: false,
             nearby: false,
+            nearby_order: u32::MAX,
+            seen_frame: None,
             deferred: None,
             failed: false,
             ready: None,
@@ -536,6 +725,7 @@ impl Entry {
     /// needs one and none is outstanding.
     pub(super) fn request(&mut self) -> Option<Request> {
         self.nearby = false;
+        self.seen_frame = self.target.and_then(active_redraw_frame);
         self.next_request()
     }
     /// As [`Self::request`], for text mounted around the viewport but
@@ -543,13 +733,28 @@ impl Entry {
     /// Its request goes out to its target, so text not yet bound to one
     /// asks for nothing, rather than mark a request outstanding that no one
     /// sends and so never ask again.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn request_nearby(&mut self) -> Option<(Target, Request)> {
+        self.request_nearby_ordered(u32::MAX)
+    }
+    fn request_nearby_ordered(&mut self, order: u32) -> Option<(Target, Request)> {
         let target = self.target?;
         if self.source_len > NEARBY_BYTES {
             return None;
         }
-        let request = self.next_request()?;
+        self.nearby_order = order;
+        let was_nearby = self.nearby;
         self.nearby = true;
+        let Some(request) = self.next_request() else {
+            if !was_nearby
+                && self.seen_frame.is_none_or(|seen| {
+                    current_redraw_frame(target).is_none_or(|frame| seen == frame)
+                })
+            {
+                self.nearby = false;
+            }
+            return None;
+        };
         Some((target, request))
     }
     fn next_request(&mut self) -> Option<Request> {
@@ -572,6 +777,7 @@ impl Entry {
             key,
             source: self.source.clone(),
             source_revision: self.source_revision,
+            nearby: self.nearby,
             cancelled: self.cancelled.clone(),
             admission: None,
             #[cfg(test)]
@@ -635,6 +841,7 @@ pub struct Request {
     key: Key,
     source: Source,
     source_revision: u64,
+    nearby: bool,
     cancelled: Arc<AtomicBool>,
     // Last: a final Request drops its own source before the output guard.
     // Every admitted outcome, including None and JoinError, carries this.
@@ -694,9 +901,12 @@ pub(super) fn has_deferred(target: Target) -> bool {
         })
     })
 }
-/// `target`'s layouts that wait for a worker, those for rows the reader sees
-/// first: only the first of them gets the worker.
+/// `target`'s layouts that wait for a worker: currently visible rows first
+/// (with `<= NEARBY_BYTES` blocks ahead of giant blocks to prevent starvation),
+/// followed by nearby look-ahead rows in travel-direction order. A `> NEARBY_BYTES`
+/// block that scrolled out of view while waiting is dropped until seen again.
 pub(super) fn deferred_requests(target: Target) -> Vec<Request> {
+    let current_frame = current_redraw_frame(target);
     let mut deferred: Vec<_> = REQUESTS.with(|requests| {
         requests
             .borrow()
@@ -707,11 +917,27 @@ pub(super) fn deferred_requests(target: Target) -> Vec<Request> {
                 if entry.target != Some(target) || entry.deferred.is_none() {
                     return None;
                 }
-                Some((entry.nearby, entry.next_request()?))
+                let currently_visible = !entry.nearby
+                    && entry
+                        .seen_frame
+                        .is_none_or(|seen| current_frame.is_none_or(|frame| seen == frame));
+                if !currently_visible {
+                    if entry.source_len > NEARBY_BYTES {
+                        entry.deferred = None;
+                        return None;
+                    }
+                    entry.nearby = true;
+                }
+                let priority = if currently_visible {
+                    (0u8, u32::from(entry.source_len > NEARBY_BYTES), entry.id)
+                } else {
+                    (1u8, entry.nearby_order, entry.id)
+                };
+                Some((priority, entry.next_request()?))
             })
             .collect()
     });
-    deferred.sort_by_key(|(nearby, _)| *nearby);
+    deferred.sort_by_key(|(priority, _)| *priority);
     deferred.into_iter().map(|(_, request)| request).collect()
 }
 
@@ -759,16 +985,30 @@ impl OutputAdmission {
 }
 
 pub(super) fn run(target: Target, request: Request) -> Result<Task<Message>, u64> {
-    // One shaping job, no waiting worker queue. Deferred live entries become
-    // eligible when that job completes; redraw alone cannot create a busy loop.
-    run_with_slots(target, request, application_capacity!(1))
+    // Up to two shaping jobs in flight, with one slot reserved for visible
+    // text: a nearby look-ahead job only starts when both slots are free, so
+    // long jumps never wait behind off-screen work and two visible blocks can
+    // shape in parallel.
+    run_with_slots_policy(target, request, application_capacity!(2), 2)
 }
+#[cfg(test)]
 fn run_with_slots(
+    target: Target,
+    request: Request,
+    slots: Arc<tokio::sync::Semaphore>,
+) -> Result<Task<Message>, u64> {
+    run_with_slots_policy(target, request, slots, 1)
+}
+fn run_with_slots_policy(
     target: Target,
     mut request: Request,
     slots: Arc<tokio::sync::Semaphore>,
+    min_available_for_nearby: usize,
 ) -> Result<Task<Message>, u64> {
     let epoch = COMPLETED.load(Ordering::Acquire);
+    if request.nearby && slots.available_permits() < min_available_for_nearby {
+        return Err(epoch);
+    }
     let permit = WorkSlot(Some(slots.try_acquire_owned().map_err(|_| epoch)?));
     request.admission = Some(OutputAdmission::new(request.source.clone(), permit));
     let fonts = Fonts::of(request.key.version);
@@ -842,8 +1082,8 @@ fn run_with_slots(
 /// the application's database.
 ///
 /// A kept system holds the faces it loaded until the fonts change, even after
-/// transcripts release their caches. Flow runs one worker at a time, so that
-/// is at most one idle system.
+/// transcripts release their caches. Flow runs at most two workers at a time,
+/// so that is at most two idle systems.
 struct Fonts {
     version: graphics_text::Version,
     db: cosmic_text::fontdb::Database,
@@ -2963,4 +3203,180 @@ impl Entry {
             .as_ref()
             .map(|(_, _, _, attempt)| attempt.clone())
     }
+}
+
+/// One of the two Flow worker slots is reserved for visible text: a nearby
+/// look-ahead job only starts when both slots are free, so jumping to a new
+/// page never waits behind off-screen work, while two visible paragraphs can
+/// shape in parallel (#7960).
+#[test]
+fn visible_flow_request_is_not_blocked_by_in_flight_nearby_request() {
+    let cache = Cache::default();
+    let target = Target {
+        card: CardId::new(),
+        generation: 0,
+    };
+    let make = |identity: u64| {
+        let entry = cache.entry(identity, vec![Span::new("w".repeat(4096))].into());
+        {
+            let mut e = entry.borrow_mut();
+            e.configure(720.0, iced::Pixels(16.0), iced::Font::DEFAULT);
+            e.bind_target(target);
+        }
+        entry
+    };
+    let nearby1 = make(1);
+    let nearby2 = make(2);
+    let visible1 = make(3);
+    let visible2 = make(4);
+
+    let (_, req_n1) = nearby1.borrow_mut().request_nearby().expect("nearby 1");
+    let (_, req_n2) = nearby2.borrow_mut().request_nearby().expect("nearby 2");
+    let req_v1 = visible1.borrow_mut().request().expect("visible 1");
+    let req_v2 = visible2.borrow_mut().request().expect("visible 2");
+
+    // Private 2-slot semaphore with policy `min_available_for_nearby = 2`.
+    let slots = Arc::new(tokio::sync::Semaphore::new(2));
+    let _task_n1 = run_with_slots_policy(target, req_n1, slots.clone(), 2)
+        .expect("first nearby takes slot 1 when both slots are free");
+    assert!(
+        run_with_slots_policy(target, req_n2, slots.clone(), 2).is_err(),
+        "second nearby defers so slot 2 stays reserved for visible text"
+    );
+    let _task_v1 = run_with_slots_policy(target, req_v1, slots.clone(), 2)
+        .expect("visible request immediately takes the reserved slot");
+    assert!(
+        run_with_slots_policy(target, req_v2.clone(), slots.clone(), 2).is_err(),
+        "third concurrent job defers once both slots are busy"
+    );
+
+    // When both slots are free, two visible requests can run in parallel.
+    let slots2 = Arc::new(tokio::sync::Semaphore::new(2));
+    let visible3 = make(5);
+    let req_v3 = visible3.borrow_mut().request().expect("visible 3");
+    let _t1 =
+        run_with_slots_policy(target, req_v2, slots2.clone(), 2).expect("first visible admitted");
+    let _t2 = run_with_slots_policy(target, req_v3, slots2.clone(), 2)
+        .expect("second visible admitted in parallel");
+}
+
+/// Deferred prioritization puts currently-visible blocks ahead of off-screen
+/// blocks, smaller visible blocks ahead of >64 KiB blocks, and drops stale
+/// off-screen >64 KiB blocks until they enter view again (#7960).
+#[test]
+fn deferred_requests_prioritize_visible_over_stale_and_huge_offscreen_blocks() {
+    let cache = Cache::default();
+    let target = Target {
+        card: CardId::new(),
+        generation: 0,
+    };
+    let make = |identity: u64, bytes: usize| {
+        let entry = cache.entry(identity, vec![Span::new("w".repeat(bytes))].into());
+        {
+            let mut e = entry.borrow_mut();
+            e.configure(720.0, iced::Pixels(16.0), iced::Font::DEFAULT);
+            e.bind_target(target);
+        }
+        entry
+    };
+
+    // Frame 1: a huge block and a normal block were visible and deferred.
+    begin_redraw(target);
+    let stale_huge = make(10, 70 * 1024);
+    let stale_normal = make(11, 4096);
+    let req_stale_huge = stale_huge.borrow_mut().request().unwrap();
+    let req_stale_normal = stale_normal.borrow_mut().request().unwrap();
+    stale_huge.borrow_mut().defer(&req_stale_huge, u64::MAX);
+    stale_normal.borrow_mut().defer(&req_stale_normal, u64::MAX);
+    publish_nearby(&mut iced::advanced::Shell::new(&mut Vec::new()));
+
+    // Frame 2: scrolled away from frame 1's entries; now a new huge block and
+    // a new normal block are visible, plus a nearby entry.
+    begin_redraw(target);
+    let visible_huge = make(12, 70 * 1024);
+    let visible_normal = make(13, 4096);
+    let nearby = make(14, 4096);
+    let req_vis_huge = visible_huge.borrow_mut().request().unwrap();
+    let req_vis_normal = visible_normal.borrow_mut().request().unwrap();
+    let (_, req_nearby) = nearby.borrow_mut().request_nearby_ordered(0).unwrap();
+    visible_huge.borrow_mut().defer(&req_vis_huge, u64::MAX);
+    visible_normal.borrow_mut().defer(&req_vis_normal, u64::MAX);
+    nearby.borrow_mut().defer(&req_nearby, u64::MAX);
+    publish_nearby(&mut iced::advanced::Shell::new(&mut Vec::new()));
+
+    let retried = deferred_requests(target);
+    // Expected order:
+    // 1. visible_normal (currently visible, <= 64 KiB)
+    // 2. visible_huge (currently visible, > 64 KiB)
+    // 3. nearby (nearby_order = 0)
+    // 4. stale_normal (demoted to nearby, nearby_order = u32::MAX)
+    // stale_huge is dropped (off-screen > 64 KiB) and its deferred flag cleared.
+    assert_eq!(retried.len(), 4);
+    assert!(visible_normal.borrow().accepts(&retried[0]));
+    assert!(!retried[0].nearby);
+    assert!(visible_huge.borrow().accepts(&retried[1]));
+    assert!(!retried[1].nearby);
+    assert!(nearby.borrow().accepts(&retried[2]));
+    assert!(retried[2].nearby);
+    assert!(stale_normal.borrow().accepts(&retried[3]));
+    assert!(retried[3].nearby);
+    assert!(
+        stale_huge.borrow().deferred.is_none(),
+        "off-screen >64 KiB entry clears deferred so it can request again when seen"
+    );
+}
+
+/// A visible Flow widget rendered outside `observed_column` on the same target
+/// (such as a queued prompt or standalone reader) has `seen_frame == None` and
+/// must NOT be dropped (even when >64 KiB) or demoted to `nearby` when the
+/// transcript column advances its redraw frame (#7960).
+#[test]
+fn non_column_visible_flow_entries_are_not_dropped_or_demoted_by_column_redraws() {
+    let cache = Cache::default();
+    let target = Target {
+        card: CardId::new(),
+        generation: 0,
+    };
+    let make = |identity: u64, bytes: usize| {
+        let entry = cache.entry(identity, vec![Span::new("w".repeat(bytes))].into());
+        {
+            let mut e = entry.borrow_mut();
+            e.configure(720.0, iced::Pixels(16.0), iced::Font::DEFAULT);
+            e.bind_target(target);
+        }
+        entry
+    };
+
+    // Frame 1 inside observed_column advances REDRAW[target].frame to 1.
+    begin_redraw(target);
+    publish_nearby(&mut iced::advanced::Shell::new(&mut Vec::new()));
+
+    // Non-column visible Flow widgets request outside any column redraw pass
+    // (ACTIVE_REDRAW is None), so their `seen_frame` must remain `None`.
+    let non_column_huge = make(20, 70 * 1024);
+    let non_column_normal = make(21, 4096);
+    let req_huge = non_column_huge.borrow_mut().request().unwrap();
+    let req_normal = non_column_normal.borrow_mut().request().unwrap();
+    assert_eq!(non_column_huge.borrow().seen_frame, None);
+    assert_eq!(non_column_normal.borrow().seen_frame, None);
+    non_column_huge.borrow_mut().defer(&req_huge, u64::MAX);
+    non_column_normal.borrow_mut().defer(&req_normal, u64::MAX);
+
+    // Frame 2 inside observed_column advances REDRAW[target].frame to 2.
+    begin_redraw(target);
+    let col_nearby = make(22, 4096);
+    let (_, req_col_nearby) = col_nearby.borrow_mut().request_nearby_ordered(0).unwrap();
+    col_nearby.borrow_mut().defer(&req_col_nearby, u64::MAX);
+    publish_nearby(&mut iced::advanced::Shell::new(&mut Vec::new()));
+
+    // Both non-column visible entries remain visible (neither dropped nor demoted)
+    // and sort ahead of the column's off-screen nearby entry.
+    let retried = deferred_requests(target);
+    assert_eq!(retried.len(), 3);
+    assert!(non_column_normal.borrow().accepts(&retried[0]));
+    assert!(!retried[0].nearby);
+    assert!(non_column_huge.borrow().accepts(&retried[1]));
+    assert!(!retried[1].nearby);
+    assert!(col_nearby.borrow().accepts(&retried[2]));
+    assert!(retried[2].nearby);
 }
