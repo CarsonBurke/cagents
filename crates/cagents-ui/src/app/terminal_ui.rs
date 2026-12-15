@@ -1270,13 +1270,60 @@ impl Cagents {
         })
     }
 
-    pub(super) fn terminal_find_view(&self, card: CardId) -> Option<Element<'_, Message>> {
+    pub(super) fn hash_terminal_find(&self, card: CardId, hasher: &mut impl std::hash::Hasher) {
+        use std::hash::Hash as _;
+        if let Some(find) = self.terminal_find.get(&card) {
+            true.hash(hasher);
+            find.selection_reset.hash(hasher);
+            find.select_all_request.hash(hasher);
+            find.open.hash(hasher);
+            if find.open {
+                find.query.hash(hasher);
+                find.case_sensitive.hash(hasher);
+                find.focused.hash(hasher);
+                find.selected.hash(hasher);
+                find.truncated.hash(hasher);
+                find.request.hash(hasher);
+                (Arc::as_ptr(&find.matches) as *const () as usize).hash(hasher);
+                find.matches.len().hash(hasher);
+            }
+        } else {
+            false.hash(hasher);
+        }
+    }
+
+    pub(super) fn hash_terminal_context(&self, card: CardId, hasher: &mut impl std::hash::Hasher) {
+        use std::hash::Hash as _;
+        if let Some(context) = self
+            .terminal_context
+            .as_ref()
+            .filter(|context| context.card == card)
+        {
+            true.hash(hasher);
+            context.point.x.to_bits().hash(hasher);
+            context.point.y.to_bits().hash(hasher);
+            if let Some(selection) = context.selection {
+                true.hash(hasher);
+                selection.start_row.hash(hasher);
+                selection.start_column.hash(hasher);
+                selection.end_row.hash(hasher);
+                selection.end_column.hash(hasher);
+            } else {
+                false.hash(hasher);
+            }
+            context.link.as_ref().map(Url::as_str).hash(hasher);
+        } else {
+            false.hash(hasher);
+        }
+    }
+
+    pub(super) fn terminal_find_view(&self, card: CardId) -> Option<Element<'static, Message>> {
         let find = self.terminal_find.get(&card).filter(|find| find.open)?;
         let message = |action| Message::TerminalFind(action);
         // A foreground surface owns Enter even if a click refocuses find.
         let can_step = !self.workspace_inputs_blocked();
         let input = crate::interaction::focused_key(
-            crate::ui_controls::field::search("Find in terminal scrollback", &find.query)
+            crate::ui_controls::field::search("Find in terminal scrollback", find.query.clone())
                 .id(input_id(card))
                 .on_input(move |query| Message::TerminalFind(Action::Query(card, query)))
                 .on_focus(message(Action::Focus(card, true)))
@@ -1358,7 +1405,7 @@ impl Cagents {
     pub(super) fn terminal_menu(
         &self,
         card: CardId,
-    ) -> Option<Vec<crate::ui_controls::MenuItem<'_, Message>>> {
+    ) -> Option<Vec<crate::ui_controls::MenuItem<'static, Message>>> {
         use crate::ui_controls::{menu_divider, menu_item};
         let context = self
             .terminal_context

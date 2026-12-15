@@ -1202,6 +1202,12 @@ impl Cagents {
         Some((slot, self.slots_target() == Some(card)))
     }
 
+    pub(super) fn hash_slot_frame(&self, card: CardId, hasher: &mut impl std::hash::Hasher) {
+        use std::hash::Hash as _;
+        self.slots_tab_slot(card).hash(hasher);
+        self.slot_place(card).hash(hasher);
+    }
+
     /// Frames a slot's pane under a band naming its slot, outlined in the
     /// accent with "Opens here" in the band on the slot what is opened next
     /// goes into. Every slot has the same frame and band, so the mark moving

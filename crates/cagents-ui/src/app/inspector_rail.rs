@@ -13,7 +13,7 @@ pub(super) const RAIL_WIDTH: f32 =
     design::PRIMARY_CONTROL_SIZE + 2.0 * pane_inspector::CARD_PADDING;
 
 /// What the rail says.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) struct Summary {
     /// The activity block's glyph, or the inspector's own icon for a pane
     /// whose activity is not shown.
@@ -83,11 +83,11 @@ impl Cagents {
 
     /// `card`'s rail: one control that expands the inspector over the
     /// content, on a narrow card of the inspector's own surface.
-    pub(super) fn inspector_rail(&self, card: CardId) -> Element<'_, Message> {
+    pub(super) fn inspector_rail(&self, card: CardId) -> Element<'static, Message> {
         let summary = self.inspector_rail_summary(card);
         let label = summary.label();
         let tip = summary.tip(&self.settings.keyboard_shortcuts);
-        let mut marks: Vec<Element<'_, Message>> = vec![
+        let mut marks: Vec<Element<'static, Message>> = vec![
             widget::container(inspector_activity::status_mark(summary.glyph))
                 .center_x(Length::Fill)
                 .center_y(Length::Fixed(design::PRIMARY_CONTROL_SIZE))

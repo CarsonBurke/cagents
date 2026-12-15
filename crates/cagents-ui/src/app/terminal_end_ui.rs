@@ -467,6 +467,37 @@ impl Cagents {
         Task::none()
     }
 
+    pub(super) fn hash_ended_terminal_footer(
+        &self,
+        card: CardId,
+        session: &TerminalSession,
+        pane_offers_actions: bool,
+        hasher: &mut impl std::hash::Hasher,
+    ) {
+        use std::hash::Hash as _;
+        let report = terminal_end_report(session);
+        report.status.hash(hasher);
+        report.headline.hash(hasher);
+        std::mem::discriminant(&report.outcome).hash(hasher);
+        report.at_unix_ms.hash(hasher);
+        if report.at_unix_ms.is_some_and(|at| at > 0) {
+            // `time_caption(&Calendar::now(), at)` formats relative to today's
+            // local date ("Today at …", "Yesterday at …").
+            let today = jiff::Zoned::now().date();
+            (today.year(), today.month(), today.day()).hash(hasher);
+        }
+        session.transcript_path.hash(hasher);
+        pane_offers_actions.hash(hasher);
+        if !pane_offers_actions {
+            let relaunch = self.terminal_relaunch(card, session);
+            std::mem::discriminant(&relaunch).hash(hasher);
+            self.terminal_relaunch_may_open_conversation(card, session)
+                .hash(hasher);
+            terminal_process_name(session).as_ref().hash(hasher);
+            session.launch.working_directory.hash(hasher);
+        }
+    }
+
     /// The footer an ended terminal shows under its final screen: how the
     /// process ended, when, and what can be done next. Under a failed pane,
     /// or one a Retry is checking, the pane's own controls already offer

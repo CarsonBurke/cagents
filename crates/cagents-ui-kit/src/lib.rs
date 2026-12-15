@@ -64,6 +64,7 @@ pub mod pull_request_review;
 pub mod question;
 pub mod reorder;
 pub mod repository_widget;
+pub mod retained_subtree;
 #[doc(hidden)]
 pub mod revision;
 pub mod settings_widgets;

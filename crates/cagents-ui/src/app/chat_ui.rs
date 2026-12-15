@@ -16542,7 +16542,10 @@ impl Cagents {
     }
     /// Shown over a terminal while it is being switched to native chat, which
     /// can take as long as the daemon does to answer.
-    pub(super) fn terminal_switch_progress(&self, card: CardId) -> Option<Element<'_, Message>> {
+    pub(super) fn terminal_switch_progress(
+        &self,
+        card: CardId,
+    ) -> Option<Element<'static, Message>> {
         if !self.terminal_switch_pending(card) {
             return None;
         }

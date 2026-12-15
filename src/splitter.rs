@@ -4,6 +4,8 @@
 //! remain with the caller, so the same splitter can resize either edge without
 //! duplicating event handling or performing I/O from the view.
 
+use std::borrow::Cow;
+
 use cosmic::iced::advanced::Renderer as _;
 use cosmic::{
     Element, Renderer, Theme,
@@ -44,7 +46,7 @@ pub struct Splitter<'a, Message> {
     /// Whether it draws its rule while nothing hovers, focuses or drags it.
     rule_at_rest: bool,
     id: Id,
-    label: &'a str,
+    label: Cow<'a, str>,
     on_resize: Box<dyn Fn(f32) -> Message + 'a>,
     on_finish: Box<dyn Fn() -> Message + 'a>,
 }
@@ -53,7 +55,7 @@ impl<'a, Message: 'a> Splitter<'a, Message> {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         id: Id,
-        label: &'a str,
+        label: impl Into<Cow<'a, str>>,
         width: f32,
         min: f32,
         max: f32,
@@ -72,7 +74,7 @@ impl<'a, Message: 'a> Splitter<'a, Message> {
             modal_open,
             rule_at_rest: true,
             id,
-            label,
+            label: label.into(),
             on_resize: Box::new(on_resize),
             on_finish: Box::new(on_finish),
         }
@@ -478,7 +480,7 @@ impl<'view, Message: 'view> Widget<Message, Theme, Renderer> for Splitter<'view,
             f64::from(x + width),
             f64::from(y + height),
         ));
-        node.set_label(self.label);
+        node.set_label(self.label.as_ref());
         node.set_numeric_value(f64::from(self.width));
         node.set_min_numeric_value(f64::from(self.min));
         node.set_max_numeric_value(f64::from(self.max));
