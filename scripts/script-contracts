@@ -82,10 +82,10 @@ FIXTURE_HOME_HELPERS = ("scripts/fixture_home.py", "tests/fixtures/lib/fixture-h
 # private user runs in place of providers and GitHub.
 REHEARSAL_SCRIPTS = (*FIXTURE_HOME_HELPERS, "scripts/rehearse-update", "scripts/git-ancestry.sh", "scripts/native_slots.py",
                      *(f"scripts/rehearse_update_{module}.py" for module in (
-                         "records", "run", "restart", "fault", "standby_fault", "pty", "driver", "queued", "carried")))
+                         "records", "run", "restart", "fault", "standby_fault", "pty", "driver", "queued", "carried", "reviewer")))
 REHEARSAL_FIXTURES = tuple(f"tests/fixtures/{fixture}" for fixture in (
     "chat-composer-claude.sh", "fixture-gh.sh", "rehearsal-codex.sh", "rehearsal-codex.py",
-    "codex-tool-rows.py", "terminal-escape-codex.py"))
+    "codex-tool-rows.py", "codex-permission-review.py", "terminal-escape-codex.py"))
 
 JOBS = (
     Job("native evidence", suites=(
@@ -306,7 +306,8 @@ JOBS = (
         Suite("update rehearsal startup bind fixture", "tests/rehearse_update_retry_bind.py",
               sources=("tests/fixtures/rehearsal-startup-bind.c",)),
         Suite("update rehearsal Codex peer", "tests/rehearse_codex.py",
-              sources=("tests/fixtures/rehearsal-codex.py", "tests/fixtures/codex-tool-rows.py")),
+              sources=("tests/fixtures/rehearsal-codex.py", "tests/fixtures/codex-tool-rows.py",
+                       "tests/fixtures/codex-permission-review.py")),
     )),
 )
 

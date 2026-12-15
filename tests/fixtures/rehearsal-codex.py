@@ -25,6 +25,7 @@ import socket
 import stat
 import threading
 import time
+import types
 import uuid
 
 sys.dont_write_bytecode = True
@@ -220,6 +221,47 @@ def scenario_class(peer, storage, listener):
 
 
 
+def load_fixture(name, filename):
+    spec = importlib.util.spec_from_file_location(name, Path(__file__).with_name(filename))
+    loaded = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(loaded)
+    return loaded
+
+
+# A prompt containing this asks to run the tests and waits on the approval,
+# for the Permission reviewer to answer (--permission-reviewer).
+PERMISSION_PROMPT = "Permission rehearsal"
+
+
+def answering_peer(review):
+    """The tool-rows peer, except where the Permission reviewer is involved.
+
+    The reviewer's own turns, which start with its instructions, get
+    codex-permission-review.py's verdicts, and a prompt naming
+    PERMISSION_PROMPT asks to run the tests and waits on the approval. Every
+    other conversation plays the tool rows exactly as before.
+    """
+    base = review.peer
+
+    class Scenario(review.Scenario):
+        def __init__(self):
+            base.Scenario.__init__(self)
+            self.approval = None
+
+        def _request(self, frame, codex_home):
+            method, identifier = frame.get("method"), frame.get("id")
+            if method is None and identifier is not None:
+                if self.approval is not None and identifier == self.approval[0]:
+                    return self._answered(identifier, frame)
+            elif method == "turn/start":
+                text = review.prompt_text(frame.get("params") or {})
+                if review.ANSWERING in text or PERMISSION_PROMPT in text:
+                    return review.Scenario._request(self, frame, codex_home)
+            return base.Scenario._request(self, frame, codex_home)
+
+    return types.SimpleNamespace(Scenario=Scenario, serve=base.serve)
+
+
 def serve_stdio(peer, home, record, incoming, outgoing):
     """Answer account probes without a listener or conversation persistence."""
     scenario = peer.Scenario()
@@ -274,10 +316,7 @@ def main():
            runtime=os.environ.get("XDG_RUNTIME_DIR"))
     try:
         runtime = private_directory(Path(os.environ["XDG_RUNTIME_DIR"]))
-        source = Path(__file__).with_name("codex-tool-rows.py")
-        spec = importlib.util.spec_from_file_location("rehearsal_codex_peer", source)
-        peer = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(peer)
+        peer = answering_peer(load_fixture("rehearsal_codex_review", "codex-permission-review.py"))
         args = sys.argv[1:]
         if not any(arg == "--listen" or arg.startswith("--listen=") for arg in args):
             if "app-server" not in args:

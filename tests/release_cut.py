@@ -725,7 +725,7 @@ class ReleaseCut(unittest.TestCase):
         self.assertEqual(self.release("rehearse", "0.2.4").returncode, 0)
         self.assertEqual(sum(line.startswith("release download") for line in self.log("gh.log")), 1)
 
-    def test_rehearsal_reads_ended_provider_capability_from_the_published_source_tag(self):
+    def test_rehearsal_reads_what_the_published_source_tag_supports(self):
         candidate = self.bundle(self.fix, where=self.root / "candidate", version="0.2.6")
         bundle = self.root / "bundles/0.2.6"
         shutil.copytree(candidate, bundle)
@@ -741,6 +741,13 @@ class ReleaseCut(unittest.TestCase):
         marker.write_text("ended-provider\n")
         self.git("add", str(marker.relative_to(publisher)), cwd=publisher)
         self.git("commit", "-qm", "test: publish the ended-provider capability", cwd=publisher)
+        # It also has the Permission reviewer's own command, from before it
+        # was a built-in automation.
+        reviewer = publisher / "crates/cagents-cli/src/control/permission_review.rs"
+        reviewer.parent.mkdir(parents=True, exist_ok=True)
+        reviewer.write_text("// the Permission reviewer's own command\n")
+        self.git("add", str(reviewer.relative_to(publisher)), cwd=publisher)
+        self.git("commit", "-qm", "test: publish the Permission reviewer's own command", cwd=publisher)
         self.git("tag", "-a", "v0.2.5", "-m", "published fixture", cwd=publisher)
         self.git("push", "-q", "origin", "refs/tags/v0.2.5", cwd=publisher)
         self.git("push", "-q", "origin", f"{self.fix}:refs/tags/v0.2.2")
@@ -750,7 +757,7 @@ class ReleaseCut(unittest.TestCase):
         self.tool(self.bin / "git", r"""#!/bin/bash
 # Only the published tag's reads fail; release first reads main to compare its tooling.
 if [[ ${3:-} == "${FIXTURE_GIT_FAIL:-never}" && ( $3 != cat-file || ${4:-} == blob )
-      && ( $3 != ls-remote || " $* " == *" refs/tags/"* ) ]]; then
+      && ( $3 != ls-remote || " $* " == *" refs/tags/"* ) && ${!#} == *"${FIXTURE_GIT_FAIL_PATH:-}" ]]; then
     echo 'fixture Git failure' >&2
     exit 1
 fi
@@ -758,18 +765,22 @@ exec /usr/bin/git "$@"
 """)
         (self.root / "published").write_text("v0.2.5\n")
         passed = self.host / ".cache/cagents-release-rehearsal/passed-0.2.6.txt"
-        for operation, error in (("ls-remote", "read"),
-                                 ("fetch", "fetch"),
-                                 ("ls-tree", "inspect rehearsal capabilities in"),
-                                 ("cat-file", "read rehearsal capabilities in")):
-            with self.subTest(git_failure=operation):
+        for operation, path, error in (("ls-remote", "", "read"),
+                                       ("fetch", "", "fetch"),
+                                       ("ls-tree", "permission_review.rs", "inspect the Permission reviewer in"),
+                                       ("ls-tree", "release-rehearsal-capabilities.txt",
+                                        "inspect rehearsal capabilities in"),
+                                       ("cat-file", "", "read rehearsal capabilities in")):
+            with self.subTest(git_failure=operation, path=path):
                 self.env["FIXTURE_GIT_FAIL"] = operation
+                self.env["FIXTURE_GIT_FAIL_PATH"] = path
                 result = self.release("rehearse", "0.2.6")
                 self.assertNotEqual(result.returncode, 0, result.stdout)
                 self.assertIn(f"cannot {error} published source tag v0.2.5", result.stderr)
                 self.assertFalse(passed.exists())
                 self.assertEqual(self.log("rehearse.log"), [])
         self.env.pop("FIXTURE_GIT_FAIL")
+        self.env.pop("FIXTURE_GIT_FAIL_PATH")
         for version, supported in (("0.2.2", False), ("0.2.4", False), ("0.2.5", True)):
             with self.subTest(version=version):
                 (self.root / "published").write_text(f"v{version}\n")
@@ -778,6 +789,8 @@ exec /usr/bin/git "$@"
                 run = [line for line in self.log("rehearse.log") if " run " in line][-1]
                 self.assertIn(f"--old-version {version}", run)
                 self.assertEqual("--ended-provider" in run, supported)
+                self.assertEqual("--permission-reviewer" in run.split(), supported)
+                self.assertEqual("has its own Permission reviewer" in result.stdout, supported)
                 self.assertNotIn("--expect-refusal", run)
         self.assertEqual(len(self.log("rehearse-heads.log")), 3)
         self.assertEqual(self.git("for-each-ref", "refs/tags", "refs/remotes"), refs)

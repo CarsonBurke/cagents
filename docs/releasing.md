@@ -528,6 +528,12 @@ pushing a tag any other way skips these checks.
      inventory before the update begins, including when the provider
      outlives the worker. Published 0.2.3 and 0.2.4 run the standard matrix
      without that seed;
+   - when the published source tag still has the Permission reviewer's own
+     command (`crates/cagents-cli/src/control/permission_review.rs`, 0.2.9
+     through 0.2.12), it turns the reviewer on and has it decide a request
+     with `--permission-reviewer`. After the update, the built-in automation
+     must have carried the reviewer over and closed its agents. A source
+     without that command skips this seed;
    - the published build's own updater finds the cut in a file feed made
      from the cut bundle, checks its signature against the release keys, and
      updates;
