@@ -98,8 +98,9 @@ sha256sum < "$3/release-metadata.json" | cut -d' ' -f1
 class ReleaseWorkflow(unittest.TestCase):
     def test_the_hosted_workflow_requires_the_exact_commit_status_before_signing(self):
         release_jobs = jobs()
-        admit, linux_shard, build, macos, sign = (
-            release_jobs[name] for name in ("admit", "build-linux-shard", "build", "build-macos", "sign")
+        admit, linux_shard, build, macos_shard, macos, sign = (
+            release_jobs[name]
+            for name in ("admit", "build-linux-shard", "build", "build-macos-shard", "build-macos", "sign")
         )
         gate = next(step for step in admit.split("      - name:") if "scripts/release-actions require-tests" in step)
         self.assertIn("if: steps.admit.outputs.sign == 'true'", gate)
@@ -109,6 +110,7 @@ class ReleaseWorkflow(unittest.TestCase):
         self.assertIn("statuses: read", admit)
         self.assertIn("actions: read", admit)
         self.assertIn("prepared_linux: ${{ steps.prepared-linux.outputs.artifact_id }}", admit)
+        self.assertIn("prepared_macos: ${{ steps.prepared-macos.outputs.artifact_id }}", admit)
         self.assertIn("needs: admit", linux_shard)
         self.assertIn("needs.admit.result == 'success'", linux_shard)
         self.assertIn("needs.admit.outputs.prepared_linux == ''", linux_shard)
@@ -120,7 +122,14 @@ class ReleaseWorkflow(unittest.TestCase):
         self.assertIn("needs: [admit, build, build-macos]", sign)
         self.assertIn("needs.admit.result == 'success'", sign)
         self.assertIn("COMMIT: ${{ needs.admit.outputs.commit }}", sign)
-        self.assertIn("needs: admit", macos)
+        self.assertIn("needs: admit", macos_shard)
+        self.assertIn("runs-on: macos-15", macos_shard)
+        self.assertIn("needs.admit.result == 'success'", macos_shard)
+        self.assertIn("needs.admit.outputs.prepared_macos == ''", macos_shard)
+        self.assertNotIn("RELEASE_SIGNING_KEY", macos_shard)
+        for shard in ("ui", "core"):
+            self.assertIn(f"shard: {shard}", macos_shard)
+        self.assertIn("needs: [admit, build-macos-shard]", macos)
         self.assertIn("runs-on: macos-15", macos)
         self.assertIn("ref: ${{ needs.admit.outputs.commit || github.sha }}", macos)
         self.assertIn("needs.admit.result == 'success' && needs.admit.outputs.sign == 'true'", macos)
@@ -165,6 +174,8 @@ class ReleaseWorkflow(unittest.TestCase):
         self.assertIn("retention-days: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'"
                       " && 7 || 1 }}", upload)
         for skipped_step in (
+            "Take the Apple Silicon ui shard",
+            "Take the Apple Silicon core shard",
             "Restore the Apple Silicon compilation cache",
             "Install the release build toolchains",
             "Build and inspect the Apple Silicon package and disk image",
@@ -185,6 +196,12 @@ class ReleaseWorkflow(unittest.TestCase):
                 "release-linux-sherpa-onnx-v1-",
             )),
             ("build", ("release-smoke-rootfs-v1-", "release-linux-rootfs-v1-", "release-linux-sccache-v1-")),
+            ("build-macos-shard", (
+                "release-macos-sccache-v2-",
+                "release-macos-ghostty-vt-v1-zig0.17.1-",
+                "install-macos.sh",
+                "release-macos-sherpa-onnx-v1-",
+            )),
             ("build-macos", ("release-macos-sccache-v1-",)),
             ("publish", ("release-smoke-rootfs-v1-",)),
         ):
@@ -213,6 +230,12 @@ class ReleaseWorkflow(unittest.TestCase):
             jobs()["build"],
         )
         self.assertIn("run: .github/release-runner-setup\n", jobs()["build"])
+        self.assertIn("--stage-only \"$RUNNER_TEMP/macos-shard\" --subset \"$SHARD\"", jobs()["build-macos-shard"])
+        self.assertIn("name: macos-shard-${{ matrix.shard }}\n", jobs()["build-macos-shard"])
+        self.assertIn("overwrite: true", jobs()["build-macos-shard"])
+        for shard in ("ui", "core"):
+            self.assertIn(f"name: macos-shard-{shard}\n", jobs()["build-macos"])
+        self.assertIn("--prebuilt \"$PREBUILT_DIR\" --dmg", jobs()["build-macos"])
         self.assertIn("run: .github/release-runner-setup --smoke-only\n", jobs()["publish"])
         self.assertIn("CAGENTS_SMOKE_WORK_DIR: ${{ env.CAGENTS_WORK_ROOT }}/tmp", jobs()["build"])
         self.assertIn("CAGENTS_SMOKE_WORK_DIR: ${{ env.CAGENTS_WORK_ROOT }}/tmp", jobs()["publish"])
@@ -1036,8 +1059,17 @@ class ReleaseActions(unittest.TestCase):
     def test_macos_packages_the_exact_source_and_version_for_tags_and_dispatch(self):
         packager = self.repo / "scripts/package-macos"
         self.tool(packager, "#!/bin/sh\n"
-                  'test ! -e .git && test "$#" = 3 && test "$1" = --dmg && test "$2" = --output || exit 9\n'
-                  'printf "%s\n" "$VERSION" "$SOURCE_DATE_EPOCH" "$3"\n')
+                  'test ! -e .git || exit 9\n'
+                  'if [ "$1" = --stage-only ]; then\n'
+                  '  printf "%s\\n" "$VERSION" "$SOURCE_DATE_EPOCH" "$1" "$2" "$3" "$4" '
+                  '"${GHOSTTY_VT_CACHE_DIR-UNSET}" "${CAGENTS_SHERPA_ONNX_CACHE_DIR-UNSET}"\n'
+                  'elif [ "$1" = --prebuilt ]; then\n'
+                  '  for b in cagents cagentsd cagents-ui cagents-dictate; do test -x "$2/$b" || exit 11; done\n'
+                  '  printf "%s\\n" "$VERSION" "$SOURCE_DATE_EPOCH" "$1" "$2" "$3" "$4" "$5"\n'
+                  'else\n'
+                  '  test "$#" = 3 && test "$1" = --dmg && test "$2" = --output || exit 9\n'
+                  '  printf "%s\\n" "$VERSION" "$SOURCE_DATE_EPOCH" "$3"\n'
+                  'fi\n')
         sha = self.release_commit(VERSION, "actions")
         packager.write_text("#!/bin/sh\nexit 9\n")
         step = "Build and inspect the Apple Silicon package and disk image"
@@ -1052,6 +1084,42 @@ class ReleaseActions(unittest.TestCase):
                 self.assertEqual(result.stdout.splitlines(), [VERSION, self.git("show", "-s", "--format=%ct", sha),
                                                               str(scratch / "macos-dist")])
                 self.assertEqual(self.outputs(), {"version": VERSION})
+
+        # Exercise the PREBUILT_DIR (sharded assembly) branch, including chmod 0755 from 0644.
+        prebuilt_scratch = self.root / "sharded-macos-assembly"
+        prebuilt_dir = prebuilt_scratch / "macos-prebuilt"
+        prebuilt_dir.mkdir(parents=True)
+        for name in ("cagents", "cagentsd", "cagents-ui", "cagents-dictate"):
+            binary = prebuilt_dir / name
+            binary.write_text("#!/bin/sh\n")
+            binary.chmod(0o644)
+        assembled = self.run_step(step, sha, ADMITTED_VERSION=VERSION, RUNNER_TEMP=str(prebuilt_scratch),
+                                  PREBUILT_DIR=str(prebuilt_dir))
+        self.assertEqual(assembled.returncode, 0, assembled.stderr)
+        self.assertEqual(assembled.stdout.splitlines(), [
+            VERSION, self.git("show", "-s", "--format=%ct", sha),
+            "--prebuilt", str(prebuilt_dir), "--dmg", "--output", str(prebuilt_scratch / "macos-dist"),
+        ])
+        self.assertEqual(self.outputs(), {"version": VERSION})
+
+        # Exercise the Build Apple Silicon release shard step for both ui and core.
+        shard_step = "Build Apple Silicon release shard"
+        for shard, ghostty, sherpa in (
+            ("ui", "", ""),
+            ("core", str(self.root / "gcache"), str(self.root / "scache")),
+        ):
+            with self.subTest(shard=shard):
+                scratch = self.root / f"shard-{shard}"
+                scratch.mkdir()
+                result = self.run_step(shard_step, sha, ADMITTED_VERSION=VERSION, RUNNER_TEMP=str(scratch),
+                                       SHARD=shard, GHOSTTY_VT_CACHE_DIR=ghostty,
+                                       CAGENTS_SHERPA_ONNX_CACHE_DIR=sherpa)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.splitlines(), [
+                    VERSION, self.git("show", "-s", "--format=%ct", sha),
+                    "--stage-only", str(scratch / "macos-shard"), "--subset", shard,
+                    ghostty or "UNSET", sherpa or "UNSET",
+                ])
 
     def test_macos_verifies_the_mounted_inputs_and_detaches_on_failure(self):
         sha = self.git("rev-parse", "HEAD")

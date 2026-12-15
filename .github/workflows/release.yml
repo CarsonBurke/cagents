@@ -45,6 +45,7 @@ jobs:
       commit: ${{ steps.admit.outputs.commit }}
       sign: ${{ steps.admit.outputs.sign }}
       prepared_linux: ${{ steps.prepared-linux.outputs.artifact_id }}
+      prepared_macos: ${{ steps.prepared-macos.outputs.artifact_id }}
     steps:
       - name: Check out the tagged commit with its history and tags
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -77,6 +78,14 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           COMMIT: ${{ steps.admit.outputs.commit }}
         run: scripts/release-actions prepared-bundle "$COMMIT"
+      - name: Check for a prepared Apple Silicon bundle
+        id: prepared-macos
+        if: steps.admit.outputs.sign == 'true'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMIT: ${{ steps.admit.outputs.commit }}
+        run: scripts/release-actions prepared-bundle "$COMMIT" macos
 
   build-linux-shard:
     name: Build Linux shard (${{ matrix.shard }})
@@ -472,12 +481,178 @@ jobs:
           compression-level: 0
           retention-days: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 7 || 1 }}
 
-  build-macos:
-    name: Qualify the Apple Silicon bundle
+  build-macos-shard:
+    name: Build Apple Silicon shard (${{ matrix.shard }})
     needs: admit
     if: >-
-      !cancelled() && ((needs.admit.result == 'success' && needs.admit.outputs.sign == 'true')
+      !cancelled() && ((needs.admit.result == 'success' && needs.admit.outputs.sign == 'true'
+      && needs.admit.outputs.prepared_macos == '')
       || (github.event_name == 'workflow_dispatch' && needs.admit.result == 'skipped' && inputs.verify_macos))
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - shard: ui
+            sccache_size: 3G
+          - shard: core
+            sccache_size: 2G
+    runs-on: macos-15
+    timeout-minutes: 240
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the release source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ needs.admit.outputs.commit || github.sha }}
+          persist-credentials: false
+      - name: Restore the Apple Silicon shard compilation cache
+        id: macos-sccache
+        continue-on-error: true
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ runner.temp }}/sccache-cache
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/index
+            ~/.cargo/git/db
+          key: release-macos-sccache-v2-${{ matrix.shard }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-${{ github.sha }}
+          restore-keys: |
+            release-macos-sccache-v2-${{ matrix.shard }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-
+            release-macos-sccache-v2-${{ matrix.shard }}-
+      - name: Restore the Apple Silicon Ghostty VT cache
+        id: macos-ghostty-cache
+        if: matrix.shard == 'core'
+        continue-on-error: true
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/ghostty-vt-cache
+          key: release-macos-ghostty-vt-v1-zig0.17.1-${{ hashFiles('crates/ghostty-vt-sys/upstream/SHA256SUMS', 'crates/ghostty-vt-sys/build.rs', 'scripts/package-macos', 'install-macos.sh') }}
+      - name: Restore the Apple Silicon sherpa-onnx cache
+        id: macos-sherpa-cache
+        if: matrix.shard == 'core'
+        continue-on-error: true
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/sherpa-onnx-cache
+          key: release-macos-sherpa-onnx-v1-${{ hashFiles('scripts/sherpa-onnx-libs') }}
+      - name: Install the release build toolchains
+        shell: bash
+        env:
+          SHARD: ${{ matrix.shard }}
+          SCCACHE_SIZE: ${{ matrix.sccache_size }}
+          MACOS_SCCACHE_OUTCOME: ${{ steps.macos-sccache.outcome }}
+          MACOS_GHOSTTY_OUTCOME: ${{ steps.macos-ghostty-cache.outcome }}
+          MACOS_SHERPA_OUTCOME: ${{ steps.macos-sherpa-cache.outcome }}
+        run: |
+          test "$(uname -m)" = arm64
+          cargo --version  # rustup reads the pinned rust-toolchain.toml
+          if [[ $MACOS_SCCACHE_OUTCOME != success ]]; then
+            rm -rf -- "$RUNNER_TEMP/sccache-cache" ~/.cargo/registry/cache ~/.cargo/registry/index ~/.cargo/git/db
+          fi
+          if [[ $SHARD == core ]]; then
+            if [[ $MACOS_GHOSTTY_OUTCOME != success ]]; then
+              rm -rf -- "$RUNNER_TEMP/ghostty-vt-cache"
+            fi
+            if [[ $MACOS_SHERPA_OUTCOME != success ]]; then
+              rm -rf -- "$RUNNER_TEMP/sherpa-onnx-cache"
+            fi
+            mkdir -p "$RUNNER_TEMP/ghostty-vt-cache" "$RUNNER_TEMP/sherpa-onnx-cache"
+            zig_name=zig-aarch64-macos-0.17.1
+            archive="$RUNNER_TEMP/$zig_name.tar.xz"
+            curl --disable --proto '=https' --tlsv1.2 --fail --location \
+              "https://ziglang.org/download/0.17.1/$zig_name.tar.xz" --output "$archive"
+            printf '%s  %s\n' 75f1bc7a1e9852f17ec9a0c1895f767c4ec56d46bc8a834920eece1d0359dd8d "$archive" \
+              | shasum -a 256 --check --strict
+            tar -xJf "$archive" -C "$RUNNER_TEMP"
+            printf '%s\n' "$RUNNER_TEMP/$zig_name" >> "$GITHUB_PATH"
+            rm -f -- "$archive"
+          fi
+          sccache_name=sccache-v0.21.0-aarch64-apple-darwin
+          sccache_archive="$RUNNER_TEMP/$sccache_name.tar.gz"
+          curl --disable --proto '=https' --tlsv1.2 --fail --location \
+            "https://github.com/mozilla/sccache/releases/download/v0.21.0/$sccache_name.tar.gz" --output "$sccache_archive"
+          printf '%s  %s\n' 64d017986906adbec6cadbae46d3c43ede9ce9a330c5a79fc4f00aaa80abecb1 "$sccache_archive" \
+            | shasum -a 256 --check --strict
+          mkdir -p "$RUNNER_TEMP/sccache-bin" "$RUNNER_TEMP/sccache-cache"
+          tar -xzf "$sccache_archive" -C "$RUNNER_TEMP/sccache-bin" --strip-components=1 "$sccache_name/sccache"
+          chmod 0755 "$RUNNER_TEMP/sccache-bin/sccache"
+          rm -f -- "$sccache_archive"
+          {
+            printf 'RUSTC_WRAPPER=%s\n' "$RUNNER_TEMP/sccache-bin/sccache"
+            printf 'SCCACHE_DIR=%s\n' "$RUNNER_TEMP/sccache-cache"
+            printf 'SCCACHE_CACHE_SIZE=%s\n' "$SCCACHE_SIZE"
+            printf 'SCCACHE_IDLE_TIMEOUT=0\n'
+          } >> "$GITHUB_ENV"
+      - name: Build Apple Silicon release shard
+        shell: bash
+        env:
+          ADMITTED_VERSION: ${{ needs.admit.outputs.version }}
+          COMMIT: ${{ needs.admit.outputs.commit || github.sha }}
+          SHARD: ${{ matrix.shard }}
+          GHOSTTY_VT_CACHE_DIR: ${{ matrix.shard == 'core' && format('{0}/ghostty-vt-cache', runner.temp) || '' }}
+          CAGENTS_SHERPA_ONNX_CACHE_DIR: ${{ matrix.shard == 'core' && format('{0}/sherpa-onnx-cache', runner.temp) || '' }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$COMMIT"
+          version=$(sed -n '/^\[package\]/,/^\[/{s/^version = "\([^"]*\)"$/\1/p;}' Cargo.toml)
+          test -n "$version"
+          test "$version" = "${ADMITTED_VERSION:-$version}"
+          SOURCE_DATE_EPOCH=$(git show -s --format=%ct "$COMMIT")
+          export SOURCE_DATE_EPOCH
+          if [[ -z $GHOSTTY_VT_CACHE_DIR ]]; then unset GHOSTTY_VT_CACHE_DIR; fi
+          if [[ -z $CAGENTS_SHERPA_ONNX_CACHE_DIR ]]; then unset CAGENTS_SHERPA_ONNX_CACHE_DIR; fi
+          source="$RUNNER_TEMP/macos-source"
+          mkdir "$source"
+          git archive "$COMMIT" | tar -xf - -C "$source"
+          cd "$source"
+          VERSION="$version" scripts/package-macos --stage-only "$RUNNER_TEMP/macos-shard" --subset "$SHARD"
+      - name: Show Apple Silicon compilation cache statistics
+        shell: bash
+        run: |
+          "$RUNNER_TEMP/sccache-bin/sccache" --show-stats || :
+          "$RUNNER_TEMP/sccache-bin/sccache" --stop-server >/dev/null 2>&1 || :
+      - name: Save the Apple Silicon shard compilation cache
+        if: steps.macos-sccache.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ runner.temp }}/sccache-cache
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/index
+            ~/.cargo/git/db
+          key: release-macos-sccache-v2-${{ matrix.shard }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-${{ github.sha }}
+      - name: Save the Apple Silicon Ghostty VT cache
+        if: matrix.shard == 'core' && steps.macos-ghostty-cache.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/ghostty-vt-cache
+          key: release-macos-ghostty-vt-v1-zig0.17.1-${{ hashFiles('crates/ghostty-vt-sys/upstream/SHA256SUMS', 'crates/ghostty-vt-sys/build.rs', 'scripts/package-macos', 'install-macos.sh') }}
+      - name: Save the Apple Silicon sherpa-onnx cache
+        if: matrix.shard == 'core' && steps.macos-sherpa-cache.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/sherpa-onnx-cache
+          key: release-macos-sherpa-onnx-v1-${{ hashFiles('scripts/sherpa-onnx-libs') }}
+      - name: Keep the Apple Silicon build shard
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-shard-${{ matrix.shard }}
+          path: ${{ runner.temp }}/macos-shard
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true
+          retention-days: 1
+
+  build-macos:
+    name: Qualify the Apple Silicon bundle
+    needs: [admit, build-macos-shard]
+    if: >-
+      !cancelled() && (((needs.admit.result == 'success' && needs.admit.outputs.sign == 'true')
+      || (github.event_name == 'workflow_dispatch' && needs.admit.result == 'skipped' && inputs.verify_macos))
+      && (needs.build-macos-shard.result == 'success' || needs.build-macos-shard.result == 'skipped'))
     runs-on: macos-15
     timeout-minutes: 350
     permissions:
@@ -557,9 +732,21 @@ jobs:
             exit 0
           fi
           echo 'valid=true' >> "$GITHUB_OUTPUT"
+      - name: Take the Apple Silicon ui shard
+        if: steps.reuse.outputs.valid != 'true' && needs.build-macos-shard.result == 'success'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: macos-shard-ui
+          path: ${{ runner.temp }}/macos-prebuilt
+      - name: Take the Apple Silicon core shard
+        if: steps.reuse.outputs.valid != 'true' && needs.build-macos-shard.result == 'success'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: macos-shard-core
+          path: ${{ runner.temp }}/macos-prebuilt
       - name: Restore the Apple Silicon compilation cache
         id: macos-sccache
-        if: steps.reuse.outputs.valid != 'true'
+        if: steps.reuse.outputs.valid != 'true' && needs.build-macos-shard.result != 'success'
         continue-on-error: true
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -573,7 +760,7 @@ jobs:
             release-macos-sccache-v1-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-
             release-macos-sccache-v1-
       - name: Install the release build toolchains
-        if: steps.reuse.outputs.valid != 'true'
+        if: steps.reuse.outputs.valid != 'true' && needs.build-macos-shard.result != 'success'
         shell: bash
         env:
           MACOS_SCCACHE_OUTCOME: ${{ steps.macos-sccache.outcome }}
@@ -614,6 +801,7 @@ jobs:
         env:
           ADMITTED_VERSION: ${{ needs.admit.outputs.version }}
           COMMIT: ${{ needs.admit.outputs.commit || github.sha }}
+          PREBUILT_DIR: ${{ needs.build-macos-shard.result == 'success' && format('{0}/macos-prebuilt', runner.temp) || '' }}
         run: |
           test "$(git rev-parse HEAD)" = "$COMMIT"
           version=$(sed -n '/^\[package\]/,/^\[/{s/^version = "\([^"]*\)"$/\1/p;}' Cargo.toml)
@@ -625,7 +813,13 @@ jobs:
           mkdir "$source"
           git archive "$COMMIT" | tar -xf - -C "$source"
           cd "$source"
-          VERSION="$version" scripts/package-macos --dmg --output "$RUNNER_TEMP/macos-dist"
+          if [[ -n $PREBUILT_DIR ]]; then
+            chmod 0755 "$PREBUILT_DIR/cagents" "$PREBUILT_DIR/cagentsd" \
+              "$PREBUILT_DIR/cagents-ui" "$PREBUILT_DIR/cagents-dictate"
+            VERSION="$version" scripts/package-macos --prebuilt "$PREBUILT_DIR" --dmg --output "$RUNNER_TEMP/macos-dist"
+          else
+            VERSION="$version" scripts/package-macos --dmg --output "$RUNNER_TEMP/macos-dist"
+          fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
       - name: Verify the mounted disk image
         if: steps.reuse.outputs.valid != 'true'
@@ -651,13 +845,13 @@ jobs:
           cmp "$resources/install-macos.sh" "$dist/install-macos.sh"
           (cd "$resources" && shasum -a 256 "$archive" install-macos.sh) | cmp - "$resources/SHA256SUMS-macos"
       - name: Show Apple Silicon compilation cache statistics
-        if: steps.reuse.outputs.valid != 'true'
+        if: steps.reuse.outputs.valid != 'true' && needs.build-macos-shard.result != 'success'
         shell: bash
         run: |
           "$RUNNER_TEMP/sccache-bin/sccache" --show-stats || :
           "$RUNNER_TEMP/sccache-bin/sccache" --stop-server >/dev/null 2>&1 || :
       - name: Save the Apple Silicon compilation cache
-        if: steps.reuse.outputs.valid != 'true' && steps.macos-sccache.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+        if: steps.reuse.outputs.valid != 'true' && needs.build-macos-shard.result != 'success' && steps.macos-sccache.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
         continue-on-error: true
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
