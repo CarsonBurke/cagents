@@ -25,6 +25,7 @@ pub(super) struct Pages {
     pub error: Option<String>,
     pub offset: f32,
     pub height: f32,
+    pub scroll_seen: std::cell::Cell<Option<f32>>,
     pub wanted: Option<RepoPath>,
     pub seek_unviewed: bool,
     pub hydrate_all: bool,
@@ -51,6 +52,7 @@ impl Default for Pages {
             error: None,
             offset: 0.0,
             height: 640.0,
+            scroll_seen: std::cell::Cell::new(None),
             wanted: None,
             seek_unviewed: false,
             hydrate_all: false,
@@ -77,6 +79,9 @@ impl State {
                 if offset.is_finite() && height.is_finite() {
                     self.pages.offset = offset.max(0.0);
                     self.pages.height = height.max(0.0);
+                    if self.pages.scroll_seen.get().is_none() {
+                        self.pages.scroll_seen.set(Some(self.pages.offset));
+                    }
                 }
             }
             PageAction::More => {
@@ -1071,6 +1076,46 @@ mod tests {
     }
 }
 
+pub(super) const OVERSCAN: usize = 8;
+const REBUILD_MARGIN: usize = OVERSCAN / 2;
+
+fn window_range(count: usize, offset: f32, height: f32) -> std::ops::Range<usize> {
+    let offset = offset.clamp(
+        0.0,
+        (count as f32 * design::DENSE_ROW_HEIGHT - height).max(0.0),
+    );
+    let first = ((offset / design::DENSE_ROW_HEIGHT).floor() as usize)
+        .min(count)
+        .saturating_sub(OVERSCAN);
+    let end = (first + (height.max(0.0) / design::DENSE_ROW_HEIGHT).ceil() as usize + OVERSCAN * 2)
+        .min(count);
+    first..end
+}
+
+/// Whether scrolling to `offset` in a viewport `height` tall requires
+/// rebuilding the row window or demanding viewed-state pages, compared to the
+/// `(known, known_height)` the window was last built for.
+pub(super) fn rebuilds(
+    (offset, height): (f32, f32),
+    (known, known_height): (f32, f32),
+    count: usize,
+) -> bool {
+    if (height - known_height).abs() > 0.5 {
+        return true;
+    }
+    let built = window_range(count, known, height);
+    let clamped = offset.clamp(
+        0.0,
+        (count as f32 * design::DENSE_ROW_HEIGHT - height).max(0.0),
+    );
+    let visible_first = ((clamped / design::DENSE_ROW_HEIGHT).floor() as usize).min(count);
+    let visible_end =
+        (((clamped + height.max(0.0)) / design::DENSE_ROW_HEIGHT).ceil() as usize).min(count);
+    let need_first = visible_first.saturating_sub(REBUILD_MARGIN);
+    let need_end = (visible_end + REBUILD_MARGIN).min(count);
+    need_first < built.start || need_end > built.end
+}
+
 /// Keep the viewport, overscan, and its open folder ancestors. Gaps become
 /// spacers in the same tree, preserving scroll extent and sticky headers.
 pub(super) fn window_rows(
@@ -1079,16 +1124,7 @@ pub(super) fn window_rows(
     offset: f32,
     height: f32,
 ) -> Vec<usize> {
-    const OVERSCAN: usize = 8;
-    let offset = offset.clamp(
-        0.0,
-        (displayed.len() as f32 * design::DENSE_ROW_HEIGHT - height).max(0.0),
-    );
-    let first = ((offset / design::DENSE_ROW_HEIGHT).floor() as usize)
-        .min(displayed.len())
-        .saturating_sub(OVERSCAN);
-    let end = (first + (height.max(0.0) / design::DENSE_ROW_HEIGHT).ceil() as usize + OVERSCAN * 2)
-        .min(displayed.len());
+    let std::ops::Range { start: first, end } = window_range(displayed.len(), offset, height);
     let mut ancestors: Vec<usize> = Vec::new();
     for position in 0..first {
         let row = &rows[displayed[position]];
@@ -1206,5 +1242,123 @@ mod reveal_tests {
             reveal_offset(10, 3, 2.0, backward, 600.0, 1000.0 * row),
             backward
         );
+    }
+
+    #[test]
+    fn file_page_scroll_report_cuts_messages_and_prefetches_before_unknown_rows() {
+        use super::super::test_support::{entry, finish_load, loaded, remote_file, state, target};
+        use crate::repository::ChangeKind;
+        use cosmic::iced::{
+            Event, Point, Rectangle, Size,
+            advanced::{Layout, Shell, clipboard, layout, widget::Tree},
+            mouse,
+        };
+
+        let row = design::DENSE_ROW_HEIGHT;
+        let view = 10.0 * row;
+        let count = 1_000;
+        // Within OVERSCAN / 2 of the built edge stays silent; crossing it rebuilds.
+        assert!(!rebuilds((0.0, view), (0.0, view), count));
+        assert!(!rebuilds((12.0 * row, view), (0.0, view), count));
+        assert!(rebuilds((12.0 * row + 1.0, view), (0.0, view), count));
+        assert!(rebuilds((0.0, view - 1.0), (0.0, view), count));
+        let end = count as f32 * row - view;
+        assert!(!rebuilds((end + 200.0, view), (end, view), count));
+
+        // Drive the real file_scrollable widget pixel-by-pixel past the 100-file
+        // first page boundary and verify both ~90%+ message reduction and timely
+        // prefetching before unknown rows enter view.
+        let (mut state, _) = state();
+        drop(state.update(Action::Open(target(1))));
+        let mut snapshot = loaded(
+            (0..300)
+                .map(|i| entry(&format!("file-{i:04}.rs"), ChangeKind::Modified))
+                .collect(),
+            (0..100)
+                .map(|i| remote_file(&format!("file-{i:04}.rs"), true))
+                .collect(),
+        );
+        snapshot.next_file_cursor = Some("page-2".into());
+        finish_load(&mut state, snapshot);
+
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let bounds = Rectangle::new(Point::ORIGIN, Size::new(320.0, view));
+        let mut shown = Tree::new(state.file_scrollable(false, view, None).as_widget());
+        let mut kept = Tree::new(state.file_scrollable(false, view, None).as_widget());
+        let frame = |state: &State, tree: &mut Tree, event: &Event| {
+            let mut element = state.file_scrollable(false, view, None);
+            tree.diff(element.as_widget_mut());
+            let node = element.as_widget_mut().layout(
+                tree,
+                &renderer,
+                &layout::Limits::new(Size::ZERO, bounds.size()),
+            );
+            let mut published = Vec::new();
+            element.as_widget_mut().update(
+                tree,
+                event,
+                Layout::new(&node),
+                mouse::Cursor::Available(bounds.center()),
+                &renderer,
+                &mut clipboard::Null,
+                &mut Shell::new(&mut published),
+                &bounds,
+            );
+            published
+        };
+
+        let redraw = Event::Window(cosmic::iced::window::Event::RedrawRequested(
+            cosmic::iced::time::Instant::now(),
+        ));
+        let initial = frame(&state, &mut shown, &redraw);
+        assert_eq!(
+            initial.len(),
+            1,
+            "first drawn frame syncs actual height once"
+        );
+        for action in initial {
+            drop(state.update(action));
+        }
+        assert_eq!(state.pages.height, view);
+        assert!(frame(&state, &mut kept, &redraw).is_empty());
+
+        let wheel = Event::Mouse(mouse::Event::WheelScrolled {
+            delta: mouse::ScrollDelta::Pixels { x: 0.0, y: -4.0 },
+        });
+        let total_steps = ((95.0 * row) / 4.0) as usize;
+        let mut viewport_reports = 0usize;
+        let mut first_load_offset = None;
+        for _ in 0..total_steps {
+            for action in frame(&state, &mut shown, &wheel) {
+                if matches!(action, Action::FilePage(PageAction::Viewport { .. })) {
+                    viewport_reports += 1;
+                }
+                drop(state.update(action));
+            }
+            if state.pages.loading && first_load_offset.is_none() {
+                first_load_offset = Some(state.pages.scroll_seen.get().unwrap_or(0.0));
+            }
+        }
+        assert!(
+            viewport_reports * 10 <= total_steps,
+            "expected >=90% reduction: {viewport_reports} reports over {total_steps} scroll steps"
+        );
+        assert!(
+            viewport_reports >= 10,
+            "window kept advancing: {viewport_reports}"
+        );
+        let triggered_at = first_load_offset.expect("page-2 must load while approaching row 100");
+        // Row 100 starts at 100 * row; bottom of viewport is triggered_at + view.
+        // Prefetch must start before row 100 enters the visible viewport.
+        assert!(
+            triggered_at + view <= 100.0 * row,
+            "page load triggered too late: offset={triggered_at}, view={view}, row100={}",
+            100.0 * row
+        );
+
+        // Kept undrawn copy redrawing must not clobber live scroll_seen (#8003).
+        let live = state.pages.scroll_seen.get();
+        assert!(frame(&state, &mut kept, &redraw).is_empty());
+        assert_eq!(state.pages.scroll_seen.get(), live);
     }
 }

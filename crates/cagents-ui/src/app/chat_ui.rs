@@ -901,7 +901,6 @@ pub enum Action {
     ChangeFiles(Target, Option<chat::FileChangeKey>),
     ChangeSelect(Target, chat::FileChangeKey),
     ChangeBack(Target),
-    ChangeListScrolled(Target, u64, u64, bool, f32),
     ChangePatches(Target, Option<chat::FilePatchCursor>),
     ChangePatch(Target, usize),
     /// Opens a file's edits where the conversation's changes are reviewed,
@@ -1018,8 +1017,6 @@ pub enum Action {
     CompletionMove(Target, bool),
     /// Sends the completion list away until the reader types again.
     CompletionDismiss(Target),
-    /// Where the completion list has been scrolled to.
-    CompletionScrolled(Target, f32),
     HandoffFinished(Target, Result<Box<TerminalSession>, chat::StartFailure>),
     CloseFinished(Target, Result<(), String>),
     HeldCloseFinished(Target, Box<chat::Session>, Result<(), String>),
@@ -1280,9 +1277,7 @@ impl Action {
             | Self::Files(target, ..)
             | Self::Scrolled(target, ..)
             | Self::HistoryViewportChanged(target)
-            | Self::CompletionScrolled(target, ..)
             | Self::CompletionMove(target, ..)
-            | Self::ChangeListScrolled(target, ..)
             | Self::DropHover(target, ..)
             | Self::ClearCopied(target, ..)
             // A wheel turn over the viewer reports its zoom at input rate.
@@ -1512,7 +1507,6 @@ impl Action {
             Self::ChangeFiles(..) => "ChangeFiles",
             Self::ChangeSelect(..) => "ChangeSelect",
             Self::ChangeBack(..) => "ChangeBack",
-            Self::ChangeListScrolled(..) => "ChangeListScrolled",
             Self::ChangePatches(..) => "ChangePatches",
             Self::ChangePatch(..) => "ChangePatch",
             Self::OpenEdit(..) => "OpenEdit",
@@ -1566,7 +1560,6 @@ impl Action {
             Self::CheckAndContinue(..) => "CheckAndContinue",
             Self::CompletionMove(..) => "CompletionMove",
             Self::CompletionDismiss(..) => "CompletionDismiss",
-            Self::CompletionScrolled(..) => "CompletionScrolled",
             Self::HandoffFinished(..) => "HandoffFinished",
             Self::CloseFinished(..) => "CloseFinished",
             Self::HeldCloseFinished(..) => "HeldCloseFinished",
@@ -5400,9 +5393,9 @@ impl Runtime {
             row,
             viewport,
             rows.len() as f32 * row + 2.0 * inset,
-            self.completion.offset,
+            self.completion.offset(),
         );
-        let previous = std::mem::replace(&mut self.completion.offset, offset);
+        let previous = self.completion.replace_offset(offset);
         (offset != previous).then_some(offset)
     }
 
@@ -24254,17 +24247,6 @@ impl Cagents {
                 }
                 // The remounted list restores its saved viewport in layout.
             }
-            Action::ChangeListScrolled(target, page, epoch, narrow, offset) => {
-                if let Some(runtime) = self.chat_runtime_mut(target) {
-                    runtime.changes.record_scroll(
-                        page,
-                        runtime.snapshot.file_changes.request_id,
-                        epoch,
-                        narrow,
-                        offset,
-                    );
-                }
-            }
             Action::ChangePatches(target, cursor) => {
                 return self.chat_change_patches(target, cursor);
             }
@@ -26115,11 +26097,6 @@ impl Cagents {
                     runtime.completion.dismissed = runtime
                         .completion_token()
                         .map(|token| (token.line, token.start));
-                }
-            }
-            Action::CompletionScrolled(target, offset) => {
-                if let Some(runtime) = self.chat_runtime_mut(target) {
-                    runtime.completion.offset = offset;
                 }
             }
             Action::HandoffFinished(target, result) => {

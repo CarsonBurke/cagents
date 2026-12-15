@@ -2029,6 +2029,7 @@ impl State {
                 cursor: loaded.next_file_cursor.clone(),
                 offset: self.pages.offset,
                 height: self.pages.height,
+                scroll_seen: std::cell::Cell::new(self.pages.scroll_seen.get()),
                 // A new head invalidates all later marks. Hydrate them in the
                 // background rather than requiring the reader to scroll first.
                 hydrate_all: self.context.is_some(),
@@ -2806,25 +2807,25 @@ impl State {
                 });
             }
         }
-        widget::scrollable(
-            widget::container(crate::sticky_tree::rows(rows, design::DENSE_ROW_HEIGHT))
-                .padding(design::with_vertical_rail(Padding::from([
-                    space::XS,
-                    space::S,
-                ])))
-                .width(Length::Fill),
+        let count = displayed.len();
+        crate::interaction::report_scroll_when(
+            widget::scrollable(
+                widget::container(crate::sticky_tree::rows(rows, design::DENSE_ROW_HEIGHT))
+                    .padding(design::with_vertical_rail(Padding::from([
+                        space::XS,
+                        space::S,
+                    ])))
+                    .width(Length::Fill),
+            )
+            .id(self.file_scroll_id.clone())
+            .class(cosmic::style::iced::Scrollable::Minimal)
+            .width(Length::Fill)
+            .height(Length::Fill),
+            (self.pages.offset, self.pages.height),
+            &self.pages.scroll_seen,
+            move |now, known| file_pages::rebuilds(now, known, count),
+            |offset, height| Action::FilePage(file_pages::PageAction::Viewport { offset, height }),
         )
-        .id(self.file_scroll_id.clone())
-        .on_scroll(|viewport| {
-            Action::FilePage(file_pages::PageAction::Viewport {
-                offset: viewport.absolute_offset().y,
-                height: viewport.bounds().height,
-            })
-        })
-        .class(cosmic::style::iced::Scrollable::Minimal)
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .into()
     }
 
     fn file_row<'a>(

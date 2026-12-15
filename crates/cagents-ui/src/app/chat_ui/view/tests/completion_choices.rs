@@ -332,3 +332,141 @@ fn the_composer_names_the_highlighted_suggestion_to_assistive_technologies() {
     assert_eq!(composer.active_descendant(), None);
     assert!(composer.controls().is_empty());
 }
+
+#[test]
+fn completion_wheel_scroll_updates_offset_without_messages_for_keyboard_step() {
+    let (mut app, target, _) = mounted_chat(&[]);
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    Arc::make_mut(&mut runtime.snapshot).skills = (0..24)
+        .map(|i| chat::Skill {
+            name: format!("skill-{i:02}"),
+            invocation: format!("/skill-{i:02}"),
+            description: format!("Run skill {i}"),
+        })
+        .collect();
+    runtime.replace_draft(text_editor::Content::with_text("/"));
+    move_caret(&mut app, target, 1);
+
+    let renderer = crate::app::tests::headless_renderer();
+    let viewport = iced::Rectangle::with_size(iced::Size::new(700.0, 800.0));
+    let list_id = card_control_id(target.card, COMPLETION_LIST);
+
+    struct ScrollBounds {
+        id: iced::widget::Id,
+        bounds: Option<iced::Rectangle>,
+    }
+    impl iced::advanced::widget::Operation for ScrollBounds {
+        fn traverse(
+            &mut self,
+            operate: &mut dyn FnMut(&mut dyn iced::advanced::widget::Operation),
+        ) {
+            operate(self);
+        }
+        fn scrollable(
+            &mut self,
+            id: Option<&iced::widget::Id>,
+            bounds: iced::Rectangle,
+            _content: iced::Rectangle,
+            _translation: iced::Vector,
+            _state: &mut dyn operation::Scrollable,
+        ) {
+            if id == Some(&self.id) {
+                self.bounds = Some(bounds);
+            }
+        }
+    }
+
+    let mut shown = app.chat_view(target.card);
+    let (mut shown_tree, shown_node) = laid_out(&mut shown, &renderer, viewport.size());
+    let list_bounds = operated(
+        &mut shown,
+        &mut shown_tree,
+        &shown_node,
+        &renderer,
+        ScrollBounds {
+            id: list_id.clone(),
+            bounds: None,
+        },
+    )
+    .bounds
+    .expect("completion scrollable is mounted");
+
+    let mut kept = app.chat_view(target.card);
+    let (mut kept_tree, kept_node) = laid_out(&mut kept, &renderer, viewport.size());
+    let redraw = iced::Event::Window(iced::window::Event::RedrawRequested(
+        iced::time::Instant::now(),
+    ));
+    let mut messages = Vec::new();
+    shown.as_widget_mut().update(
+        &mut shown_tree,
+        &redraw,
+        Layout::new(&shown_node),
+        Cursor::Available(list_bounds.center()),
+        &renderer,
+        &mut clipboard::Null,
+        &mut Shell::new(&mut messages),
+        &viewport,
+    );
+    kept.as_widget_mut().update(
+        &mut kept_tree,
+        &redraw,
+        Layout::new(&kept_node),
+        Cursor::Unavailable,
+        &renderer,
+        &mut clipboard::Null,
+        &mut Shell::new(&mut messages),
+        &viewport,
+    );
+    assert!(messages.is_empty());
+
+    let wheel = iced::Event::Mouse(iced::mouse::Event::WheelScrolled {
+        delta: iced::mouse::ScrollDelta::Pixels { x: 0.0, y: -36.0 },
+    });
+    for step in 1..=5 {
+        shown.as_widget_mut().update(
+            &mut shown_tree,
+            &wheel,
+            Layout::new(&shown_node),
+            Cursor::Available(list_bounds.center()),
+            &renderer,
+            &mut clipboard::Null,
+            &mut Shell::new(&mut messages),
+            &viewport,
+        );
+        assert!(
+            messages.is_empty(),
+            "wheeling the completion list must emit 0 messages: {messages:?}"
+        );
+        assert_eq!(
+            chat_runtime(&app, target.card).completion.offset(),
+            step as f32 * 36.0
+        );
+    }
+
+    // An older kept copy redrawing must not clobber the live completion offset (#8003).
+    kept.as_widget_mut().update(
+        &mut kept_tree,
+        &redraw,
+        Layout::new(&kept_node),
+        Cursor::Unavailable,
+        &renderer,
+        &mut clipboard::Null,
+        &mut Shell::new(&mut messages),
+        &viewport,
+    );
+    assert_eq!(chat_runtime(&app, target.card).completion.offset(), 180.0);
+    drop(kept);
+    drop(shown);
+
+    // Stepping with the keyboard starts from the wheeled offset (180.0) and
+    // reveals row 1 rather than assuming offset 0.0.
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    let count = runtime.completion().unwrap().1.len();
+    let (row, extent, inset) = completion_extent(count);
+    let revealed = runtime.completion.step(true, count, row, extent, inset);
+    assert!(
+        revealed.is_some_and(|offset| offset < 180.0),
+        "keyboard step must scroll back from wheeled offset 180.0, got {revealed:?}"
+    );
+    assert_eq!(runtime.completion.offset(), revealed.unwrap());
+}

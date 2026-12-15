@@ -1,6 +1,7 @@
 //! Native repository-card state, asynchronous file review tasks, and focused UI.
 
 use std::{
+    cell::Cell,
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     ops::Range,
     path::{Path, PathBuf},
@@ -903,10 +904,6 @@ pub enum RepositoryAction {
         horizontal: f32,
         user_initiated: bool,
     },
-    PreviewViewport {
-        card: CardId,
-        offset: f32,
-    },
     PreviousChange {
         card: CardId,
     },
@@ -1088,7 +1085,6 @@ impl RepositoryAction {
             | Self::ApplyDiffBasis { card, .. }
             | Self::RetryDiff { card }
             | Self::DiffViewport { card, .. }
-            | Self::PreviewViewport { card, .. }
             | Self::PreviousChange { card }
             | Self::NextChange { card }
             | Self::RevealDiffTop { card }
@@ -3717,6 +3713,9 @@ pub struct RepositoryRuntime {
     )>,
     diff_horizontal: f32,
     preview_scroll_id: widget::Id,
+    /// Where the rendered preview was last seen scrolled, written directly by
+    /// the scroll tracker without emitting a message on every scroll step.
+    preview_scroll_seen: Cell<Option<f32>>,
     /// Find over the rendered preview, while the preview is what Find
     /// searches: the text on screen, not the Markdown behind it.
     preview_find: preview_find::PreviewFind,
@@ -3956,6 +3955,7 @@ impl RepositoryRuntime {
             review_line_anchor: None,
             diff_horizontal: 0.0,
             preview_scroll_id: widget::Id::new(format!("repository.preview.{identity}")),
+            preview_scroll_seen: Cell::new(None),
             preview_find: preview_find::PreviewFind::default(),
             preview_find_reveal: preview_find::Reveal::Nothing,
             preview_find_target: widget::Id::new(format!("repository.preview.find.{identity}")),
@@ -6828,6 +6828,8 @@ impl RepositoryRuntime {
                 .or_else(|| coordinates.split_once('C'))
                 .unwrap_or((coordinates, "1"));
             if let (Ok(line), Ok(column)) = (line.parse::<u32>(), column.parse::<u32>()) {
+                self.capture_preview_viewport();
+                self.preview_scroll_seen.set(None);
                 self.source_surface = SourceSurface::Editor;
                 self.markdown_mode = MarkdownMode::Edit;
                 self.move_cursor_to(LspPosition::new(
@@ -6856,7 +6858,9 @@ impl RepositoryRuntime {
         document.sync_markdown(self.syntax_theme);
         self.source_surface = SourceSurface::Editor;
         self.markdown_mode = MarkdownMode::Preview;
+        self.preview_scroll_seen.set(None);
         if fragment.is_empty() {
+            self.viewports.preview = 0.0;
             return Task::batch([
                 self.diagram_task(card),
                 iced::widget::scrollable::scroll_to(
@@ -9848,6 +9852,8 @@ impl RepositoryRuntime {
                     }
                 }
                 if self.save_error().is_some() {
+                    self.capture_preview_viewport();
+                    self.preview_scroll_seen.set(None);
                     self.source_surface = SourceSurface::Editor;
                     self.markdown_mode = MarkdownMode::Edit;
                 }
@@ -10032,6 +10038,7 @@ impl RepositoryRuntime {
                     return Task::none();
                 }
                 self.retain_viewports();
+                self.preview_scroll_seen.set(None);
                 self.retain_current_file_history();
                 self.push_lsp_close();
                 self.selected = None;
@@ -10058,10 +10065,14 @@ impl RepositoryRuntime {
                     return Task::none();
                 }
                 self.capture_native_viewport();
+                self.capture_preview_viewport();
                 if surface == SourceSurface::Editor {
                     self.align_editor_to_diff();
                 } else {
                     self.align_diff_to_editor();
+                }
+                if self.source_surface != surface {
+                    self.preview_scroll_seen.set(None);
                 }
                 self.source_surface = surface;
                 self.restore_native_viewport();
@@ -10076,17 +10087,22 @@ impl RepositoryRuntime {
                     return Task::none();
                 }
                 self.capture_native_viewport();
+                self.capture_preview_viewport();
                 // Preview has its own retained viewport. Only an explicit
                 // return to Edit follows the source line currently in Diff.
                 if !preview {
                     self.align_editor_to_diff();
                 }
-                self.source_surface = SourceSurface::Editor;
-                self.markdown_mode = if preview {
+                let next_mode = if preview {
                     MarkdownMode::Preview
                 } else {
                     MarkdownMode::Edit
                 };
+                if self.source_surface != SourceSurface::Editor || self.markdown_mode != next_mode {
+                    self.preview_scroll_seen.set(None);
+                }
+                self.source_surface = SourceSurface::Editor;
+                self.markdown_mode = next_mode;
                 if preview && let DocumentState::Editable(document) = &mut self.document {
                     // The only reader of the parsed items is about to be
                     // mounted, so this is the deadline the debounce was
@@ -10396,14 +10412,6 @@ impl RepositoryRuntime {
                 let identity = self.current_identity(card, selected.path.clone());
                 let basis = self.diff_basis.clone();
                 self.request_diff(identity, basis, previous_path)
-            }
-            RepositoryAction::PreviewViewport { offset, .. } => {
-                if self.source_surface == SourceSurface::Editor
-                    && self.markdown_mode == MarkdownMode::Preview
-                {
-                    self.viewports.preview = offset;
-                }
-                Task::none()
             }
             RepositoryAction::Review { .. } => Task::none(),
             RepositoryAction::ReviewLine {
@@ -11006,6 +11014,7 @@ impl RepositoryRuntime {
         self.retain_current_file_history();
         self.push_lsp_close();
         self.viewports = retained.unwrap_or_default();
+        self.preview_scroll_seen.set(None);
         self.selected = Some(RepositoryFile {
             path: path.clone(),
             ..RepositoryFile::default()
@@ -11108,6 +11117,7 @@ impl RepositoryRuntime {
             self.file_histories.touch(&path);
             self.retain_current_file_history();
         }
+        self.preview_scroll_seen.set(None);
         let retain_buffer = reopening
             && matches!(&self.document, DocumentState::Editable(document)
                 if document.dirty || document.conflict || document.durability_warning().is_some());
@@ -11212,6 +11222,7 @@ impl RepositoryRuntime {
         self.basis_resolution = None;
         self.source_surface = SourceSurface::Editor;
         self.markdown_mode = MarkdownMode::Edit;
+        self.preview_scroll_seen.set(None);
         self.next_identity(card, path);
         self.file_list_generation = self.file_list_generation.wrapping_add(1).max(1);
         self.file_list_loading = false;
@@ -11470,11 +11481,21 @@ impl RepositoryRuntime {
         true
     }
 
+    fn capture_preview_viewport(&mut self) {
+        if self.source_surface == SourceSurface::Editor
+            && self.markdown_mode == MarkdownMode::Preview
+            && let Some(offset) = self.preview_scroll_seen.get()
+        {
+            self.viewports.preview = offset;
+        }
+    }
+
     fn retain_viewports(&mut self) {
         if self.selected.is_none() {
             return;
         }
         self.capture_native_viewport();
+        self.capture_preview_viewport();
         self.capture_diff_viewport();
         let path = self.selected.as_ref().expect("selected file").path.clone();
         if let Some(index) = self
@@ -11503,7 +11524,13 @@ impl RepositoryRuntime {
                 if self.markdown_mode == MarkdownMode::Preview
                     && matches!(&self.document, DocumentState::Editable(_)) =>
             {
-                (&self.preview_scroll_id, 0.0, self.viewports.preview)
+                (
+                    &self.preview_scroll_id,
+                    0.0,
+                    self.preview_scroll_seen
+                        .get()
+                        .unwrap_or(self.viewports.preview),
+                )
             }
             _ => return Task::none(),
         };
@@ -14192,19 +14219,17 @@ fn editable_document_view<'a>(
             .max_width(900),
         ))
         .id(runtime.preview_scroll_id.clone())
-        .on_scroll(move |viewport| RepositoryAction::PreviewViewport {
-            card,
-            offset: viewport.absolute_offset().y,
-        })
         .direction(iced::widget::scrollable::Direction::Vertical(
             crate::design::scrollbar(),
         ))
         .height(Length::Fill)
         .width(Length::Fill);
-        crate::ui_controls::keyboard_scroll::keyboard_scroll(
-            preview,
-            preview_focus_id(card),
-            move |offset| RepositoryAction::PreviewViewport { card, offset },
+        crate::interaction::track_scroll_y(
+            crate::ui_controls::keyboard_scroll::keyboard_scroll_unreported(
+                preview,
+                preview_focus_id(card),
+            ),
+            &runtime.preview_scroll_seen,
         )
     } else {
         let has_completions =

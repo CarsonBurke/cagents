@@ -5644,24 +5644,21 @@ impl Runtime {
                 })
                 .collect::<Vec<_>>();
             Some(crate::interaction::overflow_fade_y(
-                widget::scrollable(crate::ui_controls::listbox::listbox(
-                    widget::column::with_children(rows).padding(design::with_vertical_rail(
-                        iced::Padding::new(COMPLETION_INSET),
-                    )),
-                    completion_listbox_id(target.card),
-                    "Suggestions",
-                ))
-                .id(card_control_id(target.card, COMPLETION_LIST))
-                .on_scroll(move |viewport| {
-                    action(Action::CompletionScrolled(
-                        target,
-                        viewport.absolute_offset().y,
+                crate::interaction::track_scroll_y(
+                    widget::scrollable(crate::ui_controls::listbox::listbox(
+                        widget::column::with_children(rows).padding(design::with_vertical_rail(
+                            iced::Padding::new(COMPLETION_INSET),
+                        )),
+                        completion_listbox_id(target.card),
+                        "Suggestions",
                     ))
-                })
-                .direction(iced::widget::scrollable::Direction::Vertical(
-                    design::scrollbar(),
-                ))
-                .height(Length::Fixed(viewport)),
+                    .id(card_control_id(target.card, COMPLETION_LIST))
+                    .direction(iced::widget::scrollable::Direction::Vertical(
+                        design::scrollbar(),
+                    ))
+                    .height(Length::Fixed(viewport)),
+                    self.completion.offset_cell(),
+                ),
                 design::raised,
             ))
         } else {

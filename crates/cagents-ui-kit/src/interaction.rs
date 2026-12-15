@@ -30,7 +30,10 @@ pub(crate) use raised::Raised;
 pub(crate) use raised::closed_beneath_front;
 pub use raised::dismissing_backdrop;
 mod list_navigation;
-pub use list_navigation::{ListScroll, UniformRows, reveal_list_selection, selection_offset};
+pub use list_navigation::{
+    ListScroll, ScrollYCell, UniformRows, report_scroll_when, reveal_list_selection,
+    selection_offset, track_scroll_y,
+};
 mod reveal_focus;
 pub use reveal_focus::{focus_group, reveal_focus};
 mod reveal_start;

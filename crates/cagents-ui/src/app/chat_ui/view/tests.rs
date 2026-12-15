@@ -13043,11 +13043,11 @@ fn narrow_file_review_restores_actual_scroll_on_back_after_the_old_ui_operation_
     Arc::make_mut(&mut runtime.snapshot).file_changes = Arc::new(summary.clone());
     runtime.changes.list = Some(summary);
     runtime.changes.show();
-    runtime.changes.list_scroll = 1000.0;
-    let original_epoch = runtime.changes.list_epoch;
+    runtime.changes.list_scroll.set(1000.0);
     let id = card_control_id(runtime.target.card, "chat-changes-files");
     let renderer = crate::app::tests::headless_renderer();
     let limits = layout::Limits::new(iced::Size::ZERO, iced::Size::new(360.0, 600.0));
+    let viewport = iced::Rectangle::with_size(iced::Size::new(360.0, 600.0));
     let mut files = runtime.changes_view(360.0);
     let mut tree = Tree::new(files.as_widget());
     let node = files.as_widget_mut().layout(&mut tree, &renderer, &limits);
@@ -13062,15 +13062,67 @@ fn narrow_file_review_restores_actual_scroll_on_back_after_the_old_ui_operation_
         },
     );
     assert_eq!(offset.y, Some(1000.0));
+    // Mount an older kept copy at 1000.0, then wheel the active list down:
+    // list_scroll updates directly with 0 messages, and the kept copy redrawing
+    // never clobbers the live offset (#8003).
+    use iced::advanced::{Layout, Shell, clipboard};
+    let mut kept_view = runtime.changes_view(360.0);
+    let mut kept_tree = Tree::new(kept_view.as_widget());
+    let kept_node = kept_view
+        .as_widget_mut()
+        .layout(&mut kept_tree, &renderer, &limits);
+    let redraw = iced::Event::Window(iced::window::Event::RedrawRequested(
+        iced::time::Instant::now(),
+    ));
+    let mut messages = Vec::new();
+    kept_view.as_widget_mut().update(
+        &mut kept_tree,
+        &redraw,
+        Layout::new(&kept_node),
+        iced::mouse::Cursor::Unavailable,
+        &renderer,
+        &mut clipboard::Null,
+        &mut Shell::new(&mut messages),
+        &viewport,
+    );
+    assert!(messages.is_empty());
+    let wheel = iced::Event::Mouse(iced::mouse::Event::WheelScrolled {
+        delta: iced::mouse::ScrollDelta::Pixels { x: 0.0, y: -48.0 },
+    });
+    files.as_widget_mut().update(
+        &mut tree,
+        &wheel,
+        Layout::new(&node),
+        iced::mouse::Cursor::Available(iced::Point::new(180.0, 180.0)),
+        &renderer,
+        &mut clipboard::Null,
+        &mut Shell::new(&mut messages),
+        &viewport,
+    );
+    assert!(
+        messages.is_empty(),
+        "wheeling the changes list must emit 0 messages: {messages:?}"
+    );
+    assert_eq!(runtime.changes.list_scroll.get(), 1048.0);
+    kept_view.as_widget_mut().update(
+        &mut kept_tree,
+        &redraw,
+        Layout::new(&kept_node),
+        iced::mouse::Cursor::Unavailable,
+        &renderer,
+        &mut clipboard::Null,
+        &mut Shell::new(&mut messages),
+        &viewport,
+    );
+    assert_eq!(
+        runtime.changes.list_scroll.get(),
+        1048.0,
+        "an older kept copy redrawing cannot clobber the live changes offset"
+    );
+    drop(kept_view);
     drop(files);
     runtime.changes.select(key);
-    runtime
-        .changes
-        .record_scroll(42, 42, original_epoch, true, 0.0);
-    assert_eq!(
-        runtime.changes.list_scroll, 1000.0,
-        "a stale retiring list callback cannot overwrite the saved offset"
-    );
+    assert_eq!(runtime.changes.list_scroll.get(), 1048.0);
     let mut detail = runtime.changes_view(360.0);
     tree.diff(detail.as_widget_mut());
     let node = detail.as_widget_mut().layout(&mut tree, &renderer, &limits);
@@ -13083,7 +13135,7 @@ fn narrow_file_review_restores_actual_scroll_on_back_after_the_old_ui_operation_
             id.clone(),
             iced::widget::scrollable::AbsoluteOffset {
                 x: None,
-                y: Some(1000.0),
+                y: Some(1048.0),
             },
         ),
     );
@@ -13103,13 +13155,7 @@ fn narrow_file_review_restores_actual_scroll_on_back_after_the_old_ui_operation_
     );
     drop(detail);
     runtime.changes.back();
-    runtime
-        .changes
-        .record_scroll(42, 42, original_epoch, true, 0.0);
-    assert_eq!(
-        runtime.changes.list_scroll, 1000.0,
-        "late callbacks remain stale after Back makes the list visible again"
-    );
+    assert_eq!(runtime.changes.list_scroll.get(), 1048.0);
     let mut files = runtime.changes_view(360.0);
     tree.diff(files.as_widget_mut());
     let node = files.as_widget_mut().layout(&mut tree, &renderer, &limits);
@@ -13125,7 +13171,7 @@ fn narrow_file_review_restores_actual_scroll_on_back_after_the_old_ui_operation_
     );
     assert_eq!(
         restored.y,
-        Some(1000.0),
+        Some(1048.0),
         "first remount layout restores the real widget offset without any follow-up task"
     );
     operated(

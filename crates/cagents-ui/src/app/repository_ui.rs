@@ -34,7 +34,6 @@ impl EditorProjectionInputs {
             RepositoryAction::EditorAction { .. }
                 | RepositoryAction::ClipboardPasteRead { .. }
                 | RepositoryAction::DiffViewport { .. }
-                | RepositoryAction::PreviewViewport { .. }
                 | RepositoryAction::DiskComparisonViewport { .. }
         )
         .then(|| action.card())
