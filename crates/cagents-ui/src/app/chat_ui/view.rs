@@ -439,7 +439,7 @@ pub(super) const NOTICE_CHARS: usize = 480;
 const MESSAGE_ACTION_HEIGHT: f32 = 24.0;
 /// The most characters a footer name shows before it is cut.
 const FOOTER_LABEL: usize = 32;
-/// The same, in a pane too narrow for the conversation's place.
+/// The same, in a split pane.
 const NARROW_FOOTER_LABEL: usize = 20;
 /// The same where the model is named only on hover, for the text drawn in
 /// its place while the session switches.
@@ -985,9 +985,9 @@ fn composer_editor_style(
 /// How much of the footer a chat pane's width affords.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FooterFit {
-    /// The branch, the account by name and every figure.
+    /// The account by name and every figure.
     Wide,
-    /// A split pane: the branch gives way and the account shows as its avatar.
+    /// A split pane: the account shows as its avatar.
     Narrow,
     /// Narrower still: the model shows as its provider's icon, and the
     /// context ring stands without its figure, which joins the cost in the
@@ -2584,22 +2584,15 @@ impl Cagents {
         Some((reason, note))
     }
 
-    /// The branch the conversation works on; its channel and project are
-    /// already named in the tabs and sidebar. A pane shown in another
-    /// project's channel also names the project it works in.
-    fn chat_place(&self, card: CardId, directory: &Path) -> Place {
+    /// Where the conversation works, named only for a pane shown in another
+    /// project's channel; its own channel and project are named in the tabs
+    /// and sidebar.
+    fn chat_place(&self, card: CardId) -> Place {
         Place {
             works_in: self
                 .card_chrome
                 .get(&card)
                 .and_then(|chrome| chrome.works_in.clone()),
-            branch: self
-                .sidebar_model
-                .projects
-                .iter()
-                .flat_map(|project| project.worktrees.iter())
-                .find(|worktree| worktree.path == directory)
-                .and_then(|worktree| worktree.branch.clone()),
         }
     }
 
@@ -2617,7 +2610,7 @@ impl Cagents {
                 runtime.pending_admission_view(trailing_clearance, self.pending_pane(card))
             }
             Some(CardRuntime::Chat(runtime)) => {
-                let place = self.chat_place(card, &runtime.session.launch.recipe.working_directory);
+                let place = self.chat_place(card);
                 let accounts = self.chat_accounts(
                     runtime.session.launch.provider,
                     &runtime.session.launch.recipe,
@@ -2804,9 +2797,8 @@ fn names_same_pane(title: &str, shown: &str) -> bool {
         || crate::workspace_model::channel_title(title).is_some_and(|named| named == shown)
 }
 
-/// The worktree a conversation runs in.
+/// Where a conversation runs, as its footer names it.
 struct Place {
-    branch: Option<String>,
     /// "Works in api · main", for a pane shown in another project's channel.
     works_in: Option<String>,
 }
@@ -6472,8 +6464,9 @@ impl Runtime {
             action(Action::ComposerActions(target, false)),
         ));
         let usage = &snapshot.usage;
-        // Keep the branch and account together; model and permissions share
-        // the trailing group with usage at every footer width.
+        // Model and permissions share the trailing group with usage at every
+        // footer width. The branch is left to the pane's Source control, and
+        // to the sidebar's rows for a linked worktree.
         let fit = FooterFit::for_width(content_width);
         let mut status: Vec<Element<'_, Message>> = Vec::new();
         // Where a pane shown in another project's channel works, at every
@@ -6493,24 +6486,6 @@ impl Runtime {
                 format!(
                     "{works_in}\nShown in this channel; its files and branch stay where it works"
                 ),
-            ));
-        } else if fit == FooterFit::Wide
-            && let Some(branch) = &place.branch
-        {
-            status.push(bounded(
-                footer_cell(
-                    widget::row::with_children(vec![
-                        crate::ui_controls::passive_icon(crate::sidebar::worktree_icon(), 12),
-                        crate::ui_controls::FadeText::caption(branch.clone())
-                            .limit(FOOTER_LABEL)
-                            .into(),
-                    ])
-                    .spacing(step::GAP_XS)
-                    .align_y(Alignment::Center),
-                ),
-                branch,
-                "Branch",
-                FOOTER_LABEL,
             ));
         }
         let mut engine = Vec::new();
@@ -7367,7 +7342,7 @@ impl Runtime {
     /// The account, model, reasoning effort, and permission mode, at the
     /// status line's own scale.
     ///
-    /// They come back in two groups: the account beside the branch, and the
+    /// They come back in two groups: the account leading the row, and the
     /// model followed by its permission mode at the footer's trailing edge.
     ///
     /// These were three full-size dropdowns stacked above the composer, which
