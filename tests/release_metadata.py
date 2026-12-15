@@ -495,6 +495,7 @@ class ReleaseMetadata(unittest.TestCase):
         git("tag", "v0.2.13")
         self.commit(git, repository, "Show edits as cards (#2)", "src/cards.rs")
         self.assertIn("v0.2.13", metadata.ABANDONED_TAGS)
+        self.assertIn("v0.2.14", metadata.ABANDONED_TAGS)
         printed = run("notes", "--repository", str(repository), "--to", "HEAD", "--version", "0.2.14").stdout
         self.assertEqual(printed, "### Changed\n- Show edits as cards (#2)\n- Attach any file to a chat (#1)\n")
 
