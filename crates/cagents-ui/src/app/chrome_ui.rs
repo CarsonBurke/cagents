@@ -2374,6 +2374,7 @@ mod tests {
             );
             let find_menu = matches!(foreground, Foreground::FindMenu);
             let palette = matches!(foreground, Foreground::Palette);
+            let recents = app.settings.palette_recents.clone();
             let menu_steps = match foreground {
                 Foreground::None | Foreground::Palette => 0,
                 Foreground::PaneMenu(steps) => steps,
@@ -2573,10 +2574,7 @@ mod tests {
                 // The click only closed the palette: it ran nothing, and
                 // Enter after it runs nothing of the palette's either.
                 assert!(!app.palette.is_open());
-                assert_ne!(
-                    app.settings.palette_recents.first().map(String::as_str),
-                    Some("command:move_pane_left")
-                );
+                assert_eq!(app.settings.palette_recents, recents);
                 assert_eq!(app.workspace.focused(), Some(card));
                 assert_eq!(app.workspace.order().collect::<Vec<_>>(), [card]);
             } else if menu_steps > 0 {
