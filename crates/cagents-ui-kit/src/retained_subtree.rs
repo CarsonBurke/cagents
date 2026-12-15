@@ -437,7 +437,12 @@ where
     }
 
     fn children(&self) -> Vec<Tree> {
-        let child = self.pending.borrow_mut().take().unwrap_or_else(|| {
+        let pending = self.pending.borrow_mut().take();
+        debug_assert!(
+            pending.is_some(),
+            "RetainedSubtree::state() must be called before children()"
+        );
+        let child = pending.unwrap_or_else(|| {
             let mut empty = Tree::empty();
             empty.isolated_named = true;
             empty

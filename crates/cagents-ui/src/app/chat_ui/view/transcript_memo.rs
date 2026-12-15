@@ -160,7 +160,7 @@ impl<T> Default for WeakArcIdentity<T> {
 impl<T> WeakArcIdentity<T> {
     fn matches(&self, current: &Arc<T>) -> bool {
         self.0.as_ref().is_some_and(|weak| {
-            weak.strong_count() > 0 && std::ptr::eq(weak.as_ptr(), Arc::as_ptr(current))
+            std::ptr::eq(weak.as_ptr(), Arc::as_ptr(current)) && weak.strong_count() > 0
         })
     }
 
@@ -2645,7 +2645,7 @@ mod tests {
         );
 
         // 2. Programmatic scroll_to / snap_to via operate() (e.g., Home / Find)
-        // must immediately mark RetainedSubtree stale via invalidate_operate_layout
+        // must immediately mark RetainedSubtree stale via operation::invalidate_layout
         // so the very next layout mounts turn 0!
         let layout_before_op = super::transcript_subtree_layout_builds();
         let mut snap_top = operation::scrollable::snap_to::<()>(

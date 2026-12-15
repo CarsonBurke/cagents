@@ -1026,6 +1026,38 @@ mod isolated_subtree_primitives {
         assert_eq!(*inner_tree.state.downcast_ref::<u32>(), 17);
         assert!(NAMED.with(|n| n.borrow().contains_key("outer-state")));
 
+        // Even if a widget panics inside `diff_isolated`, `NamedGuard` restores
+        // the enclosing window's `NAMED` map during unwind.
+        struct PanicOnDiff;
+        impl Widget<(), (), ()> for PanicOnDiff {
+            fn size(&self) -> Size<Length> {
+                Size::new(Length::Shrink, Length::Shrink)
+            }
+            fn diff(&mut self, _: &mut Tree) {
+                panic!("simulated diff panic");
+            }
+            fn layout(&mut self, _: &mut Tree, _: &(), _: &layout::Limits) -> layout::Node {
+                layout::Node::new(Size::ZERO)
+            }
+            fn draw(
+                &self,
+                _: &Tree,
+                _: &mut (),
+                _: &(),
+                _: &renderer::Style,
+                _: Layout<'_>,
+                _: mouse::Cursor,
+                _: &Rectangle,
+            ) {
+            }
+        }
+        let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut panicker = PanicOnDiff;
+            inner_tree.diff_isolated(&mut panicker as &mut dyn Widget<(), (), ()>);
+        }));
+        assert!(unwind.is_err());
+        assert!(NAMED.with(|n| n.borrow().contains_key("outer-state")));
+
         // Outer named state still reconciles cleanly afterward.
         outer_leaf.initial = 1;
         outer_tree.diff(&mut outer_leaf as &mut dyn Widget<(), (), ()>);
