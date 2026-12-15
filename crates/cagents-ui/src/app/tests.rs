@@ -13677,6 +13677,8 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         #[cfg(feature = "integrated-browser")]
         browser_menu: browser_menu::State::default(),
         #[cfg(feature = "integrated-browser")]
+        browser_clipboard: browser_clipboard::State::default(),
+        #[cfg(feature = "integrated-browser")]
         chrome_popup: chrome_popup::State::default(),
         #[cfg(feature = "integrated-browser")]
         chrome_tip: chrome_tip::State::default(),

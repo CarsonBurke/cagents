@@ -5,8 +5,9 @@
 //! Chromium's own clipboard can't reach the system's: the host has no window
 //! of its own for the compositor to give a clipboard to. So a script added to
 //! every frame before the page's own passes what the page copies, cuts or
-//! writes with `navigator.clipboard` to the UI, and redoes each paste with the
-//! system clipboard's text.
+//! writes with `navigator.clipboard` to the UI, redoes each paste with the
+//! system clipboard's text, and answers `navigator.clipboard` reads the
+//! person allows with it.
 
 use std::{
     cell::RefCell,
@@ -24,6 +25,9 @@ pub const FOCUS_MESSAGE: &str = "cagents.focus";
 pub const COPY_MESSAGE: &str = "cagents.copy";
 /// Both ways: a paste's token, then, back to the renderer, its text or null.
 pub use crate::host::PASTE_MESSAGE;
+/// Both ways: a read's token, then, back to the renderer, the text the
+/// person let the page have, or null.
+pub use crate::host::READ_MESSAGE;
 /// Renderer to browser: a paste finished, so the keys typed since may run.
 pub const PASTED_MESSAGE: &str = "cagents.pasted";
 /// Renderer to browser: the frame's script, which carries its clipboard,
@@ -149,13 +153,14 @@ wrap_v8_handler! {
                     }
                     send_copy(&frame, &text);
                 }
-                Some("paste") => {
+                Some(kind @ ("paste" | "read")) => {
                     let token = LAST_TOKEN.with(|last| {
                         let token = last.get().wrapping_add(1);
                         last.set(token);
                         token
                     });
-                    send(&frame, PASTE_MESSAGE, |list| {
+                    let name = if kind == "paste" { PASTE_MESSAGE } else { READ_MESSAGE };
+                    send(&frame, name, |list| {
                         list.set_int(0, token);
                     });
                     if let Some(retval) = retval {
@@ -458,7 +463,8 @@ wrap_render_process_handler! {
                 copy_selection(frame, cut);
                 return 1;
             }
-            if name != PASTE_MESSAGE {
+            let read = name == READ_MESSAGE;
+            if name != PASTE_MESSAGE && !read {
                 return 0;
             }
             let Some(list) = message.argument_list() else { return 1 };
@@ -470,10 +476,13 @@ wrap_render_process_handler! {
                     Some(text) => v8_value_create_string(Some(&CefString::from(&text))),
                     None => v8_value_create_null(),
                 };
-                finisher.execute_function_with_context(Some(&mut context), None, Some(&[v8_value_create_int(token), text]));
+                let read_flag = v8_value_create_bool(read.into());
+                finisher.execute_function_with_context(Some(&mut context), None, Some(&[v8_value_create_int(token), text, read_flag]));
             }
             // The text is in, so keys typed after the paste may follow it.
-            send(frame, PASTED_MESSAGE, |_| {});
+            if !read {
+                send(frame, PASTED_MESSAGE, |_| {});
+            }
             1
         }
     }

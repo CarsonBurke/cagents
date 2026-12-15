@@ -19,8 +19,9 @@ forward history.
 
 Touch input is dropped, and a page's popup becomes a new-window request.
 Only text reaches the
-clipboard: a page that copies an image is refused, and pages can't read
-the clipboard with `navigator.clipboard.read` or `readText`. A paste is plain
+clipboard: a page that copies an image is refused, and a page that reads
+the clipboard with `navigator.clipboard.read` or `readText` reads its text
+only, and only once the person allows it each time. A paste is plain
 text, and it reaches the page as an event the page's scripts could have
 made, so a page that ignores those sees nothing pasted.
 
@@ -157,13 +158,33 @@ Chromium's subprocesses.
     they finish: the page's own text if it cancelled the event, or else
     the selection. A selection in a password field is never sent.
   - `navigator.clipboard.writeText` and `write` work from a focused
-    document that the permissions policy lets write; `read` and
-    `readText` are refused. The host itself takes text only from the
-    focused frame of a pane that has focus, or that was clicked or typed
-    in during the last second, so a page in the background can't write
-    the clipboard however it tampers with its own scripts. The
-    permissions policy check runs in the page's renderer, so it holds
-    against the page's scripts but not a compromised renderer.
+    document that the permissions policy lets write. The host itself
+    takes text only from the focused frame of a pane that has focus, or
+    that was clicked or typed in during the last second, so a page in the
+    background can't write the clipboard however it tampers with its own
+    scripts. The permissions policy check runs in the page's renderer, so
+    it holds against the page's scripts but not a compromised renderer.
+  - `navigator.clipboard.readText` and `read` ask the person first. The
+    script refuses a read unless its document has focus, the permissions
+    policy lets it read and the person has just clicked or typed in it
+    (`navigator.userActivation.isActive`). The host then refuses it unless
+    it comes from the focused frame of the person's own pane, not an
+    agent's, which has focus or was clicked in during the last second,
+    and the person pressed a button or key in that pane within the last
+    five seconds; a frame with no web origin, such as `about:blank`, is
+    refused too, and so is a second read while one waits. Under the
+    pane's toolbar, the window then asks whether the frame's origin, and
+    the page's own when the frame is embedded from another, may read the
+    clipboard. Allow takes presses only half a second after the question
+    appears, so a click meant for the page can't land on it. The page
+    gets the system clipboard's text, `read` as one `text/plain` item, if
+    the person allows it, and a `NotAllowedError` if they don't, if a new
+    document arrives, or if the frame has moved to another origin or an
+    agent has taken the pane by the time they answer. Nothing is
+    remembered: each read asks again. Chromium's own clipboard
+    permission, which a page reaches by calling the clipboard's original
+    methods around the script and which would read Chromium's clipboard
+    rather than the system's, is always refused.
   - A paste reads the system clipboard only after a paste key. The script
     stops Chromium's paste event, asks the UI for the system clipboard's
     text, and pastes that with a paste event and `insertText`. Input after

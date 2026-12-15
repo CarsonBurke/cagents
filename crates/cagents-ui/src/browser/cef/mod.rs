@@ -1463,6 +1463,28 @@ impl Client {
                     paste = Some(request);
                 }
             }
+            Event::ClipboardPermission {
+                pane,
+                id,
+                origin,
+                embedder,
+            } => {
+                let request = DelegateRequestId::clipboard();
+                card.requests.insert(request, (pane, id));
+                // An agent's pane never asks the person, nor does a page
+                // whose question can't reach the window: both are refused.
+                if card.driven
+                    || !card.events.semantic(BrowserEvent::Delegate(
+                        DelegateRequest::ClipboardPermission {
+                            id: request,
+                            origin,
+                            embedder,
+                        },
+                    ))
+                {
+                    paste = Some(request);
+                }
+            }
             // An agent's pane offers the person nothing to choose; its
             // host asks for no menu either.
             Event::ContextMenu { .. } if card.driven => {}

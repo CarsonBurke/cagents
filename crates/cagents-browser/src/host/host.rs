@@ -17,6 +17,7 @@ use std::{
 
 use cagents_browser::{
     agent::{self, Due, Profile, Releases, navigation_allowed, page_origin},
+    clipboard::{self, PRESS_FOCUSES},
     drag::{self, Drag},
     frames::{Frames, POOL_BUFFERS, Pixels},
     keys::{self, KeyKind},
@@ -92,6 +93,8 @@ struct Pane {
     text_input: Option<(wire::Rect, bool)>,
     /// Pastes waiting for the system clipboard, by request.
     pastes: HashMap<u64, PendingPaste>,
+    /// The page's read of the clipboard waiting for the person's answer.
+    read: Option<PendingRead>,
     /// Input since a paste began, which waits for its text.
     held: Option<Held>,
     /// When each paste key not yet followed by a paste was pressed. A
@@ -194,10 +197,6 @@ const PASTE_FINISH_WAIT_MS: i64 = 1000;
 /// How long after a paste key a renderer may start a paste.
 const PASTE_KEY_VALID: Duration = Duration::from_secs(2);
 
-/// How long after a press in a pane it may write the clipboard while the
-/// UI's focus is on its way.
-const PRESS_FOCUSES: Duration = Duration::from_secs(1);
-
 /// How long the page takes to say which frame a key or click focused. A
 /// clipboard key waits that long after one, so it is done for the frame
 /// that has the focus rather than for the one that had it. This is a
@@ -212,6 +211,16 @@ const FOCUS_SETTLES: Duration = Duration::from_millis(FOCUS_SETTLES_MS as u64);
 struct PendingPaste {
     frame: String,
     token: Option<i32>,
+}
+
+/// A frame's `navigator.clipboard` read, which the UI asks the person
+/// about: request `id`, which the frame's renderer answers as `token`, from
+/// a frame at `origin`.
+struct PendingRead {
+    id: u64,
+    frame: String,
+    token: i32,
+    origin: String,
 }
 
 /// The text field that has a page's focus.
@@ -1513,6 +1522,7 @@ fn open(
                 cursor: None,
                 text_input: None,
                 pastes: HashMap::new(),
+                read: None,
                 held: None,
                 paste_keys: VecDeque::new(),
                 last_press: None,
@@ -1966,7 +1976,104 @@ pub fn paste_requested(pane: PaneId, frame: String, token: i32) {
 /// renderer: its token, then the text or null.
 pub const PASTE_MESSAGE: &str = "cagents.paste";
 
+/// The name of the process message that carries a read's token to the
+/// browser, and back to the renderer, its token and then the text or null.
+pub const READ_MESSAGE: &str = "cagents.read";
+
+/// The focused frame of `pane` asks to read the clipboard, as its read
+/// `token`. Unless [`clipboard::admit`] refuses it outright, the UI asks the
+/// person and answers with [`Request::Paste`]; a refusal answers at once.
+pub fn read_requested(pane: PaneId, frame: &Frame, token: i32) {
+    let identifier = CefString::from(&frame.identifier()).to_string();
+    let origin = page_origin(&CefString::from(&frame.url()).to_string());
+    let frame_focused = frame_focused(pane, frame);
+    let embedder = (frame.is_main() != 1)
+        .then(|| browser(pane)?.main_frame())
+        .flatten()
+        .and_then(|main| page_origin(&CefString::from(&main.url()).to_string()))
+        .filter(|embedder| Some(embedder) != origin.as_ref());
+    let asked = with_host(|host| {
+        let id = next_request(host);
+        let Some(state) = host.panes.get_mut(&pane) else {
+            return Err(clipboard::Refusal::Background);
+        };
+        clipboard::admit(clipboard::Asker {
+            pane_focused: state.focused,
+            since_press: state.last_press.map(|pressed| pressed.elapsed()),
+            frame_focused,
+            agent_profile: state.profile.is_some(),
+            driven: state.driven,
+            waiting: state.read.is_some(),
+        })?;
+        let origin = origin.ok_or(clipboard::Refusal::NoOrigin)?;
+        state.read = Some(PendingRead {
+            id,
+            frame: identifier,
+            token,
+            origin: origin.clone(),
+        });
+        Ok((id, origin))
+    });
+    match asked {
+        Ok((id, origin)) => send(
+            Event::ClipboardPermission {
+                pane,
+                id,
+                origin,
+                embedder,
+            },
+            Vec::new(),
+        ),
+        Err(refusal) => {
+            eprintln!(
+                "cagents-browser: refused a clipboard read: {}",
+                refusal.describe()
+            );
+            answer_read(frame, token, None);
+        }
+    }
+}
+
+/// Gives a frame's renderer the answer to its read `token`: the text, or
+/// null for a refusal.
+fn answer_read(frame: &Frame, token: i32, text: Option<&str>) {
+    let Some(mut message) = process_message_create(Some(&CefString::from(READ_MESSAGE))) else {
+        return;
+    };
+    if let Some(arguments) = message.argument_list() {
+        arguments.set_int(0, token);
+        match text {
+            Some(text) => arguments.set_string(1, Some(&CefString::from(text))),
+            None => arguments.set_null(1),
+        };
+    }
+    frame.send_process_message(ProcessId::RENDERER, Some(&mut message));
+}
+
+/// The person answered read `pending` with the system clipboard's `text`,
+/// or refused it with none. The frame gets it only while it still shows the
+/// origin they were asked about, and no agent has taken the pane since.
+fn finish_read(pane: PaneId, pending: PendingRead, text: Option<String>) {
+    let Some(frame) = browser(pane).and_then(|browser| {
+        browser.frame_by_identifier(Some(&CefString::from(pending.frame.as_str())))
+    }) else {
+        return;
+    };
+    let same_origin = page_origin(&CefString::from(&frame.url()).to_string())
+        .is_some_and(|origin| origin == pending.origin);
+    let text = text.filter(|_| same_origin && !driven(pane));
+    answer_read(&frame, pending.token, text.as_deref());
+}
+
 fn paste(pane: PaneId, id: u64, text: Option<String>) {
+    let read = with_host(|host| {
+        let state = host.panes.get_mut(&pane)?;
+        state.read.take_if(|read| read.id == id)
+    });
+    if let Some(read) = read {
+        finish_read(pane, read, text);
+        return;
+    }
     let Some(pending) = with_host(|host| host.panes.get_mut(&pane)?.pastes.remove(&id)) else {
         return;
     };
