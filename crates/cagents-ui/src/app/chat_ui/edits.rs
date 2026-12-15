@@ -16,7 +16,7 @@ use super::edit_card::{self, Change, File, Preview, Slot};
 use super::*;
 use crate::chat::{ChangeKind, FileChange, FileChangeKey, FileChangeSource, ToolStatus};
 use std::borrow::Cow;
-use std::path::{Component, Path, PathBuf};
+use std::path::Path;
 
 /// How many files an exchange draws a card for; past one more than this,
 /// the rest are counted under them until the reader asks for them.
@@ -44,29 +44,6 @@ fn diff(item: &chat::Item, index: usize) -> &str {
             changes.get(index).map_or("", |change| &change.diff)
         }
         _ => "",
-    }
-}
-
-/// `path` as the file it names: in full, against `directory` where it is
-/// relative, and without `.` or repeated separators. A `..` is kept, as the
-/// host keeps it, since a link before it decides where it leads.
-fn canonical<'a>(path: &'a str, directory: &Path) -> Cow<'a, str> {
-    let relative = Path::new(path);
-    let full = if relative.is_relative() && directory.is_absolute() {
-        Cow::Owned(directory.join(relative))
-    } else {
-        Cow::Borrowed(relative)
-    };
-    let mut normal = PathBuf::new();
-    for component in full.components() {
-        match component {
-            Component::CurDir => {}
-            other => normal.push(other.as_os_str()),
-        }
-    }
-    match normal.into_os_string().into_string() {
-        Ok(normal) if normal != path => Cow::Owned(normal),
-        _ => Cow::Borrowed(path),
     }
 }
 
@@ -139,9 +116,11 @@ fn tally<'a>(edits: &[Edit<'a>], directory: &Path) -> (Vec<Tally<'a>>, Vec<usize
     let mut owners = Vec::new();
     for edit in edits {
         for change in edit.changes {
-            let path = canonical(&change.path, directory);
+            let path = turn::edited_file(&change.path, directory);
             let moved = match &change.kind {
-                ChangeKind::Renamed { from } => files.get(&canonical(from, directory)).copied(),
+                ChangeKind::Renamed { from } => {
+                    files.get(&turn::edited_file(from, directory)).copied()
+                }
                 _ => None,
             };
             let at = match files.get(&path).copied().or(moved) {
@@ -164,7 +143,7 @@ fn tally<'a>(edits: &[Edit<'a>], directory: &Path) -> (Vec<Tally<'a>>, Vec<usize
             let tally = &mut tallies[at];
             if let ChangeKind::Renamed { from } = &change.kind {
                 tally.from.get_or_insert(from);
-                let before = canonical(tally.path, directory);
+                let before = turn::edited_file(tally.path, directory);
                 if before != path {
                     files.remove(&before);
                     tally.path = &change.path;
@@ -805,6 +784,10 @@ mod tests {
                 &[("src/moved.rs", ChangeKind::Updated, "@@ -9 +9 @@\n-c\n+d\n")],
             ),
         ]);
+        assert_eq!(
+            runtime.turns[0].summary, "Edited 2 files",
+            "the strip counts the files the cards show"
+        );
         let Edits { files, .. } = runtime.turn_edits(&runtime.turns[0]);
         let shown: Vec<_> = files
             .iter()

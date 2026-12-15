@@ -1178,6 +1178,11 @@ pub(super) trait Presented<'c> {
     fn reported_by(&self, _item: &Item) -> Option<&'c str> {
         None
     }
+    /// The conversation's folder, which paths an edit names relative to it
+    /// are read against: see [`edited_file`].
+    fn directory(&self) -> Option<&'c std::path::Path> {
+        None
+    }
 }
 
 impl<'c, F: Fn(&Item) -> Option<&'c Coordinated>> Presented<'c> for F {
@@ -1456,6 +1461,32 @@ pub(super) fn names_path(content: &ItemContent, title: Option<&Title>) -> bool {
 /// is inside it, as the agent itself would name it, and otherwise from the
 /// home directory or the root, so it still reads as lying outside.
 ///
+/// The file an edit's `path` names: in full, against `directory` where it is
+/// relative, and without `.` or repeated separators, so a path relative to
+/// the conversation's folder and the same path in full are one file. A `..`
+/// is kept, as the host keeps it, since a link before it decides where it
+/// leads.
+pub(super) fn edited_file<'a>(path: &'a str, directory: &std::path::Path) -> Cow<'a, str> {
+    use std::path::{Component, Path, PathBuf};
+    let named = Path::new(path);
+    let full = if named.is_relative() && directory.is_absolute() {
+        Cow::Owned(directory.join(named))
+    } else {
+        Cow::Borrowed(named)
+    };
+    let mut normal = PathBuf::new();
+    for component in full.components() {
+        match component {
+            Component::CurDir => {}
+            other => normal.push(other.as_os_str()),
+        }
+    }
+    match normal.into_os_string().into_string() {
+        Ok(normal) if normal != path => Cow::Owned(normal),
+        _ => Cow::Borrowed(path),
+    }
+}
+
 /// An absolute path is read as written, without resolving links, but with
 /// `.`, `..` and repeated separators taken out, so `/work/../etc/x` is not
 /// shown as though it lay in `/work`.
@@ -1640,7 +1671,10 @@ fn summarize_steps<'c, T: Borrow<Item>>(
             }
             ItemContent::Changes { changes, .. } => {
                 edits += 1;
-                edited.extend(changes.iter().map(|change| change.path.as_str()));
+                edited.extend(changes.iter().map(|change| match presented.directory() {
+                    Some(directory) => edited_file(&change.path, directory),
+                    None => Cow::Borrowed(change.path.as_str()),
+                }));
             }
             ItemContent::Command {
                 action: chat::CommandAction::Run,

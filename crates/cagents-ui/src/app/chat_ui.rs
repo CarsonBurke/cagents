@@ -3198,9 +3198,13 @@ struct Grouping<'c> {
     working: bool,
     subagents: &'c [chat::Subagent],
     addresses: &'c std::collections::BTreeMap<String, String>,
+    directory: &'c std::path::Path,
 }
 
 impl<'c> turn::Presented<'c> for Grouping<'c> {
+    fn directory(&self) -> Option<&'c std::path::Path> {
+        Some(self.directory)
+    }
     fn coordinated(&self, item: &chat::Item) -> Option<&'c coordination::Coordinated> {
         self.presentations.coordinated(item)
     }
@@ -6880,6 +6884,7 @@ impl Runtime {
                 working: working_on_newest(snapshot),
                 subagents: &snapshot.subagents,
                 addresses: &self.agent_addresses,
+                directory: &self.session.launch.recipe.working_directory,
             },
         )
     }
