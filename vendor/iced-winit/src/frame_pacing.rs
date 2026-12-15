@@ -123,9 +123,10 @@ impl Deadline {
 
     /// When the next frame is due, after one presented at `now`.
     ///
-    /// A frame still pending stays due; another frame drawn before it, for
-    /// input, does not move it. Otherwise the next frame is due one interval
-    /// after the last one was due. A frame slower than the display, or the
+    /// A frame still pending stays due: another frame drawn early in its
+    /// interval, for input, does not move it, while one drawn in the last
+    /// half of the interval takes its place. Otherwise the next frame is due
+    /// one interval after the last one was due. A frame slower than the display, or the
     /// first after a pause, starts a new grid: one interval after the last
     /// frame started (or `now`), or at once if that has passed. `refresh_interval`
     /// looks up the display's interval when it is not known.
@@ -136,7 +137,14 @@ impl Deadline {
     ) -> Instant {
         let interval = *self.interval.get_or_insert_with(refresh_interval);
         let next = match self.due {
-            Some(due) if due > now => due,
+            Some(due)
+                if due > now
+                    && self
+                        .started
+                        .is_none_or(|started| started + interval / 2 < due) =>
+            {
+                due
+            }
             Some(due) if due + interval > now => due + interval,
             _ => (self.started.unwrap_or(now) + interval).max(now),
         };

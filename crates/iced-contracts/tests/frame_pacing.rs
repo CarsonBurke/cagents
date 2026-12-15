@@ -59,11 +59,17 @@ fn deadline_frames_stay_on_the_refresh_grid() {
         start + HZ_60 * 2
     );
 
-    // A frame drawn for input before that leaves the pending one due.
-    deadline.frame_started(start + HZ_60 + ms(10));
+    // A frame drawn for input early in the interval leaves the pending one
+    // due; one drawn late in it takes the pending frame's place.
+    deadline.frame_started(start + HZ_60 + ms(4));
     assert_eq!(
-        deadline.next_frame(start + HZ_60 + ms(12), || HZ_60),
+        deadline.next_frame(start + HZ_60 + ms(6), || HZ_60),
         start + HZ_60 * 2
+    );
+    deadline.frame_started(start + HZ_60 + ms(12));
+    assert_eq!(
+        deadline.next_frame(start + HZ_60 + ms(14), || HZ_60),
+        start + HZ_60 * 3
     );
 }
 
