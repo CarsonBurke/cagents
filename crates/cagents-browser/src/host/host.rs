@@ -2489,12 +2489,15 @@ fn paint(
             at,
         })
     });
-    match blitter.copy(
+    let started = Instant::now();
+    let copied = blitter.copy(
         source,
         &mut state.targets[copy.index],
         &copy.regions,
         overlay,
-    ) {
+    );
+    count_frame("gpu", started, &copy.regions);
+    match copied {
         Ok(()) => {
             state.copy_failures = 0;
             outgoing.push((
@@ -2531,6 +2534,61 @@ fn paint(
             }
         }
     }
+}
+
+/// Set to have the host report, every few seconds, how many frames it
+/// copied on each path and how long the copies took: for measuring them.
+const FRAME_STATS_ENV: &str = "CAGENTS_BROWSER_FRAME_STATS";
+
+/// Frames copied since the last report, when [`FRAME_STATS_ENV`] asks.
+struct FrameStats {
+    since: Instant,
+    /// Per path: frames, pixels copied, total and longest copy.
+    paths: HashMap<&'static str, (u32, u64, Duration, Duration)>,
+}
+
+thread_local! {
+    static FRAME_STATS: RefCell<Option<FrameStats>> = RefCell::new(
+        std::env::var_os(FRAME_STATS_ENV).map(|_| FrameStats {
+            since: Instant::now(),
+            paths: HashMap::new(),
+        }),
+    );
+}
+
+/// Counts a frame copied on `path` since `started`, and reports the counts
+/// every five seconds.
+fn count_frame(path: &'static str, started: Instant, regions: &[wire::Rect]) {
+    FRAME_STATS.with(|stats| {
+        let mut stats = stats.borrow_mut();
+        let Some(stats) = stats.as_mut() else {
+            return;
+        };
+        let took = started.elapsed();
+        let pixels: u64 = regions
+            .iter()
+            .map(|rect| u64::from(rect.width) * u64::from(rect.height))
+            .sum();
+        let entry = stats.paths.entry(path).or_default();
+        entry.0 += 1;
+        entry.1 += pixels;
+        entry.2 += took;
+        entry.3 = entry.3.max(took);
+        let elapsed = stats.since.elapsed();
+        if elapsed < Duration::from_secs(5) {
+            return;
+        }
+        for (path, (frames, pixels, total, longest)) in stats.paths.drain() {
+            eprintln!(
+                "cagents-browser: {path} frames: {:.1}/s, {:.1} Mpx/s copied, copy mean {:.2} ms, longest {:.2} ms",
+                f64::from(frames) / elapsed.as_secs_f64(),
+                pixels as f64 / 1e6 / elapsed.as_secs_f64(),
+                total.as_secs_f64() * 1e3 / f64::from(frames),
+                longest.as_secs_f64() * 1e3,
+            );
+        }
+        stats.since = Instant::now();
+    });
 }
 
 /// Frame copies that may fail in a row before the pane stops.
@@ -2818,7 +2876,10 @@ fn paint_in_memory(
     };
     let pixels = state.popup.pixels.as_ref().map(shm::Image::pixels);
     let overlay = popup.zip(pixels.as_ref()).map(|(at, image)| (image, at));
-    match state.buffers[copy.index].copy(frame, &copy.regions, overlay) {
+    let started = Instant::now();
+    let copied = state.buffers[copy.index].copy(frame, &copy.regions, overlay);
+    count_frame("software", started, &copy.regions);
+    match copied {
         Ok(()) => outgoing.push((
             Event::Frame {
                 pane,
