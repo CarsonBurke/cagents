@@ -1,9 +1,12 @@
 //! Real registry wire fixture, not a compositor/Servo rendering substitute.
 //! Only this owned test connection reads; production probing never reads.
 use super::*;
+use crate::browser::PhysicalViewport;
+use raw_window_handle::{DisplayHandle, WaylandDisplayHandle, WaylandWindowHandle, WindowHandle};
 use std::{
     os::fd::{AsFd, AsRawFd},
     os::unix::net::UnixStream,
+    ptr::NonNull,
     time::{Duration, Instant},
 };
 use wayland_protocols::wp::viewporter::server::wp_viewporter as server_viewporter;

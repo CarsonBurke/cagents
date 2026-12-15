@@ -39,10 +39,10 @@ use super::{
     AgentPane, BackendSelection, BrowserBackend, BrowserError, BrowserEvent, BrowserLifecycle,
     BrowserRestoreState, ContextMenuCommand, DelegateRequest, DelegateRequestId, DocumentArrival,
     InputMethodState, PhysicalViewport, SurfacePlacement, UnrenderableDocument,
+    engine::Registration,
     fallback::WaylandSubsurfaceFactory,
     handle::{CoalescedCommands, Command, CommandMailbox, EventBus, Waker},
     lifecycle::LifecycleMachine,
-    runtime::Registration,
 };
 
 /// Whether browser panes use the CEF host rather than Servo. Read once.
