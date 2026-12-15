@@ -414,7 +414,7 @@ qualified_commits() {
     local artifacts linux_attempts macos_attempts attempt span both_ready=0 candidate
     local -a order=()
     local -A linux_ready=() macos_ready=() seen=()
-    if [[ -z $repository_id ]]; then
+    if [[ -z $repository_id || ( -n ${GITHUB_REPOSITORY:-} && $GITHUB_REPOSITORY != "$REPOSITORY" ) ]]; then
         repository_id=$(gh api --method GET "repos/$REPOSITORY" --jq '.id') \
             || fail "cannot read repository metadata for $REPOSITORY"
     fi
