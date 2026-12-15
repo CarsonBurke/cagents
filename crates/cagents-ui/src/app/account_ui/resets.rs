@@ -550,9 +550,215 @@ fn scope_selector(
 }
 
 impl Controls {
+    pub(in crate::app) fn fingerprint(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        fn hash_identity(identity: Option<&Identity>, hasher: &mut impl Hasher) {
+            identity.is_some().hash(hasher);
+            if let Some(identity) = identity {
+                identity.email.hash(hasher);
+                identity.organization.hash(hasher);
+                identity.plan.hash(hasher);
+                identity.disputed_by.hash(hasher);
+            }
+        }
+        fn hash_scope(scope: &account::resets::ResetScope, hasher: &mut impl Hasher) {
+            std::mem::discriminant(scope).hash(hasher);
+            if let account::resets::ResetScope::Model(model) = scope {
+                model.hash(hasher);
+            }
+        }
+        fn hash_reset(reset: &UsageReset, hasher: &mut impl Hasher) {
+            reset.id.hash(hasher);
+            std::mem::discriminant(&reset.kind).hash(hasher);
+            reset.scopes.len().hash(hasher);
+            for scope in &reset.scopes {
+                hash_scope(scope, hasher);
+            }
+            reset.available_count.hash(hasher);
+            reset.expires_at.hash(hasher);
+            reset.usable.hash(hasher);
+            reset.unused_limit_hold.is_some().hash(hasher);
+            if let Some(hold) = &reset.unused_limit_hold {
+                std::mem::discriminant(hold).hash(hasher);
+                if let account::resets::UnusedLimitHold::Released {
+                    window_key,
+                    observed_at,
+                } = hold
+                {
+                    window_key.hash(hasher);
+                    observed_at.hash(hasher);
+                }
+            }
+            reset.restriction.is_some().hash(hasher);
+            if let Some(restriction) = &reset.restriction {
+                std::mem::discriminant(restriction).hash(hasher);
+                if let account::resets::ResetRestriction::StartsAt(at) = restriction {
+                    at.hash(hasher);
+                }
+            }
+            reset.claude_usage.is_some().hash(hasher);
+            if let Some(usage) = &reset.claude_usage {
+                format!("{usage:?}").hash(hasher);
+            }
+        }
+
+        let mut hasher = crate::fingerprint::hasher();
+        self.id.hash(&mut hasher);
+        self.name.hash(&mut hasher);
+        std::mem::discriminant(&self.addresses).hash(&mut hasher);
+        if let AddressDisplay::Aliased(key) = self.addresses {
+            key.hash(&mut hasher);
+        }
+        hash_identity(self.identity.as_ref(), &mut hasher);
+        self.enabled.hash(&mut hasher);
+        self.recovery_enabled.hash(&mut hasher);
+        self.checking.hash(&mut hasher);
+        self.limit_context.hash(&mut hasher);
+        self.surface.hash(&mut hasher);
+        self.state.confirmation.is_some().hash(&mut hasher);
+        if let Some(confirmation) = &self.state.confirmation {
+            confirmation.surface.hash(&mut hasher);
+            confirmation.key.hash(&mut hasher);
+            confirmation.total_count.hash(&mut hasher);
+            hash_reset(&confirmation.reset, &mut hasher);
+            hash_identity(confirmation.identity.as_ref(), &mut hasher);
+        }
+        self.state.pending.is_some().hash(&mut hasher);
+        if let Some(pending) = &self.state.pending {
+            pending.key.hash(&mut hasher);
+            pending.total_count.hash(&mut hasher);
+            hash_reset(&pending.reset, &mut hasher);
+            hash_identity(pending.identity.as_ref(), &mut hasher);
+        }
+        self.state.uncertain.len().hash(&mut hasher);
+        for (key, attempt) in &self.state.uncertain {
+            key.hash(&mut hasher);
+            attempt.key.hash(&mut hasher);
+            attempt.total_count.hash(&mut hasher);
+            hash_reset(&attempt.reset, &mut hasher);
+            hash_identity(attempt.identity.as_ref(), &mut hasher);
+        }
+        self.state.feedback.is_some().hash(&mut hasher);
+        if let Some(feedback) = &self.state.feedback {
+            feedback.message.hash(&mut hasher);
+            feedback.reset.is_some().hash(&mut hasher);
+            if let Some(reset) = &feedback.reset {
+                hash_reset(reset, &mut hasher);
+            }
+            feedback.request.is_some().hash(&mut hasher);
+            if let Some(request) = &feedback.request {
+                request.key.hash(&mut hasher);
+                hash_identity(request.identity.as_ref(), &mut hasher);
+                std::mem::discriminant(&request.status).hash(&mut hasher);
+            }
+        }
+        self.state.confirmed.len().hash(&mut hasher);
+        for (key, confirmed) in &self.state.confirmed {
+            key.hash(&mut hasher);
+            confirmed.observed_at.hash(&mut hasher);
+            hash_reset(&confirmed.reset, &mut hasher);
+            hash_identity(confirmed.identity.as_ref(), &mut hasher);
+            confirmed.incidents.0.hash(&mut hasher);
+        }
+        std::mem::discriminant(&self.snapshot.status).hash(&mut hasher);
+        self.snapshot.observed_at.hash(&mut hasher);
+        self.snapshot.ordinary_usage_allowed.hash(&mut hasher);
+        self.snapshot.resets.len().hash(&mut hasher);
+        for reset in &self.snapshot.resets {
+            hash_reset(reset, &mut hasher);
+        }
+        self.snapshot.windows.len().hash(&mut hasher);
+        for window in &self.snapshot.windows {
+            window.key.hash(&mut hasher);
+            std::mem::discriminant(&window.kind).hash(&mut hasher);
+            window.label.hash(&mut hasher);
+            window.used.to_bits().hash(&mut hasher);
+            window.resets_at.hash(&mut hasher);
+            window.span_secs.hash(&mut hasher);
+            window.binding.hash(&mut hasher);
+        }
+        hasher.finish()
+    }
+
     pub(in crate::app) fn on_surface(mut self, surface: impl Into<String>) -> Self {
         self.surface = surface.into();
         self
+    }
+
+    #[cfg(test)]
+    pub(in crate::app) fn test_fixture(
+        confirmation_surface: Option<&str>,
+        window_used: f32,
+        feedback_status: Option<ConsumeStatus>,
+    ) -> Self {
+        let reset = UsageReset {
+            id: "reset-1".into(),
+            kind: account::resets::ResetKind::Granted,
+            scopes: vec![account::resets::ResetScope::AccountWeekly],
+            available_count: 1,
+            expires_at: None,
+            usable: true,
+            unused_limit_hold: None,
+            restriction: None,
+            claude_usage: None,
+        };
+        let mut state = State::default();
+        if let Some(surface) = confirmation_surface {
+            state.confirmation = Some(Confirmation {
+                reset: reset.clone(),
+                key: "confirm-key".into(),
+                total_count: 1,
+                identity: None,
+                surface: surface.into(),
+            });
+        }
+        if let Some(status) = feedback_status {
+            state.feedback = Some(Feedback {
+                message: "Reset status".into(),
+                reset: Some(reset.clone()),
+                request: Some(RequestFeedback {
+                    key: "req-1".into(),
+                    identity: None,
+                    status,
+                }),
+            });
+        }
+        Self {
+            id: "claude/system".parse().expect("valid test AccountId"),
+            name: "Fixture Account".into(),
+            addresses: AddressDisplay::Original,
+            snapshot: UsageSnapshot {
+                resets: vec![reset],
+                windows: vec![UsageWindow {
+                    key: "weekly".into(),
+                    kind: account::WindowKind::Weekly,
+                    label: "Weekly".into(),
+                    used: window_used,
+                    resets_at: Some(20_000),
+                    span_secs: None,
+                    binding: true,
+                }],
+                credits: None,
+                status: UsageStatus::Limited,
+                ordinary_usage_allowed: Some(false),
+                observed_at: 10_000,
+                source: account::UsageSource::Live,
+                plan: None,
+                codex_partial_observations: Default::default(),
+                codex_plan_observed_at: None,
+                plan_display_name: None,
+                rate_limit_tier: None,
+                detail: None,
+            },
+            state,
+            now: 10_000,
+            enabled: true,
+            recovery_enabled: true,
+            checking: false,
+            limit_context: true,
+            surface: "chat".into(),
+            identity: None,
+        }
     }
 
     /// A confirmed reset and a fresh matching window establish that this

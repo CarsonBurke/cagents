@@ -22,7 +22,7 @@
 //! repopulates gated children even if the dependency matches.
 
 use std::any::Any;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 use cosmic::iced::advanced::widget::{Operation, Tree, tree};
 use cosmic::iced::advanced::{Clipboard, Layout, Shell, Widget, layout, mouse, overlay, renderer};
@@ -35,6 +35,19 @@ use cosmic::{Element, Renderer, Theme};
 pub enum LayoutInvalidation {
     Enter,
     Exit { changed: bool },
+}
+
+thread_local! {
+    /// Monotonic counter bumped by widgets inside a retained subtree when an
+    /// `operate()` call (such as `scroll_to`, `snap_to`, or Find navigation)
+    /// moves a virtualized viewport and invalidates the cached layout.
+    static OPERATE_INVALIDATIONS: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Marks any enclosing [`RetainedSubtree`] currently running `operate()` as
+/// needing a fresh layout pass.
+pub fn invalidate_operate_layout() {
+    OPERATE_INVALIDATIONS.with(|count| count.set(count.get().wrapping_add(1)));
 }
 
 #[cfg(test)]
@@ -56,6 +69,30 @@ where
     Message: 'static,
 {
     RetainedSubtree::new(dependency, build).into()
+}
+
+/// Like [`view`], for a subtree whose `layout()` may lazily materialize rows
+/// from frame-scoped state `'a` (such as a virtualized transcript column) into
+/// its hidden `Tree`, while `build_retained` provides the `'static` widget
+/// shell used for `draw`, `update`, `operate`, `overlay`, and accessibility
+/// across unchanged frames.
+///
+/// While `dependency` is unchanged and the cached layout is not invalidated,
+/// neither `build_retained` nor `build_layout` is invoked.
+///
+/// Rebuilds reconcile `build_retained` in place without sweeping descendants
+/// through `Tree::take_all_named()`, so any named widgets inside
+/// `build_retained` must keep stable tree positions across rebuilds.
+pub fn view_with_layout<'a, D, Message>(
+    dependency: D,
+    build_retained: impl Fn() -> Element<'static, Message> + 'a,
+    build_layout: impl Fn() -> Element<'a, Message> + 'a,
+) -> Element<'a, Message>
+where
+    D: Clone + PartialEq + 'static,
+    Message: 'static,
+{
+    RetainedSubtree::with_layout(dependency, build_retained, build_layout).into()
 }
 
 /// Wraps a live `Element<'a, Message>` in the same `RetainedSubtree` node
@@ -130,6 +167,12 @@ enum Source<'a, D, Message> {
         dependency: RefCell<Option<D>>,
         build: RefCell<Option<Box<dyn FnOnce() -> Element<'static, Message> + 'a>>>,
     },
+    RetainedWithLayout {
+        dependency: D,
+        clone_dependency: fn(&D) -> D,
+        build_retained: Box<dyn Fn() -> Element<'static, Message> + 'a>,
+        build_layout: Box<dyn Fn() -> Element<'a, Message> + 'a>,
+    },
     Live(Element<'a, Message>),
 }
 
@@ -143,6 +186,25 @@ where
             source: Source::Retained {
                 dependency: RefCell::new(Some(dependency)),
                 build: RefCell::new(Some(Box::new(build))),
+            },
+            size: Size::new(Length::Fill, Length::Fill),
+        }
+    }
+
+    pub fn with_layout(
+        dependency: D,
+        build_retained: impl Fn() -> Element<'static, Message> + 'a,
+        build_layout: impl Fn() -> Element<'a, Message> + 'a,
+    ) -> Self
+    where
+        D: Clone,
+    {
+        Self {
+            source: Source::RetainedWithLayout {
+                dependency,
+                clone_dependency: D::clone,
+                build_retained: Box::new(build_retained),
+                build_layout: Box::new(build_layout),
             },
             size: Size::new(Length::Fill, Length::Fill),
         }
@@ -173,6 +235,23 @@ where
                     .take()
                     .expect("retained subtree builder invoked at most once")(
                 );
+                let tree = Tree::new(&element);
+                State {
+                    retained: Some((dep, element)),
+                    tree,
+                    layout: None,
+                    stale: false,
+                    parked_released: false,
+                }
+            }
+            Source::RetainedWithLayout {
+                dependency,
+                clone_dependency,
+                build_retained,
+                ..
+            } => {
+                let dep = clone_dependency(dependency);
+                let element = build_retained();
                 let tree = Tree::new(&element);
                 State {
                     retained: Some((dep, element)),
@@ -307,11 +386,47 @@ fn with_local_named(tree: &mut Tree, diff: impl FnOnce(&mut Tree)) {
     cosmic::iced::runtime::user_interface::restore_cached_named_states(tree);
 }
 
+/// Runs `diff` on `tree` with iced's `NAMED` thread-local temporarily swapped
+/// to an empty map, isolating this subtree from the window's named states
+/// without walking every mounted descendant in `Tree::take_all_named()`.
+///
+/// Used by [`Source::RetainedWithLayout`], whose retained shell keeps any
+/// named widgets (such as a transcript's `Scrollable`) at stable tree
+/// positions where `Tree::diff` reconciles them in place.
+fn with_empty_named(tree: &mut Tree, diff: impl FnOnce(&mut Tree)) {
+    use cosmic::iced::advanced::widget::tree::NAMED;
+    struct Restore<F: FnOnce()>(Option<F>);
+    impl<F: FnOnce()> Drop for Restore<F> {
+        fn drop(&mut self) {
+            if let Some(restore) = self.0.take() {
+                restore();
+            }
+        }
+    }
+    let window = NAMED.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
+    let _restore = Restore(Some(move || {
+        NAMED.with(|cell| *cell.borrow_mut() = window);
+    }));
+    diff(tree);
+}
+
 impl<D, Message> State<D, Message> {
     /// Reconciles a rebuilt retained element with the hidden `Tree`, moving
     /// named states only among this subtree's own widgets.
     fn rebuild(&mut self, dependency: D, mut element: Element<'static, Message>) {
         with_local_named(&mut self.tree, |tree| {
+            tree.diff(element.as_widget_mut());
+        });
+        self.retained = Some((dependency, element));
+        self.layout = None;
+        self.stale = false;
+        self.parked_released = false;
+    }
+
+    /// Reconciles a structurally stable retained shell in place without
+    /// sweeping every mounted descendant through `Tree::take_all_named()`.
+    fn rebuild_in_place(&mut self, dependency: D, mut element: Element<'static, Message>) {
+        with_empty_named(&mut self.tree, |tree| {
             tree.diff(element.as_widget_mut());
         });
         self.retained = Some((dependency, element));
@@ -410,6 +525,23 @@ where
                         state.rebuild(dep, element);
                     }
                 }
+                Source::RetainedWithLayout {
+                    dependency,
+                    clone_dependency,
+                    build_retained,
+                    ..
+                } => {
+                    let needs_rebuild = state.parked_released
+                        || state
+                            .retained
+                            .as_ref()
+                            .is_none_or(|(kept_dep, _)| kept_dep != dependency);
+                    if needs_rebuild {
+                        let dep = clone_dependency(dependency);
+                        let element = build_retained();
+                        state.rebuild_in_place(dep, element);
+                    }
+                }
                 Source::Live(element) => {
                     state.diff_live(element);
                 }
@@ -446,16 +578,26 @@ where
                 // Free the stale layout first so the new one can reuse its
                 // memory.
                 state.layout = None;
-                let widget: &mut dyn Widget<Message, Theme, Renderer> = match &mut self.source {
-                    Source::Live(element) => element.as_widget_mut(),
+                let node = match &mut self.source {
+                    Source::Live(element) => {
+                        element
+                            .as_widget_mut()
+                            .layout(&mut state.tree, renderer, limits)
+                    }
                     Source::Retained { .. } => state
                         .retained
                         .as_mut()
                         .expect("retained subtree element built")
                         .1
-                        .as_widget_mut(),
+                        .as_widget_mut()
+                        .layout(&mut state.tree, renderer, limits),
+                    Source::RetainedWithLayout { build_layout, .. } => {
+                        let mut layout_element = build_layout();
+                        layout_element
+                            .as_widget_mut()
+                            .layout(&mut state.tree, renderer, limits)
+                    }
                 };
-                let node = widget.layout(&mut state.tree, renderer, limits);
                 state.stale = false;
                 state.layout.insert(Kept {
                     limits: *limits,
@@ -489,17 +631,20 @@ where
         let placed = kept.place(layout);
         let widget: &mut dyn Widget<Message, Theme, Renderer> = match &mut self.source {
             Source::Live(element) => element.as_widget_mut(),
-            Source::Retained { .. } => retained
+            Source::Retained { .. } | Source::RetainedWithLayout { .. } => retained
                 .as_mut()
                 .expect("retained subtree element built")
                 .1
                 .as_widget_mut(),
         };
+        let invalidations_before = OPERATE_INVALIDATIONS.with(Cell::get);
         operation.custom(None, layout.bounds(), &mut LayoutInvalidation::Enter);
         widget.operate(child, placed, renderer, operation);
         let mut exit = LayoutInvalidation::Exit { changed: false };
         operation.custom(None, layout.bounds(), &mut exit);
-        if matches!(exit, LayoutInvalidation::Exit { changed: true }) {
+        if matches!(exit, LayoutInvalidation::Exit { changed: true })
+            || OPERATE_INVALIDATIONS.with(Cell::get) != invalidations_before
+        {
             *stale = true;
         }
     }
@@ -531,7 +676,7 @@ where
         let placed = kept.place(layout);
         let widget: &mut dyn Widget<Message, Theme, Renderer> = match &mut self.source {
             Source::Live(element) => element.as_widget_mut(),
-            Source::Retained { .. } => retained
+            Source::Retained { .. } | Source::RetainedWithLayout { .. } => retained
                 .as_mut()
                 .expect("retained subtree element built")
                 .1
@@ -561,7 +706,7 @@ where
         };
         let widget: &dyn Widget<Message, Theme, Renderer> = match &self.source {
             Source::Live(element) => element.as_widget(),
-            Source::Retained { .. } => state
+            Source::Retained { .. } | Source::RetainedWithLayout { .. } => state
                 .retained
                 .as_ref()
                 .expect("retained subtree element built")
@@ -590,7 +735,7 @@ where
         };
         let widget: &dyn Widget<Message, Theme, Renderer> = match &self.source {
             Source::Live(element) => element.as_widget(),
-            Source::Retained { .. } => state
+            Source::Retained { .. } | Source::RetainedWithLayout { .. } => state
                 .retained
                 .as_ref()
                 .expect("retained subtree element built")
@@ -623,7 +768,7 @@ where
         };
         let widget: &dyn Widget<Message, Theme, Renderer> = match &self.source {
             Source::Live(element) => element.as_widget(),
-            Source::Retained { .. } => state
+            Source::Retained { .. } | Source::RetainedWithLayout { .. } => state
                 .retained
                 .as_ref()
                 .expect("retained subtree element built")
@@ -649,7 +794,7 @@ where
         };
         let widget: &dyn Widget<Message, Theme, Renderer> = match &self.source {
             Source::Live(element) => element.as_widget(),
-            Source::Retained { .. } => state
+            Source::Retained { .. } | Source::RetainedWithLayout { .. } => state
                 .retained
                 .as_ref()
                 .expect("retained subtree element built")
@@ -683,7 +828,7 @@ where
         let placed = kept.place(layout);
         let widget: &mut dyn Widget<Message, Theme, Renderer> = match &mut self.source {
             Source::Live(element) => element.as_widget_mut(),
-            Source::Retained { .. } => retained
+            Source::Retained { .. } | Source::RetainedWithLayout { .. } => retained
                 .as_mut()
                 .expect("retained subtree element built")
                 .1
@@ -1399,5 +1544,110 @@ mod tests {
             .as_widget_mut()
             .layout(&mut tree, &renderer, &limits);
         assert_eq!(LAYOUTS.with(Cell::get) - start, 2);
+    }
+
+    #[test]
+    fn view_with_layout_skips_both_builders_when_steady_and_rebuilds_layout_on_operate_invalidation()
+     {
+        struct InvalidateOnOperate;
+        impl Widget<(), Theme, Renderer> for InvalidateOnOperate {
+            fn size(&self) -> Size<Length> {
+                Size::new(Length::Fill, Length::Fill)
+            }
+            fn layout(
+                &mut self,
+                _: &mut Tree,
+                _: &Renderer,
+                limits: &layout::Limits,
+            ) -> layout::Node {
+                layout::Node::new(limits.max())
+            }
+            fn operate(
+                &mut self,
+                _: &mut Tree,
+                _: Layout<'_>,
+                _: &Renderer,
+                _: &mut dyn Operation,
+            ) {
+                invalidate_operate_layout();
+            }
+            fn draw(
+                &self,
+                _: &Tree,
+                _: &mut Renderer,
+                _: &Theme,
+                _: &renderer::Style,
+                _: Layout<'_>,
+                _: mouse::Cursor,
+                _: &Rectangle,
+            ) {
+            }
+        }
+
+        struct NoopOp;
+        impl Operation for NoopOp {
+            fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+                operate(self);
+            }
+        }
+
+        let retained_builds = Rc::new(Cell::new(0usize));
+        let layout_builds = Rc::new(Cell::new(0usize));
+        let borrowed_height = 42.0f32;
+        let make = |dep: u64| -> Element<'_, ()> {
+            let rb = Rc::clone(&retained_builds);
+            let lb = Rc::clone(&layout_builds);
+            let height_ref = &borrowed_height;
+            view_with_layout(
+                dep,
+                move || {
+                    rb.set(rb.get() + 1);
+                    Element::new(InvalidateOnOperate)
+                },
+                move || {
+                    lb.set(lb.get() + 1);
+                    cosmic::iced::widget::Space::new()
+                        .width(100.0)
+                        .height(*height_ref)
+                        .into()
+                },
+            )
+        };
+
+        let renderer = renderer();
+        let limits = layout::Limits::new(Size::ZERO, Size::new(100.0, 100.0));
+        let mut el = make(1);
+        let mut tree = Tree::new(&el);
+        let node = el.as_widget_mut().layout(&mut tree, &renderer, &limits);
+        assert_eq!(node.size(), Size::new(100.0, 42.0));
+        assert_eq!(retained_builds.get(), 1);
+        assert_eq!(layout_builds.get(), 1);
+
+        // Unchanged frames skip BOTH retained and layout builders.
+        for _ in 0..3 {
+            let mut next = make(1);
+            tree.diff(next.as_widget_mut());
+            let next_node = next.as_widget_mut().layout(&mut tree, &renderer, &limits);
+            assert_eq!(next_node.size(), Size::new(100.0, 42.0));
+            el = next;
+        }
+        assert_eq!(retained_builds.get(), 1);
+        assert_eq!(layout_builds.get(), 1);
+
+        // `invalidate_operate_layout()` marks only layout stale (0 retained rebuilds, +1 layout).
+        el.as_widget_mut()
+            .operate(&mut tree, Layout::new(&node), &renderer, &mut NoopOp);
+        let _ = el.as_widget_mut().layout(&mut tree, &renderer, &limits);
+        assert_eq!(retained_builds.get(), 1);
+        assert_eq!(layout_builds.get(), 2);
+
+        // Changing dependency triggers 1 retained rebuild and 1 layout build.
+        let mut changed = make(2);
+        tree.diff(changed.as_widget_mut());
+        let _ = changed
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &limits);
+        assert_eq!(retained_builds.get(), 2);
+        assert_eq!(layout_builds.get(), 3);
     }
 }
