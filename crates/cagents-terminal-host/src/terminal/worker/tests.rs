@@ -2164,17 +2164,21 @@ fn changing_parser_theme_preserves_truecolor_and_osc_overrides_and_queries() {
         })
         .unwrap();
     apply_theme(&mut terminal, TerminalTheme::Dark).unwrap();
-    terminal.vt_write(b"\x1b[38;2;18;52;86mT\x1b[0mD\x1b[31mR\x1b[0m");
+    // A truecolor that reads at the minimum text contrast on both themes'
+    // backgrounds, so neither capture lifts it.
+    terminal.vt_write(b"\x1b[38;2;52;120;190mT\x1b[0mD\x1b[31mR\x1b[0m");
     let mut visual = VisualResources::new().unwrap();
     let dark = visual.capture(&terminal, 1, true, None).unwrap().unwrap();
     terminal.vt_write(b"\x1b]10;?\x07\x1b]11;?\x07\x1b]4;1;?\x07");
     let dark_queries = std::mem::take(&mut *replies.borrow_mut());
     apply_theme(&mut terminal, TerminalTheme::Light).unwrap();
     let light = visual.capture(&terminal, 2, true, None).unwrap().unwrap();
+    let truecolor = dark.lines[0].cells[0].foreground;
     assert_eq!(
-        dark.lines[0].cells[0].foreground,
-        light.lines[0].cells[0].foreground
+        (truecolor.red, truecolor.green, truecolor.blue),
+        (52, 120, 190)
     );
+    assert_eq!(truecolor, light.lines[0].cells[0].foreground);
     assert_ne!(
         dark.lines[0].cells[1].foreground,
         light.lines[0].cells[1].foreground
