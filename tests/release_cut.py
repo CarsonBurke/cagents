@@ -318,7 +318,8 @@ class ReleaseCut(unittest.TestCase):
                                ("cagents-host", "crates/cagents-host/Cargo.toml"),
                                ("cagents-ui", "crates/cagents-ui/Cargo.toml"),
                                ("ceditor", "crates/ceditor/Cargo.toml"),
-                               ("cagents-dictate", "crates/cagents-dictate/Cargo.toml")):
+                               ("cagents-dictate", "crates/cagents-dictate/Cargo.toml"),
+                               ("cagents-browser", "crates/cagents-browser/Cargo.toml")):
             path = self.repo / manifest
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(f'[package]\nname = "{name}"\nversion = "0.2.3"\n')
@@ -1166,7 +1167,7 @@ exec /usr/bin/git "$@"
         self.assertIn('version = "0.2.5"', branch)
         lock = self.git("show", "release/bump-0.2.5:Cargo.lock", cwd=self.origin)
         self.assertIn('name = "cagents-cli"\nversion = "0.2.5"', lock)
-        self.assertEqual(lock.count('version = "0.2.5"'), 6)
+        self.assertEqual(lock.count('version = "0.2.5"'), 7)
         self.assertEqual(self.git("log", "-1", "--format=%s", "release/bump-0.2.5", cwd=self.origin),
                          "chore(release): start 0.2.5 after v0.2.4")
         self.assertFalse((self.repo / ".worktrees/release-bump-0.2.5").exists())
