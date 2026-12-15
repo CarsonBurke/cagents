@@ -68,6 +68,15 @@ await() {
     log "did not appear: $1"
     return 1
 }
+# Wait up to 60 seconds for text matching $1 to leave the screen.
+await_gone() {
+    for _ in $(seq 30); do
+        "$ne" drive observe 2>/dev/null | grep -qE -- "$1" || return 0
+        sleep 2
+    done
+    log "did not go: $1"
+    return 1
+}
 shot() {
     "$ne" drive hover 1,1 >/dev/null 2>&1
     sleep 1
@@ -133,7 +142,9 @@ shot plan-waiting
 "$ne" drive click 'Deny' >/dev/null 2>&1 || log "not found: Deny"
 sleep 2
 release asked
-await 'rounds once|changelog are next' && sleep 2
+await 'rounds once|changelog are next'
+# The turn has ended once its closing line stops saying it responds.
+await_gone 'Responding' && sleep 1
 shot plan-finished
 # The turn's strip lists its steps when opened: the tests' run, and before
 # this change a row for each task the agent added or updated.
