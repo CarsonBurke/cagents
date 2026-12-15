@@ -164,6 +164,9 @@ jobs:
       || (github.event_name == 'workflow_dispatch' && needs.admit.result == 'skipped' && inputs.verify_macos))
     runs-on: macos-15
     timeout-minutes: 350
+    permissions:
+      actions: read
+      contents: read
     outputs:
       artifact_id: ${{ steps.upload.outputs.artifact-id }}
     steps:
@@ -172,7 +175,74 @@ jobs:
         with:
           ref: ${{ needs.admit.outputs.commit || github.sha }}
           persist-credentials: false
+      - name: Find the tagged commit's prepared Apple Silicon bundle
+        id: prepared
+        if: github.event_name == 'push'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMIT: ${{ needs.admit.outputs.commit }}
+        run: scripts/release-actions prepared-bundle "$COMMIT" macos
+      - name: Take the prepared Apple Silicon artifact by ID
+        id: download-prepared
+        if: steps.prepared.outputs.artifact_id != ''
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ steps.prepared.outputs.run_id }}
+          artifact-ids: ${{ steps.prepared.outputs.artifact_id }}
+          path: ${{ runner.temp }}/prepared-macos-dist
+      - name: Verify the prepared Apple Silicon bundle
+        id: reuse
+        if: steps.download-prepared.outcome == 'success'
+        shell: bash
+        env:
+          VERSION: ${{ needs.admit.outputs.version }}
+          COMMIT: ${{ needs.admit.outputs.commit }}
+        run: |
+          if ! bash -euo pipefail -s -- "$RUNNER_TEMP/prepared-macos-dist" "$VERSION" "$COMMIT" "$RUNNER_TEMP" <<'VERIFY'
+            dist=$1
+            version=$2
+            commit=$3
+            temp=$4
+            test "$(git rev-parse HEAD)" = "$commit"
+            archive="cagents-$version-aarch64-apple-darwin.tar.gz"
+            expected_assets=$(printf '%s\n' "Cagents-$version-arm64.dmg" Cagents-arm64.dmg "$archive" install-macos.sh | LC_ALL=C sort)
+            expected_all=$(printf '%s\n%s\n' "$expected_assets" SHA256SUMS-macos | LC_ALL=C sort)
+            actual_all=$(cd "$dist" && find . -mindepth 1 -maxdepth 1 -type f | sed 's|^\./||' | LC_ALL=C sort)
+            test "$actual_all" = "$expected_all"
+            actual_entries=$(cd "$dist" && find . -mindepth 1 -maxdepth 1 | sed 's|^\./||' | LC_ALL=C sort)
+            test "$actual_entries" = "$expected_all"
+            test -s "$dist/$archive"
+            test -s "$dist/install-macos.sh"
+            test -s "$dist/Cagents-$version-arm64.dmg"
+            listed_assets=$(awk 'length($1) != 64 || $0 !~ /^[0-9a-f]+  [-A-Za-z0-9_.]+$/ { exit 1 } { print $2 }' "$dist/SHA256SUMS-macos" | LC_ALL=C sort)
+            test "$listed_assets" = "$expected_assets"
+            (cd "$dist" && shasum -a 256 --check --strict SHA256SUMS-macos)
+            cmp "$dist/Cagents-$version-arm64.dmg" "$dist/Cagents-arm64.dmg"
+            codesign --verify --strict "$dist/Cagents-$version-arm64.dmg"
+            mount=$(mktemp -d "$temp/cagents-prepared-disk-image.XXXXXX")
+            hdiutil attach -readonly -nobrowse -noautoopen -mountpoint "$mount" "$dist/Cagents-$version-arm64.dmg"
+            trap 'hdiutil detach "$mount"' EXIT
+            app="$mount/Cagents.app"
+            resources="$app/Contents/Resources"
+            codesign --verify --strict "$app"
+            test -x "$app/Contents/MacOS/Cagents"
+            test "$(readlink "$mount/Applications")" = /Applications
+            test "$(cat "$resources/release-version")" = "$version"
+            cmp "$resources/first-launch" packaging/macos/first-launch
+            cmp "$resources/$archive" "$dist/$archive"
+            cmp "$resources/install-macos.sh" "$dist/install-macos.sh"
+            (cd "$resources" && shasum -a 256 "$archive" install-macos.sh) | cmp - "$resources/SHA256SUMS-macos"
+          VERIFY
+          then
+            echo '::warning::The prepared Apple Silicon bundle failed verification. Building from source.'
+            exit 0
+          fi
+          echo 'valid=true' >> "$GITHUB_OUTPUT"
       - name: Install the release build toolchains
+        if: steps.reuse.outputs.valid != 'true'
         shell: bash
         run: |
           test "$(uname -m)" = arm64
@@ -187,6 +257,7 @@ jobs:
           printf '%s\n' "$RUNNER_TEMP/$zig" >> "$GITHUB_PATH"
       - name: Build and inspect the Apple Silicon package and disk image
         id: package
+        if: steps.reuse.outputs.valid != 'true'
         shell: bash
         env:
           ADMITTED_VERSION: ${{ needs.admit.outputs.version }}
@@ -205,6 +276,7 @@ jobs:
           VERSION="$version" scripts/package-macos --dmg --output "$RUNNER_TEMP/macos-dist"
           echo "version=$version" >> "$GITHUB_OUTPUT"
       - name: Verify the mounted disk image
+        if: steps.reuse.outputs.valid != 'true'
         shell: bash
         env:
           VERSION: ${{ steps.package.outputs.version }}
@@ -230,11 +302,11 @@ jobs:
         id: upload
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: macos-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/macos-dist
+          name: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && format('qualified-macos-{0}', github.run_attempt) || format('macos-{0}', github.run_attempt) }}
+          path: ${{ steps.reuse.outputs.valid == 'true' && format('{0}/prepared-macos-dist', runner.temp) || format('{0}/macos-dist', runner.temp) }}
           if-no-files-found: error
           compression-level: 0
-          retention-days: 1
+          retention-days: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && 7 || 1 }}
 
   sign:
     name: Sign the metadata

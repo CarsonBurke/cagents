@@ -765,8 +765,9 @@ because the workflow only admits commits in main's history.
    The cut copies and signs nothing.
 
    Add `-f verify_macos=true` to the workflow command to also build the
-   Apple Silicon archive and mount and verify its disk image before cutting
-   the tag.
+   Apple Silicon archive, mount and verify its disk image, and keep the
+   qualified Apple Silicon bundle for seven days so the tag's run can reuse it
+   instead of rebuilding from source.
 2. `mise run release -- publish VERSION --actions` checks the tag as the
    workflow's admission will. If eligible, it requires the tagged commit's
    passing test verdict on fw16 and records it as the `cagents/fw16-tests`
@@ -831,10 +832,17 @@ The workflow's jobs:
   took 96 minutes in a workflow rehearsal. Prepare Linux before pushing the
   tag to move that time off the signing path.
   [November 24 rehearsal](https://github.com/CarsonBurke/cagents/actions/runs/45322015183)
-- **build-macos** exports the same admitted commit on an Apple Silicon runner,
-  builds and smoke-tests the archive and verifies the disk image. Its artifact
-  contains the archive, installer, checksums, and both disk image names. The app
-  bundle uses macOS ad hoc code signing.
+- **build-macos** has no signing secrets. Like **build**, it first looks for
+  the unexpired `qualified-macos-*` artifact of a successful manual Release run
+  (`verify_macos=true`) from this repository's `main` branch at the exact
+  tagged commit, selects it by ID, verifies its asset inventory,
+  `SHA256SUMS-macos`, disk image alias and mounted disk image (code signature,
+  version metadata, launcher, bundled archive and installer), and reuses it
+  without rebuilding when every check passes. When no valid prepared artifact
+  exists, it exports the admitted commit on an Apple Silicon runner, builds and
+  smoke-tests the archive and verifies the disk image. Its artifact contains
+  the archive, installer, checksums, and both disk image names. The app bundle
+  uses macOS ad hoc code signing.
 - **sign** takes both artifacts by ID and verifies them as one inventory before
   signing its metadata. The `release` environment exposes `RELEASE_SIGNING_KEY`
   to this job's signing step on `v*` tags. The step uses memory-backed storage
@@ -847,7 +855,8 @@ The workflow's jobs:
   from 0.2.5 onward. Earlier drafts retain their original asset contract.
 
 Manual Release runs qualify unsigned packages. A run on `refs/heads/main`
-can supply its Linux bundle for a later release tag.
+can supply its Linux bundle—and, when run with `verify_macos=true`, its Apple
+Silicon bundle—for a later release tag.
 
 One-time setup, by the repository owner. First make a fine-grained personal
 access token at <https://github.com/settings/personal-access-tokens/new>:
