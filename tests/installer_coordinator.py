@@ -30,6 +30,18 @@ VERSION = "9.9.9"
 JOB = "00000000-0000-4000-8000-000000000001"
 TOP = f"cagents-{VERSION}"
 SOURCE_EDITOR_LINK = "../lib/ceditor/current/bin/ceditor"
+# What install.sh requires of an archive that carries the CEF browser host.
+BROWSER_REQUIRED = (
+    "bin/browser/cagents-browser",
+    "bin/browser/libcef.so",
+    "bin/browser/icudtl.dat",
+    "bin/browser/v8_context_snapshot.bin",
+    "bin/browser/resources.pak",
+    "bin/browser/chrome_100_percent.pak",
+    "bin/browser/chrome_200_percent.pak",
+    "bin/browser/locales/en-US.pak",
+    "share/doc/cagents/CEF-CREDITS.html",
+)
 EDITOR_MEMBERS = (
     "bin/ceditor",
     "share/applications/io.github.cagents.ceditor.desktop",
@@ -1048,6 +1060,60 @@ os.execv({real_tar!r}, [{real_tar!r}, *args])
         for member in EDITOR_MEMBERS:
             with self.subTest(missing=member):
                 self.assert_missing_member_rejected(member)
+
+    def add_browser_to_archive(self):
+        for member in BROWSER_REQUIRED:
+            self.write(self.payload / member, member + "\n")
+        # Whatever else the pinned CEF version ships beside them.
+        for member in ("libvk_swiftshader.so", "vk_swiftshader_icd.json", "libvulkan.so.1", "locales/de.pak"):
+            self.write(self.payload / "bin/browser" / member, member + "\n")
+        (self.payload / "bin/browser/cagents-browser").chmod(0o700)
+        (self.payload / "bin/browser/libcef.so").chmod(0o777)
+        self.package()
+
+    def test_archive_installs_the_browser_runtime_with_its_own_modes(self):
+        self.add_browser_to_archive()
+        self.assert_installed(self.install(), 'candidate')
+        browser = self.prefix / "current/bin/browser"
+        self.assertEqual((browser / "libcef.so").read_text(), "bin/browser/libcef.so\n")
+        self.assertEqual((browser / "locales/de.pak").read_text(), "locales/de.pak\n")
+        mode = lambda path: stat.S_IMODE(path.stat().st_mode)
+        self.assertEqual(mode(browser / "cagents-browser"), 0o755)
+        self.assertEqual(mode(browser / "libcef.so"), 0o644)
+        self.assertEqual(mode(browser / "locales/en-US.pak"), 0o644)
+        self.assertEqual(mode(browser), 0o755)
+        self.assertEqual(mode(browser / "locales"), 0o755)
+        self.assertTrue((self.prefix / "current/share/doc/cagents/CEF-CREDITS.html").is_file())
+
+    def test_archive_ships_the_browser_runtime_only_complete(self):
+        self.add_browser_to_archive()
+        for member in (*BROWSER_REQUIRED, "bin/browser/locales"):
+            with self.subTest(missing=member):
+                self.assert_missing_member_rejected(member)
+
+    def test_archive_refuses_browser_members_outside_its_layout(self):
+        self.add_browser_to_archive()
+        directory = tarfile.TarInfo(f"{TOP}/bin/browser/swiftshader")
+        directory.type = tarfile.DIRTYPE
+        link = tarfile.TarInfo(f"{TOP}/bin/browser/libEGL.so")
+        link.type = tarfile.SYMTYPE
+        link.linkname = "libcef.so"
+        for extra in ((directory,), (tarfile.TarInfo(f"{TOP}/bin/browser/.hidden"),),
+                      (tarfile.TarInfo(f"{TOP}/bin/browser/locales/fr/fr.pak"),), (link,)):
+            with self.subTest(member=extra[0].name):
+                self.package(extra_members=extra)
+                self.assert_archive_refused(
+                    'unexpected or incomplete entry structure|archive contains links, special files')
+
+    def test_install_prunes_release_trees_that_carry_the_browser(self):
+        self.add_browser_to_archive()
+        versions = self.prefix / 'versions'
+        for name in ('9.9.0', '9.9.1'):
+            shutil.copytree(self.payload, versions / name)
+        self.write(self.prefix / '.cagents-install-root', 'cagents install root\n')
+        (self.prefix / 'current').symlink_to('versions/9.9.1')
+        self.assert_installed(self.install(), 'candidate')
+        self.assertEqual({path.name for path in versions.iterdir()}, {VERSION, '9.9.1'})
 
     def test_new_install_links_the_bundled_editor_and_its_desktop_files(self):
         self.add_editor_to_archive()

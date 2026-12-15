@@ -188,6 +188,7 @@ JOBS = (
         Suite("hosted identity record", "tests/qualify_hosted_identity.py",
               sources=("scripts/qualify-hosted-identity.py",)),
         Suite("pinned sherpa-onnx libraries", "tests/sherpa_onnx_libs.py", sources=("scripts/sherpa-onnx-libs",)),
+        Suite("pinned CEF distribution", "tests/cef_dist.py", sources=("scripts/cef-dist",)),
         Suite("formatter", "tests/check_format.py",
               sources=("scripts/check-format", "scripts/check-format-cache.py"),
               isolated=False, env=(("CHECK_FORMAT_CARGO_FIXTURE", "1"),)),
