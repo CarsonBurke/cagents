@@ -63,6 +63,10 @@ case "$1 $2" in
         [[ $3 == GET ]] || exit 99
         case $4 in
             repos/*/actions/workflows/release.yml/runs) cat "$FIXTURE/prepared-runs" ;;
+            repos/*/actions/runs/*/attempts/*/jobs)
+                attempt=${4%/jobs}
+                run=${attempt%/attempts/*}
+                cat "$FIXTURE/prepared-jobs-${run##*/}-${attempt##*/}" ;;
             repos/*/actions/runs/*/artifacts)
                 run=${4%/artifacts}
                 cat "$FIXTURE/prepared-artifacts-${run##*/}" ;;
@@ -642,12 +646,23 @@ class ReleaseActions(unittest.TestCase):
         result = self.run_actions("record-tests", sha, stdin=json.dumps(good))
         self.assertIn("cannot record the fw16 test status", result.stderr)
 
-    def prepared_run(self, sha, run_id, attempt=1):
+    def prepared_run(self, sha, run_id, attempt=1, conclusion="success"):
         return {
             "id": run_id, "run_attempt": attempt, "path": ".github/workflows/release.yml",
             "head_branch": "main", "head_sha": sha, "event": "workflow_dispatch",
-            "status": "completed", "conclusion": "success", "repository": {"id": 94},
+            "status": "completed", "conclusion": conclusion, "repository": {"id": 94},
             "head_repository": {"id": 94},
+        }
+
+    def prepared_job(self, sha, run_id, attempt=1, platform="linux", conclusion="success", ran_in=None):
+        """A job as attempt `attempt` lists it. GitHub lists a job carried over from an earlier attempt
+        under the later one's number, with a new ID but the times of attempt `ran_in`, which ran it."""
+        name = {"linux": "Qualify the Linux bundle", "macos": "Qualify the Apple Silicon bundle"}[platform]
+        ran_in = ran_in or attempt
+        return {
+            "id": run_id * 100 + attempt * 10 + len(platform), "run_id": run_id, "run_attempt": attempt,
+            "name": name, "head_sha": sha, "head_branch": "main", "status": "completed", "conclusion": conclusion,
+            "started_at": f"2026-12-14T{ran_in:02}:13:46Z", "completed_at": f"2026-12-14T{ran_in:02}:59:28Z",
         }
 
     def prepared_artifact(self, sha, run_id, artifact_id, attempt=1, platform="linux"):
@@ -660,27 +675,45 @@ class ReleaseActions(unittest.TestCase):
     def write_prepared_runs(self, *runs):
         (self.root / "prepared-runs").write_text(json.dumps({"workflow_runs": runs}))
 
+    def write_prepared_jobs(self, run_id, attempt, *jobs):
+        (self.root / f"prepared-jobs-{run_id}-{attempt}").write_text(
+            json.dumps({"total_count": len(jobs), "jobs": jobs}))
+
+    def write_qualified_run(self, sha, run_id, attempt=1, platforms=("linux",)):
+        """A run whose newest attempt qualified each platform in `platforms`, after earlier attempts failed."""
+        for earlier in range(1, attempt + 1):
+            conclusion = "success" if earlier == attempt else "failure"
+            self.write_prepared_jobs(run_id, earlier, *(self.prepared_job(sha, run_id, earlier, platform, conclusion)
+                                                        for platform in platforms))
+        return self.prepared_run(sha, run_id, attempt)
+
     def write_prepared_artifacts(self, run_id, *artifacts):
         (self.root / f"prepared-artifacts-{run_id}").write_text(json.dumps({"artifacts": artifacts}))
 
     def find_bundle(self, sha, *extra):
+        (self.root / "gh.log").unlink(missing_ok=True)
         return self.run_actions("prepared-bundle", sha, *extra, env={"GITHUB_REPOSITORY_ID": "94"})
+
+    def job_lists(self):
+        return re.findall(r"/actions/runs/(\d+)/attempts/(\d+)/jobs", self.log_gh())
 
     def test_prepared_bundle_uses_the_exact_successful_attempt_by_immutable_id(self):
         sha = self.git("rev-parse", "HEAD")
-        self.write_prepared_runs(self.prepared_run(sha, 27, attempt=2))
+        self.write_prepared_runs(self.write_qualified_run(sha, 27, attempt=2))
         self.write_prepared_artifacts(27, self.prepared_artifact(sha, 27, 101),
                                       self.prepared_artifact(sha, 27, 102, attempt=2))
         result = self.find_bundle(sha)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.outputs(), {"run_id": "27", "artifact_id": "102"})
-        log = (self.root / "gh.log").read_text()
-        self.assertIn(f"release.yml/runs -f branch=main -f event=workflow_dispatch -f status=success -f head_sha={sha}", log)
+        log = self.log_gh()
+        self.assertIn(f"release.yml/runs -f branch=main -f event=workflow_dispatch -f head_sha={sha}", log)
+        self.assertEqual(self.job_lists(), [("27", "2"), ("27", "1")])
         self.assertIn("/runs/27/artifacts -f name=qualified-linux-2", log)
+        self.assertNotIn("qualified-linux-1", log)
 
     def test_prepared_macos_bundle_selects_qualified_macos_artifact_by_immutable_id(self):
         sha = self.git("rev-parse", "HEAD")
-        self.write_prepared_runs(self.prepared_run(sha, 27, attempt=2))
+        self.write_prepared_runs(self.write_qualified_run(sha, 27, attempt=2, platforms=("linux", "macos")))
         self.write_prepared_artifacts(
             27,
             self.prepared_artifact(sha, 27, 101, attempt=2, platform="linux"),
@@ -689,29 +722,116 @@ class ReleaseActions(unittest.TestCase):
         result = self.find_bundle(sha, "macos")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.outputs(), {"run_id": "27", "artifact_id": "202"})
-        self.assertIn("/runs/27/artifacts -f name=qualified-macos-2", (self.root / "gh.log").read_text())
+        self.assertIn("/runs/27/artifacts -f name=qualified-macos-2", self.log_gh())
         bad = self.find_bundle(sha, "windows")
         self.assertNotEqual(bad.returncode, 0)
         self.assertIn("must be linux or macos", bad.stderr)
 
-    def test_prepared_bundle_ignores_runs_without_exact_source_and_success(self):
+    def test_a_linux_qualification_counts_whatever_became_of_the_macos_job(self):
         sha = self.git("rev-parse", "HEAD")
-        run = self.prepared_run(sha, 27)
+        self.write_prepared_artifacts(27, self.prepared_artifact(sha, 27, 101))
+        for macos in ("cancelled", "failure"):
+            with self.subTest(macos=macos):
+                self.write_prepared_runs(self.prepared_run(sha, 27, conclusion="failure"))
+                self.write_prepared_jobs(27, 1, self.prepared_job(sha, 27, platform="macos", conclusion=macos),
+                                         self.prepared_job(sha, 27))
+                result = self.find_bundle(sha)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.outputs(), {"run_id": "27", "artifact_id": "101"})
+                self.assertIn("from release run 27, attempt 1", result.stdout)
+                self.assertEqual(self.find_bundle(sha, "macos").returncode, 0)
+                self.assertEqual(self.outputs(), {})
+
+    def test_a_macos_rerun_keeps_the_linux_artifact_of_the_attempt_that_built_it(self):
+        sha = self.git("rev-parse", "HEAD")
+        self.write_prepared_jobs(27, 1, self.prepared_job(sha, 27, platform="macos", conclusion="cancelled"),
+                                 self.prepared_job(sha, 27))
+        self.write_prepared_artifacts(27, self.prepared_artifact(sha, 27, 101),
+                                      self.prepared_artifact(sha, 27, 202, attempt=2, platform="macos"))
+        rerun = self.prepared_job(sha, 27, attempt=2, platform="macos")
+        carried = self.prepared_job(sha, 27, attempt=2, ran_in=1)
+        # GitHub lists the Linux job under the rerun as attempt 2, with attempt 1's times.
+        for listed, status in (((rerun, carried), "completed"), ((rerun, carried), "in_progress"), ((rerun,), "completed")):
+            with self.subTest(listed=len(listed), status=status):
+                self.write_prepared_runs(self.prepared_run(sha, 27, attempt=2) | {"status": status})
+                self.write_prepared_jobs(27, 2, *listed)
+                result = self.find_bundle(sha)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.outputs(), {"run_id": "27", "artifact_id": "101"})
+                self.assertIn("from release run 27, attempt 1", result.stdout)
+                self.assertNotIn("qualified-linux-2", self.log_gh())
+                self.assertEqual(self.job_lists(), [("27", "2"), ("27", "1")])
+                result = self.find_bundle(sha, "macos")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.outputs(), {"run_id": "27", "artifact_id": "202"})
+
+    def test_a_rerun_linux_job_takes_its_own_artifact_before_an_earlier_one(self):
+        sha = self.git("rev-parse", "HEAD")
+        self.write_prepared_runs(self.prepared_run(sha, 27, attempt=2))
+        self.write_prepared_jobs(27, 1, self.prepared_job(sha, 27))
+        self.write_prepared_jobs(27, 2, self.prepared_job(sha, 27, attempt=2))
+        for artifacts, chosen in ((((101, 1), (102, 2)), "102"), (((101, 1),), "101")):
+            with self.subTest(chosen=chosen):
+                self.write_prepared_artifacts(27, *(self.prepared_artifact(sha, 27, artifact, attempt=attempt)
+                                                    for artifact, attempt in artifacts))
+                result = self.find_bundle(sha)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.outputs(), {"run_id": "27", "artifact_id": chosen})
+        # A failed rerun leaves the earlier attempt's qualification standing.
+        self.write_prepared_jobs(27, 2, self.prepared_job(sha, 27, attempt=2, conclusion="failure"))
+        result = self.find_bundle(sha)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.outputs(), {"run_id": "27", "artifact_id": "101"})
+        self.assertNotIn("qualified-linux-2", self.log_gh())
+
+    def test_a_failed_linux_job_qualifies_nothing(self):
+        sha = self.git("rev-parse", "HEAD")
+        self.write_prepared_artifacts(27, self.prepared_artifact(sha, 27, 101))
+        for job in ({"conclusion": "failure"}, {"conclusion": "cancelled"}, {"status": "in_progress", "conclusion": None},
+                    {"name": "Qualify the Linux bundle (preview)"}, {"run_id": 28}, {"run_attempt": 2},
+                    {"started_at": None}):
+            with self.subTest(job=job):
+                self.write_prepared_runs(self.prepared_run(sha, 27, conclusion="failure"))
+                self.write_prepared_jobs(27, 1, self.prepared_job(sha, 27, platform="macos"),
+                                         self.prepared_job(sha, 27) | job)
+                result = self.find_bundle(sha)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.outputs(), {})
+                self.assertNotIn("/artifacts", self.log_gh())
+                self.assertIn("Building and smoke-testing the tag", result.stdout)
+
+    def test_prepared_bundle_ignores_runs_without_exact_source(self):
+        sha = self.git("rev-parse", "HEAD")
+        run = self.write_qualified_run(sha, 27)
+        self.write_prepared_artifacts(27, self.prepared_artifact(sha, 27, 101))
         for field, invalid in {
-            "head_sha": "0" * 40, "head_branch": "feature", "event": "push", "status": "in_progress",
-            "conclusion": "failure", "path": ".github/workflows/other.yml", "repository": {"id": 95},
-            "head_repository": {"id": 95},
+            "head_sha": "0" * 40, "head_branch": "feature", "event": "push", "path": ".github/workflows/other.yml",
+            "repository": {"id": 95}, "head_repository": {"id": 95},
         }.items():
             with self.subTest(field=field):
                 self.write_prepared_runs(run | {field: invalid})
                 result = self.find_bundle(sha)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(self.outputs(), {})
-        self.assertNotIn("/artifacts", (self.root / "gh.log").read_text())
+                self.assertNotIn("/jobs", self.log_gh())
+                self.assertNotIn("/artifacts", self.log_gh())
+
+    def test_a_qualification_at_another_commit_is_not_reused(self):
+        sha = self.git("rev-parse", "HEAD")
+        other = "0" * 40
+        self.write_prepared_artifacts(27, self.prepared_artifact(sha, 27, 101))
+        for run, job in (({"head_sha": other}, {"head_sha": other}), ({}, {"head_sha": other})):
+            with self.subTest(run=run, job=job):
+                self.write_prepared_runs(self.prepared_run(sha, 27) | run)
+                self.write_prepared_jobs(27, 1, self.prepared_job(sha, 27) | job)
+                result = self.find_bundle(sha)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.outputs(), {})
+                self.assertNotIn("/artifacts", self.log_gh())
 
     def test_prepared_bundle_skips_expired_wrong_attempt_and_wrong_origin_artifacts(self):
         sha = self.git("rev-parse", "HEAD")
-        self.write_prepared_runs(self.prepared_run(sha, 27, attempt=2), self.prepared_run(sha, 26))
+        self.write_prepared_runs(self.write_qualified_run(sha, 26), self.write_qualified_run(sha, 27, attempt=2))
         artifact = self.prepared_artifact(sha, 27, 103, attempt=2)
         wrong_source = artifact | {"workflow_run": artifact["workflow_run"] | {"head_sha": "0" * 40}}
         self.write_prepared_artifacts(27, self.prepared_artifact(sha, 27, 102),
@@ -720,19 +840,64 @@ class ReleaseActions(unittest.TestCase):
         result = self.find_bundle(sha)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.outputs(), {"run_id": "26", "artifact_id": "101"})
+        self.assertEqual(self.job_lists(), [("27", "2"), ("27", "1"), ("26", "1")])
 
-    def test_prepared_bundle_without_a_live_artifact_triggers_the_build(self):
+    def test_an_expired_or_missing_artifact_is_not_reused(self):
         sha = self.git("rev-parse", "HEAD")
-        self.write_prepared_runs(self.prepared_run(sha, 27))
-        self.write_prepared_artifacts(27)
+        self.write_prepared_runs(self.write_qualified_run(sha, 27))
+        artifact = self.prepared_artifact(sha, 27, 101)
+        for artifacts in ((artifact | {"expired": True},), (), (artifact, artifact | {"id": 102})):
+            with self.subTest(artifacts=len(artifacts)):
+                self.write_prepared_artifacts(27, *artifacts)
+                result = self.find_bundle(sha)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.outputs(), {})
+                self.assertIn("Building and smoke-testing the tag", result.stdout)
+
+    def test_prepared_bundle_prefers_the_newest_run_and_bounds_its_reads(self):
+        sha = self.git("rev-parse", "HEAD")
+        runs = [self.write_qualified_run(sha, run_id) for run_id in (21, 22)]
+        self.write_prepared_artifacts(21, self.prepared_artifact(sha, 21, 101))
+        self.write_prepared_artifacts(22, self.prepared_artifact(sha, 22, 102))
+        self.write_prepared_runs(*runs)
+        result = self.find_bundle(sha)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.outputs(), {"run_id": "22", "artifact_id": "102"})
+
+        # Seven unqualified runs: only the newest five are read, the first through many attempts.
+        failed = []
+        for run_id, attempts in ((30, 1), (31, 1), (32, 1), (33, 1), (34, 1), (35, 1), (36, 8)):
+            for attempt in range(1, attempts + 1):
+                self.write_prepared_jobs(run_id, attempt, self.prepared_job(sha, run_id, attempt, conclusion="failure"))
+            failed.append(self.prepared_run(sha, run_id, attempt=attempts, conclusion="failure"))
+        self.write_prepared_runs(*failed, *runs)
         result = self.find_bundle(sha)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.outputs(), {})
-        self.assertIn("Building and smoke-testing the tag", result.stdout)
+        self.assertEqual(self.job_lists(), [("36", str(attempt)) for attempt in range(8, 0, -1)]
+                         + [("35", "1"), ("34", "1")])
+        self.assertNotIn("/artifacts", self.log_gh())
+
+    def test_running_out_of_listings_mid_rerun_history_builds_rather_than_guessing(self):
+        sha = self.git("rev-parse", "HEAD")
+        # Linux ran in attempt 1; eleven macOS-only reruns relisted it. Ten listings reach attempt 3.
+        self.write_prepared_runs(self.prepared_run(sha, 27, attempt=12))
+        for attempt in range(1, 13):
+            self.write_prepared_jobs(27, attempt, self.prepared_job(sha, 27, attempt, ran_in=1))
+        self.write_prepared_artifacts(27, self.prepared_artifact(sha, 27, 101))
+        result = self.find_bundle(sha)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.outputs(), {})
+        self.assertEqual(len(self.job_lists()), 10)
+        self.assertIn("/runs/27/artifacts -f name=qualified-linux-3", self.log_gh())
 
     def test_prepared_bundle_distinguishes_an_api_failure_from_a_cache_miss(self):
         sha = self.git("rev-parse", "HEAD")
         self.write_prepared_runs(self.prepared_run(sha, 27))
+        result = self.find_bundle(sha)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("cannot list the jobs of prepared release run 27 attempt 1", result.stderr)
+        self.write_prepared_jobs(27, 1, self.prepared_job(sha, 27))
         result = self.find_bundle(sha)
         self.assertEqual(result.returncode, 1)
         self.assertEqual(self.outputs(), {})
