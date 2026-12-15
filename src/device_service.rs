@@ -3914,6 +3914,21 @@ pub fn refresh_routing_usage(
     serde_json::from_str(&outcome).map_err(|error| error.to_string())
 }
 
+/// Reads recorded account usage history from the selected device's daemon.
+/// Returns `Ok(None)` when the remote daemon does not advertise
+/// `AccountsHistory`.
+#[cfg(feature = "ui")]
+pub fn request_accounts_history() -> Result<Option<crate::account::history::UsageHistory>, String> {
+    let mut client = connect_described(
+        crate::agent_execution::Authority::from_environment(),
+        crate::control::daemon_autostart_disabled(),
+        || crate::terminal::ipc::daemon_socket_path().map_err(|error| error.to_string()),
+        ready_client,
+        reader_message,
+    )?;
+    client.device_accounts_history().map_err(reader_message)
+}
+
 #[cfg(all(test, feature = "ui", target_os = "linux"))]
 mod routing_usage_tests;
 

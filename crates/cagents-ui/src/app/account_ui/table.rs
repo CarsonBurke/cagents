@@ -188,9 +188,13 @@ impl Column {
             Self::Model => window(account::WindowKind::Scoped).is_some(),
             Self::Credits => figures(account).is_some_and(|snapshot| snapshot.credits.is_some()),
             // A forecast with nothing worth stating, such as one from an
-            // old reading, draws a dash.
-            Self::Lasts => weekly_forecast(state, account)
-                .is_some_and(|weekly| !matches!(weekly.verdict, Verdict::Stale)),
+            // old reading, draws a dash; a device without usage history has
+            // no pace forecasts to tabulate.
+            Self::Lasts => {
+                !state.forecasts.history_unavailable
+                    && weekly_forecast(state, account)
+                        .is_some_and(|weekly| !matches!(weekly.verdict, Verdict::Stale))
+            }
             // A healthy account, checked lately, is the usual case: its
             // status and the time of its reading say nothing a reader acts
             // on, so the columns are there only for an account that is not.
@@ -1956,23 +1960,29 @@ fn pool_summary<'a>(app: &'a Cagents, provider: Provider) -> Option<Element<'a, 
         None => {
             // An old history is not a new one: say when these accounts
             // were last read, rather than that their history starts now.
-            let caption = match forecast.latest_reading {
-                Some(at) => format!(
-                    "No readings in the last {} days; last checked {}. The chart fills in as cagents checks these accounts.",
-                    state.forecasts.range.seconds() / 86_400,
-                    match (
-                        jiff::Timestamp::from_second(at as i64),
-                        jiff::Timestamp::from_second(now as i64),
-                    ) {
-                        (Ok(at), Ok(now)) =>
-                            crate::ui_controls::Calendar::new(now, jiff::tz::TimeZone::system())
-                                .recent(at)
-                                .in_sentence(),
-                        _ => "a while ago".to_owned(),
+            let caption = if state.forecasts.history_unavailable {
+                "Usage history isn't available from this device.".to_owned()
+            } else {
+                match forecast.latest_reading {
+                    Some(at) => format!(
+                        "No readings in the last {} days; last checked {}. The chart fills in as cagents checks these accounts.",
+                        state.forecasts.range.seconds() / 86_400,
+                        match (
+                            jiff::Timestamp::from_second(at as i64),
+                            jiff::Timestamp::from_second(now as i64),
+                        ) {
+                            (Ok(at), Ok(now)) =>
+                                crate::ui_controls::Calendar::new(now, jiff::tz::TimeZone::system())
+                                    .recent(at)
+                                    .in_sentence(),
+                            _ => "a while ago".to_owned(),
+                        }
+                    ),
+                    None => {
+                        "History starts now. The chart fills in as cagents checks these accounts."
+                            .to_owned()
                     }
-                ),
-                None => "History starts now. The chart fills in as cagents checks these accounts."
-                    .to_owned(),
+                }
             };
             parts.push(
                 design::caption(caption)
@@ -4200,6 +4210,66 @@ pub(in crate::app) mod tests {
         );
         assert!(
             !shown.contains(&"Used for new chats".to_owned()),
+            "{shown:?}"
+        );
+    }
+
+    #[test]
+    fn remote_device_without_accounts_history_renders_unavailable_copy() {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let now = 1_790_000_000_000;
+        app.account_ui.now_ms = now;
+        let id = Account::system(Provider::Claude).id();
+        let account = app.account_ui.account_mut(&id).unwrap();
+        account.usage_for_test().present = true;
+        let mut snapshot = UsageSnapshot::state(UsageStatus::Ok, "", now);
+        snapshot.windows = vec![UsageWindow {
+            key: "weekly".into(),
+            kind: account::WindowKind::Weekly,
+            label: "Weekly".into(),
+            used: 0.4,
+            resets_at: Some(unix_seconds(now) + 3 * 86_400),
+            span_secs: Some(7 * 86_400),
+            binding: false,
+        }];
+        account.usage_for_test().snapshot = Some(snapshot.clone());
+
+        let input = forecast::Input {
+            id: id.clone(),
+            name: "claude".into(),
+            cache_key: None,
+            account: Account::system(Provider::Claude),
+            snapshot: Some(snapshot),
+            listed: true,
+            enabled: true,
+            signed_in: true,
+        };
+        app.account_ui.forecasts = Arc::new(forecast::compute_from_remote_result(
+            vec![input],
+            Ok(None),
+            &forecast::Forecasts::default(),
+            now,
+            forecast::ChartRange::ThreeDays,
+        ));
+
+        let (_, layout) = table_layout(&app.account_ui, 1_400.0);
+        assert!(
+            !layout.columns.contains(&Column::Lasts),
+            "unavailable remote history should not show a Lasts column full of Too soon to tell"
+        );
+        let shown = rendered_texts(
+            group(&app, Provider::Claude, &layout, None),
+            1_400.0 - 2.0 * GUTTER,
+        );
+        assert!(
+            shown.contains(&"Usage history isn't available from this device.".to_owned()),
+            "{shown:?}"
+        );
+        assert!(
+            !shown
+                .iter()
+                .any(|text| text.contains("History starts now")
+                    || text.contains("Not enough history")),
             "{shown:?}"
         );
     }

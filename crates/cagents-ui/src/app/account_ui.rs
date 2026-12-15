@@ -152,6 +152,7 @@ pub(super) struct State {
     store: Option<Store>,
     homes: Option<Homes>,
     remote_system_homes: BTreeMap<Provider, PathBuf>,
+    remote_cache_keys: BTreeMap<AccountId, String>,
     /// The clock as of the last event that read it. Views format against
     /// this rather than reading the clock themselves, so a frame is a pure
     /// function of the state and a test can state the time.
@@ -389,6 +390,7 @@ impl State {
             store,
             homes,
             remote_system_homes: BTreeMap::new(),
+            remote_cache_keys: BTreeMap::new(),
             now_ms: now_ms(),
             popover: None,
             cache,
@@ -3703,9 +3705,14 @@ impl Cagents {
     fn refresh_forecasts(&mut self) -> Task<Message> {
         let shown =
             self.utility_card(&CardKind::Accounts).is_some() || self.account_ui.popover.is_some();
-        let Some(cache) = self.account_ui.cache.clone().filter(|_| shown) else {
+        if !shown {
             return Task::none();
-        };
+        }
+        let remote = crate::device::is_remote();
+        let cache = self.account_ui.cache.clone();
+        if !remote && cache.is_none() {
+            return Task::none();
+        }
         if self.account_ui.forecasting {
             self.account_ui.forecast_again = true;
             return Task::none();
@@ -3721,6 +3728,7 @@ impl Cagents {
                 forecast::Input {
                     id: account.id.clone(),
                     name: state.display_name(account),
+                    cache_key: state.remote_cache_keys.get(&account.id).cloned(),
                     account: account.account.clone(),
                     snapshot: usage.snapshot.clone(),
                     listed: table::listed(state, account),
@@ -3739,7 +3747,11 @@ impl Cagents {
         let range = state.table.range;
         cosmic::task::future(async move {
             let forecasts = tokio::task::spawn_blocking(move || {
-                forecast::compute(inputs, &cache, &previous, now_ms(), range)
+                if let Some(cache) = cache {
+                    forecast::compute(inputs, &cache, &previous, now_ms(), range)
+                } else {
+                    forecast::compute_remote(inputs, &previous, now_ms(), range)
+                }
             })
             .await
             .unwrap_or_default();
@@ -4666,6 +4678,7 @@ impl Cagents {
                 };
                 self.account_ui.homes = snapshot.homes;
                 self.account_ui.remote_system_homes = snapshot.system_homes;
+                self.account_ui.remote_cache_keys = snapshot.cache_keys.clone();
                 self.account_ui.set_registry(snapshot.registry.clone());
                 self.account_ui.sync_accounts();
                 let restored: Vec<_> = self
@@ -4799,7 +4812,7 @@ impl Cagents {
                 } else {
                     Task::none()
                 };
-                Task::batch([follow_up, migration, drafts])
+                Task::batch([follow_up, migration, drafts, self.refresh_forecasts()])
             }
             Action::Located {
                 generation,
@@ -7988,22 +8001,35 @@ impl Cagents {
                     {
                         rows.push(crate::ui_controls::usage_chart(chart, POPOVER_CHART_HEIGHT));
                     }
-                    if let Some(words) = self
+                    if let Some(weekly) = self
                         .account_ui
                         .forecasts
                         .accounts
                         .get(&account.id)
                         .and_then(|forecast| forecast.weekly.as_ref())
-                        .and_then(|weekly| {
-                            forecast::verdict_words(weekly, unix_seconds(now) as u64)
-                        })
                     {
-                        let mut line = design::caption(words.line)
-                            .wrapping(cosmic::iced::widget::text::Wrapping::Word);
-                        if words.warning {
-                            line = line.class(cosmic::theme::Text::Custom(design::warning_text));
+                        if self.account_ui.forecasts.history_unavailable
+                            && matches!(
+                                weekly.verdict,
+                                cagents_ui_accounts::forecast::Verdict::Unknown { .. }
+                            )
+                        {
+                            rows.push(
+                                design::caption("Usage history isn't available from this device.")
+                                    .wrapping(cosmic::iced::widget::text::Wrapping::Word)
+                                    .into(),
+                            );
+                        } else if let Some(words) =
+                            forecast::verdict_words(weekly, unix_seconds(now) as u64)
+                        {
+                            let mut line = design::caption(words.line)
+                                .wrapping(cosmic::iced::widget::text::Wrapping::Word);
+                            if words.warning {
+                                line =
+                                    line.class(cosmic::theme::Text::Custom(design::warning_text));
+                            }
+                            rows.push(line.into());
                         }
-                        rows.push(line.into());
                     }
                     if snapshot.windows.is_empty() {
                         rows.push(

@@ -98,10 +98,41 @@ struct State {
     hovered: Option<f32>,
 }
 
+impl State {
+    /// Invalidates both cached frames when the chart's data, size or palette
+    /// changed. Returns whether they were invalidated.
+    fn sync_chart(&self, key: &Key) -> bool {
+        let mut drawn = self.drawn.borrow_mut();
+        let same = drawn.as_ref().is_some_and(|drawn| {
+            Arc::ptr_eq(&drawn.data, &key.data)
+                && drawn.size == key.size
+                && drawn.palette == key.palette
+        });
+        if same {
+            return false;
+        }
+        self.geometry.clear();
+        self.hover.clear();
+        self.hover_drawn.replace(None);
+        *drawn = Some(key.clone());
+        true
+    }
+
+    /// Invalidates only the hover overlay cache when what the crosshair shows
+    /// changed. Returns whether it was invalidated.
+    fn sync_hover(&self, shown: Hover) -> bool {
+        if self.hover_drawn.replace(Some(shown)) == Some(shown) {
+            return false;
+        }
+        self.hover.clear();
+        true
+    }
+}
+
 /// What a hover frame shows: the reading it names, or, away from any
 /// reading, the pixel column of a bare crosshair. Neighbouring readings can
 /// share a column on a narrow chart, so a reading is keyed by its moment.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Hover {
     Reading(u64),
     Column(u32),
@@ -206,6 +237,18 @@ fn label(content: impl Into<String>, position: Point, color: Color) -> canvas::T
     }
 }
 
+/// The horizontal span `(left, width)` a gap covers inside `plot`, clamped
+/// to the plot area so an interval reaching past `start..end` cannot bleed
+/// over the axis labels; `None` when narrower than one logical pixel.
+fn gap_band(plot: Plot, from: u64, to: u64) -> Option<(f32, f32)> {
+    let min_x = plot.area.x;
+    let max_x = plot.area.x + plot.area.width;
+    let left = plot.x(from).clamp(min_x, max_x);
+    let right = plot.x(to).clamp(min_x, max_x);
+    let width = right - left;
+    (width >= 1.0).then_some((left, width))
+}
+
 fn draw_chart(frame: &mut canvas::Frame, data: &UsageChartData, palette: Palette) {
     use cosmic::iced::advanced::text::Alignment;
     use cosmic::iced::alignment::Vertical;
@@ -270,11 +313,10 @@ fn draw_chart(frame: &mut canvas::Frame, data: &UsageChartData, palette: Palette
     }
     // Each time nothing observed: a tint across the plot's height.
     for &(from, to) in &data.gaps {
-        let (from, to) = (plot.x(from), plot.x(to));
-        if to - from >= 1.0 {
+        if let Some((left, width)) = gap_band(plot, from, to) {
             frame.fill_rectangle(
-                Point::new(from, plot.area.y),
-                Size::new(to - from, plot.area.height),
+                Point::new(left, plot.area.y),
+                Size::new(width, plot.area.height),
                 palette.gap,
             );
         }
@@ -476,9 +518,15 @@ fn run_out_label(
 /// The line box of a readout's lines.
 const READOUT_LINE: f32 = LABEL_SIZE + 4.0;
 
+/// How many lines fit inside a readout chip kept within the plot area,
+/// above the horizontal axis labels.
+fn readout_room(plot: Plot) -> usize {
+    (((plot.area.height - 8.0) / READOUT_LINE).floor() as usize).max(1)
+}
+
 /// `text`'s lines in a chip beside the crosshair at `x`: the first, the
 /// moment and figure, in the text tone, the rest muted, and as many as
-/// the chart's height holds.
+/// the plot's height holds.
 fn draw_readout(
     frame: &mut canvas::Frame,
     plot: Plot,
@@ -489,7 +537,7 @@ fn draw_readout(
 ) {
     use cosmic::iced::advanced::text::Alignment;
     use cosmic::iced::alignment::Vertical;
-    let room = (((size.height - 8.0) / READOUT_LINE).floor() as usize).max(1);
+    let room = readout_room(plot);
     let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
     if lines.len() > room {
         let hidden = lines.len() - room + 1;
@@ -560,6 +608,23 @@ fn readout(data: &UsageChartData, at: u64) -> Option<(u64, &str)> {
         .map(|(time, text)| (*time, text.as_str()))
 }
 
+/// Resolves what the hover overlay shows for pointer coordinate `x`:
+/// its cache key, snapped x coordinate, crisp hairline x, and optional readout.
+fn resolve_hover(
+    data: &UsageChartData,
+    plot: Plot,
+    x: f32,
+) -> (Hover, f32, f32, Option<(u64, &str)>) {
+    let readout = readout(data, plot.time(x));
+    // The crosshair snaps to the reading it names.
+    let snapped_x = readout.map_or(x, |(at, _)| plot.x(at));
+    let line_x = snapped_x.round() + 0.5;
+    let shown = readout.map_or(Hover::Column(line_x.to_bits()), |(at, _)| {
+        Hover::Reading(at)
+    });
+    (shown, snapped_x, line_x, readout)
+}
+
 impl<Message> Widget<Message, Theme, Renderer> for UsageChart {
     fn tag(&self) -> tree::Tag {
         tree::Tag::of::<State>()
@@ -609,8 +674,12 @@ impl<Message> Widget<Message, Theme, Renderer> for UsageChart {
             .map(|position| position.x);
         let state = tree.state.downcast_mut::<State>();
         if state.hovered != hovered {
+            let previous = state.hovered.map(|x| resolve_hover(&self.data, plot, x).0);
+            let next = hovered.map(|x| resolve_hover(&self.data, plot, x).0);
             state.hovered = hovered;
-            shell.request_redraw();
+            if previous != next {
+                shell.request_redraw();
+            }
         }
     }
 
@@ -637,37 +706,16 @@ impl<Message> Widget<Message, Theme, Renderer> for UsageChart {
             size: bounds.size(),
             palette: Palette::of(theme),
         };
-        {
-            let mut drawn = state.drawn.borrow_mut();
-            let same = drawn.as_ref().is_some_and(|drawn| {
-                Arc::ptr_eq(&drawn.data, &key.data)
-                    && drawn.size == key.size
-                    && drawn.palette == key.palette
-            });
-            if !same {
-                state.geometry.clear();
-                state.hover.clear();
-                state.hover_drawn.replace(None);
-                *drawn = Some(key.clone());
-            }
-        }
+        state.sync_chart(&key);
         let palette = key.palette;
         let geometry = state.geometry.draw(renderer, key.size, |frame| {
             draw_chart(frame, &self.data, palette);
         });
         let hover = state.hovered.map(|x| {
             let plot = Plot::new(key.size, &self.data);
-            let readout = readout(&self.data, plot.time(x));
-            // The crosshair snaps to the reading it names.
-            let x = readout.map_or(x, |(at, _)| plot.x(at));
-            let line_x = x.round() + 0.5;
+            let (shown, x, line_x, readout) = resolve_hover(&self.data, plot, x);
             // A redraw that shows the same thing reuses the frame.
-            let shown = readout.map_or(Hover::Column(line_x.to_bits()), |(at, _)| {
-                Hover::Reading(at)
-            });
-            if state.hover_drawn.replace(Some(shown)) != Some(shown) {
-                state.hover.clear();
-            }
+            state.sync_hover(shown);
             state.hover.draw(renderer, key.size, |frame| {
                 frame.stroke(
                     &canvas::Path::line(
@@ -776,5 +824,142 @@ mod tests {
         assert_eq!(plot.y(1.0), plot.area.y);
         assert_eq!(plot.y(-1.0), plot.area.y + plot.area.height);
         assert_eq!(plot.time(plot.x(2_000)), 2_000);
+    }
+
+    fn test_palette(accent: Color) -> Palette {
+        Palette {
+            accent,
+            area: Color { a: 0.2, ..accent },
+            band: Color { a: 0.06, ..accent },
+            gap: Color::from_rgba(0.5, 0.5, 0.5, 0.04),
+            grid: Color::from_rgb(0.3, 0.3, 0.3),
+            label: Color::from_rgb(0.6, 0.6, 0.6),
+            warning: Color::from_rgb(0.9, 0.6, 0.1),
+            surface: Color::from_rgb(0.1, 0.1, 0.1),
+            text: Color::WHITE,
+        }
+    }
+
+    #[test]
+    fn hover_cache_reuses_same_readout_across_unrelated_redraws_and_invalidates_on_changes() {
+        let state = State::default();
+        let chart_data = Arc::new(data());
+        let size = Size::new(400.0, 160.0);
+        let dark = test_palette(Color::from_rgb(0.2, 0.5, 0.9));
+        let light = test_palette(Color::from_rgb(0.1, 0.4, 0.8));
+
+        let key = Key {
+            data: chart_data.clone(),
+            size,
+            palette: dark,
+        };
+        assert!(state.sync_chart(&key), "first draw builds chart geometry");
+        assert!(
+            state.sync_hover(Hover::Reading(1_000)),
+            "first hover builds hover geometry"
+        );
+
+        // An unrelated redraw while the pointer rests on the same readout hits
+        // both caches with zero rebuilds.
+        assert!(!state.sync_chart(&key));
+        assert!(!state.sync_hover(Hover::Reading(1_000)));
+
+        // Moving to another reading invalidates only the hover cache.
+        assert!(!state.sync_chart(&key));
+        assert!(state.sync_hover(Hover::Reading(3_000)));
+        assert!(!state.sync_hover(Hover::Reading(3_000)));
+
+        // Moving to a bare column away from readings invalidates only hover.
+        assert!(!state.sync_chart(&key));
+        let column = Hover::Column(200.5f32.to_bits());
+        assert!(state.sync_hover(column));
+        assert!(!state.sync_hover(column));
+
+        // Changing bounds invalidates both chart and hover caches.
+        let resized = Key {
+            size: Size::new(500.0, 160.0),
+            ..key.clone()
+        };
+        assert!(state.sync_chart(&resized));
+        assert!(state.sync_hover(column));
+
+        // Changing theme palette invalidates both caches.
+        let rethemed = Key {
+            palette: light,
+            ..resized.clone()
+        };
+        assert!(state.sync_chart(&rethemed));
+        assert!(state.sync_hover(column));
+
+        // Replacing the data Arc invalidates both caches.
+        let replaced = Key {
+            data: Arc::new((*chart_data).clone()),
+            ..rethemed
+        };
+        assert!(state.sync_chart(&replaced));
+        assert!(state.sync_hover(column));
+    }
+
+    #[test]
+    fn pointer_motion_within_same_readout_keeps_same_hover_target() {
+        let chart_data = data();
+        let plot = Plot::new(Size::new(400.0, 160.0), &chart_data);
+        let at_1000 = plot.x(1_000);
+        let (first, snapped_a, _, readout_a) = resolve_hover(&chart_data, plot, at_1000 - 1.5);
+        let (second, snapped_b, _, readout_b) = resolve_hover(&chart_data, plot, at_1000 + 1.5);
+        assert_eq!(first, Hover::Reading(1_000));
+        assert_eq!(second, first);
+        assert_eq!(snapped_a, snapped_b);
+        assert_eq!(readout_a, Some((1_000, "b")));
+        assert_eq!(readout_b, Some((1_000, "b")));
+
+        // Away from any reading, the hover target tracks the rounded pixel column.
+        let bare = plot.x(2_000);
+        let (col_a, _, line_a, none_a) = resolve_hover(&chart_data, plot, bare);
+        let (col_b, _, line_b, none_b) = resolve_hover(&chart_data, plot, bare + 3.0);
+        assert!(none_a.is_none() && none_b.is_none());
+        assert_eq!(col_a, Hover::Column(line_a.to_bits()));
+        assert_ne!(col_a, col_b);
+        assert_ne!(line_a, line_b);
+    }
+
+    #[test]
+    fn gap_bands_clamp_to_plot_and_skip_subpixel_intervals() {
+        let chart_data = data();
+        let plot = Plot::new(Size::new(400.0, 160.0), &chart_data);
+
+        // Normal gap inside the plot.
+        let (left, width) = gap_band(plot, 1_000, 2_000).expect("interior gap");
+        assert!((left - plot.x(1_000)).abs() < 0.01);
+        assert!((width - (plot.x(2_000) - plot.x(1_000))).abs() < 0.01);
+
+        // A gap reaching past the end clamps to the plot's right edge.
+        let (left, width) = gap_band(plot, 3_500, 5_000).expect("clamped gap");
+        assert!((left - plot.x(3_500)).abs() < 0.01);
+        assert!((left + width - (plot.area.x + plot.area.width)).abs() < 0.01);
+
+        // Zero-width, reversed, or subpixel gaps are skipped.
+        assert_eq!(gap_band(plot, 1_000, 1_000), None);
+        assert_eq!(gap_band(plot, 2_000, 1_000), None);
+        assert_eq!(gap_band(plot, 1_000, 1_001), None);
+    }
+
+    #[test]
+    fn readout_chip_stays_inside_plot_area_with_ten_accounts() {
+        let chart_data = data();
+        let size = Size::new(1_200.0, 168.0);
+        let plot = Plot::new(size, &chart_data);
+        let room = readout_room(plot);
+        let chip_height = room as f32 * READOUT_LINE + 8.0;
+        assert!(
+            plot.area.y + chip_height <= plot.area.y + plot.area.height,
+            "chip bottom {} must stay above baseline {}",
+            plot.area.y + chip_height,
+            plot.area.y + plot.area.height
+        );
+        assert!(
+            room < 11,
+            "10-account readout truncates cleanly to fit plot"
+        );
     }
 }
