@@ -1750,41 +1750,43 @@ impl<'a> View<'a> {
         let state = self.state;
         let eligible = state.steward_targets().len();
         let selected = state.selection.len();
-        let picker =
-            self.picker(
-                STEWARD_CONTROL_ID,
-                "Steward".to_owned(),
-                "Queue the selection for your steward automation",
-                Some(Icon::CheckRunning),
-                move || {
-                    let scope = if eligible == selected {
-                        String::new()
-                    } else {
-                        format!(" {eligible} of the {selected} selected are open and not queued.")
-                    };
-                    pointer_moves_focus(
-                        widget::column::with_children(vec![
+        let rows = move || {
+            let scope = if eligible == selected {
+                String::new()
+            } else {
+                format!(" {eligible} of the {selected} selected are open and not queued.")
+            };
+            let soft = format!("Your steward automation keeps it moving, without merging.{scope}");
+            let merge = format!("Your steward automation takes it through to merge.{scope}");
+            pointer_moves_focus(
+                widget::column::with_children(vec![
                     popover_item(
                         Icon::CheckRunning.handle(),
                         "Steward",
-                        format!("Your steward automation keeps it moving, without merging.{scope}"),
+                        soft,
                         Action::Steward(StewardMode::Soft),
                     )
                     .into(),
                     popover_item(
                         Icon::MergedPullRequest.handle(),
                         "Steward to merge",
-                        format!("Your steward automation takes it through to merge.{scope}"),
+                        merge,
                         Action::Steward(StewardMode::Merge),
                     )
                     .into(),
                 ])
-                        .width(MENU_WIDTH),
-                    )
-                },
-                Action::StewardMenu,
-                eligible > 0,
-            );
+                .width(MENU_WIDTH),
+            )
+        };
+        let picker = self.picker(
+            STEWARD_CONTROL_ID,
+            "Steward".to_owned(),
+            "Queue the selection for your steward automation",
+            Some(Icon::CheckRunning),
+            rows,
+            Action::StewardMenu,
+            eligible > 0,
+        );
         if eligible == 0 {
             crate::interaction::tooltip(
                 picker,
