@@ -735,7 +735,15 @@ impl Runtime {
                             readable
                                 .then(|| action(Action::ChangeSelect(target, file.key.clone()))),
                         ),
-                    format!("{shown}\n{detail}"),
+                    // Where the file is, which tells apart two reports that
+                    // name it alike.
+                    match file.resolved_path.as_deref() {
+                        Some(resolved) => format!(
+                            "{}\n{detail}",
+                            crate::app::display_path(Path::new(resolved))
+                        ),
+                        None => format!("{shown}\n{detail}"),
+                    },
                 ));
             }
             if summary.files.is_empty() {
@@ -888,9 +896,11 @@ impl Runtime {
             Some(resolved) => vec![
                 widget::row::with_children(vec![
                     path.into(),
+                    // Where the file is, which the heading leaves out when it
+                    // lies in the conversation's folder.
                     crate::ui_controls::icon_button(
                         crate::ui_controls::Icon::OpenFile,
-                        "Open file",
+                        format!("Open {}", crate::app::display_path(Path::new(resolved))),
                     )
                     .on_press(action(Action::OpenChangedFile(
                         target,
@@ -943,7 +953,10 @@ impl Runtime {
                     );
                     if index == self.changes.patch_index {
                         if let chat::ChangeKind::Renamed { from } = &patch.kind {
-                            rows.push(design::caption(format!("from {from}")).into());
+                            rows.push(
+                                design::caption(format!("from {}", self.shown_change_path(from)))
+                                    .into(),
+                            );
                         }
                         if patch.diff.is_empty() {
                             rows.push(
@@ -1782,14 +1795,31 @@ mod tests {
         });
         runtime.changes.show();
         runtime.changes.select(key("/work/tree/src/moved.rs"));
+        let id = runtime.changes.request(Read::Edits);
+        let chat::FileChangeReply::Patches(mut reply) = page(
+            id,
+            key("/work/tree/src/moved.rs"),
+            "@@ -1 +1 @@\n-a\n+b\n",
+            0,
+        ) else {
+            unreachable!()
+        };
+        reply.patches[0].kind = chat::ChangeKind::Renamed {
+            from: "/work/tree/src/old.rs".to_owned(),
+        };
+        assert!(
+            runtime
+                .changes
+                .receive(id, Ok(chat::FileChangeReply::Patches(reply)))
+        );
         let mut panel = runtime.changes_view(900.0);
         let lines = texts(&mut panel, iced::Size::new(900.0, 600.0));
-        for shown in ["src/moved.rs", "src/old.rs", "/elsewhere/notes.md"] {
-            assert!(
-                lines.iter().any(|line| line == shown),
-                "{shown} in {lines:?}"
-            );
-        }
+        let count = |shown: &str| lines.iter().filter(|line| *line == shown).count();
+        // The list row and the heading; the list's "from" line and the edit's.
+        assert_eq!(count("src/moved.rs"), 2, "{lines:?}");
+        assert_eq!(count("src/old.rs"), 1, "{lines:?}");
+        assert_eq!(count("from src/old.rs"), 1, "{lines:?}");
+        assert_eq!(count("/elsewhere/notes.md"), 1, "{lines:?}");
         assert!(
             lines.iter().all(|line| !line.contains("/work/tree")),
             "{lines:?}"
