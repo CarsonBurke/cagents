@@ -74,6 +74,7 @@ where
             surface_size.height,
         );
         let renderer = compositor.create_renderer();
+        let frame_pacing = crate::frame_pacing::FramePacing::new(&window);
 
         self.aliases.retain(|w, i| *w != window.id() && *i != id);
         let _ = self.aliases.insert(window.id(), id);
@@ -86,6 +87,7 @@ where
                     window.as_ref(),
                     f64::from(resize_border),
                 ),
+                frame_pacing,
                 raw: window,
                 #[cfg(wayland_platform)]
                 keyboard_layout: None,
@@ -200,6 +202,9 @@ where
     C: Compositor<Renderer = P::Renderer>,
     P::Theme: theme::Base,
 {
+    /// How every-frame animations wait for the display. Declared before
+    /// `raw` so that a display link is invalidated while its view exists.
+    frame_pacing: crate::frame_pacing::FramePacing,
     pub raw: Arc<dyn winit::window::Window>,
     #[cfg(wayland_platform)]
     pub(crate) keyboard_layout: Option<winit_wayland::KeyboardLayout>,
@@ -321,9 +326,9 @@ where
     pub fn schedule_animation(&mut self, now: Instant) {
         match self.animation {
             AnimationRequest::EveryFrame => {
-                // The compositor paces the frame after this one.
-                self.animation_at = None;
-                self.raw.request_redraw();
+                // At the display's next refresh. See `frame_pacing`.
+                self.animation_at =
+                    self.frame_pacing.request_frame(self.raw.as_ref(), now);
             }
             AnimationRequest::Every(interval) => {
                 self.animation_at = Some(now + interval);
@@ -332,6 +337,18 @@ where
                 self.animation_at = None;
             }
         }
+    }
+
+    /// Notes that the window may be on another display, whose refresh rate
+    /// paces its animations.
+    pub fn display_may_have_changed(&mut self) {
+        self.frame_pacing.display_may_have_changed();
+    }
+
+    /// Notes that a frame has started, which satisfies an animation frame
+    /// still waiting for the display.
+    pub fn frame_started(&mut self) {
+        self.frame_pacing.frame_started(Instant::now());
     }
 
     pub fn request_input_method(&mut self, input_method: InputMethod) {

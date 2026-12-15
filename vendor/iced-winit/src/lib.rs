@@ -38,6 +38,7 @@ use winit::raw_window_handle::HasWindowHandle;
 pub mod a11y;
 pub mod clipboard;
 pub mod conversion;
+pub mod frame_pacing;
 pub mod platform_specific;
 pub mod visibility;
 
@@ -1243,6 +1244,8 @@ async fn run_instance<P>(
                     continue;
                 };
                 window.redraw_requested = false;
+                // This frame is the one a paced animation was waiting for.
+                window.frame_started();
 
                 if !window.state.is_ready() {
                     control_sender
@@ -1633,6 +1636,21 @@ async fn run_instance<P>(
                     ));
                 } else {
                     window.state.update(&program, window.raw.as_ref(), &event);
+
+                    // A move or scale change can put the window on another
+                    // display; a display reconfigured while the window was
+                    // away refreshes at its new rate when it returns.
+                    if matches!(
+                        event,
+                        winit::event::WindowEvent::Moved(_)
+                            | winit::event::WindowEvent::ScaleFactorChanged {
+                                ..
+                            }
+                            | winit::event::WindowEvent::Focused(true)
+                            | winit::event::WindowEvent::Occluded(false)
+                    ) {
+                        window.display_may_have_changed();
+                    }
 
                     #[cfg(wayland_platform)]
                     if matches!(
