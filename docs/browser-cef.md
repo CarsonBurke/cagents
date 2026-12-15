@@ -66,8 +66,10 @@ Chromium's subprocesses.
   cookies, so a profile never moves from its keyring to another. While its
   keyring can't be used, or would prompt for more than unlocking, a launch
   uses `basic`, can't read the cookies stored under the keyring and keeps
-  the pin; they are readable again once the keyring is. A bus that doesn't
-  answer in time changes nothing. The snapshot host keeps `basic`: its
+  the pin, so that those Chromium kept may be read again once the keyring
+  is back. A bus that doesn't answer in time changes nothing. The probe
+  asks only about a pinned keyring, or else about the keyrings in the order
+  above up to the first usable one, so it starts no daemon it wouldn't use. The snapshot host keeps `basic`: its
   profile is in memory and never signed in.
 - When the host exits, every open CEF pane shows that the browser stopped,
   and why when the host can tell: it couldn't start, its CEF runtime is
