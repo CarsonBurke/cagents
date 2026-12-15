@@ -38222,6 +38222,12 @@ fn the_pinned_plan_belongs_to_the_turn_that_changed_it() {
         Some(false),
         "the next turn may take it up"
     );
-    publish_runtime(&mut runtime, &handle, |snapshot| snapshot.busy = false);
+    // A turn waiting on the reader has not ended, busy or not.
+    publish_runtime(&mut runtime, &handle, |snapshot| {
+        snapshot.busy = false;
+        snapshot.waiting = true;
+    });
+    assert_eq!(runtime.plan_shown(), Some(false), "a waiting turn keeps it");
+    publish_runtime(&mut runtime, &handle, |snapshot| snapshot.waiting = false);
     assert_eq!(runtime.plan_shown(), None, "it ended without doing so");
 }

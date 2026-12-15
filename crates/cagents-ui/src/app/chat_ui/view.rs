@@ -10756,8 +10756,9 @@ pub(super) fn pinned_plan(snapshot: &chat::Snapshot, plan_turn: u64) -> Option<b
     }
     let current = plan_turn == snapshot.turn_generation;
     let finished = plan.iter().all(|step| step.status == chat::PlanState::Done);
-    let resumable =
-        !finished && snapshot.busy && snapshot.turn_generation.checked_sub(plan_turn) == Some(1);
+    let resumable = !finished
+        && snapshot.turn_accepted()
+        && snapshot.turn_generation.checked_sub(plan_turn) == Some(1);
     (current || resumable).then(|| current && works_on_plan(snapshot))
 }
 
