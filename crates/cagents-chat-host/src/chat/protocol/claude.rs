@@ -10499,19 +10499,26 @@ enum Route {
     Path,
 }
 
-/// Inline what Claude's API takes as a content block, within its limits: an
-/// image, a PDF or a short UTF-8 text file. Any other file, a spreadsheet or
-/// an archive or a larger document, goes by its path, as it would for a
-/// person pointing Claude Code at it in a terminal.
-/// `bytes`, an image larger than [`INLINE_IMAGE_SIDE`] on a side, scaled
-/// to fit within it: as PNG where that is within [`MAX_IMAGE`], otherwise
-/// as JPEG. `None` where it doesn't decode or still doesn't fit.
+/// `bytes`, an image larger than [`INLINE_IMAGE_SIDE`] on a side, turned
+/// upright as its EXIF orientation says and scaled to fit within it: as PNG
+/// where that is within [`MAX_IMAGE`], otherwise as JPEG. An animated image
+/// keeps its first frame. `None` where it doesn't decode or still doesn't
+/// fit.
 fn scaled_to_fit(bytes: &[u8]) -> Option<(&'static str, Vec<u8>)> {
-    let image = image::load_from_memory(bytes).ok()?.resize(
-        INLINE_IMAGE_SIDE,
-        INLINE_IMAGE_SIDE,
-        image::imageops::FilterType::Lanczos3,
-    );
+    use image::ImageDecoder as _;
+    let mut decoder = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?
+        .into_decoder()
+        .ok()?;
+    let orientation = decoder
+        .orientation()
+        .unwrap_or(image::metadata::Orientation::NoTransforms);
+    let mut image = image::DynamicImage::from_decoder(decoder).ok()?;
+    image.apply_orientation(orientation);
+    // Area sampling, as the transcript's previews scale, is fast and sharp
+    // enough for a downscale of this size.
+    let image = image.thumbnail(INLINE_IMAGE_SIDE, INLINE_IMAGE_SIDE);
     let encode = |image: &image::DynamicImage, format| {
         let mut encoded = std::io::Cursor::new(Vec::new());
         image.write_to(&mut encoded, format).ok()?;
@@ -10541,6 +10548,10 @@ fn document_title(path: &Path) -> String {
     name.chars().take(MAX_DOCUMENT_TITLE).collect()
 }
 
+/// Inline what Claude's API takes as a content block, within its limits: an
+/// image, a PDF or a short UTF-8 text file. Any other file, a spreadsheet or
+/// an archive or a larger document, goes by its path, as it would for a
+/// person pointing Claude Code at it in a terminal.
 fn attachment_block(path: &Path) -> Result<Route, String> {
     use std::os::unix::fs::OpenOptionsExt as _;
     let file = std::fs::OpenOptions::new()

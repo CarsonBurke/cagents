@@ -19876,3 +19876,35 @@ fn a_large_image_is_scaled_to_fit_inline() {
         .unwrap();
     assert!(matches!(attachment_block(&huge), Ok(Route::Path)));
 }
+
+/// A phone photo stored sideways, with an EXIF orientation that turns it
+/// upright, arrives upright once scaled to fit.
+#[test]
+fn a_scaled_photo_is_turned_upright_as_its_orientation_says() {
+    use image::ImageEncoder as _;
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("portrait.jpg");
+    // Stored landscape; orientation 6 turns it a quarter clockwise.
+    let stored = image::RgbImage::new(INLINE_IMAGE_SIDE * 2, 100);
+    let mut encoder = image::codecs::jpeg::JpegEncoder::new(std::fs::File::create(&path).unwrap());
+    encoder
+        .set_exif_metadata(vec![
+            0x49, 0x49, 0x2a, 0x00, 0x08, 0x00, 0x00, 0x00, 0x01, 0x00, 0x12, 0x01, 0x03, 0x00,
+            0x01, 0x00, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ])
+        .unwrap();
+    encoder
+        .write_image(
+            stored.as_raw(),
+            stored.width(),
+            stored.height(),
+            image::ExtendedColorType::Rgb8,
+        )
+        .unwrap();
+    let block = inline(attachment_block(&path).unwrap());
+    let data = STANDARD
+        .decode(block["source"]["data"].as_str().unwrap())
+        .unwrap();
+    let scaled = image::load_from_memory(&data).unwrap();
+    assert_eq!((scaled.width(), scaled.height()), (50, INLINE_IMAGE_SIDE));
+}
