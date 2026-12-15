@@ -354,3 +354,87 @@ fn the_reviewers_reuse_time_carries_over_when_added_or_brought_up_to_date() {
         assert_eq!(upgraded.reuse_minutes, Some(minutes));
     }
 }
+
+/// An update may have just handed the Permission reviewer's conversation to
+/// this daemon. Closing it records that first, with the lineage the update's
+/// census check needs, in the evidence the update reads; a conversation no
+/// update handed over records nothing.
+#[test]
+fn a_reviewer_conversation_an_update_handed_over_is_recorded_as_closed_on_purpose() {
+    use crate::host::agent_execution::tests::{fixture, isolated};
+    use crate::upgrade::handoff::{Chat, RecoveredChat, Store};
+    if isolated(
+        "host::automations::builtins::tests::a_reviewer_conversation_an_update_handed_over_is_recorded_as_closed_on_purpose",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let (host, _, _) = fixture();
+    let serving = host.lock().unwrap().proof().clone();
+    let mut previous = serving.clone();
+    previous.host_incarnation = "previous".into();
+    let source = chat::Session {
+        id: TerminalId::new(),
+        launch: chat::Launch {
+            provider: crate::agent::Provider::Codex,
+            recipe: crate::model::LaunchRecipe {
+                program: "codex".into(),
+                arguments: vec!["--sandbox".into(), "read-only".into()],
+                working_directory: "/private/repo/.git".into(),
+                environment: Default::default(),
+                unset_environment: Default::default(),
+            },
+            session_id: Some(uuid::Uuid::new_v4().to_string()),
+            draft_model: None,
+        },
+        proof: Some(previous),
+        terminal: None,
+        owned_codex_listener: None,
+        native_continuity: chat::NativeContinuity::ReconnectOnly,
+    };
+    let mut replacement = source.clone();
+    replacement.proof = Some(serving.clone());
+    let directory = tempfile::tempdir().unwrap();
+    let store = std::sync::Arc::new(Store::open(directory.path()).unwrap());
+    store
+        .record_recovered(&[RecoveredChat {
+            evidence: Chat {
+                source: source.clone(),
+                launch: source.launch.clone(),
+                previous_sources: vec![],
+            },
+            replacement,
+            aliases: vec![],
+        }])
+        .unwrap();
+    host.lock().unwrap().upgrade_evidence = Some(store.clone());
+
+    // One no update handed over has nothing to record.
+    crate::host::state::record_retired_upgrade_chat(
+        &host,
+        TerminalId::new(),
+        Retirement::LegacyPermissionReviewer,
+    )
+    .unwrap();
+    assert!(
+        !store
+            .recovered_chats()
+            .unwrap()
+            .proves_retired(&source, &serving)
+    );
+
+    crate::host::state::record_retired_upgrade_chat(
+        &host,
+        source.id,
+        Retirement::LegacyPermissionReviewer,
+    )
+    .unwrap();
+    // Closing forgets its recovered entry, as for any conversation.
+    crate::host::state::retire_recovered_upgrade_chat(&host, source.id);
+    let lineage = store.recovered_chats().unwrap();
+    assert!(lineage.proves_retired(&source, &serving));
+    let mut later = serving.clone();
+    later.host_incarnation = "later".into();
+    assert!(!lineage.proves_retired(&source, &later));
+}

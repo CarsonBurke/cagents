@@ -5877,6 +5877,30 @@ fn forget_departed_unattached(store: &crate::upgrade::handoff::Store) {
     }
 }
 
+/// Records that this daemon is about to close the conversation `id` on
+/// purpose, so the update that handed it over accounts for it rather than
+/// reporting it lost. Its recovered lineage is kept with the record, since
+/// closing forgets it. Nothing to record when no update recovered it.
+pub(super) fn record_retired_upgrade_chat(
+    host: &SharedHost,
+    id: TerminalId,
+    reason: crate::upgrade::handoff::Retirement,
+) -> Result<(), String> {
+    let store = host
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .upgrade_evidence
+        .clone();
+    let store = match store {
+        Some(store) => store,
+        None => match crate::upgrade::handoff::Store::existing()? {
+            Some(store) => Arc::new(store),
+            None => return Ok(()),
+        },
+    };
+    store.record_retired(id, reason).map(drop)
+}
+
 /// Explicit conversation closure ends the need to retain its issued pane aliases.
 pub(super) fn retire_recovered_upgrade_chat(host: &SharedHost, id: TerminalId) {
     let store = host

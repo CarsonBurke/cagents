@@ -1013,6 +1013,7 @@ fn compare_with_retained_exits(
         }
     }
     let mut surviving_chats = 0;
+    let mut retired_chats = 0;
     for expected in &census.chats {
         let same: Vec<_> = chats.iter().filter(|c| c.id == expected.id).collect();
         if same.is_empty() {
@@ -1020,6 +1021,10 @@ fn compare_with_retained_exits(
                 || paused_ready.is_some_and(|view| view.paused_chat(expected))
             {
                 paused_chats.push(expected.id);
+            } else if lineage.proves_retired(expected, proof) {
+                // The serving daemon received this exact chat and recorded
+                // closing it on purpose before it did.
+                retired_chats += 1;
             } else {
                 missing.push(expected.id);
             }
@@ -1049,8 +1054,13 @@ fn compare_with_retained_exits(
             unexpected,
             changed,
             detail: format!(
-                "The ready daemon's identity or inventory differs from the pre-update census; {surviving_chats} of {} original native chats have exact issued lineage to the serving owner",
-                census.chats.len()
+                "The ready daemon's identity or inventory differs from the pre-update census; {surviving_chats} of {} original native chats have exact issued lineage to the serving owner{}",
+                census.chats.len(),
+                if retired_chats == 0 {
+                    String::new()
+                } else {
+                    format!(", which deliberately closed {retired_chats}")
+                }
             ),
         }
     } else {
@@ -2410,6 +2420,134 @@ mod tests {
                 "mutation {mutation}"
             );
         }
+    }
+
+    /// The new daemon closes the legacy Permission reviewer's conversation
+    /// once its built-in automation takes over. The update accounts for that
+    /// chat only because the serving daemon recorded closing it, with its
+    /// exact issued lineage, before it did; any other absence still fails.
+    #[test]
+    fn update_recovery_chat_census_accepts_only_a_chat_its_serving_daemon_recorded_closing() {
+        use crate::upgrade::handoff::{Chat, RecoveredChat, Retirement, Store};
+        let ordinary = chat();
+        let mut reviewer = chat();
+        reviewer.launch.provider = crate::agent::Provider::Codex;
+        reviewer.launch.recipe.program = "codex".into();
+        reviewer.native_continuity = crate::chat::NativeContinuity::ReconnectOnly;
+        let mut expected = census(&terminal());
+        expected.terminals.clear();
+        expected.chats = vec![ordinary.clone(), reviewer.clone()];
+        let mut serving = proof();
+        serving.host_incarnation = "replacement".into();
+        let issue = |store: &Store, serving: &HostSessionProof| {
+            let entries: Vec<_> = expected
+                .chats
+                .iter()
+                .map(|source| {
+                    let mut replacement = source.clone();
+                    replacement.proof = Some(serving.clone());
+                    // As handed over: the provider identity is confirmed on
+                    // the evidence's launch, not its source.
+                    let mut handed = source.clone();
+                    handed.launch.session_id = None;
+                    RecoveredChat {
+                        evidence: Chat {
+                            source: handed,
+                            launch: source.launch.clone(),
+                            previous_sources: vec![],
+                        },
+                        replacement,
+                        aliases: vec![],
+                    }
+                })
+                .collect();
+            store.record_recovered(&entries).unwrap();
+            entries
+        };
+        let fresh = || {
+            let directory = tempfile::tempdir().unwrap();
+            let store = Store::open(directory.path()).unwrap();
+            (directory, store)
+        };
+
+        // Recorded, then closed: the update completes with the rest listed.
+        let (_directory, store) = fresh();
+        let entries = issue(&store, &serving);
+        let listed = vec![entries[0].replacement.clone()];
+        assert!(
+            store
+                .record_retired(reviewer.id, Retirement::LegacyPermissionReviewer)
+                .unwrap()
+        );
+        store.retire_recovered(reviewer.id).unwrap();
+        let lineage = store.recovered_chats().unwrap();
+        assert!(matches!(
+            compare_with_lineage(&expected, &serving, &[], &listed, &lineage),
+            Outcome::Usable { chats: 1, .. }
+        ));
+        // The record accounts for the closed chat only: an ordinary chat
+        // that went missing beside it still fails.
+        assert!(matches!(
+            compare_with_lineage(&expected, &serving, &[], &[], &lineage),
+            Outcome::Unverified { missing, .. } if missing == [ordinary.id]
+        ));
+        // Nor does it stand in for a chat the census recorded differently,
+        // or for another daemon that later serves.
+        let mut other_session = expected.clone();
+        other_session.chats[1].launch.session_id = Some(uuid::Uuid::new_v4().to_string());
+        let mut later = serving.clone();
+        later.host_incarnation = "later".into();
+        for (census, serving) in [(&other_session, &serving), (&expected, &later)] {
+            assert!(matches!(
+                compare_with_lineage(census, serving, &[], &listed, &lineage),
+                Outcome::Unverified { missing, .. } if missing.contains(&reviewer.id)
+            ));
+        }
+
+        // The same chat closed without the record is reported missing.
+        let (_directory, store) = fresh();
+        let entries = issue(&store, &serving);
+        let listed = vec![entries[0].replacement.clone()];
+        store.retire_recovered(reviewer.id).unwrap();
+        let lineage = store.recovered_chats().unwrap();
+        assert!(matches!(
+            compare_with_lineage(&expected, &serving, &[], &listed, &lineage),
+            Outcome::Unverified { missing, .. } if missing == [reviewer.id]
+        ));
+        // A chat no update handed over has nothing to record, and a record
+        // can't be made once its lineage is gone.
+        assert!(
+            !store
+                .record_retired(reviewer.id, Retirement::LegacyPermissionReviewer)
+                .unwrap()
+        );
+
+        // A record from an earlier daemon proves nothing to the one serving,
+        // and is dropped when the serving daemon records its own.
+        let (_directory, store) = fresh();
+        let mut earlier = serving.clone();
+        earlier.host_incarnation = "earlier".into();
+        issue(&store, &earlier);
+        assert!(
+            store
+                .record_retired(reviewer.id, Retirement::LegacyPermissionReviewer)
+                .unwrap()
+        );
+        store.retire_recovered(reviewer.id).unwrap();
+        let entries = issue(&store, &serving);
+        let listed = vec![entries[0].replacement.clone()];
+        store.retire_recovered(reviewer.id).unwrap();
+        assert!(matches!(
+            compare_with_lineage(&expected, &serving, &[], &listed, &store.recovered_chats().unwrap()),
+            Outcome::Unverified { missing, .. } if missing == [reviewer.id]
+        ));
+        issue(&store, &serving);
+        assert!(
+            store
+                .record_retired(ordinary.id, Retirement::LegacyPermissionReviewer)
+                .unwrap()
+        );
+        assert_eq!(store.recovered_chats().unwrap().retired_count(), 1);
     }
 
     /// A daemon that answered only that it stayed busy is serving: its

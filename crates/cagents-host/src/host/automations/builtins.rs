@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use rusqlite::{Connection, OptionalExtension};
 
 use crate::{
-    agent_execution::Origin,
+    agent_execution::{HostedSession, Origin},
     automations::{
         builtin::{self, PERMISSION_REVIEWER, PERMISSION_REVIEWER_ID},
         prompts::Decision,
@@ -27,6 +27,7 @@ use crate::{
         state::SharedHost,
     },
     model::{AgentId, TerminalId},
+    upgrade::handoff::Retirement,
 };
 
 use super::{prompts::SETTLED_RETENTION_MS, service};
@@ -271,14 +272,46 @@ fn read_legacy_from(db: &Connection, now_ms: u64) -> Result<Kept, String> {
 
 /// Closes the agents the Permission reviewer kept open, which no
 /// automation reuses. Closing one already closed changes nothing.
+///
+/// An update may have just handed one's conversation over, and its census
+/// expects it. Each is recorded as closed on purpose first, or stays open
+/// until a later start can record it: closing it unrecorded would leave the
+/// update unable to tell it from a lost conversation.
 fn close_legacy_agents(host: &SharedHost, agents: &[AgentId]) {
     let origin = Origin::Automation {
         id: PERMISSION_REVIEWER_ID,
     };
     for agent in agents {
+        if let Err(error) = record_legacy_chat(host, *agent) {
+            tracing::warn!(%error, %agent, "a Permission reviewer session from before stays open until its closing can be recorded");
+            continue;
+        }
         if let Err(error) = agent_execution::close_owned(host, &origin, *agent, None) {
             tracing::debug!(%error, %agent, "a Permission reviewer session from before stays open");
         }
+    }
+}
+
+/// Records that `agent`'s conversation, if it has an open one, is about to
+/// be closed as the Permission reviewer's.
+fn record_legacy_chat(host: &SharedHost, agent: AgentId) -> Result<(), String> {
+    let registry = agent_execution::registry(host)?;
+    let agent = match registry
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .agent(agent)
+    {
+        Ok(agent) => agent,
+        // Closing one that can't be read fails the same way.
+        Err(_) => return Ok(()),
+    };
+    match agent.session {
+        Some(HostedSession::Chat(chat)) => crate::host::state::record_retired_upgrade_chat(
+            host,
+            chat.id,
+            Retirement::LegacyPermissionReviewer,
+        ),
+        _ => Ok(()),
     }
 }
 
