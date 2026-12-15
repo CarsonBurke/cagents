@@ -10,9 +10,9 @@ use crate::agent::claude::{element, model_only_note, stop_record, without_prefac
 use crate::chat;
 use crate::chat::activity::{ParentActivity, RunActivity, TurnBoundary, TurnStart};
 use crate::chat::{
-    AgentAddress, Answer, Attachment, AttachmentRules, Capabilities, Choice, Command,
-    CommandAction, DeliveryKind, Event, Field, Item, ItemContent, Launch, Model, Phase, PromptMode,
-    Request, Role, Skill, SkillReach, SlashCommand, ToolStatus, Usage, clock_label,
+    AgentAddress, Answer, Attachment, Capabilities, Choice, Command, CommandAction, DeliveryKind,
+    Event, Field, Item, ItemContent, Launch, Model, Phase, PromptMode, Request, Role, Skill,
+    SkillReach, SlashCommand, ToolStatus, Usage, clock_label,
 };
 use crate::fs_watch::{FileWatch, FileWatches};
 use base64::Engine as _;
@@ -55,7 +55,6 @@ const MAX_TOOLS: usize = 512;
 const MAX_SKILL_LOADS: usize = 32;
 /// Files handed over by path whose reads are granted; see `attached_files`.
 const MAX_ATTACHED_FILES: usize = 256;
-const ATTACHMENTS: AttachmentRules = AttachmentRules::for_provider(Provider::Claude);
 /// The largest image Claude's API takes inline.
 const MAX_IMAGE: u64 = 5 * 1024 * 1024;
 /// The most pixels Claude's API takes on either side of an image.
@@ -67,6 +66,13 @@ const MAX_INLINE_PDF: u64 = 10 * 1024 * 1024;
 /// The largest text file sent inline; a longer one the agent reads by path.
 const MAX_INLINE_TEXT: u64 = 256 * 1024;
 const MAX_PAYLOAD: usize = 30 * 1024 * 1024;
+/// The most images and documents one prompt carries inline; any more go by
+/// their paths. Claude's API takes 100 in a request (600 with a 1M context),
+/// counting those earlier in the conversation, and holds every image in a
+/// request with more than 20 to a smaller size; Claude Code leaves out the
+/// oldest past its limit. Claude Code's Read scales each image it opens by
+/// path to fit, so a prompt of any number of files stays within both.
+const MAX_INLINE_MEDIA: usize = 20;
 const HISTORY_PAGE: u64 = 4 * 1024 * 1024;
 const STOP_REPLY_GRACE: Duration = Duration::from_secs(5);
 const IDLE_RESULT_GRACE: Duration = Duration::from_secs(5);
@@ -2854,7 +2860,7 @@ impl Claude {
         if self.submissions.len() >= chat::QueuedMessage::LIMIT {
             return Err("Too many pending Claude messages".into());
         }
-        if text.len() > MAX_TEXT || attachments.len() > ATTACHMENTS.max_count.unwrap() {
+        if text.len() > MAX_TEXT {
             return Err("Claude prompt exceeds the native transport limit".into());
         }
         if text.trim().is_empty() && attachments.is_empty() {
@@ -2868,6 +2874,7 @@ impl Claude {
         let mut content = vec![json!({"type":"text", "text":text})];
         let mut payload_size = encoded_len(&content)?;
         let mut by_path = Vec::new();
+        let mut inline_media = 0;
         for attachment in super::image_references::ordered(&text, &attachments)? {
             let attachment = crate::chat::attachment_assets::resolve(attachment)?;
             let path = super::file_references::absolute(&self.cwd, &attachment.path);
@@ -2887,13 +2894,19 @@ impl Claude {
                 .unwrap_or(0);
             // What doesn't fit beside what is already inline goes by its
             // path, rather than refusing the whole prompt.
-            let block = match attachment_block(&path)? {
+            let route = if inline_media < MAX_INLINE_MEDIA {
+                attachment_block(&path)?
+            } else {
+                Route::Path
+            };
+            let block = match route {
                 Route::Inline(block)
                     if payload_size
                         .saturating_add(encoded_len(&block)? + 1)
                         .saturating_add(marker_size)
                         < MAX_PAYLOAD =>
                 {
+                    inline_media += 1;
                     block
                 }
                 Route::Inline(_) | Route::Path => {
@@ -3986,7 +3999,10 @@ impl Claude {
                             // A structured owned-image claim cannot authorize
                             // a coincident local path after receipt failure.
                             // Self-contained actual inline pixels remain safe.
-                            unverified.insert(index + 1, format!("{} is unavailable on this device: its owned image receipt could not be verified. Use the originating device or attach the image again.", super::image_references::claimed_label(marker, &path)));
+                            unverified.insert(
+                                index + 1,
+                                super::image_references::unverified(marker, &path),
+                            );
                         }
                     }
                 }

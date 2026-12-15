@@ -13785,6 +13785,49 @@ fn attachments_past_the_prompt_limit_go_by_their_paths() {
     );
 }
 
+/// A prompt takes any number of files. Past the images and documents one
+/// prompt carries inline, the rest go by their paths, in order.
+#[test]
+fn any_number_of_attachments_go_inline_up_to_the_media_limit_then_by_path() {
+    let directory = tempfile::tempdir().unwrap();
+    let count = MAX_INLINE_MEDIA + 15;
+    let attachments = (0..count)
+        .map(|index| {
+            let path = directory.path().join(format!("note-{index}.txt"));
+            std::fs::write(&path, format!("note {index}")).unwrap();
+            crate::chat::Attachment::file(path)
+        })
+        .collect::<Vec<_>>();
+    let mut adapter = Claude {
+        ready: true,
+        ..Default::default()
+    };
+    let submitted = adapter
+        .send_prompt("Read them all".into(), attachments, PromptMode::Send)
+        .unwrap();
+    let content = submitted.writes[0]["message"]["content"]
+        .as_array()
+        .unwrap();
+    assert_eq!(content.len(), 1 + count);
+    let kinds = content
+        .iter()
+        .skip(1)
+        .map(|block| block["type"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert!(
+        kinds[..MAX_INLINE_MEDIA]
+            .iter()
+            .all(|kind| *kind == "document")
+    );
+    assert!(kinds[MAX_INLINE_MEDIA..].iter().all(|kind| *kind == "text"));
+    let last = directory.path().join(format!("note-{}.txt", count - 1));
+    assert_eq!(
+        content[count]["text"],
+        crate::chat::protocol::file_references::caption(&last).unwrap()
+    );
+    assert!(adapter.attached_files.iter().any(|path| *path == last));
+}
+
 /// A root compaction invalidates the context figure. Its summary marks the
 /// boundary in the transcript.
 #[test]

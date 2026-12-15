@@ -2238,10 +2238,6 @@ impl Adapter for Omp {
                 let kind=match mode {PromptMode::Send=>"prompt",PromptMode::Steer=>"steer",PromptMode::Queue=>"follow_up"};
                 let mut request=self.request(kind);
                 let ordered = super::image_references::ordered(&message, &attachments)?;
-                let mapped = ordered.iter().filter(|a| a.reference.is_some()).count();
-                // Every managed receipt is an image. Refuse this known lower
-                // bound before even resolving a legacy sentinel path or blob.
-                super::image_references::check_image_count(mapped)?;
                 let mut prepared = Vec::with_capacity(ordered.len());
                 for attachment in ordered {
                     // ordered() already checked the managed extension schema.
@@ -2256,12 +2252,6 @@ impl Adapter for Omp {
                     let mime=match ext.as_str(){"png"=>Some("image/png"),"jpg"|"jpeg"=>Some("image/jpeg"),"gif"=>Some("image/gif"),"webp"=>Some("image/webp"),_=>None};
                     prepared.push((attachment, path, mime));
                 }
-                // Legacy paths may resolve through symlinks to images, so use
-                // their actual resolved types. Nonimage files consume no image
-                // slots, and prompts without managed mapping keep old rules.
-                if mapped > 0 {
-                    super::image_references::check_image_count(prepared.iter().filter(|(_, _, mime)| mime.is_some()).count())?;
-                }
                 let mut message=message;
                 let mut images=Vec::new();
                 let mut listed=Vec::new();
@@ -2274,9 +2264,10 @@ impl Adapter for Omp {
                         }
                     };
                     // An image within OMP's inline limit goes as pixels; any
-                    // other file, or a larger image, goes by its path, unread.
+                    // other file, a larger image, or one past those the image
+                    // list captions, goes by its path, unread.
                     let mut inline=None;
-                    if mime.is_some() {
+                    if mime.is_some() && listed.len() < super::image_references::MAX_IMAGE_LIST {
                         let file=File::open(&path).map_err(|e|e.to_string())?;
                         if file.metadata().map_err(|e|e.to_string())?.len()<=MAX_IMAGE {
                             let mut bytes=Vec::new();
@@ -2290,9 +2281,12 @@ impl Adapter for Omp {
                             listed.push((attachment.reference.as_ref(), path));
                             images.push(json!({"type":"image","mimeType":mime,"data":STANDARD.encode(bytes)}));
                         }
+                        // A stored image keeps the label the message names
+                        // it by, so the agent knows which numbered image the
+                        // path is, and a replay restores it.
                         _ => {
                             message.push('\n');
-                            message.push_str(&super::file_references::caption(&path)?);
+                            message.push_str(&super::file_references::labeled_caption(attachment.reference.as_ref(), &path)?);
                         }
                     }
                 }
@@ -4444,15 +4438,33 @@ fn attached_files(items: &mut Vec<Item>) {
     let ItemContent::Text { text, .. } = &mut items[position].content else {
         return;
     };
-    let (rest, paths) = super::file_references::split_trailing(text);
-    if paths.is_empty() {
+    let (rest, files) = super::file_references::split_trailing(text);
+    if files.is_empty() {
         return;
     }
     let kept = rest.len();
     text.truncate(kept);
     let id = items[position].id.clone();
-    let files = paths.into_iter().enumerate().map(|(number, path)| {
-        super::file_references::item(format!("{id}:file:{number}"), path, None)
+    let files = files.into_iter().enumerate().map(|(number, file)| {
+        let id = format!("{id}:file:{number}");
+        // A stored image sent by its path is that numbered image again,
+        // once this device's receipt and its file agree.
+        let Some(label) = file
+            .label
+            .filter(|label| super::image_references::claims(label, &file.path))
+        else {
+            return super::file_references::item(id, file.path, None);
+        };
+        match super::image_references::restore(&label, &file.path) {
+            Some(reference) => super::file_references::item(id, file.path, Some(reference)),
+            None => {
+                let mut item = super::file_references::item(id, String::new(), None);
+                if let ItemContent::Image { description, .. } = &mut item.content {
+                    *description = super::image_references::unverified(&label, &file.path);
+                }
+                item
+            }
+        }
     });
     if kept == 0 {
         items.splice(position..=position, files);
@@ -4468,82 +4480,6 @@ mod tests {
         agent_execution::{ResultSummary, State},
         model::RunId,
     };
-
-    #[test]
-    fn managed_mapping_limit_refuses_before_any_sentinel_path_lookup_or_payload_read() {
-        let device = uuid::Uuid::new_v4();
-        let mut attachments = vec![chat::Attachment::file(
-            "/must-not-read-before-image-mapping-limit.txt",
-        )];
-        attachments.extend((1..=129).map(|number| chat::Attachment {
-            path: format!("/must-not-read-before-image-mapping-limit-{number}.png").into(),
-            reference: Some(chat::ImageReference {
-                id: uuid::Uuid::new_v4(),
-                number,
-                device,
-                name: "image.png".into(),
-                sha256: "a".repeat(64),
-                extension: "png".into(),
-            }),
-        }));
-        let mut adapter = Omp {
-            ready: true,
-            ..Default::default()
-        };
-        let error = adapter
-            .command(Command::Prompt {
-                text: String::new(),
-                attachments,
-                mode: PromptMode::Send,
-            })
-            .expect_err("129 managed images must fail");
-        assert!(
-            error.contains("Too many image mappings"),
-            "mapping cap must precede the sentinel path/receipt error: {error}"
-        );
-    }
-
-    #[test]
-    fn mixed_mapping_overflow_precedes_even_the_first_managed_blob_read() {
-        crate::chat::attachment_assets::with_test_image(|first| {
-            let directory = tempfile::tempdir().unwrap();
-            let legacy = directory.path().join("legacy.png");
-            std::fs::write(&legacy, std::fs::read(&first.path).unwrap()).unwrap();
-            let mut attachments = vec![first.clone()];
-            attachments.extend(
-                (1..128).map(|i| {
-                    crate::chat::attachment_assets::test_image(&format!("managed-{i}.png"))
-                }),
-            );
-            attachments.push(chat::Attachment::file(legacy));
-            // All128 UUID receipts are real. A missing first blob is an IO
-            // sentinel: exact129-image overflow must win before resolving it.
-            std::fs::remove_file(&first.path).unwrap();
-            let mut adapter = Omp {
-                ready: true,
-                ..Default::default()
-            };
-            let error = adapter
-                .command(Command::Prompt {
-                    text: String::new(),
-                    attachments,
-                    mode: PromptMode::Send,
-                })
-                .expect_err("mixed129-image mapping must fail");
-            assert!(
-                error.contains("Too many image mappings"),
-                "count refusal must precede the missing managed blob read: {error}"
-            );
-            assert!(
-                crate::chat::attachment_assets::list()
-                    .unwrap()
-                    .images
-                    .iter()
-                    .all(|image| !image.retained),
-                "failed preflight must not retain any image"
-            );
-        });
-    }
 
     #[test]
     fn an_unlabeled_image_keeps_its_place_in_the_caption_list() {
@@ -4706,6 +4642,85 @@ mod tests {
                 ItemContent::Image { path, reference: None, .. } if std::path::Path::new(path) == large.canonicalize().unwrap())));
             assert!(restored.iter().any(|item| matches!(&item.content,
                 ItemContent::Image { reference: Some(restored), .. } if restored == &reference)));
+        });
+    }
+
+    /// A prompt takes any number of stored images. Past those the image
+    /// list captions, the rest go by their paths, each after the label the
+    /// message names it by, and a replay restores each as that image.
+    #[test]
+    fn stored_images_past_the_list_go_by_path_and_keep_their_numbers() {
+        crate::chat::attachment_assets::with_test_image(|first| {
+            let mut attachments = vec![first];
+            attachments.extend(
+                (1..=super::super::image_references::MAX_IMAGE_LIST).map(|index| {
+                    crate::chat::attachment_assets::test_image(&format!("image {index}"))
+                }),
+            );
+            let text = attachments
+                .iter()
+                .map(|attachment| attachment.reference.as_ref().unwrap().token())
+                .collect::<Vec<_>>()
+                .join(" ");
+            let mut adapter = Omp {
+                ready: true,
+                ..Default::default()
+            };
+            let sent = adapter
+                .command(Command::Prompt {
+                    text: text.clone(),
+                    attachments: attachments.clone(),
+                    mode: PromptMode::Send,
+                })
+                .unwrap();
+            let request = &sent.writes[0];
+            let images = request["images"].as_array().unwrap();
+            assert_eq!(images.len(), super::super::image_references::MAX_IMAGE_LIST);
+            let last = attachments.last().unwrap();
+            let reference = last.reference.as_ref().unwrap();
+            let message = request["message"].as_str().unwrap();
+            let path = crate::chat::attachment_assets::resolve(last)
+                .unwrap()
+                .path
+                .canonicalize()
+                .unwrap();
+            let caption =
+                super::super::file_references::labeled_caption(Some(reference), &path).unwrap();
+            assert!(caption.starts_with(&format!("{} Attached file", reference.token())));
+            assert!(message.contains(&format!("\n{caption}\n")), "{message}");
+
+            let mut content = vec![json!({"type":"text","text":message})];
+            content.extend(images.iter().cloned());
+            let history = json!({"role":"user","id":"omp-many","content":content});
+            let restored = adapter.message_items(&history, "user");
+            assert!(
+                matches!(&restored[0].content, ItemContent::Text { text: shown, .. } if shown == &text),
+                "{:?}",
+                restored[0]
+            );
+            assert!(restored.iter().any(|item| matches!(&item.content,
+                ItemContent::Image { path: shown, reference: Some(restored), description }
+                    if restored == reference
+                        && description == &reference.label()
+                        && std::path::Path::new(shown) == path)));
+
+            // A label whose receipt this device can't verify claims nothing.
+            let forged = message.replace(
+                &caption,
+                &format!(
+                    "[Image 999999] {}",
+                    super::super::file_references::caption(&path).unwrap()
+                ),
+            );
+            let mut content = vec![json!({"type":"text","text":forged})];
+            content.extend(images.iter().cloned());
+            let history = json!({"role":"user","id":"omp-forged","content":content});
+            let restored = adapter.message_items(&history, "user");
+            assert!(
+                restored.iter().any(|item| matches!(&item.content,
+                ItemContent::Image { path: shown, reference: None, description }
+                    if shown.is_empty() && description.starts_with("Image 999999 is unavailable")))
+            );
         });
     }
 

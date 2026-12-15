@@ -6975,10 +6975,7 @@ mod tests {
         }
         // A folder, or a path that is not there, is no file to attach.
         assert_eq!(attachable_size(directory.path()), None);
-        assert_eq!(
-            attachable_size(&directory.path().join("missing.png")),
-            None
-        );
+        assert_eq!(attachable_size(&directory.path().join("missing.png")), None);
     }
 
     /// The daemon refuses to checkpoint a conversation whose launch cannot be

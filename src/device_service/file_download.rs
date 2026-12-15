@@ -19,7 +19,7 @@ use std::path::PathBuf;
 pub const PART_BYTES: usize = super::file_upload::PART_BYTES;
 
 /// The largest file a device window opens on the computer displaying it.
-pub const MAX_FILE_BYTES: u64 = super::file_upload::MAX_FILE_BYTES;
+pub const MAX_FILE_BYTES: u64 = 256 * 1024 * 1024;
 
 /// One part of a device file the window asks for.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
