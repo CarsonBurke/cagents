@@ -2162,12 +2162,17 @@ mod tests {
                 "{name}: pressed"
             );
             let dropdown = theme.appearance(&());
-            for background in [dropdown.hovered_background, dropdown.selected_background] {
-                assert!(
-                    close(Some(background), tinted(component.hover)),
-                    "{name}: a dropdown row"
-                );
-            }
+            assert!(
+                close(Some(dropdown.hovered_background), tinted(component.hover)),
+                "{name}: a dropdown's highlighted row"
+            );
+            assert!(
+                close(
+                    Some(dropdown.selected_background),
+                    tinted(component.selected)
+                ),
+                "{name}: a dropdown's chosen row"
+            );
         }
     }
 

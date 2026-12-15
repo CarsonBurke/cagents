@@ -311,7 +311,7 @@ impl Catalog for crate::Theme {
             };
 
             let background = if is_menu_row(style) {
-menu_row_tint(self, component.pressed)
+                menu_row_tint(self, component.pressed)
             } else {
                 component.pressed.into()
             };
