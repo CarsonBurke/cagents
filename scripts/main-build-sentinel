@@ -116,15 +116,30 @@ TEST_LANES = {
 # These test targets run in the browserless UI lane. Keep the older browser
 # selection until the checkout contains the relocated engine-thread contract.
 BROWSER_ENGINE_CONTRACT = "crates/cagents-ui/tests/ui_contracts/browser_engine_thread.rs"
-BROWSER_REPEAT_PACKAGES = {"cagents", "cagents-terminal-client", "cagents-ui-terminal", "cagents-ui-accounts", "cagents-ui-composer", "cagents-ui-transcript", "cagents-git-watch", "cagents-source-control", "cagents-conversation-history"}
+BROWSER_REPEAT_PACKAGES = {
+    "cagents",
+    "cagents-os",
+    "cagents-ids",
+    "cagents-repository",
+    "cagents-terminal-client",
+    "cagents-work-client",
+    "cagents-ui-terminal",
+    "cagents-ui-accounts",
+    "cagents-ui-composer",
+    "cagents-ui-transcript",
+    "cagents-git-watch",
+    "cagents-source-control",
+    "cagents-conversation-history",
+    "cagents-fixture-workspace",
+}
 TEST_LANE_MANIFESTS = {"ui": "crates/cagents-ui/Cargo.toml", "browser": "crates/cagents-ui/Cargo.toml",
                        "editor": "crates/ceditor/Cargo.toml",
                        "dictate": "crates/cagents-dictate/Cargo.toml",
                        "cef": "crates/cagents-browser/Cargo.toml"}
 TEST_TITLE = "Main test sentinel: test failure"
-# Lanes whose UI fixtures still interfere with each other at higher
-# parallelism (#2058); the others take a test thread per CPU.
-TEST_THREADS = {"ui": "2", "browser": "2"}
+# UI/browser tests were isolated per thread in #2058; 8 threads keeps memory
+# bounded under app-cagents-test.slice while cutting test execution ~3x on fw16.
+TEST_THREADS = {"ui": "8", "browser": "8"}
 # Leave time for check-only ticks and other builds between automatic full
 # passes. A release can still demand the tests for its exact commit.
 TEST_PASS_COOLDOWN = 60 * 60
@@ -997,7 +1012,9 @@ def test_main(repository, directory, state):
         sha = progress["sha"]
     tested = state.get("tested")
     verdict = read_verdict(directory, sha)
-    if tested == sha and verdict is not None:
+    # Never regress from a newer passing exact-commit verdict back to an older
+    # checked commit while main's check queue catches up.
+    if tested and ((tested == sha and verdict is not None) or on_main_after(repository, sha, tested)):
         if progress.get("sha") == sha:
             del state["background_tests"]
             save(path, state)
@@ -1050,18 +1067,96 @@ def report_pending_tests(directory, state):
     save(path, state)
 
 
+def on_main_after(repository, ancestor, sha):
+    """Whether `sha` is on origin/main's first-parent history strictly after `ancestor`."""
+    if not ancestor or ancestor == sha:
+        return False
+    listed = subprocess.run(
+        ["git", "-C", str(repository), "rev-list", "--first-parent", f"{ancestor}..origin/main"],
+        text=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+    )
+    return listed.returncode == 0 and sha in listed.stdout.splitlines()
+
+
+def is_ancestor(repository, earlier, later):
+    if not earlier or not later:
+        return False
+    return subprocess.run(
+        ["git", "-C", str(repository), "merge-base", "--is-ancestor", earlier, later],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    ).returncode == 0
+
+
+def verdict_may_clear_failure(path, directory, sha, verdict):
+    """Whether a cached passing verdict may need the lock to queue failure recovery."""
+    if not verdict.get("passed") or verdict.get("outside_code"):
+        return False
+    with contextlib.suppress(OSError, ValueError):
+        snapshot = json.loads(path.read_text()) if path.exists() else {}
+        if not isinstance(snapshot, dict):
+            return False
+        pending = snapshot.get("tests_pending")
+        if pending == sha:
+            return False
+        if snapshot.get("tests_failing"):
+            return True
+        if pending:
+            pending_verdict = read_verdict(directory, pending)
+            if (pending_verdict and not pending_verdict.get("passed")
+                    and not pending_verdict.get("outside_code")):
+                return True
+    return False
+
+
+def maybe_clear_test_failure(repository, directory, state, sha, verdict):
+    """Hand a passing exact-commit verdict on main that descends from a
+    failing commit to the scheduled reporting path (#8030)."""
+    if not verdict.get("passed") or verdict.get("outside_code"):
+        return
+    pending = state.get("tests_pending")
+    if pending == sha:
+        return
+    pending_verdict = read_verdict(directory, pending) if pending else None
+    if state.get("tests_failing"):
+        baseline = state.get("tested")
+    elif (pending_verdict and not pending_verdict.get("passed")
+          and not pending_verdict.get("outside_code")):
+        baseline = pending
+    else:
+        return
+    if not on_main_after(repository, baseline, sha):
+        # `require_tests` only fetches `origin/main` when `sha` is missing from
+        # local objects; refresh `origin/main` if `sha` is not an ancestor of
+        # `baseline` so a locally-known main commit is not missed by a stale ref.
+        if baseline and sha != baseline and not is_ancestor(repository, sha, baseline):
+            with contextlib.suppress(OSError, subprocess.SubprocessError):
+                subprocess.run(
+                    ["git", "-C", str(repository), "fetch", "--no-tags", "origin", "main"],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                )
+        if not on_main_after(repository, baseline, sha):
+            return
+    if (pending_verdict and not pending_verdict.get("outside_code")
+            and on_main_after(repository, sha, pending)):
+        return
+    state["tests_pending"] = sha
+    save(directory / "state.json", state)
+
+
 def require_tests(repository, directory, revision):
     """Returns as soon as the commit has a verdict. If it needs testing,
     wait for the sentinel's checkout and fetch main if the commit is unknown."""
     commit = f"{revision}^{{commit}}"
-    # A verdict, once written, never changes: one already kept needs no lock,
-    # and so does not wait for a tick testing another commit.
+    path = directory / "state.json"
+    # A verdict, once written, never changes: one already kept needs no lock
+    # when there is no test failure recovery to queue, and so does not wait for
+    # a tick testing another commit.
     known = subprocess.run(["git", "-C", str(repository), "rev-parse", "--quiet", "--verify", commit],
                            text=True, stdout=subprocess.PIPE)
     known_sha = known.stdout.strip() if known.returncode == 0 else None
     if known_sha is not None:
         verdict = read_verdict(directory, known_sha)
-        if verdict is not None:
+        if verdict is not None and not verdict_may_clear_failure(path, directory, known_sha, verdict):
             return verdict
     worktrees = repository / ".worktrees"
     worktrees.mkdir(exist_ok=True)
@@ -1080,7 +1175,7 @@ def require_tests(repository, directory, revision):
                 # return while that work still holds the checkout and state locks.
                 if known_sha is not None and revision == known_sha:
                     verdict = read_verdict(directory, known_sha)
-                    if verdict is not None:
+                    if verdict is not None and not verdict_may_clear_failure(path, directory, known_sha, verdict):
                         return verdict
                 time.sleep(1)
         if subprocess.run(["git", "-C", str(repository), "rev-parse", "--quiet", "--verify", commit],
@@ -1088,15 +1183,15 @@ def require_tests(repository, directory, revision):
             git(repository, "fetch", "--no-tags", "origin", "main")
         sha = git(repository, "rev-parse", "--verify", commit)
         verdict = read_verdict(directory, sha)
+        state = json.loads(path.read_text()) if path.exists() else {}
         if verdict is None:
-            path = directory / "state.json"
-            state = json.loads(path.read_text()) if path.exists() else {}
             verdict = test_commit(repository, directory, state, sha)
             # Back where the watcher left its checkout, which it builds from.
             checked = state.get("checked")
             if checked:
                 checkout_commit(repository, checked)
             prune_evidence(directory, state)
+        maybe_clear_test_failure(repository, directory, state, sha, verdict)
         return verdict
 
 
