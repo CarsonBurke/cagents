@@ -145,14 +145,42 @@ const SECRET: &str = "s3cret-sign-in-value";
 fn cookie(name: &str, value: &str, same_site: SameSite, expires: Option<i64>) -> Cookie {
     Cookie {
         host: "127.0.0.1".into(),
+        value: Zeroizing::new(value.into()),
+        ..many(0, name, same_site, expires)
+    }
+}
+
+/// Cookie `name` of the site `sites{site}.test`.
+fn many(site: usize, name: &str, same_site: SameSite, expires: Option<i64>) -> Cookie {
+    Cookie {
+        host: format!("sites{site}.test"),
         domain: false,
         path: "/".into(),
         name: name.into(),
-        value: Zeroizing::new(value.into()),
+        value: Zeroizing::new(name.into()),
         secure: false,
         http_only: true,
         same_site,
         expires,
+    }
+}
+
+impl Host {
+    fn import(&self, job: u64, cookies: &[Cookie]) {
+        let fd = cookies::attachment(cookies).unwrap();
+        self.channel
+            .send(&Request::ImportCookies { job }, &[fd.as_fd()])
+            .unwrap();
+    }
+
+    fn imported(&self, job: u64) -> ImportOutcome {
+        match self.next(Duration::from_secs(60)) {
+            Event::CookiesImported {
+                job: answered,
+                outcome,
+            } if answered == job => outcome,
+            other => panic!("expected import {job}'s answer, got {other:?}"),
+        }
     }
 }
 
@@ -165,6 +193,11 @@ fn serve(listener: TcpListener) -> mpsc::Receiver<String> {
             let mut cookie = String::new();
             let mut reader = BufReader::new(stream.try_clone().unwrap());
             let mut line = String::new();
+            // Chromium may open a connection it never sends on.
+            if !reader.read_line(&mut line).is_ok_and(|read| read > 2) {
+                continue;
+            }
+            line.clear();
             while reader.read_line(&mut line).is_ok_and(|read| read > 2) {
                 if let Some((name, value)) = line.trim_end().split_once(':')
                     && name.eq_ignore_ascii_case("cookie")
@@ -208,23 +241,69 @@ fn a_lax_or_strict_login_survives_a_restart_and_the_offer_is_made_once() {
         // A `__Host-` cookie must be Secure; Chromium refuses it.
         cookie("__Host-refused", "x", SameSite::Lax, Some(in_a_year)),
     ];
-    let fd = cookies::attachment(&imported).unwrap();
-    host.channel
-        .send(&Request::ImportCookies { job: 1 }, &[fd.as_fd()])
-        .unwrap();
-    drop(fd);
-    match host.next(Duration::from_secs(30)) {
-        Event::CookiesImported { job: 1, outcome } => assert_eq!(
-            outcome,
-            ImportOutcome::Imported {
-                accepted: 3,
-                skipped: 1,
-                sites: 1,
-                cancelled: false,
-            }
-        ),
-        other => panic!("expected the import's answer, got {other:?}"),
+    host.import(1, &imported);
+    assert_eq!(
+        host.imported(1),
+        ImportOutcome::Imported {
+            accepted: 3,
+            skipped: 1,
+            sites: 1,
+            cancelled: false,
+        }
+    );
+
+    // More than a chunk, over sites the page below never sends to.
+    let spread = |sites: usize, count: usize, prefix: &str| {
+        (0..count)
+            .map(|n| {
+                many(
+                    n % sites,
+                    &format!("{prefix}{n}"),
+                    SameSite::Lax,
+                    Some(in_a_year),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    host.import(2, &spread(6, 600, "chunked"));
+    assert_eq!(
+        host.imported(2),
+        ImportOutcome::Imported {
+            accepted: 600,
+            skipped: 0,
+            sites: 6,
+            cancelled: false,
+        }
+    );
+    // Cancelled straight away: answered with what was set by then, unless
+    // it had all been set.
+    host.import(3, &spread(20, 2000, "cancelled"));
+    host.send(&Request::CancelImport { job: 3 });
+    match host.imported(3) {
+        ImportOutcome::Imported {
+            accepted,
+            skipped: 0,
+            cancelled: true,
+            ..
+        } => assert!(accepted < 2000, "{accepted} imported"),
+        ImportOutcome::Imported {
+            accepted: 2000,
+            cancelled: false,
+            ..
+        } => {}
+        other => panic!("unexpected answer to a cancelled import: {other:?}"),
     }
+    // The cancelled import's late answers don't count toward the next.
+    host.import(4, &spread(2, 10, "after"));
+    assert_eq!(
+        host.imported(4),
+        ImportOutcome::Imported {
+            accepted: 10,
+            skipped: 0,
+            sites: 2,
+            cancelled: false,
+        }
+    );
     host.send(&Request::ImportOffered);
     let first = host.stop();
 

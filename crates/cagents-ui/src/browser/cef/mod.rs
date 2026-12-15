@@ -29,7 +29,7 @@ use std::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use cagents_browser::{
@@ -48,7 +48,7 @@ use super::{
     ImportOffer, ImportReport, ImportRequest, InputMethodState, PhysicalViewport, SurfacePlacement,
     UnrenderableDocument,
     engine::Registration,
-    fallback::WaylandSubsurfaceFactory,
+    fallback::{SharedWayland, WaylandSubsurfaceFactory},
     handle::{CoalescedCommands, Command, CommandMailbox, EventBus, Waker},
     lifecycle::LifecycleMachine,
 };
@@ -67,13 +67,46 @@ const HOST_GONE: &str = "The browser host stopped unexpectedly";
 /// How often a running import's cancel flag is checked.
 const CANCEL_POLL: Duration = Duration::from_millis(100);
 
+/// How long a cancelled import waits for the host to say what it set.
+const CANCEL_DEADLINE: Duration = Duration::from_secs(5);
+
+/// What a cancelled import reports when the host doesn't answer in time.
+const CANCEL_UNCONFIRMED: &str = "Import stopped. The browser didn't say how many cookies it had imported; those already imported remain.";
+
 /// An import the host is setting, and who waits for its answer.
 struct Import {
     job: u64,
     cancel: Arc<AtomicBool>,
-    /// The host was asked to stop it.
-    cancelling: bool,
+    /// When the host was asked to stop it.
+    cancelled: Option<Instant>,
     result: Sender<Result<ImportReport, String>>,
+}
+
+impl Import {
+    /// Asks the host to stop the import once the person cancels it, and
+    /// gives up on the host's answer once that takes too long. Returns the
+    /// request to send, and whether the import is over.
+    fn watch(&mut self, now: Instant) -> (Option<Request>, bool) {
+        match self.cancelled {
+            None if self.cancel.load(Ordering::Relaxed) => {
+                self.cancelled = Some(now);
+                (Some(Request::CancelImport { job: self.job }), false)
+            }
+            Some(asked) if now.duration_since(asked) >= CANCEL_DEADLINE => {
+                let _ = self.result.send(Err(CANCEL_UNCONFIRMED.into()));
+                (None, true)
+            }
+            _ => (None, false),
+        }
+    }
+
+    /// How long the client may sleep before [`Import::watch`] has work.
+    fn wake_within(&self, now: Instant) -> Duration {
+        match self.cancelled {
+            None => CANCEL_POLL,
+            Some(asked) => (asked + CANCEL_DEADLINE).saturating_duration_since(now),
+        }
+    }
 }
 
 struct ClientThread {
@@ -414,37 +447,9 @@ impl Client {
     }
 
     fn try_open(&mut self, index: usize) -> Result<(), String> {
-        let card = &self.cards[index];
-        let shared = card
-            .factory
-            .as_ref()
-            .ok_or("no window to show the browser in")?
-            .shared()
-            .map_err(|error| error.to_string())?;
-        if self.presenter.is_none() {
-            self.presenter = Some(surface::Presenter::new(&shared)?);
-        }
+        let shared = self.start_host(index)?;
         let presenter = self.presenter.as_ref().ok_or("no presenter")?;
-        if self.host.is_none() {
-            // A window that shows another device's daemon can't hand it a
-            // socket, so its agents drive no pane of this one.
-            let devtools = !crate::device::is_remote();
-            let (host, pipe) = host::Host::spawn(presenter.display(), devtools)?;
-            self.host = Some(host);
-            self.reported = Arc::default();
-            let (reported, wake) = (self.reported.clone(), self.wake.clone());
-            self.relay = pipe.and_then(|pipe| {
-                devtools::Relay::start(
-                    pipe,
-                    Box::new(move |browsers| {
-                        *reported
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(browsers);
-                        wake.wake();
-                    }),
-                )
-            });
-        }
+        let card = &self.cards[index];
         let surface = presenter.surface(
             shared,
             card.placement,
@@ -490,6 +495,42 @@ impl Client {
         });
         card.lifecycle_changed();
         Ok(())
+    }
+
+    /// Starts the host and the presenter, in card `index`'s window, unless
+    /// they run, and returns that window's connection.
+    fn start_host(&mut self, index: usize) -> Result<SharedWayland, String> {
+        let shared = self.cards[index]
+            .factory
+            .as_ref()
+            .ok_or("no window to show the browser in")?
+            .shared()
+            .map_err(|error| error.to_string())?;
+        if self.presenter.is_none() {
+            self.presenter = Some(surface::Presenter::new(&shared)?);
+        }
+        let presenter = self.presenter.as_ref().ok_or("no presenter")?;
+        if self.host.is_none() {
+            // A window that shows another device's daemon can't hand it a
+            // socket, so its agents drive no pane of this one.
+            let devtools = !crate::device::is_remote();
+            let (host, pipe) = host::Host::spawn(presenter.display(), devtools)?;
+            self.host = Some(host);
+            self.reported = Arc::default();
+            let (reported, wake) = (self.reported.clone(), self.wake.clone());
+            self.relay = pipe.and_then(|pipe| {
+                devtools::Relay::start(
+                    pipe,
+                    Box::new(move |browsers| {
+                        *reported
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(browsers);
+                        wake.wake();
+                    }),
+                )
+            });
+        }
+        Ok(shared)
     }
 
     /// Closes card `index`'s browser. The host's confirmation is not awaited.
@@ -588,7 +629,7 @@ impl Client {
             Command::Stop => self.send(index, |pane| Request::Stop { pane }),
             Command::Hibernate => self.hibernate(index),
             Command::Restore => self.restore(index),
-            Command::Import(request) => self.import(request),
+            Command::Import(request) => self.import(index, request),
             Command::ImportOffered => {
                 if let Some(host) = &mut self.host {
                     host.send(Request::ImportOffered);
@@ -802,7 +843,7 @@ impl Client {
 
     /// Hands `request`'s cookies to the host, for the person's profile
     /// whichever card it came from: agents' profiles never get them.
-    fn import(&mut self, request: ImportRequest) {
+    fn import(&mut self, index: usize, request: ImportRequest) {
         let ImportRequest {
             cookies,
             cancel,
@@ -814,8 +855,17 @@ impl Client {
             ));
             return;
         }
+        // Every tab may be hibernated: the import starts the host itself.
+        if let Err(error) = self.start_host(index) {
+            let _ = result.send(Err(format!(
+                "The in-app browser couldn't start, so nothing was imported: {error}"
+            )));
+            return;
+        }
         let Some(host) = &mut self.host else {
-            let _ = result.send(Err("Open an in-app browser tab, then retry.".into()));
+            let _ = result.send(Err(
+                "The in-app browser couldn't start, so nothing was imported.".into(),
+            ));
             return;
         };
         // The values are zeroed as they leave: the wire cookies when
@@ -841,19 +891,24 @@ impl Client {
         self.import = Some(Import {
             job,
             cancel,
-            cancelling: false,
+            cancelled: None,
             result,
         });
     }
 
-    /// Asks the host to stop the running import once the person cancels it.
+    /// Asks the host to stop the running import once the person cancels
+    /// it, and ends it if the host doesn't answer: the dialog always closes.
     fn watch_import(&mut self) {
-        if let (Some(import), Some(host)) = (&mut self.import, &mut self.host)
-            && !import.cancelling
-            && import.cancel.load(Ordering::Relaxed)
-        {
-            import.cancelling = true;
-            host.send(Request::CancelImport { job: import.job });
+        let Some(import) = &mut self.import else {
+            return;
+        };
+        let (request, over) = import.watch(Instant::now());
+        if let (Some(request), Some(host)) = (request, &mut self.host) {
+            host.send(request);
+        }
+        if over {
+            // A late answer names a job no longer waited for.
+            self.import = None;
         }
     }
 
@@ -1464,10 +1519,15 @@ impl Client {
         });
         // SAFETY: polling descriptors this thread holds open throughout.
         // A running import is checked for cancelling now and then.
-        let timeout = match &self.import {
-            Some(import) if !import.cancelling => CANCEL_POLL.as_millis() as libc::c_int,
-            _ => -1,
-        };
+        let timeout = self.import.as_ref().map_or(-1, |import| {
+            // Rounded up, so it never wakes just short of the deadline.
+            import
+                .wake_within(Instant::now())
+                .as_micros()
+                .div_ceil(1000)
+                .try_into()
+                .unwrap_or(libc::c_int::MAX)
+        });
         let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) };
         if let (Some(read), Some(slot)) = (read, compositor) {
             // Reading promptly matters: the UI thread's own read of the
@@ -1731,5 +1791,81 @@ mod tests {
             cagents_browser::transport::attached_text(&fds[0], wire::MAX_CLIPBOARD_TEXT).unwrap(),
             long
         );
+    }
+
+    fn pending_import() -> (Import, Receiver<Result<ImportReport, String>>) {
+        let (result, answer) = crossbeam_channel::bounded(1);
+        let import = Import {
+            job: 7,
+            cancel: Arc::default(),
+            cancelled: None,
+            result,
+        };
+        (import, answer)
+    }
+
+    #[test]
+    fn a_cancelled_import_ends_even_when_the_host_never_answers() {
+        let (mut import, answer) = pending_import();
+        let start = Instant::now();
+        assert!(matches!(import.watch(start), (None, false)));
+        assert_eq!(import.wake_within(start), CANCEL_POLL);
+        import.cancel.store(true, Ordering::Relaxed);
+        assert!(matches!(
+            import.watch(start),
+            (Some(Request::CancelImport { job: 7 }), false)
+        ));
+        // Asked once, then waited for.
+        let later = start + CANCEL_DEADLINE / 2;
+        assert!(matches!(import.watch(later), (None, false)));
+        assert_eq!(import.wake_within(later), CANCEL_DEADLINE / 2);
+        assert!(answer.try_recv().is_err());
+        assert!(matches!(
+            import.watch(start + CANCEL_DEADLINE),
+            (None, true)
+        ));
+        assert_eq!(answer.try_recv().unwrap().unwrap_err(), CANCEL_UNCONFIRMED);
+    }
+
+    #[test]
+    fn an_import_fails_when_the_host_goes_and_a_late_answer_is_ignored() {
+        let mut client = Client {
+            registrations: None,
+            wake: Arc::new(Wake::new().unwrap()),
+            cards: Vec::new(),
+            host: None,
+            relay: None,
+            reported: Arc::default(),
+            connected: HashSet::new(),
+            presenter: None,
+            panes: 0,
+            import: None,
+            imports: 7,
+            offer: None,
+        };
+        let (import, answer) = pending_import();
+        client.import = Some(import);
+        client.host_gone(HOST_GONE.to_owned());
+        assert!(client.import.is_none());
+        let error = answer.try_recv().unwrap().unwrap_err();
+        assert!(error.contains("stopped during the import"), "{error}");
+
+        // The answer to an import no longer waited for changes nothing.
+        let (import, answer) = pending_import();
+        client.import = Some(Import { job: 8, ..import });
+        client.host_event(
+            Event::CookiesImported {
+                job: 7,
+                outcome: ImportOutcome::Imported {
+                    accepted: 1,
+                    skipped: 0,
+                    sites: 1,
+                    cancelled: false,
+                },
+            },
+            Vec::new(),
+        );
+        assert!(answer.try_recv().is_err());
+        assert!(client.import.is_some());
     }
 }

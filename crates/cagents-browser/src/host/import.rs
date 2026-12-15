@@ -6,8 +6,11 @@
 //! its own (see `profiles`), so no agent sees them. They persist with the
 //! profile like any cookie Chromium stores. The import runs in bounded
 //! chunks on the message loop, each waiting for Chromium to answer its
-//! cookies before the next, so panes stay responsive and a cancellation
-//! stops after the chunk under way.
+//! cookies before the next, so panes stay responsive. A cancellation is
+//! answered at once, with what Chromium has confirmed so far: an answer
+//! that never comes, as when its network service crashes, can't hold the
+//! import up. Answers that come later are for a job no longer running, and
+//! are ignored.
 //!
 //! Values leave this process's buffers zeroed (see
 //! [`cagents_browser::cookies`]). The copies CEF's strings make are
@@ -163,91 +166,88 @@ pub fn start(job: u64) {
         sites: BTreeSet::new(),
         cancelled: false,
     }));
-    step();
+    step(job);
 }
 
-/// Stops import `job` once the cookies already set are answered.
+/// Stops import `job` and answers at once with the cookies Chromium has
+/// confirmed so far; it may still set those it was handed.
 pub fn cancel(job: u64) {
-    let idle = IMPORT.with_borrow_mut(|import| {
+    let running = IMPORT.with_borrow_mut(|import| {
         let import = import.as_mut().filter(|import| import.job == job)?;
         import.cancelled = true;
         import.waiting.clear();
-        Some(import.pending == 0)
+        Some(())
     });
-    if idle == Some(true) {
+    if running.is_some() {
         finish();
     }
 }
 
-/// Sets the next chunk of cookies.
-fn step() {
-    let Some((manager, chunk)) = IMPORT.with_borrow_mut(|import| {
-        let import = import.as_mut()?;
+/// Import `job`, the one running, if it is.
+fn running<T>(job: u64, f: impl FnOnce(&mut Import) -> T) -> Option<T> {
+    IMPORT.with_borrow_mut(|import| import.as_mut().filter(|import| import.job == job).map(f))
+}
+
+/// Sets import `job`'s next chunk of cookies.
+fn step(job: u64) {
+    let Some((manager, chunk)) = running(job, |import| {
         let take = import.waiting.len().min(CHUNK);
-        Some((
+        (
             import.manager.clone(),
             import.waiting.drain(..take).collect::<Vec<_>>(),
-        ))
+        )
     }) else {
         return;
     };
     let mut refused = 0;
     for imported in chunk {
         let (url, cookie) = cef_cookie(&imported);
-        let mut callback = SetCookieDone::new(imported.host.clone());
-        if manager.set_cookie(Some(&url), Some(&cookie), Some(&mut callback)) == 1 {
-            IMPORT.with_borrow_mut(|import| {
-                if let Some(import) = import {
-                    import.pending += 1;
-                }
-            });
-        } else {
+        let mut callback = SetCookieDone::new(job, imported.host.clone());
+        // Counted before it is set: its answer may come at once.
+        running(job, |import| import.pending += 1);
+        if manager.set_cookie(Some(&url), Some(&cookie), Some(&mut callback)) != 1 {
+            running(job, |import| import.pending -= 1);
             refused += 1;
         }
     }
-    IMPORT.with_borrow_mut(|import| {
-        if let Some(import) = import {
-            import.skipped += refused;
-        }
-    });
-    advance();
+    running(job, |import| import.skipped += refused);
+    advance(job);
 }
 
-/// One cookie's answer.
-fn completed(host: String, success: bool) {
-    IMPORT.with_borrow_mut(|import| {
-        if let Some(import) = import {
-            import.pending = import.pending.saturating_sub(1);
-            if success {
-                import.accepted += 1;
-                import.sites.insert(host);
-            } else {
-                import.skipped += 1;
-            }
+/// One of import `job`'s cookies was answered.
+fn completed(job: u64, host: String, success: bool) {
+    let answered = running(job, |import| {
+        import.pending = import.pending.saturating_sub(1);
+        if success {
+            import.accepted += 1;
+            import.sites.insert(host);
+        } else {
+            import.skipped += 1;
         }
     });
-    advance();
+    if answered.is_some() {
+        advance(job);
+    }
 }
 
-/// Once a chunk is answered, sets the next on a later turn of the loop, or
-/// finishes.
-fn advance() {
-    let next = IMPORT.with_borrow(|import| {
-        let import = import.as_ref()?;
+/// Once import `job`'s chunk is answered, sets the next on a later turn of
+/// the loop, or finishes.
+fn advance(job: u64) {
+    match running(job, |import| {
         (import.pending == 0).then_some(!import.waiting.is_empty())
-    });
-    match next {
-        Some(true) => {
-            let mut task = StepTask::new(());
+    }) {
+        Some(Some(true)) => {
+            let mut task = StepTask::new(job);
             post_task(ThreadId::UI, Some(&mut task));
         }
-        Some(false) => finish(),
-        None => {}
+        Some(Some(false)) => finish(),
+        _ => {}
     }
 }
 
 /// Writes the cookies set to disk, then answers: once the person hears the
-/// import is done, a crash before Chromium's own flush keeps it.
+/// import is done, a crash before Chromium's own flush keeps it. A cancelled
+/// import is answered without waiting.
 fn finish() {
     let Some(import) = IMPORT.take() else { return };
     let outcome = ImportOutcome::Imported {
@@ -256,6 +256,11 @@ fn finish() {
         sites: u32::try_from(import.sites.len()).unwrap_or(u32::MAX),
         cancelled: import.cancelled,
     };
+    if import.cancelled {
+        // The person is waiting to stop it: answered now, written anyway.
+        import.manager.flush_store(None);
+        return answer(import.job, outcome);
+    }
     let mut flushed = Flushed::new(import.job, outcome.clone());
     if import.manager.flush_store(Some(&mut flushed)) != 1 {
         // Not queued, so its callback never runs.
@@ -311,12 +316,13 @@ fn cef_cookie(imported: &Imported) -> (CefString, Cookie) {
 
 wrap_set_cookie_callback! {
     struct SetCookieDone {
+        job: u64,
         host: String,
     }
 
     impl SetCookieCallback {
         fn on_complete(&self, success: ::std::os::raw::c_int) {
-            completed(self.host.clone(), success == 1);
+            completed(self.job, self.host.clone(), success == 1);
         }
     }
 }
@@ -336,13 +342,12 @@ wrap_completion_callback! {
 
 wrap_task! {
     struct StepTask {
-        unit: (),
+        job: u64,
     }
 
     impl Task {
         fn execute(&self) {
-            let () = self.unit;
-            step();
+            step(self.job);
         }
     }
 }
