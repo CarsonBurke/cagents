@@ -96,9 +96,11 @@ Usage: scripts/release COMMAND [VERSION] [OPTIONS]
                    Add the signed bundle to a file feed, for rehearsing the
                    update before publishing (docs/releasing.md#rehearsing).
   cut --actions [--wait] [--commit SHA]
-                   Choose the commit as cut does, or select SHA on main
-                   with passing fw16 tests. Tag it here so GitHub Actions
-                   can qualify the bundle and sign after the tag is pushed.
+                   Choose the newest main commit with passing fw16 tests and
+                   qualified Actions bundles (falling back to fw16's newest
+                   prebuilt bundle), or select SHA on main with passing fw16
+                   tests. Tag it here so GitHub Actions can reuse or qualify
+                   the bundle and sign after the tag is pushed.
   publish VERSION --actions [--yes] [--build-host HOST]
                    Record the tagged commit's passing test verdict from HOST,
                    then push the tag to start the release workflow. It leaves
@@ -571,9 +573,10 @@ on_host() {
 # Prints, as JSON, the build host's prebuilt bundles with each one's test
 # verdict, the build running and the commit main's sentinel compiled last.
 prebuilt() {
-    on_host "$1" <<'HOST'
+    on_host "$@" <<'HOST'
 set -euo pipefail
 cd ~/"$1"
+shift
 scripts/prebuild-release --repository "$PWD" status --json | /usr/bin/python3 -I -c '
 import json, pathlib, sys
 status = json.load(sys.stdin)
@@ -582,7 +585,7 @@ def verdict(sha):
     try:
         result = json.loads((verdicts / f"{sha}.json").read_text())
         if isinstance(result, dict) and result.get("sha") == sha:
-            return result.get("passed")
+            return False if result.get("outside_code") else result.get("passed")
     except (OSError, ValueError):
         return None
 # An unreadable bundle.json reads as null; such a bundle is no candidate.
@@ -590,8 +593,10 @@ status["bundles"] = [bundle for bundle in status["bundles"] if bundle]
 for bundle in status["bundles"]:
     bundle["passed"] = verdict(bundle["sha"])
 status["tip_passed"] = verdict(sys.argv[1])
+if len(sys.argv) > 2:
+    status["verdicts"] = {sha: verdict(sha) for sha in sys.argv[2:]}
 print(json.dumps(status))
-' "$2"
+' "$@"
 HOST
 }
 
@@ -731,6 +736,39 @@ newest_bundle() {
     [[ -n $best ]] && printf '%s %s\n' "$best" "$fewest"
 }
 
+# Pick the newest main commit that has both a passing fw16 verdict and a
+# qualified GitHub Actions bundle (preferring commits where both Linux and
+# Apple Silicon are ready) for an unreleased version.
+newest_qualified_actions() {
+    local qualified_rows=$1 status=$2 released=$3
+    local sha has_macos version behind
+    local best_both='' fewest_both='' best_linux='' fewest_linux=''
+    while IFS=$'\t' read -r sha has_macos; do
+        [[ $sha =~ ^[0-9a-f]{40}$ ]] || continue
+        repository_git merge-base --is-ancestor "$sha" "$MAIN" 2>/dev/null || continue
+        jq -e --arg sha "$sha" '.verdicts[$sha] == true' <<< "$status" >/dev/null || continue
+        version=$(version_at "$sha" 2>/dev/null) || continue
+        jq -e --arg v "$version" 'index($v) == null' <<< "$released" >/dev/null || continue
+        behind=$(repository_git rev-list --count --first-parent "$sha..$MAIN")
+        if [[ $has_macos == true ]]; then
+            if [[ -z $fewest_both ]] || ((behind < fewest_both)); then
+                best_both=$sha
+                fewest_both=$behind
+            fi
+        elif [[ -z $fewest_linux ]] || ((behind < fewest_linux)); then
+            best_linux=$sha
+            fewest_linux=$behind
+        fi
+    done <<< "$qualified_rows"
+    if [[ -n $best_both ]]; then
+        printf '%s %s true\n' "$best_both" "$fewest_both"
+    elif [[ -n $best_linux ]]; then
+        printf '%s %s false\n' "$best_linux" "$fewest_linux"
+    else
+        return 1
+    fi
+}
+
 # A pinned bundle is kept from eviction while it is chosen and copied.
 CUT_SHA=
 pin_bundle() {
@@ -779,7 +817,8 @@ require_update_sources() {
 # Named apart from the cut command, which it would otherwise shadow.
 cut_release() {
     local status released selected sha behind tip answer bundle protocol key building remote_refs tags revision ref resolved_ref
-    local prebuild_status=0 tip_version
+    local prebuild_status=0 tip_version qualified_rows='' qualified_has_macos='' qualified_selected=false
+    local -a qualified_shas=()
     trap cut_cleanup EXIT
     trap 'exit 129' HUP
     trap 'exit 130' INT
@@ -791,8 +830,17 @@ cut_release() {
     fetch_cut_objects <<< "$MAIN" || fail 'cannot fetch main from origin'
     tags=$(awk '$2 ~ /^refs\/tags\/v/ {print}' <<< "$remote_refs")
     tip=$MAIN
+    if [[ $ACTIONS == true && -z $COMMIT && $WAIT == false ]]; then
+        qualified_rows=$(CAGENTS_RELEASE_GITHUB_REPOSITORY=$GITHUB_REPOSITORY \
+            "$ROOT_DIR/scripts/release-actions" qualified-commits 2>/dev/null || :)
+        while IFS=$'\t' read -r sha _; do
+            [[ $sha =~ ^[0-9a-f]{40}$ ]] || continue
+            qualified_shas+=("$sha")
+        done <<< "$qualified_rows"
+        sha=
+    fi
     if [[ $ACTIONS == false || -z $COMMIT ]]; then
-        status=$(prebuilt "$tip") || fail "cannot read the prebuilt bundles on $BUILD_HOST"
+        status=$(prebuilt "$tip" "${qualified_shas[@]}") || fail "cannot read the prebuilt bundles on $BUILD_HOST"
     fi
     released=$(sed -n 's#.*refs/tags/v##p' <<< "$tags" | jq -R . | jq -sc .)
     if [[ -n $COMMIT ]]; then
@@ -815,6 +863,9 @@ cut_release() {
                 || fail "$sha has no prebuilt bundle with passing tests on $BUILD_HOST"
             pin_bundle "$sha"
         fi
+    elif [[ $ACTIONS == true && $WAIT == false ]] && selected=$(newest_qualified_actions "$qualified_rows" "$status" "$released"); then
+        read -r sha behind qualified_has_macos <<< "$selected"
+        qualified_selected=true
     elif selected=$(newest_bundle "$status" "$released"); then
         read -r sha behind <<< "$selected"
         pin_bundle "$sha"
@@ -836,6 +887,7 @@ cut_release() {
         fi
     fi
     if [[ $WAIT == true || -z $sha ]]; then
+        qualified_selected=false
         if [[ $WAIT == false ]]; then
             [[ -t 0 ]] || fail "$BUILD_HOST has no bundle of main with passing tests; run with --wait"
             read -r -p "$BUILD_HOST has no bundle of main with passing tests. Wait for a prebuild of the tip? [y/N] " answer
@@ -859,6 +911,13 @@ cut_release() {
         ((prebuild_status == 0)) || fail "no bundle of $tip"
         sha=$tip
         [[ -n $CUT_LINUX_ARCHIVE ]] || pin_bundle "$sha"
+    fi
+    if [[ $qualified_selected == true ]]; then
+        if [[ $qualified_has_macos == true ]]; then
+            printf 'Selected GitHub Actions qualified commit %s (Linux and Apple Silicon bundles ready).\n' "${sha:0:12}"
+        else
+            printf 'Selected GitHub Actions qualified commit %s (Linux bundle ready).\n' "${sha:0:12}"
+        fi
     fi
     VERSION=$(version_at "$sha")
     TAG=v$VERSION

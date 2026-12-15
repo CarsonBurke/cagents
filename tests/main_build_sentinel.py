@@ -184,6 +184,9 @@ if sys.argv[1:3] == ['issue', 'list']:
     print('[]')
 if sys.argv[1:3] == ['issue', 'create']:
     print('https://github.com/fixture/repository/issues/42')
+if sys.argv[1:3] == ['workflow', 'run'] and os.environ.get('SENTINEL_QUALIFY_FAIL'):
+    print('HTTP 502: Bad Gateway', file=sys.stderr)
+    sys.exit(1)
 ''')
         gh.chmod(0o755)
         # Records each start of the prebuild service with how many lanes were
@@ -2005,6 +2008,120 @@ for name in BINS:
         self.assertIsNotNone(rename_verdict)
         self.assertNotIn("inherited_from", rename_verdict)
         self.assertGreater(len(self.recorded_tests()), tests_before_rename)
+
+    def test_passing_main_tip_dispatches_release_qualification_once_and_respects_guardrails(self):
+        workflow_path = self.origin / ".github/workflows/release.yml"
+        workflow_path.parent.mkdir(parents=True, exist_ok=True)
+        workflow_path.write_text("name: Release\n")
+        passing = self.commit("feat: add release workflow")
+        self.tick()
+        dispatches = [call for call in self.recorded() if call[:2] == ["workflow", "run"]]
+        self.assertEqual(dispatches, [[
+            "workflow", "run", "release.yml", "-R", "fixture/repository",
+            "--ref", "main", "-f", "verify_macos=true",
+        ]])
+        state = json.loads((self.state / "state.json").read_text())
+        self.assertEqual(state["qualified_dispatched"], passing)
+        self.assertEqual(state["qualified_dispatched_at"], self.now)
+
+        # Re-ticking the same commit does not dispatch again.
+        self.now += sentinel.MAIN_FETCH_INTERVAL
+        self.tick()
+        self.assertEqual(len([call for call in self.recorded() if call[:2] == ["workflow", "run"]]), 1)
+
+        # A docs-only commit inherits the passing verdict immediately, but does
+        # not cancel an in-progress qualification within QUALIFY_INHERITED_COOLDOWN.
+        docs = self.origin / "docs"
+        docs.mkdir(exist_ok=True)
+        (docs / "note.md").write_text("hello\n")
+        docs_sha = self.commit("docs: note")
+        self.now += sentinel.MAIN_FETCH_INTERVAL
+        self.tick()
+        state = json.loads((self.state / "state.json").read_text())
+        self.assertEqual(state["tests_last_good"], docs_sha)
+        self.assertEqual(state["qualified_dispatched"], passing)
+        self.assertEqual(len([call for call in self.recorded() if call[:2] == ["workflow", "run"]]), 1)
+
+        # Once QUALIFY_INHERITED_COOLDOWN elapses, the docs tip dispatches.
+        self.now += sentinel.QUALIFY_INHERITED_COOLDOWN
+        self.tick()
+        state = json.loads((self.state / "state.json").read_text())
+        self.assertEqual(state["qualified_dispatched"], docs_sha)
+        self.assertEqual(len([call for call in self.recorded() if call[:2] == ["workflow", "run"]]), 2)
+
+        # A transient gh failure is fail-open and retries after QUALIFY_RETRY_COOLDOWN.
+        self.now += sentinel.TEST_PASS_COOLDOWN + sentinel.MAIN_FETCH_INTERVAL
+        (self.origin / "src.rs").write_text("fn ok() {}\n")
+        next_sha = self.commit("feat: next rust change")
+        with patch.dict(os.environ, SENTINEL_QUALIFY_FAIL="1"):
+            self.tick()
+        state = json.loads((self.state / "state.json").read_text())
+        self.assertEqual(state["tests_last_good"], next_sha)
+        self.assertEqual(state["qualified_dispatched"], docs_sha)
+        self.assertEqual(state["qualify_retry_after"], self.now + sentinel.QUALIFY_RETRY_COOLDOWN)
+        self.assertEqual(len([call for call in self.recorded() if call[:2] == ["workflow", "run"]]), 3)
+
+        # Before retry cooldown, does not retry.
+        self.now += sentinel.MAIN_FETCH_INTERVAL
+        self.tick()
+        self.assertEqual(len([call for call in self.recorded() if call[:2] == ["workflow", "run"]]), 3)
+
+        # After retry cooldown, succeeds and clears retry_after.
+        self.now += sentinel.QUALIFY_RETRY_COOLDOWN
+        self.tick()
+        state = json.loads((self.state / "state.json").read_text())
+        self.assertEqual(state["qualified_dispatched"], next_sha)
+        self.assertNotIn("qualify_retry_after", state)
+        self.assertEqual(len([call for call in self.recorded() if call[:2] == ["workflow", "run"]]), 4)
+
+    def test_release_qualification_skips_when_remote_main_moved_or_disabled(self):
+        workflow_path = self.origin / ".github/workflows/release.yml"
+        workflow_path.parent.mkdir(parents=True, exist_ok=True)
+        workflow_path.write_text("name: Release\n")
+        passing = self.commit("feat: add release workflow")
+        with patch.dict(os.environ, CAGENTS_SENTINEL_NO_QUALIFY="1"):
+            self.tick()
+        self.assertEqual([call for call in self.recorded() if call[:2] == ["workflow", "run"]], [])
+        state = json.loads((self.state / "state.json").read_text())
+        self.assertEqual(state["tests_last_good"], passing)
+        self.assertNotIn("qualified_dispatched", state)
+
+        # Remote main moves past `passing` before qualification runs -> do not dispatch an untested tip.
+        self.commit("feat: newer untested commit on remote")
+        sentinel.dispatch_release_qualification(self.repo, self.state, state)
+        self.assertEqual([call for call in self.recorded() if call[:2] == ["workflow", "run"]], [])
+        self.assertNotIn("qualified_dispatched", state)
+
+    def test_release_qualification_handles_corrupt_verdict_and_backward_clock_fail_open(self):
+        workflow_path = self.origin / ".github/workflows/release.yml"
+        workflow_path.parent.mkdir(parents=True, exist_ok=True)
+        workflow_path.write_text("name: Release\n")
+        passing = self.commit("feat: add release workflow")
+        self.tick()
+        self.assertEqual(len([call for call in self.recorded() if call[:2] == ["workflow", "run"]]), 1)
+
+        # Corrupt verdict JSON on disk must not raise.
+        docs = self.origin / "docs"
+        docs.mkdir(exist_ok=True)
+        (docs / "clock.md").write_text("x\n")
+        docs_sha = self.commit("docs: clock test")
+        self.now += sentinel.MAIN_FETCH_INTERVAL
+        self.tick()
+        state = json.loads((self.state / "state.json").read_text())
+        self.assertEqual(state["tests_last_good"], docs_sha)
+        verdict_path = self.state / "verdicts" / f"{docs_sha}.json"
+        saved_verdict = verdict_path.read_text()
+        verdict_path.write_text("{not valid json")
+        sentinel.dispatch_release_qualification(self.repo, self.state, state)
+        self.assertEqual(len([call for call in self.recorded() if call[:2] == ["workflow", "run"]]), 1)
+
+        # Restore verdict and step wall clock backward -> does not stay suppressed forever.
+        verdict_path.write_text(saved_verdict)
+        self.now = state["qualified_dispatched_at"] - 60
+        with patch.object(sentinel.time, "time", return_value=self.now):
+            sentinel.dispatch_release_qualification(self.repo, self.state, state)
+        self.assertEqual(len([call for call in self.recorded() if call[:2] == ["workflow", "run"]]), 2)
+        self.assertEqual(state["qualified_dispatched"], docs_sha)
 
 
 class HandOverTests(unittest.TestCase):

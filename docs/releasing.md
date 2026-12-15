@@ -752,22 +752,21 @@ rehearsed. The security key stays listed in `release-keys.pub` as the
 recovery key. Local signing is required for maintenance-branch releases
 because the workflow only admits commits in main's history.
 
-1. To qualify Linux before pushing a release tag, run
-   `gh workflow run release.yml --ref main -R CarsonBurke/cagents` while
-   fw16 tests the candidate. The run builds and smoke-tests
-   the commit at dispatch and keeps its bundle for seven days. Once its
-   Linux job succeeds, take the run's commit SHA and use
-   `mise run release -- cut --actions --commit SHA` to tag that commit
-   `vVERSION` locally, even if main has moved. The cut requires the exact
-   passing fw16 verdict and asks the sentinel to test that SHA if no verdict
-   exists. From 0.2.5, the source must include the workflow that builds both
-   desktop packages. A cut without `--commit` selects the commit as above.
-   The cut copies and signs nothing.
+1. Once a `main` tip passes every check and test lane on fw16, the sentinel
+   automatically dispatches `gh workflow run release.yml --ref main -f verify_macos=true`
+   so GitHub Actions qualifies Linux and Apple Silicon ahead of time and keeps
+   the bundles for seven days. A newer `main` dispatch cancels any superseded
+   in-progress `main` qualification run (tag pushes are never cancelled). You
+   can also dispatch it by hand while fw16 tests a candidate.
 
-   Add `-f verify_macos=true` to the workflow command to also build the
-   Apple Silicon archive, mount and verify its disk image, and keep the
-   qualified Apple Silicon bundle for seven days so the tag's run can reuse it
-   instead of rebuilding from source.
+   `mise run release -- cut --actions` picks the newest `main` commit with both
+   a passing fw16 verdict and qualified Actions bundles (preferring commits
+   where both Linux and Apple Silicon are ready), falling back to fw16's newest
+   prebuilt bundle when none is qualified on Actions yet. Pass `--commit SHA`
+   to tag a specific `main` commit `vVERSION` locally, even if main has moved:
+   the cut requires the exact passing fw16 verdict and asks the sentinel to test
+   that SHA if no verdict exists. From 0.2.5, the source must include the
+   workflow that builds both desktop packages. The cut copies and signs nothing.
 2. `mise run release -- publish VERSION --actions` checks the tag as the
    workflow's admission will. If eligible, it requires the tagged commit's
    passing test verdict on fw16 and records it as the `cagents/fw16-tests`
