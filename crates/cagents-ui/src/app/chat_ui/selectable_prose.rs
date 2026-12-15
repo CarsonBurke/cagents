@@ -1001,14 +1001,11 @@ impl Selectable {
         selection: std::ops::Range<usize>,
         clip_to_bounds: bool,
     ) {
-        let clip = if clip_to_bounds && prepared.bounds.width > layout.bounds().width + 0.5 {
-            Rectangle {
-                x: layout.bounds().x,
-                width: layout.bounds().width,
-                ..*viewport
-            }
-            .intersection(viewport)
-            .unwrap_or(*viewport)
+        let clip = if clip_to_bounds
+            && (prepared.bounds.width > layout.bounds().width + 0.5
+                || prepared.bounds.height > layout.bounds().height + 0.5)
+        {
+            layout.bounds().intersection(viewport).unwrap_or(*viewport)
         } else {
             *viewport
         };
@@ -1435,8 +1432,10 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selectable {
             state.flow_ready = flow.prepared();
             if let Some(ready) = &state.flow_ready {
                 if let Some(started) = state.flow_waiting.take() {
-                    let still_in_view = flow_layout::current_redraw_frame(self.target)
-                        .is_none_or(|frame| state.flow_seen_frame == Some(frame));
+                    let still_in_view = state.flow_seen_frame.is_none_or(|seen| {
+                        flow_layout::current_redraw_frame(self.target)
+                            .is_none_or(|frame| seen == frame)
+                    });
                     if still_in_view {
                         crate::performance::ui_trace::sample(
                             crate::performance::ui_trace::Phase::Draw,
@@ -4436,5 +4435,342 @@ mod flow_tests {
             "genuinely evicted row must not retain geometry past relayout scope"
         );
         drop(remounted_tree);
+    }
+
+    /// `Runtime::observe_page_cards_shared` (PR #8020's shared-descriptor
+    /// transcript column) invokes `flow_layout::begin_redraw`, so overscan
+    /// grace-period reset and frame tracking stay active on the main transcript
+    /// path (#7960).
+    #[test]
+    fn observe_page_cards_shared_drives_begin_redraw_and_restarts_grace_period() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        let config = tempfile::tempdir().unwrap();
+        let account = crate::account::Account::managed(
+            Provider::Claude,
+            uuid::Uuid::new_v4(),
+            config.path().into(),
+        );
+        let session = chat::fresh_session(
+            Provider::Claude,
+            TerminalId::new(),
+            config.path().into(),
+            &account,
+        )
+        .unwrap();
+        let target = Target {
+            card: CardId::new(),
+            generation: 0,
+        };
+        let runtime = Runtime::new(target, session, Connection::Draft, true, Default::default());
+
+        let renderer = crate::app::tests::headless_renderer();
+        let cache = flow_layout::Cache::default();
+        let spans: Arc<[Span<'static, markdown::Uri>]> =
+            vec![Span::new("shared column prose ".repeat(400))].into();
+        let descriptors = Rc::new(vec![
+            virtualized::Descriptor {
+                key: 0,
+                revision: 0,
+                estimate: 200.0,
+                aliases: Rc::from([]),
+                anchor: false,
+                logical: None,
+                descendants: virtualized::LogicalRanges::default(),
+                space: false,
+            },
+            virtualized::Descriptor {
+                key: 1,
+                revision: 0,
+                estimate: 400.0,
+                aliases: Rc::from([]),
+                anchor: false,
+                logical: None,
+                descendants: virtualized::LogicalRanges::default(),
+                space: true,
+            },
+        ]);
+        let window = Rc::new(Cell::new(Some(virtualized::Viewport {
+            top: 0.0,
+            height: 200.0,
+            bottom: false,
+        })));
+        let mut column = runtime.observe_page_cards_shared(
+            descriptors,
+            virtualized::DescriptorStamp::fresh(),
+            window,
+            move |index, _| match index {
+                0 => flow_text(
+                    spans.clone(),
+                    iced::Pixels(16.0),
+                    iced::Font::DEFAULT,
+                    target,
+                    None,
+                    Logical::new(80, 0),
+                    cache.entry(80, spans.clone()),
+                ),
+                _ => widget::Space::new().height(400.0).into(),
+            },
+        );
+        let mut tree = Tree::new(&column);
+        let limits = layout::Limits::new(Size::ZERO, Size::new(720.0, f32::INFINITY));
+        let node = column.as_widget_mut().layout(&mut tree, &renderer, &limits);
+        let row0_height = node.children()[0].size().height;
+        let vp_top = Rectangle::with_size(Size::new(720.0, 200.0));
+        let vp_below = Rectangle::new(Point::new(0.0, row0_height + 50.0), Size::new(720.0, 200.0));
+
+        let mut redraw = |at: iced::time::Instant, viewport: Rectangle| {
+            let mut messages = Vec::new();
+            let mut shell = Shell::new(&mut messages);
+            column.as_widget_mut().update(
+                &mut tree,
+                &Event::Window(iced::window::Event::RedrawRequested(at)),
+                Layout::new(&node),
+                mouse::Cursor::Unavailable,
+                &renderer,
+                &mut iced::advanced::clipboard::Null,
+                &mut shell,
+                &viewport,
+            );
+            (
+                tree.children[0]
+                    .state
+                    .downcast_ref::<State>()
+                    .flow_label(false),
+                shell.redraw_request(),
+            )
+        };
+
+        let t0 = iced::time::Instant::now();
+        assert_eq!(flow_layout::current_redraw_frame(target), None);
+        assert_eq!(redraw(t0, vp_top).0, None);
+        assert_eq!(flow_layout::current_redraw_frame(target), Some(1));
+        assert_eq!(flow_layout::active_redraw_frame(target), None);
+
+        // Row 0 leaves the viewport (stays mounted in overscan).
+        let _ = redraw(t0 + std::time::Duration::from_millis(100), vp_below);
+        assert_eq!(flow_layout::current_redraw_frame(target), Some(2));
+
+        // Row 0 returns after the original 250 ms deadline: must get a fresh
+        // 250 ms grace period rather than flashing "Loading…" immediately.
+        let returned = t0 + std::time::Duration::from_millis(300);
+        let (label, due) = redraw(returned, vp_top);
+        assert_eq!(flow_layout::current_redraw_frame(target), Some(3));
+        assert_eq!(label, None);
+        assert_eq!(
+            due,
+            iced::window::RedrawRequest::At(returned + FLOW_PLACEHOLDER_DELAY)
+        );
+        assert_eq!(
+            redraw(returned + FLOW_PLACEHOLDER_DELAY, vp_top).0,
+            Some("Loading…")
+        );
+    }
+
+    /// Click, drag, hover, `mouse_interaction`, and keyboard copy/select-all
+    /// behave safely while `StandIn::Flow` is active — both during resize
+    /// (preserving an existing selection for copy) and across a non-prefix
+    /// markdown rewrite (clearing stale selection/text) (#7960).
+    #[test]
+    fn pointer_and_copy_interactions_are_safe_while_flow_stand_in_is_active() {
+        struct RecordingClipboard(Option<String>);
+        impl Clipboard for RecordingClipboard {
+            fn read_text(
+                &self,
+                _kind: iced::advanced::clipboard::Kind,
+                callback: Box<dyn FnOnce(Option<String>) + Send + 'static>,
+            ) {
+                callback(self.0.clone());
+            }
+            fn write(&mut self, _kind: iced::advanced::clipboard::Kind, contents: String) {
+                self.0 = Some(contents);
+            }
+        }
+
+        fn paragraph(content: &markdown::Content) -> markdown::Text {
+            let markdown::Item::Paragraph(text) = &content.items()[0] else {
+                panic!("paragraph fixture");
+            };
+            text.clone()
+        }
+
+        let renderer = crate::app::tests::headless_renderer();
+        let theme = cosmic::Theme::light();
+        let style = design::markdown_settings(&theme, design::TEXT_TRANSCRIPT).style;
+        let target = Target {
+            card: CardId::new(),
+            generation: 0,
+        };
+        let cache = flow_layout::Cache::default();
+        let wide = layout::Limits::new(Size::ZERO, Size::new(600.0, f32::INFINITY));
+        let narrow = layout::Limits::new(Size::ZERO, Size::new(320.0, f32::INFINITY));
+        let viewport = Rectangle::with_size(Size::new(600.0, 200.0));
+
+        // 1. Ready Flow block with a markdown link and an unclosed `**bold`.
+        let mut content = markdown::Content::parse(&format!(
+            "[linked](https://example.test) {} **bold tail",
+            "word ".repeat(500)
+        ));
+        let flow1 = cache.markdown_entry(88, paragraph(&content), style);
+        let mut element = flow_source(
+            iced::Pixels(16.0),
+            iced::Font::DEFAULT,
+            target,
+            None,
+            Logical::new(88, 0),
+            flow1,
+        );
+        let mut tree = Tree::new(&element);
+        element.as_widget_mut().layout(&mut tree, &renderer, &wide);
+        assert!(cache.complete_fixture());
+        element.as_widget_mut().layout(&mut tree, &renderer, &wide);
+
+        // Select "linked word " and claim keyboard focus before resizing.
+        {
+            let state = tree.state.downcast_mut::<State>();
+            state.focused = true;
+            state.anchor = 0;
+            state.end = 12;
+            keyboard_owner::claim(state.identity);
+        }
+
+        // Resize into StandIn::Flow: existing selection stays valid and copies cleanly.
+        let narrow_node = element
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &narrow);
+        assert!(matches!(
+            tree.state.downcast_ref::<State>().stand_in,
+            Some(StandIn::Flow(_))
+        ));
+        let mut clipboard = RecordingClipboard(None);
+        let copy_event = Event::Keyboard(keyboard::Event::KeyPressed {
+            key: keyboard::Key::Character("c".into()),
+            modified_key: keyboard::Key::Character("c".into()),
+            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::KeyC),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::COMMAND,
+            text: None,
+            repeat: false,
+        });
+        let mut messages = Vec::new();
+        element.as_widget_mut().update(
+            &mut tree,
+            &copy_event,
+            Layout::new(&narrow_node),
+            mouse::Cursor::Available(Point::new(10.0, 8.0)),
+            &renderer,
+            &mut clipboard,
+            &mut Shell::new(&mut messages),
+            &viewport,
+        );
+        assert_eq!(clipboard.0.as_deref(), Some("linked word "));
+
+        // Hover, mouse_interaction, click, drag, and release during resize stand-in:
+        // no panic and no stale link activation.
+        let hover_cursor = mouse::Cursor::Available(Point::new(10.0, 8.0));
+        let interaction = element.as_widget().mouse_interaction(
+            &tree,
+            Layout::new(&narrow_node),
+            hover_cursor,
+            &viewport,
+            &renderer,
+        );
+        assert_eq!(interaction, mouse::Interaction::Text);
+        for (event, cursor) in [
+            (
+                Event::Mouse(mouse::Event::CursorMoved {
+                    position: Point::new(10.0, 8.0),
+                }),
+                hover_cursor,
+            ),
+            (
+                Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+                hover_cursor,
+            ),
+            (
+                Event::Mouse(mouse::Event::CursorMoved {
+                    position: Point::new(80.0, 12.0),
+                }),
+                mouse::Cursor::Available(Point::new(80.0, 12.0)),
+            ),
+            (
+                Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+                mouse::Cursor::Available(Point::new(80.0, 12.0)),
+            ),
+        ] {
+            element.as_widget_mut().update(
+                &mut tree,
+                &event,
+                Layout::new(&narrow_node),
+                cursor,
+                &renderer,
+                &mut clipboard,
+                &mut Shell::new(&mut messages),
+                &viewport,
+            );
+        }
+        assert!(
+            messages.is_empty(),
+            "click during StandIn::Flow must not fire stale link actions"
+        );
+
+        // 2. Non-prefix markdown rewrite (`**bold**` closes): selection clears
+        //    and copy/hover/drag remain safe while StandIn::Flow is active.
+        assert!(cache.complete_fixture());
+        element
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &narrow);
+        {
+            let state = tree.state.downcast_mut::<State>();
+            state.focused = true;
+            state.anchor = 0;
+            state.end = 12;
+            keyboard_owner::claim(state.identity);
+        }
+        content.push_str("**");
+        let flow2 = cache.markdown_entry(88, paragraph(&content), style);
+        element = flow_source(
+            iced::Pixels(16.0),
+            iced::Font::DEFAULT,
+            target,
+            None,
+            Logical::new(88, 0),
+            flow2,
+        );
+        tree.diff(element.as_widget_mut());
+        let rewrite_node = element
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &narrow);
+        let state = tree.state.downcast_ref::<State>();
+        assert!(matches!(state.stand_in, Some(StandIn::Flow(_))));
+        assert_eq!((state.anchor, state.end), (0, 0));
+        assert!(state.plain.is_empty());
+
+        clipboard.0 = None;
+        element.as_widget_mut().update(
+            &mut tree,
+            &copy_event,
+            Layout::new(&rewrite_node),
+            hover_cursor,
+            &renderer,
+            &mut clipboard,
+            &mut Shell::new(&mut messages),
+            &viewport,
+        );
+        assert_eq!(
+            clipboard.0, None,
+            "copy across non-prefix rewrite stand-in must not copy stale text"
+        );
+        assert_eq!(
+            element.as_widget().mouse_interaction(
+                &tree,
+                Layout::new(&rewrite_node),
+                hover_cursor,
+                &viewport,
+                &renderer,
+            ),
+            mouse::Interaction::Text
+        );
     }
 }

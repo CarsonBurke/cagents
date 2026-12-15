@@ -261,8 +261,8 @@ pub(super) struct Entry {
     /// the viewport in the direction of travel).
     nearby_order: u32,
     /// The column redraw frame on which this entry was last seen in the
-    /// viewport (`0` if never observed inside a column redraw).
-    seen_frame: u64,
+    /// viewport (`None` if requested outside a column redraw pass).
+    seen_frame: Option<u64>,
     deferred: Option<u64>,
     failed: bool,
     ready: Option<Arc<Prepared>>,
@@ -540,7 +540,7 @@ impl Cache {
             requested: false,
             nearby: false,
             nearby_order: u32::MAX,
-            seen_frame: 0,
+            seen_frame: None,
             deferred: None,
             failed: false,
             ready: None,
@@ -725,11 +725,7 @@ impl Entry {
     /// needs one and none is outstanding.
     pub(super) fn request(&mut self) -> Option<Request> {
         self.nearby = false;
-        if let Some(target) = self.target
-            && let Some(frame) = current_redraw_frame(target)
-        {
-            self.seen_frame = frame;
-        }
+        self.seen_frame = self.target.and_then(active_redraw_frame);
         self.next_request()
     }
     /// As [`Self::request`], for text mounted around the viewport but
@@ -751,7 +747,9 @@ impl Entry {
         self.nearby = true;
         let Some(request) = self.next_request() else {
             if !was_nearby
-                && current_redraw_frame(target).is_none_or(|frame| self.seen_frame == frame)
+                && self.seen_frame.is_none_or(|seen| {
+                    current_redraw_frame(target).is_none_or(|frame| seen == frame)
+                })
             {
                 self.nearby = false;
             }
@@ -919,8 +917,10 @@ pub(super) fn deferred_requests(target: Target) -> Vec<Request> {
                 if entry.target != Some(target) || entry.deferred.is_none() {
                     return None;
                 }
-                let currently_visible =
-                    !entry.nearby && current_frame.is_none_or(|frame| entry.seen_frame == frame);
+                let currently_visible = !entry.nearby
+                    && entry
+                        .seen_frame
+                        .is_none_or(|seen| current_frame.is_none_or(|frame| seen == frame));
                 if !currently_visible {
                     if entry.source_len > NEARBY_BYTES {
                         entry.deferred = None;
@@ -3288,6 +3288,7 @@ fn deferred_requests_prioritize_visible_over_stale_and_huge_offscreen_blocks() {
     let req_stale_normal = stale_normal.borrow_mut().request().unwrap();
     stale_huge.borrow_mut().defer(&req_stale_huge, u64::MAX);
     stale_normal.borrow_mut().defer(&req_stale_normal, u64::MAX);
+    publish_nearby(&mut iced::advanced::Shell::new(&mut Vec::new()));
 
     // Frame 2: scrolled away from frame 1's entries; now a new huge block and
     // a new normal block are visible, plus a nearby entry.
@@ -3301,6 +3302,7 @@ fn deferred_requests_prioritize_visible_over_stale_and_huge_offscreen_blocks() {
     visible_huge.borrow_mut().defer(&req_vis_huge, u64::MAX);
     visible_normal.borrow_mut().defer(&req_vis_normal, u64::MAX);
     nearby.borrow_mut().defer(&req_nearby, u64::MAX);
+    publish_nearby(&mut iced::advanced::Shell::new(&mut Vec::new()));
 
     let retried = deferred_requests(target);
     // Expected order:
@@ -3322,4 +3324,59 @@ fn deferred_requests_prioritize_visible_over_stale_and_huge_offscreen_blocks() {
         stale_huge.borrow().deferred.is_none(),
         "off-screen >64 KiB entry clears deferred so it can request again when seen"
     );
+}
+
+/// A visible Flow widget rendered outside `observed_column` on the same target
+/// (such as a queued prompt or standalone reader) has `seen_frame == None` and
+/// must NOT be dropped (even when >64 KiB) or demoted to `nearby` when the
+/// transcript column advances its redraw frame (#7960).
+#[test]
+fn non_column_visible_flow_entries_are_not_dropped_or_demoted_by_column_redraws() {
+    let cache = Cache::default();
+    let target = Target {
+        card: CardId::new(),
+        generation: 0,
+    };
+    let make = |identity: u64, bytes: usize| {
+        let entry = cache.entry(identity, vec![Span::new("w".repeat(bytes))].into());
+        {
+            let mut e = entry.borrow_mut();
+            e.configure(720.0, iced::Pixels(16.0), iced::Font::DEFAULT);
+            e.bind_target(target);
+        }
+        entry
+    };
+
+    // Frame 1 inside observed_column advances REDRAW[target].frame to 1.
+    begin_redraw(target);
+    publish_nearby(&mut iced::advanced::Shell::new(&mut Vec::new()));
+
+    // Non-column visible Flow widgets request outside any column redraw pass
+    // (ACTIVE_REDRAW is None), so their `seen_frame` must remain `None`.
+    let non_column_huge = make(20, 70 * 1024);
+    let non_column_normal = make(21, 4096);
+    let req_huge = non_column_huge.borrow_mut().request().unwrap();
+    let req_normal = non_column_normal.borrow_mut().request().unwrap();
+    assert_eq!(non_column_huge.borrow().seen_frame, None);
+    assert_eq!(non_column_normal.borrow().seen_frame, None);
+    non_column_huge.borrow_mut().defer(&req_huge, u64::MAX);
+    non_column_normal.borrow_mut().defer(&req_normal, u64::MAX);
+
+    // Frame 2 inside observed_column advances REDRAW[target].frame to 2.
+    begin_redraw(target);
+    let col_nearby = make(22, 4096);
+    let (_, req_col_nearby) = col_nearby.borrow_mut().request_nearby_ordered(0).unwrap();
+    col_nearby.borrow_mut().defer(&req_col_nearby, u64::MAX);
+    publish_nearby(&mut iced::advanced::Shell::new(&mut Vec::new()));
+
+    // Both non-column visible entries remain visible (neither dropped nor demoted)
+    // and sort ahead of the column's off-screen nearby entry.
+    let retried = deferred_requests(target);
+    assert_eq!(retried.len(), 3);
+    assert!(non_column_normal.borrow().accepts(&retried[0]));
+    assert!(!retried[0].nearby);
+    assert!(non_column_huge.borrow().accepts(&retried[1]));
+    assert!(!retried[1].nearby);
+    assert!(col_nearby.borrow().accepts(&retried[2]));
+    assert!(retried[2].nearby);
 }
