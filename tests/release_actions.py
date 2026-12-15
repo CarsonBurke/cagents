@@ -134,6 +134,30 @@ class ReleaseWorkflow(unittest.TestCase):
         self.assertLess(check, build.index('scripts/release-metadata write --dir "$dist"'))
         self.assertNotIn("RELEASE_SIGNING_KEY", build)
 
+        macos = jobs()["build-macos"]
+        self.assertIn("actions: read", macos)
+        self.assertIn('run: scripts/release-actions prepared-bundle "$COMMIT" macos', macos)
+        self.assertIn("artifact-ids: ${{ " + alias + " }}", macos)
+        self.assertIn("run-id: ${{ steps.prepared.outputs.run_id }}", macos)
+        self.assertIn("continue-on-error: true", macos.split("- name: Take the prepared Apple Silicon artifact", 1)[1]
+                      .split("- name:", 1)[0])
+        self.assertIn("if: steps.download-prepared.outcome == 'success'", macos)
+        self.assertIn("github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'"
+                      " && format('qualified-macos-{0}', github.run_attempt)", macos)
+        upload = macos.split("- name: Keep the verified Apple Silicon assets", 1)[1]
+        self.assertIn("path: ${{ steps.reuse.outputs.valid == 'true' && format('{0}/prepared-macos-dist', runner.temp)"
+                      " || format('{0}/macos-dist', runner.temp) }}", upload)
+        self.assertIn("retention-days: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'"
+                      " && 7 || 1 }}", upload)
+        for skipped_step in (
+            "Install the release build toolchains",
+            "Build and inspect the Apple Silicon package and disk image",
+            "Verify the mounted disk image",
+        ):
+            self.assertIn("if: steps.reuse.outputs.valid != 'true'",
+                          macos.split(f"- name: {skipped_step}", 1)[1].split("- name:", 1)[0])
+        self.assertNotIn("RELEASE_SIGNING_KEY", macos)
+
     def test_sign_and_publish_use_the_same_complete_artifact(self):
         release_jobs = jobs()
         linux, macos, sign, publish = (release_jobs[name] for name in ("build", "build-macos", "sign", "publish"))
@@ -523,9 +547,9 @@ class ReleaseActions(unittest.TestCase):
             "head_repository": {"id": 94},
         }
 
-    def prepared_artifact(self, sha, run_id, artifact_id, attempt=1):
+    def prepared_artifact(self, sha, run_id, artifact_id, attempt=1, platform="linux"):
         return {
-            "id": artifact_id, "name": f"qualified-linux-{attempt}", "expired": False,
+            "id": artifact_id, "name": f"qualified-{platform}-{attempt}", "expired": False,
             "workflow_run": {"id": run_id, "head_sha": sha, "head_branch": "main",
                              "repository_id": 94, "head_repository_id": 94},
         }
@@ -536,8 +560,8 @@ class ReleaseActions(unittest.TestCase):
     def write_prepared_artifacts(self, run_id, *artifacts):
         (self.root / f"prepared-artifacts-{run_id}").write_text(json.dumps({"artifacts": artifacts}))
 
-    def find_bundle(self, sha):
-        return self.run_actions("prepared-bundle", sha, env={"GITHUB_REPOSITORY_ID": "94"})
+    def find_bundle(self, sha, *extra):
+        return self.run_actions("prepared-bundle", sha, *extra, env={"GITHUB_REPOSITORY_ID": "94"})
 
     def test_prepared_bundle_uses_the_exact_successful_attempt_by_immutable_id(self):
         sha = self.git("rev-parse", "HEAD")
@@ -550,6 +574,22 @@ class ReleaseActions(unittest.TestCase):
         log = (self.root / "gh.log").read_text()
         self.assertIn(f"release.yml/runs -f branch=main -f event=workflow_dispatch -f status=success -f head_sha={sha}", log)
         self.assertIn("/runs/27/artifacts -f name=qualified-linux-2", log)
+
+    def test_prepared_macos_bundle_selects_qualified_macos_artifact_by_immutable_id(self):
+        sha = self.git("rev-parse", "HEAD")
+        self.write_prepared_runs(self.prepared_run(sha, 27, attempt=2))
+        self.write_prepared_artifacts(
+            27,
+            self.prepared_artifact(sha, 27, 101, attempt=2, platform="linux"),
+            self.prepared_artifact(sha, 27, 202, attempt=2, platform="macos"),
+        )
+        result = self.find_bundle(sha, "macos")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.outputs(), {"run_id": "27", "artifact_id": "202"})
+        self.assertIn("/runs/27/artifacts -f name=qualified-macos-2", (self.root / "gh.log").read_text())
+        bad = self.find_bundle(sha, "windows")
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertIn("must be linux or macos", bad.stderr)
 
     def test_prepared_bundle_ignores_runs_without_exact_source_and_success(self):
         sha = self.git("rev-parse", "HEAD")
@@ -745,6 +785,100 @@ class ReleaseActions(unittest.TestCase):
         result = self.run_step(step, sha, **env)
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertIn("differ", result.stdout)
+        self.assertEqual(mounts.read_text().splitlines(), ["detached", "detached"])
+
+    def test_prepared_macos_verification_reuses_valid_bundle_and_falls_through_on_tampering(self):
+        sha = self.git("rev-parse", "HEAD")
+        dist = self.root / "prepared-macos-dist"
+        members = self.write_macos_fixture(dist)
+        first_launch = self.repo / "packaging/macos/first-launch"
+        first_launch.parent.mkdir(parents=True)
+        first_launch.write_text("fixture first launch\n")
+        image = self.root / "disk-image"
+        contents = image / "Cagents.app/Contents"
+        resources = contents / "Resources"
+        resources.mkdir(parents=True)
+        (contents / "MacOS").mkdir()
+        self.tool(contents / "MacOS/Cagents", "#!/bin/sh\nexit 0\n")
+        (image / "Applications").symlink_to("/Applications")
+        (resources / "release-version").write_text(f"{VERSION}\n")
+        shutil.copy2(first_launch, resources / "first-launch")
+        for name in members[:2]:
+            shutil.copy2(dist / name, resources / name)
+        (resources / "SHA256SUMS-macos").write_text("".join(
+            f"{hashlib.sha256((resources / name).read_bytes()).hexdigest()}  {name}\n" for name in members[:2]))
+
+        self.tool(self.bin / "hdiutil", "#!/bin/bash\n"
+                  'if [[ $1 == attach && $2 == -readonly && $5 == -mountpoint && -f $7 ]]; then\n'
+                  '    cp -a "$IMAGE/." "$6"\n'
+                  'elif [[ $1 == detach && -d $2 ]]; then\n'
+                  '    printf "detached\\n" >> "$MOUNTS"\n'
+                  'else exit 9; fi\n')
+        self.tool(self.bin / "codesign", "#!/bin/bash\n"
+                  '[[ $1 == --verify && $2 == --strict && ( -d $3 || -f $3 ) ]]\n')
+        mounts = self.root / "prepared-mounts"
+        env = {"IMAGE": str(image), "MOUNTS": str(mounts), "PATH": f"{self.bin}:{os.environ['PATH']}"}
+        step = "Verify the prepared Apple Silicon bundle"
+
+        result = self.run_step(step, sha, **env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.outputs(), {"valid": "true"})
+
+        # Wrong release-version inside mounted DMG falls through to source build and detaches.
+        (resources / "release-version").write_text("0.2.4\n")
+        result = self.run_step(step, sha, **env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.outputs(), {})
+        self.assertIn("failed verification. Building from source.", result.stdout)
+        (resources / "release-version").write_text(f"{VERSION}\n")
+
+        # Unexpected extra file in downloaded artifact falls through without mounting.
+        stray = dist / "extra.txt"
+        stray.write_text("stray\n")
+        result = self.run_step(step, sha, **env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.outputs(), {})
+        stray.unlink()
+
+        # Commented or malformed SHA256SUMS-macos falls through without mounting.
+        valid_sums = (dist / "SHA256SUMS-macos").read_text()
+        (dist / "SHA256SUMS-macos").write_text(
+            "".join(
+                f"# {line.split()[1]}\n" if line.endswith("install-macos.sh\n") else line
+                for line in valid_sums.splitlines(keepends=True)
+            )
+        )
+        result = self.run_step(step, sha, **env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.outputs(), {})
+        (dist / "SHA256SUMS-macos").write_text(valid_sums)
+
+        # Symlink replacing an expected file falls through without mounting.
+        installer_bytes = (dist / "install-macos.sh").read_bytes()
+        external = self.root / "external-install.sh"
+        external.write_bytes(installer_bytes)
+        (dist / "install-macos.sh").unlink()
+        (dist / "install-macos.sh").symlink_to(external)
+        result = self.run_step(step, sha, **env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.outputs(), {})
+        (dist / "install-macos.sh").unlink()
+        (dist / "install-macos.sh").write_bytes(installer_bytes)
+
+        # Failed hdiutil attach falls through cleanly without attempting hdiutil detach.
+        self.tool(self.bin / "hdiutil", "#!/bin/bash\n"
+                  'if [[ $1 == attach ]]; then exit 1\n'
+                  'elif [[ $1 == detach ]]; then printf "unexpected-detach\\n" >> "$MOUNTS"; exit 9\n'
+                  'else exit 9; fi\n')
+        result = self.run_step(step, sha, **env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.outputs(), {})
+
+        # Checksum tampering falls through without mounting.
+        (dist / DISK_IMAGES[1]).write_bytes(b"tampered alias")
+        result = self.run_step(step, sha, **env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.outputs(), {})
         self.assertEqual(mounts.read_text().splitlines(), ["detached", "detached"])
 
     def test_assembly_verifies_complete_alias_and_checksum_sets_and_keeps_inputs_intact(self):
