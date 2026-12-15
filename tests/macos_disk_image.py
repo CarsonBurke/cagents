@@ -78,6 +78,16 @@ import sys
 assert os.environ["MACOSX_DEPLOYMENT_TARGET"] == "13.0"
 root = Path(os.environ["TMPDIR"])
 name = sys.argv[sys.argv.index("--bin") + 1]
+if "--timings" in sys.argv:
+    if "--" in sys.argv:
+        assert sys.argv.index("--timings") < sys.argv.index("--"), sys.argv
+    if "--target-dir" in sys.argv:
+        target_dir = Path(sys.argv[sys.argv.index("--target-dir") + 1])
+    else:
+        target_dir = Path(os.environ.get("CARGO_TARGET_DIR", Path.cwd() / "target"))
+    timings = target_dir / "cargo-timings"
+    timings.mkdir(parents=True, exist_ok=True)
+    (timings / "cargo-timing.html").write_text(f"<html>{name}</html>\\n")
 if name == "cagentsd":
     print(json.dumps({"reason": "build-script-executed", "linked_libs": ["static=ghostty-vt"],
                       "linked_paths": [f"native={root / 'native'}"]}))
@@ -582,6 +592,90 @@ exit 1''')
                     env=env, text=True, capture_output=True, timeout=60,
                 )
                 self.assertNotEqual(bad.returncode, 0)
+
+        # CAGENTS_RELEASE_CARGO_TIMINGS_DIR captures per-executable Cargo timing HTML
+        # strictly outside the staged shard directory, and rejects symlinks / regular files.
+        timings_dir = self.home / "macos-timings"
+        cargo_target = self.home / "cargo-target"
+        ui_timed = self.home / "timed-ui"
+        core_timed = self.home / "timed-core"
+        timed_env = dict(
+            env,
+            CARGO_TARGET_DIR=str(cargo_target),
+            CAGENTS_RELEASE_CARGO_TIMINGS_DIR=str(timings_dir),
+        )
+        for subset, stage in (("ui", ui_timed), ("core", core_timed)):
+            res = subprocess.run(
+                [str(ROOT / "scripts/package-macos"), "--stage-only", str(stage), "--subset", subset],
+                env=timed_env, text=True, capture_output=True, timeout=60,
+            )
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual(
+            {p.name: p.read_text().strip() for p in timings_dir.iterdir()},
+            {
+                "macos-cagents-ui.html": "<html>cagents-ui</html>",
+                "macos-cagents.html": "<html>cagents</html>",
+                "macos-cagentsd.html": "<html>cagentsd</html>",
+                "macos-cagents-dictate.html": "<html>cagents-dictate</html>",
+            },
+        )
+        self.assertEqual(sorted(p.name for p in ui_timed.iterdir()), ["cagents-ui"])
+        self.assertEqual(sorted(p.name for p in core_timed.iterdir()), ["cagents", "cagents-dictate", "cagentsd"])
+        for bad_timings in (
+            f"{symlink}/",
+            str(regular_file),
+            "/",
+            "///",
+            str(self.home / "bad-timings"),
+            str(self.home / "bad-timings" / "nested"),
+            str(self.home),
+        ):
+            with self.subTest(bad_timings=bad_timings):
+                bad_stage = self.home / "bad-timings"
+                bad = subprocess.run(
+                    [str(ROOT / "scripts/package-macos"), "--stage-only", str(bad_stage),
+                     "--subset", "ui"],
+                    env=dict(timed_env, CAGENTS_RELEASE_CARGO_TIMINGS_DIR=bad_timings),
+                    text=True, capture_output=True, timeout=60,
+                )
+                self.assertNotEqual(bad.returncode, 0)
+                self.assertIn("invalid CAGENTS_RELEASE_CARGO_TIMINGS_DIR", bad.stderr)
+                self.assertFalse(bad_stage.exists())
+
+        # Monolithic packaging with timings writes all 4 reports outside --output,
+        # rejects overlapping --output, and --prebuilt ignores CAGENTS_RELEASE_CARGO_TIMINGS_DIR.
+        mono_timings = self.home / "mono-timings"
+        mono_dist = self.home / "mono-dist"
+        mono_bad = subprocess.run(
+            [str(ROOT / "scripts/package-macos"), "--dmg", "--no-smoke", "--output", str(mono_dist)],
+            env=dict(timed_env, CAGENTS_RELEASE_CARGO_TIMINGS_DIR=str(mono_dist / "timings")),
+            text=True, capture_output=True, timeout=60,
+        )
+        self.assertNotEqual(mono_bad.returncode, 0)
+        self.assertFalse(mono_dist.exists())
+
+        mono_ok = subprocess.run(
+            [str(ROOT / "scripts/package-macos"), "--dmg", "--no-smoke", "--output", str(mono_dist)],
+            env=dict(timed_env, CAGENTS_RELEASE_CARGO_TIMINGS_DIR=str(mono_timings)),
+            text=True, capture_output=True, timeout=60,
+        )
+        self.assertEqual(mono_ok.returncode, 0, mono_ok.stdout + mono_ok.stderr)
+        self.assertEqual(
+            sorted(p.name for p in mono_timings.iterdir()),
+            ["macos-cagents-dictate.html", "macos-cagents-ui.html", "macos-cagents.html", "macos-cagentsd.html"],
+        )
+        self.assertFalse(any(p.suffix == ".html" for p in mono_dist.iterdir()))
+
+        prebuilt_timings = self.home / "prebuilt-timings"
+        prebuilt_dist = self.home / "prebuilt-timed-dist"
+        prebuilt_ok = subprocess.run(
+            [str(ROOT / "scripts/package-macos"), "--prebuilt", str(merged),
+             "--dmg", "--no-smoke", "--output", str(prebuilt_dist)],
+            env=dict(timed_env, CAGENTS_RELEASE_CARGO_TIMINGS_DIR=str(prebuilt_timings)),
+            text=True, capture_output=True, timeout=60,
+        )
+        self.assertEqual(prebuilt_ok.returncode, 0, prebuilt_ok.stdout + prebuilt_ok.stderr)
+        self.assertFalse(prebuilt_timings.exists())
 
     def test_first_launch_runs_the_local_installer_before_executing_the_ui(self):
         self.simulate_install()

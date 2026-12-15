@@ -128,6 +128,7 @@ export_clean_source() {
     export SOURCE_DATE_EPOCH
     if [[ -z ${GHOSTTY_VT_CACHE_DIR:-} ]]; then unset GHOSTTY_VT_CACHE_DIR; fi
     if [[ -z ${CAGENTS_SHERPA_ONNX_CACHE_DIR:-} ]]; then unset CAGENTS_SHERPA_ONNX_CACHE_DIR; fi
+    if [[ -z ${CAGENTS_RELEASE_CARGO_TIMINGS_DIR:-} ]]; then unset CAGENTS_RELEASE_CARGO_TIMINGS_DIR; fi
     source="$RUNNER_TEMP/macos-source"
     mkdir "$source"
     git archive "$COMMIT" | tar -xf - -C "$source"

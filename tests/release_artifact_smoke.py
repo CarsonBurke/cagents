@@ -932,6 +932,17 @@ signal.pause()
         sherpa_dir.mkdir(mode=0o700)
         sherpa_link = self.directory / "sherpa-link"
         sherpa_link.symlink_to(sherpa_dir)
+        timings_file = self.directory / "timings-file"
+        timings_file.write_text("not a dir\n")
+        overlap_out = self.directory / "overlap-out"
+        overlap_out.mkdir()
+        nested_cache_parent = self.directory / "cache-parent"
+        nested_cache = nested_cache_parent / "cache"
+        nested_cache.mkdir(parents=True, mode=0o700)
+        nested_cache.chmod(0o700)
+        (nested_cache / ".cagents-release-cache").write_text(
+            (cache / ".cagents-release-cache").read_text()
+        )
 
         invalid = [
             (["--ref", "HEAD", "--output", str(self.directory / "o1"), "--build-shard", "bogus"], {},
@@ -944,6 +955,32 @@ signal.pause()
              {"CAGENTS_RELEASE_GHOSTTY_CACHE_DIR": str(ghostty_open)}, "mode 0700"),
             (["--ref", "HEAD", "--output", str(self.directory / "o5"), "--build-shard", "core"],
              {"CAGENTS_RELEASE_SHERPA_CACHE_DIR": f"{sherpa_link}/"}, "must not be a symlink"),
+            (["--timings-dir"], {}, "--timings-dir requires a value"),
+            (["--ref", "HEAD", "--output", str(self.directory / "o6"), "--timings-dir", str(timings_file)], {},
+             "invalid --timings-dir directory"),
+            (["--ref", "HEAD", "--output", str(self.directory / "o7"), "--timings-dir", f"{shards_link}/"], {},
+             "invalid --timings-dir directory"),
+            (["--ref", "HEAD", "--output", str(self.directory / "o8"), "--timings-dir", "///"], {},
+             "invalid --timings-dir directory"),
+            (["--ref", "HEAD", "--output", str(self.directory / "o9"), "--assemble-shards", str(shards_dir),
+              "--timings-dir", str(self.directory / "t9")], {},
+             "--timings cannot be used with --assemble-shards"),
+            (["--ref", "HEAD", "--output", str(overlap_out), "--build-shard", "core",
+              "--timings-dir", str(overlap_out / "nested-timings")], {},
+             "--timings-dir must not overlap --output"),
+            (["--ref", "HEAD", "--output", str(self.directory / "o10"), "--build-shard", "core",
+              "--timings-dir", str(cache / "nested-timings")], {},
+             "--timings-dir must not overlap the cache"),
+            (["--ref", "HEAD", "--output", str(self.directory / "o11"), "--build-shard", "core",
+              "--timings-dir", str(cache)], {},
+             "--timings-dir must not overlap the cache"),
+            (["--ref", "HEAD", "--output", str(self.directory / "o12"), "--build-shard", "core",
+              "--timings-dir", str(nested_cache_parent)],
+             {"CAGENTS_RELEASE_CACHE": str(nested_cache)},
+             "--timings-dir must not overlap the cache"),
+            (["--ref", "HEAD", "--output", str(self.directory / "o13"), "--build-shard", "core",
+              "--timings-dir", str(self.directory)], {},
+             "--timings-dir must not overlap --output"),
         ]
         for args, extra, expected in invalid:
             with self.subTest(args=args, extra=extra):
@@ -951,10 +988,15 @@ signal.pause()
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(expected, result.stderr)
                 self.assertEqual(self.recorded(), [])
+        # Rejected nested timings dir must not pollute --output before rejection.
+        self.assertEqual(list(overlap_out.iterdir()), [])
+        self.assertFalse((cache / "nested-timings").exists())
 
-        # --build-shard skips smoke runtime and binds external ghostty/sherpa caches.
+        # --build-shard skips smoke runtime and binds external ghostty/sherpa caches + --timings-dir.
+        timings_dir = self.directory / "cargo-timings"
         result = self.invoke(
-            BUILD, ["--ref", "HEAD", "--output", str(self.directory / "shard-out"), "--build-shard", "core"],
+            BUILD, ["--ref", "HEAD", "--output", str(self.directory / "shard-out"),
+                    "--build-shard", "core", "--timings-dir", str(timings_dir)],
             CAGENTS_RELEASE_GHOSTTY_CACHE_DIR=str(ghostty_dir),
             CAGENTS_RELEASE_SHERPA_CACHE_DIR=str(sherpa_dir),
         )
@@ -965,10 +1007,13 @@ signal.pause()
                  for i, arg in enumerate(bwrap_args) if arg in ("--bind", "--ro-bind")]
         self.assertIn(("--bind", str(ghostty_dir.resolve()), "/ghostty-vt"), binds)
         self.assertIn(("--bind", str(sherpa_dir.resolve()), "/sherpa-onnx"), binds)
+        self.assertIn(("--bind", str(timings_dir.resolve()), "/timings"), binds)
+        self.assertTrue((cache / "rootfs/timings").is_dir())
         forwarded = {bwrap_args[i + 1]: bwrap_args[i + 2]
                      for i, arg in enumerate(bwrap_args) if arg == "--setenv"}
         self.assertEqual(forwarded["GHOSTTY_VT_CACHE_DIR"], "/ghostty-vt")
         self.assertEqual(forwarded["CAGENTS_SHERPA_ONNX_CACHE_DIR"], "/sherpa-onnx")
+        self.assertEqual(forwarded["CAGENTS_RELEASE_CARGO_TIMINGS_DIR"], "/timings")
 
         # --assemble-shards mounts shards read-only at /shards and passes --assemble-shards /shards.
         self.calls.unlink()
