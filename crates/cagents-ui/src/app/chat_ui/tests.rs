@@ -38112,9 +38112,7 @@ fn claude_to_do_list_draws_the_plan_card_instead_of_a_row() {
             (*item("answer", chat::Role::Assistant, text("Fixed."))).clone(),
         ]
     };
-    let placed = |provider, status| {
-        let (mut runtime, _handle) = live_runtime(provider, items(status));
-        runtime.refresh();
+    let ids = |runtime: &Runtime| {
         runtime
             .turns
             .iter()
@@ -38122,6 +38120,18 @@ fn claude_to_do_list_draws_the_plan_card_instead_of_a_row() {
             .map(|placed| runtime.snapshot.items[placed.index].id.clone())
             .collect::<Vec<_>>()
     };
+    let planned = |provider, status| {
+        let (mut runtime, handle) = live_runtime(provider, items(status));
+        publish_runtime(&mut runtime, &handle, |snapshot| {
+            snapshot.turn_generation = 1;
+            snapshot.plan = vec![chat::PlanStep {
+                text: "Fix it".into(),
+                status: chat::PlanState::Active,
+            }];
+        });
+        (runtime, handle)
+    };
+    let placed = |provider, status| ids(&planned(provider, status).0);
     let drawn = placed(Provider::Claude, chat::ToolStatus::Succeeded);
     assert!(!drawn.contains(&"todo".to_owned()), "{drawn:?}");
     assert!(drawn.contains(&"run".to_owned()), "{drawn:?}");
@@ -38131,12 +38141,22 @@ fn claude_to_do_list_draws_the_plan_card_instead_of_a_row() {
     assert!(failed.contains(&"todo".to_owned()), "{failed:?}");
     let other = placed(Provider::Codex, chat::ToolStatus::Succeeded);
     assert!(other.contains(&"todo".to_owned()), "{other:?}");
+    // Once the card is put away, the turn's row is its record of the plan.
+    let (mut runtime, handle) = planned(Provider::Claude, chat::ToolStatus::Succeeded);
+    publish_runtime(&mut runtime, &handle, |snapshot| {
+        snapshot.turn_generation = 2;
+        snapshot.busy = false;
+    });
+    assert_eq!(runtime.plan_shown(), None);
+    let kept = ids(&runtime);
+    assert!(kept.contains(&"todo".to_owned()), "{kept:?}");
 }
 
 /// The plan's step in hand spins only in the turn that last changed the
-/// plan; a later turn, which may be about anything else, points at it. A
-/// finished plan is put away once a later turn starts, and a subagent's
-/// transcript doesn't show the lead's plan.
+/// plan; the next turn, which may be about anything else, points at it and
+/// puts it away if it ends without touching it. A finished plan is put away
+/// once a later turn starts, and a subagent's transcript doesn't show the
+/// lead's plan.
 #[test]
 fn the_pinned_plan_belongs_to_the_turn_that_changed_it() {
     use chat::PlanState::{Active, Done, Pending};
@@ -38189,4 +38209,19 @@ fn the_pinned_plan_belongs_to_the_turn_that_changed_it() {
         snapshot.turn_generation = 3;
     });
     assert_eq!(runtime.plan_shown(), None, "and is put away after it");
+    // An unfinished plan the next turn leaves alone is put away when it ends.
+    publish_runtime(&mut runtime, &handle, |snapshot| {
+        snapshot.plan = steps(&[Done, Active]);
+    });
+    assert_eq!(runtime.plan_shown(), Some(true));
+    publish_runtime(&mut runtime, &handle, |snapshot| {
+        snapshot.turn_generation = 4;
+    });
+    assert_eq!(
+        runtime.plan_shown(),
+        Some(false),
+        "the next turn may take it up"
+    );
+    publish_runtime(&mut runtime, &handle, |snapshot| snapshot.busy = false);
+    assert_eq!(runtime.plan_shown(), None, "it ended without doing so");
 }
