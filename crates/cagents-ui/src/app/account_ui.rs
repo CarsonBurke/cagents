@@ -7815,6 +7815,9 @@ impl Cagents {
                     .width(Length::Fill)
                     .into(),
                 );
+                // The account shown is checked; the fill is where the
+                // keyboard and the pointer are.
+                items.push(crate::ui_controls::choice_mark(selected));
                 widget::button::custom(
                     widget::row::with_children(items)
                         .spacing(space::S)
@@ -7826,17 +7829,18 @@ impl Cagents {
                     format!("Use {} by default", state.display_name(account))
                 })
                 .selected(selected)
-                .class(crate::ui_controls::control_style(selected, None))
+                .class(crate::sidebar::menu_row_style())
                 .padding([space::XS, space::S])
                 .width(Length::Fill)
                 .on_press(Message::AccountUi(Action::ShowAccount(account.id.clone())))
                 .into()
             })
             .collect();
-        widget::column::with_children(rows)
-            .spacing(space::XXS)
-            .width(Length::Fill)
-            .into()
+        crate::ui_controls::pointer_moves_focus(
+            widget::column::with_children(rows)
+                .spacing(space::XXS)
+                .width(Length::Fill),
+        )
     }
 
     /// Everything known about one account: the popover's content.

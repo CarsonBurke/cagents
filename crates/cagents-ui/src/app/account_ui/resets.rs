@@ -512,30 +512,41 @@ fn scope_selector(
         .map(|choice| {
             let chosen = choice.reset.id == selected;
             crate::interaction::keyboard_list_row(
-                widget::button::custom(design::caption(choice.label()))
-                    .id(scope_choice_id(account, surface, &choice.reset.id))
-                    .name(format!("Choose {} reset for {name}", choice.reset.label()))
-                    .selected(chosen)
-                    .class(crate::ui_controls::control_style(chosen, None))
-                    .padding([space::XS, space::S])
-                    .width(Length::Fill)
-                    .on_press_maybe(enabled.then(|| {
-                        Message::AccountUi(Action::ResetStart(
-                            account.clone(),
-                            choice.reset.id,
-                            surface.to_owned(),
-                            true,
-                        ))
-                    })),
+                widget::button::custom(
+                    widget::row::with_children(vec![
+                        design::caption(choice.label()).width(Length::Fill).into(),
+                        // The chosen scope is checked; the fill is where the
+                        // keyboard and the pointer are.
+                        crate::ui_controls::choice_mark(chosen),
+                    ])
+                    .spacing(space::S)
+                    .align_y(Alignment::Center),
+                )
+                .id(scope_choice_id(account, surface, &choice.reset.id))
+                .name(format!("Choose {} reset for {name}", choice.reset.label()))
+                .selected(chosen)
+                .class(crate::sidebar::menu_row_style())
+                .padding([space::XS, space::S])
+                .width(Length::Fill)
+                .on_press_maybe(enabled.then(|| {
+                    Message::AccountUi(Action::ResetStart(
+                        account.clone(),
+                        choice.reset.id,
+                        surface.to_owned(),
+                        true,
+                    ))
+                })),
             )
         })
         .collect::<Vec<_>>();
-    crate::interaction::keyboard_list(
+    // Outside the list, so the arrow keys it takes still hide the hover
+    // under a resting pointer.
+    crate::ui_controls::pointer_moves_focus(crate::interaction::keyboard_list(
         widget::column::with_children(rows)
             .spacing(space::XXS)
             .width(Length::Fill),
         enabled,
-    )
+    ))
 }
 
 impl Controls {

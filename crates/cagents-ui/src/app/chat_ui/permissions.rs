@@ -308,9 +308,11 @@ impl Runtime {
         }
         if !snapshot.capabilities.permission_modes.is_empty() {
             content.push(design::caption("Permission mode").into());
-            for mode in &snapshot.capabilities.permission_modes {
-                content.push(
-                    widget::button::custom(
+            let chosen = self.chosen_permission_mode();
+            let modes = snapshot.capabilities.permission_modes.iter().map(|mode| {
+                let current = chosen == Some(mode.as_str());
+                widget::button::custom(
+                    widget::row::with_children(vec![
                         widget::column::with_children(vec![
                             design::body(chat::permission_mode::label(
                                 self.session.launch.provider,
@@ -324,25 +326,34 @@ impl Runtime {
                             .class(cosmic::theme::Text::Custom(design::muted_text))
                             .into(),
                         ])
-                        .spacing(step::GAP_XS),
-                    )
-                    .id(card_control_id(
-                        target.card,
-                        &format!("chat-permission-mode-{mode}"),
-                    ))
-                    .width(Length::Fill)
-                    .class(crate::ui_controls::control_style(
-                        self.chosen_permission_mode() == Some(mode.as_str()),
-                        None,
-                    ))
-                    .on_press_maybe(
-                        (enabled
-                            && !(self.session.launch.provider == Provider::Codex && snapshot.busy))
-                            .then(|| action(Action::PermissionMode(target, mode.clone()))),
-                    )
-                    .into(),
-                );
-            }
+                        .spacing(step::GAP_XS)
+                        .width(Length::Fill)
+                        .into(),
+                        // The mode in effect is checked; the fill is where
+                        // the keyboard and the pointer are.
+                        crate::ui_controls::choice_mark(current),
+                    ])
+                    .spacing(step::GAP_S)
+                    .align_y(Alignment::Center),
+                )
+                .id(card_control_id(
+                    target.card,
+                    &format!("chat-permission-mode-{mode}"),
+                ))
+                .width(Length::Fill)
+                .selected(current)
+                .class(crate::sidebar::menu_row_style())
+                .padding([step::GAP_XS, step::GAP_S])
+                .on_press_maybe(
+                    (enabled
+                        && !(self.session.launch.provider == Provider::Codex && snapshot.busy))
+                        .then(|| action(Action::PermissionMode(target, mode.clone()))),
+                )
+                .into()
+            });
+            content.push(crate::ui_controls::pointer_moves_focus(
+                widget::column::with_children(modes.collect::<Vec<_>>()).spacing(step::GAP_XS),
+            ));
         }
         permissions_surface(content, width, target.card)
     }
