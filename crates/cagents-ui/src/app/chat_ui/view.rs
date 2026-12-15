@@ -4203,8 +4203,8 @@ impl Runtime {
         let presented = child.map_or(items.as_slice(), |child| child.items.as_slice());
         let turns = self.turns.stamp();
         let mut memo = self.scroll_aliases.borrow_mut();
-        let parent_ids_unchanged =
-            scope.is_none() && self.snapshot_synced.as_ptr() == Arc::as_ptr(&self.snapshot);
+        let parent_ids_unchanged = scope.is_none()
+            && self.snapshot_synced.borrow().as_ptr() == Arc::as_ptr(&self.snapshot);
         // The visible transcript's IDs and the parent's step grouping name
         // the anchors. A streamed edit to a row's text changes neither.
         if let Some(memo) = memo.as_ref().filter(|memo| {

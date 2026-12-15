@@ -507,9 +507,7 @@ impl Runtime {
                 {
                     has_delivery_agent = true;
                     if delivery_names_agent(from, sender, summary)
-                        && self
-                            .subagent(sender)
-                            .is_some_and(chat::Subagent::is_running)
+                        && self.subagent(sender).is_some_and(chat::Subagent::is_live)
                     {
                         has_live_clock = true;
                     }
@@ -656,13 +654,7 @@ impl Runtime {
             });
             push_notices(&mut draft, 0);
         }
-        if has_coordinating
-            && self
-                .snapshot
-                .subagents
-                .iter()
-                .any(chat::Subagent::is_running)
-        {
+        if has_coordinating && self.snapshot.subagents.iter().any(chat::Subagent::is_live) {
             has_live_clock = true;
         }
         let specs = draft
@@ -831,19 +823,22 @@ impl Runtime {
             });
         }
         let mut local_unconfirmed = 0;
-        for (index, unconfirmed) in self.commands.unconfirmed().iter().enumerate() {
-            if unconfirmed.outgoing.in_transcript() {
-                local_unconfirmed += 1;
-                specs.push(LogicalRowSpec {
-                    key: 0,
-                    revision: 0,
-                    estimate: 80.0,
-                    aliases: Rc::from([]),
-                    rhythm: Some(Rhythm::Opening),
-                    footer: 0.0,
-                    build: RowBuild::LocalUnconfirmed(index),
-                });
-            }
+        for _ in self
+            .commands
+            .unconfirmed()
+            .iter()
+            .filter(|unconfirmed| unconfirmed.outgoing.in_transcript())
+        {
+            specs.push(LogicalRowSpec {
+                key: 0,
+                revision: 0,
+                estimate: 80.0,
+                aliases: Rc::from([]),
+                rhythm: Some(Rhythm::Opening),
+                footer: 0.0,
+                build: RowBuild::LocalUnconfirmed(local_unconfirmed),
+            });
+            local_unconfirmed += 1;
         }
         let mut local_accepted = 0;
         for _ in self
@@ -1061,9 +1056,10 @@ impl Runtime {
 
         // Any disclosure/cache/snapshot mutation not accounted for by a synced
         // targeted hint falls back cleanly to a full turn rebuild.
-        let untracked_snapshot =
-            snapshot_changed && self.snapshot_synced.as_ptr() != Arc::as_ptr(&self.snapshot);
-        let untracked_cache = cache_changed && self.cache_synced_stamp != Some(self.cache.stamp());
+        let untracked_snapshot = snapshot_changed
+            && self.snapshot_synced.borrow().as_ptr() != Arc::as_ptr(&self.snapshot);
+        let untracked_cache =
+            cache_changed && self.cache_synced_stamp.get() != Some(self.cache.stamp());
         let disclosure_changed = prev_key.is_some_and(|prev| {
             prev.expanded_stamp != key.expanded_stamp
                 || prev.opened_stamp != key.opened_stamp
@@ -1075,17 +1071,7 @@ impl Runtime {
                 || prev.find_unfolded_rows_stamp != key.find_unfolded_rows_stamp
         });
         let untracked_disclosure = disclosure_changed
-            && self.disclosure_synced_stamp
-                != Some((
-                    self.expanded.stamp(),
-                    self.opened.stamp(),
-                    self.edits_unfolded.stamp(),
-                    self.unfolded.stamp(),
-                    self.row_expansions.stamp(),
-                    self.row_unfolded.stamp(),
-                    self.find_expanded_rows.stamp(),
-                    self.find_unfolded_rows.stamp(),
-                ));
+            && self.disclosure_synced_stamp.get() != Some(self.current_disclosure_stamp());
 
         let rebuild_all = prev_key.is_none()
             || memo.global.as_ref() != Some(&global)
@@ -1194,6 +1180,15 @@ impl Runtime {
                         mark(&mut dirty_turns, turn_index);
                     }
                 }
+                if let Some(prev_index) = item_index.checked_sub(1)
+                    && let Some(prev_turns) = memo.item_to_turns.get(&prev_index)
+                {
+                    for &turn_index in prev_turns {
+                        if memo.turns.get(turn_index).is_some_and(|t| t.has_thinking) {
+                            mark(&mut dirty_turns, turn_index);
+                        }
+                    }
+                }
             }
             for turn_key in dirty.turns {
                 if let Some(&turn_index) = memo.turn_by_key.get(&turn_key) {
@@ -1230,15 +1225,13 @@ impl Runtime {
                     .into_iter()
                     .chain(closing_answer)
                 {
-                    if let Some(index) = self
-                        .snapshot
-                        .items
-                        .iter()
-                        .rposition(|item| item.id == target_id)
-                        && let Some(turns) = memo.item_to_turns.get(&index)
-                    {
-                        for &turn_index in turns {
-                            mark(&mut dirty_turns, turn_index);
+                    for (index, item) in self.snapshot.items.iter().enumerate() {
+                        if item.id == target_id
+                            && let Some(turns) = memo.item_to_turns.get(&index)
+                        {
+                            for &turn_index in turns {
+                                mark(&mut dirty_turns, turn_index);
+                            }
                         }
                     }
                 }
@@ -1616,6 +1609,9 @@ impl Runtime {
             None
         };
         memo.key = Some(final_key);
+        self.mark_snapshot_synced();
+        self.mark_cache_synced();
+        self.mark_disclosure_synced();
 
         TranscriptBuild {
             descriptors: Rc::clone(&memo.descriptors),
@@ -1687,10 +1683,12 @@ impl Runtime {
                 .as_ref()
                 .map(|queued| self.queued_view(queued))
                 .unwrap_or_else(|| widget::Space::new().into()),
-            RowBuild::LocalUnconfirmed(index) => self
+            RowBuild::LocalUnconfirmed(nth) => self
                 .commands
                 .unconfirmed()
-                .get(*index)
+                .iter()
+                .filter(|unconfirmed| unconfirmed.outgoing.in_transcript())
+                .nth(*nth)
                 .map(|unconfirmed| {
                     self.local_prompt_view(
                         &unconfirmed.outgoing.prompt,
@@ -1947,6 +1945,7 @@ mod tests {
 
         // 1. Toggle step strip open on turn 3 -> rebuilds ONLY turn 3.
         let key_3 = runtime.turns[3].key.clone();
+        runtime.ensure_disclosure_synced();
         runtime.opened.edit().insert(key_3.clone(), true);
         runtime.note_disclosure_turn(key_3);
         let after_open = render(&runtime, 720.0, false);
@@ -1959,6 +1958,7 @@ mod tests {
 
         // 2. Toggle individual tool expanded on turn 5 -> rebuilds ONLY turn 5.
         let tool_5 = runtime.snapshot.items[5 * 3 + 1].clone();
+        runtime.ensure_disclosure_synced();
         runtime.expanded.edit().insert(tool_5.id.clone());
         runtime.note_disclosure_item(&tool_5);
         let turn_5_range = runtime.transcript_memo.borrow().turns[5].flat_range.clone();
@@ -2053,6 +2053,265 @@ mod tests {
                 .aliases
                 .contains(&scroll::item_id("older-prompt")),
             "prepended history must appear at the start of the cached descriptor table"
+        );
+    }
+
+    #[test]
+    fn untracked_cache_edit_before_tracked_prepare_still_rebuilds_affected_turn() {
+        let items = seeded_turns(6);
+        let (mut runtime, handle) = frame_cost::live_runtime(&items);
+        let settings = design::markdown_settings(&cosmic::theme::active(), design::TEXT_TRANSCRIPT);
+        let render = |rt: &Runtime| {
+            rt.main_transcript_descriptors(720.0, settings, false, Unloaded::default(), false, None)
+        };
+
+        let before = render(&runtime);
+        let turn_1_range = runtime.transcript_memo.borrow().turns[1].flat_range.clone();
+        let turn_1_before: Vec<u64> = before.descriptors[turn_1_range.clone()]
+            .iter()
+            .map(|d| d.revision)
+            .collect();
+
+        // Simulate an untracked cache mutation (e.g. images::complete,
+        // rehighlight, set_pull_request_labels) on turn 1's answer.
+        if let Some(cached) = runtime.cache.edit().get_mut("a-1") {
+            cached.revision = CachedItem::next_revision();
+        }
+        // Before view() runs, a tracked snapshot/cache update touches only the
+        // tail turn. The prior untracked edit must NOT be swallowed.
+        publish_runtime(&mut runtime, &handle, |snapshot| {
+            let last = Arc::make_mut(snapshot.items.last_mut().expect("last item"));
+            if let ItemContent::Text { text, .. } = &mut last.content {
+                text.push_str(" tail delta");
+            }
+        });
+
+        let after = render(&runtime);
+        let turn_1_after: Vec<u64> = after.descriptors[turn_1_range]
+            .iter()
+            .map(|d| d.revision)
+            .collect();
+        assert_ne!(
+            turn_1_after, turn_1_before,
+            "untracked cache edit before a tracked update must not be swallowed"
+        );
+    }
+
+    #[test]
+    fn colliding_row_id_toggle_at_earlier_turn_rebuilds_earlier_turn() {
+        let items = vec![
+            text_item("p-0", chat::Role::User, "First prompt", 10_000),
+            tool_item("shared-tool", "echo first", 11_000),
+            text_item("a-0", chat::Role::Assistant, "First answer", 12_000),
+            text_item("p-1", chat::Role::User, "Second prompt", 20_000),
+            tool_item("shared-tool", "echo second", 21_000),
+            text_item("a-1", chat::Role::Assistant, "Second answer", 22_000),
+        ];
+        let (mut runtime, _handle) = frame_cost::live_runtime(&items);
+        let settings = design::markdown_settings(&cosmic::theme::active(), design::TEXT_TRANSCRIPT);
+        let render = |rt: &Runtime| {
+            rt.main_transcript_descriptors(720.0, settings, false, Unloaded::default(), false, None)
+        };
+
+        // Open both strips so the colliding tool rows appear directly in turns 0 and 1.
+        let key_0 = runtime.turns[0].key.clone();
+        let key_1 = runtime.turns[1].key.clone();
+        runtime.opened.edit().insert(key_0, true);
+        runtime.opened.edit().insert(key_1, true);
+        let before = render(&runtime);
+        let turn_0_range = runtime.transcript_memo.borrow().turns[0].flat_range.clone();
+        let turn_0_before: Vec<u64> = before.descriptors[turn_0_range.clone()]
+            .iter()
+            .map(|d| d.revision)
+            .collect();
+        let rebuilds_before = runtime.transcript_memo.borrow().turn_rebuilds;
+
+        // Toggle the EARLIER colliding item (index 1, in turn 0), not index 4 (turn 1).
+        let earlier = runtime.snapshot.items[1].clone();
+        assert_eq!(earlier.id, "shared-tool");
+        let row = runtime.row_target(&earlier);
+        runtime.ensure_disclosure_synced();
+        runtime.row_expansions.edit().push((row, true));
+        runtime.note_disclosure_item(&earlier);
+
+        let after = render(&runtime);
+        let turn_0_after: Vec<u64> = after.descriptors[turn_0_range]
+            .iter()
+            .map(|d| d.revision)
+            .collect();
+        assert_eq!(
+            runtime.transcript_memo.borrow().turn_rebuilds,
+            rebuilds_before + 1,
+            "toggling the earlier colliding item should rebuild only turn 0"
+        );
+        assert_ne!(
+            turn_0_after, turn_0_before,
+            "earlier colliding item's turn must reflect the toggle"
+        );
+    }
+
+    #[test]
+    fn waiting_subagent_elapsed_timer_ticks_while_parent_is_idle() {
+        let items = vec![
+            text_item("p-0", chat::Role::User, "Run subagent", 10_000),
+            chat::Item {
+                id: "delivery-0".into(),
+                role: chat::Role::User,
+                content: ItemContent::Delivery {
+                    kind: chat::DeliveryKind::Report,
+                    from: String::new(),
+                    sender: "worker-1".into(),
+                    summary: "Agent \"Inspect\" finished".into(),
+                    body: "Waiting on approval.".into(),
+                },
+                at: Some(11_000),
+                started_at: Some(11_000),
+            },
+        ];
+        let (mut runtime, handle) = frame_cost::live_runtime(&items);
+        publish_runtime(&mut runtime, &handle, |snapshot| {
+            snapshot.busy = false;
+            snapshot.subagents.push(chat::Subagent {
+                id: "worker-1".into(),
+                kind: "Scout".into(),
+                description: "Waiting on approval".into(),
+                status: chat::ToolStatus::Waiting,
+                model: None,
+                waiting: true,
+                detail: String::new(),
+                background: true,
+                items: vec![Arc::new(text_item(
+                    "child-0",
+                    chat::Role::Assistant,
+                    "Working...",
+                    11_000,
+                ))],
+            });
+        });
+
+        let settings = design::markdown_settings(&cosmic::theme::active(), design::TEXT_TRANSCRIPT);
+        let render = |rt: &Runtime| {
+            rt.main_transcript_descriptors(720.0, settings, false, Unloaded::default(), false, None)
+        };
+
+        let _initial = render(&runtime);
+        assert!(
+            runtime.transcript_memo.borrow().any_live_clock,
+            "a waiting subagent must keep live clock ticking even when parent is idle"
+        );
+        assert!(
+            runtime
+                .transcript_memo
+                .borrow()
+                .key
+                .as_ref()
+                .and_then(|key| key.clock_sec)
+                .is_some(),
+            "memo key must track clock_sec when a waiting subagent is live"
+        );
+        let rebuilds_initial = runtime.transcript_memo.borrow().turn_rebuilds;
+
+        // Simulate the wall clock advancing by 1 second without sleeping:
+        // only the turn owning the waiting subagent must be rebuilt.
+        if let Some(key) = runtime.transcript_memo.borrow_mut().key.as_mut() {
+            key.clock_sec = key.clock_sec.map(|sec| sec.saturating_sub(1));
+        }
+        let _next = render(&runtime);
+        assert_eq!(
+            runtime.transcript_memo.borrow().turn_rebuilds,
+            rebuilds_initial + 1,
+            "clock tick must invalidate the waiting subagent's turn"
+        );
+
+        // Once the subagent settles, the live clock disarms and clock_sec is None.
+        publish_runtime(&mut runtime, &handle, |snapshot| {
+            snapshot.subagents[0].status = chat::ToolStatus::Succeeded;
+            snapshot.subagents[0].waiting = false;
+        });
+        let _settled = render(&runtime);
+        assert!(
+            !runtime.transcript_memo.borrow().any_live_clock,
+            "settled subagent must disarm live clock tracking"
+        );
+        assert!(
+            runtime
+                .transcript_memo
+                .borrow()
+                .key
+                .as_ref()
+                .and_then(|key| key.clock_sec)
+                .is_none(),
+            "memo key must not track clock_sec once no live clocks remain"
+        );
+    }
+
+    #[test]
+    fn local_unconfirmed_uses_filtered_ordinal_after_non_transcript_removal() {
+        let items = seeded_turns(2);
+        let (mut runtime, _handle) = frame_cost::live_runtime(&items);
+        let queued_outgoing = commands::Outgoing::new(
+            "queued non-transcript".into(),
+            Vec::new(),
+            PromptMode::Queue,
+            &runtime.snapshot,
+        );
+        let queued_key = queued_outgoing.delivery;
+        let send_outgoing = commands::Outgoing::new(
+            "visible unconfirmed prompt".into(),
+            Vec::new(),
+            PromptMode::Send,
+            &runtime.snapshot,
+        );
+        runtime
+            .commands
+            .return_unconfirmed(queued_outgoing, chat::Command::Interrupt);
+        runtime
+            .commands
+            .return_unconfirmed(send_outgoing, chat::Command::Interrupt);
+
+        let settings = design::markdown_settings(&cosmic::theme::active(), design::TEXT_TRANSCRIPT);
+        let build1 = runtime.main_transcript_descriptors(
+            720.0,
+            settings,
+            false,
+            Unloaded::default(),
+            false,
+            None,
+        );
+        assert!(
+            build1
+                .builds
+                .iter()
+                .any(|row| matches!(row, RowBuild::LocalUnconfirmed(0))),
+            "in-transcript unconfirmed row must use filtered ordinal 0, not unfiltered vec index 1"
+        );
+
+        // Removing the preceding non-transcript unconfirmed entry keeps the
+        // filtered count at 1; the cached RowBuild::LocalUnconfirmed(0) must
+        // still resolve the surviving in-transcript message rather than blank Space.
+        assert!(runtime.commands.take_unconfirmed(queued_key).is_some());
+        let build2 = runtime.main_transcript_descriptors(
+            720.0,
+            settings,
+            false,
+            Unloaded::default(),
+            false,
+            None,
+        );
+        let row = build2
+            .builds
+            .iter()
+            .find(|row| matches!(row, RowBuild::LocalUnconfirmed(_)))
+            .expect("surviving unconfirmed row");
+        assert!(matches!(row, RowBuild::LocalUnconfirmed(0)));
+        let mut rendered = runtime.build_transcript_row(row, 0, settings, false, None);
+        let labels =
+            crate::app::chat_ui::test_support::texts(&mut rendered, iced::Size::new(720.0, 200.0));
+        assert!(
+            labels
+                .iter()
+                .any(|text| text.contains("visible unconfirmed prompt")),
+            "surviving LocalUnconfirmed row must render its prompt text, got {labels:?}"
         );
     }
 }

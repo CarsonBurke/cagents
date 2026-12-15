@@ -78,9 +78,8 @@ pub(super) fn anchored_bounds_scans() -> usize {
     ANCHORED_BOUNDS_SCANS.with(Cell::get)
 }
 
-#[derive(Clone, PartialEq)]
 struct SteadyLayout {
-    aliases_ptr: usize,
+    aliases: std::rc::Weak<Aliases>,
     subagent: Option<String>,
     content_bounds: Rectangle,
     top: Option<f32>,
@@ -2160,7 +2159,6 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
             content: content_bounds.size(),
         };
         let spaced = self.history.unloaded != view::Unloaded::default();
-        let aliases_ptr = Rc::as_ptr(&self.items) as usize;
         if content_steady
             && !restore
             && !switching
@@ -2169,7 +2167,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
             && self.preparing.is_empty()
             && anchor.landing.is_none()
             && let Some(steady) = &state.steady
-            && steady.aliases_ptr == aliases_ptr
+            && steady.aliases.as_ptr() == Rc::as_ptr(&self.items)
             && steady.subagent.as_deref() == self.subagent
             && steady.content_bounds == content_bounds
             && steady.top == top.0
@@ -2393,7 +2391,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
                 }
                 if !state.revealing && self.anchors.is_empty() && self.preparing.is_empty() {
                     state.steady = Some(SteadyLayout {
-                        aliases_ptr,
+                        aliases: Rc::downgrade(&self.items),
                         subagent: self.subagent.map(str::to_owned),
                         content_bounds: node.children()[0].bounds(),
                         top: anchor.active.and_then(|index| anchor.contexts[index].top),

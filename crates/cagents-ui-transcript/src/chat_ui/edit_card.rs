@@ -27,7 +27,7 @@ static PREVIEWS_VERSION: AtomicU64 = AtomicU64::new(0);
 /// Monotonic counter incremented whenever an edit card [`Slot`] finishes
 /// reading its [`Preview`], inline or on the background reader.
 pub fn previews_version() -> u64 {
-    PREVIEWS_VERSION.load(Ordering::Relaxed)
+    PREVIEWS_VERSION.load(Ordering::Acquire)
 }
 
 /// The changed lines a card shows of each file.
@@ -232,11 +232,15 @@ impl Slot {
         }
         let patch = diff(owner, index);
         if patch.len() <= INLINE_BYTES {
-            return Some(slot.preview.get_or_init(|| {
-                let preview = Preview::read(patch);
-                PREVIEWS_VERSION.fetch_add(1, Ordering::Relaxed);
-                preview
-            }));
+            let mut initialized = false;
+            let preview = slot.preview.get_or_init(|| {
+                initialized = true;
+                Preview::read(patch)
+            });
+            if initialized {
+                PREVIEWS_VERSION.fetch_add(1, Ordering::Release);
+            }
+            return Some(preview);
         }
         if !slot.asked.swap(true, Ordering::Relaxed) {
             // Held weakly, so an item dropped before its turn comes is not
@@ -251,17 +255,20 @@ impl Slot {
                     slots[index].asked.store(false, Ordering::Relaxed);
                     return;
                 };
+                let mut initialized = false;
                 slots[index].preview.get_or_init(|| {
+                    initialized = true;
                     // A patch that cannot be read shows no lines rather
                     // than staying unread, or stopping the reader for
                     // every card after it.
-                    let preview = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         Preview::read(diff(&owner, index))
                     }))
-                    .unwrap_or_default();
-                    PREVIEWS_VERSION.fetch_add(1, Ordering::Relaxed);
-                    preview
+                    .unwrap_or_default()
                 });
+                if initialized {
+                    PREVIEWS_VERSION.fetch_add(1, Ordering::Release);
+                }
             }));
         }
         None
