@@ -65,8 +65,11 @@ function blocks(css) {
   return found;
 }
 
-const matches = (prelude, pattern) => prelude.split(",").some((selector) => pattern.test(selector.trim()));
-const reachesHero = (prelude) => prelude.split(",").some((selector) => WINDOW_SELECTOR.test(selector) && !SHOWCASE_SELECTOR.test(selector));
+// A selector list's selectors, split at its own commas rather than those
+// inside :is() and the like.
+const selectors = (prelude) => prelude.split(/,(?![^(]*\))/).map((selector) => selector.trim());
+const matches = (prelude, pattern) => selectors(prelude).some((selector) => pattern.test(selector));
+const reachesHero = (prelude) => selectors(prelude).some((selector) => WINDOW_SELECTOR.test(selector) && !SHOWCASE_SELECTOR.test(selector));
 
 // The rules whose prelude `wanted` accepts, kept inside the conditional
 // at-rules (@media, @supports, @container, @layer and the like) that hold

@@ -117,9 +117,8 @@ if (navigator.clipboard?.writeText) {
 
 
 // The theme showcase (lib/themes.js). Its rows slide with the page's scroll
-// in CSS (styles.css); this keeps its windows' spinners still while it's off
-// screen, and drives the slide where the browser can't tie an animation to
-// scrolling.
+// in CSS (styles.css); where the browser can't tie an animation to
+// scrolling, this drives the slide while the showcase is on screen.
 function setUpThemeShowcase(showcase) {
   if (!showcase) return;
   const cards = [...showcase.querySelectorAll(".theme-card")];
@@ -133,14 +132,6 @@ function setUpThemeShowcase(showcase) {
     });
     for (const card of cards) resize.observe(card.querySelector(".theme-frame"));
   }
-
-  let visible = false;
-  let onVisible = () => {};
-  new IntersectionObserver(([entry]) => {
-    visible = entry.isIntersecting;
-    showcase.classList.toggle("is-visible", visible);
-    onVisible();
-  }).observe(showcase);
 
   if (CSS.supports("animation-timeline: view()")) return;
 
@@ -180,13 +171,12 @@ function setUpThemeShowcase(showcase) {
     measure();
     schedule();
   };
-  // Only while the showcase is on screen; a change of motion preference or
-  // width changes which animation the cards run.
+  // Only while the showcase is on screen and motion is welcome.
   const motion = window.matchMedia("(prefers-reduced-motion: no-preference)");
   const layout = new ResizeObserver(relayout);
-  onVisible = () => {
-    const active = visible && motion.matches;
-    if (active) {
+  let visible = false;
+  const update = () => {
+    if (visible && motion.matches) {
       window.addEventListener("scroll", schedule, { passive: true });
       layout.observe(document.body);
       relayout();
@@ -197,7 +187,11 @@ function setUpThemeShowcase(showcase) {
       frame = 0;
     }
   };
-  motion.addEventListener("change", onVisible);
+  new IntersectionObserver(([entry]) => {
+    visible = entry.isIntersecting;
+    update();
+  }).observe(showcase);
+  motion.addEventListener("change", update);
 }
 
 setUpThemeShowcase(document.querySelector(".theme-showcase"));

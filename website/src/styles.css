@@ -2723,10 +2723,6 @@ main:has(> .closing:last-child) + .footer {
   }
 }
 
-.theme-showcase.is-visible .theme-card :is(.a-spin, .a-cursor) {
-  animation-play-state: running;
-}
-
 /* An allowance gauge: the share left, as an arc. */
 .a-ring {
   flex: none;
@@ -3431,10 +3427,6 @@ main:has(> .closing:last-child) + .footer {
 
 @media (prefers-reduced-motion: reduce) {
   .hero-frame.is-visible :is(.a-spin, .a-cursor) {
-    animation-play-state: paused;
-  }
-
-  .theme-showcase.is-visible .theme-card :is(.a-spin, .a-cursor) {
     animation-play-state: paused;
   }
 }

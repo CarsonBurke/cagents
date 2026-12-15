@@ -202,6 +202,7 @@ test("the hero renders' digest takes the styles that can reach the window, not t
     .hero-copy { margin: 0; }
     /* only the showcase's windows */ .theme-card .a-window { scale: 2; }
     .theme-card .theme-frame, .theme-frame:hover { outline: 0; }
+    .theme-card :is(.a-spin, .a-cursor) { animation: none; }
     @keyframes a-spin { to { transform: rotate(1turn); } }
     @keyframes fade { to { opacity: 0; } }`;
   assert.deepEqual(windowRules(css).map((rule) => rule.replace(/\s+/g, " ")), [
