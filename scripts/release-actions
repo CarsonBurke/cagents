@@ -41,6 +41,10 @@
 #                 platform succeeded, whatever the run's conclusion, taking the
 #                 artifact of the attempt in which it succeeded. Writes run_id=
 #                 and artifact_id= to $GITHUB_OUTPUT on a hit.
+#   qualified-commits
+#                 List recent main commits (newest first) that already have an
+#                 unexpired qualified Linux bundle on GitHub Actions, as
+#                 tab-separated `COMMIT\tMACOS_READY` lines (`true` or `false`).
 #   keygen        Make the Actions signing key in memory, store it as the
 #                 release environment's secret RELEASE_SIGNING_KEY, and its
 #                 public half and the keys releases may then trust as the
@@ -314,10 +318,12 @@ require_tests() {
     fi
 }
 
-# Bounds on how much of the qualification history prepared-bundle reads: the
-# newest few matching runs, and a few jobs listings across their attempts.
+# Bounds on how much of the qualification history prepared-bundle and
+# qualified-commits read: the newest few matching runs, and bounded API calls.
 PREPARED_RUNS=5
 PREPARED_JOB_LISTS=10
+QUALIFIED_ARTIFACT_LISTS=25
+QUALIFIED_READY_LIMIT=3
 
 # When JOB ran and finished in RUN's ATTEMPT at COMMIT, if it succeeded there,
 # as a tab-separated pair.
@@ -403,6 +409,100 @@ prepared_bundle() {
     notice "No prepared $label bundle for $commit. Building and smoke-testing the tag."
 }
 
+qualified_commits() {
+    local repository_id=${GITHUB_REPOSITORY_ID:-} runs run sha status conclusion lists=0
+    local artifacts linux_attempts macos_attempts attempt span both_ready=0 candidate
+    local -a order=()
+    local -A linux_ready=() macos_ready=() seen=()
+    if [[ -z $repository_id || ( -n ${GITHUB_REPOSITORY:-} && $GITHUB_REPOSITORY != "$REPOSITORY" ) ]]; then
+        repository_id=$(gh api --method GET "repos/$REPOSITORY" --jq '.id') \
+            || fail "cannot read repository metadata for $REPOSITORY"
+    fi
+    [[ $repository_id =~ ^[1-9][0-9]*$ ]] || fail 'cannot determine repository ID'
+    # Skip queued/waiting/pending runs that cannot have artifacts, and scan
+    # enough history to look past bursts of superseded cancelled dispatches.
+    runs=$(gh api --method GET "repos/$REPOSITORY/actions/workflows/release.yml/runs" \
+        -f branch=main -f event=workflow_dispatch -F per_page=100 \
+        | jq -r --argjson repo "$repository_id" --argjson limit "$QUALIFIED_ARTIFACT_LISTS" '
+            [.workflow_runs[]
+                | select(.path == ".github/workflows/release.yml" and .head_branch == "main"
+                    and .event == "workflow_dispatch"
+                    and (.status == "completed" or .status == "in_progress")
+                    and .repository.id == $repo and .head_repository.id == $repo
+                    and (.head_sha | type) == "string")]
+            | sort_by(.id) | reverse | .[:$limit][]
+            | [.id, .head_sha, .status, (.conclusion // "-")] | @tsv
+        ') || fail 'cannot list qualified release runs'
+    while IFS=$'\t' read -r run sha status conclusion; do
+        [[ $run =~ ^[1-9][0-9]*$ && $sha =~ ^[0-9a-f]{40}$ ]] || continue
+        lists=$((lists + 1))
+        ((lists <= QUALIFIED_ARTIFACT_LISTS)) || break
+        # Match reuse_qualified_artifact uniqueness: ignore duplicate artifact
+        # names within a run and extract exact attempt numbers for each platform.
+        artifacts=$(gh api --method GET "repos/$REPOSITORY/actions/runs/$run/artifacts" -F per_page=100 \
+            | jq -r --arg sha "$sha" --argjson run "$run" --argjson repo "$repository_id" '
+                [.artifacts[] | select(.expired == false and (.workflow_run as $source
+                    | $source.id == $run and $source.repository_id == $repo and $source.head_repository_id == $repo
+                    and $source.head_sha == $sha and $source.head_branch == "main"))]
+                | group_by(.name) | map(select(length == 1) | .[0].name) as $unique
+                | [([$unique[] | capture("^qualified-linux-(?<n>[1-9][0-9]*)$").n] | if length == 0 then "-" else join(",") end),
+                   ([$unique[] | capture("^qualified-macos-(?<n>[1-9][0-9]*)$").n] | if length == 0 then "-" else join(",") end)]
+                | @tsv
+            ') || fail "cannot list prepared release artifacts for run $run"
+        IFS=$'\t' read -r linux_attempts macos_attempts <<< "$artifacts"
+        [[ $linux_attempts == - ]] && linux_attempts=''
+        [[ $macos_attempts == - ]] && macos_attempts=''
+        [[ -n $linux_attempts || -n $macos_attempts ]] || continue
+        if [[ -z ${seen[$sha]:-} ]]; then
+            seen[$sha]=1
+            order+=("$sha")
+        fi
+        # A completed+success run proves every non-skipped job succeeded; for
+        # in-progress, failed or cancelled runs, verify each attempt's job
+        # succeeded just as prepared-bundle does.
+        if [[ -n $linux_attempts && ${linux_ready[$sha]:-} != true ]]; then
+            if [[ $status == completed && $conclusion == success ]]; then
+                linux_ready[$sha]=true
+            else
+                for attempt in ${linux_attempts//,/ }; do
+                    span=$(qualified_job_span "$run" "$attempt" 'Qualify the Linux bundle' "$sha") \
+                        || fail "cannot list the jobs of prepared release run $run attempt $attempt"
+                    if [[ -n $span ]]; then
+                        linux_ready[$sha]=true
+                        break
+                    fi
+                done
+            fi
+        fi
+        if [[ -n $macos_attempts && ${macos_ready[$sha]:-} != true ]]; then
+            if [[ $status == completed && $conclusion == success ]]; then
+                macos_ready[$sha]=true
+            else
+                for attempt in ${macos_attempts//,/ }; do
+                    span=$(qualified_job_span "$run" "$attempt" 'Qualify the Apple Silicon bundle' "$sha") \
+                        || fail "cannot list the jobs of prepared release run $run attempt $attempt"
+                    if [[ -n $span ]]; then
+                        macos_ready[$sha]=true
+                        break
+                    fi
+                done
+            fi
+        fi
+        if [[ ${linux_ready[$sha]:-} == true && ${macos_ready[$sha]:-} == true ]]; then
+            both_ready=0
+            for candidate in "${order[@]}"; do
+                [[ ${linux_ready[$candidate]:-} == true && ${macos_ready[$candidate]:-} == true ]] \
+                    && both_ready=$((both_ready + 1))
+            done
+            ((both_ready < QUALIFIED_READY_LIMIT)) || break
+        fi
+    done <<< "$runs"
+    for sha in "${order[@]}"; do
+        [[ ${linux_ready[$sha]:-} == true ]] || continue
+        printf '%s\t%s\n' "$sha" "${macos_ready[$sha]:-false}"
+    done
+}
+
 sign() {
     local dist=$1 version=$2 commit=$3 private public metadata_sha256
     [[ $version =~ $VERSION_PATTERN && $commit =~ ^[0-9a-f]{40}$ ]] || fail 'sign needs DIR VERSION COMMIT'
@@ -464,6 +564,7 @@ case ${1:-} in
     record-tests) (($# == 2)) || fail 'usage: record-tests COMMIT'; record_tests "$2" ;;
     require-tests) (($# == 2)) || fail 'usage: require-tests COMMIT'; require_tests "$2" ;;
     prepared-bundle) (($# == 2 || $# == 3)) || fail 'usage: prepared-bundle COMMIT [linux|macos]'; prepared_bundle "$2" "${3:-linux}" ;;
+    qualified-commits) (($# == 1)) || fail 'usage: qualified-commits'; qualified_commits ;;
     sign) (($# == 4)) || fail 'usage: sign DIR VERSION COMMIT'; sign "$2" "$3" "$4" ;;
     -h|--help) sed -n '2,/^set -euo/{/^set -euo/d;s/^# \{0,1\}//;p;}' "$0" ;;
     *) fail 'use release-actions --help for usage' ;;

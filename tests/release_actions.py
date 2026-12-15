@@ -62,14 +62,20 @@ case "$1 $2" in
     "api --method")
         [[ $3 == GET ]] || exit 99
         case $4 in
-            repos/*/actions/workflows/release.yml/runs) cat "$FIXTURE/prepared-runs" ;;
-            repos/*/actions/runs/*/attempts/*/jobs)
-                attempt=${4%/jobs}
-                run=${attempt%/attempts/*}
-                cat "$FIXTURE/prepared-jobs-${run##*/}-${attempt##*/}" ;;
-            repos/*/actions/runs/*/artifacts)
-                run=${4%/artifacts}
-                cat "$FIXTURE/prepared-artifacts-${run##*/}" ;;
+            repos/*/*)
+                case $4 in
+                    repos/*/actions/workflows/release.yml/runs) cat "$FIXTURE/prepared-runs" ;;
+                    repos/*/actions/runs/*/attempts/*/jobs)
+                        attempt=${4%/jobs}
+                        run=${attempt%/attempts/*}
+                        cat "$FIXTURE/prepared-jobs-${run##*/}-${attempt##*/}" ;;
+                    repos/*/actions/runs/*/artifacts)
+                        run=${4%/artifacts}
+                        cat "$FIXTURE/prepared-artifacts-${run##*/}" ;;
+                    repos/*/*)
+                        [[ $4 != */*/*/* ]] || exit 99
+                        cat "$FIXTURE/repo-id" 2>/dev/null || echo 94 ;;
+                esac ;;
             *) exit 99 ;;
         esac ;;
     "api --silent")
@@ -139,6 +145,10 @@ class ReleaseWorkflow(unittest.TestCase):
                                      r"        type: boolean\n        default: false$")
         self.assertIn("github.event_name == 'push'", sign)
         self.assertIn("needs: [admit, sign]", release_jobs["publish"])
+        self.assertIn(
+            "cancel-in-progress: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' }}",
+            workflow(),
+        )
 
     def test_prepared_bundles_keep_signing_on_the_existing_tagged_run_path(self):
         build = jobs()["build"]
@@ -969,6 +979,79 @@ class ReleaseActions(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertEqual(self.outputs(), {})
         self.assertIn("cannot list prepared release artifacts for run 27", result.stderr)
+
+    def test_qualified_commits_lists_live_main_linux_and_macos_qualifications(self):
+        first = "a" * 40
+        second = "b" * 40
+        expired_sha = "c" * 40
+        foreign = "d" * 40
+        self.write_prepared_runs(
+            self.prepared_run(first, 31),
+            self.prepared_run(second, 32),
+            self.prepared_run(second, 33),
+            self.prepared_run(expired_sha, 34),
+            self.prepared_run(foreign, 35) | {"head_repository": {"id": 99}},
+        )
+        self.write_prepared_artifacts(31, self.prepared_artifact(first, 31, 101))
+        self.write_prepared_artifacts(32, self.prepared_artifact(second, 32, 102))
+        self.write_prepared_artifacts(33, self.prepared_artifact(second, 33, 202, platform="macos"))
+        self.write_prepared_artifacts(34, self.prepared_artifact(expired_sha, 34, 103) | {"expired": True})
+        self.write_prepared_artifacts(35, self.prepared_artifact(foreign, 35, 104))
+
+        result = self.run_actions("qualified-commits", env={"GITHUB_REPOSITORY_ID": "94"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        # Newest-first by run id: second (runs 33+32 combined) has both Linux and macOS;
+        # first (run 31) has Linux only; expired and foreign runs are excluded.
+        self.assertEqual(result.stdout.splitlines(), [f"{second}\ttrue", f"{first}\tfalse"])
+
+        # Also works when GITHUB_REPOSITORY_ID is unset (local cut --actions path).
+        local_result = self.run_actions("qualified-commits", env={"GITHUB_REPOSITORY_ID": ""})
+        self.assertEqual(local_result.returncode, 0, local_result.stderr)
+        self.assertEqual(local_result.stdout.splitlines(), [f"{second}\ttrue", f"{first}\tfalse"])
+
+    def test_qualified_commits_verifies_non_success_runs_and_looks_past_cancelled_bursts(self):
+        good = "1" * 40
+        cancelled_after_upload = "2" * 40
+        partial_linux_ok = "3" * 40
+        queued_runs = [
+            self.prepared_run("4" * 40, 200 + i) | {"status": "queued", "conclusion": None}
+            for i in range(15)
+        ]
+        cancelled_empty = []
+        for i in range(12):
+            run_id = 150 + i
+            cancelled_empty.append(self.prepared_run("5" * 40, run_id, conclusion="cancelled"))
+            self.write_prepared_artifacts(run_id)
+        # Run 120: cancelled after uploading qualified-linux-1 (post-step cancellation) -> rejected!
+        self.write_prepared_artifacts(120, self.prepared_artifact(cancelled_after_upload, 120, 501))
+        self.write_prepared_jobs(120, 1, self.prepared_job(cancelled_after_upload, 120, conclusion="cancelled"))
+        # Run 110: Linux succeeded while macOS was cancelled -> Linux ready, macOS false!
+        self.write_prepared_artifacts(
+            110,
+            self.prepared_artifact(partial_linux_ok, 110, 502),
+            self.prepared_artifact(partial_linux_ok, 110, 503, platform="macos"),
+        )
+        self.write_prepared_jobs(
+            110, 1,
+            self.prepared_job(partial_linux_ok, 110, conclusion="success"),
+            self.prepared_job(partial_linux_ok, 110, platform="macos", conclusion="cancelled"),
+        )
+        # Run 100: older completed+success run with both platforms behind 15 queued + 12 cancelled runs!
+        self.write_prepared_artifacts(
+            100,
+            self.prepared_artifact(good, 100, 504),
+            self.prepared_artifact(good, 100, 505, platform="macos"),
+        )
+        self.write_prepared_runs(
+            *queued_runs,
+            *cancelled_empty,
+            self.prepared_run(cancelled_after_upload, 120, conclusion="cancelled"),
+            self.prepared_run(partial_linux_ok, 110, conclusion="cancelled"),
+            self.prepared_run(good, 100, conclusion="success"),
+        )
+        result = self.run_actions("qualified-commits", env={"GITHUB_REPOSITORY_ID": "94"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.splitlines(), [f"{partial_linux_ok}\tfalse", f"{good}\ttrue"])
 
     def write_linux_fixture(self, dist, sha, *, appimage=True, notes=None):
         shutil.copy2(ROOT / "scripts/release-metadata", self.repo / "scripts/release-metadata")

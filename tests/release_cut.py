@@ -136,6 +136,20 @@ case "$1 $2" in
         mkdir -p "$FIXTURE/statuses"
         printf '{"sha":"%s","statuses":[{"context":"cagents/fw16-tests","state":"success"}]}\n' "$sha" \
             > "$FIXTURE/statuses/$sha" ;;
+    "api --method")
+        [[ $3 == GET ]] || exit 99
+        case $4 in
+            repos/*/actions/workflows/release.yml/runs)
+                [[ -e $FIXTURE/qualified-runs ]] || exit 1
+                cat "$FIXTURE/qualified-runs" ;;
+            repos/*/actions/runs/*/artifacts)
+                run=${4%/artifacts}
+                cat "$FIXTURE/qualified-artifacts-${run##*/}" ;;
+            repos/*/*)
+                [[ $4 != */*/*/* ]] || exit 99
+                echo 94 ;;
+            *) exit 99 ;;
+        esac ;;
     "api repos/"*/status\?per_page=100)
         [[ ! -e $FIXTURE/status-read-fails ]] || exit 1
         sha=${2%/status\?per_page=100}
@@ -350,7 +364,7 @@ class ReleaseCut(unittest.TestCase):
         self.bundles = []
         self.write_status()
         # The stand-in host only sees system tools and the executables its fixture supplies.
-        self.env = {key: value for key, value in os.environ.items() if not key.startswith(("CAGENTS_", "GIT_"))} | {
+        self.env = {key: value for key, value in os.environ.items() if not key.startswith(("CAGENTS_", "GIT_", "GITHUB_"))} | {
             "HOME": str(self.home), "FIXTURE": str(self.root), "PATH": f"{self.bin}:/usr/bin:/bin",
             "CAGENTS_RELEASE_BUNDLES": str(self.root / "bundles"), "XDG_STATE_HOME": str(self.home / ".state"),
             "CAGENTS_RELEASE_REHEARSAL_ROOT": str(self.root / "cr")}
@@ -1975,6 +1989,73 @@ exec /usr/bin/git "$@"
         self.assertNotEqual(result.returncode, 0)
         self.assertIn(f"on origin at {self.feature} but not published", result.stderr)
         self.assertIn(f"scripts/release cut --commit {self.feature} --key KEY", result.stderr)
+
+    def test_cut_for_actions_prefers_qualified_actions_bundles_over_missing_local_prebuild(self):
+        # Neither commit has a local fw16 prebuild bundle, only passing fw16 test verdicts.
+        verdicts = self.host / ".local/state/cagents-main-sentinel/verdicts"
+        verdicts.mkdir(parents=True, exist_ok=True)
+        for sha in (self.feature, self.fix):
+            (verdicts / f"{sha}.json").write_text(json.dumps({"sha": sha, "passed": True}))
+
+        def write_run(run_id, sha, platforms):
+            artifacts = []
+            for idx, platform in enumerate(platforms, start=1):
+                artifacts.append({
+                    "id": run_id * 10 + idx,
+                    "name": f"qualified-{platform}-1",
+                    "expired": False,
+                    "workflow_run": {
+                        "id": run_id,
+                        "repository_id": 94,
+                        "head_repository_id": 94,
+                        "head_sha": sha,
+                        "head_branch": "main",
+                    },
+                })
+            (self.root / f"qualified-artifacts-{run_id}").write_text(json.dumps({"artifacts": artifacts}))
+            return {
+                "id": run_id,
+                "path": ".github/workflows/release.yml",
+                "head_branch": "main",
+                "event": "workflow_dispatch",
+                "status": "completed",
+                "conclusion": "success",
+                "head_sha": sha,
+                "repository": {"id": 94},
+                "head_repository": {"id": 94},
+            }
+
+        # Tip (self.fix) has both Linux and macOS qualified on Actions, even with zero local fw16 prebuilds.
+        (self.root / "qualified-runs").write_text(json.dumps({
+            "workflow_runs": [
+                write_run(11, self.feature, ("linux",)),
+                write_run(12, self.fix, ("linux", "macos")),
+            ]
+        }))
+        result = self.release("cut", "--actions")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Linux and Apple Silicon bundles ready", result.stdout)
+        self.assertEqual(self.git("rev-parse", "v0.2.4^{commit}"), self.fix)
+        self.assertFalse(any(line.startswith("pin ") for line in self.log("prebuild.log")))
+
+        # An outside_code verdict on tip must NOT be selected; cut falls back to behind > 0
+        # without falsely printing "Selected GitHub Actions qualified commit".
+        self.git("tag", "-d", "v0.2.4")
+        (verdicts / f"{self.fix}.json").write_text(json.dumps({"sha": self.fix, "passed": True, "outside_code": True}))
+        behind = self.release("cut", "--actions")
+        self.assertNotEqual(behind.returncode, 0)
+        self.assertIn(f"--commit {self.feature}", behind.stderr)
+        self.assertNotIn("Selected GitHub Actions qualified commit", behind.stdout)
+
+        # --wait skips querying qualified-commits and never prints a stale selection.
+        (self.root / "gh.log").unlink(missing_ok=True)
+        (verdicts / f"{self.fix}.json").write_text(json.dumps({"sha": self.fix, "passed": True}))
+        self.bundle(self.fix, where=self.root / "waiting")
+        waited = self.release("cut", "--actions", "--wait")
+        self.assertEqual(waited.returncode, 0, waited.stderr)
+        self.assertEqual(self.git("rev-parse", "v0.2.4^{commit}"), self.fix)
+        self.assertNotIn("Selected GitHub Actions qualified commit", waited.stdout)
+        self.assertFalse(any("release.yml/runs" in line for line in self.log("gh.log")))
 
 
 if __name__ == "__main__":

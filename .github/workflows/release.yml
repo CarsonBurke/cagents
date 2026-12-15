@@ -7,7 +7,8 @@ name: Release
 # published only once its update is rehearsed:
 #   scripts/release rehearse VERSION --from-draft
 #   scripts/release publish VERSION --actions
-# Run by hand on main, it builds and smoke-tests that exact commit for later use.
+# Run on main (automatically by fw16's sentinel after a passing test pass, or
+# by hand), it builds and smoke-tests that exact commit for later reuse.
 # See docs/releasing.md#signing-in-github-actions.
 on:
   push:
@@ -23,12 +24,13 @@ on:
 permissions:
   contents: read
 
-# A tag runs once at a time. Releases are not serialized with one another: a
-# shared group would cancel a waiting run when a third arrives. Publication
-# refuses a release when a newer one is out.
+# A tag runs once at a time and is never cancelled by another tag. Releases are
+# not serialized with one another: a shared group would cancel a waiting run
+# when a third arrives. Manual or sentinel-dispatched qualification runs on main
+# cancel superseded in-progress main qualifications when main moves on.
 concurrency:
   group: release-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' }}
 
 jobs:
   admit:
