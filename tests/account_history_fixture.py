@@ -130,6 +130,72 @@ class AccountHistoryFixture(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="account-history-", dir="/var/tmp") as root:
             with self.assertRaises(SystemExit):
                 FIXTURE.seed(Path(root))
+            with self.assertRaises(SystemExit):
+                FIXTURE.prepare_codex_homes(Path(root), count=2)
+
+    def test_prepare_codex_homes_seeds_ten_scale_accounts_with_fourteen_day_history(self):
+        with tempfile.TemporaryDirectory(prefix="account-history-scale-", dir="/var/tmp") as root:
+            root = Path(root)
+            (root / ".cagents-fixture-root").touch()
+            home = root / "home"
+            home.mkdir()
+            now = int(time.time())
+            linked = FIXTURE.prepare_codex_homes(home, count=10, run_out=True, seed=7, now=now)
+            self.assertEqual(len(linked), 9)
+            self.assertEqual(linked[0], "scale-codex-02")
+            self.assertEqual(linked[-1], "scale-codex-10")
+
+            entries = {}
+            for rel in [".codex", *linked]:
+                target = home / rel
+                email = (target / "fixture-account-email").read_text().strip()
+                self.assertTrue(email.endswith("@scale.test"), email)
+                limits = json.loads((target / "fixture-rate-limits.json").read_text())["rateLimits"]
+                entries[f"codex:{target.resolve()}"] = {
+                    "identity": {"email": email, "organization": None, "plan": "plus"},
+                    "snapshot": {
+                        "observed_at": now * 1000,
+                        "windows": [
+                            {
+                                "key": "primary",
+                                "kind": "Session",
+                                "label": "5h",
+                                "used": limits["primary"]["usedPercent"] / 100.0,
+                                "resets_at": limits["primary"]["resetsAt"],
+                                "span_secs": 18000,
+                                "binding": False,
+                            },
+                            {
+                                "key": "secondary",
+                                "kind": "Weekly",
+                                "label": "Weekly",
+                                "used": limits["secondary"]["usedPercent"] / 100.0,
+                                "resets_at": limits["secondary"]["resetsAt"],
+                                "span_secs": 7 * 86400,
+                                "binding": False,
+                            },
+                        ],
+                    },
+                }
+
+            cache = root / "cache"
+            cache.mkdir()
+            (cache / "account-usage.json").write_text(json.dumps({"version": 1, "entries": entries}))
+            counts = FIXTURE.seed(cache, days=14, seed=7)
+            self.assertEqual(len(counts), 10)
+            history = decode((cache / "account-usage-history.bin").read_bytes())
+            self.assertEqual(len(history), 10)
+            for key, account in history.items():
+                weekly = account["windows"]["secondary"]["points"]
+                self.assertGreater(len(weekly), 40, key)
+                self.assertLessEqual(len(weekly), FIXTURE.MAX_POINTS, key)
+                self.assertGreaterEqual(weekly[0][0], now - 14 * 86400)
+                self.assertEqual(weekly[-1][1], now)
+                # Overnight gaps are present (> 45 min between consecutive runs).
+                self.assertTrue(
+                    any(later[0] - earlier[1] > 45 * 60 for earlier, later in zip(weekly, weekly[1:])),
+                    key,
+                )
 
 
 if __name__ == "__main__":

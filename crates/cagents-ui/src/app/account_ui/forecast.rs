@@ -141,6 +141,9 @@ pub struct Forecasts {
     /// The span either side of now the charts were plotted over, which the
     /// reader's choice runs ahead of until they are plotted again.
     pub range: ChartRange,
+    /// Whether the selected device cannot supply usage history (for example,
+    /// a remote daemon without `AccountsHistory`).
+    pub history_unavailable: bool,
     /// The history file's modification time when it was read, so an
     /// unchanged file is not read again.
     stamp: Option<SystemTime>,
@@ -152,6 +155,9 @@ pub(super) struct Input {
     pub id: AccountId,
     /// What the pane calls the account.
     pub name: String,
+    /// The daemon-canonical cache key when reading a remote device's history,
+    /// so symlinks or host-specific paths on the remote still match.
+    pub cache_key: Option<String>,
     pub account: Account,
     pub snapshot: Option<UsageSnapshot>,
     /// Whether the pane lists the account, so it counts toward its pool.
@@ -251,7 +257,56 @@ pub(super) fn compute(
     } else {
         Arc::new(cache.history(now))
     };
-    forecast(inputs, history, stamp, previous, now, range)
+    forecast(inputs, history, stamp, false, previous, now, range)
+}
+
+/// Reads usage history from the selected remote daemon and forecasts `inputs`
+/// as of `now`, Unix milliseconds. Blocking.
+pub(super) fn compute_remote(
+    inputs: Vec<Input>,
+    previous: &Forecasts,
+    now: u64,
+    range: ChartRange,
+) -> Forecasts {
+    compute_from_remote_result(
+        inputs,
+        crate::device_service::request_accounts_history(),
+        previous,
+        now,
+        range,
+    )
+}
+
+/// Computes remote forecasts from an [`crate::device_service::request_accounts_history`]
+/// reply: `Ok(None)` records that this device lacks `AccountsHistory`; an
+/// error keeps the previous history rather than claiming it is unsupported.
+pub(super) fn compute_from_remote_result(
+    inputs: Vec<Input>,
+    result: Result<Option<UsageHistory>, String>,
+    previous: &Forecasts,
+    now: u64,
+    range: ChartRange,
+) -> Forecasts {
+    let (history, history_unavailable) = match result {
+        Ok(Some(mut history)) => {
+            history.hide_future(now);
+            (Arc::new(history), false)
+        }
+        Ok(None) => (Arc::new(UsageHistory::default()), true),
+        Err(error) => {
+            tracing::debug!(%error, "remote account usage history could not be read");
+            (previous.history.clone(), previous.history_unavailable)
+        }
+    };
+    forecast(
+        inputs,
+        history,
+        None,
+        history_unavailable,
+        previous,
+        now,
+        range,
+    )
 }
 
 /// [`compute`] from `history`, read when its file had the modification
@@ -260,6 +315,7 @@ fn forecast(
     inputs: Vec<Input>,
     history: Arc<UsageHistory>,
     stamp: Option<SystemTime>,
+    history_unavailable: bool,
     previous: &Forecasts,
     now: u64,
     range: ChartRange,
@@ -285,8 +341,8 @@ fn forecast(
             )
         });
         let series = input
-            .account
-            .cache_key()
+            .cache_key
+            .or_else(|| input.account.cache_key())
             .and_then(|key| history.accounts.get(&key));
         let forecast = |kind| {
             let snapshot = snapshot?;
@@ -349,8 +405,7 @@ fn forecast(
                 .filter_map(|forecast| forecast.pace.central())
                 .collect();
             let pace = (!paces.is_empty()).then(|| paces.iter().sum::<f64>() / paces.len() as f64);
-            let learning = pace
-                .is_none()
+            let learning = (!history_unavailable && pace.is_none())
                 .then(|| {
                     weekly
                         .iter()
@@ -404,6 +459,7 @@ fn forecast(
         providers,
         next_up: next_ups,
         range,
+        history_unavailable,
         stamp,
         history: history.clone(),
     };
@@ -1033,6 +1089,7 @@ mod tests {
         Input {
             id: account.id(),
             name: format!("account {key}"),
+            cache_key: None,
             account,
             snapshot: Some(snapshot),
             listed: true,
@@ -1177,7 +1234,15 @@ mod tests {
                 .expect("the pool has history to chart")
         };
         let run = |previous: &Forecasts, range| {
-            forecast(inputs(), history.clone(), None, previous, NOW_MS, range)
+            forecast(
+                inputs(),
+                history.clone(),
+                None,
+                false,
+                previous,
+                NOW_MS,
+                range,
+            )
         };
         // Now is taken at the last whole step of the chart's grid.
         let spans = |chart: &UsageChartData, days: u64| {
@@ -1291,5 +1356,90 @@ mod tests {
             run_out_range(NOW + 2 * HOUR, NOW + 2 * HOUR + 60, NOW),
             None
         );
+    }
+
+    #[test]
+    fn remote_history_unsupported_marks_unavailable_and_suppresses_learning_copy() {
+        let inputs = vec![input(1, 0.4, 3 * DAY), input(2, 0.2, 5 * DAY)];
+        let forecasts = compute_from_remote_result(
+            inputs,
+            Ok(None),
+            &Forecasts::default(),
+            NOW_MS,
+            ChartRange::ThreeDays,
+        );
+        assert!(forecasts.history_unavailable);
+        let provider = forecasts
+            .providers
+            .get(&Provider::Claude)
+            .expect("pool summary is still computed from snapshots");
+        assert!(provider.chart.is_none());
+        assert!(provider.learning.is_none());
+        assert!(provider.latest_reading.is_none());
+        assert_eq!(
+            pool_outlook(provider, NOW, |_| Some("account".into())),
+            None,
+            "unsupported device must not claim history is still warming up"
+        );
+    }
+
+    #[test]
+    fn remote_history_matches_remote_cache_key_and_preserves_history_on_transient_error() {
+        use crate::account::history::{AccountHistory, Point, UsageHistory, WindowHistory};
+
+        let mut account_input = input(1, 0.4, 3 * DAY);
+        let remote_key = "claude:/remote/canonical/home".to_owned();
+        account_input.cache_key = Some(remote_key.clone());
+
+        let mut history = UsageHistory::default();
+        let mut account_history = AccountHistory::default();
+        account_history.windows.insert(
+            "weekly".into(),
+            WindowHistory {
+                kind: WindowKind::Weekly,
+                label: "Weekly".into(),
+                span_secs: Some(7 * DAY),
+                points: vec![Point {
+                    from: NOW - 2 * DAY,
+                    until: NOW,
+                    used: 4_000,
+                    resets_at: Some((NOW + 3 * DAY) as i64),
+                }],
+            },
+        );
+        history.accounts.insert(remote_key, account_history);
+
+        let loaded = compute_from_remote_result(
+            vec![account_input],
+            Ok(Some(history)),
+            &Forecasts::default(),
+            NOW_MS,
+            ChartRange::ThreeDays,
+        );
+        assert!(!loaded.history_unavailable);
+        let chart = loaded.providers[&Provider::Claude]
+            .chart
+            .clone()
+            .expect("remote cache key matches history");
+
+        // A transient error keeps the already-loaded history and does not claim
+        // the device lacks AccountsHistory.
+        let mut account_input = input(1, 0.4, 3 * DAY);
+        account_input.cache_key = Some("claude:/remote/canonical/home".to_owned());
+        let after_error = compute_from_remote_result(
+            vec![account_input],
+            Err("device busy".into()),
+            &loaded,
+            NOW_MS,
+            ChartRange::ThreeDays,
+        );
+        assert!(!after_error.history_unavailable);
+        assert!(Arc::ptr_eq(
+            &chart,
+            after_error.providers[&Provider::Claude]
+                .chart
+                .as_ref()
+                .expect("previous remote chart retained across transient error"),
+        ));
     }
 }
