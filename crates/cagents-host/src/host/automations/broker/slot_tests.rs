@@ -52,6 +52,7 @@ impl SlotFixture {
             attention: Mutex::default(),
             notifications: Mutex::default(),
             slots: Mutex::default(),
+            unretired: Mutex::default(),
         }));
         registry
             .lock()

@@ -1333,7 +1333,9 @@ impl Registry {
             )
             .map_err(|error| error.to_string())?;
         let records = query
-            .query_map([only.map(|id| id.to_string())], |row| row.get::<_, String>(0))
+            .query_map([only.map(|id| id.to_string())], |row| {
+                row.get::<_, String>(0)
+            })
             .map_err(|error| error.to_string())?
             .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(|error| error.to_string())?;

@@ -151,6 +151,24 @@ pub(in crate::host) struct Broker {
 /// precheck worker, whose retries no other event announces.
 const OWNED_WORK_RECHECK: Duration = Duration::from_secs(60);
 
+fn warn_slot_retry(firing: Uuid, error: &str) {
+    let diagnostic: String = error
+        .chars()
+        .flat_map(char::escape_default)
+        .take(512)
+        .collect();
+    tracing::warn!(%firing, error = %diagnostic, "cannot start an automation firing that waits for an agent slot");
+}
+
+fn warn_history_maintenance(error: &str) {
+    let diagnostic: String = error
+        .chars()
+        .flat_map(char::escape_default)
+        .take(512)
+        .collect();
+    tracing::warn!(error = %diagnostic, "automation history maintenance is temporarily unavailable");
+}
+
 impl Broker {
     pub(super) fn start(host: &SharedHost, root: PathBuf) -> Result<Self, String> {
         let cleanup = open_precheck_census(&root).map_err(|error| error.to_string())?;
@@ -359,16 +377,15 @@ impl Handle {
     /// [`service::retire_expired_reuse`]. Returns how soon to look again.
     /// The caller holds shared control admission.
     fn retire_expired_reuse(&self, host: &SharedHost, only: Option<Uuid>) -> Option<Duration> {
-        let done = match service::now()
-            .and_then(|now| service::retire_expired_reuse(host, &self.0.registry, only, now).map(|done| (now, done)))
-        {
+        let (now, done) = match service::now().and_then(|now| {
+            service::retire_expired_reuse(host, &self.0.registry, only, now).map(|done| (now, done))
+        }) {
             Ok(done) => done,
             Err(error) => {
                 tracing::warn!(%error, "cannot check automations' reuse times");
                 return Some(OWNED_WORK_RECHECK);
             }
         };
-        let (now, done) = done;
         let mut unretired = self.0.unretired.lock().unwrap_or_else(|p| p.into_inner());
         for (agent, error) in &done.failed {
             if unretired.insert(*agent) {

@@ -4117,9 +4117,7 @@ impl Draft {
             let times = self.reuse_times();
             let chosen = times.iter().position(|time| *time == self.reuse_minutes);
             schedule = schedule
-                .push(crate::design::caption(
-                    "Start over when idle for",
-                ))
+                .push(crate::design::caption("Start over when idle for"))
                 .push(crate::ui_controls::field::select(
                     times.into_iter().map(reuse_time_label).collect::<Vec<_>>(),
                     chosen,

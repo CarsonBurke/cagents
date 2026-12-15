@@ -2031,7 +2031,8 @@ fn a_reused_agent_idle_past_its_reuse_time_stops_and_the_next_run_starts_anew() 
     assert_eq!(reused(), Some(first.agent));
     let expires = first.finished_ms.unwrap() + 60_000;
 
-    let early = service::retire_expired_reuse(&host, &registry(&host).unwrap(), None, expires - 1).unwrap();
+    let early =
+        service::retire_expired_reuse(&host, &registry(&host).unwrap(), None, expires - 1).unwrap();
     assert_eq!(early.next, Some(expires));
     assert!(early.failed.is_empty() && !early.settling);
     assert_eq!(reused(), Some(first.agent), "not idle long enough yet");
@@ -2041,7 +2042,8 @@ fn a_reused_agent_idle_past_its_reuse_time_stops_and_the_next_run_starts_anew() 
         &registry(&host).unwrap(),
         Some(automation.id),
         expires,
-    ).unwrap();
+    )
+    .unwrap();
     assert!(late.failed.is_empty(), "{:?}", late.failed);
     assert_eq!(late.next, None);
     assert_eq!(reused(), None);
