@@ -333,8 +333,6 @@ impl Cagents {
         self.hand_to_system_as(&path, shown.title.clone(), false)
     }
 
-    /// Opens a local file, or folder, with the application the system
-    /// chooses for it, through the same opener as a web link.
     /// Opens `path` with the application the system opens it with. In a
     /// device window it names the device's file: a file is copied here
     /// first, and a folder opens in Device files.
@@ -346,6 +344,8 @@ impl Cagents {
         }
     }
 
+    /// Opens a local file, or folder, with the application the system
+    /// chooses for it, through the same opener as a web link.
     pub(super) fn open_file_in_system(&mut self, path: PathBuf) -> Task<Message> {
         if self.workspace_inputs_blocked() {
             return Task::none();
