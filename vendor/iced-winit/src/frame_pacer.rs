@@ -11,10 +11,9 @@
 //! about half a core each.
 //!
 //! [`FramePacer`] holds a `CADisplayLink` from the window's content view,
-//! which follows the display the view is on, including ProMotion's variable
-//! rate. It stays paused until an animation asks for a frame, then requests
-//! one redraw at the next display refresh and pauses again, so an idle window
-//! takes no display callbacks.
+//! which follows the display the view is on. It stays paused until an
+//! animation asks for a frame, then requests one redraw at the next display
+//! refresh and pauses again, so an idle window takes no display callbacks.
 
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 

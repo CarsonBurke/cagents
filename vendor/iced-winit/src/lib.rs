@@ -1638,6 +1638,16 @@ async fn run_instance<P>(
                 } else {
                     window.state.update(&program, window.raw.as_ref(), &event);
 
+                    if matches!(
+                        event,
+                        winit::event::WindowEvent::Moved(_)
+                            | winit::event::WindowEvent::ScaleFactorChanged {
+                                ..
+                            }
+                    ) {
+                        window.display_may_have_changed();
+                    }
+
                     #[cfg(wayland_platform)]
                     if matches!(
                         event,

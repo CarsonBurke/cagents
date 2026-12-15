@@ -266,8 +266,9 @@ showed.
 On macOS each window now holds a paused `CADisplayLink` from its content view
 (`frame_pacer`). Such an animation unpauses it, and the link's next callback
 requests one redraw and pauses it again, so animations follow the refresh
-rate of the display the window is on, including ProMotion's, and an idle
-window takes no display callbacks. Before macOS 14, where views provide no
-display link, the next frame is scheduled one refresh interval of the
-window's monitor ahead. Other platforms keep the immediate request. Remove
+rate of the display the window is on, and an idle window takes no display
+callbacks. Before macOS 14, where views provide no display link, the next
+frame is due one refresh interval of the window's display after the current
+frame started; the interval is looked up again when the window moves or
+changes scale. Other platforms keep the immediate request. Remove
 this backport when the pinned dependency paces animation frames on macOS.

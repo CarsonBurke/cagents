@@ -90,6 +90,10 @@ where
                 ),
                 #[cfg(target_os = "macos")]
                 frame_pacer,
+                #[cfg(target_os = "macos")]
+                frame_started_at: None,
+                #[cfg(target_os = "macos")]
+                refresh_interval: None,
                 raw: window,
                 #[cfg(wayland_platform)]
                 keyboard_layout: None,
@@ -209,6 +213,13 @@ where
     /// that its display link is invalidated while the view still exists.
     #[cfg(target_os = "macos")]
     frame_pacer: Option<crate::frame_pacer::FramePacer>,
+    /// Where the window has no display link: when the current frame started,
+    /// and the refresh interval of the window's display, looked up once
+    /// until the window moves or changes scale.
+    #[cfg(target_os = "macos")]
+    frame_started_at: Option<Instant>,
+    #[cfg(target_os = "macos")]
+    refresh_interval: Option<std::time::Duration>,
     pub raw: Arc<dyn winit::window::Window>,
     #[cfg(wayland_platform)]
     pub(crate) keyboard_layout: Option<winit_wayland::KeyboardLayout>,
@@ -345,7 +356,8 @@ where
     /// Asks for a redraw at the display's next refresh. Wayland's frame
     /// callbacks and a FIFO swapchain's blocking acquire pace an immediate
     /// request. A windowed `CAMetalLayer` does not, so on macOS a display
-    /// link does, or, before macOS 14, a deadline one refresh away.
+    /// link does, or, before macOS 14, a deadline one refresh interval after
+    /// the current frame started.
     #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
     fn request_next_frame(&mut self, now: Instant) {
         #[cfg(target_os = "macos")]
@@ -353,7 +365,8 @@ where
             if let Some(pacer) = &self.frame_pacer {
                 pacer.request_frame();
             } else {
-                self.animation_at = Some(now + self.refresh_interval());
+                let started = self.frame_started_at.unwrap_or(now);
+                self.animation_at = Some(started + self.refresh_interval());
             }
         }
         #[cfg(not(target_os = "macos"))]
@@ -363,16 +376,30 @@ where
     /// The refresh interval of the display the window is on, or 60 Hz's
     /// where the platform does not report it.
     #[cfg(target_os = "macos")]
-    fn refresh_interval(&self) -> std::time::Duration {
-        self.raw
-            .current_monitor()
-            .and_then(|monitor| monitor.current_video_mode())
-            .and_then(|mode| mode.refresh_rate_millihertz())
-            .map_or(std::time::Duration::from_micros(16_667), |millihertz| {
-                std::time::Duration::from_secs_f64(
-                    1_000.0 / f64::from(millihertz.get()),
+    fn refresh_interval(&mut self) -> std::time::Duration {
+        *self.refresh_interval.get_or_insert_with(|| {
+            self.raw
+                .current_monitor()
+                .and_then(|monitor| monitor.current_video_mode())
+                .and_then(|mode| mode.refresh_rate_millihertz())
+                .map_or(
+                    std::time::Duration::from_micros(16_667),
+                    |millihertz| {
+                        std::time::Duration::from_secs_f64(
+                            1_000.0 / f64::from(millihertz.get()),
+                        )
+                    },
                 )
-            })
+        })
+    }
+
+    /// Notes that the window may be on another display, whose refresh
+    /// interval paces its animations where it has no display link.
+    pub fn display_may_have_changed(&mut self) {
+        #[cfg(target_os = "macos")]
+        {
+            self.refresh_interval = None;
+        }
     }
 
     /// Notes that a frame has started, which satisfies a paced animation
@@ -381,6 +408,8 @@ where
         #[cfg(target_os = "macos")]
         if let Some(pacer) = &self.frame_pacer {
             pacer.cancel();
+        } else {
+            self.frame_started_at = Some(Instant::now());
         }
     }
 
