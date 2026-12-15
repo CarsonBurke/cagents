@@ -5986,7 +5986,7 @@ fn drawing_and_regrouping_a_tool_row_do_not_read_its_input_again() {
     assert_eq!(turns[0].summary, runtime.turns[0].summary);
     // Opening the row forms its presentation again, from the same call.
     let shown = runtime.snapshot.items[0].clone();
-    let previous = runtime.cache.remove(&item.id);
+    let previous = runtime.cache.edit().remove(&item.id);
     let reopened = CachedItem::updated(
         &shown.content,
         runtime.syntax_theme,
@@ -9968,7 +9968,7 @@ fn an_open_reasoning_row_shows_its_text_once() {
     assert_eq!(title(&closed), 1, "{closed:?}");
     assert!(!closed.iter().any(|text| text.contains("toolchain")));
     let row = runtime.row_target(&thought);
-    runtime.row_expansions.push((row, true));
+    runtime.row_expansions.edit().push((row, true));
     let open = texts(&runtime);
     assert_eq!(title(&open), 1, "the open row repeats its title: {open:?}");
     assert!(
@@ -10790,11 +10790,11 @@ fn image_handle_changes_invalidate_retained_turns_even_without_a_loading_frame()
         at: None,
     }];
     let (mut runtime, _) = frame_cost::live_runtime(&items);
-    let cached = runtime.cache.get_mut("image").unwrap();
+    let cached = runtime.cache.edit().get_mut("image").unwrap();
     cached.image_source = None;
     cached.image = Some(iced::widget::image::Handle::from_rgba(1, 1, vec![0; 4]));
     let before = fingerprints(&runtime, true);
-    runtime.cache.get_mut("image").unwrap().image =
+    runtime.cache.edit().get_mut("image").unwrap().image =
         Some(iced::widget::image::Handle::from_rgba(1, 1, vec![255; 4]));
     assert_ne!(before, fingerprints(&runtime, true));
 }

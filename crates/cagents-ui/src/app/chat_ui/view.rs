@@ -3,10 +3,12 @@ use super::*;
 use iced_accessibility::accesskit::Live;
 
 mod schedule;
+mod transcript_memo;
 pub(super) use schedule::{ScheduleStop, stop_prompt};
 pub(in crate::app) use schedule::{
     changes_at as schedule_changes_at, row_headline as schedule_row_headline,
 };
+pub(super) use transcript_memo::{DirtyTranscript, TranscriptMemo};
 
 #[derive(Clone, Copy)]
 enum ViewTransition<'a> {
@@ -2979,6 +2981,8 @@ pub(super) struct ScrollAliases {
     scope: Option<String>,
     item_count: usize,
     turns: revised::Stamp,
+    snapshot: std::sync::Weak<Snapshot>,
+    item_ids: Option<revised::Stamp>,
     aliases: std::rc::Rc<scroll::Aliases>,
 }
 
@@ -4199,17 +4203,21 @@ impl Runtime {
         let presented = child.map_or(items.as_slice(), |child| child.items.as_slice());
         let turns = self.turns.stamp();
         let mut memo = self.scroll_aliases.borrow_mut();
+        let parent_ids_unchanged =
+            scope.is_none() && self.snapshot_synced.as_ptr() == Arc::as_ptr(&self.snapshot);
         // The visible transcript's IDs and the parent's step grouping name
         // the anchors. A streamed edit to a row's text changes neither.
         if let Some(memo) = memo.as_ref().filter(|memo| {
             memo.scope.as_deref() == scope
                 && memo.turns == turns
                 && memo.item_count == presented.len()
-                && memo
-                    .aliases
-                    .item_names()
-                    .take(memo.item_count)
-                    .eq(presented.iter().map(|item| item.id.as_str()))
+                && (memo.snapshot.as_ptr() == Arc::as_ptr(&self.snapshot)
+                    || (parent_ids_unchanged && memo.item_ids == Some(self.parent_item_ids_stamp))
+                    || memo
+                        .aliases
+                        .item_names()
+                        .take(memo.item_count)
+                        .eq(presented.iter().map(|item| item.id.as_str())))
         }) {
             return memo.aliases.clone();
         }
@@ -4231,6 +4239,8 @@ impl Runtime {
             scope: scope.map(str::to_owned),
             item_count: presented.len(),
             turns,
+            snapshot: Arc::downgrade(&self.snapshot),
+            item_ids: scope.is_none().then_some(self.parent_item_ids_stamp),
             aliases: aliases.clone(),
         });
         aliases
@@ -4798,6 +4808,7 @@ impl Runtime {
             Unloaded::default()
         };
         let mut transcript = VirtualRows::new();
+        let mut main_transcript = None;
         let child_has_activity = selected
             .is_some_and(|agent| self.closing_activity(transitioning, Some(agent)).is_some());
         if let Some(agent) = selected.filter(|_| show_transcript) {
@@ -5037,171 +5048,18 @@ impl Runtime {
                         .into(),
                 );
             }
+            if let Some((glyph, label)) = self.closing_activity(transitioning, Some(agent)) {
+                transcript.push(self.closing_row(glyph, label, None, Some(agent)));
+            }
         } else if show_transcript {
-            // History the transcript cache holds is space the scrollbar
-            // spans; only history the provider still has to send is asked
-            // for with a control.
-            if unloaded.before > 0.0 {
-                let height = unloaded.before;
-                transcript.lazy(
-                    HISTORY_BEFORE_KEY,
-                    u64::from(height.to_bits()),
-                    height,
-                    Vec::new(),
-                    // Set apart as the paging control it stands in for.
-                    Some(Rhythm::Opening),
-                    0.0,
-                    move || super::unloaded::space(height),
-                );
-            } else if snapshot.has_earlier {
-                transcript.push(earlier_history_view(
-                    target,
-                    self.paging() == Some(Page::Earlier),
-                    self.disconnected || self.paging().is_some(),
-                ));
-            }
-            let unanchored = |incident: &&failure::Incident| {
-                !incident.active_recovery
-                    && incident.child_scope.is_none()
-                    && incident.anchor.is_none()
-            };
-            // A pane that shows why its conversation couldn't open is not
-            // waiting for a first message; inviting one would contradict it.
-            if self.turns.is_empty()
-                && self.local_prompt().is_none()
-                && !self.closed_elsewhere
-                && !self
-                    .failure_ui
-                    .incidents
-                    .iter()
-                    .any(|incident| unanchored(&incident))
-            {
-                // The empty state says what to do. It used to show whatever the
-                // adapter's last status detail was, which meant an empty
-                // conversation greeted the reader with a connection state instead
-                // of an invitation; the status line is where a state belongs.
-                // A conversation another window started is not asking for a
-                // first message, so it does not invite one while it comes up.
-                transcript.push(
-                    widget::container(
-                        design::transcript(if self.provider_coming_up() {
-                            "This conversation is starting."
-                        } else {
-                            "Your conversation appears here. Send a message to begin."
-                        })
-                        .class(cosmic::theme::Text::Custom(design::muted_text)),
-                    )
-                    .center_x(Length::Fill)
-                    .padding(space::XXL)
-                    .into(),
-                );
-            }
-            for incident in self.failure_ui.incidents.iter().filter(unanchored) {
-                self.push_notice(&mut transcript, incident, reset_controls.as_ref());
-            }
-            // Each row an exchange draws, and the gap above it.
-            transcript.children.reserve(
-                self.turns
-                    .iter()
-                    .map(|turn| 2 * (turn.prompt.len() + turn.prose.len() + 1))
-                    .sum(),
-            );
-            for turn in &self.turns {
-                self.push_turn_rows_noticed(
-                    &mut transcript,
-                    turn,
-                    content_width,
-                    markdown_settings,
-                    dark,
-                    reset_controls.as_ref(),
-                );
-            }
-            // An answer that closes the transcript carries this in its own
-            // footer, so the time is said once.
-            if let Some(notice) = self.unknown_outcome_notice() {
-                transcript.push(notice);
-            } else if let Some((caption, full)) = self.closing_caption()
-                && self.closing_answer().is_none()
-            {
-                transcript.push(
-                    widget::tooltip(
-                        design::caption(caption)
-                            .class(cosmic::theme::Text::Custom(design::muted_text)),
-                        design::caption(full),
-                        widget::tooltip::Position::Top,
-                    )
-                    .into(),
-                );
-            }
-            if unloaded.after > 0.0 {
-                let height = unloaded.after;
-                transcript.lazy(
-                    HISTORY_AFTER_KEY,
-                    u64::from(height.to_bits()),
-                    height,
-                    Vec::new(),
-                    // Set apart as the paging control it stands in for.
-                    Some(Rhythm::Opening),
-                    0.0,
-                    move || super::unloaded::space(height),
-                );
-            }
-            if let Some(queued) = &self.queued {
-                transcript.push(self.queued_view(queued));
-            }
-            for unconfirmed in self
-                .commands
-                .unconfirmed()
-                .iter()
-                .filter(|unconfirmed| unconfirmed.outgoing.in_transcript())
-            {
-                transcript.push(self.local_prompt_view(
-                    &unconfirmed.outgoing.prompt,
-                    LocalStatus::Unconfirmed(
-                        unconfirmed.outgoing.delivery,
-                        self.can_retry(unconfirmed),
-                    ),
-                    None,
-                ));
-            }
-            for outgoing in self
-                .commands
-                .accepted()
-                .filter(|outgoing| outgoing.in_transcript())
-            {
-                transcript.push(self.local_prompt_view(&outgoing.prompt, LocalStatus::Sent, None));
-            }
-            for outgoing in self
-                .commands
-                .unsent()
-                .filter(|outgoing| outgoing.in_transcript())
-            {
-                transcript.push(self.local_prompt_view(
-                    &outgoing.prompt,
-                    LocalStatus::Waiting("Sending…".into()),
-                    None,
-                ));
-            }
-        }
-        // What the agent is doing now closes the transcript, so it scrolls
-        // away with the turns it follows rather than holding a row above the
-        // composer, and each change redraws this one row rather than adding
-        // another.
-        if show_transcript
-            && let Some((glyph, label)) = self.closing_activity(transitioning, selected)
-        {
-            // A failed subagent's row, or the inspector's list beside the
-            // transcript, names it and opens it.
-            let failure = (selected.is_none() && !self.helpers_shown())
-                .then(|| self.agent_failure_control())
-                .flatten();
-            let label = if failure.is_some() {
-                self.conversation_status_with_failures(transitioning, false)
-                    .1
-            } else {
-                label
-            };
-            transcript.push(self.closing_row(glyph, label, failure, selected));
+            main_transcript = Some(self.main_transcript_descriptors(
+                content_width,
+                markdown_settings,
+                dark,
+                unloaded,
+                transitioning,
+                reset_controls.as_ref(),
+            ));
         }
         // A chat's heading is the conversation's own name or nothing at all.
         //
@@ -5339,10 +5197,35 @@ impl Runtime {
         // last rows rest at, and scrolled content passes through it.
         let transcript_index = content.len();
         #[cfg(test)]
-        TRANSCRIPT_ROWS.with(|rows| rows.set(rows.get() + transcript.children.len()));
+        TRANSCRIPT_ROWS.with(|rows| {
+            let count = main_transcript
+                .as_ref()
+                .map_or(transcript.children.len(), |built| built.descriptors.len());
+            rows.set(rows.get() + count);
+        });
         let transcript_layer = if show_transcript {
+            let column = match main_transcript {
+                Some(built) => {
+                    let builds = built.builds;
+                    self.observe_page_cards_shared(
+                        built.descriptors,
+                        built.stamp,
+                        Default::default(),
+                        move |index, revision| {
+                            self.build_transcript_row(
+                                &builds[index],
+                                revision,
+                                markdown_settings,
+                                transitioning,
+                                reset_controls.as_ref(),
+                            )
+                        },
+                    )
+                }
+                None => self.observe_page_cards(transcript.children, Default::default()),
+            };
             let transcript = widget::container(
-                widget::container(self.observe_page_cards(transcript.children, Default::default()))
+                widget::container(column)
                     .padding(
                         iced::Padding::new(step::GAP_M)
                             .top(step::GAP_M + if transcript_index > 0 { space::S } else { 0.0 })
@@ -7863,28 +7746,6 @@ impl Runtime {
         dark: bool,
     ) {
         self.push_turn_rows_with(transcript, turn, content_width, settings, dark, None);
-    }
-
-    /// An exchange's rows with the notices of what happened during it, each
-    /// after the row of the item it happened at, so they read in order with
-    /// the exchange's work rather than after all of it.
-    fn push_turn_rows_noticed<'a>(
-        &'a self,
-        transcript: &mut VirtualRows<'a>,
-        turn: &'a turn::Turn,
-        content_width: f32,
-        settings: markdown::Settings,
-        dark: bool,
-        reset_controls: Option<&crate::app::account_ui::resets::Controls>,
-    ) {
-        self.push_turn_rows_with(
-            transcript,
-            turn,
-            content_width,
-            settings,
-            dark,
-            Some(reset_controls),
-        );
     }
 
     /// The notices drawn in the main transcript's exchange `turn`.

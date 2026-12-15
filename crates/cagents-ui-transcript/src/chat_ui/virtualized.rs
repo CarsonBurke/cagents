@@ -32,6 +32,101 @@ pub fn constructed_rows() -> usize {
 
 static NEXT_COLUMN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
+thread_local! {
+    /// Incremented whenever any virtualized column or retained row changes
+    /// structure, offsets, mounted window, or computes a non-cached layout.
+    static LAYOUT_CHANGE_EPOCH: Cell<u64> = const { Cell::new(0) };
+    /// Incremented each time any virtualized column runs `Widget::layout`.
+    static COLUMN_LAYOUTS: Cell<u64> = const { Cell::new(0) };
+}
+
+pub(super) fn note_layout_change() {
+    LAYOUT_CHANGE_EPOCH.with(|epoch| epoch.set(epoch.get().wrapping_add(1)));
+}
+
+/// Thread-local monotonic counter advanced whenever a virtualized column or
+/// retained row modifies layout-relevant state. Callers wrapping a transcript
+/// can compare this before and after `layout()` to detect a completely steady
+/// pass without scanning offscreen placeholders.
+pub fn layout_change_epoch() -> u64 {
+    LAYOUT_CHANGE_EPOCH.with(Cell::get)
+}
+
+/// Thread-local count of virtualized column `layout()` calls. Paired with
+/// [`layout_change_epoch`] to confirm a wrapped subtree actually ran a
+/// virtualized column with zero layout-relevant changes.
+pub fn column_layouts() -> u64 {
+    COLUMN_LAYOUTS.with(Cell::get)
+}
+
+/// Allocates a globally unique, non-zero revision token for row descriptors.
+pub fn next_revision() -> u64 {
+    NEXT_COLUMN.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Identifies one sequence of row descriptors handed to a virtualized column.
+///
+/// A cached caller reuses the same [`DescriptorStamp`] while descriptors are
+/// unchanged (giving `prepare_rows` an O(1) fast path), advances `revision`
+/// while keeping `shape` (and optionally supplying `transition`) when only row
+/// revisions or estimates changed, and mints a fresh `shape` whenever row
+/// count, keys, anchors, aliases, logical ranges, or descendants change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DescriptorStamp {
+    /// Monotonic token for structural descriptor identity. `0` disables the
+    /// O(1) shape-match fast path and forces structural verification.
+    pub shape: u64,
+    /// Monotonic token for the full descriptors (structure + row revisions and
+    /// estimates). Never `0`.
+    pub revision: u64,
+    /// Optional incremental delta `(previous_revision, (start, end))`: when the
+    /// column's state is already at `previous_revision` with the same `shape`,
+    /// only rows in `start..end` may have changed `revision` or `estimate`.
+    pub transition: Option<(u64, (usize, usize))>,
+}
+
+impl DescriptorStamp {
+    /// A unique stamp for an uncached column built on the fly.
+    pub fn fresh() -> Self {
+        Self {
+            shape: 0,
+            revision: next_revision(),
+            transition: None,
+        }
+    }
+}
+
+/// Reusable metadata describing one row of a virtualized column.
+///
+/// Shared across frames via `Rc<Vec<Descriptor>>` so unchanged or incrementally
+/// updated transcripts avoid per-frame `Vec<Row>` rebuilds and alias cloning.
+#[derive(Clone)]
+pub struct Descriptor {
+    pub key: u64,
+    pub revision: u64,
+    pub estimate: f32,
+    pub aliases: Rc<[Id]>,
+    pub anchor: bool,
+    pub logical: Option<LogicalRange>,
+    pub descendants: LogicalRanges,
+    /// When `true`, this row is empty vertical/horizontal space of height
+    /// `estimate` and never invokes the column's row builder.
+    pub space: bool,
+}
+
+impl Descriptor {
+    /// Whether `other` occupies the exact same structural identity in column
+    /// indexes (everything except `revision` and `estimate`).
+    pub fn same_shape(&self, other: &Self) -> bool {
+        self.key == other.key
+            && self.anchor == other.anchor
+            && self.space == other.space
+            && (Rc::ptr_eq(&self.aliases, &other.aliases) || *self.aliases == *other.aliases)
+            && self.logical == other.logical
+            && self.descendants.same(&other.descendants)
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct Viewport {
     pub top: f32,
@@ -261,7 +356,36 @@ pub fn column<'a, Message: 'a>(
     rows: Vec<Row<'a, Message>>,
     window: Window,
 ) -> Element<'a, Message> {
-    vertical(rows, window, None)
+    vertical(Rows::Explicit(rows), DescriptorStamp::fresh(), window, None)
+}
+
+pub fn column_with_stamp<'a, Message: 'a>(
+    rows: Vec<Row<'a, Message>>,
+    stamp: DescriptorStamp,
+    window: Window,
+) -> Element<'a, Message> {
+    vertical(Rows::Explicit(rows), stamp, window, None)
+}
+
+/// A vertical column backed by a cached descriptor table shared across frames.
+/// Only rows mounted near the viewport invoke `build`.
+pub fn shared_column<'a, Message: 'a>(
+    descriptors: Rc<Vec<Descriptor>>,
+    stamp: DescriptorStamp,
+    window: Window,
+    build: impl Fn(usize, u64) -> Element<'a, Message> + 'a,
+) -> Element<'a, Message> {
+    vertical(
+        Rows::Shared(SharedRows {
+            descriptors,
+            build: Rc::new(build),
+            window: 0..0,
+            mounted: Vec::new(),
+        }),
+        stamp,
+        window,
+        None,
+    )
 }
 
 /// Brackets redraw events sent to the intersecting rows, including when
@@ -281,7 +405,36 @@ pub fn observed_column<'a, Message: 'a>(
     after_redraw: impl Fn(&mut Shell<'_, Message>) + 'a,
 ) -> Element<'a, Message> {
     vertical(
-        rows,
+        Rows::Explicit(rows),
+        DescriptorStamp::fresh(),
+        window,
+        Some(Redraw {
+            before: Box::new(before_redraw),
+            nearby,
+            after: Box::new(after_redraw),
+        }),
+    )
+}
+
+/// Like [`observed_column`], backed by a shared descriptor table and monotonic
+/// [`DescriptorStamp`] so unchanged frames skip descriptor rebuilds and scans.
+pub fn observed_shared_column<'a, Message: 'a>(
+    descriptors: Rc<Vec<Descriptor>>,
+    stamp: DescriptorStamp,
+    window: Window,
+    build: impl Fn(usize, u64) -> Element<'a, Message> + 'a,
+    before_redraw: impl Fn() + 'a,
+    nearby: Option<fn(&mut dyn std::any::Any)>,
+    after_redraw: impl Fn(&mut Shell<'_, Message>) + 'a,
+) -> Element<'a, Message> {
+    vertical(
+        Rows::Shared(SharedRows {
+            descriptors,
+            build: Rc::new(build),
+            window: 0..0,
+            mounted: Vec::new(),
+        }),
+        stamp,
         window,
         Some(Redraw {
             before: Box::new(before_redraw),
@@ -315,14 +468,15 @@ impl Operation for Visit {
 }
 
 fn vertical<'a, Message: 'a>(
-    rows: Vec<Row<'a, Message>>,
+    rows: Rows<'a, Message>,
+    stamp: DescriptorStamp,
     window: Window,
     redraw: Option<Redraw<'a, Message>>,
 ) -> Element<'a, Message> {
     Element::new(Column {
-        rows: Rows::Explicit(rows),
+        rows,
         window,
-        revision: NEXT_COLUMN.fetch_add(1, Ordering::Relaxed),
+        stamp,
         axis: Axis::Vertical,
         cross_estimate: 0.0,
         redraw,
@@ -339,7 +493,7 @@ pub fn row<'a, Message: 'a>(
     Element::new(Column {
         rows: Rows::Explicit(rows),
         window,
-        revision: NEXT_COLUMN.fetch_add(1, Ordering::Relaxed),
+        stamp: DescriptorStamp::fresh(),
         axis: Axis::Horizontal,
         cross_estimate: height,
         redraw: None,
@@ -400,7 +554,7 @@ pub fn lines<'a, Message: 'a>(
             mounted: Vec::new(),
         }),
         window: Window::default(),
-        revision: NEXT_COLUMN.fetch_add(1, Ordering::Relaxed),
+        stamp: DescriptorStamp::fresh(),
         axis: Axis::Vertical,
         cross_estimate: 0.0,
         redraw: None,
@@ -448,6 +602,13 @@ impl Lines {
     }
 }
 
+struct SharedRows<'a, Message> {
+    descriptors: Rc<Vec<Descriptor>>,
+    build: Shared<'a, Message>,
+    window: Range<usize>,
+    mounted: Vec<Row<'a, Message>>,
+}
+
 struct LineRows<'a, Message> {
     source: Lines,
     build: Box<dyn Fn(Range<usize>) -> Element<'a, Message> + 'a>,
@@ -457,50 +618,97 @@ struct LineRows<'a, Message> {
 
 enum Rows<'a, Message> {
     Explicit(Vec<Row<'a, Message>>),
+    Shared(SharedRows<'a, Message>),
     Lines(LineRows<'a, Message>),
 }
 
 impl<'a, Message: 'a> Rows<'a, Message> {
     fn mount(&mut self, window: Range<usize>) {
-        let Self::Lines(lines) = self else {
-            return;
-        };
-        if lines.window == window {
-            return;
-        }
-        let mut previous = std::mem::replace(&mut lines.window, window.clone())
-            .zip(std::mem::take(&mut lines.mounted))
-            .peekable();
-        lines.mounted.reserve(window.len());
-        for index in window {
-            while previous.peek().is_some_and(|(old, _)| *old < index) {
-                drop(previous.next());
-            }
-            let row = if previous.peek().is_some_and(|(old, _)| *old == index) {
-                previous.next().unwrap().1
-            } else {
-                let range = lines.source.ranges.range(index);
-                #[cfg(any(test, feature = "test-support"))]
-                CONSTRUCTED.with(|count| count.set(count.get() + 1));
-                Row {
-                    key: lines.source.key(range.start),
-                    revision: lines.source.revision,
-                    estimate: lines.source.estimate,
-                    aliases: Vec::new(),
-                    anchor: true,
-                    logical: None,
-                    descendants: LogicalRanges::default(),
-                    source: Source::Once(None),
-                    content: Some((lines.build)(range)),
+        match self {
+            Self::Explicit(_) => {}
+            Self::Shared(shared) => {
+                if shared.window == window {
+                    return;
                 }
-            };
-            lines.mounted.push(row);
+                let mut previous = std::mem::replace(&mut shared.window, window.clone())
+                    .zip(std::mem::take(&mut shared.mounted))
+                    .peekable();
+                shared.mounted.reserve(window.len());
+                for index in window {
+                    while previous.peek().is_some_and(|(old, _)| *old < index) {
+                        drop(previous.next());
+                    }
+                    let row = if previous.peek().is_some_and(|(old, _)| *old == index) {
+                        previous.next().unwrap().1
+                    } else {
+                        let desc = &shared.descriptors[index];
+                        Row {
+                            key: desc.key,
+                            revision: desc.revision,
+                            estimate: desc.estimate,
+                            aliases: Vec::new(),
+                            anchor: desc.anchor,
+                            logical: None,
+                            descendants: LogicalRanges::default(),
+                            source: if desc.space {
+                                Source::Space(desc.estimate)
+                            } else {
+                                Source::Shared(shared.build.clone(), index)
+                            },
+                            content: None,
+                        }
+                    };
+                    shared.mounted.push(row);
+                }
+            }
+            Self::Lines(lines) => {
+                if lines.window == window {
+                    return;
+                }
+                let mut previous = std::mem::replace(&mut lines.window, window.clone())
+                    .zip(std::mem::take(&mut lines.mounted))
+                    .peekable();
+                lines.mounted.reserve(window.len());
+                for index in window {
+                    while previous.peek().is_some_and(|(old, _)| *old < index) {
+                        drop(previous.next());
+                    }
+                    let row = if previous.peek().is_some_and(|(old, _)| *old == index) {
+                        previous.next().unwrap().1
+                    } else {
+                        let range = lines.source.ranges.range(index);
+                        #[cfg(any(test, feature = "test-support"))]
+                        CONSTRUCTED.with(|count| count.set(count.get() + 1));
+                        Row {
+                            key: lines.source.key(range.start),
+                            revision: lines.source.revision,
+                            estimate: lines.source.estimate,
+                            aliases: Vec::new(),
+                            anchor: true,
+                            logical: None,
+                            descendants: LogicalRanges::default(),
+                            source: Source::Once(None),
+                            content: Some((lines.build)(range)),
+                        }
+                    };
+                    lines.mounted.push(row);
+                }
+            }
+        }
+    }
+
+    fn aliases(&self, index: usize) -> &[Id] {
+        match self {
+            Self::Explicit(rows) => &rows[index].aliases,
+            Self::Shared(shared) => &shared.descriptors[index].aliases,
+            Self::Lines(_) => &[],
         }
     }
 
     fn slice_mut(&mut self) -> (&mut [Row<'a, Message>], usize) {
         match self {
             Self::Explicit(rows) => (rows, 0),
+            Self::Shared(shared) => (&mut shared.mounted, shared.window.start),
             Self::Lines(lines) => (&mut lines.mounted, lines.window.start),
         }
     }
@@ -512,6 +720,7 @@ impl<'a, Message> std::ops::Index<usize> for Rows<'a, Message> {
     fn index(&self, index: usize) -> &Self::Output {
         match self {
             Self::Explicit(rows) => &rows[index],
+            Self::Shared(shared) => &shared.mounted[index - shared.window.start],
             Self::Lines(lines) => &lines.mounted[index - lines.window.start],
         }
     }
@@ -521,6 +730,7 @@ impl<Message> std::ops::IndexMut<usize> for Rows<'_, Message> {
     fn index_mut(&mut self, index: usize) -> &mut Self::Output {
         match self {
             Self::Explicit(rows) => &mut rows[index],
+            Self::Shared(shared) => &mut shared.mounted[index - shared.window.start],
             Self::Lines(lines) => &mut lines.mounted[index - lines.window.start],
         }
     }
@@ -530,7 +740,7 @@ struct Column<'a, Message> {
     axis: Axis,
     cross_estimate: f32,
     redraw: Option<Redraw<'a, Message>>,
-    revision: u64,
+    stamp: DescriptorStamp,
     rows: Rows<'a, Message>,
     window: Window,
 }
@@ -542,10 +752,6 @@ struct Height {
     cross: f32,
 }
 impl Height {
-    fn for_row<Message>(&self, row: &Row<'_, Message>) -> f32 {
-        self.with_estimate(row.revision, row.estimate)
-    }
-
     fn with_estimate(&self, revision: u64, estimate: f32) -> f32 {
         if self.revision == revision {
             self.height
@@ -558,6 +764,79 @@ impl Height {
 thread_local! {
     /// How many times this thread's columns rebuilt every index.
     static REINDEXES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many row descriptor inspections `prepare_rows` performed on this thread.
+    static ROW_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+trait RowMeta {
+    fn key(&self) -> u64;
+    fn revision(&self) -> u64;
+    fn estimate(&self) -> f32;
+    fn anchor(&self) -> bool;
+    fn aliases(&self) -> &[Id];
+    fn clone_aliases(&self) -> Rc<[Id]>;
+    fn aliases_eq(&self, other: &Rc<[Id]>) -> bool {
+        self.aliases() == &**other
+    }
+    fn logical(&self) -> Option<&LogicalRange>;
+    fn descendants(&self) -> &LogicalRanges;
+}
+
+impl<Message> RowMeta for Row<'_, Message> {
+    fn key(&self) -> u64 {
+        self.key
+    }
+    fn revision(&self) -> u64 {
+        self.revision
+    }
+    fn estimate(&self) -> f32 {
+        self.estimate
+    }
+    fn anchor(&self) -> bool {
+        self.anchor
+    }
+    fn aliases(&self) -> &[Id] {
+        &self.aliases
+    }
+    fn clone_aliases(&self) -> Rc<[Id]> {
+        Rc::from(self.aliases.as_slice())
+    }
+    fn logical(&self) -> Option<&LogicalRange> {
+        self.logical.as_ref()
+    }
+    fn descendants(&self) -> &LogicalRanges {
+        &self.descendants
+    }
+}
+
+impl RowMeta for Descriptor {
+    fn key(&self) -> u64 {
+        self.key
+    }
+    fn revision(&self) -> u64 {
+        self.revision
+    }
+    fn estimate(&self) -> f32 {
+        self.estimate
+    }
+    fn anchor(&self) -> bool {
+        self.anchor
+    }
+    fn aliases(&self) -> &[Id] {
+        &self.aliases
+    }
+    fn clone_aliases(&self) -> Rc<[Id]> {
+        Rc::clone(&self.aliases)
+    }
+    fn aliases_eq(&self, other: &Rc<[Id]>) -> bool {
+        Rc::ptr_eq(&self.aliases, other) || *self.aliases == **other
+    }
+    fn logical(&self) -> Option<&LogicalRange> {
+        self.logical.as_ref()
+    }
+    fn descendants(&self) -> &LogicalRanges {
+        &self.descendants
+    }
 }
 
 /// What a row last gave the column's indexes, so a column rebuilt with the
@@ -565,31 +844,31 @@ thread_local! {
 struct Shape {
     key: u64,
     anchor: bool,
-    aliases: Vec<Id>,
+    aliases: Rc<[Id]>,
     logical: Option<LogicalRange>,
     descendants: LogicalRanges,
     revision: u64,
     estimate: f32,
 }
 impl Shape {
-    fn of<Message>(row: &Row<'_, Message>) -> Self {
+    fn of<R: RowMeta>(row: &R) -> Self {
         Self {
-            key: row.key,
-            anchor: row.anchor,
-            aliases: row.aliases.clone(),
-            logical: row.logical.clone(),
-            descendants: row.descendants.clone(),
-            revision: row.revision,
-            estimate: row.estimate,
+            key: row.key(),
+            anchor: row.anchor(),
+            aliases: row.clone_aliases(),
+            logical: row.logical().cloned(),
+            descendants: row.descendants().clone(),
+            revision: row.revision(),
+            estimate: row.estimate(),
         }
     }
     /// Whether `row` holds the same place in every index but the offsets.
-    fn indexes<Message>(&self, row: &Row<'_, Message>) -> bool {
-        self.key == row.key
-            && self.anchor == row.anchor
-            && self.aliases == row.aliases
-            && self.logical == row.logical
-            && self.descendants.same(&row.descendants)
+    fn indexes<R: RowMeta>(&self, row: &R) -> bool {
+        self.key == row.key()
+            && self.anchor == row.anchor()
+            && row.aliases_eq(&self.aliases)
+            && self.logical.as_ref() == row.logical()
+            && self.descendants.same(row.descendants())
     }
 }
 
@@ -602,10 +881,14 @@ struct State {
     heights: HashMap<u64, Height>,
     cross_extents: std::collections::BTreeMap<u32, usize>,
     mounted: Vec<(usize, u64)>,
+    /// Reusable scratch map for migrating mounted widget trees on scroll/evict.
+    /// Cleared before `layout` returns so evicted trees drop immediately.
+    mounted_scratch: HashMap<u64, Tree>,
     // The exact last layout window, including an empty insertion point.
     realized: std::ops::Range<usize>,
     offsets: PrefixSums,
     descriptors: u64,
+    shape_revision: u64,
     shapes: Vec<Shape>,
     observed: Option<Viewport>,
     positions: HashMap<u64, usize>,
@@ -621,24 +904,36 @@ struct State {
 }
 
 impl State {
-    fn prepare_rows<Message>(
+    fn prepare_rows<R: RowMeta>(
         &mut self,
-        rows: &[Row<'_, Message>],
-        revision: u64,
+        rows: &[R],
+        stamp: DescriptorStamp,
         constraint_changed: bool,
     ) {
         let switched = self.lines.take().is_some();
+        if !switched && !constraint_changed && self.descriptors == stamp.revision {
+            return;
+        }
+        note_layout_change();
         // A transcript builds its column again for every frame, mostly with
         // the same rows: a streaming answer changes one row's revision.
         // Rebuilding every index for that is work in the length of the
         // transcript on every frame, so only a changed row is corrected.
+        let shape_matched = !switched
+            && stamp.shape != 0
+            && self.shape_revision == stamp.shape
+            && self.shapes.len() == rows.len();
         let reshaped = switched
-            || self.descriptors != revision
-                && (self.shapes.len() != rows.len()
-                    || !rows
+            || (self.descriptors != stamp.revision
+                && !shape_matched
+                && (self.shapes.len() != rows.len() || {
+                    #[cfg(test)]
+                    ROW_SCANS.with(|count| count.set(count.get() + rows.len()));
+                    !rows
                         .iter()
                         .zip(&self.shapes)
-                        .all(|(row, shape)| shape.indexes(row)));
+                        .all(|(row, shape)| shape.indexes(row))
+                }));
         if constraint_changed || switched {
             self.cross_extents.clear();
             let measured = std::mem::take(&mut self.heights);
@@ -650,49 +945,69 @@ impl State {
                 let update_cost = count.checked_ilog2().unwrap_or(0) as usize + 1;
                 if measured.len() > count / update_cost || self.positions.len() != count {
                     self.offsets =
-                        PrefixSums::new(rows.iter().map(|row| row.estimate.max(0.0)).collect());
+                        PrefixSums::new(rows.iter().map(|row| row.estimate().max(0.0)).collect());
                 } else {
                     for key in measured.into_keys() {
                         let index = self.positions[&key];
-                        self.offsets.set(index, rows[index].estimate.max(0.0));
+                        self.offsets.set(index, rows[index].estimate().max(0.0));
                     }
                 }
             }
         }
-        if !reshaped && self.descriptors != revision {
-            for (index, (row, shape)) in rows.iter().zip(&mut self.shapes).enumerate() {
-                if shape.revision != row.revision || shape.estimate != row.estimate {
-                    shape.revision = row.revision;
-                    shape.estimate = row.estimate;
+        if !reshaped && self.descriptors != stamp.revision {
+            let range = if !constraint_changed
+                && shape_matched
+                && let Some((previous, (start, end))) = stamp.transition
+                && self.descriptors == previous
+                && start <= end
+                && end <= rows.len()
+            {
+                start..end
+            } else {
+                0..rows.len()
+            };
+            #[cfg(test)]
+            ROW_SCANS.with(|count| count.set(count.get() + range.len()));
+            for index in range {
+                let row = &rows[index];
+                let shape = &mut self.shapes[index];
+                let row_rev = row.revision();
+                let row_est = row.estimate();
+                if shape.revision != row_rev || shape.estimate != row_est {
+                    shape.revision = row_rev;
+                    shape.estimate = row_est;
                     self.offsets.set(
                         index,
                         self.heights
-                            .get(&row.key)
-                            .map_or(row.estimate, |height| height.for_row(row))
+                            .get(&row.key())
+                            .map_or(row_est, |height| height.with_estimate(row_rev, row_est))
                             .max(0.0),
                     );
                 }
             }
-            self.descriptors = revision;
+            self.descriptors = stamp.revision;
+            self.shape_revision = stamp.shape;
         }
         if reshaped {
             #[cfg(test)]
             REINDEXES.with(|count| count.set(count.get() + 1));
+            #[cfg(test)]
+            ROW_SCANS.with(|count| count.set(count.get() + rows.len()));
             self.shapes = rows.iter().map(Shape::of).collect();
             self.positions = rows
                 .iter()
                 .enumerate()
-                .map(|(index, row)| (row.key, index))
+                .map(|(index, row)| (row.key(), index))
                 .collect();
             self.aliases.clear();
             self.aliased.clear();
             for (index, row) in rows
                 .iter()
                 .enumerate()
-                .filter(|(_, row)| !row.aliases.is_empty())
+                .filter(|(_, row)| !row.aliases().is_empty())
             {
                 self.aliased.push(index);
-                for id in &row.aliases {
+                for id in row.aliases() {
                     let positions = self.aliases.entry(id.clone()).or_default();
                     if positions.last() != Some(&index) {
                         positions.push(index);
@@ -713,14 +1028,18 @@ impl State {
             self.offsets = PrefixSums::new(
                 rows.iter()
                     .map(|row| {
+                        let row_est = row.estimate();
                         self.heights
-                            .get(&row.key)
-                            .map_or(row.estimate, |height| height.for_row(row))
+                            .get(&row.key())
+                            .map_or(row_est, |height| {
+                                height.with_estimate(row.revision(), row_est)
+                            })
                             .max(0.0)
                     })
                     .collect(),
             );
-            self.descriptors = revision;
+            self.descriptors = stamp.revision;
+            self.shape_revision = stamp.shape;
         }
     }
 
@@ -728,8 +1047,10 @@ impl State {
         if !constraint_changed && self.descriptors == revision {
             return;
         }
+        note_layout_change();
         let previous = self.lines.replace(lines.clone());
         self.descriptors = revision;
+        self.shape_revision = 0;
         if !constraint_changed
             && let Some(previous) = &previous
             && previous.estimate == lines.estimate
@@ -926,6 +1247,47 @@ fn visible(offsets: &PrefixSums, top: f32, height: f32) -> std::ops::Range<usize
     first..end.max(first)
 }
 
+fn record_height(
+    state: &mut State,
+    key: u64,
+    revision: u64,
+    height: f32,
+    estimate: f32,
+    cross: f32,
+) {
+    let next = Height {
+        revision,
+        height,
+        estimate,
+        cross,
+    };
+    match state.heights.entry(key) {
+        std::collections::hash_map::Entry::Occupied(mut entry) => {
+            let prev = entry.get_mut();
+            let prev_cross = prev.cross.to_bits();
+            let next_cross = cross.to_bits();
+            if prev.height.to_bits() != height.to_bits() || prev_cross != next_cross {
+                note_layout_change();
+            }
+            if prev_cross != next_cross {
+                if let Some(count) = state.cross_extents.get_mut(&prev_cross) {
+                    *count -= 1;
+                    if *count == 0 {
+                        state.cross_extents.remove(&prev_cross);
+                    }
+                }
+                *state.cross_extents.entry(next_cross).or_default() += 1;
+            }
+            *prev = next;
+        }
+        std::collections::hash_map::Entry::Vacant(entry) => {
+            note_layout_change();
+            entry.insert(next);
+            *state.cross_extents.entry(cross.to_bits()).or_default() += 1;
+        }
+    }
+}
+
 impl<'a, Message: 'a> Widget<Message, cosmic::Theme, cosmic::Renderer> for Column<'a, Message> {
     fn tag(&self) -> tree::Tag {
         tree::Tag::of::<State>()
@@ -946,6 +1308,7 @@ impl<'a, Message: 'a> Widget<Message, cosmic::Theme, cosmic::Renderer> for Colum
         renderer: &cosmic::Renderer,
         limits: &layout::Limits,
     ) -> layout::Node {
+        COLUMN_LAYOUTS.with(|count| count.set(count.get().wrapping_add(1)));
         let state = tree.state.downcast_mut::<State>();
         state.layouts = state.layouts.wrapping_add(1);
         let width = match self.axis {
@@ -970,12 +1333,31 @@ impl<'a, Message: 'a> Widget<Message, cosmic::Theme, cosmic::Renderer> for Colum
         state.constraint = constraint;
         match &self.rows {
             Rows::Explicit(rows) => {
-                state.prepare_rows(rows, self.revision, constraint_changed);
+                state.prepare_rows(rows, self.stamp, constraint_changed);
+            }
+            Rows::Shared(shared) => {
+                state.prepare_rows(&shared.descriptors, self.stamp, constraint_changed);
             }
             Rows::Lines(lines) => {
-                state.prepare_lines(&lines.source, self.revision, constraint_changed);
+                state.prepare_lines(&lines.source, self.stamp.revision, constraint_changed);
             }
         }
+        let child_max = match self.axis {
+            Axis::Vertical => Size::new(limits.max().width, f32::INFINITY),
+            Axis::Horizontal => Size::new(f32::INFINITY, f32::INFINITY),
+        };
+        // Match an intrinsic iced Column/Row: fluid descendants shrink on
+        // unbounded axes. Activity rails inherit Fill height, so discarding
+        // this compression makes them grow to infinity when a Find-expanded
+        // tool has no height cap.
+        let child_limits = layout::Limits::with_compression(
+            Size::ZERO,
+            child_max,
+            Size::new(
+                limits.compression().width || !child_max.width.is_finite(),
+                true,
+            ),
+        );
         let mut nodes = Vec::new();
         for _ in 0..3 {
             let total = state.offsets.total();
@@ -1000,80 +1382,87 @@ impl<'a, Message: 'a> Widget<Message, cosmic::Theme, cosmic::Renderer> for Colum
             }
             state.realized = range.clone();
             self.rows.mount(range.clone());
-            let mut previous: HashMap<_, _> = state
-                .mounted
-                .drain(..)
-                .zip(std::mem::take(&mut tree.children))
-                .map(|((_, key), tree)| (key, tree))
-                .collect();
+            let same_mounted =
+                state.mounted.len() == tree.children.len()
+                    && state.mounted.len() == range.len()
+                    && state.mounted.iter().zip(range.clone()).all(
+                        |(&(old_index, old_key), index)| {
+                            old_index == index && old_key == self.rows[index].key
+                        },
+                    );
             nodes.clear();
+            nodes.reserve(range.len());
             let mut changed = false;
-            for index in range {
-                let row = &mut self.rows[index];
-                let key = row.key;
-                let revision = row.revision;
-                let estimate = row.estimate;
-                let element = row.element();
-                let mut child = previous
-                    .remove(&key)
-                    .unwrap_or_else(|| Tree::new(&*element));
-                child.diff(element.as_widget_mut());
-                let child_max = match self.axis {
-                    Axis::Vertical => Size::new(limits.max().width, f32::INFINITY),
-                    Axis::Horizontal => Size::new(f32::INFINITY, f32::INFINITY),
-                };
-                let mut node = element.as_widget_mut().layout(
-                    &mut child,
-                    renderer,
-                    // Match an intrinsic iced Column/Row: fluid descendants
-                    // shrink on unbounded axes. Activity rails inherit Fill
-                    // height, so discarding this compression makes them grow
-                    // to infinity when a Find-expanded tool has no height cap.
-                    &layout::Limits::with_compression(
-                        Size::ZERO,
-                        child_max,
-                        Size::new(
-                            limits.compression().width || !child_max.width.is_finite(),
-                            true,
-                        ),
-                    ),
-                );
-                let height = self.axis.main(node.size());
-                changed |= (height - state.offsets.height(index)).abs() > 0.5;
-                let cross = self.axis.cross(node.size()).max(0.0);
-                if let Some(previous) = state.heights.insert(
-                    key,
-                    Height {
-                        revision,
-                        height,
-                        estimate,
-                        cross,
-                    },
-                ) && let Some(count) = state.cross_extents.get_mut(&previous.cross.to_bits())
-                {
-                    *count -= 1;
-                    if *count == 0 {
-                        state.cross_extents.remove(&previous.cross.to_bits());
+            if same_mounted {
+                for (slot, index) in range.enumerate() {
+                    let row = &mut self.rows[index];
+                    let key = row.key;
+                    let revision = row.revision;
+                    let estimate = row.estimate;
+                    let is_space = matches!(row.source, Source::Space(_));
+                    let element = row.element();
+                    let child = &mut tree.children[slot];
+                    child.diff(element.as_widget_mut());
+                    let hits_before = retained::layout_cache_hits();
+                    let node = element
+                        .as_widget_mut()
+                        .layout(child, renderer, &child_limits);
+                    if !is_space && retained::layout_cache_hits() == hits_before {
+                        note_layout_change();
                     }
+                    let height = self.axis.main(node.size());
+                    changed |= (height - state.offsets.height(index)).abs() > 0.5;
+                    let cross = self.axis.cross(node.size()).max(0.0);
+                    record_height(state, key, revision, height, estimate, cross);
+                    state.offsets.set(index, height);
+                    nodes.push(node);
                 }
-                *state.cross_extents.entry(cross.to_bits()).or_default() += 1;
-                state.offsets.set(index, height);
-                node.move_to_mut(self.axis.point(state.offsets.prefix(index)));
-                nodes.push(node);
-                tree.children.push(child);
-                state.mounted.push((index, key));
-            }
-            // Reusable descriptors retain logical sources, never visited
-            // widget elements or styled fragments once their tree is evicted.
-            if let Rows::Explicit(rows) = &mut self.rows {
-                for key in previous.keys() {
-                    if let Some(index) = state.positions.get(key) {
-                        let row = &mut rows[*index];
-                        if !matches!(row.source, Source::Once(_)) {
-                            row.content = None;
+            } else {
+                note_layout_change();
+                state.mounted_scratch.clear();
+                state.mounted_scratch.extend(
+                    state
+                        .mounted
+                        .drain(..)
+                        .zip(tree.children.drain(..))
+                        .map(|((_, key), child)| (key, child)),
+                );
+                for index in range {
+                    let row = &mut self.rows[index];
+                    let key = row.key;
+                    let revision = row.revision;
+                    let estimate = row.estimate;
+                    let element = row.element();
+                    let mut child = state
+                        .mounted_scratch
+                        .remove(&key)
+                        .unwrap_or_else(|| Tree::new(&*element));
+                    child.diff(element.as_widget_mut());
+                    let node = element
+                        .as_widget_mut()
+                        .layout(&mut child, renderer, &child_limits);
+                    let height = self.axis.main(node.size());
+                    changed |= (height - state.offsets.height(index)).abs() > 0.5;
+                    let cross = self.axis.cross(node.size()).max(0.0);
+                    record_height(state, key, revision, height, estimate, cross);
+                    state.offsets.set(index, height);
+                    nodes.push(node);
+                    tree.children.push(child);
+                    state.mounted.push((index, key));
+                }
+                // Reusable descriptors retain logical sources, never visited
+                // widget elements or styled fragments once their tree is evicted.
+                if let Rows::Explicit(rows) = &mut self.rows {
+                    for key in state.mounted_scratch.keys() {
+                        if let Some(index) = state.positions.get(key) {
+                            let row = &mut rows[*index];
+                            if !matches!(row.source, Source::Once(_)) {
+                                row.content = None;
+                            }
                         }
                     }
                 }
+                state.mounted_scratch.clear();
             }
             if !changed {
                 break;
@@ -1120,9 +1509,19 @@ impl<'a, Message: 'a> Widget<Message, cosmic::Theme, cosmic::Renderer> for Colum
             ),
             (false, None) => (&[][..], None),
         };
+        let mut cursor = 0usize;
+        let mut running = 0.0f64;
         for &index in indexes {
-            let row = &self.rows[index];
-            let start = state.offsets.prefix(index);
+            let start = match &state.offsets {
+                PrefixSums::Dense { values, .. } if placeholders.visit && index >= cursor => {
+                    for &height in &values[cursor..index] {
+                        running += f64::from(height);
+                    }
+                    cursor = index;
+                    running as f32
+                }
+                _ => state.offsets.prefix(index),
+            };
             let size = self.axis.size(
                 state.offsets.height(index),
                 self.axis.cross(layout.bounds().size()),
@@ -1138,7 +1537,7 @@ impl<'a, Message: 'a> Widget<Message, cosmic::Theme, cosmic::Renderer> for Colum
             if let Some(id) = wanted {
                 operation.container(Some(id), bounds);
             } else {
-                for id in &row.aliases {
+                for id in self.rows.aliases(index) {
                     operation.container(Some(id), bounds);
                 }
             }
@@ -2377,6 +2776,216 @@ mod tests {
         assert!(
             tree.children.len() <= 92,
             "old shaping/widget state is evicted"
+        );
+    }
+
+    #[test]
+    fn stamped_shared_column_skips_rescans_when_unchanged_and_updates_incrementally() {
+        let renderer = crate::tests::headless_renderer();
+        let window = Rc::new(Cell::new(Some(Viewport {
+            top: 0.0,
+            height: 100.0,
+            bottom: false,
+        })));
+        let limits = layout::Limits::new(Size::ZERO, Size::new(600.0, f32::INFINITY));
+        let make_desc = |key: u64, height: f32| Descriptor {
+            key,
+            revision: u64::from(height.to_bits()),
+            estimate: height,
+            aliases: Rc::from([Id::from(format!("srow-{key}"))]),
+            anchor: false,
+            logical: None,
+            descendants: LogicalRanges::default(),
+            space: false,
+        };
+        let mut descriptors = Rc::new(
+            (1..=200u64)
+                .map(|key| make_desc(key, 20.0 + (key % 3) as f32))
+                .collect::<Vec<_>>(),
+        );
+        let shape_1 = next_revision();
+        let rev_1 = next_revision();
+        let stamp_1 = DescriptorStamp {
+            shape: shape_1,
+            revision: rev_1,
+            transition: None,
+        };
+        let build_col = |descs: &Rc<Vec<Descriptor>>, stamp: DescriptorStamp| {
+            let shared = Rc::clone(descs);
+            shared_column::<Message>(
+                Rc::clone(descs),
+                stamp,
+                window.clone(),
+                move |index, rev| {
+                    let height = shared[index].estimate;
+                    retained::kept(rev, move || widget::Space::new().height(height).into())
+                },
+            )
+        };
+
+        let mut col = build_col(&descriptors, stamp_1);
+        let mut tree = Tree::new(&col);
+        let reindexes_before = REINDEXES.with(Cell::get);
+        let node = col.as_widget_mut().layout(&mut tree, &renderer, &limits);
+        assert_eq!(REINDEXES.with(Cell::get), reindexes_before + 1);
+        let expected_initial: f32 = descriptors.iter().map(|d| d.estimate).sum();
+        assert_eq!(node.size().height, expected_initial);
+
+        // Second frame with identical descriptors & stamp: zero row scans, zero reindexes, zero layout changes!
+        let scans_before = ROW_SCANS.with(Cell::get);
+        let reindexes_before = REINDEXES.with(Cell::get);
+        let epoch_before = layout_change_epoch();
+        let mut col2 = build_col(&descriptors, stamp_1);
+        tree.diff(col2.as_widget_mut());
+        let node2 = col2.as_widget_mut().layout(&mut tree, &renderer, &limits);
+        assert_eq!(
+            ROW_SCANS.with(Cell::get),
+            scans_before,
+            "unchanged stamp must skip prepare_rows completely"
+        );
+        assert_eq!(REINDEXES.with(Cell::get), reindexes_before);
+        assert_eq!(
+            layout_change_epoch(),
+            epoch_before,
+            "steady retained shared column must report zero layout changes"
+        );
+        assert_eq!(node2.size().height, expected_initial);
+
+        // Incremental streaming update: only row 199 changes height/revision.
+        Rc::make_mut(&mut descriptors)[199] = make_desc(200, 65.0);
+        let rev_2 = next_revision();
+        let stamp_2 = DescriptorStamp {
+            shape: shape_1,
+            revision: rev_2,
+            transition: Some((rev_1, (199, 200))),
+        };
+        let scans_before = ROW_SCANS.with(Cell::get);
+        let reindexes_before = REINDEXES.with(Cell::get);
+        let mut col3 = build_col(&descriptors, stamp_2);
+        tree.diff(col3.as_widget_mut());
+        let node3 = col3.as_widget_mut().layout(&mut tree, &renderer, &limits);
+        assert_eq!(
+            REINDEXES.with(Cell::get),
+            reindexes_before,
+            "same shape must not reindex"
+        );
+        assert_eq!(
+            ROW_SCANS.with(Cell::get) - scans_before,
+            1,
+            "incremental transition must inspect only the dirty slice"
+        );
+        let expected_after_stream: f32 = descriptors.iter().map(|d| d.estimate).sum();
+        assert_eq!(node3.size().height, expected_after_stream);
+
+        // Skipped-frame transition (previous != rev_2) must safely fall back to
+        // scanning all rows without reindexing, catching an earlier row's edit too.
+        Rc::make_mut(&mut descriptors)[50] = make_desc(51, 90.0);
+        Rc::make_mut(&mut descriptors)[199] = make_desc(200, 75.0);
+        let skipped_prev = next_revision();
+        let rev_4 = next_revision();
+        let stamp_4 = DescriptorStamp {
+            shape: shape_1,
+            revision: rev_4,
+            transition: Some((skipped_prev, (199, 200))),
+        };
+        let reindexes_before = REINDEXES.with(Cell::get);
+        let mut col4 = build_col(&descriptors, stamp_4);
+        tree.diff(col4.as_widget_mut());
+        let node4 = col4.as_widget_mut().layout(&mut tree, &renderer, &limits);
+        assert_eq!(REINDEXES.with(Cell::get), reindexes_before);
+        let expected_after_skip: f32 = descriptors.iter().map(|d| d.estimate).sum();
+        assert_eq!(node4.size().height, expected_after_skip);
+
+        // Structural change (prepend a new row with new shape): reindexes once
+        // and updates all placeholder offsets accurately.
+        Rc::make_mut(&mut descriptors).insert(0, make_desc(999, 44.0));
+        let stamp_5 = DescriptorStamp {
+            shape: next_revision(),
+            revision: next_revision(),
+            transition: None,
+        };
+        let reindexes_before = REINDEXES.with(Cell::get);
+        let mut col5 = build_col(&descriptors, stamp_5);
+        tree.diff(col5.as_widget_mut());
+        let node5 = col5.as_widget_mut().layout(&mut tree, &renderer, &limits);
+        assert_eq!(REINDEXES.with(Cell::get), reindexes_before + 1);
+        let mut placeholders = Placeholders::default();
+        col5.as_widget_mut()
+            .operate(&mut tree, Layout::new(&node5), &renderer, &mut placeholders);
+        let mut top = 0.0;
+        for desc in descriptors.iter() {
+            let bounds = placeholders.0[&Id::from(format!("srow-{}", desc.key))];
+            assert_eq!((bounds.y, bounds.height), (top, desc.estimate));
+            top += desc.estimate;
+        }
+        assert_eq!(node5.size().height, top);
+    }
+
+    #[test]
+    fn shared_column_evicts_trees_on_scroll_and_remounts_cleanly() {
+        let renderer = crate::tests::headless_renderer();
+        let built = Rc::new(Cell::new(0));
+        let window = Rc::new(Cell::new(Some(Viewport {
+            top: 0.0,
+            height: 400.0,
+            bottom: false,
+        })));
+        let descriptors = Rc::new(
+            (0..500u64)
+                .map(|key| Descriptor {
+                    key,
+                    revision: 1,
+                    estimate: 20.0,
+                    aliases: Rc::from([]),
+                    anchor: false,
+                    logical: None,
+                    descendants: LogicalRanges::default(),
+                    space: false,
+                })
+                .collect::<Vec<_>>(),
+        );
+        let stamp = DescriptorStamp {
+            shape: next_revision(),
+            revision: next_revision(),
+            transition: None,
+        };
+        let make = || {
+            let built = built.clone();
+            shared_column::<Message>(
+                Rc::clone(&descriptors),
+                stamp,
+                window.clone(),
+                move |_, _| {
+                    built.set(built.get() + 1);
+                    widget::Space::new().height(20.0).width(Length::Fill).into()
+                },
+            )
+        };
+        let limits = layout::Limits::new(Size::ZERO, Size::new(600.0, f32::INFINITY));
+        let mut col = make();
+        let mut tree = Tree::new(&col);
+        let node = col.as_widget_mut().layout(&mut tree, &renderer, &limits);
+        assert_eq!(node.size().height, 10_000.0);
+        assert!(built.get() < 70);
+        assert!(tree.children.len() < 70);
+
+        window.set(Some(Viewport {
+            top: 8_000.0,
+            height: 400.0,
+            bottom: false,
+        }));
+        let before = built.get();
+        let mut col2 = make();
+        tree.diff(col2.as_widget_mut());
+        col2.as_widget_mut().layout(&mut tree, &renderer, &limits);
+        assert!(built.get() - before < 90);
+        assert!(tree.children.len() < 90);
+        assert!(
+            tree.state
+                .downcast_ref::<State>()
+                .mounted_scratch
+                .is_empty(),
+            "scratch map must not retain evicted widget trees"
         );
     }
 }

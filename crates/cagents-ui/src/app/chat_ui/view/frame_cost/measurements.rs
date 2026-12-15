@@ -473,8 +473,8 @@ impl Pane {
         {
             runtime.opened.edit().insert(turn.key.clone(), true);
         }
-        let previous = runtime.cache.remove(id);
-        runtime.cache.insert(
+        let previous = runtime.cache.edit().remove(id);
+        runtime.cache.edit().insert(
             id.to_owned(),
             CachedItem::updated(
                 &item.content,

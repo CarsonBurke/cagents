@@ -49,7 +49,7 @@ pub(super) enum Slot {
 }
 
 /// One transcript item placed within a group.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) struct Placed {
     /// Index into the snapshot's item list. An index rather than an owned id
     /// because the previous view cloned every item's id three to seven times
@@ -60,7 +60,7 @@ pub(super) struct Placed {
 
 /// One stretch of work: what prompted it, what the agent did, and what it said
 /// about it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) struct Turn {
     /// The user message that opened the group, in the order its parts
     /// arrived. Empty for work the agent started on its own - a resumed
@@ -135,6 +135,15 @@ pub(super) struct Turn {
 }
 
 impl Turn {
+    /// A fast structural hash of this grouped turn, used by the transcript
+    /// descriptor cache to detect unchanged turns when `turns` is regrouped.
+    pub(super) fn structure_fingerprint(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = crate::fingerprint::hasher();
+        self.hash(&mut hasher);
+        hasher.finish()
+    }
+
     /// Opens a group whose first item is `index`, taken as its prompt when
     /// `prompt` is set and as its first activity otherwise.
     fn opened<T: Borrow<Item>>(items: &[T], index: usize, prompt: bool) -> Self {
@@ -432,7 +441,7 @@ impl Thinking {
 }
 
 /// When some work happened: its earliest start and latest observation.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 struct Span {
     start: Option<u64>,
     end: Option<u64>,

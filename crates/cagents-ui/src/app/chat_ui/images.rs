@@ -931,11 +931,24 @@ pub(super) fn files_moved(runtime: &mut Runtime, elsewhere: Option<String>) {
     // `@` suggestions listed this computer's checkout, or said they
     // couldn't; either answer is for the other device.
     runtime.file_suggestions.clear();
-    for cached in runtime
-        .cache
-        .values_mut()
-        .chain(runtime.child_cache.values_mut())
-    {
+    let has_parent_images = runtime.cache.values().any(|cached| {
+        cached.image_item.is_some() || cached.image_source.is_some() || cached.image.is_some()
+    });
+    if has_parent_images {
+        for cached in runtime.cache.edit().values_mut() {
+            if cached.image_item.is_none()
+                && cached.image_source.is_none()
+                && cached.image.is_none()
+            {
+                continue;
+            }
+            retire(cached, false);
+            cached.image_unavailable = false;
+            cached.image_unreadable = false;
+            cached.image_error = None;
+        }
+    }
+    for cached in runtime.child_cache.values_mut() {
         if cached.image_item.is_none() && cached.image_source.is_none() && cached.image.is_none() {
             continue;
         }
@@ -972,23 +985,13 @@ pub(super) fn sync(runtime: &mut Runtime) {
         })
         .collect();
     let parent = runtime.selected_subagent.is_none();
-    for (active, id, cached) in runtime
-        .cache
-        .iter_mut()
-        .map(|(id, cached)| (parent, id, cached))
-        .chain(
-            runtime
-                .child_cache
-                .iter_mut()
-                .map(|(id, cached)| (!parent, id, cached)),
-        )
-    {
+    let sync_entry = |active: bool, id: &String, cached: &mut CachedItem| {
         if cached.image_item.is_none() && cached.image_source.is_none() && cached.image.is_none() {
-            continue;
+            return;
         }
         let Some(&fit) = fits.get(id).filter(|_| active) else {
             retire(cached, false);
-            continue;
+            return;
         };
         // A read started before any fit was chosen is at the size of a
         // picture alone, as `subscriptions` reads it.
@@ -1005,7 +1008,7 @@ pub(super) fn sync(runtime: &mut Runtime) {
                 cached.image_source = cached.image_item.clone();
                 cached.image_wait = None;
                 cached.image_attempt = cached.image_attempt.wrapping_add(1);
-                continue;
+                return;
             }
         }
         if cached.image.is_none()
@@ -1016,6 +1019,29 @@ pub(super) fn sync(runtime: &mut Runtime) {
             cached.image_source = cached.image_item.clone();
             cached.image_attempt = cached.image_attempt.wrapping_add(1);
         }
+    };
+    let parent_needs_sync = runtime.cache.iter().any(|(id, cached)| {
+        if cached.image_item.is_none() && cached.image_source.is_none() && cached.image.is_none() {
+            return false;
+        }
+        let Some(&fit) = fits.get(id).filter(|_| parent) else {
+            return true;
+        };
+        if cached.image_fit != Some(fit) {
+            return true;
+        }
+        cached.image.is_none()
+            && cached.image_source.is_none()
+            && !cached.image_unavailable
+            && !cached.image_evicted
+    });
+    if parent_needs_sync {
+        for (id, cached) in runtime.cache.edit().iter_mut() {
+            sync_entry(parent, id, cached);
+        }
+    }
+    for (id, cached) in runtime.child_cache.iter_mut() {
+        sync_entry(!parent, id, cached);
     }
     // After retiring what the transcript no longer wants, so the viewer
     // doesn't keep those pixels until the next sync.
@@ -3048,7 +3074,7 @@ mod tests {
             runtime.snapshot = Arc::new(snapshot);
             let mut cached = CachedItem::new(&item.content, crate::settings::SyntaxTheme::Auto);
             cached.image = bytes_handle(backend_bytes);
-            runtime.cache.insert(item.id.clone(), cached);
+            runtime.cache.edit().insert(item.id.clone(), cached);
             let mut gallery = Gallery::new(runtime, &item.id).unwrap();
             assert!(
                 gallery.url().is_none(),
@@ -3372,7 +3398,7 @@ mod tests {
         runtime.snapshot = snapshot;
         let second_key = runtime.cache_key(&second).to_owned();
         let replacement = bytes_handle(png()).unwrap();
-        let cached = runtime.cache.get_mut(&second_key).unwrap();
+        let cached = runtime.cache.edit().get_mut(&second_key).unwrap();
         cached.image = Some(replacement);
         cached.image_whole = true;
         sync(runtime);
@@ -3410,7 +3436,7 @@ mod tests {
         runtime.snapshot = Arc::new(snapshot);
         let mut cached = CachedItem::new(&item.content, crate::settings::SyntaxTheme::Auto);
         cached.image = bytes_handle(png());
-        runtime.cache.insert(item.id.clone(), cached);
+        runtime.cache.edit().insert(item.id.clone(), cached);
         let gallery = Gallery::new(runtime, &item.id).unwrap();
         assert_eq!(gallery.entries[0].path, path);
         assert!(
