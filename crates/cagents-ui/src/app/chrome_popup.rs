@@ -137,16 +137,19 @@ struct Shown {
     /// Whether the compositor last said the surface has the keyboard. Only
     /// a surface that once had it can be said to have lost it.
     keyboard: Option<bool>,
-    /// When it was asked for, from which a surface not yet told it has the
-    /// keyboard is waiting for it only for [`KEYBOARD_HANDOFF`].
-    asked_at: std::time::Instant,
+    /// When the keyboard was last on its way to it: as it was asked for,
+    /// and as the window then gave up the keyboard. A surface not yet told
+    /// it has the keyboard waits for it [`KEYBOARD_HANDOFF`] from then.
+    handoff: std::time::Instant,
 }
 
-/// How long a surface just asked for, such as the palette's, may wait to be
-/// told it has the keyboard before the keyboard leaving the window counts as
-/// leaving the application: a compositor that never gives the surface the
-/// keyboard leaves it with the window, and the window losing it later means
-/// the reader went elsewhere.
+/// How long a surface, such as the palette's, may wait to be told it has the
+/// keyboard, from when it was asked for or the window gave the keyboard up,
+/// before the window's loss of it counts as leaving the application: a
+/// compositor that never gives the surface the keyboard leaves it with the
+/// window, and the window losing it long after means the reader went
+/// elsewhere. A surface slow to map, whose window gives the keyboard up only
+/// as it appears, still has the whole wait from then.
 pub(super) const KEYBOARD_HANDOFF: std::time::Duration = std::time::Duration::from_secs(1);
 
 #[derive(Clone, Debug)]
@@ -671,7 +674,7 @@ impl Cagents {
             focus_moved: false,
             focused: None,
             keyboard: None,
-            asked_at: std::time::Instant::now(),
+            handoff: std::time::Instant::now(),
         });
         // The surface takes the size its content lays out at; it opens at
         // this estimate of it, its width as the content sets it.
@@ -981,6 +984,17 @@ impl Cagents {
         Some(shown.keyboard.replace(focused) == Some(true))
     }
 
+    /// The window gave up the keyboard: a surface still waiting to be told
+    /// it has it may be about to, however long it took to appear.
+    pub(super) fn overlay_keyboard_on_its_way(&mut self) {
+        if let Some(shown) = self.chrome_popup.shown.as_mut()
+            && shown.shows == Shows::Overlay
+            && shown.keyboard.is_none()
+        {
+            shown.handoff = std::time::Instant::now();
+        }
+    }
+
     /// Whether the overlay's surface has the keyboard: `Some(None)` while it
     /// has, and `Some` of how much longer it may still be told it has, while
     /// it was asked for a moment ago and has yet to be told either way. The
@@ -996,7 +1010,7 @@ impl Cagents {
             Some(true) => Some(None),
             Some(false) => None,
             None => KEYBOARD_HANDOFF
-                .checked_sub(shown.asked_at.elapsed())
+                .checked_sub(shown.handoff.elapsed())
                 .filter(|left| !left.is_zero())
                 .map(Some),
         }
@@ -1209,11 +1223,16 @@ pub(super) mod tests {
         assert!(app.palette.is_open(), "the keyboard may be on its way");
         drop(app.update(Message::RefreshUi(Refresh::Focused(main, true))));
         // Long since, it never was: the window kept the keyboard, and its
-        // losing it is the reader leaving.
+        // losing it again is the reader leaving.
         let shown = app.chrome_popup.shown.as_mut().expect("the overlay");
-        shown.asked_at -= KEYBOARD_HANDOFF;
+        shown.handoff -= KEYBOARD_HANDOFF;
+        let left = || Message::Palette(PaletteAction::KeyboardLeft);
         drop(app.update(Message::RefreshUi(Refresh::Focused(main, false))));
-        drop(app.update(Message::Palette(PaletteAction::KeyboardLeft)));
+        drop(app.update(left()));
+        assert!(app.palette.is_open(), "the window's loss starts the wait");
+        let shown = app.chrome_popup.shown.as_mut().expect("the overlay");
+        shown.handoff -= KEYBOARD_HANDOFF;
+        drop(app.update(left()));
         assert!(!app.palette.is_open());
     }
 
@@ -2002,7 +2021,7 @@ pub(super) mod tests {
             focus_moved: false,
             focused: None,
             keyboard: None,
-            asked_at: std::time::Instant::now(),
+            handoff: std::time::Instant::now(),
         }
     }
 

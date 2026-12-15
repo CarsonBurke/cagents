@@ -2997,13 +2997,15 @@ mod tests {
         assert!(app.core.keyboard_nav(), "the reader's choice is restored");
     }
 
-    /// In either theme the row Enter takes stands off the row under the
-    /// pointer: its fill is at least twice as strong.
+    /// The row Enter takes stands off the row under the pointer: the
+    /// hovered row is a lighter shade, nearer a plain row than the selected
+    /// one, so it can't be taken for a second selection, in the light theme
+    /// too, where the sidebar's selection is only a shade from its hover.
     #[test]
     fn the_selected_row_stands_off_a_hovered_one() {
         let fill = |style: cosmic::widget::button::Style| match style.background {
-            Some(cosmic::iced::Background::Color(color)) => color.a,
-            _ => 0.0,
+            Some(cosmic::iced::Background::Color(color)) => color,
+            _ => cosmic::iced::Color::TRANSPARENT,
         };
         for theme in [cosmic::Theme::light(), cosmic::Theme::dark()] {
             let cosmic::theme::Button::Custom { active, .. } = palette_row_style(true) else {
@@ -3012,11 +3014,20 @@ mod tests {
             let cosmic::theme::Button::Custom { hovered, .. } = palette_row_style(false) else {
                 unreachable!("palette rows are custom styled");
             };
-            let (selected, hovered) = (fill(active(false, &theme)), fill(hovered(false, &theme)));
-            assert!(hovered > 0.0, "the pointer's row is filled");
+            // Over the palette's surface, as drawn.
+            let ground = crate::design::component_base(&theme);
+            let over = |fill: cosmic::iced::Color| {
+                let luma = |color: cosmic::iced::Color| {
+                    0.2126 * color.r + 0.7152 * color.g + 0.0722 * color.b
+                };
+                luma(fill) * fill.a + luma(ground) * (1.0 - fill.a)
+            };
+            let plain = over(cosmic::iced::Color::TRANSPARENT);
+            let hovered = over(fill(hovered(false, &theme)));
+            let selected = over(fill(active(false, &theme)));
             assert!(
-                selected >= 2.0 * hovered,
-                "selected {selected} against hovered {hovered}"
+                (hovered - plain).abs() < (selected - hovered).abs(),
+                "plain {plain}, hovered {hovered}, selected {selected}"
             );
         }
     }

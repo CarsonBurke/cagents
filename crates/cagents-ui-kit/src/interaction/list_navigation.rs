@@ -632,6 +632,35 @@ mod tests {
         };
         let mut element = list(scroll, known_view);
         let mut tree = Tree::new(element.as_widget());
+        // First drawn, it tells its view how tall it is, once.
+        let redraw = Event::Window(cosmic::iced::window::Event::RedrawRequested(
+            cosmic::iced::time::Instant::now(),
+        ));
+        for expected in [1, 0] {
+            let node = element.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(Size::ZERO, bounds.size()),
+            );
+            let mut published = Vec::new();
+            element.as_widget_mut().update(
+                &mut tree,
+                &redraw,
+                Layout::new(&node),
+                mouse::Cursor::Available(bounds.center()),
+                &renderer,
+                &mut clipboard::Null,
+                &mut Shell::new(&mut published),
+                &bounds,
+            );
+            assert_eq!(published.len(), expected, "{published:?}");
+            for (offset, height) in published {
+                assert_eq!((offset, height), (0.0, view));
+                (scroll, known_view) = (offset, height);
+                element = list(scroll, known_view);
+                tree.diff(element.as_widget_mut());
+            }
+        }
         for _ in 0..(20.0 * view) as usize {
             tree.diff(element.as_widget_mut());
             let node = element.as_widget_mut().layout(
@@ -659,9 +688,8 @@ mod tests {
             }
         }
         assert!(scroll > 19.0 * view, "it scrolled: {scroll}");
-        // One as it first moves, telling its view, then one each half view
-        // at most.
-        assert!(reports <= 1 + 40, "{reports} reports over 20 views");
+        // One each half view at most.
+        assert!(reports <= 40, "{reports} reports over 20 views");
         assert!(reports >= 20, "{reports} reports kept the rows built");
     }
 }
@@ -699,8 +727,8 @@ impl Operation for FirstScrollable {
 }
 
 /// Where the scrollable was last seen scrolled, and how tall its view: as
-/// a scrollable's own `on_scroll`, only a change tells anything, so a list
-/// just shown says nothing until it moves or its view changes.
+/// with a scrollable's own `on_scroll`, a list says where it is as it is
+/// first drawn, and after that only as that changes.
 struct Seen(Option<(f32, f32)>);
 
 impl<Message> iced::advanced::Widget<Message, cosmic::Theme, cosmic::Renderer>
@@ -776,9 +804,20 @@ impl<Message> iced::advanced::Widget<Message, cosmic::Theme, cosmic::Renderer>
         let Some(now) = found.0 else {
             return;
         };
-        let seen = tree.state.downcast_mut::<Seen>();
-        if seen.0.replace(now).is_none_or(|seen| seen == now) {
-            return;
+        // Shown, it says where it is once, as it is first drawn, should
+        // that differ from what its rows were built for, such as a view
+        // height not known before; then only a change says anything.
+        let seen = &mut tree.state.downcast_mut::<Seen>().0;
+        match *seen {
+            None if !matches!(
+                event,
+                iced::Event::Window(iced::window::Event::RedrawRequested(_))
+            ) =>
+            {
+                return;
+            }
+            Some(seen) if seen == now => return,
+            _ => *seen = Some(now),
         }
         if self
             .rows

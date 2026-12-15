@@ -800,6 +800,8 @@ impl Cagents {
             // from the window, which the surface is told of a moment later;
             // a compositor that never gives the surface the keyboard leaves
             // it with the window, until the reader goes elsewhere.
+            #[cfg(feature = "integrated-browser")]
+            self.overlay_keyboard_on_its_way();
             palette = self.palette_may_have_lost_keyboard();
             self.tab_history.finish(self.workspace.focused());
             // Losing the window is not a choice of workspace, and the
