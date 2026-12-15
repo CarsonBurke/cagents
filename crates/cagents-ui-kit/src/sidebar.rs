@@ -10710,7 +10710,13 @@ fn worktree_status(row_state: &WorktreeRowState) -> Option<RowStatus<SidebarActi
     match worktree_indicator(row_state)? {
         // The row tooltip describes the checkout and its schedule. Live
         // attention still needs the mark's own tooltip.
-        WorktreeIndicator::Attention(summary) => attention_status(summary, StatusTooltip::Mark),
+        // The row's name says the same news and its agent's state, so the
+        // mark is not read again after it.
+        WorktreeIndicator::Attention(summary) => attention_status(summary, StatusTooltip::Mark)
+            .map(|status| RowStatus {
+                element: crate::ui_controls::decorative(status.element),
+                width_bound: status.width_bound,
+            }),
         WorktreeIndicator::Scheduled => Some(scheduled_status()),
     }
 }
@@ -10880,7 +10886,7 @@ fn status_of<Message: Clone + 'static>(
         let mark = attention_mark(state, ROW_ICON_SIZE);
         return RowStatus {
             element: match tooltip {
-                StatusTooltip::Row => mark,
+                StatusTooltip::Row => crate::ui_controls::decorative(mark),
                 StatusTooltip::Mark => crate::interaction::tooltip(mark, state.look().label),
             },
             width_bound: ROW_STATUS_WIDTH,
@@ -10906,7 +10912,9 @@ fn status_of<Message: Clone + 'static>(
     };
     RowStatus {
         element: match tooltip {
-            StatusTooltip::Row => indicator,
+            // The row's own name says the count, in the summary's words, so
+            // its digits are not read again after it.
+            StatusTooltip::Row => crate::ui_controls::decorative(indicator),
             StatusTooltip::Mark => crate::interaction::tooltip(indicator, summary.description()),
         },
         width_bound,

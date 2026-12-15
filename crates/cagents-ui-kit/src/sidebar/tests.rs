@@ -2469,19 +2469,16 @@ fn hidden_checkouts_leave_folders_and_unowned_news_alone() {
     let (mut model, mut state, [idle, unread, _]) = hidden_checkouts_scene();
 
     // The unread news shows once: on its pane's row, or on the header
-    // while a search leaves that row out. A row's unread badge carries its
-    // count as text; the header's, beside its control, is said by the
-    // control's name instead. The working badge beside Build has none.
+    // while a search leaves that row out. Each row's name says its count,
+    // and no badge's digits are read beside it. The working badge beside
+    // Build says none.
     let renderer = headless_renderer();
     let unread_badges = |state: &SidebarState| {
         let names = accessible_names(&renderer, project_list(&model, state, false, false));
+        assert!(!names.iter().any(|name| name == "1"), "{names:?}");
         let badges = names
             .iter()
-            .filter(|name| {
-                *name == "1"
-                    || (name.starts_with("Open project ")
-                        && name.ends_with(", 1 unread conversation"))
-            })
+            .filter(|name| name.starts_with("Open ") && name.ends_with(", 1 unread conversation"))
             .count();
         (badges, names)
     };
@@ -9473,11 +9470,17 @@ fn attention_rows_show_why_they_are_listed_never_the_work_spinner() {
         &headless_renderer(),
         project_section(&model, &state, project, false),
     );
+    // Each row's name says its unread count; the badge's digits are not
+    // read again after it.
     assert_eq!(
-        names.iter().filter(|name| *name == "1").count(),
+        names
+            .iter()
+            .filter(|name| name.ends_with(", 1 unread conversation"))
+            .count(),
         2,
         "each row shows its unread count instead: {names:?}"
     );
+    assert!(!names.iter().any(|name| name == "1"), "{names:?}");
     // Folded, the header gives the same reason.
     state.apply(&SidebarAction::ToggleProject(project));
     let header = project_section(&model, &state, project, false);
@@ -12215,13 +12218,16 @@ fn folder_root_attention_does_not_duplicate_children_or_change_git_headers() {
         rows.iter()
             .any(|(name, _)| name.starts_with("Open channel Child work"))
     );
-    // The root's count is said by the header's name, the channel's is its
-    // row's own.
+    // The root's count is said by the header's name, the channel's by its
+    // row's own, and neither badge's digits are read again.
     assert_eq!(
-        rows.iter().filter(|(name, _)| name == "1").count(),
-        1,
+        rows.iter()
+            .filter(|(name, _)| name.ends_with(", 1 unread conversation"))
+            .count(),
+        2,
         "expanded Folder root and channel each render only their own unread count: {rows:?}"
     );
+    assert!(!rows.iter().any(|(name, _)| name == "1"), "{rows:?}");
     assert!(
         !rows.iter().any(|(name, _)| name == "2"),
         "the project aggregate is not repeated above its expanded children"
@@ -12238,10 +12244,13 @@ fn folder_root_attention_does_not_duplicate_children_or_change_git_headers() {
             .any(|(name, _)| name == &format!("{plain}, 1 working, 1 unread conversation"))
     );
     assert_eq!(
-        rows.iter().filter(|(name, _)| name == "1").count(),
-        1,
+        rows.iter()
+            .filter(|(name, _)| name.ends_with(", 1 unread conversation"))
+            .count(),
+        2,
         "with checkouts hidden, the root and channel still render only their own unread count"
     );
+    assert!(!rows.iter().any(|(name, _)| name == "1"), "{rows:?}");
     assert!(!rows.iter().any(|(name, _)| name == "2"));
     sidebar.state.sidebar_worktrees = display;
     sidebar
@@ -12251,21 +12260,16 @@ fn folder_root_attention_does_not_duplicate_children_or_change_git_headers() {
         .state
         .apply(&SidebarAction::ToggleProject(folder.id));
     let (rows, _) = sidebar.attention_frame();
+    let collapsed = format!("{plain}, 1 channel, 1 waiting for your input, 2 unread conversations");
     assert!(
-        rows.iter().any(|(name, _)| name
-            .starts_with(&format!("{plain}, 1 channel, 1 waiting for your input, "))
-            && name.ends_with(" unread conversations")),
+        rows.iter().any(|(name, _)| name == &collapsed),
         "collapsed header retains the existing full-project aggregate: {rows:?}"
     );
     // The same header policy for Git is unchanged: expanded worktree rows
     // own the news, while a collapsed Attention header aggregates it.
     sidebar.model.projects[0].kind = ProjectKind::Git;
     let (rows, _) = sidebar.attention_frame();
-    assert!(
-        rows.iter().any(|(name, _)| name
-            .starts_with(&format!("{plain}, 1 channel, 1 waiting for your input, "))),
-        "{rows:?}"
-    );
+    assert!(rows.iter().any(|(name, _)| name == &collapsed), "{rows:?}");
     sidebar
         .state
         .apply(&SidebarAction::ToggleProject(folder.id));
