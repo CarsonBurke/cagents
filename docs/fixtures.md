@@ -340,7 +340,6 @@ width×height+left+top in its pixels:
 
 | Image | What the window shows | Crop |
 | --- | --- | --- |
-| `workspace` | The channel, both chats side by side | 3196x1860+2+88 |
 | `hero` | After `hero`, the whole window: the channel with both chats, the sidebar with checkouts shown, the title bar and the status bar | 3200x2000+0+0 |
 | `workspace-mobile` | The channel, after `scripts/native-evidence nested niri msg action set-column-width 534` narrows the window | 1068x1100+0+100 |
 | `accounts` | The Accounts page in the right half | 1328x1610+1858+100 |

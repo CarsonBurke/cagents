@@ -1,8 +1,4 @@
 {
-  "workspace": {
-    "alt": "The project sidebar beside a channel with two agents: Claude Code has fixed a token refresh race and opened a pull request, while Codex runs the full test suite against its plan.",
-    "previewOnly": true
-  },
   "accounts": {
     "alt": "Three Claude Code accounts and one Codex account, with remaining session and weekly allowances and reset times."
   },
