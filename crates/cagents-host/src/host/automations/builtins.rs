@@ -24,10 +24,10 @@ use crate::{
     host::{
         agent_execution,
         model::automation_prompts::{Legacy, Settled},
-        state::SharedHost,
+        state::{DeliberateClose, SharedHost},
     },
     model::{AgentId, TerminalId},
-    upgrade::handoff::Retirement,
+    upgrade::handoff::CloseReason,
 };
 
 use super::{prompts::SETTLED_RETENTION_MS, service};
@@ -289,18 +289,21 @@ fn close_legacy_agents(host: &SharedHost, agents: &[AgentId]) {
                 continue;
             }
         };
-        if let Err(error) = agent_execution::close_owned(host, &origin, *agent, None) {
-            tracing::debug!(%error, %agent, "a Permission reviewer session from before stays open");
-            if let Some(chat) = recorded {
-                crate::host::state::forget_retired_upgrade_chat(host, chat);
+        match agent_execution::close_owned(host, &origin, *agent, None) {
+            Ok(_) => recorded.map_or((), DeliberateClose::keep),
+            Err(error) => {
+                tracing::debug!(%error, %agent, "a Permission reviewer session from before stays open");
             }
         }
     }
 }
 
 /// Records that `agent`'s conversation, if it has one, is about to be closed
-/// as the Permission reviewer's, and returns it.
-fn record_legacy_chat(host: &SharedHost, agent: AgentId) -> Result<Option<TerminalId>, String> {
+/// as the Permission reviewer's.
+fn record_legacy_chat(
+    host: &SharedHost,
+    agent: AgentId,
+) -> Result<Option<DeliberateClose<'_>>, String> {
     let registry = agent_execution::registry(host)?;
     let agent = match registry
         .lock()
@@ -314,12 +317,7 @@ fn record_legacy_chat(host: &SharedHost, agent: AgentId) -> Result<Option<Termin
     let Some(HostedSession::Chat(chat)) = agent.session else {
         return Ok(None);
     };
-    crate::host::state::record_retired_upgrade_chat(
-        host,
-        chat.id,
-        Retirement::LegacyPermissionReviewer,
-    )?;
-    Ok(Some(chat.id))
+    DeliberateClose::record(host, chat.id, CloseReason::LegacyPermissionReviewer).map(Some)
 }
 
 #[cfg(test)]

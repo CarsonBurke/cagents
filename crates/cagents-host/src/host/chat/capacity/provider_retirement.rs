@@ -1,6 +1,7 @@
 //! Stop idle providers whose next managed prompt can reopen the same conversation.
 use super::*;
-use crate::host::{account_lifecycle, agent_execution, service};
+use crate::host::{account_lifecycle, agent_execution, service, state::DeliberateClose};
+use crate::upgrade::handoff::CloseReason;
 use std::{
     collections::BTreeMap,
     sync::{Condvar, Mutex},
@@ -279,12 +280,20 @@ impl Retirement {
         } else {
             agent_execution::detached_work_on_close(host, id)
         };
+        let stopping = match DeliberateClose::record(host, id, CloseReason::IdleProvider) {
+            Ok(stopping) => stopping,
+            Err(error) => {
+                tracing::warn!(chat = %id, %error, "an idle provider stays until its stop can be recorded");
+                return false;
+            }
+        };
         match self
             .candidate
             .handle
             .try_retire_idle_provider(self.candidate.generation, detached)
         {
             Ok(true) => {
+                stopping.keep();
                 tracing::info!(chat = %id, provider = %self.candidate.provider.label(), "retired an idle provider");
                 true
             }
@@ -736,6 +745,10 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
         assert_eq!(settled(&host, accepted.run.id).state, State::Succeeded);
         let (source, conversation) = confirmed_conversation(&host, &path, &accepted);
 
+        // An update handed this conversation over while it sat idle.
+        let current = host.lock().unwrap().chats[&source.id].current_session();
+        let handed = agent_execution::tests::HandedOver::record(&host, &current);
+
         let mut sweep = Sweep::default();
         let now = agent_execution::now() + UNKNOWN_CACHE_IDLE.as_millis() as u64;
         sweep.collect(&host, now);
@@ -743,6 +756,16 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
             host.lock().unwrap().chats[&source.id]
                 .handle
                 .provider_parked()
+        );
+        assert!(
+            !crate::host::chat::chat_list_inventory(&host.lock().unwrap())
+                .iter()
+                .any(|listed| listed.id == source.id),
+            "a parked provider's conversation is no longer listed"
+        );
+        assert!(
+            handed.closed_on_purpose(),
+            "the update accounts for the conversation whose idle provider stopped"
         );
 
         let client = agent_execution::EXECUTION_CLIENT;

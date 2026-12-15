@@ -3,7 +3,9 @@
 //! whose approvals are limited relies on a person to give that answer.
 use super::*;
 use crate::chat::failure::delivery;
+use crate::host::state::DeliberateClose;
 use crate::terminal_ipc::{ProtocolError, ProtocolErrorCode};
+use crate::upgrade::handoff::CloseReason;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::host) enum Reconciliation {
@@ -427,6 +429,8 @@ pub(in crate::host) fn reconcile_agent_run_under_control(
                 return Ok(Reconciliation::AwaitingConsoleOutput);
             }
             let detached = super::detached_work_on_close(host, source.id);
+            let stopping =
+                DeliberateClose::record(host, source.id, CloseReason::AutomationRelease)?;
             // Output that follows the turn's result, such as its final usage,
             // can advance an idle actor's generation after the snapshot. That
             // closes nothing; retry from a new snapshot, as below.
@@ -435,6 +439,7 @@ pub(in crate::host) fn reconcile_agent_run_under_control(
             {
                 return Ok(Reconciliation::Busy);
             }
+            stopping.keep();
             super::super::chat::settle_fresh_automation(
                 host,
                 &agent,
@@ -455,6 +460,7 @@ pub(in crate::host) fn reconcile_agent_run_under_control(
         if release == AutomationRelease::Reuse {
             return Ok(Reconciliation::Idle);
         }
+        let closing = DeliberateClose::record(host, source.id, CloseReason::AutomationRelease)?;
         if let Some(generation) = idle_generation {
             // An automation nobody took part in leaves nothing running.
             handle.decide_detached_work(super::detached_work_on_close(host, source.id));
@@ -468,6 +474,7 @@ pub(in crate::host) fn reconcile_agent_run_under_control(
             ClientRequest::ChatClose { chat_id: source.id },
         )
         .map_err(|error| error.message)?;
+        closing.keep();
     } else if release == AutomationRelease::Reuse {
         // A conclusive pre-provider failure has nothing to reuse. Retire only
         // its exact empty dispatch, so normal scheduler release can clear the

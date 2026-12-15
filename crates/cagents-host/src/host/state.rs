@@ -5893,33 +5893,59 @@ fn deliberate_close_evidence(
     }
 }
 
-/// Records that this daemon is about to close the conversation `id` on
-/// purpose, so the update that handed it over accounts for it rather than
-/// reporting it lost. Its recovered lineage is kept with the record, since
-/// closing forgets it. Nothing to record when no update handed it over.
-pub(super) fn record_retired_upgrade_chat(
-    host: &SharedHost,
+/// A record that this daemon is closing or stopping the conversation `id` on
+/// purpose, without anyone asking, so the update that handed it over accounts
+/// for it rather than reporting it lost. Its recovered lineage is kept with
+/// the record, since closing forgets it.
+///
+/// Take one just before the close or stop, and [`Self::keep`] it once that
+/// happened. Dropped unkept, the record is withdrawn: the conversation is
+/// still there, and anything that later loses it is a loss.
+#[must_use]
+pub(super) struct DeliberateClose<'a> {
+    host: &'a SharedHost,
     id: TerminalId,
-    reason: crate::upgrade::handoff::Retirement,
-) -> Result<(), String> {
-    let Some(store) = deliberate_close_evidence(host)? else {
-        return Ok(());
-    };
-    let serving = host
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .proof()
-        .clone();
-    store.record_retired(id, &serving, reason).map(drop)
+    recorded: bool,
 }
 
-/// Withdraws [`record_retired_upgrade_chat`]'s record when the conversation
-/// could not be closed after all.
-pub(super) fn forget_retired_upgrade_chat(host: &SharedHost, id: TerminalId) {
-    let withdrawn = deliberate_close_evidence(host)
-        .and_then(|store| store.map_or(Ok(()), |store| store.forget_retired(id)));
-    if let Err(error) = withdrawn {
-        tracing::warn!(session = %id, %error, "could not withdraw the record of a conversation left open");
+impl<'a> DeliberateClose<'a> {
+    /// Records the close, when an update handed this daemon the
+    /// conversation. Failing to record it, the caller leaves it open.
+    pub(super) fn record(
+        host: &'a SharedHost,
+        id: TerminalId,
+        reason: crate::upgrade::handoff::CloseReason,
+    ) -> Result<Self, String> {
+        let recorded = match deliberate_close_evidence(host)? {
+            Some(store) => {
+                let serving = host
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .proof()
+                    .clone();
+                store.record_retired(id, &serving, reason)?
+            }
+            None => false,
+        };
+        Ok(Self { host, id, recorded })
+    }
+
+    /// The conversation was closed or stopped: the record stands.
+    pub(super) fn keep(mut self) {
+        self.recorded = false;
+    }
+}
+
+impl Drop for DeliberateClose<'_> {
+    fn drop(&mut self) {
+        if !self.recorded {
+            return;
+        }
+        let withdrawn = deliberate_close_evidence(self.host)
+            .and_then(|store| store.map_or(Ok(()), |store| store.forget_retired(self.id)));
+        if let Err(error) = withdrawn {
+            tracing::warn!(session = %self.id, %error, "could not withdraw the record of a conversation left open");
+        }
     }
 }
 
