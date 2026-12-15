@@ -19,7 +19,7 @@
 # calls that finish the first and start the second, which is too long for one
 # line; then a Bash call running the tests. The replay holds there while
 # the agent works, then asks permission to push and holds while it waits on
-# the reader.
+# the reader, who refuses it.
 #
 # Scenes, each shooting with the side's prefix as native-evidence does:
 #
@@ -129,6 +129,9 @@ fi
 release working
 await 'git push|Push the rounding' && sleep 2
 shot plan-waiting
+# The reader refuses the push, and the turn answers with steps still left.
+"$ne" drive click 'Deny' >/dev/null 2>&1 || log "not found: Deny"
+sleep 2
 release asked
 await 'rounds once|changelog are next' && sleep 2
 shot plan-finished
