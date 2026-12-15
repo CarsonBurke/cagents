@@ -1756,7 +1756,6 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selection<'_> {
                 shell.request_redraw();
             }
         }
-        // Let changed prose invalidate its retained exchange through its own
         let wheel_animating = matches!(
             event,
             Event::Window(iced::window::Event::RedrawRequested(_))
@@ -1789,6 +1788,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selection<'_> {
                 );
                 check.0
             };
+        // Let changed prose invalidate its retained exchange through its own
         // shell before consuming the event at the transcript boundary.
         self.content.as_widget_mut().update(
             &mut tree.children[0],

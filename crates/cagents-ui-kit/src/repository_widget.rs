@@ -15872,10 +15872,13 @@ impl Widget<RepositoryAction, cosmic::Theme, cosmic::Renderer> for DiffScrollObs
             event,
             iced::Event::Window(iced::window::Event::RedrawRequested(_))
         ) && {
-            struct Animating(bool);
+            struct Animating {
+                seen: bool,
+                animating: bool,
+            }
             impl Operation for Animating {
                 fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
-                    if !self.0 {
+                    if !self.seen {
                         visit(self);
                     }
                 }
@@ -15887,17 +15890,23 @@ impl Widget<RepositoryAction, cosmic::Theme, cosmic::Renderer> for DiffScrollObs
                     _: iced::Vector,
                     state: &mut dyn iced::advanced::widget::operation::Scrollable,
                 ) {
-                    self.0 |= state.is_wheel_animating();
+                    if !self.seen {
+                        self.seen = true;
+                        self.animating = state.is_wheel_animating();
+                    }
                 }
             }
-            let mut check = Animating(false);
+            let mut check = Animating {
+                seen: false,
+                animating: false,
+            };
             self.content.as_widget_mut().operate(
                 &mut tree.children[0],
                 layout,
                 renderer,
                 &mut check,
             );
-            check.0
+            check.animating
         };
         let user_initiated = wheel_animating
             || matches!(

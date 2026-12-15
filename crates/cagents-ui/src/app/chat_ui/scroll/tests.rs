@@ -888,8 +888,28 @@ fn wheel_during_cold_reveal_moves_from_saved_reader_not_provisional_end() {
             &mut Shell::new(&mut vec![]),
             &viewport,
         );
-        if !pending && matches!(delta, mouse::ScrollDelta::Lines { .. }) {
-            for at in [now, now + std::time::Duration::from_millis(200)] {
+        // Pump RedrawRequested frames even while `pending` is still true: a
+        // cold-reveal wheel cancels any provisional wheel animation so later
+        // redraws before hydration cannot overwrite saved restoration state.
+        if matches!(delta, mouse::ScrollDelta::Lines { .. }) {
+            if pending {
+                let read = operated(
+                    &mut reader,
+                    &mut tree,
+                    &node,
+                    &renderer,
+                    ReadAnchorTop::default(),
+                );
+                assert!(
+                    !read.2,
+                    "provisional cold-reveal wheel must not leave a wheel animation running"
+                );
+            }
+            for at in [
+                now,
+                now + std::time::Duration::from_millis(40),
+                now + std::time::Duration::from_millis(200),
+            ] {
                 reader.as_widget_mut().update(
                     &mut tree,
                     &Event::Window(iced::window::Event::RedrawRequested(at)),
@@ -920,6 +940,69 @@ fn wheel_during_cold_reveal_moves_from_saved_reader_not_provisional_end() {
         );
         assert_eq!(painted.0, Some(expected.round()));
     }
+    // Also verify a shorter provisional placeholder height with RedrawRequested
+    // frames pumped before hydration completes: without cancelling the
+    // provisional wheel animation, later RedrawRequested frames would advance
+    // the 1000px provisional scrollable to top=540 and overwrite saved top=1040.
+    let memory = Memory::default();
+    let make_height = |pending, height: f32| {
+        Observed {
+            items: vec![(item_id("body"), "body")],
+            memory: memory.clone(),
+            pending,
+            ..Observed::new(target)
+        }
+        .view(item(
+            "body",
+            widget::Space::new().height(height).width(Length::Fill),
+        ))
+    };
+    {
+        let mut initial = make_height(false, 2_000.0);
+        let mut tree = Tree::new(&initial);
+        let node = initial
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &limits);
+        operated(&mut initial, &mut tree, &node, &renderer, SetBottom(500.0));
+    }
+    let mut reader = make_height(true, 1_000.0);
+    let mut tree = Tree::new(&reader);
+    let node = reader.as_widget_mut().layout(&mut tree, &renderer, &limits);
+    let now = iced::time::Instant::now() + std::time::Duration::from_secs(1);
+    for event in [
+        Event::Mouse(mouse::Event::WheelScrolled {
+            delta: mouse::ScrollDelta::Lines { x: 0.0, y: 1.0 },
+        }),
+        Event::Window(iced::window::Event::RedrawRequested(now)),
+        Event::Window(iced::window::Event::RedrawRequested(
+            now + std::time::Duration::from_millis(40),
+        )),
+        Event::Window(iced::window::Event::RedrawRequested(
+            now + std::time::Duration::from_millis(200),
+        )),
+    ] {
+        reader.as_widget_mut().update(
+            &mut tree,
+            &event,
+            Layout::new(&node),
+            mouse::Cursor::Available(iced::Point::new(50.0, 50.0)),
+            &renderer,
+            &mut iced::advanced::clipboard::Null,
+            &mut Shell::new(&mut vec![]),
+            &viewport,
+        );
+    }
+    let mut ready = make_height(false, 2_000.0);
+    tree.diff(ready.as_widget_mut());
+    let node = ready.as_widget_mut().layout(&mut tree, &renderer, &limits);
+    let logical = operated(
+        &mut ready,
+        &mut tree,
+        &node,
+        &renderer,
+        ReadAnchorTop::default(),
+    );
+    assert_eq!(logical.0, Some(1_040.0));
 }
 
 #[test]

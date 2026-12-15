@@ -2781,6 +2781,18 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
                     });
                     self.report_scroll(shell, scroll, direction, false);
                 }
+                // Cancel any wheel animation started on the provisional
+                // scrollable so subsequent RedrawRequested frames while still
+                // cold-revealing cannot advance the provisional offset and
+                // clobber `context.top` or `state.restore`.
+                if after.2 {
+                    self.content.as_widget_mut().operate(
+                        &mut tree.children[0],
+                        layout,
+                        renderer,
+                        &mut SetBottom((geometry.travel() - top).max(0.0)),
+                    );
+                }
                 // Preserve row-relative restoration across the remaining cold
                 // measurements, including a fitting placeholder's zero delta.
                 state.restore = true;
