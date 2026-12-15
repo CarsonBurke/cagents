@@ -4636,6 +4636,13 @@ fn virtual_strip_retained_card_parks_releases_gated_state_and_unfocuses_on_remou
         probe.0
     };
 
+    let diff_like_ui = |tree: &mut Tree, element: &mut Element<'_, ()>| {
+        tree::NAMED.with(|cache| *cache.borrow_mut() = tree.take_all_named());
+        tree.diff(element.as_widget_mut());
+        cosmic::iced::runtime::user_interface::restore_cached_named_states(tree);
+        tree::NAMED.with(|cache| cache.borrow_mut().clear());
+    };
+
     // Another unchanged frame does NOT rebuild card 0 and keeps focus.
     {
         let mut element = make(
@@ -4649,7 +4656,7 @@ fn virtual_strip_retained_card_parks_releases_gated_state_and_unfocuses_on_remou
             &persistent_first,
             &first_builds,
         );
-        tree.diff(element.as_widget_mut());
+        diff_like_ui(&mut tree, &mut element);
         let node = element
             .as_widget_mut()
             .layout(&mut tree, &renderer, &limits);
@@ -4684,7 +4691,7 @@ fn virtual_strip_retained_card_parks_releases_gated_state_and_unfocuses_on_remou
             &persistent_first,
             &first_builds,
         );
-        tree.diff(element.as_widget_mut());
+        diff_like_ui(&mut tree, &mut element);
         let _ = element
             .as_widget_mut()
             .layout(&mut tree, &renderer, &limits);
@@ -4721,7 +4728,7 @@ fn virtual_strip_retained_card_parks_releases_gated_state_and_unfocuses_on_remou
             &persistent_first,
             &first_builds,
         );
-        tree.diff(element.as_widget_mut());
+        diff_like_ui(&mut tree, &mut element);
         let node = element
             .as_widget_mut()
             .layout(&mut tree, &renderer, &limits);

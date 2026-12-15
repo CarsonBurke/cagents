@@ -323,8 +323,10 @@ impl<D, Message> State<D, Message> {
         self.parked_released = false;
     }
 
-    /// Releases cached layout and any gated presentation state while parked.
+    /// Releases the retained element tree, cached layout, and any gated
+    /// presentation state while parked.
     fn release_parked(&mut self) -> bool {
+        self.retained = None;
         self.layout = None;
         self.stale = false;
         self.parked_released = true;
@@ -881,18 +883,62 @@ mod tests {
             }
         }
 
+        struct OwnedElementProbe {
+            _element_owner: Arc<()>,
+            state_slot: Rc<RefCell<Weak<()>>>,
+        }
+        impl Widget<(), Theme, Renderer> for OwnedElementProbe {
+            fn tag(&self) -> tree::Tag {
+                tree::Tag::of::<Arc<()>>()
+            }
+            fn state(&self) -> tree::State {
+                let owner = Arc::new(());
+                *self.state_slot.borrow_mut() = Arc::downgrade(&owner);
+                tree::State::new(owner)
+            }
+            fn size(&self) -> Size<Length> {
+                Size::new(Length::Fill, Length::Fill)
+            }
+            fn layout(
+                &mut self,
+                _: &mut Tree,
+                _: &Renderer,
+                limits: &layout::Limits,
+            ) -> layout::Node {
+                layout::Node::new(limits.max())
+            }
+            fn draw(
+                &self,
+                _: &Tree,
+                _: &mut Renderer,
+                _: &Theme,
+                _: &renderer::Style,
+                _: Layout<'_>,
+                _: mouse::Cursor,
+                _: &Rectangle,
+            ) {
+            }
+        }
+
         let presentation = Rc::new(RefCell::new(Weak::new()));
         let persistent = Rc::new(RefCell::new(Weak::new()));
+        let retained_element_owner = Rc::new(RefCell::new(Weak::new()));
         let builds = Rc::new(Cell::new(0usize));
         let make = || {
             let presentation = Rc::clone(&presentation);
             let persistent = Rc::clone(&persistent);
+            let retained_element_owner = Rc::clone(&retained_element_owner);
             let builds = Rc::clone(&builds);
             view(7u64, move || {
                 builds.set(builds.get() + 1);
+                let owner = Arc::new(());
+                *retained_element_owner.borrow_mut() = Arc::downgrade(&owner);
                 cosmic::widget::column::with_children(vec![
                     crate::ui_memory::gate(Element::new(Probe(presentation))),
-                    Element::new(Probe(persistent)),
+                    Element::new(OwnedElementProbe {
+                        _element_owner: owner,
+                        state_slot: persistent,
+                    }),
                 ])
                 .into()
             })
@@ -908,13 +954,19 @@ mod tests {
 
         let old_presentation = presentation.borrow().clone();
         let old_persistent = persistent.borrow().clone();
+        let old_retained_element = retained_element_owner.borrow().clone();
         assert!(old_presentation.upgrade().is_some());
         assert!(old_persistent.upgrade().is_some());
+        assert!(old_retained_element.upgrade().is_some());
         assert_eq!(builds.get(), 1);
 
         assert!(
             release_parked(&mut tree),
             "release_parked must reach the gate inside the hidden tree"
+        );
+        assert!(
+            old_retained_element.upgrade().is_none(),
+            "retained Element tree must be dropped immediately while parked"
         );
         assert!(
             old_presentation.upgrade().is_none(),
@@ -934,6 +986,7 @@ mod tests {
             2,
             "remount after release_parked must force a rebuild even on identical fingerprint"
         );
+        assert!(retained_element_owner.borrow().upgrade().is_some());
         assert!(presentation.borrow().upgrade().is_some());
         assert!(old_presentation.upgrade().is_none());
         assert!(old_persistent.upgrade().is_some());

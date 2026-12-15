@@ -543,6 +543,10 @@ impl Cagents {
             proposal.definition.name.hash(hasher);
             self.review_message(proposal).is_some().hash(hasher);
         }
+        if count > 0 {
+            let today = jiff::Zoned::now().date();
+            (today.year(), today.month(), today.day()).hash(hasher);
+        }
         count.hash(hasher);
     }
 

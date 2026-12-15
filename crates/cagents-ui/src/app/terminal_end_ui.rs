@@ -257,6 +257,15 @@ impl std::fmt::Debug for TerminalSource {
     }
 }
 
+pub(super) fn hash_launch_recipe(launch: &LaunchRecipe, hasher: &mut impl std::hash::Hasher) {
+    use std::hash::Hash as _;
+    launch.program.hash(hasher);
+    launch.arguments.hash(hasher);
+    launch.working_directory.hash(hasher);
+    launch.environment.hash(hasher);
+    launch.unset_environment.hash(hasher);
+}
+
 impl TerminalSource {
     fn new(card: CardId, session: &TerminalSession) -> Self {
         Self {
@@ -264,6 +273,13 @@ impl TerminalSource {
             terminal: session.id,
             launch: session.launch.clone(),
         }
+    }
+
+    pub(super) fn hash_fields(&self, hasher: &mut impl std::hash::Hasher) {
+        use std::hash::Hash as _;
+        self.card.hash(hasher);
+        self.terminal.hash(hasher);
+        hash_launch_recipe(&self.launch, hasher);
     }
 
     pub(super) fn current(app: &Cagents, card: CardId) -> Option<Self> {
@@ -486,6 +502,8 @@ impl Cagents {
             let today = jiff::Zoned::now().date();
             (today.year(), today.month(), today.day()).hash(hasher);
         }
+        session.id.hash(hasher);
+        hash_launch_recipe(&session.launch, hasher);
         session.transcript_path.hash(hasher);
         pane_offers_actions.hash(hasher);
         if !pane_offers_actions {
@@ -494,7 +512,7 @@ impl Cagents {
             self.terminal_relaunch_may_open_conversation(card, session)
                 .hash(hasher);
             terminal_process_name(session).as_ref().hash(hasher);
-            session.launch.working_directory.hash(hasher);
+            self.hash_terminal_diagnostic_controls(card, hasher);
         }
     }
 

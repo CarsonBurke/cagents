@@ -39,6 +39,15 @@ impl Cagents {
         system.is_dark.hash(&mut hasher);
         system.is_high_contrast.hash(&mut hasher);
         std::mem::discriminant(&self.settings.terminal_theme).hash(&mut hasher);
+        if let crate::terminal::TerminalTheme::Custom(palette) = self.settings.terminal_theme {
+            palette.foreground.rgb().hash(&mut hasher);
+            palette.background.rgb().hash(&mut hasher);
+            palette.cursor.rgb().hash(&mut hasher);
+            for color in palette.ansi {
+                color.rgb().hash(&mut hasher);
+            }
+            palette.light.hash(&mut hasher);
+        }
         effective_surface_scale(self.window_scale_factor, self.settings.ui_scale)
             .to_bits()
             .hash(&mut hasher);
@@ -187,7 +196,9 @@ impl Cagents {
         self.hash_terminal_save_notice(id, &mut hasher);
         self.hash_automation_request_heads(id, &mut hasher);
 
-        if let Some(session) = self.ended_terminal(id).filter(|_| !closing_terminal) {
+        let ended_terminal = self.ended_terminal(id);
+        ended_terminal.is_some().hash(&mut hasher);
+        if let Some(session) = ended_terminal.filter(|_| !closing_terminal) {
             1u8.hash(&mut hasher);
             self.hash_ended_terminal_footer(id, session, retry_pending, &mut hasher);
         } else if !closing_terminal {
@@ -562,5 +573,184 @@ mod tests {
                 .collect()
         };
         assert_eq!(summary(&r_a11y), summary(&l_a11y));
+    }
+
+    #[test]
+    fn ended_terminal_footer_invalidates_on_transcript_probe_and_diagnostic_changes() {
+        let (mut app, first, _) = terminal_app_fixture();
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let limits = layout::Limits::new(Size::new(1200.0, 800.0), Size::new(1200.0, 800.0));
+
+        // Transition `first` to an ended terminal while keeping its final screen
+        // (`CardRuntime::Terminal`) mounted.
+        let ended_session = {
+            let CardKind::Terminal(session) = &mut app.card_state_mut(first).unwrap().kind else {
+                unreachable!()
+            };
+            session.continuity = crate::model::TerminalContinuity::RelaunchAvailable {
+                recipe: session.launch.clone(),
+                last_exit: Some(crate::model::TerminalExit {
+                    code: Some(1),
+                    signal: None,
+                    occurred_at_unix_ms: 1_700_000_000_000,
+                }),
+            };
+            session.clone()
+        };
+
+        let a11y_labels = |element: &Element<'_, Message>, tree: &Tree, node: &layout::Node| {
+            let a11y = element.as_widget().a11y_nodes(
+                layout::Layout::new(node).with_virtual_offset(Vector::ZERO),
+                tree,
+                mouse::Cursor::Unavailable,
+            );
+            a11y.root()
+                .iter()
+                .chain(a11y.children())
+                .filter_map(|n| n.node().label().map(str::to_owned))
+                .collect::<Vec<_>>()
+        };
+
+        let mut tree = {
+            let mut element = build_strip(&app);
+            let mut tree = Tree::new(&element);
+            let _ = element
+                .as_widget_mut()
+                .layout(&mut tree, &renderer, &limits);
+            tree
+        };
+
+        // Start an async transcript probe -> footer must rebuild to show
+        // "Checking transcript…".
+        let before = terminal_pane_builds();
+        let op1 = app.seed_pending_transcript_probe_for_test(first, &ended_session);
+        let labels = {
+            let mut element = build_strip(&app);
+            tree.diff(element.as_widget_mut());
+            let node = element
+                .as_widget_mut()
+                .layout(&mut tree, &renderer, &limits);
+            a11y_labels(&element, &tree, &node)
+        };
+        assert_eq!(terminal_pane_builds() - before, 1);
+        assert!(
+            labels.iter().any(|label| label == "Checking transcript…"),
+            "pending probe must render 'Checking transcript…', got {labels:?}"
+        );
+
+        // Probe finishes `pending -> available`: fingerprint must invalidate
+        // and footer must transition to "Open transcript folder".
+        let before = terminal_pane_builds();
+        drop(
+            app.update_terminal_failure(super::terminal_failure::Action::Probed {
+                card: first,
+                operation: op1,
+                available: true,
+            }),
+        );
+        let labels = {
+            let mut element = build_strip(&app);
+            tree.diff(element.as_widget_mut());
+            let node = element
+                .as_widget_mut()
+                .layout(&mut tree, &renderer, &limits);
+            a11y_labels(&element, &tree, &node)
+        };
+        assert_eq!(
+            terminal_pane_builds() - before,
+            1,
+            "probe pending -> available must invalidate ended terminal fingerprint"
+        );
+        assert!(
+            labels.iter().any(|label| label == "Open transcript folder"),
+            "available probe must render 'Open transcript folder', got {labels:?}"
+        );
+
+        // Re-enter pending probe and transition `pending -> unavailable`.
+        let before = terminal_pane_builds();
+        let op2 = app.seed_pending_transcript_probe_for_test(first, &ended_session);
+        {
+            let mut element = build_strip(&app);
+            tree.diff(element.as_widget_mut());
+            let _ = element
+                .as_widget_mut()
+                .layout(&mut tree, &renderer, &limits);
+        }
+        assert_eq!(terminal_pane_builds() - before, 1);
+
+        let before = terminal_pane_builds();
+        drop(
+            app.update_terminal_failure(super::terminal_failure::Action::Probed {
+                card: first,
+                operation: op2,
+                available: false,
+            }),
+        );
+        let labels = {
+            let mut element = build_strip(&app);
+            tree.diff(element.as_widget_mut());
+            let node = element
+                .as_widget_mut()
+                .layout(&mut tree, &renderer, &limits);
+            a11y_labels(&element, &tree, &node)
+        };
+        assert_eq!(
+            terminal_pane_builds() - before,
+            1,
+            "probe pending -> unavailable must invalidate ended terminal fingerprint"
+        );
+        assert!(
+            labels.iter().any(|label| label == "Transcript unavailable"),
+            "unavailable probe must render 'Transcript unavailable', got {labels:?}"
+        );
+
+        // Changing `diagnostic_intent` (launch arguments embedded in
+        // `TerminalSource` without altering program, cwd, or exit status) must
+        // invalidate the ended terminal fingerprint.
+        let before = terminal_pane_builds();
+        {
+            let CardKind::Terminal(session) = &mut app.card_state_mut(first).unwrap().kind else {
+                unreachable!()
+            };
+            session.launch.arguments.push("--diagnostic-check".into());
+        }
+        {
+            let mut element = build_strip(&app);
+            tree.diff(element.as_widget_mut());
+            let _ = element
+                .as_widget_mut()
+                .layout(&mut tree, &renderer, &limits);
+        }
+        assert_eq!(
+            terminal_pane_builds() - before,
+            1,
+            "diagnostic_intent / TerminalSource change must invalidate ended terminal fingerprint"
+        );
+
+        // Changing a Custom terminal palette color must invalidate both panes.
+        let mut palette = crate::terminal::TerminalTheme::Dark.palette();
+        app.settings.terminal_theme = crate::terminal::TerminalTheme::Custom(palette);
+        {
+            let mut element = build_strip(&app);
+            tree.diff(element.as_widget_mut());
+            let _ = element
+                .as_widget_mut()
+                .layout(&mut tree, &renderer, &limits);
+        }
+        let before = terminal_pane_builds();
+        palette.foreground = crate::terminal::ThemeColor::from_rgb(0x12, 0x34, 0x56);
+        app.settings.terminal_theme = crate::terminal::TerminalTheme::Custom(palette);
+        {
+            let mut element = build_strip(&app);
+            tree.diff(element.as_widget_mut());
+            let _ = element
+                .as_widget_mut()
+                .layout(&mut tree, &renderer, &limits);
+        }
+        assert_eq!(
+            terminal_pane_builds() - before,
+            2,
+            "changing Custom TerminalPalette contents must invalidate terminal panes"
+        );
     }
 }
