@@ -7,6 +7,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import threading
@@ -86,7 +87,7 @@ print(json.dumps(dict(number=int(sys.argv[-1].split('/')[-1]),title='Fixture PR'
 import json, os, sys, time
 from pathlib import Path
 r = Path(os.environ['FIXTURE_ROOT'])
-with (r/'builds').open('a') as f: f.write(json.dumps(dict(args=sys.argv[1:], source=Path('src/github_status.rs').read_text(), incremental=os.environ.get('CARGO_INCREMENTAL')))+'\\n')
+with (r/'builds').open('a') as f: f.write(json.dumps(dict(args=sys.argv[1:], cwd=os.getcwd(), source=Path('src/github_status.rs').read_text(), incremental=os.environ.get('CARGO_INCREMENTAL')))+'\\n')
 (r/'build-started').touch()
 deadline=time.monotonic()+float(os.environ['FIXTURE_HOLD_LIMIT'])
 while (r/'hold-build').exists() and not (r/'release-build').exists():
@@ -353,6 +354,120 @@ print(json.dumps(dict(reason='compiler-artifact',target=dict(name='cagents',kind
             self.assertEqual(self.invoke().returncode, 0)
         self.assertEqual(len(self.lines("builds")), 1)
         self.assertEqual(len(self.lines("requests")), 1)
+
+    def test_rebuilds_reuse_one_stable_worktree_and_guard_unexpected_state(self):
+        self.assertEqual(self.invoke().returncode, 0)
+        self.finish_builder()
+        expected_worktree = (self.repo / ".worktrees" / status.BUILD_WORKTREE).resolve()
+        first_build = json.loads(self.lines("builds")[0])
+        self.assertEqual(Path(first_build["cwd"]).resolve(), expected_worktree)
+        self.assertEqual(first_build["source"], "reviewed main source")
+        self.assertTrue(expected_worktree.is_dir())
+
+        # Advancing origin/main to a new key detaches and reuses the same worktree path.
+        (self.repo / "src/github_status.rs").write_text("second main source")
+        self.git("commit", "-qam", "second main")
+        self.git("update-ref", "refs/remotes/origin/main", "HEAD")
+        self.assertEqual(self.invoke().returncode, 0)
+        self.finish_builder()
+        second_build = json.loads(self.lines("builds")[1])
+        self.assertEqual(Path(second_build["cwd"]).resolve(), expected_worktree)
+        self.assertEqual(second_build["source"], "second main source")
+        self.assertEqual(sorted(p.name for p in (self.repo / ".worktrees").iterdir()),
+                         [status.BUILD_WORKTREE])
+
+        # Manual deletion of the registered directory recovers without touching sibling worktrees.
+        sibling = self.repo / ".worktrees/sibling"
+        self.git("worktree", "add", "--detach", str(sibling), "HEAD")
+        shutil.rmtree(expected_worktree)
+        (self.repo / "src/github_status.rs").write_text("third main source")
+        self.git("commit", "-qam", "third main")
+        self.git("update-ref", "refs/remotes/origin/main", "HEAD")
+        self.assertEqual(self.invoke(env=dict(self.env, GIT_DIR=str(self.repo / ".git"))).returncode, 0)
+        self.finish_builder()
+        third_build = json.loads(self.lines("builds")[2])
+        self.assertEqual(Path(third_build["cwd"]).resolve(), expected_worktree)
+        self.assertEqual(third_build["source"], "third main source")
+        self.assertTrue(sibling.is_dir())
+
+        def expect_refused(label, expected_text):
+            (self.repo / "src/github_status.rs").write_text(f"refused {label}")
+            self.git("commit", "-qam", f"refused {label}")
+            self.git("update-ref", "refs/remotes/origin/main", "HEAD")
+            common, _, key = status.build_context(self.repo, "origin/main")
+            self.assertEqual(self.invoke().returncode, 0)
+            wait_for(lambda: (common / "gh-pr-status" / key / "build.log").exists()
+                     and expected_text in (common / "gh-pr-status" / key / "build.log").read_bytes())
+            wait_for(lambda: self.builder_idle(common))
+            self.assertEqual(len(self.lines("builds")), 3, label)
+
+        # Dirty worktree edits are preserved and block rebuilding.
+        marker = expected_worktree / "untracked-note.txt"
+        marker.write_text("keep me")
+        expect_refused("dirty", b"Build snapshot changed; it was preserved")
+        self.assertEqual(marker.read_text(), "keep me")
+        marker.unlink()
+
+        # In-progress git bisect on detached HEAD is preserved too.
+        subprocess.run(["git", "-C", str(expected_worktree), "bisect", "start", "HEAD", "HEAD~1"],
+                       check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        expect_refused("bisect", b"Build snapshot changed; it was preserved")
+        subprocess.run(["git", "-C", str(expected_worktree), "bisect", "reset"],
+                       check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+        # A named branch checked out inside the builder worktree is preserved too.
+        subprocess.run(["git", "-C", str(expected_worktree), "checkout", "-qb", "manual-branch"],
+                       check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        expect_refused("branch", b"Build snapshot changed; it was preserved")
+
+        # Copied sibling worktree (whose .git points at sibling's admin dir) is refused.
+        subprocess.run(["git", "-C", str(self.repo), "worktree", "remove", "--force",
+                        str(expected_worktree)], check=True)
+        shutil.copytree(sibling, expected_worktree)
+        sibling_head_before = subprocess.check_output(
+            ["git", "-C", str(sibling), "rev-parse", "HEAD"], text=True).strip()
+        expect_refused("copied-worktree", b"Build snapshot changed; it was preserved")
+        sibling_head_after = subprocess.check_output(
+            ["git", "-C", str(sibling), "rev-parse", "HEAD"], text=True).strip()
+        self.assertEqual(sibling_head_before, sibling_head_after)
+        shutil.rmtree(expected_worktree)
+
+        # Regular file, plain non-worktree directory, and unrelated repo at source are refused.
+        expected_worktree.write_text("not a dir")
+        expect_refused("regular-file", b"Build snapshot changed; it was preserved")
+        expected_worktree.unlink()
+
+        expected_worktree.mkdir()
+        expect_refused("plain-dir", b"Build snapshot changed; it was preserved")
+        subprocess.run(["git", "-C", str(expected_worktree), "init", "-q", "-b", "main"], check=True)
+        expect_refused("unrelated-repo", b"Build snapshot changed; it was preserved")
+        shutil.rmtree(expected_worktree)
+
+        # Symlinked .git inside source pointing at primary .git is refused.
+        expected_worktree.mkdir()
+        (expected_worktree / ".git").symlink_to(self.repo / ".git")
+        expect_refused("symlinked-git", b"Build snapshot changed; it was preserved")
+        shutil.rmtree(expected_worktree)
+
+        # Live and dangling symlinks at source, and symlink at .worktrees, are refused.
+        outside = self.root / "outside"
+        outside.mkdir()
+        expected_worktree.symlink_to(outside)
+        expect_refused("live-symlink", b"symlink")
+        self.assertTrue(expected_worktree.is_symlink())
+        expected_worktree.unlink()
+
+        expected_worktree.symlink_to(self.root / "does-not-exist")
+        expect_refused("dangling-symlink", b"symlink")
+        self.assertTrue(expected_worktree.is_symlink())
+        expected_worktree.unlink()
+
+        subprocess.run(["git", "-C", str(self.repo), "worktree", "remove", "--force",
+                        str(sibling)], check=True)
+        shutil.rmtree(self.repo / ".worktrees")
+        (self.repo / ".worktrees").symlink_to(outside)
+        expect_refused("parent-symlink", b"symlink")
+        self.assertTrue((self.repo / ".worktrees").is_symlink())
 
     def test_retry_after_on_non_json_error_is_shared_across_prs(self):
         (self.root / "response").write_text("HTTP/2.0 429 Too Many Requests\nRetry-After: 600\nX-RateLimit-Resource: core\n\n<html>unavailable</html>")

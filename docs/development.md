@@ -2898,8 +2898,9 @@ this choice once their two-minute interval has passed. `scripts/land-pr` reads t
 since it decides on CI alone.
 
 To clear bootstrap artifacts, first ensure no status command or builder is
-running. Remove only inactive `gh-pr-status-*` worktrees with `git worktree
-remove`, then remove the `gh-pr-status/` directory under the Git common dir.
+running. Remove the inactive `.worktrees/gh-pr-status-build` worktree (and any
+legacy `gh-pr-status-*` worktrees) with `git worktree remove`, then remove the
+`gh-pr-status/` directory under the Git common dir.
 This leaves the user-state status cache intact. Offline bootstrap/concurrency
 coverage runs with `/usr/bin/python3 -B tests/gh-pr-status.py -v` and builds no
 Rust or live GitHub requests. To include interoperability checks with an
