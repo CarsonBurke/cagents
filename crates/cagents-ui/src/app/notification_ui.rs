@@ -742,9 +742,9 @@ impl Cagents {
         self.automation_ui.set_unseen_pauses(unseen);
     }
 
-    /// The user opened `automation` in the Automations list, where its
-    /// status and why it can't run are shown, so its pauses are seen: they
-    /// stop counting, here and in every window, whether or not the user then
+    /// The user opened `automation`, where its paused status and the
+    /// control to enable it are shown, so its pauses are seen: they stop
+    /// counting, here and in every window, whether or not the user then
     /// enables it. Someone who leaves it paused on purpose has nothing left
     /// to clear.
     pub(super) fn acknowledge_automation_pauses(&mut self, automation: uuid::Uuid) {

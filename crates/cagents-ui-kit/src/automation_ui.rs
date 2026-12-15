@@ -4918,6 +4918,24 @@ mod tests {
         ));
         assert_eq!(state.take_opened(), Some(paused.id));
         assert_eq!(state.take_opened(), None, "taken once");
+
+        // Held back by unsaved work, it is opened only once the work is
+        // discarded, and not at all when it is kept.
+        let mut state = State {
+            selected: Some(enabled.clone()),
+            ..Default::default()
+        };
+        state.update(Action::Edit);
+        state.update(Action::Field(Field::Name, "Unsaved".into()));
+        state.update(Action::Select(paused.id));
+        assert!(state.draft_dialog().is_some());
+        assert_eq!(state.take_opened(), None);
+        state.update(state.keep_draft_action().unwrap());
+        assert_eq!(state.take_opened(), None);
+        state.update(Action::Select(paused.id));
+        let generation = state.discard_generation;
+        state.update(Action::DiscardDraft(generation));
+        assert_eq!(state.take_opened(), Some(paused.id));
     }
 
     #[test]
