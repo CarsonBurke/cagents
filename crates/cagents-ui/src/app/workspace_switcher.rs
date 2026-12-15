@@ -332,7 +332,7 @@ impl Cagents {
         self.workspace_cycle_modifiers = keyboard::Modifiers::empty();
         let state = &mut self.chrome_ui;
         state.workspace_preview_since = None;
-        state.workspace_switcher_scroll = 0.0;
+        state.workspace_switcher_scroll.reset();
         state.workspace_switcher_rows.clear();
         state.workspace_switcher_panes = Panes::default();
         state.workspace_switcher_rested = None;
@@ -500,14 +500,16 @@ impl Cagents {
         let list = self.workspace_switcher_geometry().list_height + 2.0 * LIST_PADDING;
         let content = ROWS.content(self.chrome_ui.workspace_switcher_rows.len());
         let scroll = &mut self.chrome_ui.workspace_switcher_scroll;
-        *scroll = scroll
+        let to = scroll
+            .current()
             .max(bottom - list)
             .min(top - reveal)
             .min(content - list)
             .max(0.0);
+        scroll.scroll_to(to);
         iced::widget::operation::scroll_to(
             widget::Id::new(SCROLL_ID),
-            iced::widget::operation::AbsoluteOffset { x: 0.0, y: *scroll },
+            iced::widget::operation::AbsoluteOffset { x: 0.0, y: to },
         )
     }
 
@@ -522,7 +524,7 @@ impl Cagents {
     #[cfg(test)]
     pub(super) fn workspace_switcher_shows_row(&self, index: usize) -> bool {
         let top = ROWS.top(index);
-        let scroll = self.chrome_ui.workspace_switcher_scroll;
+        let scroll = self.chrome_ui.workspace_switcher_scroll.current();
         let view = self.workspace_switcher_geometry().list_height + 2.0 * LIST_PADDING;
         top >= scroll && top + ROW_HEIGHT <= scroll + view
     }
@@ -533,7 +535,7 @@ impl Cagents {
     pub(super) fn workspace_switcher_row_clear_of_fades(&self, index: usize) -> bool {
         let fade = |hidden: f32| hidden.clamp(0.0, crate::interaction::OVERFLOW_FADE);
         let top = ROWS.top(index);
-        let scroll = self.chrome_ui.workspace_switcher_scroll;
+        let scroll = self.chrome_ui.workspace_switcher_scroll.current();
         let view = self.workspace_switcher_geometry().list_height + 2.0 * LIST_PADDING;
         let content = ROWS.content(self.chrome_ui.workspace_switcher_rows.len());
         top - scroll >= fade(scroll)
@@ -966,8 +968,9 @@ impl Cagents {
         let geometry = self.workspace_switcher_geometry();
         let active = self.active_workspace_destination();
         let all = &self.chrome_ui.workspace_switcher_rows;
+        let scroll = &self.chrome_ui.workspace_switcher_scroll;
         let rows = ROWS.options(
-            self.chrome_ui.workspace_switcher_scroll,
+            scroll.offset(),
             geometry.list_height + 2.0 * LIST_PADDING,
             all.len(),
             |index| {
@@ -987,20 +990,27 @@ impl Cagents {
         // Rows passing an edge fade into the panel. The rail stays clear of
         // the rows, so the fade, which leaves the rail at full strength,
         // covers every row it reaches.
-        let list = crate::interaction::overflow_fade_y(
-            widget::scrollable(rows)
-                .id(widget::Id::new(SCROLL_ID))
-                .direction(iced::widget::scrollable::Direction::Vertical(
-                    design::scrollbar(),
-                ))
-                .class(cosmic::style::iced::Scrollable::Minimal)
-                // Where the wheel left it, so the next step scrolls from there.
-                .on_scroll(move |viewport| Message::WorkspaceSwitcherScrolled {
-                    since,
-                    offset: viewport.absolute_offset().y,
-                })
-                .height(Length::Fill),
-            panel_color,
+        // Scrolling is told only when it would build other rows, not on
+        // every frame it moves; where the wheel left it is known all the
+        // same, so the next step scrolls from there.
+        let list = ROWS.report_scroll(
+            crate::interaction::overflow_fade_y(
+                widget::scrollable(rows)
+                    .id(widget::Id::new(SCROLL_ID))
+                    .direction(iced::widget::scrollable::Direction::Vertical(
+                        design::scrollbar(),
+                    ))
+                    .class(cosmic::style::iced::Scrollable::Minimal)
+                    .height(Length::Fill),
+                panel_color,
+            ),
+            scroll,
+            all.len(),
+            move |offset, viewport| Message::WorkspaceSwitcherScrolled {
+                since,
+                offset,
+                viewport,
+            },
         );
         let list = widget::container(list)
             .width(if geometry.detail {

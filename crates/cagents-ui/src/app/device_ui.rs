@@ -473,8 +473,8 @@ struct UnconfirmedFileSave {
 
 #[derive(Default)]
 struct FileList {
-    offset: f32,
-    viewport: f32,
+    /// Where the list is scrolled, and how tall its view is.
+    scroll: crate::interaction::ListScroll,
     focused: Cell<Option<usize>>,
     /// Rows native Tab traversal can stop on, in directory order.
     focus_stops: Vec<usize>,
@@ -482,8 +482,8 @@ struct FileList {
 
 impl FileList {
     fn viewport(&self) -> f32 {
-        if self.viewport > 0.0 {
-            self.viewport
+        if self.scroll.view() > 0.0 {
+            self.scroll.view()
         } else {
             // The scrollable only reports a viewport when its contents overflow.
             FILE_DIALOG_MAX_HEIGHT
@@ -496,7 +496,7 @@ impl FileList {
         if FILE_ROWS.content(count) <= FILE_DIALOG_MAX_HEIGHT {
             0..count
         } else {
-            FILE_ROWS.built(self.offset, self.viewport(), count)
+            FILE_ROWS.built(self.scroll.offset(), self.viewport(), count)
         }
     }
 
@@ -526,7 +526,7 @@ impl FileList {
     }
 
     fn reset_view(&mut self) {
-        self.offset = 0.0;
+        self.scroll.reset();
         self.focused.set(None);
     }
 }
@@ -2122,8 +2122,7 @@ impl Cagents {
 
     pub(super) fn update_device(&mut self, action: Action) -> Task<Message> {
         if let Action::FilesScrolled { offset, height } = action {
-            self.device_ui.file_list.offset = offset;
-            self.device_ui.file_list.viewport = height;
+            self.device_ui.file_list.scroll.reported(offset, height);
             return Task::none();
         }
         if matches!(action, Action::OpenProject) && self.refuse_workspace_write() {
@@ -2541,7 +2540,7 @@ impl Cagents {
                 let previous = std::mem::replace(&mut self.device_ui.panel, panel);
                 match panel {
                     Panel::Files if previous != panel => {
-                        return scroll_file_list(self.device_ui.file_list.offset);
+                        return scroll_file_list(self.device_ui.file_list.scroll.current());
                     }
                     Panel::Files => return Task::none(),
                     Panel::Changes => {
@@ -2554,7 +2553,7 @@ impl Cagents {
             }
             Action::BackToFile => {
                 self.device_ui.panel = Panel::Files;
-                return scroll_file_list(self.device_ui.file_list.offset);
+                return scroll_file_list(self.device_ui.file_list.scroll.current());
             }
             Action::DiscardChanges => {
                 self.device_ui.unconfirmed_save = None;
@@ -3022,17 +3021,17 @@ impl Cagents {
                             {
                                 self.device_ui.linked_file = None;
                                 self.device_ui.linked_fragment = None;
-                                return scroll_file_list(self.device_ui.file_list.offset);
+                                return scroll_file_list(self.device_ui.file_list.scroll.current());
                             }
                             return Task::batch([
-                                scroll_file_list(self.device_ui.file_list.offset),
+                                scroll_file_list(self.device_ui.file_list.scroll.current()),
                                 self.update_device(Action::Read(file)),
                             ]);
                         }
                         if self.device_ui.panel != Panel::Files {
                             return self.update_device(Action::Panel(self.device_ui.panel));
                         }
-                        return scroll_file_list(self.device_ui.file_list.offset);
+                        return scroll_file_list(self.device_ui.file_list.scroll.current());
                     }
                     Ok(Reply::Text(text)) if matches!(&pending, Some(Operation::Read { .. })) => {
                         if let Some(Operation::Read { root, path }) = pending {
@@ -3657,15 +3656,16 @@ impl Cagents {
             self.device_ui.open = true;
             let list = &mut self.device_ui.file_list;
             list.focused.set(Some(index));
-            list.offset = FILE_ROWS.reveal(
+            let offset = FILE_ROWS.reveal(
                 index,
                 list.viewport(),
                 self.device_ui.entries.len(),
-                list.offset,
+                list.scroll.current(),
             );
+            list.scroll.scroll_to(offset);
             // The image took the list out of the widget tree. Mount the row
             // and restore its scroll position before returning focus to it.
-            return scroll_file_list(list.offset).chain(
+            return scroll_file_list(offset).chain(
                 iced::widget::operation::focus(entry_id(name))
                     .chain(crate::interaction::reveal_start(entry_row_id(name)))
                     .map(cosmic::Action::App),
@@ -4313,21 +4313,22 @@ impl Cagents {
                 },
                 |index| viewport.focused.set(index),
             );
-            crate::interaction::reveal_focus(crate::interaction::overflow_fade_y(
-                widget::scrollable(rows)
-                    .id(widget::Id::new(FILE_LIST_SCROLL))
-                    .direction(iced::widget::scrollable::Direction::Vertical(
-                        design::scrollbar(),
-                    ))
-                    .on_scroll(|viewport| {
-                        Message::Device(Action::FilesScrolled {
-                            offset: viewport.absolute_offset().y,
-                            height: viewport.bounds().height,
-                        })
-                    })
-                    .height(Length::Fill),
-                design::dialog_base,
-            ))
+            // Scrolling is told only when it would build other rows, not on
+            // every frame it moves.
+            FILE_ROWS.report_scroll(
+                crate::interaction::reveal_focus(crate::interaction::overflow_fade_y(
+                    widget::scrollable(rows)
+                        .id(widget::Id::new(FILE_LIST_SCROLL))
+                        .direction(iced::widget::scrollable::Direction::Vertical(
+                            design::scrollbar(),
+                        ))
+                        .height(Length::Fill),
+                    design::dialog_base,
+                )),
+                &viewport.scroll,
+                state.entries.len(),
+                |offset, height| Message::Device(Action::FilesScrolled { offset, height }),
+            )
         };
         widget::container(list)
             // About a quarter of a full-size dialog, so most names fit
@@ -4898,7 +4899,8 @@ impl State {
         }
         self.file_list.focused.set(focused);
         let max_offset = FILE_ROWS.content(entries.len()) - self.file_list.viewport();
-        self.file_list.offset = self.file_list.offset.min(max_offset.max(0.0));
+        let offset = self.file_list.scroll.current().min(max_offset.max(0.0));
+        self.file_list.scroll.scroll_to(offset);
         self.directory = path;
         self.entries = entries;
     }
@@ -5246,24 +5248,23 @@ mod tests {
 
     #[test]
     fn device_file_window_projects_only_nearby_rows_and_clamps_after_reload() {
-        let mut list = FileList {
-            viewport: 10.0 * FILE_ROWS.pitch(),
-            ..FileList::default()
-        };
+        let view = 10.0 * FILE_ROWS.pitch();
+        let mut list = FileList::default();
+        list.scroll.reported(0.0, view);
         assert_eq!(list.built(0), 0..0);
         assert_eq!(list.built(20_000), 0..20);
 
         // A partially visible first row at a deep offset, with one viewport
         // of overscan on each side.
-        list.offset = FILE_ROWS.top(12_000) + 1.0;
+        list.scroll.reported(FILE_ROWS.top(12_000) + 1.0, view);
         assert_eq!(list.built(20_000), 11_990..12_021);
         assert_eq!(list.built(30), 9..30);
         assert_eq!(list.built(3), 0..3);
 
-        list.offset = FILE_ROWS.top(20_000);
+        list.scroll.reported(FILE_ROWS.top(20_000), view);
         assert_eq!(list.built(20_000), 19_979..20_000);
 
-        list.viewport = 132.0;
+        list.scroll.reported(FILE_ROWS.top(20_000), 132.0);
         assert_eq!(
             list.built(15),
             0..15,
@@ -5315,20 +5316,29 @@ mod tests {
         ui.operate(&renderer, &mut mounted);
         assert_eq!(mounted.focus, Some(original.clone()));
         let mut messages = Vec::new();
+        // Drawn first, as the list always is before the wheel reaches it.
         ui.update(
-            &[Event::Mouse(mouse::Event::WheelScrolled {
-                delta: mouse::ScrollDelta::Pixels {
-                    x: 0.0,
-                    y: -FILE_ROWS.top(300),
-                },
-            })],
+            &[
+                Event::Window(iced::window::Event::RedrawRequested(
+                    iced::time::Instant::now(),
+                )),
+                Event::Mouse(mouse::Event::WheelScrolled {
+                    delta: mouse::ScrollDelta::Pixels {
+                        x: 0.0,
+                        y: -FILE_ROWS.top(300),
+                    },
+                }),
+            ],
             mouse::Cursor::Available(mounted.bounds.unwrap().center()),
             &mut renderer,
             &mut clipboard::Null,
             &mut messages,
         );
         let cache = ui.into_cache();
-        let [Message::Device(Action::FilesScrolled { offset, height })] = messages.as_slice()
+        let [
+            ..,
+            Message::Device(Action::FilesScrolled { offset, height }),
+        ] = messages.as_slice()
         else {
             panic!("wheel scroll must report the list viewport");
         };
@@ -7014,7 +7024,7 @@ mod tests {
         assert!(app.device_ui.linked_file.is_none());
         assert!(app.device_ui.linked_fragment.is_none());
         assert!(app.status.is_some());
-        assert_eq!(app.device_ui.file_list.offset, 0.0);
+        assert_eq!(app.device_ui.file_list.scroll.current(), 0.0);
 
         let mut ui = UserInterface::build(app.device_file_list(false), size, cache, &mut renderer);
         let mut before = MountedFileList::default();
