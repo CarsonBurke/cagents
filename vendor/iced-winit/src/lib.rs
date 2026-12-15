@@ -1522,7 +1522,6 @@ async fn run_instance<P>(
                 match presented {
                     Ok(()) => {
                         present_span.finish();
-                        window.frame_presented();
                         window.visibility.presented();
                         if let Some(clock) = &frame_clock {
                             clock.presented();
