@@ -17,12 +17,21 @@ use super::*;
 #[derive(Debug, Default)]
 pub(crate) struct Raised {
     asked: bool,
+    /// Where the open popover returns the keyboard on Escape, if it does.
+    opener: Option<Id>,
 }
 
 impl Raised {
     /// Offers the open popup this belongs to to `operation`, which a
-    /// [`CloseRaised`] asks to close.
-    pub(crate) fn offer(&mut self, bounds: Rectangle, operation: &mut dyn Operation) {
+    /// [`CloseRaised`] asks to close; `opener` is where the popup returns
+    /// the keyboard on Escape, if it does.
+    pub(crate) fn offer(
+        &mut self,
+        bounds: Rectangle,
+        opener: Option<&Id>,
+        operation: &mut dyn Operation,
+    ) {
+        self.opener = opener.cloned();
         operation.custom(None, bounds, self);
     }
 
@@ -49,6 +58,11 @@ impl Operation for CloseRaised {
     fn custom(&mut self, _id: Option<&Id>, _bounds: Rectangle, state: &mut dyn std::any::Any) {
         if let Some(raised) = state.downcast_mut::<Raised>() {
             raised.asked = true;
+            // Recorded as the front takes the keyboard, so the record lasts
+            // exactly as long as it holds it.
+            if let Some(opener) = raised.opener.take() {
+                closed_by_front(opener);
+            }
             self.asked += 1;
         } else if let Some(dropdown) = state.downcast_mut::<widget::dropdown::State>() {
             // A dropdown's menu has no message to close with; it closes
@@ -70,7 +84,7 @@ thread_local! {
 /// Records that a front holding the keyboard closed the popover `opener`
 /// opened, so that closing hands the keyboard back to no one: it is the
 /// front's.
-pub(crate) fn closed_by_front(opener: Id) {
+fn closed_by_front(opener: Id) {
     CLOSED_BENEATH_FRONT.with_borrow_mut(|closed| {
         if !closed.contains(&opener) {
             closed.push(opener);

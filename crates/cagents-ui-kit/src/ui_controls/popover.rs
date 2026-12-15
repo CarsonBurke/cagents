@@ -1255,10 +1255,11 @@ impl<Message: Clone> iced::advanced::Widget<Message, cosmic::Theme, cosmic::Rend
         operation: &mut dyn iced::advanced::widget::Operation,
     ) {
         if self.outside.is_some() {
-            tree.state
-                .downcast_mut::<HeldKeys>()
-                .3
-                .offer(layout.bounds(), operation);
+            tree.state.downcast_mut::<HeldKeys>().3.offer(
+                layout.bounds(),
+                self.opener.as_ref(),
+                operation,
+            );
         }
         self.content
             .as_widget_mut()
@@ -1277,14 +1278,11 @@ impl<Message: Clone> iced::advanced::Widget<Message, cosmic::Theme, cosmic::Rend
         viewport: &iced::Rectangle,
     ) {
         // Asked to close by what took its place, it closes as a press
-        // outside closes it, and its opener doesn't take the keyboard back
-        // from what did.
+        // outside closes it; its opener doesn't take the keyboard back from
+        // what did.
         if tree.state.downcast_mut::<HeldKeys>().3.take()
             && let Some(outside) = &self.outside
         {
-            if let Some(opener) = &self.opener {
-                crate::interaction::closed_by_front(opener.clone());
-            }
             shell.publish(outside.clone());
         }
         let over_anchor = cursor.is_over(layout.bounds());
