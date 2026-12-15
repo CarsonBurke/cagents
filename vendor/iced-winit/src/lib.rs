@@ -38,12 +38,11 @@ use winit::raw_window_handle::HasWindowHandle;
 pub mod a11y;
 pub mod clipboard;
 pub mod conversion;
+pub mod frame_pacing;
 pub mod platform_specific;
 pub mod visibility;
 
 mod error;
-#[cfg(target_os = "macos")]
-mod frame_pacer;
 mod proxy;
 mod window;
 

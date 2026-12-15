@@ -251,24 +251,25 @@ browser, multiply by their own scale factor. The `scroll_delta` contract in
 `cagents-iced-contracts` covers the conversion. Remove this backport when the
 pinned dependency converts pixel deltas to logical ones.
 
-## Animation frames follow the display on macOS
+## Animation frames follow the display
 
 An animation that asks for every frame requested its next redraw as soon as
-a frame was presented, relying on the platform to hold that redraw until the
-display could show it. Wayland's frame callbacks do, and so does a FIFO
-swapchain's blocking acquire on X11 and Windows. A windowed `CAMetalLayer`
-does not: Core Animation accepts presents faster than the display refreshes
-and shows only the latest drawable. An activity spinner on a 60 Hz MacBook
-display therefore presented about 240 frames a second, and the UI and
-WindowServer each spent about half a core on frames the display never
-showed.
+a frame was presented. Only Wayland holds such a request until the display
+can show the frame, through frame callbacks. The application's surfaces do
+not wait for the display either: `vsync` is off, so wgpu presents with
+`AutoNoVsync`, and on macOS the `CAMetalLayer` has `displaySyncEnabled`
+off. Elsewhere the animation therefore ran as fast as the window could draw.
+An activity spinner on a 60 Hz MacBook display presented about 250 frames a
+second, and the UI and WindowServer each spent about half a core on frames
+the display never showed. X11 and Windows windows take the same path.
 
-On macOS each window now holds a paused `CADisplayLink` from its content view
-(`frame_pacer`). Such an animation unpauses it, and the link's next callback
-requests one redraw and pauses it again, so animations follow the refresh
-rate of the display the window is on, and an idle window takes no display
-callbacks. Before macOS 14, where views provide no display link, the next
-frame is due one refresh interval of the window's display after the current
-frame started; the interval is looked up again when the window moves or
-changes scale. Other platforms keep the immediate request. Remove
-this backport when the pinned dependency paces animation frames on macOS.
+`frame_pacing` now decides how a window's next animation frame waits:
+Wayland and the web keep the immediate request. On macOS 14 and later each
+window holds a paused `CADisplayLink` from its content view; such an
+animation unpauses it, and the link's next callback requests one redraw and
+pauses it again, so animations follow the refresh rate of the display the
+window is on and an idle window takes no display callbacks. On X11, Windows
+and earlier macOS the next frame is due one refresh interval of the window's
+display after the current frame started; the interval is looked up again
+when the window moves or changes scale. Presentation is unchanged. Remove
+this backport when the pinned dependency paces animation frames itself.

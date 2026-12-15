@@ -1,16 +1,6 @@
-//! Paces a window's animation frames to its display on macOS.
+//! A window's display link on macOS 14 and later.
 //!
-//! An animation that asks for every display frame (`AnimationRequest::
-//! EveryFrame`) requests the next redraw as soon as a frame is presented, and
-//! relies on the platform to hold that redraw until the display can show it.
-//! Wayland does, through frame callbacks, and a FIFO swapchain does on X11
-//! and Windows by blocking the next acquire. A windowed `CAMetalLayer` does
-//! not: Core Animation lets the app present faster than the display
-//! refreshes and shows only the latest drawable, so a spinner presented about
-//! 240 frames a second on a 60 Hz display, costing the UI and WindowServer
-//! about half a core each.
-//!
-//! [`FramePacer`] holds a `CADisplayLink` from the window's content view,
+//! [`DisplayLink`] holds a `CADisplayLink` from the window's content view,
 //! which follows the display the view is on. It stays paused until an
 //! animation asks for a frame, then requests one redraw at the next display
 //! refresh and pauses again, so an idle window takes no display callbacks.
@@ -38,7 +28,7 @@ define_class!(
     // implement `Drop`.
     #[unsafe(super(NSObject))]
     #[thread_kind = MainThreadOnly]
-    #[name = "IcedWinitFramePacerTick"]
+    #[name = "IcedWinitDisplayLinkTick"]
     #[ivars = TickIvars]
     struct Tick;
 
@@ -68,11 +58,11 @@ impl Tick {
 }
 
 /// A display link that redraws one window at its display's next refresh.
-pub struct FramePacer {
+pub struct DisplayLink {
     link: Retained<CADisplayLink>,
 }
 
-impl FramePacer {
+impl DisplayLink {
     /// The window's display link, where AppKit provides one per view (macOS
     /// 14 and later). Must be called on the main thread, as iced-winit
     /// creates its windows.
@@ -119,7 +109,7 @@ impl FramePacer {
     }
 }
 
-impl Drop for FramePacer {
+impl Drop for DisplayLink {
     fn drop(&mut self) {
         // Removes the link from the run loop and releases its target.
         self.link.invalidate();
