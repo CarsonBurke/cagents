@@ -124,14 +124,46 @@ fn an_input_frame_keeps_to_its_own_refresh() {
 }
 
 // An input frame must present at the next refresh, not one later, even when
-// an animation or content frame already drew in this refresh. So must the
-// answer to input that arrives after the input's own frame drew: a
-// terminal's echo comes back from the daemon, and a key the application
-// handles in its update reaches it a moment later. Input may start two
-// frames in each refresh on top of the paced frame; a third waits for the
-// next refresh, as content does.
+// an animation or content frame already drew in this refresh. Input may
+// start one frame in each refresh on top of the paced frame; more input in
+// the same refresh, such as a scroll or drag that reports faster than the
+// display refreshes, waits for the next refresh, as content does.
 #[test]
-fn input_starts_two_more_frames_per_refresh() {
+fn input_starts_one_more_frame_per_refresh() {
+    let mut pacer = Pacer::default();
+    let start = Instant::now();
+
+    // The spinner's frame, then a scroll's.
+    assert_eq!(pacer.request(start, Cause::Content, hz_60), None);
+    pacer.frame_started(start);
+    assert_eq!(pacer.request(start + MS(4), Cause::Input, hz_60), None);
+    assert_eq!(pacer.frame_started(start + MS(4)), Cause::Input);
+
+    // Neither more scrolling nor content draws again before the next refresh.
+    assert_eq!(
+        pacer.request(start + MS(8), Cause::Input, hz_60),
+        Some(start + HZ_60)
+    );
+    assert_eq!(
+        pacer.request(start + MS(8), Cause::Content, hz_60),
+        Some(start + HZ_60)
+    );
+
+    // At the next refresh the paced frame and an input frame may start.
+    pacer.frame_started(start + HZ_60);
+    assert_eq!(
+        pacer.request(start + HZ_60 + MS(2), Cause::Input, hz_60),
+        None
+    );
+}
+
+// The answer to a key or a click can arrive after the input's own frame
+// drew: a terminal's echo comes back from the daemon, and a key the
+// application handles in its update reaches it a moment later. Shortly after
+// such input, it or its answer may start one more frame in the refresh,
+// while content still waits.
+#[test]
+fn an_answer_to_input_starts_one_more_frame_per_refresh() {
     let mut pacer = Pacer::default();
     let start = Instant::now();
 
@@ -139,31 +171,30 @@ fn input_starts_two_more_frames_per_refresh() {
     assert_eq!(pacer.request(start, Cause::Content, hz_60), None);
     pacer.frame_started(start);
     assert_eq!(pacer.request(start + MS(4), Cause::Input, hz_60), None);
-    assert_eq!(pacer.frame_started(start + MS(4)), Cause::Input);
+    pacer.frame_started(start + MS(4));
 
     // Content waits, but the echo, or another key, draws at once.
     assert_eq!(
         pacer.request(start + MS(6), Cause::Content, hz_60),
         Some(start + HZ_60)
     );
-    assert_eq!(pacer.request(start + MS(7), Cause::Input, hz_60), None);
-    pacer.frame_started(start + MS(7));
+    assert_eq!(pacer.request(start + MS(7), Cause::Answer, hz_60), None);
+    assert_eq!(pacer.frame_started(start + MS(7)), Cause::Answer);
 
     // Nothing else draws in this refresh.
-    assert_eq!(
-        pacer.request(start + MS(9), Cause::Input, hz_60),
-        Some(start + HZ_60)
-    );
-    assert_eq!(
-        pacer.request(start + MS(9), Cause::Content, hz_60),
-        Some(start + HZ_60)
-    );
+    for cause in [Cause::Answer, Cause::Input, Cause::Content] {
+        assert_eq!(
+            pacer.request(start + MS(9), cause, hz_60),
+            Some(start + HZ_60),
+            "{cause:?}"
+        );
+    }
 
-    // At the next refresh the paced frame and two input frames may start.
+    // Two answers may also start in a refresh before any input does.
     pacer.frame_started(start + HZ_60);
     for after in [2, 5] {
         assert_eq!(
-            pacer.request(start + HZ_60 + MS(after), Cause::Input, hz_60),
+            pacer.request(start + HZ_60 + MS(after), Cause::Answer, hz_60),
             None
         );
         pacer.frame_started(start + HZ_60 + MS(after));
@@ -175,7 +206,7 @@ fn input_starts_two_more_frames_per_refresh() {
 }
 
 // The first frame in a refresh is its paced frame, whatever asked for it, so
-// input in the same refresh after it may still draw at once, but only twice.
+// input in the same refresh after it may still draw at once, but only once.
 // A frame the grid held for input counts the same way as one drawn at once.
 #[test]
 fn the_first_frame_in_a_refresh_is_its_paced_frame() {
@@ -186,10 +217,8 @@ fn the_first_frame_in_a_refresh_is_its_paced_frame() {
     assert_eq!(pacer.request(start, Cause::Input, hz_60), None);
     pacer.frame_started(start + MS(1));
 
-    for after in [5, 7] {
-        assert_eq!(pacer.request(start + MS(after), Cause::Input, hz_60), None);
-        pacer.frame_started(start + MS(after));
-    }
+    assert_eq!(pacer.request(start + MS(5), Cause::Input, hz_60), None);
+    pacer.frame_started(start + MS(5));
     assert_eq!(
         pacer.request(start + MS(9), Cause::Input, hz_60),
         Some(start + HZ_60)

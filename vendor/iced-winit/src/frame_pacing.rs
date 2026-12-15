@@ -15,8 +15,8 @@
 //!   redraw until the display can show it, so there the redraw is asked for
 //!   at once.
 //! - Everywhere else, including macOS, X11 and Windows, a [`Pacer`] admits
-//!   at most one frame per display refresh, and two more for input and its
-//!   answer, on a grid of the display's refresh intervals.
+//!   at most one frame per display refresh, one more for input and one more
+//!   again for its answer, on a grid of the display's refresh intervals.
 //!   Any other frame is due at the next refresh on the grid.
 //!
 //! The grid is kept by the clock rather than by the display. On macOS a
@@ -102,25 +102,36 @@ pub enum Cause {
     /// An animation, a timed redraw or new content.
     #[default]
     Content,
-    /// Input the user waits to see answered, such as a key or a click, or
-    /// its answer, which may come after the input's own frame has drawn: a
-    /// terminal's echo of a key comes back from the daemon, and a key the
-    /// application handles in its update reaches it a moment later.
+    /// Input the user waits to see answered, such as a key, a click, a
+    /// scroll or a drag.
     Input,
+    /// Shortly after a key, IME text or a click: input or its answer, which
+    /// may come after the input's own frame has drawn. A terminal's echo of
+    /// a key comes back from the daemon, and a key the application handles
+    /// in its update reaches it a moment later.
+    Answer,
 }
 
-/// The frames input may start in one display refresh on top of its paced
-/// frame: one for the input and one for its answer.
-const INPUT_FRAMES_PER_REFRESH: u8 = 2;
+impl Cause {
+    /// How many frames for this cause may start in one display refresh on
+    /// top of its paced frame: one for input, and one more for an answer.
+    fn extra_frames(self) -> u8 {
+        match self {
+            Self::Content => 0,
+            Self::Input => 1,
+            Self::Answer => 2,
+        }
+    }
+}
 
-/// Admits at most one frame per display refresh, and two more for input and
-/// its answer, on a grid of the display's refresh intervals.
+/// Admits at most one frame per display refresh, one more for input and one
+/// more again for its answer, on a grid of the display's refresh intervals.
 ///
 /// The first frame in each refresh on the grid may start at once, for any
-/// cause. Input may also start two more, so that input and its answer
-/// present at the next refresh even after an animation or content frame drew
-/// earlier in the same one. Any other frame is due at the next refresh on
-/// the grid.
+/// cause. Input may also start one more, so that it presents at the next
+/// refresh even after an animation or content frame drew earlier in the same
+/// one, and input or its answer shortly after a key or a click one more
+/// again. Any other frame is due at the next refresh on the grid.
 ///
 /// Frames due on the grid keep its phase, so the time each wake-up and draw
 /// takes neither accumulates nor lowers the rate below the display's. A
@@ -147,15 +158,13 @@ pub struct Pacer {
 struct Refresh {
     at: Option<Instant>,
     paced: bool,
-    input_frames: u8,
+    extra_frames: u8,
 }
 
 impl Refresh {
     /// Whether a frame for `cause` may still start in this refresh.
     fn admits(&self, cause: Cause) -> bool {
-        !self.paced
-            || cause == Cause::Input
-                && self.input_frames < INPUT_FRAMES_PER_REFRESH
+        !self.paced || self.extra_frames < cause.extra_frames()
     }
 
     /// Counts a frame for `cause`: the first in the refresh is its paced
@@ -163,8 +172,8 @@ impl Refresh {
     fn count(&mut self, cause: Cause) {
         if !self.paced {
             self.paced = true;
-        } else if cause == Cause::Input {
-            self.input_frames += 1;
+        } else if cause != Cause::Content {
+            self.extra_frames += 1;
         }
     }
 }
