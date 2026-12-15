@@ -719,24 +719,53 @@ impl Cagents {
     }
 
     /// Counts on Automations the automations the system paused until the
-    /// user acts, which no channel or pane row can show: one per automation,
-    /// however often it paused. The daemon retires their notices once the
-    /// automation is edited, enabled or removed. Opening a receipt doesn't,
-    /// and no local read does, so the daemon's snapshot alone moves it.
+    /// user acts whose pause nobody has looked at, which no channel or pane
+    /// row can show: one per automation, however often it paused. The
+    /// Automations list marks the same ones. The daemon retires their
+    /// notices once the automation is edited, enabled or removed, and
+    /// opening the automation in the list acknowledges them; see
+    /// [`Self::acknowledge_automation_pauses`]. Opening a historical receipt
+    /// doesn't.
     fn refresh_automation_attention(&mut self) {
-        let count = self
-            .notification_ui
+        let state = &self.notification_ui;
+        let unseen = state
             .snapshot
             .notices
             .iter()
-            .filter(|notice| !notice.acknowledged)
+            .filter(|notice| !notice.acknowledged && !state.acknowledged.contains(&notice.id))
             .filter_map(|notice| match notice.event.target {
                 Target::Automation { id, .. } => Some(id),
                 _ => None,
             })
-            .collect::<BTreeSet<_>>()
-            .len();
-        self.sidebar_state.set_automation_attention(count);
+            .collect::<BTreeSet<_>>();
+        self.sidebar_state.set_automation_attention(unseen.len());
+        self.automation_ui.set_unseen_pauses(unseen);
+    }
+
+    /// The user opened `automation`, where its paused status and the
+    /// control to enable it are shown, so its pauses are seen: they stop
+    /// counting, here and in every window, whether or not the user then
+    /// enables it. Someone who leaves it paused on purpose has nothing left
+    /// to clear.
+    pub(super) fn acknowledge_automation_pauses(&mut self, automation: uuid::Uuid) {
+        let ids: Vec<_> = self
+            .notification_ui
+            .snapshot
+            .notices
+            .iter()
+            .filter(|notice| {
+                !notice.acknowledged
+                    && matches!(notice.event.target, Target::Automation { id, .. } if id == automation)
+            })
+            .map(|notice| notice.id)
+            .collect();
+        if ids.is_empty() {
+            return;
+        }
+        for id in ids {
+            self.notification_ui.acknowledge(id);
+        }
+        self.refresh_automation_attention();
     }
 
     fn visible_attention_owner(&self) -> Option<VisiblePane> {
