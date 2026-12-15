@@ -52,9 +52,17 @@ def chat_session(agent):
     return chat.get('id') if isinstance(chat, dict) else None
 
 
-def channel(agent):
-    placement = (agent or {}).get('placement')
-    return placement.get('Channel') if isinstance(placement, dict) else None
+def reviewer_sessions(rehearsal, *args):
+    """The live conversations of agents, by agent, from `sessions --all`, or
+    None when it can't be read. The person can't read an automation's agent
+    with `agent status` ("This caller does not own the agent"), but every
+    conversation is listed, its agent's beside it."""
+    _, listing = rehearsal.cli(*args, 'sessions', '--all', check=False)
+    rows = (data(listing) or {}).get('sessions')
+    if not isinstance(rows, list):
+        return None
+    return {row['agent']: row for row in rows if isinstance(row, dict) and row.get('agent')
+            and str(row.get('state') or '').lower() != 'exited'}
 
 
 def read_only(path):
@@ -145,15 +153,12 @@ def seed(rehearsal, spawn, alpha, *, timeout=120):
     evidence['opt_outs'] = legacy['opt_outs']
     if not legacy['opt_outs']:
         errors.append('OLD\'s Permission reviewer store keeps no per-session opt-out')
-    reviewers = []
-    for agent in legacy['agents']:
-        _, record = rehearsal.cli('agent', 'status', agent, check=False)
-        record = (data(record) or {}).get('agent') or {}
-        reviewers.append({'agent': agent, 'closed': record.get('closed'),
-                          'session': chat_session(record), 'channel': channel(record)})
+    live = reviewer_sessions(rehearsal) or {}
+    reviewers = [{'agent': agent, 'open': agent in live, 'session': (live.get(agent) or {}).get('id'),
+                  'channel': (live.get(agent) or {}).get('channel')} for agent in legacy['agents']]
     evidence['reviewers'] = reviewers
     # The update must meet a reviewer agent still open for it to close.
-    if not any(reviewer['closed'] is False for reviewer in reviewers):
+    if not any(reviewer['open'] for reviewer in reviewers):
         errors.append('the Permission reviewer keeps no open reviewer agent for the update to meet: '
                       + json.dumps(reviewers, sort_keys=True))
     return evidence
@@ -170,9 +175,8 @@ def verify(rehearsal, *, timeout=90):
     while True:
         _, shown = rehearsal.cli('--no-start', 'automation', 'show', AUTOMATION, check=False)
         automation = (data(shown) or {}).get('automation')
-        for agent in reviewers:
-            _, record = rehearsal.cli('--no-start', 'agent', 'status', agent, check=False)
-            closed[agent] = ((data(record) or {}).get('agent') or {}).get('closed')
+        live = reviewer_sessions(rehearsal, '--no-start')
+        closed = {agent: None if live is None else agent not in live for agent in reviewers}
         if (automation and automation.get('enabled') and all(closed.values())) or time.monotonic() >= deadline:
             break
         time.sleep(1)
@@ -187,10 +191,12 @@ def verify(rehearsal, *, timeout=90):
         if definition.get('reuse_minutes') != REUSE_MINUTES:
             errors.append(f'the built-in Permission reviewer reuses a conversation for '
                           f'{definition.get("reuse_minutes")} min, not the {REUSE_MINUTES} min set before the update')
-    still_open = sorted(agent for agent, value in closed.items() if value is not True)
+    still_open = sorted(agent for agent, value in closed.items() if value is False)
     if still_open:
         errors.append('the Permission reviewer agents from before the update are still open on NEW: '
                       + ', '.join(still_open))
+    if None in closed.values():
+        errors.append('NEW\'s `sessions --all` could not be read to check the Permission reviewer agents were closed')
     _, listed = rehearsal.cli('--no-start', 'automation', 'decisions', '--automation', AUTOMATION,
                               '--limit', '200', check=False)
     decisions = (data(listed) or {}).get('decisions') or []

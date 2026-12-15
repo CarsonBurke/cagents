@@ -1476,9 +1476,10 @@ class PermissionReviewer(unittest.TestCase):
             if argv == ('agent', 'status', 'reviewed'):
                 return 0, {'data': {'agent': {'session': {'Chat': {'id': self.SESSION}}},
                                     'run': {'state': 'Succeeded'}}}
-            if argv == ('agent', 'status', self.REVIEWER):
-                return 0, {'data': {'agent': {'closed': False, 'session': {'Chat': {'id': 'reviewer-chat'}},
-                                              'placement': {'Channel': 'reviewer-channel'}}}}
+            if argv == ('sessions', '--all'):
+                return 0, {'data': {'sessions': [
+                    {'id': 'reviewer-chat', 'agent': self.REVIEWER, 'channel': 'reviewer-channel', 'state': 'idle'},
+                    {'id': 'closed-chat', 'agent': 'retired', 'state': 'exited'}]}}
             if argv[:2] == ('permission-reviewer', 'history'):
                 return 0, {'data': [decision]}
             self.assertEqual(argv, ('permission-reviewer', 'status'))
@@ -1493,11 +1494,11 @@ class PermissionReviewer(unittest.TestCase):
         self.assertIn(['permission-reviewer', 'session', self.SESSION, 'off'], spawned)
         self.assertIn(self.reviewer.PROMPT, spawned[3])
         self.assertEqual(evidence['opt_outs'], [self.SESSION])
-        self.assertEqual(evidence['reviewers'], [{'agent': self.REVIEWER, 'closed': False,
+        self.assertEqual(evidence['reviewers'], [{'agent': self.REVIEWER, 'open': True,
                                                   'session': 'reviewer-chat', 'channel': 'reviewer-channel'}])
         # No reviewer agent left open for the update to meet is a failed seed.
         (self.data/'permission-review.sqlite3').unlink()
-        self.legacy_store(agents=())
+        self.legacy_store(agents=('retired',))
         with patch.object(self.reviewer.time, 'sleep'):
             evidence = self.reviewer.seed(rehearsal, spawn, '/alpha')
         self.assertIn('no open reviewer agent', ' '.join(evidence['errors']))
@@ -1533,8 +1534,12 @@ class PermissionReviewer(unittest.TestCase):
                 return 0, {'data': {'automation': automation}}
             if argv[1:3] == ('automation', 'decisions'):
                 return 0, {'data': {'decisions': [{'id': value} for value in decisions]}}
-            self.assertEqual(argv, ('--no-start', 'agent', 'status', self.REVIEWER))
-            return 0, {'data': {'agent': {'closed': closed}}}
+            self.assertEqual(argv, ('--no-start', 'sessions', '--all'))
+            if closed is None:
+                return 1, {'ok': False}
+            return 0, {'data': {'sessions': [{'id': 'other', 'agent': 'other', 'state': 'idle'}]
+                                + ([] if closed else [{'id': 'reviewer-chat', 'agent': self.REVIEWER,
+                                                       'state': 'idle'}])}}
         ticks = iter(range(0, 1000, 10))
         with patch.object(self.reviewer.time, 'sleep'), \
                 patch.object(self.reviewer.time, 'monotonic', side_effect=lambda: next(ticks)):
@@ -1546,6 +1551,7 @@ class PermissionReviewer(unittest.TestCase):
                 ('off', {'enabled': False}, 'is off on NEW'),
                 ('reuse time', {'reuse': 30}, 'for 30 min'),
                 ('still open', {'closed': False}, 'still open on NEW'),
+                ('unreadable', {'closed': None}, 'could not be read'),
                 ('decision', {'decisions': ()}, 'decision decision is not among'),
                 ('opt-out', {'opt_outs': ()}, 'opt-outs did not carry over')):
             with self.subTest(label=label):
