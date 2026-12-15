@@ -21,20 +21,21 @@ impl dropdown::menu::StyleSheet for Theme {
             border_color: Color::TRANSPARENT,
 
             hovered_text_color: cosmic.on_bg_color().into(),
-            // The row states come from the container the menu is drawn on,
-            // as a context menu's do: the primary container's hover was made
-            // for a different fill, so it was too strong on a light menu and
-            // barely showed on a dark one.
-            hovered_background: Background::Color(
-                cosmic.background(self.transparent).component.hover.into(),
-            ),
+            // The highlighted row, where a click or Enter lands, is the
+            // menu's hover state under the accent, as a menu row the pointer
+            // or keyboard is on is (see `menu_row_tint` in `button.rs`), so it
+            // differs from a neutral hover elsewhere in hue. The current
+            // choice is marked by its check and accent text, not by a fill.
+            hovered_background: Background::Color(super::button::menu_row_tint(
+                self,
+                cosmic.background(self.transparent).component.hover,
+            )),
 
             selected_text_color: cosmic.accent_text_color().into(),
-            // A step past hover, so the item under the pointer never reads
-            // as the chosen one.
-            selected_background: Background::Color(
-                cosmic.background(self.transparent).component.selected.into(),
-            ),
+            selected_background: Background::Color(super::button::menu_row_tint(
+                self,
+                cosmic.background(self.transparent).component.hover,
+            )),
 
             description_color: cosmic
                 .primary(self.transparent)

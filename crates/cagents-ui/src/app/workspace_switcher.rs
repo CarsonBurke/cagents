@@ -167,12 +167,12 @@ pub(super) fn panel_color(theme: &Theme) -> iced::Color {
     theme.current_container().component.base.into()
 }
 
-/// A row's background: the panel's, under the sidebar's selected tint.
+/// A row's background: the panel's, under the selected row's accent tint
+/// (see [`sidebar::navigation_row_style`]).
 fn row_color(theme: &Theme, selected: bool) -> iced::Color {
     let base = panel_color(theme);
     if selected {
-        let tint: iced::Color = theme.current_container().on.into();
-        composite(base, tint.scale_alpha(sidebar::SELECTED_ROW_ALPHA))
+        composite(base, design::current_row_fill(theme, 0.0))
     } else {
         base
     }
