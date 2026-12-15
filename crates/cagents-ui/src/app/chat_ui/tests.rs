@@ -7455,6 +7455,12 @@ fn a_wide_footer_leaves_the_branch_to_the_sidebar() {
     let mut app = crate::app::tests::context_inspector_test_app(false);
     let (card, _target) = limited_automatic_chat(&mut app, "Keep this message");
     let branch = "feature/footer-branch";
+    let directory = chat_runtime(&app, card)
+        .session
+        .launch
+        .recipe
+        .working_directory
+        .clone();
     app.sidebar_model.projects.push(SidebarProject::new(
         ProjectId::new(),
         RepositoryId::new(),
@@ -7462,12 +7468,7 @@ fn a_wide_footer_leaves_the_branch_to_the_sidebar() {
         FIXTURE_DIRECTORY.into(),
         vec![SidebarWorktree::from_durable(
             WorktreeId::new(),
-            chat_runtime(&app, card)
-                .session
-                .launch
-                .recipe
-                .working_directory
-                .clone(),
+            directory,
             Some(branch.into()),
         )],
         Vec::new(),
