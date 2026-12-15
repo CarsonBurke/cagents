@@ -160,16 +160,31 @@ pub fn upgraded(definition: &Definition) -> Option<Definition> {
     let mut upgraded = default_at(&reference.key, latest, definition.agent.target.clone())?;
     upgraded.agent.account = definition.agent.account.clone();
     upgraded.visibility = definition.visibility;
-    let came_with = default_at(
-        &reference.key,
-        reference.version,
-        definition.agent.target.clone(),
-    )?
-    .reuse_minutes;
-    if definition.reuse_minutes != came_with && upgraded.session_mode == SessionMode::Reuse {
+    if upgraded.session_mode == SessionMode::Reuse
+        && chose_reuse_time(
+            reference,
+            definition.agent.target.clone(),
+            definition.session_mode == SessionMode::Reuse,
+            definition.reuse_minutes,
+        )
+    {
         upgraded.reuse_minutes = definition.reuse_minutes;
     }
     Some(upgraded)
+}
+
+/// Whether a built-in at `reference` that reuses its agent (`reusing`) for
+/// `minutes` has a reuse time the person chose, rather than the one its
+/// version came with. A newer default keeps a chosen one.
+pub fn chose_reuse_time(
+    reference: &Reference,
+    target: agent_execution::Target,
+    reusing: bool,
+    minutes: Option<u32>,
+) -> bool {
+    reusing
+        && default_at(&reference.key, reference.version, target)
+            .is_some_and(|came_with| came_with.reuse_minutes != minutes)
 }
 
 /// Checks a definition that says it is a built-in: the key must be one

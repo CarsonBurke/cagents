@@ -754,10 +754,10 @@ impl Draft {
     }
 
     /// Shows the built-in's current default in place of the person's edits,
-    /// keeping where it runs, its account and how it is shown, as an
-    /// upgrade would. Saving it is the restore.
+    /// keeping where it runs, its account, how it is shown and a reuse time
+    /// the person chose, as an upgrade would. Saving it is the restore.
     fn restore_default(&mut self) -> bool {
-        let Some(key) = self.builtin.as_ref().map(|reference| reference.key.clone()) else {
+        let Some(reference) = self.builtin.clone() else {
             return false;
         };
         let Some(target) = self
@@ -767,20 +767,22 @@ impl Draft {
         else {
             return false;
         };
-        let Some(default) = builtin::default(&key, target) else {
+        let Some(default) = builtin::default(&reference.key, target.clone()) else {
             return false;
         };
-        let (account, chosen, visibility, reuse_minutes) = (
-            self.account,
-            self.account_chosen,
-            self.visibility,
-            self.reuse_minutes,
-        );
+        let reuse_minutes =
+            builtin::chose_reuse_time(&reference, target, self.reuse, self.reuse_minutes)
+                .then_some(self.reuse_minutes);
+        let (account, chosen, visibility) = (self.account, self.account_chosen, self.visibility);
         self.fill(&default);
         self.account = account;
         self.account_chosen = chosen;
         self.visibility = visibility;
-        self.reuse_minutes = reuse_minutes;
+        if let Some(minutes) = reuse_minutes
+            && self.reuse
+        {
+            self.reuse_minutes = minutes;
+        }
         self.preselect_account();
         true
     }
@@ -7563,6 +7565,54 @@ mod tests {
             assert_eq!(definition.visibility, Some(expected));
             assert!(definition.same_execution_as(&existing.definition));
         }
+    }
+
+    #[test]
+    fn restoring_a_built_in_keeps_only_a_reuse_time_the_person_chose() {
+        let (mut state, existing) = editing(None, None);
+        state.update(Action::CancelEdit);
+        let restored = |state: &mut State, version: u32, change: &dyn Fn(&mut Definition)| {
+            let mut selected = existing.clone();
+            let mut definition = builtin::default_at(
+                builtin::PERMISSION_REVIEWER,
+                version,
+                existing.definition.agent.target.clone(),
+            )
+            .unwrap();
+            definition.agent.account = existing.definition.agent.account.clone();
+            definition.name = "My reviewer".into();
+            change(&mut definition);
+            selected.definition = definition;
+            state.selected = Some(selected);
+            state.update(Action::RestoreDefault);
+            let definition = state
+                .draft
+                .take()
+                .unwrap()
+                .definition(&state.models)
+                .unwrap();
+            assert_eq!(definition.name, "Permission reviewer");
+            definition.reuse_minutes
+        };
+        let default = Some(builtin::REVIEWER_REUSE_MINUTES);
+        // One from before built-ins had a reuse time takes the default.
+        assert_eq!(restored(&mut state, 1, &|_| {}), default);
+        // As does one switched to a fresh agent each run.
+        let fresh = |definition: &mut Definition| {
+            definition.session_mode = SessionMode::Fresh;
+            definition.reuse_minutes = None;
+        };
+        assert_eq!(restored(&mut state, 2, &fresh), default);
+        // One the person chose, even never, stays.
+        assert_eq!(
+            restored(&mut state, 2, &|definition| definition.reuse_minutes =
+                Some(5)),
+            Some(5)
+        );
+        assert_eq!(
+            restored(&mut state, 2, &|definition| definition.reuse_minutes = None),
+            None
+        );
     }
 
     #[test]

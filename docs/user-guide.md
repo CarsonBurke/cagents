@@ -985,13 +985,14 @@ A built-in you haven't edited follows improvements to its default in later
 versions of cagents, keeping your account, visibility and reuse time. Once you
 edit anything else, it stays as you left it; its page notes when a newer
 default exists, and **Restore default…** opens the editor with the default
-filled in, keeping those three, to review and save. A removed built-in isn't added back on its own: the Automations list
-offers **Add Permission reviewer** to add it again. If you had turned on the
-earlier Permission reviewer, it is this automation now, still on, with its
-decisions, its reuse time and the sessions you had turned it off for. By
-default it answers in one conversation until that has been idle for 30 minutes,
-then starts a new one; change that under **Start over when idle for**. It is
-added to the first project you have open.
+filled in, keeping those three, to review and save. A removed built-in isn't
+added back on its own: the Automations list offers **Add Permission reviewer**
+to add it again. If you had turned on the earlier Permission reviewer, it is
+this automation now, still on, with its decisions, its reuse time and the
+sessions you had turned it off for. By default it answers in one conversation
+until that has been idle for 30 minutes, then starts a new one; change that
+under **Start over when idle for**. It is added to the first project you have
+open.
 
 ## Saved commands
 
