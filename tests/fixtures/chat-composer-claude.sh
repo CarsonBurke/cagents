@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # Offline native-chat fixture. The first turn stays busy until interrupted,
 # allowing the UI to exercise both asynchronous delivery priorities. Later
 # turns complete immediately so the same session also covers the idle composer.
@@ -7,6 +7,14 @@
 # does, unless it is interrupted first. While fixture-turn-seconds holds one,
 # every turn does so.
 set -eu
+# The fixture reads EPOCHREALTIME and mapfile and waits with fractional read
+# timeouts, so it needs bash 5. macOS's /bin/bash is 3.2: put a newer bash,
+# such as Homebrew's, ahead of it on PATH.
+if [ "${BASH_VERSINFO[0]}" -lt 5 ]; then
+    printf '%s needs bash 5 or later, not %s. Put a newer bash ahead of it on PATH.\n' \
+        "$0" "$BASH_VERSION" >&2
+    exit 1
+fi
 . "$(dirname -- "$(readlink -f -- "$0")")/lib/fixture-home.sh"
 require_fixture_home CLAUDE_CONFIG_DIR
 
