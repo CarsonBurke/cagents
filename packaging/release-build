@@ -126,6 +126,18 @@ fi
 [[ $SOURCE_COMMIT =~ ^[0-9a-f]{40}$ && $SOURCE_DATE_EPOCH =~ ^[0-9]+$ ]]
 mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_CACHE_HOME" "$XDG_STATE_HOME" "$XDG_RUNTIME_DIR"
 chmod 0700 "$XDG_RUNTIME_DIR"
+staging=
+cleanup() {
+    if [[ -n $staging ]]; then
+        rm -rf -- "$staging"
+    fi
+    if [[ ${RUSTC_WRAPPER:-} == /opt/sccache/sccache && -x /opt/sccache/sccache ]]; then
+        /opt/sccache/sccache --show-stats || :
+        /opt/sccache/sccache --stop-server >/dev/null 2>&1 || :
+    fi
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
 metadata=$(cargo metadata --locked --no-deps --format-version 1)
 VERSION=$(jq -er '.packages[] | select(.name == "cagents") | .version' <<< "$metadata")
 editor_version=$(jq -er '.packages[] | select(.name == "ceditor") | .version' <<< "$metadata")
@@ -213,8 +225,6 @@ if [[ -x ./scripts/package-appimage ]]; then
 fi
 
 staging=$(mktemp -d)
-trap 'rm -rf -- "$staging"' EXIT
-trap 'exit 1' HUP INT TERM
 check_glibc() {
     local binary=$1 required
     # The linker must never introduce a requirement newer than the baseline.
