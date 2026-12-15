@@ -8,7 +8,7 @@
 //! it kept in its own file is carried over once, when its built-in is added,
 //! so it stays on if it was on, and keeps its history and the sessions it
 //! was turned off for. The file stays where it is, so a downgrade finds the
-//! reviewer as it left it, and an upgrade after that carries it over again.
+//! reviewer as it left it.
 
 use std::path::{Path, PathBuf};
 
@@ -84,9 +84,15 @@ fn seed_one(host: &SharedHost, key: &str, legacy_file: Option<&Path>) -> Result<
     let Some(project) = project else {
         return Ok(false);
     };
-    // It runs in the project's own checkout, not its Git directory.
+    // It runs in the project's own checkout, not its Git directory, unless
+    // that checkout is gone.
+    let checkout = crate::workspace_model::primary_checkout(&project.repository);
     let target = Target {
-        directory: crate::workspace_model::primary_checkout(&project.repository).to_path_buf(),
+        directory: if checkout.is_dir() {
+            checkout.to_path_buf()
+        } else {
+            project.repository.clone()
+        },
         repository: project.repository,
         placement: None,
     };
@@ -245,7 +251,7 @@ fn read_legacy_from(db: &Connection, now_ms: u64) -> Result<(Legacy, Vec<AgentId
 }
 
 /// Closes the agents the Permission reviewer kept open, which no
-/// automation reuses. One already closed is left as it is.
+/// automation reuses. Closing one already closed changes nothing.
 fn close_legacy_agents(host: &SharedHost, agents: &[AgentId]) {
     let origin = Origin::Automation {
         id: PERMISSION_REVIEWER_ID,

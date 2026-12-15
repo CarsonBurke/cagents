@@ -3141,8 +3141,9 @@ impl State {
                         None
                     } else if !self.rows.is_empty() {
                         Some(
-                            crate::ui_controls::placeholder("Select an automation")
-                                .detail("Its schedule, launch settings and runs appear here."),
+                            crate::ui_controls::placeholder("Select an automation").detail(
+                                "What starts it, its launch settings and its runs appear here.",
+                            ),
                         )
                     } else if busy {
                         None
@@ -3215,6 +3216,9 @@ impl State {
                                 })
                                 .class(cosmic::theme::Text::Custom(crate::design::muted_text)),
                             );
+                            if let Some(description) = builtin::description(&reference.key) {
+                                content = content.push(crate::design::body(description));
+                            }
                         }
                         content = content.push(crate::design::body(
                             match selected.definition.when.event_summary() {
@@ -3288,20 +3292,27 @@ impl State {
                             .push(widget::row::with_children(actions).spacing(space::S).wrap());
                         let open = self.launch_settings_open == Some(selected.id);
                         content = content
-                            .push(crate::design::caption(format!(
-                                "{} · {}",
+                            .push(crate::design::caption({
+                                let directory = crate::ui_controls::display_path(
+                                    &selected.definition.agent.target.directory,
+                                );
                                 match &selected.definition.when {
-                                    When::Schedule(schedule) => schedule_description(
-                                        schedule,
-                                        selected_zone.as_ref(),
-                                        calendar
+                                    When::Schedule(schedule) => format!(
+                                        "{} · {directory}",
+                                        schedule_description(
+                                            schedule,
+                                            selected_zone.as_ref(),
+                                            calendar
+                                        )
                                     ),
-                                    When::PermissionPrompt { scope } => scope.label().to_owned(),
-                                },
-                                crate::ui_controls::display_path(
-                                    &selected.definition.agent.target.directory
-                                )
-                            )))
+                                    // Where it answers and where its agent
+                                    // runs are different places.
+                                    When::PermissionPrompt { scope } => format!(
+                                        "Answers prompts {} · Runs in {directory}",
+                                        scope.label().to_lowercase()
+                                    ),
+                                }
+                            }))
                             .push(
                                 crate::ui_controls::button::disclosure(
                                     "Show instructions and launch settings",

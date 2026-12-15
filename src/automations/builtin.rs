@@ -63,6 +63,17 @@ pub fn name(key: &str) -> Option<&'static str> {
     }
 }
 
+/// What a built-in does, in a sentence or two, for the person deciding
+/// whether to turn it on.
+pub fn description(key: &str) -> Option<&'static str> {
+    match key {
+        PERMISSION_REVIEWER => Some(
+            "Answers the permission prompts and questions your sessions stop on, as you would: it approves what a session's task clearly needs, denies destructive or irreversible actions the task doesn't call for, and leaves a prompt for you when it can't tell. A prompt it hasn't decided within a minute stays for you.",
+        ),
+        _ => None,
+    }
+}
+
 /// Version `version` of `key`'s default, run in `target`. `None` for a key or
 /// version cagents doesn't know.
 pub fn default_at(key: &str, version: u32, target: agent_execution::Target) -> Option<Definition> {
