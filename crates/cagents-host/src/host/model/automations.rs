@@ -149,8 +149,23 @@ pub(super) fn close_project(
         .map_err(|e| e.to_string())?
         .collect::<rusqlite::Result<Vec<_>>>()
         .map_err(|e| e.to_string())?;
+    // An automation answering prompts in every project isn't the closed
+    // project's alone: while another project is open it stays on, and moves
+    // there before it next runs (see `move_automation`).
+    let another_open: bool = tx
+        .query_row("SELECT EXISTS(SELECT 1 FROM projects)", [], |row| {
+            row.get(0)
+        })
+        .map_err(|e| e.to_string())?;
     for record in records {
         let mut automation: Automation = decode(&record)?;
+        if another_open && answers_everywhere(&automation) {
+            automation.channel = None;
+            automation.updated_ms = now_ms;
+            write_automation(tx, &automation)?;
+            automation_audit::record(tx, &automation, LifecycleCause::ProjectClosed, None)?;
+            continue;
+        }
         let was_enabled = automation.enabled;
         let target_identity =
             read_target_identity(tx, automation.id, automation.execution_revision)?;
@@ -171,6 +186,17 @@ pub(super) fn close_project(
         }
     }
     Ok(())
+}
+
+/// Whether `automation` answers the prompts of every project's agents, so
+/// it belongs to no single project.
+fn answers_everywhere(automation: &Automation) -> bool {
+    matches!(
+        automation.definition.when,
+        crate::automations::When::PermissionPrompt {
+            scope: crate::automations::PromptScope::Everywhere
+        }
+    )
 }
 
 pub(super) fn migrate_detachment(tx: &Transaction<'_>) -> Result<(), String> {
@@ -1512,6 +1538,86 @@ impl Registry {
             .collect()
     }
 
+    /// The automations answering prompts in every project whose own project
+    /// is closed, to be moved to an open one.
+    pub(crate) fn stranded_automations(&self) -> Result<Vec<Automation>, String> {
+        self.db
+            .prepare_cached(
+                "SELECT record FROM automations
+                 WHERE deleted_ms IS NULL
+                   AND json_extract(record, '$.definition.permission_prompt.scope') = 'everywhere'
+                   AND repository NOT IN (SELECT repository FROM projects)",
+            )
+            .and_then(|mut statement| {
+                statement
+                    .query_map([], |row| row.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()
+            })
+            .map_err(|error| error.to_string())?
+            .iter()
+            .map(|record| decode(record))
+            .collect()
+    }
+
+    /// Moves an automation answering prompts in every project, whose own
+    /// project closed, to run in `definition`'s open project instead. It
+    /// keeps being on or off: the person agreed to it answering everywhere,
+    /// and where its agent runs follows the projects that are open. Its idle
+    /// agent, which ran in the closed project, must be closed first.
+    pub(crate) fn move_automation(
+        &mut self,
+        id: Uuid,
+        expected_revision: u64,
+        definition: Definition,
+        now_ms: u64,
+        target_identity: impl Into<TargetIdentity>,
+    ) -> Result<Automation, String> {
+        let target_identity = target_identity.into();
+        definition.validate()?;
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        let mut automation = read_automation(&tx, id)?;
+        require_revision(&automation, expected_revision)?;
+        // Only where its agent runs changes.
+        let mut moved = automation.definition.clone();
+        moved.agent.target = definition.agent.target.clone();
+        if !answers_everywhere(&automation) || moved != definition {
+            return Err("Only an automation answering prompts in every project moves, and only its project changes".into());
+        }
+        let home = super::repository_key(&automation.definition.agent.target.repository)?;
+        let home_open: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM projects WHERE repository=?1)",
+                [home],
+                |row| row.get(0),
+            )
+            .map_err(|error| error.to_string())?;
+        if home_open {
+            return Err("The automation's project is still open".into());
+        }
+        if automation.active_firing.is_some() || automation.blocked.is_some() {
+            return Err("The automation moves once its run ends".into());
+        }
+        require_closed_reuse(&tx, &automation)?;
+        require_project(&tx, &definition)?;
+        automation.revision = automation
+            .revision
+            .checked_add(1)
+            .ok_or("Automation revision overflow")?;
+        automation.execution_revision = automation.revision;
+        automation.channel = definition.agent.target.channel();
+        automation.definition = definition;
+        automation.target_identity = target_identity.raw().clone();
+        automation.reuse_agent = None;
+        automation.updated_ms = now_ms;
+        write_revision(&tx, &automation, &target_identity)?;
+        write_automation(&tx, &automation)?;
+        tx.commit().map_err(|error| error.to_string())?;
+        Ok(automation)
+    }
+
     /// Every material edit pauses execution until the user reviews it again.
     /// Changing only name or visibility preserves consent and the existing deadline.
     pub(crate) fn edit_automation(
@@ -2189,6 +2295,20 @@ impl Registry {
                 |row| row.get(0),
             )
             .map_err(|e| e.to_string())?;
+        // One answering in every project whose project just closed is moved
+        // to an open one before it runs again; until then, nothing starts.
+        if !project_open && answers_everywhere(&automation) {
+            let another_open: bool = tx
+                .query_row("SELECT EXISTS(SELECT 1 FROM projects)", [], |row| {
+                    row.get(0)
+                })
+                .map_err(|e| e.to_string())?;
+            if another_open {
+                return Err(
+                    "The automation is moving to an open project; it answers once it has".into(),
+                );
+            }
+        }
         let mut capacity_full = false;
         if automation.active_firing.is_none() && automation.definition.precheck.is_some() {
             let count: usize = tx.query_row(&format!("SELECT count(*) FROM automations a JOIN automation_firings f ON f.id=a.active_firing WHERE {HOLDS_PRECHECK}"), [], |row| row.get(0)).map_err(|error| error.to_string())?;

@@ -286,6 +286,18 @@ impl Handle {
                 work.seeded = super::builtins::seed(host);
             }
         }
+        // One answering in every project whose project closed moves to an
+        // open one, still watching: what it was deciding stays its own.
+        let moved = super::service::move_stranded(host).unwrap_or_else(|error| {
+            tracing::warn!(%error, "cannot look for automations to move to an open project");
+            Vec::new()
+        });
+        for moved in moved {
+            let mut work = self.work();
+            if work.armed.get(&moved.id) == Some(&moved.from) {
+                work.armed.insert(moved.id, moved.to);
+            }
+        }
         let (answerers, opt_outs) = {
             let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
             (registry.prompt_answerers()?, registry.prompt_opt_outs()?)

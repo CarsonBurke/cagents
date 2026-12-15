@@ -540,6 +540,88 @@ pub(super) fn enabled(
     }
 }
 
+/// Where an automation added to, or moved to, the open project at
+/// `repository` runs: the project's own checkout, not its Git directory,
+/// unless that checkout is gone.
+pub(super) fn project_target(repository: std::path::PathBuf) -> crate::agent_execution::Target {
+    let checkout = crate::workspace_model::primary_checkout(&repository);
+    crate::agent_execution::Target {
+        directory: if checkout.is_dir() {
+            checkout.to_path_buf()
+        } else {
+            repository.clone()
+        },
+        repository,
+        placement: None,
+    }
+}
+
+/// An automation that moved to another project: its edit version before,
+/// and after.
+pub(super) struct Moved {
+    pub(super) id: Uuid,
+    pub(super) from: u64,
+    pub(super) to: u64,
+}
+
+/// Moves each automation answering prompts in every project whose own
+/// project closed to the first open project, keeping it on or off. One
+/// still running, or whose idle agent can't be closed yet, moves at a later
+/// look. With no project open there is nowhere to move: closing the last
+/// one turned them off. The caller holds shared control admission and is
+/// the only one starting their runs.
+pub(super) fn move_stranded(host: &SharedHost) -> Result<Vec<Moved>, String> {
+    let registry = agent_execution::registry(host)?;
+    let (stranded, project) = {
+        let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+        let stranded = registry.stranded_automations()?;
+        if stranded.is_empty() {
+            return Ok(Vec::new());
+        }
+        (stranded, registry.projects()?.into_iter().next())
+    };
+    let Some(project) = project else {
+        return Ok(Vec::new());
+    };
+    let mut moved = Vec::new();
+    for automation in stranded {
+        if automation.active_firing.is_some() || automation.blocked.is_some() {
+            continue;
+        }
+        let result =
+            retire_reuse_under_control(host, &automation, automation.revision).and_then(|()| {
+                let mut definition = automation.definition.clone();
+                definition.agent.target = project_target(project.repository.clone());
+                let (mut definition, identity) = prepare_builtin(host, definition)?;
+                // Only where it runs changes, never the account it runs on.
+                definition.agent.account = automation.definition.agent.account.clone();
+                registry
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .move_automation(
+                        automation.id,
+                        automation.revision,
+                        definition,
+                        now()?,
+                        identity,
+                    )
+            });
+        match result {
+            Ok(after) => moved.push(Moved {
+                id: automation.id,
+                from: automation.revision,
+                to: after.revision,
+            }),
+            Err(error) => tracing::warn!(
+                %error,
+                automation = %automation.id,
+                "an automation answering prompts in every project can't move to an open project yet"
+            ),
+        }
+    }
+    Ok(moved)
+}
+
 /// When a scheduled automation next runs after `now_ms`; none for one an
 /// event starts. Fails for a schedule that can't run.
 pub(super) fn next_after(

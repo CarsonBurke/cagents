@@ -226,3 +226,71 @@ fn a_reviewer_that_was_off_or_never_set_up_is_added_off() {
     assert!(seed_from(&host, Some(&absent)));
     assert_eq!(reviewer_count(&host), 1);
 }
+
+#[test]
+fn the_reviewer_moves_to_an_open_project_when_its_own_closes() {
+    use crate::host::agent_execution::tests::{fixture, isolated};
+    use crate::{model::ProjectKind, workspace_model::ModelEdit};
+    if isolated(
+        "host::automations::builtins::tests::the_reviewer_moves_to_an_open_project_when_its_own_closes",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let (host, _, path) = fixture();
+    let legacy = path.with_file_name(LEGACY_FILE);
+    legacy_file_at(
+        &legacy,
+        r#"{"enabled":true,"provider":"Codex","ttl_ms":1800000}"#,
+    );
+    assert!(seed_from(&host, Some(&legacy)));
+    let registry = agent_execution::registry(&host).unwrap();
+    let home = registry
+        .lock()
+        .unwrap()
+        .automation(PERMISSION_REVIEWER_ID)
+        .unwrap()
+        .definition
+        .agent
+        .target
+        .repository;
+    let other = path.with_file_name("other");
+    std::fs::create_dir_all(&other).unwrap();
+    {
+        let mut registry = registry.lock().unwrap();
+        registry
+            .apply(&ModelEdit::OpenProject {
+                repository: other.clone(),
+                name: "Other".into(),
+                kind: ProjectKind::Folder,
+            })
+            .unwrap();
+    }
+    // Nothing to move while its project is open.
+    assert!(service::move_stranded(&host).unwrap().is_empty());
+    registry
+        .lock()
+        .unwrap()
+        .apply(&ModelEdit::CloseProject { repository: home })
+        .unwrap();
+    let moved = service::move_stranded(&host).unwrap();
+    assert_eq!(moved.len(), 1);
+    assert_eq!(moved[0].id, PERMISSION_REVIEWER_ID);
+    let reviewer = registry
+        .lock()
+        .unwrap()
+        .automation(PERMISSION_REVIEWER_ID)
+        .unwrap();
+    assert!(reviewer.enabled, "it keeps answering");
+    assert_eq!(reviewer.revision, moved[0].to);
+    assert_eq!(
+        reviewer.definition.agent.target.directory,
+        std::fs::canonicalize(&other).unwrap()
+    );
+    assert!(
+        builtin::unedited(&reviewer.definition),
+        "moving isn't an edit"
+    );
+    assert!(service::move_stranded(&host).unwrap().is_empty());
+}
