@@ -437,7 +437,6 @@ impl Cagents {
                         RepositoryAction::EditorAction { .. }
                             | RepositoryAction::ClipboardPasteRead { .. }
                             | RepositoryAction::DiffViewport { .. }
-                            | RepositoryAction::PreviewViewport { .. }
                             | RepositoryAction::DiskComparisonViewport { .. }
                             | RepositoryAction::Language {
                                 action: repository_widget::EditorLspAction::Hover(_)

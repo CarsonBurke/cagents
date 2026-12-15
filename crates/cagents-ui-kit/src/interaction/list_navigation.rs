@@ -218,15 +218,13 @@ impl UniformRows {
         count: usize,
         on_scroll: impl Fn(f32, f32) -> Message + 'a,
     ) -> Element<'a, Message> {
-        Element::new(ScrollReport {
-            content: scrollable.into(),
-            rows: self,
-            scroll: list.built.0,
-            view: list.built.1,
-            seen: &list.seen,
-            count,
-            on_scroll: Box::new(on_scroll),
-        })
+        report_scroll_when(
+            scrollable,
+            list.built,
+            &list.seen,
+            move |now, known| self.rebuilds(now, known, count),
+            on_scroll,
+        )
     }
 
     /// Whether a list of `count` scrolled to `scroll` in a view `view` tall
@@ -319,6 +317,82 @@ impl ListScroll {
     pub fn reset(&mut self) {
         self.scroll_to(0.0);
     }
+}
+
+/// A shared cell that records a scrollable's live vertical offset without
+/// publishing a message.
+pub trait ScrollYCell {
+    fn set_scroll_y(&self, offset: f32);
+}
+
+impl ScrollYCell for Cell<f32> {
+    fn set_scroll_y(&self, offset: f32) {
+        self.set(offset);
+    }
+}
+
+impl ScrollYCell for Cell<Option<f32>> {
+    fn set_scroll_y(&self, offset: f32) {
+        self.set(Some(offset));
+    }
+}
+
+/// Tracks the outermost scrollable inside `scrollable`, writing its live
+/// vertical offset into `seen` whenever it mounts afresh or moves, without
+/// publishing any messages.
+///
+/// Only a copy that is newly mounted or whose own offset changed writes
+/// `seen`, so an older undrawn copy sharing the same cell never clobbers the
+/// live offset of the shown copy.
+pub fn track_scroll_y<'a, Message: 'a>(
+    scrollable: impl Into<Element<'a, Message>>,
+    seen: &'a (impl ScrollYCell + 'a),
+) -> Element<'a, Message> {
+    Element::new(TrackScroll {
+        content: scrollable.into(),
+        seen,
+        track_initial: true,
+    })
+}
+
+/// Like [`track_scroll_y`], but records into `seen` only when the scrollable's
+/// vertical offset actually moves after mount (never overwriting `seen` with
+/// the initial `0.0` on a fresh mount before an asynchronous `scroll_to`
+/// restore runs).
+pub fn track_scroll_y_changes<'a, Message: 'a>(
+    scrollable: impl Into<Element<'a, Message>>,
+    seen: &'a (impl ScrollYCell + 'a),
+) -> Element<'a, Message> {
+    Element::new(TrackScroll {
+        content: scrollable.into(),
+        seen,
+        track_initial: false,
+    })
+}
+
+/// Wraps `scrollable` so it updates `seen` on every offset change without
+/// publishing a message, and publishes `on_scroll(offset, height)` only when
+/// `should_report((offset, height), built)` returns `true`.
+///
+/// Like a scrollable's own `on_scroll`, the initial report waits for
+/// `RedrawRequested` and later checks run only when the offset or viewport
+/// height changes. An older undrawn copy sharing `seen` never overwrites a
+/// live offset written by the copy that moved.
+pub fn report_scroll_when<'a, Message: 'a>(
+    scrollable: impl Into<Element<'a, Message>>,
+    built: (f32, f32),
+    seen: &'a Cell<Option<f32>>,
+    should_report: impl Fn((f32, f32), (f32, f32)) -> bool + 'a,
+    on_scroll: impl Fn(f32, f32) -> Message + 'a,
+) -> Element<'a, Message> {
+    Element::new(ScrollReport {
+        content: scrollable.into(),
+        scroll: built.0,
+        view: built.1,
+        seen,
+        should_report: Box::new(should_report),
+        on_scroll: Box::new(on_scroll),
+    })
 }
 
 /// Keeps a selected row visible without moving rows already in view. The
@@ -820,17 +894,185 @@ mod tests {
         let _ = frame(&state, &mut fresh, &redraw);
         assert_eq!(state.current(), 0.0, "a fresh list kept an older place");
     }
+
+    #[test]
+    fn track_scroll_y_records_offset_without_messages_and_ignores_kept_copy() {
+        use cosmic::iced::{
+            Event, Point, Rectangle, Size,
+            advanced::{Layout, Shell, clipboard, layout, widget::Tree},
+            mouse,
+        };
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let bounds = Rectangle::new(Point::ORIGIN, Size::new(240.0, 120.0));
+        fn make(seen: &Cell<Option<f32>>) -> Element<'_, ()> {
+            track_scroll_y(
+                widget::scrollable(widget::Space::new().width(240.0).height(1200.0))
+                    .width(iced::Length::Fill)
+                    .height(120.0),
+                seen,
+            )
+        }
+        let seen = Cell::new(None);
+        let mut shown = Tree::new(make(&seen).as_widget());
+        let mut kept = Tree::new(make(&seen).as_widget());
+        let frame = |tree: &mut Tree, event: &Event| {
+            let mut element = make(&seen);
+            tree.diff(element.as_widget_mut());
+            let node = element.as_widget_mut().layout(
+                tree,
+                &renderer,
+                &layout::Limits::new(Size::ZERO, bounds.size()),
+            );
+            let mut published = Vec::new();
+            element.as_widget_mut().update(
+                tree,
+                event,
+                Layout::new(&node),
+                mouse::Cursor::Available(bounds.center()),
+                &renderer,
+                &mut clipboard::Null,
+                &mut Shell::new(&mut published),
+                &bounds,
+            );
+            published
+        };
+        let redraw = Event::Window(cosmic::iced::window::Event::RedrawRequested(
+            cosmic::iced::time::Instant::now(),
+        ));
+        assert!(frame(&mut shown, &redraw).is_empty());
+        assert!(frame(&mut kept, &redraw).is_empty());
+        assert_eq!(seen.get(), Some(0.0));
+
+        let wheel = Event::Mouse(mouse::Event::WheelScrolled {
+            delta: mouse::ScrollDelta::Pixels { x: 0.0, y: -12.0 },
+        });
+        for step in 1..=10 {
+            assert!(
+                frame(&mut shown, &wheel).is_empty(),
+                "track_scroll_y must never emit messages"
+            );
+            assert_eq!(seen.get(), Some(step as f32 * 12.0));
+        }
+
+        // An older undrawn copy seeing the window's redraw must not clobber
+        // the shown copy's live offset (#8003).
+        assert!(frame(&mut kept, &redraw).is_empty());
+        assert_eq!(seen.get(), Some(120.0));
+
+        // A newly mounted copy reports its own starting offset.
+        let mut fresh = Tree::new(make(&seen).as_widget());
+        assert!(frame(&mut fresh, &redraw).is_empty());
+        assert_eq!(seen.get(), Some(0.0));
+
+        // Also verify Cell<f32> works identically.
+        let plain = Cell::new(0.0f32);
+        let mut element: Element<'_, ()> = track_scroll_y(
+            widget::scrollable(widget::Space::new().width(240.0).height(1200.0))
+                .width(iced::Length::Fill)
+                .height(120.0),
+            &plain,
+        );
+        let mut tree = Tree::new(element.as_widget());
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, bounds.size()),
+        );
+        let mut published = Vec::new();
+        element.as_widget_mut().update(
+            &mut tree,
+            &wheel,
+            Layout::new(&node),
+            mouse::Cursor::Available(bounds.center()),
+            &renderer,
+            &mut clipboard::Null,
+            &mut Shell::new(&mut published),
+            &bounds,
+        );
+        assert!(published.is_empty());
+        assert_eq!(plain.get(), 12.0);
+    }
+
+    #[test]
+    fn track_scroll_y_changes_keeps_initial_none_until_scroll_moves() {
+        use cosmic::iced::{
+            Event, Point, Rectangle, Size,
+            advanced::{Layout, Shell, clipboard, layout, widget::Tree},
+            mouse,
+        };
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let bounds = Rectangle::new(Point::ORIGIN, Size::new(240.0, 120.0));
+        fn make(seen: &Cell<Option<f32>>) -> Element<'_, ()> {
+            track_scroll_y_changes(
+                widget::scrollable(widget::Space::new().width(240.0).height(1200.0))
+                    .width(iced::Length::Fill)
+                    .height(120.0),
+                seen,
+            )
+        }
+        let seen = Cell::new(None);
+        let mut shown = Tree::new(make(&seen).as_widget());
+        let mut kept = Tree::new(make(&seen).as_widget());
+        let frame = |tree: &mut Tree, event: &Event| {
+            let mut element = make(&seen);
+            tree.diff(element.as_widget_mut());
+            let node = element.as_widget_mut().layout(
+                tree,
+                &renderer,
+                &layout::Limits::new(Size::ZERO, bounds.size()),
+            );
+            let mut published = Vec::new();
+            element.as_widget_mut().update(
+                tree,
+                event,
+                Layout::new(&node),
+                mouse::Cursor::Available(bounds.center()),
+                &renderer,
+                &mut clipboard::Null,
+                &mut Shell::new(&mut published),
+                &bounds,
+            );
+            assert!(published.is_empty());
+        };
+        let redraw = Event::Window(cosmic::iced::window::Event::RedrawRequested(
+            cosmic::iced::time::Instant::now(),
+        ));
+        // Initial mount redraw at 0.0 must not clobber `seen` before an async restore runs.
+        frame(&mut shown, &redraw);
+        frame(&mut kept, &redraw);
+        assert_eq!(seen.get(), None);
+
+        // Moving via wheel records the new offset; scrolling back to 0.0 records Some(0.0).
+        let wheel_down = Event::Mouse(mouse::Event::WheelScrolled {
+            delta: mouse::ScrollDelta::Pixels { x: 0.0, y: -24.0 },
+        });
+        let wheel_up = Event::Mouse(mouse::Event::WheelScrolled {
+            delta: mouse::ScrollDelta::Pixels { x: 0.0, y: 24.0 },
+        });
+        frame(&mut shown, &wheel_down);
+        assert_eq!(seen.get(), Some(24.0));
+        frame(&mut kept, &redraw);
+        assert_eq!(seen.get(), Some(24.0));
+        frame(&mut shown, &wheel_up);
+        assert_eq!(seen.get(), Some(0.0));
+
+        // Even if the very first event on a fresh tree is a wheel scroll (no prior redraw),
+        // the offset movement is still captured immediately.
+        seen.set(None);
+        let mut immediate = Tree::new(make(&seen).as_widget());
+        frame(&mut immediate, &wheel_down);
+        assert_eq!(seen.get(), Some(24.0));
+    }
 }
 
-/// See [`UniformRows::report_scroll`].
+/// See [`report_scroll_when`] and [`UniformRows::report_scroll`].
 struct ScrollReport<'a, Message> {
     content: Element<'a, Message>,
-    rows: UniformRows,
     scroll: f32,
     view: f32,
     /// Where the list is, as last drawn: see [`ListScroll::current`].
     seen: &'a Cell<Option<f32>>,
-    count: usize,
+    should_report: Box<dyn Fn((f32, f32), (f32, f32)) -> bool + 'a>,
     on_scroll: Box<dyn Fn(f32, f32) -> Message + 'a>,
 }
 
@@ -968,14 +1210,197 @@ impl<Message> iced::advanced::Widget<Message, cosmic::Theme, cosmic::Renderer>
             Some(seen) if seen == now => return,
             _ => *seen = Some(now),
         }
-        if self
-            .rows
-            .rebuilds(now, (self.scroll, self.view), self.count)
-        {
+        if (self.should_report)(now, (self.scroll, self.view)) {
             // Told once: until the view is built again, it is what the
             // view knows.
             (self.scroll, self.view) = now;
             shell.publish((self.on_scroll)(now.0, now.1));
+        }
+    }
+    fn mouse_interaction(
+        &self,
+        tree: &iced::advanced::widget::Tree,
+        layout: iced::advanced::Layout<'_>,
+        cursor: iced::mouse::Cursor,
+        viewport: &iced::Rectangle,
+        renderer: &cosmic::Renderer,
+    ) -> iced::mouse::Interaction {
+        self.content.as_widget().mouse_interaction(
+            &tree.children[0],
+            layout,
+            cursor,
+            viewport,
+            renderer,
+        )
+    }
+    fn draw(
+        &self,
+        tree: &iced::advanced::widget::Tree,
+        renderer: &mut cosmic::Renderer,
+        theme: &cosmic::Theme,
+        style: &iced::advanced::renderer::Style,
+        layout: iced::advanced::Layout<'_>,
+        cursor: iced::mouse::Cursor,
+        viewport: &iced::Rectangle,
+    ) {
+        self.content.as_widget().draw(
+            &tree.children[0],
+            renderer,
+            theme,
+            style,
+            layout,
+            cursor,
+            viewport,
+        );
+    }
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut iced::advanced::widget::Tree,
+        layout: iced::advanced::Layout<'b>,
+        renderer: &cosmic::Renderer,
+        viewport: &iced::Rectangle,
+        translation: iced::Vector,
+    ) -> Option<iced::advanced::overlay::Element<'b, Message, cosmic::Theme, cosmic::Renderer>>
+    {
+        self.content.as_widget_mut().overlay(
+            &mut tree.children[0],
+            layout,
+            renderer,
+            viewport,
+            translation,
+        )
+    }
+    fn a11y_nodes(
+        &self,
+        layout: iced::advanced::Layout<'_>,
+        tree: &iced::advanced::widget::Tree,
+        cursor: iced::mouse::Cursor,
+    ) -> iced_accessibility::A11yTree {
+        self.content
+            .as_widget()
+            .a11y_nodes(layout, &tree.children[0], cursor)
+    }
+    fn drag_destinations(
+        &self,
+        tree: &iced::advanced::widget::Tree,
+        layout: iced::advanced::Layout<'_>,
+        renderer: &cosmic::Renderer,
+        destinations: &mut iced::advanced::clipboard::DndDestinationRectangles,
+    ) {
+        self.content.as_widget().drag_destinations(
+            &tree.children[0],
+            layout,
+            renderer,
+            destinations,
+        );
+    }
+}
+
+/// See [`track_scroll_y`] and [`track_scroll_y_changes`].
+struct TrackScroll<'a, Message> {
+    content: Element<'a, Message>,
+    seen: &'a dyn ScrollYCell,
+    track_initial: bool,
+}
+
+#[derive(Default)]
+struct TrackScrollState {
+    last_offset: Option<f32>,
+}
+
+impl<Message> iced::advanced::Widget<Message, cosmic::Theme, cosmic::Renderer>
+    for TrackScroll<'_, Message>
+{
+    fn tag(&self) -> iced::advanced::widget::tree::Tag {
+        iced::advanced::widget::tree::Tag::of::<TrackScrollState>()
+    }
+    fn state(&self) -> iced::advanced::widget::tree::State {
+        iced::advanced::widget::tree::State::new(TrackScrollState::default())
+    }
+    fn children(&self) -> Vec<iced::advanced::widget::Tree> {
+        vec![iced::advanced::widget::Tree::new(&self.content)]
+    }
+    fn diff(&mut self, tree: &mut iced::advanced::widget::Tree) {
+        tree.diff_children(std::slice::from_mut(&mut self.content));
+    }
+    fn size(&self) -> iced::Size<iced::Length> {
+        self.content.as_widget().size()
+    }
+    fn size_hint(&self) -> iced::Size<iced::Length> {
+        self.content.as_widget().size_hint()
+    }
+    fn layout(
+        &mut self,
+        tree: &mut iced::advanced::widget::Tree,
+        renderer: &cosmic::Renderer,
+        limits: &iced::advanced::layout::Limits,
+    ) -> iced::advanced::layout::Node {
+        self.content
+            .as_widget_mut()
+            .layout(&mut tree.children[0], renderer, limits)
+    }
+    fn operate(
+        &mut self,
+        tree: &mut iced::advanced::widget::Tree,
+        layout: iced::advanced::Layout<'_>,
+        renderer: &cosmic::Renderer,
+        operation: &mut dyn Operation,
+    ) {
+        self.content
+            .as_widget_mut()
+            .operate(&mut tree.children[0], layout, renderer, operation);
+    }
+    fn update(
+        &mut self,
+        tree: &mut iced::advanced::widget::Tree,
+        event: &iced::Event,
+        layout: iced::advanced::Layout<'_>,
+        cursor: iced::mouse::Cursor,
+        renderer: &cosmic::Renderer,
+        clipboard: &mut dyn iced::advanced::Clipboard,
+        shell: &mut iced::advanced::Shell<'_, Message>,
+        viewport: &iced::Rectangle,
+    ) {
+        let state = tree.state.downcast_mut::<TrackScrollState>();
+        if !self.track_initial && state.last_offset.is_none() {
+            let mut before = FirstScrollable::default();
+            self.content.as_widget_mut().operate(
+                &mut tree.children[0],
+                layout,
+                renderer,
+                &mut before,
+            );
+            state.last_offset = before.0.map(|(offset, _)| offset);
+        }
+        self.content.as_widget_mut().update(
+            &mut tree.children[0],
+            event,
+            layout,
+            cursor,
+            renderer,
+            clipboard,
+            shell,
+            viewport,
+        );
+        let mut found = FirstScrollable::default();
+        self.content
+            .as_widget_mut()
+            .operate(&mut tree.children[0], layout, renderer, &mut found);
+        let Some((offset, _)) = found.0 else {
+            return;
+        };
+        let last = tree
+            .state
+            .downcast_mut::<TrackScrollState>()
+            .last_offset
+            .replace(offset);
+        let should_write = if self.track_initial {
+            last.is_none_or(|last| last != offset)
+        } else {
+            last.is_some_and(|last| last != offset)
+        };
+        if should_write {
+            self.seen.set_scroll_y(offset);
         }
     }
     fn mouse_interaction(

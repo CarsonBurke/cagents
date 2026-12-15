@@ -1373,10 +1373,7 @@ fn mode_switches_keep_the_dirty_editor_and_diff_follows_its_line() {
         card,
         preview: true,
     }));
-    drop(runtime.update(RepositoryAction::PreviewViewport {
-        card,
-        offset: 700.0,
-    }));
+    runtime.preview_scroll_seen.set(Some(700.0));
     drop(runtime.update(RepositoryAction::ApplyMarkdownMode {
         card,
         preview: false,
@@ -1466,10 +1463,7 @@ fn reopening_files_restores_viewports_without_accepting_stale_loads() {
         card,
         preview: true,
     }));
-    drop(runtime.update(RepositoryAction::PreviewViewport {
-        card,
-        offset: 800.0,
-    }));
+    runtime.preview_scroll_seen.set(Some(800.0));
     let FileListState::Ready(files) = &runtime.files else {
         panic!("the fixture has a loaded file list");
     };
@@ -1616,10 +1610,7 @@ fn text_preview_preserves_literal_extensionless_content_and_retains_its_viewport
     assert_eq!(document.preview_text, text);
     assert!(document.markdown_items.is_empty());
     assert!(!runtime.editable_surface_visible());
-    drop(runtime.update(RepositoryAction::PreviewViewport {
-        card,
-        offset: 420.0,
-    }));
+    runtime.preview_scroll_seen.set(Some(420.0));
     drop(runtime.update(RepositoryAction::ApplyMarkdownMode {
         card,
         preview: false,
@@ -14560,4 +14551,229 @@ fn switching_to_diff_mid_debounce_immediately_schedules_full_working_diff() {
         runtime.working_diff.active.as_ref().unwrap().mode,
         WorkingDiffMode::Full
     );
+}
+
+#[test]
+fn markdown_preview_tracks_wheel_and_keyboard_scroll_without_messages() {
+    use cosmic::iced::{
+        Event, Point, Rectangle, Size,
+        advanced::{Layout, Shell, clipboard, layout, widget::Tree},
+        keyboard::{Key, Modifiers, key::Named},
+        mouse,
+    };
+
+    let card = CardId::new();
+    let text = (0..120)
+        .map(|i| format!("## Section {i}\n\nParagraph content for section {i}.\n\n"))
+        .collect::<String>();
+    let (mut runtime, _) = RepositoryRuntime::open_fixture(card, "guide.md", &text);
+    if let DocumentState::Editable(document) = &mut runtime.document {
+        document.markdown = true;
+    }
+    drop(runtime.update(RepositoryAction::ApplyMarkdownMode {
+        card,
+        preview: true,
+    }));
+    assert_eq!(runtime.markdown_mode, MarkdownMode::Preview);
+
+    let renderer = headless_renderer();
+    let bounds = Rectangle::new(Point::ORIGIN, Size::new(600.0, 260.0));
+    let mut shown = Tree::new(editor_surface(card, &runtime).as_widget());
+    let mut kept = Tree::new(editor_surface(card, &runtime).as_widget());
+    let frame = |runtime: &RepositoryRuntime, tree: &mut Tree, event: &Event| {
+        let mut element = editor_surface(card, runtime);
+        tree.diff(element.as_widget_mut());
+        let node = element.as_widget_mut().layout(
+            tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, bounds.size()),
+        );
+        let mut messages = Vec::new();
+        element.as_widget_mut().update(
+            tree,
+            event,
+            Layout::new(&node),
+            mouse::Cursor::Available(bounds.center()),
+            &renderer,
+            &mut clipboard::Null,
+            &mut Shell::new(&mut messages),
+            &bounds,
+        );
+        messages
+    };
+    let redraw = Event::Window(cosmic::iced::window::Event::RedrawRequested(Instant::now()));
+    assert!(frame(&runtime, &mut shown, &redraw).is_empty());
+    assert!(frame(&runtime, &mut kept, &redraw).is_empty());
+
+    // Pointer wheel scroll updates preview_scroll_seen with 0 emitted messages.
+    let wheel = Event::Mouse(mouse::Event::WheelScrolled {
+        delta: mouse::ScrollDelta::Pixels { x: 0.0, y: -30.0 },
+    });
+    for step in 1..=6 {
+        let messages = frame(&runtime, &mut shown, &wheel);
+        assert!(messages.is_empty(), "wheel scroll must emit 0 messages");
+        assert_eq!(runtime.preview_scroll_seen.get(), Some(step as f32 * 30.0));
+    }
+    let after_wheel = runtime.preview_scroll_seen.get().unwrap();
+    assert_eq!(after_wheel, 180.0);
+
+    // Focus the preview and page down via keyboard: still 0 emitted messages.
+    let click = Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
+    assert!(frame(&runtime, &mut shown, &click).is_empty());
+    let page_down = Event::Keyboard(cosmic::iced::keyboard::Event::KeyPressed {
+        key: Key::Named(Named::PageDown),
+        modified_key: Key::Named(Named::PageDown),
+        physical_key: cosmic::iced::keyboard::key::Physical::Unidentified(
+            cosmic::iced::keyboard::key::NativeCode::Unidentified,
+        ),
+        location: cosmic::iced::keyboard::Location::Standard,
+        modifiers: Modifiers::empty(),
+        text: None,
+        repeat: false,
+    });
+    assert!(
+        frame(&runtime, &mut shown, &page_down).is_empty(),
+        "keyboard scroll must emit 0 messages"
+    );
+    let after_key = runtime
+        .preview_scroll_seen
+        .get()
+        .expect("keyboard scroll updates tracked preview offset");
+    assert!(
+        after_key > after_wheel,
+        "PageDown must advance preview offset past {after_wheel}, got {after_key}"
+    );
+
+    // An older kept copy redrawing must not clobber preview_scroll_seen (#8003).
+    assert!(frame(&runtime, &mut kept, &redraw).is_empty());
+    assert_eq!(runtime.preview_scroll_seen.get(), Some(after_key));
+
+    // Switch Preview -> Edit -> Preview: offset is preserved in viewports.preview.
+    drop(runtime.update(RepositoryAction::ApplyMarkdownMode {
+        card,
+        preview: false,
+    }));
+    assert_eq!(runtime.viewports.preview, after_key);
+    assert_eq!(runtime.preview_scroll_seen.get(), None);
+
+    drop(runtime.update(RepositoryAction::ApplyMarkdownMode {
+        card,
+        preview: true,
+    }));
+    assert_eq!(runtime.viewports.preview, after_key);
+
+    // Mounting and redrawing a fresh preview surface BEFORE the async
+    // `restore_visible_scroll()` task executes must NOT overwrite
+    // `preview_scroll_seen` with `0.0` or clobber `viewports.preview`.
+    let mut remounted = Tree::new(editor_surface(card, &runtime).as_widget());
+    assert!(frame(&runtime, &mut remounted, &redraw).is_empty());
+    assert_eq!(
+        runtime.preview_scroll_seen.get(),
+        None,
+        "initial 0.0 redraw before scroll_to must not clobber preview_scroll_seen"
+    );
+    assert_eq!(runtime.viewports.preview, after_key);
+    // Switching back to Edit even before scroll_to runs preserves after_key.
+    drop(runtime.update(RepositoryAction::ApplyMarkdownMode {
+        card,
+        preview: false,
+    }));
+    assert_eq!(runtime.viewports.preview, after_key);
+    drop(runtime.update(RepositoryAction::ApplyMarkdownMode {
+        card,
+        preview: true,
+    }));
+    assert_eq!(runtime.viewports.preview, after_key);
+
+    // Switch to another file and back to guide.md: retained viewport restores
+    // the exact preview offset.
+    runtime.preview_scroll_seen.set(Some(after_key));
+    let FileListState::Ready(files) = &runtime.files else {
+        panic!("fixture has files");
+    };
+    let files = files.clone();
+    drop(runtime.update(RepositoryAction::BackToFiles { card }));
+    let identity = AsyncIdentity {
+        card,
+        worktree: runtime.descriptor.worktree.clone(),
+        path: ".".into(),
+        generation: runtime.file_list_generation,
+    };
+    drop(runtime.update(RepositoryAction::FilesLoaded {
+        identity,
+        result: Ok(files),
+    }));
+    drop(runtime.update(RepositoryAction::OpenFile {
+        card,
+        path: "other.txt".into(),
+    }));
+    assert_eq!(runtime.viewports.preview, 0.0);
+    drop(runtime.update(RepositoryAction::OpenFile {
+        card,
+        path: "guide.md".into(),
+    }));
+    assert_eq!(runtime.viewports.preview, after_key);
+}
+
+#[test]
+fn markdown_preview_scroll_survives_diff_transitions_and_non_matching_fragment() {
+    let card = CardId::new();
+    let text = "# Intro\n\nBody\n\n## Details\n\nMore text.\n";
+    let (mut runtime, _) = RepositoryRuntime::open_fixture(card, "guide.md", text);
+    if let DocumentState::Editable(document) = &mut runtime.document {
+        document.markdown = true;
+    }
+    if let Some(selected) = &mut runtime.selected {
+        selected.unstaged = true;
+        selected.staged = true;
+    }
+    runtime.set_diff_state(
+        DiffBasis::IndexToWorktree,
+        DiffState::ready(staged_text_diff(crate::diff_view::build_diff("", text))),
+    );
+    drop(runtime.update(RepositoryAction::ApplyMarkdownMode {
+        card,
+        preview: true,
+    }));
+
+    // 1. Non-matching fragment while already in Preview keeps live scroll offset.
+    runtime.preview_scroll_seen.set(Some(320.0));
+    drop(runtime.preview_fragment(card, "does-not-exist"));
+    assert_eq!(runtime.viewports.preview, 320.0);
+    assert_eq!(runtime.preview_scroll_seen.get(), Some(320.0));
+
+    // 2. ApplyDiffBasis captures Preview scroll before switching to Diff.
+    runtime.preview_scroll_seen.set(Some(410.0));
+    drop(runtime.update(RepositoryAction::ApplyDiffBasis {
+        card,
+        basis: DiffBasis::IndexToWorktree,
+    }));
+    assert_eq!(runtime.source_surface, SourceSurface::Diff);
+    assert_eq!(runtime.viewports.preview, 410.0);
+    assert_eq!(runtime.preview_scroll_seen.get(), None);
+
+    // 3. RevealDiffTop captures Preview scroll before switching to Diff.
+    drop(runtime.update(RepositoryAction::ApplyMarkdownMode {
+        card,
+        preview: true,
+    }));
+    runtime.preview_scroll_seen.set(Some(525.0));
+    drop(runtime.update(RepositoryAction::RevealDiffTop { card }));
+    assert_eq!(runtime.source_surface, SourceSurface::Diff);
+    assert_eq!(runtime.viewports.preview, 525.0);
+    assert_eq!(runtime.preview_scroll_seen.get(), None);
+
+    // 4. SelectCommittedBasis captures Preview scroll before switching to Diff.
+    drop(runtime.update(RepositoryAction::ApplyMarkdownMode {
+        card,
+        preview: true,
+    }));
+    runtime.preview_scroll_seen.set(Some(640.0));
+    drop(runtime.update(RepositoryAction::SelectCommittedBasis {
+        card,
+        choice: CommittedChoice::LastCommit,
+    }));
+    assert_eq!(runtime.source_surface, SourceSurface::Diff);
+    assert_eq!(runtime.viewports.preview, 640.0);
+    assert_eq!(runtime.preview_scroll_seen.get(), None);
 }

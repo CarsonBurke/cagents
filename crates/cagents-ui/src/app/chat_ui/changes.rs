@@ -2,7 +2,7 @@
 use super::*;
 mod scroll_restore;
 use crate::chat::{FileChangeKey, FileChangeSource, FilePatchCursor};
-use std::{path::PathBuf, rc::Rc};
+use std::{cell::Cell, path::PathBuf, rc::Rc};
 
 // Tasks can outlive a Runtime replacement on the same card. A request ID
 // must therefore belong to this process, rather than restart with each State.
@@ -59,8 +59,7 @@ impl From<String> for LoadError {
 #[derive(Default)]
 pub(super) struct State {
     pub(super) open: bool,
-    pub(super) list_scroll: f32,
-    pub(super) list_epoch: u64,
+    pub(super) list_scroll: Cell<f32>,
     file_open_request: Option<u64>,
     selected: Option<FileChangeKey>,
     /// The edit of the selected file to show first, until the page that
@@ -129,13 +128,11 @@ struct EditedFrom {
 impl State {
     pub(super) fn show(&mut self) {
         self.open = true;
-        self.list_epoch = NEXT_REVIEW_REQUEST.fetch_add(1, Ordering::Relaxed);
     }
 
     pub(super) fn close(&mut self) {
         self.open = false;
-        self.list_epoch = NEXT_REVIEW_REQUEST.fetch_add(1, Ordering::Relaxed);
-        self.list_scroll = 0.0;
+        self.list_scroll.set(0.0);
         self.file_open_request = None;
         self.selected = None;
         self.seek = None;
@@ -154,29 +151,7 @@ impl State {
         self.edits_error = None;
     }
 
-    pub(super) fn record_scroll(
-        &mut self,
-        page: u64,
-        first_page: u64,
-        epoch: u64,
-        narrow: bool,
-        offset: f32,
-    ) {
-        let current = self
-            .list
-            .as_ref()
-            .map_or(first_page, |list| list.request_id);
-        if self.open
-            && page == current
-            && epoch == self.list_epoch
-            && (!narrow || self.selected.is_none())
-        {
-            self.list_scroll = offset;
-        }
-    }
-
     pub(super) fn back(&mut self) {
-        self.list_epoch = NEXT_REVIEW_REQUEST.fetch_add(1, Ordering::Relaxed);
         if let Some(previous) = self.patch_request.take() {
             self.waiting.remove(&previous);
         }
@@ -192,7 +167,6 @@ impl State {
     }
 
     pub(super) fn select(&mut self, key: FileChangeKey) {
-        self.list_epoch = NEXT_REVIEW_REQUEST.fetch_add(1, Ordering::Relaxed);
         if let Some(previous) = self.patch_request.take() {
             self.waiting.remove(&previous);
         }
@@ -285,7 +259,7 @@ impl State {
                 if self.list_request == Some(id) && summary.request_id == id =>
             {
                 self.list = Some(summary);
-                self.list_scroll = 0.0;
+                self.list_scroll.set(0.0);
                 return true;
             }
             Ok(chat::FileChangeReply::Patches(page))
@@ -778,7 +752,6 @@ impl Runtime {
                     .into(),
             );
         }
-        let list_epoch = self.changes.list_epoch;
         // Both lists stop at the card's inset; what passes that edge fades
         // into the card rather than being cut there.
         let list = crate::interaction::overflow_fade_y(
@@ -788,22 +761,13 @@ impl Runtime {
                     .padding(design::with_vertical_rail(iced::Padding::ZERO)),
             )
             .id(card_control_id(target.card, "chat-changes-files"))
-            .on_scroll(move |viewport| {
-                action(Action::ChangeListScrolled(
-                    target,
-                    summary.request_id,
-                    list_epoch,
-                    narrow,
-                    viewport.absolute_offset().y,
-                ))
-            })
             .height(Length::Fill),
             design::component_base,
         );
         let list = scroll_restore::on_mount(
             list,
             card_control_id(target.card, "chat-changes-files"),
-            self.changes.list_scroll,
+            &self.changes.list_scroll,
         );
         let body: Element<'_, Message> = if narrow {
             if self.changes.selected.is_some() {
@@ -1941,14 +1905,15 @@ mod tests {
         let mut state = State::default();
         let old = state.request(Read::Files(None));
         let current = state.request(Read::Files(None));
-        state.list_scroll = 800.0;
+        state.list_scroll.set(800.0);
         let old_reply = chat::FileChangesSummary {
             request_id: old,
             ..Default::default()
         };
         assert!(!state.receive(old, Ok(chat::FileChangeReply::Files(old_reply))));
         assert_eq!(
-            state.list_scroll, 800.0,
+            state.list_scroll.get(),
+            800.0,
             "a late page cannot scroll the current list"
         );
         let current_reply = chat::FileChangesSummary {
@@ -1957,10 +1922,11 @@ mod tests {
         };
         assert!(state.receive(current, Ok(chat::FileChangeReply::Files(current_reply))));
         assert_eq!(
-            state.list_scroll, 0.0,
+            state.list_scroll.get(),
+            0.0,
             "the accepted next page starts at its first file"
         );
-        state.list_scroll = 80.0;
+        state.list_scroll.set(80.0);
         state.select(key("file.rs"));
         let id = state.request(Read::Edits);
         assert!(state.receive(id, Ok(page(id, key("file.rs"), "+new\n", 0))));
@@ -1968,6 +1934,6 @@ mod tests {
         assert!(state.selected.is_none());
         assert!(state.patch.is_none());
         assert!(state.list.is_some());
-        assert_eq!(state.list_scroll, 80.0);
+        assert_eq!(state.list_scroll.get(), 80.0);
     }
 }

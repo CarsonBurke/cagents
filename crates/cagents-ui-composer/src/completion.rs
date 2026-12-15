@@ -12,6 +12,7 @@ use cagents_ui_kit::editor_history::{TextChange, native};
 use cagents_ui_kit::interaction::selection_offset;
 use cosmic::widget::text_editor::{self, Cursor, Position};
 use std::borrow::Cow;
+use std::cell::Cell;
 
 /// The word being completed: a sigil opening a word, up to the caret.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -410,11 +411,32 @@ pub struct State {
     /// which makes Enter a choice even before anything follows the sigil.
     pub browsed: bool,
     /// How far the list is scrolled, so moving the highlight can keep its row
-    /// in view.
-    pub offset: f32,
+    /// in view. Updated directly by the scroll tracker without emitting
+    /// messages on every scroll step.
+    offset: Cell<f32>,
 }
 
 impl State {
+    /// How far the completion list is currently scrolled.
+    pub fn offset(&self) -> f32 {
+        self.offset.get()
+    }
+
+    /// Sets the tracked scroll offset directly.
+    pub fn set_offset(&self, offset: f32) {
+        self.offset.set(offset);
+    }
+
+    /// Replaces the tracked scroll offset and returns the previous value.
+    pub fn replace_offset(&self, offset: f32) -> f32 {
+        self.offset.replace(offset)
+    }
+
+    /// Shared cell written by [`cagents_ui_kit::interaction::track_scroll_y`].
+    pub fn offset_cell(&self) -> &Cell<f32> {
+        &self.offset
+    }
+
     /// Starts the list again from its first row, after a keystroke that may
     /// have changed the word at the caret. An edit also brings back a list
     /// Escape sent away. Returns whether the list has to scroll back up.
@@ -424,7 +446,7 @@ impl State {
         if edited {
             self.dismissed = None;
         }
-        std::mem::take(&mut self.offset) > 0.0
+        self.offset.replace(0.0) > 0.0
     }
 
     /// Whether Enter chooses `highlighted` for `token`, rather than doing
@@ -470,11 +492,12 @@ impl State {
         };
         let top = inset + self.highlighted as f32 * row;
         let content = count as f32 * row + 2.0 * inset;
-        let offset = selection_offset(top, row, viewport, content, self.offset);
-        if offset == self.offset {
+        let current_offset = self.offset.get();
+        let offset = selection_offset(top, row, viewport, content, current_offset);
+        if offset == current_offset {
             return None;
         }
-        self.offset = offset;
+        self.offset.set(offset);
         Some(offset)
     }
 }
@@ -1037,5 +1060,23 @@ mod tests {
             candidate.insertion,
             "[$review](/workspace/skills/review/SKILL.md)"
         );
+    }
+
+    #[test]
+    fn tracked_offset_cell_drives_step_from_wheeled_position() {
+        let mut state = State::default();
+        // Simulate wheel scroll writing directly into the shared cell with 0 messages.
+        state.offset_cell().set(140.0);
+        assert_eq!(state.offset(), 140.0);
+        // Stepping down from row 0 to row 1 must scroll back up from the wheeled
+        // offset 140.0 to bring row 1 into view, rather than assuming offset 0.0.
+        let revealed = state.step(true, 20, 28.0, 84.0, 4.0);
+        assert!(
+            revealed.is_some_and(|offset| offset < 140.0),
+            "expected step to reveal row 1 from wheeled offset 140.0, got {revealed:?}"
+        );
+        assert_eq!(state.offset(), revealed.unwrap());
+        assert!(state.restart(true));
+        assert_eq!(state.offset(), 0.0);
     }
 }

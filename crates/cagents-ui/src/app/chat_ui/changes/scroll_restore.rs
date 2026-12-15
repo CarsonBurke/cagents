@@ -7,14 +7,15 @@ use iced::advanced::{
     Clipboard, Layout, Shell, Widget,
     clipboard::DndDestinationRectangles,
     layout, mouse, overlay, renderer,
-    widget::{Id, Operation, Tree, tree},
+    widget::{Id, Operation, Tree, operation, tree},
 };
 use iced::{Event, Rectangle, Size, Vector};
+use std::cell::Cell;
 
 pub(super) fn on_mount<'a>(
     content: Element<'a, Message>,
     id: Id,
-    offset: f32,
+    offset: &'a Cell<f32>,
 ) -> Element<'a, Message> {
     Element::new(Restore {
         content,
@@ -26,16 +27,48 @@ pub(super) fn on_mount<'a>(
 struct Restore<'a> {
     content: Element<'a, Message>,
     id: Id,
-    offset: f32,
+    offset: &'a Cell<f32>,
 }
-struct Pending(bool);
+
+struct RestoreState {
+    pending: bool,
+    last_offset: Option<f32>,
+}
+
+struct ScrollOffset<'a> {
+    id: &'a Id,
+    y: Option<f32>,
+}
+
+impl Operation for ScrollOffset<'_> {
+    fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+        if self.y.is_none() {
+            visit(self);
+        }
+    }
+    fn scrollable(
+        &mut self,
+        id: Option<&Id>,
+        _bounds: Rectangle,
+        _content: Rectangle,
+        translation: Vector,
+        _state: &mut dyn operation::Scrollable,
+    ) {
+        if id == Some(self.id) {
+            self.y.get_or_insert(translation.y);
+        }
+    }
+}
 
 impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Restore<'_> {
     fn tag(&self) -> tree::Tag {
-        tree::Tag::of::<Pending>()
+        tree::Tag::of::<RestoreState>()
     }
     fn state(&self) -> tree::State {
-        tree::State::new(Pending(true))
+        tree::State::new(RestoreState {
+            pending: true,
+            last_offset: None,
+        })
     }
     fn children(&self) -> Vec<Tree> {
         vec![Tree::new(&self.content)]
@@ -56,12 +89,13 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Restore<'_> {
             .content
             .as_widget_mut()
             .layout(&mut tree.children[0], renderer, limits);
-        if tree.state.downcast_ref::<Pending>().0 {
+        let state = tree.state.downcast_mut::<RestoreState>();
+        if state.pending {
             let mut operation = iced::advanced::widget::operation::scrollable::scroll_to::<()>(
                 self.id.clone(),
                 iced::widget::scrollable::AbsoluteOffset {
                     x: None,
-                    y: Some(self.offset),
+                    y: Some(self.offset.get()),
                 },
             );
             self.content.as_widget_mut().operate(
@@ -70,7 +104,18 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Restore<'_> {
                 renderer,
                 &mut operation,
             );
-            tree.state.downcast_mut::<Pending>().0 = false;
+            let mut found = ScrollOffset {
+                id: &self.id,
+                y: None,
+            };
+            self.content.as_widget_mut().operate(
+                &mut tree.children[0],
+                Layout::new(&node),
+                renderer,
+                &mut found,
+            );
+            state.last_offset = found.y;
+            state.pending = false;
         }
         node
     }
@@ -106,6 +151,24 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Restore<'_> {
             shell,
             viewport,
         );
+        let state = tree.state.downcast_mut::<RestoreState>();
+        if state.pending {
+            return;
+        }
+        let mut found = ScrollOffset {
+            id: &self.id,
+            y: None,
+        };
+        self.content
+            .as_widget_mut()
+            .operate(&mut tree.children[0], layout, renderer, &mut found);
+        let Some(offset) = found.y else {
+            return;
+        };
+        let last = state.last_offset.replace(offset);
+        if last.is_none_or(|last| last != offset) {
+            self.offset.set(offset);
+        }
     }
     fn draw(
         &self,

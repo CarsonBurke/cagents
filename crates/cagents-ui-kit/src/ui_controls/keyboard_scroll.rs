@@ -34,14 +34,28 @@ pub fn keyboard_scroll<'a, Message: 'a>(
     Element::new(KeyboardScroll {
         content: scrollable.into(),
         id,
-        on_scroll: Box::new(on_scroll),
+        on_scroll: Some(Box::new(on_scroll)),
+    })
+}
+
+/// Like [`keyboard_scroll`], without publishing a message on each scroll
+/// step. Pair with [`crate::interaction::track_scroll_y`] when the caller
+/// still needs the live offset without rebuilding the view on every step.
+pub fn keyboard_scroll_unreported<'a, Message: 'a>(
+    scrollable: impl Into<Element<'a, Message>>,
+    id: Id,
+) -> Element<'a, Message> {
+    Element::new(KeyboardScroll {
+        content: scrollable.into(),
+        id,
+        on_scroll: None,
     })
 }
 
 struct KeyboardScroll<'a, Message> {
     content: Element<'a, Message>,
     id: Id,
-    on_scroll: Box<dyn Fn(f32) -> Message + 'a>,
+    on_scroll: Option<Box<dyn Fn(f32) -> Message + 'a>>,
 }
 
 #[derive(Default)]
@@ -267,7 +281,9 @@ impl<Message> Widget<Message, Theme, Renderer> for KeyboardScroll<'_, Message> {
             .as_widget_mut()
             .operate(&mut tree.children[0], layout, renderer, &mut scroll);
         if let Some(offset) = scroll.moved {
-            shell.publish((self.on_scroll)(offset));
+            if let Some(on_scroll) = &self.on_scroll {
+                shell.publish(on_scroll(offset));
+            }
             shell.capture_event();
             shell.request_redraw();
         }
@@ -465,5 +481,72 @@ mod tests {
 
         send(&mut tree, click, Point::new(50.0, 150.0));
         assert!(send(&mut tree, press(Named::PageDown), inside).is_empty());
+    }
+
+    #[test]
+    fn unreported_keyboard_scroll_updates_tracked_offset_without_messages() {
+        use cosmic::iced::advanced::{Layout, Shell, clipboard, layout, widget::Tree};
+        use cosmic::iced::{Point, Rectangle, Size, widget};
+        use std::cell::Cell;
+
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let viewport = Rectangle::with_size(Size::new(200.0, 100.0));
+        let seen = Cell::new(None);
+        let mut element: Element<'_, ()> = crate::interaction::track_scroll_y(
+            keyboard_scroll_unreported(
+                widget::scrollable(widget::Space::new().width(200).height(1000)).height(100),
+                Id::new("document"),
+            ),
+            &seen,
+        );
+        let mut tree = Tree::new(element.as_widget());
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, viewport.size()),
+        );
+        let mut send = |event: Event, at: Point| {
+            let mut messages = Vec::new();
+            element.as_widget_mut().update(
+                &mut tree,
+                &event,
+                Layout::new(&node),
+                mouse::Cursor::Available(at),
+                &renderer,
+                &mut clipboard::Null,
+                &mut Shell::new(&mut messages),
+                &viewport,
+            );
+            assert!(messages.is_empty(), "expected zero scroll messages");
+        };
+        let press = |key| {
+            Event::Keyboard(keyboard::Event::KeyPressed {
+                key: Key::Named(key),
+                modified_key: Key::Named(key),
+                physical_key: keyboard::key::Physical::Unidentified(
+                    keyboard::key::NativeCode::Unidentified,
+                ),
+                location: keyboard::Location::Standard,
+                modifiers: Modifiers::empty(),
+                text: None,
+                repeat: false,
+            })
+        };
+        let inside = Point::new(50.0, 50.0);
+        send(
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            inside,
+        );
+        assert_eq!(seen.get(), Some(0.0));
+        send(press(Named::PageDown), inside);
+        assert_eq!(seen.get(), Some(100.0 - LINE_STEP));
+        send(press(Named::ArrowDown), inside);
+        assert_eq!(seen.get(), Some(100.0));
+        send(press(Named::End), inside);
+        assert_eq!(seen.get(), Some(900.0));
+        send(press(Named::PageUp), inside);
+        assert_eq!(seen.get(), Some(900.0 - 100.0 + LINE_STEP));
+        send(press(Named::Home), inside);
+        assert_eq!(seen.get(), Some(0.0));
     }
 }

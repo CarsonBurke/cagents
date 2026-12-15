@@ -4179,7 +4179,6 @@ fn editor_input_projects_only_when_it_changes_what_the_projection_reads() {
             horizontal: 0.0,
             user_initiated: true,
         }),
-        Message::Repository(RepositoryAction::PreviewViewport { card, offset: 40.0 }),
         Message::Repository(RepositoryAction::DiskComparisonViewport {
             card,
             offset: 40.0,

@@ -1380,6 +1380,7 @@ impl State {
                 if !self.collapsed_directories.remove(&path) {
                     self.collapsed_directories.insert(path);
                 }
+                self.clamp_file_viewport();
                 ActionTask::none()
             }
             Action::NextFile => {
@@ -1407,10 +1408,12 @@ impl State {
             Action::SetFileListMode(mode) => {
                 self.file_list_mode = mode;
                 self.rebuild_rows();
+                self.clamp_file_viewport();
                 ActionTask::none()
             }
             Action::ToggleHideViewed => {
                 self.hide_viewed = !self.hide_viewed;
+                self.clamp_file_viewport();
                 ActionTask::none()
             }
             Action::ToggleViewed(path) => {
@@ -2029,6 +2032,7 @@ impl State {
                 cursor: loaded.next_file_cursor.clone(),
                 offset: self.pages.offset,
                 height: self.pages.height,
+                scroll_seen: std::cell::Cell::new(self.pages.scroll_seen.get()),
                 // A new head invalidates all later marks. Hydrate them in the
                 // background rather than requiring the reader to scroll first.
                 hydrate_all: self.context.is_some(),
@@ -2724,6 +2728,21 @@ impl State {
         .into()
     }
 
+    fn clamp_file_viewport(&mut self) {
+        let tallies = directory_tallies(&self.rows, &self.files);
+        let displayed = self.displayed_file_rows(&tallies);
+        let max_scroll =
+            (displayed.len() as f32 * design::DENSE_ROW_HEIGHT - self.pages.height).max(0.0);
+        if self.pages.offset > max_scroll {
+            self.pages.offset = max_scroll;
+        }
+        if let Some(seen) = self.pages.scroll_seen.get()
+            && seen > max_scroll
+        {
+            self.pages.scroll_seen.set(Some(max_scroll));
+        }
+    }
+
     fn displayed_file_rows(&self, tallies: &[(usize, usize, usize)]) -> Vec<usize> {
         visible_review_rows(&self.rows, &self.collapsed_directories)
             .filter(|(index, row)| {
@@ -2806,25 +2825,25 @@ impl State {
                 });
             }
         }
-        widget::scrollable(
-            widget::container(crate::sticky_tree::rows(rows, design::DENSE_ROW_HEIGHT))
-                .padding(design::with_vertical_rail(Padding::from([
-                    space::XS,
-                    space::S,
-                ])))
-                .width(Length::Fill),
+        let count = displayed.len();
+        crate::interaction::report_scroll_when(
+            widget::scrollable(
+                widget::container(crate::sticky_tree::rows(rows, design::DENSE_ROW_HEIGHT))
+                    .padding(design::with_vertical_rail(Padding::from([
+                        space::XS,
+                        space::S,
+                    ])))
+                    .width(Length::Fill),
+            )
+            .id(self.file_scroll_id.clone())
+            .class(cosmic::style::iced::Scrollable::Minimal)
+            .width(Length::Fill)
+            .height(Length::Fill),
+            (self.pages.offset, self.pages.height),
+            &self.pages.scroll_seen,
+            move |now, known| file_pages::rebuilds(now, known, count),
+            |offset, height| Action::FilePage(file_pages::PageAction::Viewport { offset, height }),
         )
-        .id(self.file_scroll_id.clone())
-        .on_scroll(|viewport| {
-            Action::FilePage(file_pages::PageAction::Viewport {
-                offset: viewport.absolute_offset().y,
-                height: viewport.bounds().height,
-            })
-        })
-        .class(cosmic::style::iced::Scrollable::Minimal)
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .into()
     }
 
     fn file_row<'a>(
