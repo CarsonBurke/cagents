@@ -10388,8 +10388,8 @@ fn account_picker_keyboard_reaches_manage_accounts_and_activates_it() {
 /// The account picker, a popup, waits beneath the open palette instead of
 /// drawing over it: a click where its search was reaches no search, which
 /// would take the keyboard from the palette and report a focus that resets
-/// the highlight (#7397), and closes the picker as any click away from it
-/// does.
+/// the highlight (#7397). The click only closes the palette, so the picker
+/// is back as it was, and the next click there reaches its search.
 #[test]
 fn the_account_picker_waits_beneath_the_palette() {
     use crate::workspace_widget::GlobalShortcut;
@@ -10421,11 +10421,9 @@ fn the_account_picker_waits_beneath_the_palette() {
     drop(app.update_palette(crate::app::palette_ui::Action::Open));
     let published = crate::app::tests::click_at(&mut app, at);
     assert!(!reports(&published), "{published:?}");
-    assert!(app.palette.is_open());
-    assert!(!chat_runtime(&app, card).account_picker);
+    assert!(!app.palette.is_open());
+    assert!(chat_runtime(&app, card).account_picker, "the picker waited");
 
-    drop(app.update_palette(crate::app::palette_ui::Action::Close));
-    open(&mut app);
     let published = crate::app::tests::click_at(&mut app, at);
     assert!(
         reports(&published),

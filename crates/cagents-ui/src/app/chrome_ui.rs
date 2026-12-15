@@ -2399,8 +2399,8 @@ mod tests {
                 assert!(app.workspace_inputs_blocked());
                 assert_eq!(frames.focused, Some(widget::Id::new("palette.query")));
                 // The real palette floats below the exposed find field;
-                // clicking that field leaves the keyboard in the palette,
-                // which holds back every key the field would read.
+                // a click on that field only closes the palette, and the
+                // field takes no keyboard from it.
                 frames.cursor = frames.find_bounds.expect("native find field").center();
                 for event in [
                     Event::Mouse(mouse::Event::CursorMoved {
@@ -2421,8 +2421,12 @@ mod tests {
                         drop(app.update(message));
                     }
                 }
-                assert!(app.palette.is_open());
-                assert_eq!(frames.focused, Some(widget::Id::new("palette.query")));
+                assert!(!app.palette.is_open(), "the click closes the palette");
+                assert_ne!(
+                    frames.focused,
+                    Some(widget::Id::from(format!("terminal-find-{card}"))),
+                    "the find field beneath took no focus"
+                );
                 assert!(
                     !app.terminal_find[&card].focused,
                     "the blocked find field keeps no focus"
@@ -2560,17 +2564,16 @@ mod tests {
                 assert_eq!(frames.clipboard.0, ["needle"], "Copy runs exactly once");
                 assert!(app.terminal_find[&card].focused);
             } else if palette {
-                assert_eq!(statuses, [Status::Captured]);
                 assert!(
                     !messages
                         .iter()
                         .any(|message| matches!(message, Message::TerminalFind(_))),
                     "the find field the press reached has no Enter to answer: {messages:?}"
                 );
-                // The palette's field kept the keyboard, so Enter is the
-                // palette's: it runs the command it highlights.
-                assert!(!app.palette.is_open(), "Enter is the palette's");
-                assert_eq!(
+                // The click only closed the palette: it ran nothing, and
+                // Enter after it runs nothing of the palette's either.
+                assert!(!app.palette.is_open());
+                assert_ne!(
                     app.settings.palette_recents.first().map(String::as_str),
                     Some("command:move_pane_left")
                 );

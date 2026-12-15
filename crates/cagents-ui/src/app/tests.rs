@@ -2164,10 +2164,11 @@ pub(super) fn click_at(app: &mut Cagents, at: iced::Point) -> Vec<Message> {
 }
 
 /// Clicks the start of `field`, first beneath the open palette and then
-/// with it closed. Beneath the palette the field takes no focus, so nothing
-/// `reports` its focus, and `held` checks what the app made of the click;
-/// with the palette closed the same click reaches the field and does
-/// report it, which shows the first click landed on it (#7397).
+/// with it closed. Beneath the palette the click only closes it: the field
+/// takes no focus, so nothing `reports` its focus, and `held` checks what
+/// the app made of the click; with the palette closed the same click
+/// reaches the field and does report it, which shows the first click
+/// landed on it (#7397, #7895).
 fn click_field_beneath_the_palette(
     app: &mut Cagents,
     field: &widget::Id,
@@ -2182,7 +2183,14 @@ fn click_field_beneath_the_palette(
         !published.iter().any(&reports),
         "{field} beneath the palette reported a focus it doesn't keep: {published:?}"
     );
-    assert!(app.palette.is_open(), "the click leaves the palette open");
+    assert!(
+        matches!(
+            published.as_slice(),
+            [Message::Palette(palette_ui::Action::Dismiss)]
+        ),
+        "the click beneath only closes the palette: {published:?}"
+    );
+    assert!(!app.palette.is_open(), "the click closes the palette");
     held(app);
     drop(app.update_palette(palette_ui::Action::Close));
     let published = click_at(app, at);
