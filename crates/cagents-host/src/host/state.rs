@@ -5900,9 +5900,10 @@ fn deliberate_close_evidence(
 ///
 /// Take one just before the close or stop, and end it once that returns,
 /// without the host lock held. The record then stands only if the
-/// conversation no longer runs: one the attempt left running is withdrawn,
-/// so anything that later loses it is a loss, while one that stopped
-/// although the attempt reported an error stays accounted for.
+/// conversation is no longer listed. One the attempt left running is
+/// withdrawn, so anything that later loses it is a loss. So is one whose stop
+/// was still unconfirmed when the attempt returned: should it stop after
+/// all, the update reports it missing rather than risk hiding a loss.
 pub(super) struct DeliberateClose<'a> {
     host: &'a SharedHost,
     id: TerminalId,
@@ -5946,15 +5947,15 @@ impl Drop for DeliberateClose<'_> {
         if !self.recorded {
             return;
         }
-        // The chat as its record stands, as inventory lists it once the
-        // close or stop releases its fence, which lists it meanwhile.
-        let running = self
-            .host
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .chats
-            .get(&self.id)
-            .is_some_and(|record| record.handle.owns_work() || record.returning_terminal);
+        // Listed as inventory will list it once the stop releases the fence
+        // that lists it meanwhile.
+        let running = {
+            let state = self.host.lock().unwrap_or_else(|p| p.into_inner());
+            state
+                .chats
+                .get(&self.id)
+                .is_some_and(|record| super::chat::lists_chat_record(&state, record))
+        };
         if !running {
             return;
         }
