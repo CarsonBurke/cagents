@@ -813,6 +813,12 @@ mod tests {
         // The window redraws, as a terminal's output beside it asks.
         let _ = frame(&state, &mut kept, &redraw);
         assert_eq!(state.current(), 10.0, "the kept copy put back its own");
+        // A list mounted afresh, as the window's copy is once the surface
+        // closes, says where it is, though it hasn't moved.
+        state.scroll_to(200.0);
+        let mut fresh = Tree::new(list(&state, view, count).as_widget());
+        let _ = frame(&state, &mut fresh, &redraw);
+        assert_eq!(state.current(), 0.0, "a fresh list kept an older place");
     }
 }
 
@@ -852,9 +858,14 @@ impl Operation for FirstScrollable {
 
 /// Where the scrollable was last seen scrolled, and how tall its view: as
 /// with a scrollable's own `on_scroll`, a list says where it is as it is
-/// first drawn, and after that only as that changes. Beside it, where it
-/// was at the last event, whether drawn or not.
-struct Seen(Option<(f32, f32)>, Option<f32>);
+/// first drawn, and after that only as that changes.
+struct Seen {
+    /// Where it was and how tall its view as it last said so, or as first
+    /// drawn.
+    reported: Option<(f32, f32)>,
+    /// Where it was at its last event, whether drawn or not.
+    last_offset: Option<f32>,
+}
 
 impl<Message> iced::advanced::Widget<Message, cosmic::Theme, cosmic::Renderer>
     for ScrollReport<'_, Message>
@@ -863,7 +874,10 @@ impl<Message> iced::advanced::Widget<Message, cosmic::Theme, cosmic::Renderer>
         iced::advanced::widget::tree::Tag::of::<Seen>()
     }
     fn state(&self) -> iced::advanced::widget::tree::State {
-        iced::advanced::widget::tree::State::new(Seen(None, None))
+        iced::advanced::widget::tree::State::new(Seen {
+            reported: None,
+            last_offset: None,
+        })
     }
     fn children(&self) -> Vec<iced::advanced::widget::Tree> {
         vec![iced::advanced::widget::Tree::new(&self.content)]
@@ -929,19 +943,20 @@ impl<Message> iced::advanced::Widget<Message, cosmic::Theme, cosmic::Renderer>
         let Some(now) = found.0 else {
             return;
         };
-        // Wherever it moves to, the application knows without a message.
-        // Only a move says so: a copy of the list kept undrawn while
-        // another is shown, such as the window's copy of a dialog drawn on
-        // a surface of its own, still sees the window's events, and would
-        // otherwise put back where it stayed.
-        let last = tree.state.downcast_mut::<Seen>().1.replace(now.0);
-        if last.is_some_and(|last| last != now.0) || self.seen.get().is_none() {
+        // Wherever it is mounted or moves to, the application knows without
+        // a message. Only that says so: a copy of the list kept undrawn
+        // while another is shown, such as the window's copy of a dialog
+        // drawn on a surface of its own, still sees the window's events, and
+        // would otherwise put back where it stayed. The kept copy is always
+        // the older: the one shown afresh is mounted after it.
+        let last = tree.state.downcast_mut::<Seen>().last_offset.replace(now.0);
+        if last.is_none_or(|last| last != now.0) {
             self.seen.set(Some(now.0));
         }
         // Shown, it says where it is once, as it is first drawn, should
         // that differ from what its rows were built for, such as a view
         // height not known before; then only a change says anything.
-        let seen = &mut tree.state.downcast_mut::<Seen>().0;
+        let seen = &mut tree.state.downcast_mut::<Seen>().reported;
         match *seen {
             None if !matches!(
                 event,
