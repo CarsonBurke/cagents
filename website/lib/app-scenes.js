@@ -18,11 +18,11 @@ const prompt = (directory, branch, dirty = false) =>
 // `context` is the share of the context window left; `plan` the steps a
 // chat pins above its transcript; `outcomes` what follows each answer to the
 // request it ends on.
-const chat = (provider, tab, { model, mode, account, branch, state, working = false, context = 0.9, plan, outcomes }, body) =>
-  ({ kind: "chat", provider, tab, model, mode, account, branch, state, working, context, plan, outcomes, body: body.join("\n") });
+const chat = (provider, tab, { model, mode, account, state, working = false, context = 0.9, plan, outcomes }, body) =>
+  ({ kind: "chat", provider, tab, model, mode, account, state, working, context, plan, outcomes, body: body.join("\n") });
 const terminal = (tab, body, state) => ({ kind: "terminal", tab, body, state });
 
-const quiet = (tab) => chat("claude", tab, { model: "Sonnet 5.5", mode: "Ask before edits", account: "personal", branch: "main" }, [user(tab)]);
+const quiet = (tab) => chat("claude", tab, { model: "Sonnet 5.5", mode: "Ask before edits", account: "personal" }, [user(tab)]);
 
 export const SHOWCASE = {
   selected: "refresh",
@@ -37,7 +37,7 @@ export const SHOWCASE = {
       title: "Fix the token refresh race",
       state: { working: true },
       panes: [
-        chat("claude", "Fix the token refresh race", { model: "Opus 5.5", mode: "Ask before edits", account: "work", branch: "fix/token-refresh", state: { working: true }, working: true, context: 0.71, plan: [["done", "Reproduce with 50 concurrent requests"], ["done", "Hold the token behind the refresh lock"], ["now", "Run the focused auth tests"]] }, [
+        chat("claude", "Fix the token refresh race", { model: "Opus 5.5", mode: "Ask before edits", account: "work", state: { working: true }, working: true, context: 0.71, plan: [["done", "Reproduce with 50 concurrent requests"], ["done", "Hold the token behind the refresh lock"], ["now", "Run the focused auth tests"]] }, [
           user("Fix the token refresh race in the auth middleware, then run the focused tests."),
           tool("utilities", "Edited 2 files, ran 3 commands, read 4 files"),
           p("Found it. Two requests that arrive while a token is expiring both see the old token, and the second refresh revokes the one the first just stored. The fix keeps the token behind the refresh lock:"),
@@ -70,15 +70,15 @@ ${prompt("acme-api", "fix/token-refresh", true)} git diff --stat
  2 files changed, <span class="tg">63 insertions(+)</span>, <span class="tr">4 deletions(-)</span>
 
 ${prompt("acme-api", "fix/token-refresh", true)} <span class="a-cursor"></span>`),
-        chat("codex", "Add a regression test", { model: "GPT-6.1 Sol", mode: "Workspace write", account: "chatgpt", branch: "fix/token-refresh", state: { unread: 1 } }, []),
+        chat("codex", "Add a regression test", { model: "GPT-6.1 Sol", mode: "Workspace write", account: "chatgpt", state: { unread: 1 } }, []),
       ],
     },
-    regression: { title: "Add a regression test for the race", state: { unread: 1 }, panes: [chat("codex", "Add a regression test", { model: "GPT-6.1 Sol", mode: "Workspace write", account: "chatgpt", branch: "fix/token-refresh" }, [])] },
-    invoices: { title: "Migrate invoices to the new ledger", state: { waiting: "permission" }, panes: [chat("antigravity", "Migrate invoices", { account: "google", branch: "main" }, [])] },
+    regression: { title: "Add a regression test for the race", state: { unread: 1 }, panes: [chat("codex", "Add a regression test", { model: "GPT-6.1 Sol", mode: "Workspace write", account: "chatgpt" }, [])] },
+    invoices: { title: "Migrate invoices to the new ledger", state: { waiting: "permission" }, panes: [chat("antigravity", "Migrate invoices", { account: "google" }, [])] },
     cursor: { title: "Review the pagination cursor", state: { unread: 1 }, panes: [quiet("Review the pagination cursor")] },
-    paint: { title: "Speed up the dashboard's first paint", state: { working: true }, panes: [chat("muse", "Speed up the first paint", { account: "muse", branch: "main" }, [])] },
+    paint: { title: "Speed up the dashboard's first paint", state: { working: true }, panes: [chat("muse", "Speed up the first paint", { account: "muse" }, [])] },
     audit: { title: "Add an audit export endpoint", icon: "chat", panes: [quiet("Add an audit export endpoint")] },
-    stampede: { title: "Stop the cache stampede", state: { unread: 2 }, panes: [chat("omp", "Stop the cache stampede", { account: "omp", branch: "main" }, [])] },
+    stampede: { title: "Stop the cache stampede", state: { unread: 2 }, panes: [chat("omp", "Stop the cache stampede", { account: "omp" }, [])] },
     split: { title: "Add a held-out eval split", panes: [quiet("Add a held-out eval split")] },
     train: { title: "uv run train.py --resume", icon: "terminal", panes: [terminal("uv run train.py --resume", "")] },
   },
@@ -103,8 +103,6 @@ const chartWork = (mode) => ({
 // The hero: a channel where Claude Code builds a change while Codex reviews
 // it, with its tests in a terminal, and around it other agents working,
 // waiting and finished.
-const WEBHOOKS = { branch: "feat/webhook-retries" };
-
 export const HERO = {
   selected: "webhooks",
   status: ["work", "chatgpt", "google", "muse"],
@@ -118,7 +116,7 @@ export const HERO = {
       title: "Retry failed webhook deliveries",
       state: { working: true },
       panes: [
-        chat("claude", "Retry failed webhook deliveries", { model: "Opus 5.5", mode: "Auto-accept edits", account: "work", ...WEBHOOKS, state: { working: true }, working: true, context: 0.64, plan: [["done", "Queue deliveries instead of sending inline"], ["done", "Back off with jitter, six attempts at most"], ["done", "Send one idempotency key per event"], ["now", "Run the webhook suite"]] }, [
+        chat("claude", "Retry failed webhook deliveries", { model: "Opus 5.5", mode: "Auto-accept edits", account: "work", state: { working: true }, working: true, context: 0.64, plan: [["done", "Queue deliveries instead of sending inline"], ["done", "Back off with jitter, six attempts at most"], ["done", "Send one idempotency key per event"], ["now", "Run the webhook suite"]] }, [
           user("Retry failed webhook deliveries with backoff, without sending any event twice."),
           tool("utilities", "Edited 3 files, ran 2 commands, read 5 files", { time: "3m 08s" }),
           p("Deliveries now go through a queue that retries a 5xx or timeout up to six times, doubling the wait each time with jitter. Each attempt sends the same <code>Idempotency-Key</code>, so a receiver that already took an event ignores the retry:"),
@@ -130,7 +128,7 @@ export const HERO = {
 }`),
           diff("src/webhooks/deliver.rs", 42, 9, [["-", "    client.post(&endpoint.url).json(&event).send().await?;"], ["+", "    queue.enqueue(Delivery::new(endpoint, event)).await?;"]]),
         ]),
-        chat("codex", "Review the retry backoff", { model: "GPT-6.1 Sol", mode: "Read only", account: "chatgpt", ...WEBHOOKS, state: { unread: 1 }, context: 0.83 }, [
+        chat("codex", "Review the retry backoff", { model: "GPT-6.1 Sol", mode: "Read only", account: "chatgpt", state: { unread: 1 }, context: 0.83 }, [
           user("Review the retry change on this branch before it merges."),
           tool("search", "Read 4 files, searched for Idempotency-Key", { time: "12s" }),
           p("The backoff and the idempotency key look right. Two things before this merges:"),
@@ -166,7 +164,7 @@ ${prompt("acme-api", "feat/webhook-retries", true)} <span class="a-cursor"></spa
       title: "Paginate /v2/orders",
       state: { unread: 1 },
       panes: [
-        chat("antigravity", "Paginate /v2/orders", { model: "Claude Sonnet 5.5", mode: "Auto-accept edits", account: "google", branch: "feat/orders-cursor", context: 0.58 }, [
+        chat("antigravity", "Paginate /v2/orders", { model: "Claude Sonnet 5.5", mode: "Auto-accept edits", account: "google", context: 0.58 }, [
           user("Add cursor pagination to /v2/orders. Keep the old offset parameter working for a release."),
           tool("utilities", "Edited 4 files, ran 3 commands", { time: "2m 41s" }),
           p("<code>GET /v2/orders</code> now takes <code>cursor</code> and <code>limit</code> and returns <code>next_cursor</code>. The cursor encodes <code>(created_at, id)</code>, so orders created during paging are neither skipped nor repeated."),
@@ -179,7 +177,7 @@ ${prompt("acme-api", "feat/webhook-retries", true)} <span class="a-cursor"></spa
       title: "Rotate the staging certificates",
       state: { waiting: "permission" },
       panes: [
-        chat("codex", "Rotate the staging certificates", { model: "GPT-6.1 Sol", mode: "Workspace write", account: "chatgpt", branch: "ops/staging-certs", state: { waiting: "permission" }, context: 0.88, outcomes: {
+        chat("codex", "Rotate the staging certificates", { model: "GPT-6.1 Sol", mode: "Workspace write", account: "chatgpt", state: { waiting: "permission" }, context: 0.88, outcomes: {
           "Deny": { body: [
             p("I won't restart it. The new certificates are stored as <code>tls-staging-2027</code>, and the ingress picks them up the next time it restarts, which needs to happen before Friday."),
             finished("Finished just now"),
@@ -198,7 +196,7 @@ ${prompt("acme-api", "feat/webhook-retries", true)} <span class="a-cursor"></spa
       title: "Dark mode for charts",
       state: { waiting: "plan" },
       panes: [
-        chat("claude", "Dark mode for charts", { model: "Sonnet 5.5", mode: "Plan", account: "personal", branch: "feat/chart-themes", state: { waiting: "plan" }, context: 0.77, outcomes: {
+        chat("claude", "Dark mode for charts", { model: "Sonnet 5.5", mode: "Plan", account: "personal", state: { waiting: "plan" }, context: 0.77, outcomes: {
           "Approve and auto-accept edits": chartWork("Auto-accept edits"),
           "Approve and review edits": chartWork("Ask before edits"),
           "Keep planning": { working: true, body: [tool("search", "Reading src/charts/legend.tsx", { running: true })] },
@@ -214,7 +212,7 @@ ${prompt("acme-api", "feat/webhook-retries", true)} <span class="a-cursor"></spa
       title: "Speed up the first paint",
       state: { working: true },
       panes: [
-        chat("muse", "Speed up the first paint", { model: "Default model", mode: "Ask on request", account: "muse", branch: "perf/first-paint", state: { working: true }, working: true, context: 0.52 }, [
+        chat("muse", "Speed up the first paint", { model: "Default model", mode: "Ask on request", account: "muse", state: { working: true }, working: true, context: 0.52 }, [
           user("The dashboard takes 3 seconds to show anything. Find out why."),
           tool("terminal", "Ran a Lighthouse trace", { time: "48s" }),
           p("Most of it is the 1.2 MB charts bundle, which loads before the first render even though the charts are below the fold. I'm moving it behind a dynamic import and measuring again."),
@@ -226,7 +224,7 @@ ${prompt("acme-api", "feat/webhook-retries", true)} <span class="a-cursor"></spa
       title: "Add a held-out eval split",
       state: { unread: 2 },
       panes: [
-        chat("omp", "Add a held-out eval split", { model: "Default model", mode: "Ask before edits", account: "omp", branch: "data/eval-split", context: 0.69 }, [
+        chat("omp", "Add a held-out eval split", { model: "Default model", mode: "Ask before edits", account: "omp", context: 0.69 }, [
           user("Hold out 5% of the data for evaluation, stratified by label."),
           tool("utilities", "Edited 2 files, ran a command", { time: "1m 12s" }),
           p("<code>make_splits</code> now writes <code>eval.parquet</code> with 5% of rows, stratified by label and fixed by <code>seed=17</code>. No example appears in both training and evaluation; a test checks that."),
