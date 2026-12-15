@@ -102,6 +102,14 @@ pub(crate) fn inner_tree_mut(tree: &mut Tree) -> Option<&mut Tree> {
     Some((holder.inner_tree_mut)(holder.inner.as_mut()))
 }
 
+/// The hidden child `Tree` of a `RetainedSubtree` node, for tests outside this
+/// crate that inspect what a window has mounted: its widgets' ids and states
+/// are deliberately absent from `Tree::children`.
+#[cfg(any(test, feature = "test-support"))]
+pub fn mounted_tree_mut(tree: &mut Tree) -> Option<&mut Tree> {
+    inner_tree_mut(tree)
+}
+
 /// The retained subtree's own layout, which the parent's leaf layout node
 /// omits.
 #[cfg(test)]
