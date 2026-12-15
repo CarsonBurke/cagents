@@ -2017,7 +2017,7 @@ fn a_report_without_a_summary_names_its_agent_not_its_id() {
         use std::hash::Hasher;
         let mut hasher = crate::fingerprint::hasher();
         let cached = runtime.cache.get("unsummarized");
-        runtime.hash_turn_item(0, cached, None, None, &mut hasher);
+        runtime.hash_turn_item(0, cached, None, &mut hasher);
         hasher.finish()
     };
     let unlisted = print(&runtime);

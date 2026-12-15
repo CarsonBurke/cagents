@@ -4921,6 +4921,7 @@ pub(super) struct Runtime {
     prose_layout: Arc<logical_prose::Layout>,
     provider_queue: std::cell::RefCell<prompt::ProviderQueue>,
     source_clock: Option<chat::client::SourceClock>,
+    shared_source_clock: disclosure::SharedSourceClock,
     status: std::cell::RefCell<status::Memo>,
     finished_stamp: Option<FinishedStamp>,
     /// When the soonest relative time this conversation shows ("5 min ago",
@@ -6627,6 +6628,7 @@ impl Runtime {
             }),
             provider_queue: std::cell::RefCell::default(),
             source_clock: None,
+            shared_source_clock: disclosure::SharedSourceClock::default(),
             status: Default::default(),
             finished_stamp: None,
             stamps_change_at: None,
@@ -7779,6 +7781,15 @@ impl Runtime {
                         now.saturating_sub(at) <= account::schedule::DISPLAY_STALE_AFTER
                     }))
         })
+    }
+
+    fn set_source_clock(&mut self, source_clock: Option<chat::client::SourceClock>) {
+        self.source_clock = source_clock;
+        self.shared_source_clock.set(source_clock);
+    }
+
+    fn shared_source_clock(&self) -> disclosure::SharedSourceClock {
+        self.shared_source_clock.clone()
     }
 
     fn source_now_ms(&self) -> Option<u64> {
@@ -9071,7 +9082,7 @@ impl Runtime {
             // Evicted, its agents have no transcripts to scan.
             self.agent_work.observe(&snapshot.subagents);
             self.snapshot = snapshot;
-            self.source_clock = source_clock;
+            self.set_source_clock(source_clock);
             self.follow_agents_hold();
             return;
         }
@@ -9539,7 +9550,7 @@ impl Runtime {
                 grouping_dirty |= self.asked_after.insert(last.id.clone());
             }
         }
-        self.source_clock = source_clock;
+        self.set_source_clock(source_clock);
         let turns = (grouping_dirty
             || plan_was_pinned != view::pinned_plan(&snapshot, self.plan_turn).is_some()
             || working_on_newest(&self.snapshot) != working_on_newest(&snapshot)
@@ -15165,18 +15176,6 @@ impl Cagents {
         if visible().any(|runtime| runtime.lists_automation_due()) {
             subscriptions.push(
                 iced::time::every(SCHEDULE_CHECK_INTERVAL).map(|_| Message::ChatUi(Action::Tick)),
-            );
-        }
-        // A turn's time counts while it runs, and an agent's while it works
-        // or waits on its own work after the turn that started it ended.
-        if self.cards.values().any(|card| {
-            matches!(card, CardRuntime::Chat(runtime)
-            if runtime.visible.load(Ordering::Relaxed)
-                && (runtime.snapshot.busy
-                    || runtime.snapshot.subagents.iter().any(chat::Subagent::is_live)))
-        }) {
-            subscriptions.push(
-                iced::time::every(Duration::from_secs(1)).map(|_| Message::ChatUi(Action::Tick)),
             );
         }
         Subscription::batch(subscriptions)

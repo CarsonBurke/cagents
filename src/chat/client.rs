@@ -484,11 +484,19 @@ impl SourceClock {
         self.at(Instant::now())
     }
 
-    fn at(self, now: Instant) -> u64 {
+    pub fn at(self, now: Instant) -> u64 {
         self.sampled_at.saturating_add(
             u64::try_from(now.saturating_duration_since(self.received_at).as_millis())
                 .unwrap_or(u64::MAX),
         )
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn for_test(sampled_at: u64, received_at: Instant) -> Self {
+        Self {
+            sampled_at,
+            received_at,
+        }
     }
 }
 

@@ -164,7 +164,6 @@ struct TranscriptKey {
     closing_footer_hash: Option<u64>,
     live_tail: (bool, Option<u64>),
     strip_global: (bool, bool, bool, usize),
-    clock_sec: Option<u64>,
 }
 
 #[derive(Clone)]
@@ -184,7 +183,6 @@ struct TurnMemoEntry {
     turn_hash: u64,
     rows: Vec<LogicalRowSpec>,
     items: Vec<usize>,
-    has_live_clock: bool,
     has_running_glyph: bool,
     has_coordinating: bool,
     has_delivery_agent: bool,
@@ -221,7 +219,6 @@ pub(in crate::app::chat_ui) struct TranscriptMemo {
     descriptors: Rc<Vec<virtualized::Descriptor>>,
     builds: Rc<Vec<RowBuild>>,
     stamp: virtualized::DescriptorStamp,
-    any_live_clock: bool,
     last_closing_answer: Option<String>,
     last_subagents_fp: u64,
     last_find_matched: Vec<usize>,
@@ -250,7 +247,6 @@ impl Default for TranscriptMemo {
             descriptors: Rc::new(Vec::new()),
             builds: Rc::new(Vec::new()),
             stamp: virtualized::DescriptorStamp::fresh(),
-            any_live_clock: false,
             last_closing_answer: None,
             last_subagents_fp: 0,
             last_find_matched: Vec::new(),
@@ -276,10 +272,6 @@ impl TranscriptMemo {
                 }
             }
         }
-    }
-
-    fn recompute_live_clock(&mut self) {
-        self.any_live_clock = self.turns.iter().any(|turn| turn.has_live_clock);
     }
 
     /// Emits `specs` with rhythm-derived spacer rows into `descriptors`/`builds`,
@@ -360,11 +352,11 @@ struct DraftRow {
 }
 
 impl Runtime {
-    fn subagents_fingerprint(&self, now: Option<u64>) -> u64 {
+    fn subagents_fingerprint(&self) -> u64 {
         let mut hasher = crate::fingerprint::hasher();
         for agent in &self.snapshot.subagents {
             (&agent.id, &agent.kind, &agent.description, &agent.model).hash(&mut hasher);
-            self.hash_agent_state(agent, now, &mut hasher);
+            self.hash_agent_state(agent, &mut hasher);
         }
         Arc::as_ptr(&self.agent_addresses).hash(&mut hasher);
         hasher.finish()
@@ -411,7 +403,6 @@ impl Runtime {
         settings: markdown::Settings,
         dark: bool,
         reset_controls: Option<&crate::app::account_ui::resets::Controls>,
-        now: Option<u64>,
     ) -> TurnMemoEntry {
         let placed = self.placed_turn_notices(turn);
         let has_notices = !placed.is_empty();
@@ -454,7 +445,6 @@ impl Runtime {
             touched_items.push(report_idx);
         }
 
-        let mut has_live_clock = turn.running;
         let has_running_glyph = turn.glyph() == Some(chat::ToolStatus::Running.into());
         let mut has_coordinating = false;
         let mut has_delivery_agent = false;
@@ -473,12 +463,6 @@ impl Runtime {
                 if slot == Some(turn::Slot::Thinking) {
                     has_thinking = true;
                 }
-                if item.content.is_step()
-                    && item.content.status() == Some(chat::ToolStatus::Running)
-                    && item.started_at.is_some()
-                {
-                    has_live_clock = true;
-                }
                 if self.row_copy_feedback(item).is_some() {
                     had_copy_feedback = true;
                 }
@@ -496,21 +480,11 @@ impl Runtime {
                         }
                     }
                 }
-                if let ItemContent::Delivery {
-                    from,
-                    sender,
-                    summary,
-                    ..
-                } = &item.content
+                if let ItemContent::Delivery { from, sender, .. } = &item.content
                     && from.is_empty()
                     && !sender.is_empty()
                 {
                     has_delivery_agent = true;
-                    if delivery_names_agent(from, sender, summary)
-                        && self.subagent(sender).is_some_and(chat::Subagent::is_live)
-                    {
-                        has_live_clock = true;
-                    }
                 }
             };
 
@@ -628,7 +602,7 @@ impl Runtime {
                 push_notices(&mut draft, 0);
             }
             rows += 1;
-            let fingerprint = self.turn_part_fingerprint(turn, part, key, cached, &common, now);
+            let fingerprint = self.turn_part_fingerprint(turn, part, key, cached, &common);
             draft.push(DraftRow {
                 key,
                 revision: fingerprint,
@@ -654,9 +628,6 @@ impl Runtime {
             });
             push_notices(&mut draft, 0);
         }
-        if has_coordinating && self.snapshot.subagents.iter().any(chat::Subagent::is_live) {
-            has_live_clock = true;
-        }
         let specs = draft
             .into_iter()
             .map(|row| LogicalRowSpec {
@@ -674,7 +645,6 @@ impl Runtime {
             turn_hash: turn.structure_fingerprint(),
             rows: specs,
             items: touched_items,
-            has_live_clock,
             has_running_glyph,
             has_coordinating,
             has_delivery_agent,
@@ -975,16 +945,6 @@ impl Runtime {
             self.closing_spins(),
             self.snapshot.items.len(),
         );
-        let now = if memo.any_live_clock || memo.key.is_none() {
-            self.source_now_ms()
-        } else {
-            None
-        };
-        let clock_sec = if memo.any_live_clock {
-            now.map(|millis| millis / 1_000)
-        } else {
-            None
-        };
 
         let snapshot_ptr = Arc::as_ptr(&self.snapshot) as usize;
         let prose_layout_ptr = Arc::as_ptr(&self.prose_layout) as usize;
@@ -1018,7 +978,6 @@ impl Runtime {
             closing_footer_hash,
             live_tail,
             strip_global,
-            clock_sec,
         };
 
         // O(1) steady-state fast path: nothing affecting the main transcript changed.
@@ -1040,7 +999,6 @@ impl Runtime {
         }
 
         let dirty = self.dirty_transcript_items.borrow_mut().take();
-        let now = now.or_else(|| self.source_now_ms());
         let prev_key = memo.key.as_ref();
 
         let snapshot_changed = prev_key.is_none_or(|prev| {
@@ -1087,14 +1045,12 @@ impl Runtime {
 
         let new_subagents_fp = if rebuild_all
             || snapshot_changed
-            || prev_key.is_none_or(|prev| {
-                prev.agent_addresses_ptr != key.agent_addresses_ptr
-                    || prev.clock_sec != key.clock_sec
-            }) {
+            || prev_key.is_none_or(|prev| prev.agent_addresses_ptr != key.agent_addresses_ptr)
+        {
             if self.snapshot.subagents.is_empty() {
                 hash_value(&(Arc::as_ptr(&self.agent_addresses) as usize))
             } else {
-                self.subagents_fingerprint(now)
+                self.subagents_fingerprint()
             }
         } else {
             memo.last_subagents_fp
@@ -1111,7 +1067,6 @@ impl Runtime {
                     settings,
                     dark,
                     reset_controls,
-                    now,
                 ));
             }
             #[cfg(test)]
@@ -1119,7 +1074,6 @@ impl Runtime {
                 memo.turn_rebuilds += self.turns.len();
             }
             memo.rebuild_indices();
-            memo.recompute_live_clock();
             memo.prefix_rows = prefix_specs;
 
             let descs = Rc::make_mut(&mut memo.descriptors);
@@ -1209,13 +1163,6 @@ impl Runtime {
                 }
             }
 
-            if prev_key.clock_sec != key.clock_sec {
-                for (turn_index, turn) in memo.turns.iter().enumerate() {
-                    if turn.has_live_clock {
-                        mark(&mut dirty_turns, turn_index);
-                    }
-                }
-            }
             if prev_key.closing_answer_hash != key.closing_answer_hash
                 || prev_key.closing_footer_hash != key.closing_footer_hash
             {
@@ -1380,7 +1327,6 @@ impl Runtime {
                     settings,
                     dark,
                     reset_controls,
-                    now,
                 );
                 updated_turns.push((turn_index, entry));
             }
@@ -1482,7 +1428,6 @@ impl Runtime {
                     if turns_stamp_changed {
                         memo.rebuild_indices();
                     }
-                    memo.recompute_live_clock();
                     patched_in_place = true;
                 }
             }
@@ -1574,7 +1519,6 @@ impl Runtime {
                 if turns_stamp_changed || turn_count_changed {
                     memo.rebuild_indices();
                 }
-                memo.recompute_live_clock();
                 memo.stamp = virtualized::DescriptorStamp {
                     shape: virtualized::next_revision(),
                     revision: virtualized::next_revision(),
@@ -1600,15 +1544,7 @@ impl Runtime {
         memo.prose_layout_had_continuations = has_continuations;
         memo.agent_addresses_pin = Arc::downgrade(&self.agent_addresses);
 
-        // Recompute `clock_sec` with the updated `any_live_clock` so the very
-        // next frame hits the O(1) fast path!
-        let mut final_key = key;
-        final_key.clock_sec = if memo.any_live_clock {
-            now.map(|millis| millis / 1_000)
-        } else {
-            None
-        };
-        memo.key = Some(final_key);
+        memo.key = Some(key);
         self.mark_snapshot_synced();
         self.mark_cache_synced();
         self.mark_disclosure_synced();
@@ -2152,6 +2088,10 @@ mod tests {
 
     #[test]
     fn waiting_subagent_elapsed_timer_ticks_while_parent_is_idle() {
+        use iced::advanced::{Layout, Shell, clipboard, layout, mouse, widget::Tree};
+        use iced::{Event, Point, Rectangle, Size, window};
+        use std::time::{Duration, Instant};
+
         let items = vec![
             text_item("p-0", chat::Role::User, "Run subagent", 10_000),
             chat::Item {
@@ -2169,6 +2109,7 @@ mod tests {
             },
         ];
         let (mut runtime, handle) = frame_cost::live_runtime(&items);
+        let t0 = Instant::now();
         publish_runtime(&mut runtime, &handle, |snapshot| {
             snapshot.busy = false;
             snapshot.subagents.push(chat::Subagent {
@@ -2188,60 +2129,109 @@ mod tests {
                 ))],
             });
         });
+        runtime.set_source_clock(Some(chat::client::SourceClock::for_test(11_500, t0)));
 
         let settings = design::markdown_settings(&cosmic::theme::active(), design::TEXT_TRANSCRIPT);
         let render = |rt: &Runtime| {
             rt.main_transcript_descriptors(720.0, settings, false, Unloaded::default(), false, None)
         };
 
-        let _initial = render(&runtime);
-        assert!(
-            runtime.transcript_memo.borrow().any_live_clock,
-            "a waiting subagent must keep live clock ticking even when parent is idle"
-        );
-        assert!(
-            runtime
-                .transcript_memo
-                .borrow()
-                .key
-                .as_ref()
-                .and_then(|key| key.clock_sec)
-                .is_some(),
-            "memo key must track clock_sec when a waiting subagent is live"
-        );
+        let initial = render(&runtime);
         let rebuilds_initial = runtime.transcript_memo.borrow().turn_rebuilds;
+        let fast_hits_initial = runtime.transcript_memo.borrow().fast_hits;
 
-        // Simulate the wall clock advancing by 1 second without sleeping:
-        // only the turn owning the waiting subagent must be rebuilt.
-        if let Some(key) = runtime.transcript_memo.borrow_mut().key.as_mut() {
-            key.clock_sec = key.clock_sec.map(|sec| sec.saturating_sub(1));
-        }
-        let _next = render(&runtime);
+        // Advancing the shared clock does NOT invalidate TranscriptMemo: the
+        // steady-state fast path hits with zero turn rebuilds!
+        runtime.set_source_clock(Some(chat::client::SourceClock::for_test(16_000, t0)));
+        let next = render(&runtime);
         assert_eq!(
             runtime.transcript_memo.borrow().turn_rebuilds,
-            rebuilds_initial + 1,
-            "clock tick must invalidate the waiting subagent's turn"
+            rebuilds_initial,
+            "live elapsed seconds must not rebuild turns in TranscriptMemo"
+        );
+        assert_eq!(
+            runtime.transcript_memo.borrow().fast_hits,
+            fast_hits_initial + 1,
+            "steady-state memo fast path must hit while a waiting subagent ticks"
         );
 
-        // Once the subagent settles, the live clock disarms and clock_sec is None.
+        // Build the delivery row and verify its live ElapsedLabel ticks on
+        // RedrawRequested while the parent is idle and memo stays untouched.
+        let delivery_idx = next
+            .builds
+            .iter()
+            .position(|build| {
+                matches!(
+                    build,
+                    RowBuild::TurnPart {
+                        part: TurnPart::Prompt(1),
+                        ..
+                    }
+                )
+            })
+            .expect("delivery row");
+        let mut row = runtime.build_transcript_row(
+            &next.builds[delivery_idx],
+            next.descriptors[delivery_idx].revision,
+            settings,
+            false,
+            None,
+        );
+        let renderer = crate::app::tests::headless_renderer();
+        let viewport = Rectangle::new(Point::ORIGIN, Size::new(720.0, 200.0));
+        let limits = layout::Limits::new(Size::ZERO, Size::new(720.0, 200.0));
+        let mut tree = Tree::new(row.as_widget());
+        let mut node = row.as_widget_mut().layout(&mut tree, &renderer, &limits);
+
+        let texts = |row: &mut Element<'_, Message>, tree: &mut Tree, node: &layout::Node| {
+            let mut collector = test_support::Texts::default();
+            row.as_widget_mut()
+                .operate(tree, Layout::new(node), &renderer, &mut collector);
+            collector.0
+        };
+        let t_tick = t0 + Duration::from_secs(2);
+        let mut messages = Vec::new();
+        let mut shell = Shell::new(&mut messages);
+        row.as_widget_mut().update(
+            &mut tree,
+            &Event::Window(window::Event::RedrawRequested(t_tick)),
+            Layout::new(&node),
+            mouse::Cursor::Unavailable,
+            &renderer,
+            &mut clipboard::Null,
+            &mut shell,
+            &viewport,
+        );
+        assert!(
+            matches!(shell.redraw_request(), window::RedrawRequest::At(_)),
+            "mounted waiting subagent row must schedule its next second redraw"
+        );
+        if shell.is_layout_invalid() {
+            node = row.as_widget_mut().layout(&mut tree, &renderer, &limits);
+        }
+        let shown = texts(&mut row, &mut tree, &node);
+        assert!(
+            shown.iter().any(|text| text == "7s"),
+            "expected live elapsed 7s (16_000 + 2_000 - 11_000), got {shown:?}"
+        );
+        drop(row);
+
+        // Once the subagent settles, TranscriptMemo invalidates that turn so it
+        // switches to its fixed settled duration.
         publish_runtime(&mut runtime, &handle, |snapshot| {
             snapshot.subagents[0].status = chat::ToolStatus::Succeeded;
             snapshot.subagents[0].waiting = false;
+            Arc::make_mut(&mut snapshot.subagents[0].items[0]).at = Some(25_000);
         });
-        let _settled = render(&runtime);
-        assert!(
-            !runtime.transcript_memo.borrow().any_live_clock,
-            "settled subagent must disarm live clock tracking"
+        let settled = render(&runtime);
+        assert_eq!(
+            runtime.transcript_memo.borrow().turn_rebuilds,
+            rebuilds_initial + 1,
+            "settling the waiting subagent must rebuild its turn"
         );
-        assert!(
-            runtime
-                .transcript_memo
-                .borrow()
-                .key
-                .as_ref()
-                .and_then(|key| key.clock_sec)
-                .is_none(),
-            "memo key must not track clock_sec once no live clocks remain"
+        assert_ne!(
+            settled.descriptors[delivery_idx].revision, initial.descriptors[delivery_idx].revision,
+            "settled delivery row revision must change"
         );
     }
 

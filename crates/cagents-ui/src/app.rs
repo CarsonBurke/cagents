@@ -3982,18 +3982,16 @@ fn changes_attention_scope(message: &Message) -> bool {
     )
 }
 
-/// Timers that exist only to repaint elapsed time or a progress animation.
+/// Timers that exist only to repaint elapsed time or schedules.
 /// Their handlers change nothing a workspace projection reads, except that
 /// a loop mark that came due projects the channel rows itself.
 fn repaint_tick(message: &Message) -> bool {
-    match message {
+    matches!(
+        message,
         Message::ChatUi(
             chat_ui::Action::Tick | chat_ui::Action::RelabelTimes | chat_ui::Action::SchedulesDue,
-        ) => true,
-        #[cfg(feature = "integrated-browser")]
-        Message::BrowserProgressTick => true,
-        _ => false,
-    }
+        )
+    )
 }
 
 /// Background polls, and their answers, whose handlers keep to their own
@@ -4746,8 +4744,6 @@ pub enum Message {
         focused: bool,
     },
     #[cfg(feature = "integrated-browser")]
-    BrowserProgressTick,
-    #[cfg(feature = "integrated-browser")]
     BrowserEvent {
         card: CardId,
         /// The profile of the runtime that reported it.
@@ -5149,7 +5145,6 @@ struct BrowserRuntime {
     address_error: bool,
     /// The pointer's shape over the page, from engines that report it.
     cursor: Option<cosmic::iced::mouse::Interaction>,
-    progress_phase: f32,
     load_state: Option<String>,
     /// A page the browser loaded and couldn't show, such as a PDF, which the
     /// pane shows in its place.
@@ -13507,37 +13502,10 @@ impl Cagents {
                     crate::design::caption("Invalid URL — edit the address and try again.").into(),
                 );
             }
-            {
-                let phase = browser_runtime.map_or(0.0, |browser| browser.progress_phase);
-                rows.push(
-                    widget::container(crate::ui_controls::responsive(move |size| {
-                        let width = size.width * 0.25;
-                        widget::row::with_children(vec![
-                            iced::widget::Space::new()
-                                .width((size.width - width) * phase)
-                                .into(),
-                            widget::container(iced::widget::Space::new())
-                                .width(width)
-                                .height(BROWSER_PROGRESS_HEIGHT)
-                                .class(cosmic::theme::Container::custom(move |theme| {
-                                    cosmic::iced::widget::container::Style {
-                                        background: browser_loading.then_some(
-                                            iced::Background::Color(
-                                                (*theme.cosmic().accent_color()).into(),
-                                            ),
-                                        ),
-                                        ..Default::default()
-                                    }
-                                }))
-                                .into(),
-                        ])
-                        .into()
-                    }))
-                    .height(Length::Fixed(BROWSER_PROGRESS_HEIGHT))
-                    .width(Length::Fill)
-                    .into(),
-                );
-            }
+            rows.push(crate::ui_controls::indeterminate_progress_bar(
+                browser_loading,
+                BROWSER_PROGRESS_HEIGHT,
+            ));
             widget::column::with_children(rows).into()
         });
 
@@ -19524,12 +19492,6 @@ impl Application for Cagents {
                 );
             }
         }
-        #[cfg(feature = "integrated-browser")]
-        if self.cards.iter().any(|(card, runtime)| matches!(runtime, CardRuntime::Browser(browser) if browser.load_state.is_some() || browser.lifecycle == BrowserLifecycle::Restoring)
-            && self.workspace.visibility(*card) == Some(VisibilityClass::Visible))
-        {
-            subscriptions.push(iced::time::every(Duration::from_millis(50)).map(|_| Message::BrowserProgressTick));
-        }
         Subscription::batch(subscriptions)
     }
 
@@ -22133,15 +22095,6 @@ impl Cagents {
                 Task::none()
             }
             #[cfg(feature = "integrated-browser")]
-            Message::BrowserProgressTick => {
-                for runtime in self.cards.values_mut() {
-                    if let CardRuntime::Browser(browser) = runtime {
-                        browser.progress_phase = (browser.progress_phase + 0.035) % 1.0;
-                    }
-                }
-                Task::none()
-            }
-            #[cfg(feature = "integrated-browser")]
             Message::BrowserDocument(card, action) => self.update_browser_document(card, action),
             #[cfg(feature = "integrated-browser")]
             Message::BrowserDocumentOpened(result) => {
@@ -23412,7 +23365,6 @@ fn spawn_browser(
             profile,
             driven,
             agent_connected: false,
-            progress_phase: 0.0,
             address_focused: false,
             address_error: false,
             cursor: None,

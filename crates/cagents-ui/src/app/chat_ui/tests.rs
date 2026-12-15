@@ -37975,3 +37975,91 @@ fn the_pinned_plan_belongs_to_the_turn_that_changed_it() {
     publish_runtime(&mut runtime, &handle, |snapshot| snapshot.waiting = false);
     assert_eq!(runtime.plan_shown(), None, "it ended without doing so");
 }
+
+/// Live elapsed times update inside their own widgets rather than through a
+/// 1 Hz app-level `Action::Tick` subscription, while the 15s automation-due
+/// tick stays active when an inspector lists upcoming scheduled runs.
+#[test]
+fn chat_subscription_omits_one_second_tick_for_busy_chats_and_live_subagents() {
+    let (mut app, target, handle) = test_support::mounted_chat(&[]);
+    let fingerprints = |subscription: Subscription<Message>| {
+        cosmic::iced::advanced::subscription::into_recipes(subscription)
+            .into_iter()
+            .map(|recipe| {
+                let mut hash = cosmic::iced::advanced::subscription::Hasher::default();
+                recipe.hash(&mut hash);
+                std::hash::Hasher::finish(&hash)
+            })
+            .collect::<HashSet<_>>()
+    };
+
+    app.chat_runtime_mut(target)
+        .unwrap()
+        .visible
+        .store(true, Ordering::Relaxed);
+    let idle_subs = fingerprints(app.chat_subscription());
+
+    // Busy visible chat adds no 1s Action::Tick subscription.
+    republish(&handle, |snapshot| {
+        snapshot.busy = true;
+    });
+    drop(app.update(Message::ChatUi(Action::Wake(target, Wake::Changed))));
+    let busy_subs = fingerprints(app.chat_subscription());
+    assert_eq!(
+        busy_subs, idle_subs,
+        "busy visible chat must not add a 1s Action::Tick subscription"
+    );
+
+    // Idle chat with a live subagent also adds no 1s Action::Tick subscription.
+    republish(&handle, |snapshot| {
+        snapshot.busy = false;
+        snapshot.subagents.push(chat::Subagent {
+            id: "worker-1".into(),
+            kind: "Scout".into(),
+            description: "Inspecting".into(),
+            status: chat::ToolStatus::Waiting,
+            model: None,
+            waiting: true,
+            detail: String::new(),
+            background: true,
+            items: Vec::new(),
+        });
+    });
+    drop(app.update(Message::ChatUi(Action::Wake(target, Wake::Changed))));
+    let subagent_subs = fingerprints(app.chat_subscription());
+    assert_eq!(
+        subagent_subs, idle_subs,
+        "live subagent must not add a 1s Action::Tick subscription"
+    );
+
+    // Automation-due inspector still adds its 15s SCHEDULE_CHECK_INTERVAL tick.
+    let future = chat::now_ms().unwrap_or_default() + 120_000;
+    app.chat_runtime_mut(target).unwrap().set_activity(Arc::new(
+        crate::app::chat_activity::Listing {
+            automations: vec![crate::automations::RelatedAutomation {
+                id: uuid::Uuid::new_v4(),
+                revision: 1,
+                name: "Check build".into(),
+                enabled: true,
+                next: Some(crate::automations::Occurrence {
+                    due_ms: future,
+                    local: String::new(),
+                }),
+                active_firing: None,
+                last_state: None,
+                blocked: None,
+                relation: crate::automations::Relation::Requested,
+            }],
+            ..Default::default()
+        },
+    ));
+    assert!(
+        app.chat_runtime(target).unwrap().lists_automation_due(),
+        "fixture must exercise lists_automation_due()"
+    );
+    let schedule_subs = fingerprints(app.chat_subscription());
+    assert!(
+        idle_subs.is_subset(&schedule_subs) && schedule_subs.len() == idle_subs.len() + 1,
+        "lists_automation_due() must add the single 15s SCHEDULE_CHECK_INTERVAL tick"
+    );
+}

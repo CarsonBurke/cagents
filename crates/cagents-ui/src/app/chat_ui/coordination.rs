@@ -1615,7 +1615,7 @@ struct Row {
     /// How long the work it started took, where that is not the step's own
     /// time: an agent's, which runs on after the step that started it, and
     /// is none where its transcript carries no times. `None` for the step's.
-    elapsed: Option<Option<u64>>,
+    elapsed: Option<Option<disclosure::Elapsed>>,
     /// What opening the row does, where this conversation can open the agent.
     open: Option<Action>,
     /// Where it cannot, why: there is none, or there are several.
@@ -1767,7 +1767,7 @@ impl RowStatus {
         }
     }
     /// What the row's trailing column draws of this state, beside `elapsed`.
-    fn trailing(&self, elapsed: Option<String>) -> disclosure::Trailing {
+    fn trailing(&self, elapsed: Option<disclosure::Elapsed>) -> disclosure::Trailing {
         use disclosure::Mark;
         let mark = self.mark.or(match (self.tone, self.live) {
             (Tone::Plain, true) => Some(Mark::Working),
@@ -1990,7 +1990,7 @@ fn row_content(
     glyph: Icon,
     (words, kept): (Element<'static, Message>, Element<'static, Message>),
     state: &RowStatus,
-    elapsed: Option<String>,
+    elapsed: Option<disclosure::Elapsed>,
 ) -> Element<'static, Message> {
     let lead: Element<'static, Message> = if state.tone == Tone::Error {
         widget::icon(Icon::Error.handle())
@@ -2808,7 +2808,7 @@ impl Runtime {
             // A started agent's time, not its launch's, or none at all.
             elapsed: listed
                 .filter(|_| !unstarted)
-                .map(|agent| view::agent_elapsed_ms(agent, self.source_now_ms())),
+                .map(|agent| view::agent_elapsed(agent, &self.shared_source_clock)),
             several: open.is_none() && self.listed_subagents(step).nth(1).is_some(),
             open,
             copy: if spawn
@@ -2835,8 +2835,7 @@ impl Runtime {
         );
         let elapsed = row
             .elapsed
-            .unwrap_or_else(|| disclosure::item_duration_ms(item, self.source_now_ms()))
-            .and_then(disclosure::shown_duration);
+            .unwrap_or_else(|| disclosure::item_elapsed(item, &self.shared_source_clock));
         let content = row_content(row.glyph, words, &row.state, elapsed);
         let open_tool = self.row_expanded(item);
         // The detail holds what was said and reported in full, then the
@@ -2940,10 +2939,12 @@ impl Runtime {
             None,
         );
         // The messages' time together, as a strip of steps counts its own.
-        let elapsed = self
-            .source_now_ms()
-            .and_then(|now| turn.working_for(now))
-            .and_then(disclosure::shown_duration);
+        let elapsed = if turn.running {
+            turn.started_at()
+                .map(|start_ms| disclosure::Elapsed::live(start_ms, self.shared_source_clock()))
+        } else {
+            turn.duration_label(0).map(disclosure::Elapsed::Static)
+        };
         let content = row_content(Icon::Send, words, &run.state, elapsed);
         let arrow = crate::ui_controls::passive_icon(
             if open {
