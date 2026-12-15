@@ -487,7 +487,10 @@ impl Runtime {
         virtualized::observed_column(
             rows,
             window,
-            || self.page_previews.sight.collecting.set(true),
+            || {
+                self.page_previews.sight.collecting.set(true);
+                flow_layout::begin_redraw(self.target);
+            },
             Some(selectable_prose::prepare_nearby),
             |shell| {
                 self.page_previews.report_sight(self.target, shell);
