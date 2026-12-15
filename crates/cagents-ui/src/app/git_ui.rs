@@ -1284,11 +1284,12 @@ impl Cagents {
                         }
                         self.sync_worktree_operation_rows();
                         self.refresh_sidebar_channels();
-                        self.refresh_sidebar_worktree_panes();
-                        error
+                        let worktree_owners = self.refresh_sidebar_worktree_panes();
+                        (error, worktree_owners)
                     }
-                    Err(error) => Some(error),
+                    Err(error) => (Some(error), Task::none()),
                 };
+                let (error, worktree_owners) = error;
                 if let Some(error) = error {
                     let entry = self.refresh_ui.git.entries.get_mut(&project).unwrap();
                     if entry.read_failure.as_ref() != Some(&error) {
@@ -1310,6 +1311,7 @@ impl Cagents {
                         );
                     }
                 }
+                return Task::batch([worktree_owners, self.start_git_reads()]);
             }
         }
         self.start_git_reads()

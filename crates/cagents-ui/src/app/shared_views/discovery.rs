@@ -1312,7 +1312,7 @@ mod tests {
                     ProjectKind::Folder => ProjectKind::Git,
                 };
                 // Admits a Folder project's root, as a sidebar pass does.
-                app.refresh_sidebar_worktree_panes();
+                drop(app.refresh_sidebar_worktree_panes());
                 "turn a project into a folder or back"
             }
             20 => {

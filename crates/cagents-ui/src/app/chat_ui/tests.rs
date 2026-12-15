@@ -2122,7 +2122,7 @@ fn streaming_wakes_skip_the_workspace_projection() {
     // Nothing the skipped projections would have shown is missing.
     let sidebar = app.sidebar_model.clone();
     app.refresh_sidebar_channels();
-    app.refresh_sidebar_worktree_panes();
+    drop(app.refresh_sidebar_worktree_panes());
     assert_eq!(app.sidebar_model, sidebar);
     // A pane name the provider reports reaches the tab through the
     // chrome alone.
@@ -7005,22 +7005,34 @@ fn automatic_draft_routing_keeps_launch_choices_or_leaves_the_draft_unsent() {
         let target = chat_runtime(&app, card).target;
         if inherited_claude {
             let runtime = chat_runtime(&app, card);
-            // Claude can leave Manual to its own configuration, which the
-            // window reads asynchronously before displaying its effective mode.
+            // Claude resolves remembered and configured modes off the UI thread
+            // before displaying its effective mode.
             if let Some(read) = runtime.draft_permission.pending {
-                let mode = draft_permission_mode(&runtime.session.launch.recipe, provider);
-                drop(app.handle_chat_ui(Action::DraftPermissionResolved(
-                    target,
-                    read,
-                    mode.into(),
-                )));
+                let reading = if let Some(remembered) = runtime
+                    .session
+                    .launch
+                    .recipe
+                    .environment
+                    .get(REMEMBERED_DRAFT_PERMISSION)
+                {
+                    let resolved = resolve_local_draft_permission(
+                        &runtime.session.launch.recipe,
+                        provider,
+                        remembered,
+                    );
+                    DraftPermissionReading::Device(
+                        cagents_conversation_history::wire::DraftPermissionResolution {
+                            mode: resolved.mode,
+                            apply_remembered: resolved.apply_remembered,
+                        },
+                    )
+                } else {
+                    draft_permission_mode(&runtime.session.launch.recipe, provider).into()
+                };
+                drop(app.handle_chat_ui(Action::DraftPermissionResolved(target, read, reading)));
             }
             let runtime = chat_runtime(&app, card);
             assert_eq!(runtime.chosen_permission_mode(), Some(mode));
-            assert_eq!(
-                draft_permission_mode(&runtime.session.launch.recipe, provider).as_deref(),
-                Some(mode)
-            );
             assert_eq!(
                 app.chat_account(provider, &runtime.session.launch.recipe),
                 Some(initial.clone())
@@ -7059,7 +7071,33 @@ fn automatic_draft_routing_keeps_launch_choices_or_leaves_the_draft_unsent() {
                 .map(|route| route.0.id()),
             Some(alternate.clone()),
         );
-        drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+        let submit_task = app.handle_chat_ui(Action::Submit(target, PromptMode::Send));
+        if inherited_claude && bindable {
+            use iced::futures::StreamExt;
+            let executor = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            let messages = executor.block_on(async move {
+                let mut out = Vec::new();
+                if let Some(mut stream) = iced::runtime::task::into_stream(submit_task) {
+                    while let Some(action) = stream.next().await {
+                        if let iced::runtime::Action::Output(cosmic::Action::App(message)) = action
+                        {
+                            out.push(message);
+                        }
+                    }
+                }
+                out
+            });
+            for message in messages {
+                if matches!(
+                    message,
+                    Message::ChatUi(Action::LocalDraftStartPermissionChecked(..))
+                ) {
+                    drop(app.update(message));
+                }
+            }
+        }
         let runtime = chat_runtime(&app, card);
         assert_eq!(runtime.composer.text().trim(), draft);
         assert_eq!(
@@ -12614,7 +12652,32 @@ pub(in crate::app) fn submit(app: &mut Cagents, card: CardId) {
     submit_target(app, target);
 }
 
-fn settle_first_start_checkpoint(app: &mut Cagents, card: CardId, task: Task<Message>) {
+fn settle_first_start_checkpoint(app: &mut Cagents, card: CardId, mut task: Task<Message>) {
+    if matches!(
+        app.cards.get(&card),
+        Some(CardRuntime::Chat(runtime)) if runtime.draft_permission.checking_start.is_some()
+    ) {
+        use iced::futures::StreamExt;
+        let executor = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let checked = executor.block_on(async move {
+            let mut outputs = iced::runtime::task::into_stream(task)?;
+            while let Some(action) = outputs.next().await {
+                if let iced::runtime::Action::Output(cosmic::Action::App(
+                    message @ Message::ChatUi(Action::LocalDraftStartPermissionChecked(..)),
+                )) = action
+                {
+                    return Some(message);
+                }
+            }
+            None
+        });
+        let Some(message) = checked else {
+            return;
+        };
+        task = app.update(message);
+    }
     if matches!(
         app.chat_ui.phases.get(&card),
         Some(Phase::SavingDraft { .. })

@@ -594,6 +594,10 @@ pub enum Action {
         Box<DeviceDraftStartPermission>,
         Result<cagents_conversation_history::wire::DraftPermissionResolution, String>,
     ),
+    LocalDraftStartPermissionChecked(
+        Box<LocalDraftStartPermission>,
+        LocalDraftPermissionResolution,
+    ),
     /// Explicitly continue a settled saved-history reader in this same pane.
     /// Restoring a pane never acquires this launch permission.
     ResumeSaved(Target),
@@ -1373,6 +1377,7 @@ impl Action {
             Self::Reconnect(..) => "Reconnect",
             Self::DraftStartCheckpointed(..) => "DraftStartCheckpointed",
             Self::DeviceDraftStartPermissionChecked(..) => "DeviceDraftStartPermissionChecked",
+            Self::LocalDraftStartPermissionChecked(..) => "LocalDraftStartPermissionChecked",
             Self::ResumeSaved(..) => "ResumeSaved",
             Self::HistoryResumeCheckpointed(..) => "HistoryResumeCheckpointed",
             Self::CopyClosedDraft(..) => "CopyClosedDraft",
@@ -1604,6 +1609,7 @@ impl Action {
                 | Self::RoutingUsageTimedOut(..)
                 | Self::HistoryResumeCheckpointed(..)
                 | Self::DeviceDraftStartPermissionChecked(..)
+                | Self::LocalDraftStartPermissionChecked(..)
                 | Self::DraftPermissionResolved(..)
                 | Self::RefreshDraftPermissions
                 | Self::FindAvailable
@@ -2012,6 +2018,21 @@ pub struct DeviceDraftStartPermission {
     checkpoint: DraftStartCheckpoint,
     shown: String,
     account: Account,
+}
+
+#[derive(Clone)]
+pub struct LocalDraftStartPermission {
+    checkpoint: DraftStartCheckpoint,
+    shown: Option<String>,
+    requested: String,
+    account: Option<Account>,
+}
+
+#[derive(Clone, Debug)]
+pub struct LocalDraftPermissionResolution {
+    mode: Option<String>,
+    apply_remembered: bool,
+    claude_configured_default: Option<String>,
 }
 
 struct HeldChatTransition {
@@ -7597,7 +7618,7 @@ impl Runtime {
                 button,
             );
         }
-        if self.inherits_device_draft_permission() {
+        if self.inherits_remembered_draft_permission() {
             return Action::SubmitDraftWithPermission(
                 self.target,
                 mode,
@@ -7612,9 +7633,12 @@ impl Runtime {
         }
     }
 
-    fn inherits_device_draft_permission(&self) -> bool {
+    fn inherits_remembered_draft_permission(&self) -> bool {
         self.is_draft()
-            && crate::device::is_remote()
+            && matches!(
+                self.session.launch.provider,
+                Provider::Claude | Provider::Codex
+            )
             && self
                 .session
                 .launch
@@ -10663,7 +10687,7 @@ fn fresh_chat_session(
     account: &Account,
     automatic: bool,
 ) -> Result<chat::Session, String> {
-    let mut session = chat::fresh_session(provider, id, working_directory, account)?;
+    let mut session = chat::fresh_draft_session(provider, id, working_directory, account)?;
     if automatic {
         session
             .launch
@@ -10762,6 +10786,10 @@ const REMEMBERED_DRAFT_PERMISSION: &str = "CAGENTS_REMEMBERED_DRAFT_PERMISSION";
 /// Sets the new draft `session` to start in `mode`, if a draft of its
 /// provider offers it and the launch then reads as that mode, so the composer
 /// shows what will run. Otherwise the provider's own default stays.
+///
+/// For Claude and Codex, managed-policy and provider-config checks run off the
+/// UI thread via [`Cagents::read_draft_permission`] and
+/// [`Cagents::check_local_draft_start`] rather than blocking draft creation.
 fn start_in_permission_mode(session: &mut chat::Session, mode: Option<&str>) {
     let provider = session.launch.provider;
     let Some(mode) = mode.filter(|mode| {
@@ -10777,13 +10805,8 @@ fn start_in_permission_mode(session: &mut chat::Session, mode: Option<&str>) {
             .recipe
             .environment
             .insert(REMEMBERED_DRAFT_PERMISSION.into(), mode.into());
-        if crate::device::is_remote() {
-            clear_draft_permission_override(&mut session.launch.recipe, provider);
-            return;
-        }
-        if chat::draft_permission::forbids_mode(&session.launch.recipe, provider, mode) {
-            return;
-        }
+        clear_draft_permission_override(&mut session.launch.recipe, provider);
+        return;
     }
     let mut recipe = session.launch.recipe.clone();
     set_draft_permission_mode(&mut recipe, provider, mode);
@@ -10803,13 +10826,62 @@ fn clear_draft_permission_override(recipe: &mut LaunchRecipe, provider: Provider
     }
 }
 
-fn restore_provider_draft_permission(recipe: &mut LaunchRecipe, provider: Provider) {
-    clear_draft_permission_override(recipe, provider);
-    if provider == Provider::Claude
-        && let Some(mode) = chat::claude_configured_default_mode(recipe)
+#[cfg(test)]
+std::thread_local! {
+    static UI_DRAFT_PERMISSION_CONFIG_READS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn record_draft_permission_config_read() {
+    UI_DRAFT_PERMISSION_CONFIG_READS.with(|reads| reads.set(reads.get() + 1));
+}
+
+fn resolve_local_draft_permission(
+    recipe: &LaunchRecipe,
+    provider: Provider,
+    requested: &str,
+) -> LocalDraftPermissionResolution {
+    #[cfg(test)]
+    record_draft_permission_config_read();
+    #[cfg(debug_assertions)]
+    let started = Instant::now();
+    let mut clean = recipe.clone();
+    clear_draft_permission_override(&mut clean, provider);
+    let apply_remembered = !chat::draft_permission::forbids_mode(&clean, provider, requested);
+    let resolution = if apply_remembered {
+        LocalDraftPermissionResolution {
+            mode: Some(requested.to_owned()),
+            apply_remembered: true,
+            claude_configured_default: None,
+        }
+    } else {
+        let claude_configured_default = (provider == Provider::Claude)
+            .then(|| chat::claude_configured_default_mode(&clean))
+            .flatten();
+        if let Some(mode) = claude_configured_default.as_deref() {
+            chat::apply_claude_permission_mode(&mut clean, mode);
+        }
+        let mode = draft_permission_mode(&clean, provider)
+            .filter(|fallback| !chat::draft_permission::forbids_mode(&clean, provider, fallback));
+        LocalDraftPermissionResolution {
+            mode,
+            apply_remembered: false,
+            claude_configured_default,
+        }
+    };
+    #[cfg(debug_assertions)]
     {
-        chat::apply_claude_permission_mode(recipe, &mode);
+        let elapsed = started.elapsed();
+        if elapsed >= Duration::from_millis(5) {
+            tracing::debug!(
+                ?provider,
+                elapsed_ms = elapsed.as_millis(),
+                "draft permission policy resolution finished"
+            );
+        }
     }
+    resolution
 }
 
 fn draft_permission_preserves_authority(
@@ -10883,14 +10955,22 @@ fn draft_permission_mode(recipe: &LaunchRecipe, provider: Provider) -> Option<St
         PermissionPreview::Known(mode) => mode,
         // What Antigravity's own settings start a conversation in; anything
         // they leave unsaid or unreadable asks.
-        PermissionPreview::ReadConfig if provider == Provider::Antigravity => Some(
-            if !crate::device::is_remote() && chat::antigravity_configured_bypass(recipe) {
-                chat::ANTIGRAVITY_BYPASS.into()
-            } else {
-                ANTIGRAVITY_ASK.into()
-            },
-        ),
-        PermissionPreview::ReadConfig => chat::draft_permission::configured(recipe, provider),
+        PermissionPreview::ReadConfig if provider == Provider::Antigravity => {
+            #[cfg(test)]
+            record_draft_permission_config_read();
+            Some(
+                if !crate::device::is_remote() && chat::antigravity_configured_bypass(recipe) {
+                    chat::ANTIGRAVITY_BYPASS.into()
+                } else {
+                    ANTIGRAVITY_ASK.into()
+                },
+            )
+        }
+        PermissionPreview::ReadConfig => {
+            #[cfg(test)]
+            record_draft_permission_config_read();
+            chat::draft_permission::configured(recipe, provider)
+        }
     }
 }
 
@@ -11890,7 +11970,9 @@ impl Cagents {
         if session == runtime.session {
             return Ok(Task::none());
         }
-        if account.provider == Provider::Antigravity || runtime.inherits_device_draft_permission() {
+        if account.provider == Provider::Antigravity
+            || runtime.inherits_remembered_draft_permission()
+        {
             runtime.cancel_deferred_send();
         }
         runtime.session = session.clone();
@@ -11979,33 +12061,10 @@ impl Cagents {
                 .get(REMEMBERED_DRAFT_PERMISSION)
                 .cloned()
         {
-            // Automatic routing is part of Send. Revalidate the mode the
-            // composer actually showed, including an earlier policy fallback.
-            let preview = runtime.chosen_permission_mode();
-            let requested = if automatic {
-                preview
-            } else {
-                Some(mode.as_str())
-            };
-            if crate::device::is_remote() {
-                clear_draft_permission_override(&mut session.launch.recipe, account.provider);
-            } else {
-                restore_provider_draft_permission(&mut session.launch.recipe, account.provider);
-                start_in_permission_mode(&mut session, requested);
-                if automatic {
-                    let effective = draft_permission_mode(&session.launch.recipe, account.provider);
-                    if !draft_permission_preserves_authority(
-                        account.provider,
-                        preview,
-                        effective.as_deref(),
-                    ) {
-                        return Err((
-                            SendRefusal::PermissionModeChanged,
-                            "The available account couldn't keep this draft's permission mode. Your message wasn’t sent.".into(),
-                        ));
-                    }
-                }
-            }
+            // Keep the remembered preference marker and clear any previous
+            // account's override. Both local and remote drafts resolve the
+            // new account's policy off the UI thread.
+            clear_draft_permission_override(&mut session.launch.recipe, account.provider);
             session
                 .launch
                 .recipe
@@ -13245,7 +13304,7 @@ impl Cagents {
         let provider = runtime.session.launch.provider;
         let recipe = &runtime.session.launch.recipe;
         let device = crate::device::is_remote();
-        let inherited = (device && matches!(provider, Provider::Claude | Provider::Codex))
+        let inherited = matches!(provider, Provider::Claude | Provider::Codex)
             .then(|| recipe.environment.get(REMEMBERED_DRAFT_PERMISSION))
             .flatten()
             .cloned();
@@ -13292,16 +13351,26 @@ impl Cagents {
         cosmic::task::future(async move {
             let mode = tokio::task::spawn_blocking(move || {
                 if let Some(inherited) = inherited {
-                    return match cagents_conversation_history::remote::remembered_draft_permission(
-                        launch,
-                        inherited,
-                    ) {
-                        Ok(resolution) => DraftPermissionReading::Device(resolution),
-                        Err(error) => {
-                            tracing::warn!(%error, "the device's remembered draft permission could not be checked");
-                            DraftPermissionReading::Preview(None)
-                        }
-                    };
+                    if device {
+                        return match cagents_conversation_history::remote::remembered_draft_permission(
+                            launch,
+                            inherited,
+                        ) {
+                            Ok(resolution) => DraftPermissionReading::Device(resolution),
+                            Err(error) => {
+                                tracing::warn!(%error, "the device's remembered draft permission could not be checked");
+                                DraftPermissionReading::Preview(None)
+                            }
+                        };
+                    }
+                    let resolved =
+                        resolve_local_draft_permission(&launch.recipe, provider, &inherited);
+                    return DraftPermissionReading::Device(
+                        cagents_conversation_history::wire::DraftPermissionResolution {
+                            mode: resolved.mode,
+                            apply_remembered: resolved.apply_remembered,
+                        },
+                    );
                 }
                 if device && matches!(provider, Provider::Claude | Provider::Codex) {
                     // The provider's configuration is the device's, which its
@@ -13482,8 +13551,8 @@ impl Cagents {
         let account_changed = moved || chat_account_home(&previous) != chat_account_home(session);
         if (provider == Provider::Antigravity
             || previous.launch.provider == Provider::Antigravity
-            || runtime.inherits_device_draft_permission()
-            || (crate::device::is_remote()
+            || runtime.inherits_remembered_draft_permission()
+            || (matches!(previous.launch.provider, Provider::Claude | Provider::Codex)
                 && previous
                     .launch
                     .recipe
@@ -17857,6 +17926,7 @@ impl Cagents {
         let provider = candidate.launch.provider;
         let recipe = &mut candidate.launch.recipe;
         let mut verify_route = None;
+        let mut verify_local = None;
         let mut expected_permission = None;
         if let Some(remembered) = recipe.environment.remove(REMEMBERED_DRAFT_PERMISSION) {
             if backend.is_some() {
@@ -17917,28 +17987,54 @@ impl Cagents {
                     set_draft_permission_mode(recipe, provider, mode);
                 }
                 expected_permission.clone_from(&preview.mode);
-            } else if let PermissionPreview::Known(Some(mode)) =
-                recipe_permission_mode(recipe, provider)
-                && chat::draft_permission::forbids_mode(recipe, provider, &mode)
-            {
-                // The remembered preference can differ from the explicit mode
-                // carried by account routing. Recheck what this recipe launches.
-                restore_provider_draft_permission(recipe, provider);
-                let effective = draft_permission_mode(recipe, provider);
-                if !draft_permission_preserves_authority(
-                    provider,
-                    Some(&mode),
-                    effective.as_deref(),
-                ) {
-                    return self.decline_send(
-                        target,
-                        SendRefusal::PermissionModeChanged,
-                        "The account's permission policy changed. Choose a permission mode, then send again.",
-                    );
+            } else {
+                if runtime.draft_permission.checking_start.is_some() {
+                    return Task::none();
                 }
+                let shown = runtime.chosen_permission_mode().map(str::to_owned);
+                let requested = if account.is_some() {
+                    let Some(shown_mode) = shown.clone() else {
+                        let check = self.read_draft_permission(target, true);
+                        let kept = self.decline_send(
+                            target,
+                            SendRefusal::PermissionModeChanged,
+                            "The available account couldn't keep this draft's permission mode. Your message wasn’t sent.",
+                        );
+                        return Task::batch([check, kept]);
+                    };
+                    shown_mode
+                } else {
+                    remembered
+                };
+                clear_draft_permission_override(recipe, provider);
+                verify_local = Some((shown, requested, account));
             }
+        } else if backend.is_none()
+            && automatic_account
+            && provider == Provider::Claude
+            && matches!(
+                recipe_permission_mode(recipe, provider),
+                PermissionPreview::ReadConfig
+            )
+        {
+            if runtime.draft_permission.checking_start.is_some() {
+                return Task::none();
+            }
+            let Some(shown) = runtime.chosen_permission_mode().map(str::to_owned) else {
+                let check = self.read_draft_permission(target, true);
+                let kept = self.decline_send(
+                    target,
+                    SendRefusal::PermissionModeChanged,
+                    "Checking permission settings before switching accounts. Your message wasn’t sent.",
+                );
+                return Task::batch([check, kept]);
+            };
+            clear_draft_permission_override(recipe, provider);
+            verify_local = Some((Some(shown.clone()), shown, account));
         }
-        if automatic_account
+        if verify_local.is_none()
+            && verify_route.is_none()
+            && automatic_account
             && matches!(provider, Provider::Claude | Provider::Codex)
             && matches!(
                 recipe_permission_mode(recipe, provider),
@@ -18013,6 +18109,9 @@ impl Cagents {
         };
         if let Some((shown, account)) = verify_route {
             return self.check_device_draft_start(pending, shown, account);
+        }
+        if let Some((shown, requested, account)) = verify_local {
+            return self.check_local_draft_start(pending, shown, requested, account);
         }
         self.checkpoint_draft_start(pending)
     }
@@ -18197,6 +18296,170 @@ impl Cagents {
                 .any(|offered| offered == mode)
         {
             set_draft_permission_mode(&mut checkpoint.candidate.launch.recipe, provider, mode);
+        }
+        self.checkpoint_draft_start(checkpoint)
+    }
+
+    fn check_local_draft_start(
+        &mut self,
+        checkpoint: DraftStartCheckpoint,
+        shown: Option<String>,
+        requested: String,
+        account: Option<Account>,
+    ) -> Task<Message> {
+        let Some(runtime) = self.chat_card_runtime_mut(checkpoint.target) else {
+            return Task::none();
+        };
+        runtime.draft_permission.checking_start = Some(checkpoint.attempt);
+        let provider = checkpoint.candidate.launch.provider;
+        let recipe = checkpoint.candidate.launch.recipe.clone();
+        let requested_for_worker = requested.clone();
+        cosmic::task::future(async move {
+            let resolution = tokio::task::spawn_blocking(move || {
+                resolve_local_draft_permission(&recipe, provider, &requested_for_worker)
+            })
+            .await
+            .unwrap_or(LocalDraftPermissionResolution {
+                mode: None,
+                apply_remembered: false,
+                claude_configured_default: None,
+            });
+            action(Action::LocalDraftStartPermissionChecked(
+                Box::new(LocalDraftStartPermission {
+                    checkpoint,
+                    shown,
+                    requested,
+                    account,
+                }),
+                resolution,
+            ))
+        })
+    }
+
+    fn local_draft_start_permission_checked(
+        &mut self,
+        checked: LocalDraftStartPermission,
+        resolution: LocalDraftPermissionResolution,
+    ) -> Task<Message> {
+        let LocalDraftStartPermission {
+            mut checkpoint,
+            shown,
+            requested,
+            account,
+        } = checked;
+        let target = checkpoint.target;
+        let Some(runtime) = self.chat_card_runtime_mut(target) else {
+            return Task::none();
+        };
+        if runtime.draft_permission.checking_start != Some(checkpoint.attempt) {
+            return Task::none();
+        }
+        runtime.draft_permission.checking_start = None;
+        let same_permission = runtime.chosen_permission_mode() == shown.as_deref();
+        if let Some(reason) = self.deleting_card_reason(target.card) {
+            return self.decline_send(
+                target,
+                SendRefusal::WorkspaceRemoving,
+                format!("{reason} This conversation can't start there."),
+            );
+        }
+        if self.pane_transfer_pending(target.card) {
+            return self.decline_send(target, SendRefusal::PaneMoving, PANE_MOVING);
+        }
+        if self.chat_start_pending(target.card) {
+            let (reason, note) = self
+                .chat_send_refusal(target)
+                .unwrap_or_else(|| (SendRefusal::Starting, STARTING_REFUSAL.into()));
+            return self.decline_send(target, reason, note);
+        }
+        if self.modal_is_open() {
+            return self.decline_send(target, SendRefusal::DialogOpen, DIALOG_OPEN_REFUSAL);
+        }
+        if self.workspace_holds_chat_start(target.card) {
+            return self.decline_send(target, SendRefusal::WaitingForWorkspace, WORKSPACE_REFUSAL);
+        }
+        if !same_permission {
+            return self.decline_send(
+                target,
+                SendRefusal::PermissionModeChanged,
+                "The permission mode changed while checking permission settings. Review it and send again.",
+            );
+        }
+        if !self.draft_start_source_matches(&checkpoint)
+            || !self.draft_start_context_matches(&checkpoint)
+            || !self.draft_start_message_matches(&checkpoint)
+        {
+            return self.decline_send(
+                target,
+                SendRefusal::StaleComposer,
+                "The draft changed while checking permission settings. Review it and send again.",
+            );
+        }
+        if let Some(account) = &account {
+            let can_route = self
+                .automatic_chat_source(target, PromptMode::Send)
+                .is_some_and(|(source, runtime)| source.id() != account.id() && runtime.is_draft())
+                && self.routing_account_available(account);
+            if !can_route {
+                return self.decline_send(
+                    target,
+                    SendRefusal::AccountUnavailable,
+                    "The available account changed while checking permission settings. Send again to retry.",
+                );
+            }
+        }
+        let provider = checkpoint.candidate.launch.provider;
+        let effective = resolution.mode.as_deref();
+        if let Some(shown_mode) = shown.as_deref() {
+            if !draft_permission_preserves_authority(provider, Some(shown_mode), effective)
+                || (resolution.apply_remembered && effective != Some(shown_mode))
+            {
+                let note = if account.is_some() {
+                    "The available account couldn't keep this draft's permission mode. Your message wasn’t sent."
+                } else {
+                    "The account's permission policy changed. Choose a permission mode, then send again."
+                };
+                return self.decline_send(target, SendRefusal::PermissionModeChanged, note);
+            }
+        } else if !resolution.apply_remembered || effective != Some(requested.as_str()) {
+            if let Some(runtime) = self.chat_card_runtime_mut(target) {
+                runtime.draft_permission.pending = None;
+                runtime.draft_permission.mode.clone_from(&resolution.mode);
+                runtime.draft_permission.device_allows_preference =
+                    Some(resolution.apply_remembered);
+                Arc::make_mut(&mut runtime.snapshot)
+                    .permission_mode
+                    .clone_from(&resolution.mode);
+            }
+            return self.decline_send(
+                target,
+                SendRefusal::PermissionModeChanged,
+                "The account's permission policy changed. Choose a permission mode, then send again.",
+            );
+        }
+        if resolution.apply_remembered
+            && let Some(mode) = effective
+            && draft_permission_modes(provider)
+                .iter()
+                .any(|offered| offered == mode)
+        {
+            set_draft_permission_mode(&mut checkpoint.candidate.launch.recipe, provider, mode);
+        } else {
+            clear_draft_permission_override(&mut checkpoint.candidate.launch.recipe, provider);
+            if provider == Provider::Claude
+                && let Some(mode) = resolution.claude_configured_default.as_deref()
+            {
+                chat::apply_claude_permission_mode(&mut checkpoint.candidate.launch.recipe, mode);
+            }
+        }
+        if checkpoint.automatic_account
+            && matches!(provider, Provider::Claude | Provider::Codex)
+            && matches!(
+                recipe_permission_mode(&checkpoint.candidate.launch.recipe, provider),
+                PermissionPreview::ReadConfig
+            )
+        {
+            checkpoint.expected_permission = shown;
         }
         self.checkpoint_draft_start(checkpoint)
     }
@@ -20913,13 +21176,15 @@ impl Cagents {
                     )
                 {
                     runtime.draft_permission.pending = None;
-                    // A paste or the final dictated words may still be on
-                    // their way. Their Send keeps the mode it already showed.
-                    let freeze = (runtime.session.launch.provider == Provider::Antigravity
-                        || runtime.inherits_device_draft_permission())
-                        && (starting
-                            || runtime.attachment_inserts.admission.has_pending_send()
-                            || runtime.has_deferred_dictation_send());
+                    // A paste, final dictated words, or an in-flight start
+                    // permission check may still be under way. Their Send keeps
+                    // the mode it already showed.
+                    let freeze = runtime.draft_permission.checking_start.is_some()
+                        || ((runtime.session.launch.provider == Provider::Antigravity
+                            || runtime.inherits_remembered_draft_permission())
+                            && (starting
+                                || runtime.attachment_inserts.admission.has_pending_send()
+                                || runtime.has_deferred_dictation_send()));
                     if !freeze {
                         let (mode, allowed) = match reading {
                             DraftPermissionReading::Preview(mode) => (mode, None),
@@ -21317,6 +21582,9 @@ impl Cagents {
             }
             Action::DeviceDraftStartPermissionChecked(checked, result) => {
                 return self.device_draft_start_permission_checked(*checked, result);
+            }
+            Action::LocalDraftStartPermissionChecked(checked, result) => {
+                return self.local_draft_start_permission_checked(*checked, result);
             }
             Action::ReadyAfterExitedQueue(target, source, messages, ready) => {
                 if matches!(self.chat_ui.phases.get(&target.card),
@@ -23326,7 +23594,7 @@ impl Cagents {
                     (runtime.is_draft()
                         && runtime.session.launch.provider == Provider::Antigravity
                         && runtime.chosen_permission_mode().unwrap_or(ANTIGRAVITY_ASK) == shown)
-                        || (runtime.inherits_device_draft_permission()
+                        || (runtime.inherits_remembered_draft_permission()
                             && runtime.chosen_permission_mode().unwrap_or_default() == shown)
                 }) {
                     return self.decline_send(
@@ -25896,7 +26164,7 @@ impl Cagents {
                 if draft {
                     let provider = runtime.session.launch.provider;
                     let before = runtime.session.launch.recipe.clone();
-                    let device_inherited = runtime.inherits_device_draft_permission();
+                    let remembered_inherited = runtime.inherits_remembered_draft_permission();
                     runtime
                         .session
                         .launch
@@ -25905,7 +26173,7 @@ impl Cagents {
                         .remove(REMEMBERED_DRAFT_PERMISSION);
                     set_draft_permission_mode(&mut runtime.session.launch.recipe, provider, &mode);
                     if runtime.session.launch.recipe != before {
-                        if provider == Provider::Antigravity || device_inherited {
+                        if provider == Provider::Antigravity || remembered_inherited {
                             runtime.cancel_deferred_send();
                         }
                         // A different launch recipe was never refused.

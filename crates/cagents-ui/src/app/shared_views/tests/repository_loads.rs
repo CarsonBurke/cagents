@@ -239,6 +239,7 @@ impl RestoredWorkspace {
                     },
                     repository: None,
                     worktrees: vec![],
+                    canonical_paths: HashMap::new(),
                     github: GitHubAvailability::NotAssociated,
                     review_binding: None,
                     head_repositories: HashMap::new(),

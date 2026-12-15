@@ -116,6 +116,14 @@ struct CanonicalRoots {
     /// Each resolved root under its canonical form, and each unresolved root
     /// under its own path. Aliases of one directory share an entry.
     roots: HashMap<PathBuf, Vec<PathBuf>>,
+    /// Forward lookup from each resolved known root to its canonical form, so
+    /// already-known roots never canonicalize again on selection or reload.
+    canonical_of: HashMap<PathBuf, PathBuf>,
+    /// Cached canonical forms for non-root directories (open pane directories
+    /// and selected paths). Cleared under rebound roots or remote toggles;
+    /// unresolved entries are cleared when new roots arrive so newly created
+    /// paths can resolve.
+    directory_aliases: HashMap<PathBuf, Option<PathBuf>>,
     /// Roots known since the last resolution.
     pending: Vec<PathBuf>,
     /// Roots that could not be resolved.
@@ -125,6 +133,13 @@ struct CanonicalRoots {
     listed: Vec<PathBuf>,
     /// The [`WorktreePathIndex::generation`] that `listed` was taken from.
     checked_rows: Option<u64>,
+    /// `(known_roots_generation, worktree_paths_generation)` at the last full
+    /// owner reconciliation.
+    synced_owners: Option<(u64, u64)>,
+    /// Set when a passive `Folder` load seeds a brand-new folder root ahead of
+    /// `refresh_sidebar_worktree_panes`, so that pass still rebuilds cached
+    /// ownership and attention for the new boundary.
+    folder_boundary_pending: bool,
     /// Whether the forms were taken for a remote device, where paths are
     /// never resolved here.
     remote: bool,
@@ -137,6 +152,7 @@ struct CanonicalRoots {
 pub struct PassiveWorktreeOwners {
     request: u64,
     selection: Option<PassiveOwnerSelection>,
+    background_roots: bool,
     model: uuid::Uuid,
     repository_load_sequence: u64,
     owners_revision: u64,
@@ -166,8 +182,181 @@ impl KnownWorktreeRoots {
             return false;
         }
         self.canonical.pending.push(root.clone());
+        self.canonical
+            .directory_aliases
+            .retain(|_, canonical| canonical.is_some());
+        self.canonical.synced_owners = None;
         self.generation = crate::revision::next_revision();
         self.roots.insert(root)
+    }
+
+    /// Seeds canonical forms already resolved on a background repository worker
+    /// so the UI thread never re-canonicalizes them on reload or selection.
+    pub(super) fn seed_canonical_paths(&mut self, paths: &HashMap<PathBuf, Option<PathBuf>>) {
+        if paths.is_empty() || crate::device::is_remote() {
+            return;
+        }
+        if self.canonical.remote {
+            self.canonical = CanonicalRoots {
+                pending: self.roots.iter().cloned().collect(),
+                remote: false,
+                ..CanonicalRoots::default()
+            };
+        }
+        for (path, resolved) in paths {
+            let is_new = !self.roots.contains(path);
+            if is_new {
+                self.roots.insert(path.clone());
+                self.generation = crate::revision::next_revision();
+                self.canonical
+                    .directory_aliases
+                    .retain(|_, canonical| canonical.is_some());
+                self.canonical.synced_owners = None;
+                match resolved {
+                    Some(form) => {
+                        self.canonical
+                            .canonical_of
+                            .insert(path.clone(), form.clone());
+                        let aliases = self.canonical.roots.entry(form.clone()).or_default();
+                        if !aliases.contains(path) {
+                            aliases.push(path.clone());
+                        }
+                    }
+                    None => {
+                        self.canonical.unresolved.insert(path.clone());
+                        let aliases = self.canonical.roots.entry(path.clone()).or_default();
+                        if !aliases.contains(path) {
+                            aliases.push(path.clone());
+                        }
+                    }
+                }
+                continue;
+            }
+            match resolved {
+                Some(form) => {
+                    let previous = self.canonical.canonical_of.get(path);
+                    if previous == Some(form)
+                        && !self.canonical.pending.iter().any(|pending| pending == path)
+                        && !self.canonical.unresolved.contains(path)
+                    {
+                        continue;
+                    }
+                    let changed_target = previous.is_some_and(|old| old != form);
+                    if let Some(old_form) = previous.cloned()
+                        && let Some(aliases) = self.canonical.roots.get_mut(&old_form)
+                    {
+                        aliases.retain(|alias| alias != path);
+                        if aliases.is_empty() {
+                            self.canonical.roots.remove(&old_form);
+                        }
+                    }
+                    if self.canonical.unresolved.remove(path)
+                        && let Some(aliases) = self.canonical.roots.get_mut(path)
+                    {
+                        aliases.retain(|alias| alias != path);
+                        if aliases.is_empty() {
+                            self.canonical.roots.remove(path);
+                        }
+                    }
+                    self.canonical.pending.retain(|pending| pending != path);
+                    self.canonical.listed.retain(|listed| listed != path);
+                    self.canonical
+                        .canonical_of
+                        .insert(path.clone(), form.clone());
+                    let aliases = self.canonical.roots.entry(form.clone()).or_default();
+                    if !aliases.contains(path) {
+                        aliases.push(path.clone());
+                    }
+                    if changed_target {
+                        self.canonical
+                            .directory_aliases
+                            .retain(|dir, _| !dir.starts_with(path));
+                    }
+                    self.canonical.synced_owners = None;
+                }
+                None => {
+                    let was_resolved = self.canonical.canonical_of.remove(path);
+                    let was_pending = self.canonical.pending.iter().any(|pending| pending == path);
+                    if was_resolved.is_none()
+                        && !was_pending
+                        && self.canonical.unresolved.contains(path)
+                    {
+                        continue;
+                    }
+                    if let Some(old_form) = was_resolved
+                        && let Some(aliases) = self.canonical.roots.get_mut(&old_form)
+                    {
+                        aliases.retain(|alias| alias != path);
+                        if aliases.is_empty() {
+                            self.canonical.roots.remove(&old_form);
+                        }
+                    }
+                    self.canonical.pending.retain(|pending| pending != path);
+                    self.canonical.listed.retain(|listed| listed != path);
+                    self.canonical.unresolved.insert(path.clone());
+                    let aliases = self.canonical.roots.entry(path.clone()).or_default();
+                    if !aliases.contains(path) {
+                        aliases.push(path.clone());
+                    }
+                    self.canonical
+                        .directory_aliases
+                        .retain(|dir, _| !dir.starts_with(path));
+                    self.canonical.synced_owners = None;
+                }
+            }
+        }
+    }
+
+    fn cached_canonical(&self, path: &Path, remote: bool) -> Option<Option<PathBuf>> {
+        if remote {
+            return Some(Some(path.to_owned()));
+        }
+        if self.canonical.remote != remote {
+            return None;
+        }
+        if let Some(form) = self.canonical.canonical_of.get(path) {
+            return Some(Some(form.clone()));
+        }
+        if self.canonical.unresolved.contains(path) {
+            return Some(None);
+        }
+        self.canonical.directory_aliases.get(path).cloned()
+    }
+
+    fn record_directory_alias(&mut self, path: PathBuf, canonical: Option<PathBuf>) {
+        if !self.canonical.remote && !self.roots.contains(&path) {
+            self.canonical.directory_aliases.insert(path, canonical);
+        }
+    }
+
+    fn record_directory_aliases(&mut self, aliases: &HashMap<PathBuf, Option<PathBuf>>) {
+        if self.canonical.remote {
+            return;
+        }
+        for (path, canonical) in aliases {
+            if !self.roots.contains(path) {
+                self.canonical
+                    .directory_aliases
+                    .insert(path.clone(), canonical.clone());
+            }
+        }
+    }
+
+    fn has_unresolved_roots(&self, rows: &WorktreePathIndex, remote: bool) -> bool {
+        if self.canonical.remote != remote {
+            return !self.roots.is_empty();
+        }
+        if !self.canonical.pending.is_empty() {
+            return true;
+        }
+        if self.canonical.checked_rows == Some(rows.generation()) {
+            !self.canonical.listed.is_empty()
+        } else {
+            self.canonical
+                .unresolved
+                .iter()
+                .any(|root| rows.lists(root))
+        }
     }
 
     pub(super) fn generation(&self) -> u64 {
@@ -206,6 +395,13 @@ impl KnownWorktreeRoots {
             return;
         }
         let canonical = &mut self.canonical;
+        for path in changed {
+            canonical.canonical_of.remove(path);
+        }
+        canonical
+            .directory_aliases
+            .retain(|dir, _| !changed.iter().any(|root| dir.starts_with(root)));
+        canonical.synced_owners = None;
         canonical.roots.retain(|_, aliases| {
             aliases.retain(|path| {
                 if !changed.contains(path) {
@@ -259,11 +455,20 @@ impl KnownWorktreeRoots {
             {
                 canonical.resolutions += 1;
             }
-            let form = resolve(&root).unwrap_or_else(|| {
-                canonical.unresolved.insert(root.clone());
-                root.clone()
-            });
-            canonical.roots.entry(form).or_default().push(root);
+            let form = match resolve(&root) {
+                Some(form) => {
+                    canonical.canonical_of.insert(root.clone(), form.clone());
+                    form
+                }
+                None => {
+                    canonical.unresolved.insert(root.clone());
+                    root.clone()
+                }
+            };
+            let aliases = canonical.roots.entry(form).or_default();
+            if !aliases.contains(&root) {
+                aliases.push(root);
+            }
         }
         if canonical.checked_rows != Some(rows.generation()) {
             canonical.checked_rows = Some(rows.generation());
@@ -284,13 +489,17 @@ impl KnownWorktreeRoots {
                 return true;
             };
             canonical.unresolved.remove(root);
+            canonical.canonical_of.insert(root.clone(), form.clone());
             if let Some(aliases) = canonical.roots.get_mut(root) {
                 aliases.retain(|alias| alias != root);
                 if aliases.is_empty() {
                     canonical.roots.remove(root);
                 }
             }
-            canonical.roots.entry(form).or_default().push(root.clone());
+            let aliases = canonical.roots.entry(form).or_default();
+            if !aliases.contains(root) {
+                aliases.push(root.clone());
+            }
             false
         });
         canonical.listed = listed;
@@ -363,12 +572,32 @@ fn directory_owner(
         .unwrap_or_else(|| directory.into())
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static UI_CANONICALIZE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn resolve_local_alias(path: &Path, remote: bool) -> Option<PathBuf> {
     if remote {
-        Some(path.to_owned())
-    } else {
-        path.canonicalize().ok()
+        return Some(path.to_owned());
     }
+    #[cfg(test)]
+    UI_CANONICALIZE_CALLS.with(|calls| calls.set(calls.get() + 1));
+    #[cfg(debug_assertions)]
+    let started = Instant::now();
+    let resolved = path.canonicalize().ok();
+    #[cfg(debug_assertions)]
+    {
+        let elapsed = started.elapsed();
+        if elapsed >= Duration::from_millis(5) {
+            tracing::warn!(
+                path = %path.display(),
+                elapsed_ms = elapsed.as_millis(),
+                "slow synchronous worktree canonicalize on UI thread"
+            );
+        }
+    }
+    resolved
 }
 
 impl Extend<PathBuf> for KnownWorktreeRoots {
@@ -1070,9 +1299,26 @@ impl Cagents {
             },
         };
         let owner = directory.map(|directory| {
+            let remote = crate::device::is_remote();
             self.refresh_known_worktree_roots();
-            self.known_worktree_roots.resolve_new(&self.worktree_paths);
-            let resolved = resolve_local_alias(&directory, crate::device::is_remote());
+            if self
+                .known_worktree_roots
+                .has_unresolved_roots(&self.worktree_paths, remote)
+            {
+                self.known_worktree_roots.resolve_new(&self.worktree_paths);
+            }
+            let resolved = match self
+                .known_worktree_roots
+                .cached_canonical(&directory, remote)
+            {
+                Some(cached) => cached,
+                None => {
+                    let resolved = resolve_local_alias(&directory, remote);
+                    self.known_worktree_roots
+                        .record_directory_alias(directory.clone(), resolved.clone());
+                    resolved
+                }
+            };
             directory_owner(
                 &self.known_worktree_roots,
                 &self.worktree_paths,
@@ -1213,27 +1459,64 @@ impl Cagents {
         exact: bool,
     ) -> Option<PathBuf> {
         self.refresh_known_worktree_roots();
-        self.known_worktree_roots.resolve_new(&self.worktree_paths);
         let remote = crate::device::is_remote();
-        let alias = |path: &Path| resolve_local_alias(path, remote);
+        if self
+            .known_worktree_roots
+            .has_unresolved_roots(&self.worktree_paths, remote)
+        {
+            self.known_worktree_roots.resolve_new(&self.worktree_paths);
+        }
+        let mut newly_resolved = Vec::<(PathBuf, Option<PathBuf>)>::new();
         let Some(selected) = selected.filter(|_| exact) else {
-            return self.apply_worktree_owners(selected, alias);
+            let root = self.apply_worktree_owners(selected, |known, path| {
+                if let Some(cached) = known.cached_canonical(path, remote) {
+                    return cached;
+                }
+                let resolved = resolve_local_alias(path, remote);
+                if !remote {
+                    newly_resolved.push((path.to_owned(), resolved.clone()));
+                }
+                resolved
+            });
+            for (path, resolved) in newly_resolved {
+                self.known_worktree_roots
+                    .record_directory_alias(path, resolved);
+            }
+            self.known_worktree_roots.canonical.synced_owners = Some((
+                self.known_worktree_roots.generation(),
+                self.worktree_paths.generation(),
+            ));
+            return root;
         };
 
-        let form = alias(selected);
+        let form = resolve_local_alias(selected, remote);
         if form.as_deref().is_some_and(|form| {
             (form != selected || self.known_worktree_roots.contains(selected))
                 && !self.known_worktree_roots.is_alias(form, selected)
         }) {
             return None;
         }
-        let root = self.apply_worktree_owners(Some(selected), |path| {
+        let root = self.apply_worktree_owners(Some(selected), |known, path| {
             if path == selected {
                 form.clone()
+            } else if let Some(cached) = known.cached_canonical(path, remote) {
+                cached
             } else {
-                alias(path)
+                let resolved = resolve_local_alias(path, remote);
+                if !remote {
+                    newly_resolved.push((path.to_owned(), resolved.clone()));
+                }
+                resolved
             }
         })?;
+        for (path, resolved) in newly_resolved {
+            self.known_worktree_roots
+                .record_directory_alias(path, resolved);
+        }
+        self.known_worktree_roots.canonical.synced_owners = Some((
+            self.known_worktree_roots.generation(),
+            self.worktree_paths.generation(),
+        ));
         if root == selected
             || form.as_deref().is_some_and(|form| {
                 form == root.as_path() || self.known_worktree_roots.is_alias(form, &root)
@@ -1278,11 +1561,12 @@ impl Cagents {
     fn apply_worktree_owners(
         &mut self,
         selected: Option<&Path>,
-        alias: impl Fn(&Path) -> Option<PathBuf>,
+        mut alias: impl FnMut(&KnownWorktreeRoots, &Path) -> Option<PathBuf>,
     ) -> Option<PathBuf> {
         let index = &self.worktree_paths;
         let known = &self.known_worktree_roots;
-        let resolve = |directory: &Path| directory_owner(known, index, directory, alias(directory));
+        let mut resolve =
+            |directory: &Path| directory_owner(known, index, directory, alias(known, directory));
         let mut directories = HashMap::<&Path, PathBuf>::new();
         let owners = self
             .durable
@@ -1306,6 +1590,70 @@ impl Cagents {
             self.worktree_owners = owners.into();
         }
         selected.map(resolve)
+    }
+
+    /// Recomputes card ownership purely from cached canonical aliases and
+    /// lexical root prefixes, performing zero filesystem calls on the UI thread.
+    fn apply_worktree_owners_cached(
+        &mut self,
+        selected: Option<&Path>,
+        remote: bool,
+    ) -> Option<PathBuf> {
+        self.apply_worktree_owners(selected, |known, path| {
+            known.cached_canonical(path, remote).flatten()
+        })
+    }
+
+    fn has_unresolved_ownership_paths(&self, active: Option<&Path>) -> bool {
+        let remote = crate::device::is_remote();
+        if self
+            .known_worktree_roots
+            .has_unresolved_roots(&self.worktree_paths, remote)
+        {
+            return true;
+        }
+        if active.is_some_and(|path| {
+            self.known_worktree_roots
+                .cached_canonical(path, remote)
+                .is_none()
+        }) {
+            return true;
+        }
+        self.durable.cards.iter().any(|card| {
+            card.existence.is_open()
+                && !self.durable.card_scopes.contains_key(&card.id)
+                && card_directory(card).is_some_and(|directory| {
+                    self.known_worktree_roots
+                        .cached_canonical(directory, remote)
+                        .is_none()
+                })
+        })
+    }
+
+    /// Whether a passive `RepositoryLoaded` needs off-thread alias resolution
+    /// for `active` and open cards. Unchanged root sets whose paths are already
+    /// cached need neither UI-thread nor worker-thread canonicalize calls.
+    pub(super) fn passive_owners_need_resolution(&mut self, active: &Path) -> bool {
+        self.refresh_known_worktree_roots();
+        if self.channel_ui.pending_worktree_owners.is_some()
+            || self.channel_ui.strip_adoption_pending
+            || self.has_unresolved_ownership_paths(Some(active))
+        {
+            return true;
+        }
+        let generations = (
+            self.known_worktree_roots.generation(),
+            self.worktree_paths.generation(),
+        );
+        if self.known_worktree_roots.canonical.synced_owners != Some(generations) {
+            return true;
+        }
+        self.durable.cards.iter().any(|card| {
+            card.existence.is_open()
+                && !self.durable.card_scopes.contains_key(&card.id)
+                && card_directory(card).is_some()
+                && !self.worktree_owners.contains_key(&card.id)
+        })
     }
 
     fn passive_ownership_paths(&self, active: Option<&Path>) -> HashSet<PathBuf> {
@@ -1364,7 +1712,7 @@ impl Cagents {
             self.channel_ui.superseded_worktree_owners = Some(pending.request);
         }
         self.channel_ui.queued_worktree_owners = None;
-        self.spawn_passive_owner_read(Some(selection), paths)
+        self.spawn_passive_owner_read(Some(selection), false, paths)
     }
 
     fn start_passive_owner_read(
@@ -1374,12 +1722,37 @@ impl Cagents {
         self.refresh_known_worktree_roots();
         let active = selection.as_ref().map(|scope| scope.active.as_path());
         let paths = self.passive_ownership_paths(active);
-        self.spawn_passive_owner_read(selection, paths)
+        self.spawn_passive_owner_read(selection, false, paths)
+    }
+
+    fn start_background_owner_read(&mut self) -> Task<Message> {
+        if self.channel_ui.pending_worktree_owners.is_some() {
+            self.channel_ui.queued_background_worktree_owners = true;
+            return Task::none();
+        }
+        self.channel_ui.queued_background_worktree_owners = false;
+        self.refresh_known_worktree_roots();
+        let paths = self.passive_ownership_paths(None);
+        if paths.is_empty() {
+            return Task::none();
+        }
+        self.spawn_passive_owner_read(None, true, paths)
+    }
+
+    fn drain_queued_background_owner_read(&mut self) -> Task<Message> {
+        if self.channel_ui.pending_worktree_owners.is_none()
+            && std::mem::take(&mut self.channel_ui.queued_background_worktree_owners)
+        {
+            self.start_background_owner_read()
+        } else {
+            Task::none()
+        }
     }
 
     fn spawn_passive_owner_read(
         &mut self,
         selection: Option<PassiveOwnerSelection>,
+        background_roots: bool,
         paths: HashSet<PathBuf>,
     ) -> Task<Message> {
         let request = crate::revision::next_revision();
@@ -1410,6 +1783,7 @@ impl Cagents {
             Message::PassiveWorktreeOwners(Box::new(PassiveWorktreeOwners {
                 request,
                 selection,
+                background_roots,
                 model,
                 repository_load_sequence,
                 owners_revision,
@@ -1440,7 +1814,7 @@ impl Cagents {
                 queued.repository_generation = generation;
                 self.request_passive_owner_read(queued)
             } else {
-                Task::none()
+                self.drain_queued_background_owner_read()
             };
         }
         if self
@@ -1466,8 +1840,9 @@ impl Cagents {
             self.current_passive_selection(&scope)
                 .map(|generation| (scope, generation))
         });
-        if selection.is_none() && !self.channel_ui.strip_adoption_pending {
-            return Task::none();
+        if selection.is_none() && !self.channel_ui.strip_adoption_pending && !read.background_roots
+        {
+            return self.drain_queued_background_owner_read();
         }
         if selection_requested && selection.is_none() {
             // Once the selection is stale, read again for the live strips.
@@ -1480,14 +1855,18 @@ impl Cagents {
             return if selection_requested && self.channel_ui.strip_adoption_pending {
                 self.start_passive_owner_read(None)
             } else {
-                Task::none()
+                self.drain_queued_background_owner_read()
             };
         };
         if selection.is_none()
             && (read.model != self.workspace_model.identity
                 || read.repository_load_sequence != self.repository_load_sequence)
         {
-            return self.start_passive_owner_read(None);
+            return if read.background_roots || self.channel_ui.queued_background_worktree_owners {
+                self.start_background_owner_read()
+            } else {
+                self.start_passive_owner_read(None)
+            };
         }
         let selected = selection.as_ref().map(|(scope, _)| scope.active.as_path());
         self.refresh_known_worktree_roots();
@@ -1500,15 +1879,24 @@ impl Cagents {
                 .iter()
                 .any(|path| !aliases.contains_key(path))
         {
-            return self.start_passive_owner_read(selection.map(|(mut scope, generation)| {
+            return if let Some((mut scope, generation)) = selection {
                 scope.repository_generation = generation;
-                scope
-            }));
+                self.start_passive_owner_read(Some(scope))
+            } else if read.background_roots || self.channel_ui.queued_background_worktree_owners {
+                self.start_background_owner_read()
+            } else {
+                self.start_passive_owner_read(None)
+            };
         }
         let local_alias = |path: &Path| aliases.get(path).cloned().flatten();
         self.known_worktree_roots
             .resolve_new_with(&self.worktree_paths, false, &local_alias);
-        let resolved = self.apply_worktree_owners(selected, local_alias);
+        self.known_worktree_roots.record_directory_aliases(&aliases);
+        let resolved = self.apply_worktree_owners(selected, |_, path| local_alias(path));
+        self.known_worktree_roots.canonical.synced_owners = Some((
+            self.known_worktree_roots.generation(),
+            self.worktree_paths.generation(),
+        ));
         let task = selected
             .zip(resolved)
             .map_or_else(Task::none, |(selected, active)| {
@@ -1526,7 +1914,14 @@ impl Cagents {
                     .1
             });
         self.adopt_strip_cards();
-        task
+        let followup = if std::mem::take(&mut self.channel_ui.queued_background_worktree_owners)
+            && self.has_unresolved_ownership_paths(None)
+        {
+            self.start_background_owner_read()
+        } else {
+            Task::none()
+        };
+        Task::batch([task, followup])
     }
 
     /// Rebuilds the index of the paths Projects lists, and places each
@@ -1543,6 +1938,26 @@ impl Cagents {
         }
     }
 
+    /// Admits canonical paths resolved on the repository load worker after the
+    /// sidebar row index has absorbed any row/birth-time replacements, so the
+    /// worker's freshly read canonical forms are kept rather than rebound.
+    pub(super) fn seed_loaded_worktree_paths(
+        &mut self,
+        paths: &HashMap<PathBuf, Option<PathBuf>>,
+        folder_root: Option<&Path>,
+    ) {
+        if paths.is_empty() {
+            return;
+        }
+        let new_folder = folder_root.is_some_and(|root| !self.known_worktree_roots.contains(root));
+        self.refresh_worktree_paths();
+        self.known_worktree_roots.seed_canonical_paths(paths);
+        if new_folder {
+            self.known_worktree_roots.canonical.folder_boundary_pending = true;
+        }
+        self.refresh_worktree_paths();
+    }
+
     /// Refresh which worktree rows hold an open pane after state changes,
     /// never during rendering.
     ///
@@ -1556,19 +1971,28 @@ impl Cagents {
     /// Structural updates also rebind existing activity and unread ownership.
     /// Root discovery is shared for this pass, and unchanged grid output skips
     /// it entirely.
-    pub(super) fn refresh_sidebar_worktree_panes(&mut self) {
+    pub(super) fn refresh_sidebar_worktree_panes(&mut self) -> Task<Message> {
         // A passive Folder load has no worktree row and need not select its
         // scope. Admit its root before deriving ownership, including cached
         // attention, without requiring a navigation/read acknowledgement.
-        // Resolve aliases and rebuild owners only when a new boundary appears;
-        // unchanged output and ordinary structural passes retain the cache.
-        if self.sidebar_model.projects.iter().any(|project| {
-            project.kind == ProjectKind::Folder
-                && !self.known_worktree_roots.contains(&project.repository)
-        }) {
+        // Rebuild owners immediately from cached/lexical paths and resolve any
+        // uncached aliases off the UI thread so projection never blocks on disk.
+        let mut background_owners = Task::none();
+        let new_folder_root =
+            std::mem::take(&mut self.known_worktree_roots.canonical.folder_boundary_pending)
+                || self.sidebar_model.projects.iter().any(|project| {
+                    project.kind == ProjectKind::Folder
+                        && !self.known_worktree_roots.contains(&project.repository)
+                });
+        if new_folder_root {
             #[cfg(test)]
             terminal_output_tests::record_folder_root_refresh();
-            self.refresh_worktree_owners(None);
+            self.refresh_known_worktree_roots();
+            let remote = crate::device::is_remote();
+            let _ = self.apply_worktree_owners_cached(None, remote);
+            if !remote && self.has_unresolved_ownership_paths(None) {
+                background_owners = self.start_background_owner_read();
+            }
         }
         self.refresh_worktree_paths();
         let index = &self.worktree_paths;
@@ -1627,6 +2051,7 @@ impl Cagents {
         }
         self.refresh_attention_projection();
         self.refresh_row_schedules(crate::chat::now_ms().unwrap_or_default());
+        background_owners
     }
 
     /// The worktree `card` belongs to, if it is in no channel. This searches
@@ -2923,7 +3348,7 @@ mod tests {
             ..WorkspaceState::default()
         });
 
-        app.refresh_sidebar_worktree_panes();
+        drop(app.refresh_sidebar_worktree_panes());
         assert!(has_panes(&app, "/repo"));
         assert!(has_panes(&app, "/repo/worktree"), "a nested launch counts");
         assert!(
@@ -2936,14 +3361,14 @@ mod tests {
         durable.cards[0].existence = Existence::Closing {
             operation_id: crate::model::OperationId::new(),
         };
-        app.refresh_sidebar_worktree_panes();
+        drop(app.refresh_sidebar_worktree_panes());
         assert!(!has_panes(&app, "/repo"), "a closing pane is already gone");
         assert!(!has_panes(&app, "/repo/worktree"));
 
         Arc::make_mut(&mut app.durable)
             .cards
             .push(terminal("/repo/idle"));
-        app.refresh_sidebar_worktree_panes();
+        drop(app.refresh_sidebar_worktree_panes());
         assert!(has_panes(&app, "/repo/idle"), "a newly opened pane counts");
     }
 
@@ -5129,5 +5554,279 @@ mod tests {
             .collect::<Vec<_>>(),
             vec![repository.as_path(), destination.as_path(), older.as_path()]
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn repository_loaded_for_unchanged_roots_performs_no_canonicalize_calls() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap().join("repo");
+        let mut worktree_paths = Vec::with_capacity(12);
+        for index in 0..12 {
+            let path = if index == 0 {
+                root.clone()
+            } else {
+                root.join(format!("worktrees/wt-{index:02}"))
+            };
+            std::fs::create_dir_all(&path).unwrap();
+            worktree_paths.push(path);
+        }
+        let project_id = ProjectId::new();
+        let repo_id = RepositoryId::new();
+        let worktree_ids: Vec<_> = (0..worktree_paths.len())
+            .map(|_| crate::model::WorktreeId::new())
+            .collect();
+        let make_loaded = || {
+            let worktrees = worktree_paths
+                .iter()
+                .zip(&worktree_ids)
+                .enumerate()
+                .map(|(index, (path, id))| {
+                    (
+                        WorktreeRecord {
+                            id: *id,
+                            path: path.clone(),
+                            head_oid: None,
+                            branch: Some(format!("refs/heads/wt-{index:02}")),
+                            detached: false,
+                            bare: false,
+                            lock: crate::repository::WorktreeLock::default(),
+                            prunable_reason: None,
+                            created_at_unix_ms: Some(1_000 + index as i64),
+                        },
+                        None,
+                    )
+                })
+                .collect::<Vec<_>>();
+            let canonical_paths = worktree_paths
+                .iter()
+                .map(|path| (path.clone(), Some(path.clone())))
+                .collect();
+            super::super::LoadedRepository {
+                project: crate::model::ProjectState {
+                    kind: ProjectKind::Git,
+                    id: project_id,
+                    generation: 0,
+                    name: "repo".into(),
+                    repository: root.join(".git"),
+                    existence: Existence::Open,
+                },
+                name_from_checkout: true,
+                repository: Some(crate::repository::RepositoryInfo {
+                    id: repo_id,
+                    selected_path: root.clone(),
+                    common_dir: root.join(".git"),
+                    git_dir: root.join(".git"),
+                    worktree_root: Some(root.clone()),
+                    is_bare: false,
+                }),
+                worktrees,
+                canonical_paths,
+                github: GitHubAvailability::NotAssociated,
+                review_binding: None,
+                head_repositories: HashMap::new(),
+            }
+        };
+
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        let subdir = worktree_paths[3].join("src");
+        std::fs::create_dir_all(&subdir).unwrap();
+        let shell = terminal(worktree_paths[3].to_str().unwrap());
+        let nested_shell = terminal(subdir.to_str().unwrap());
+        Arc::make_mut(&mut app.durable).cards = vec![shell.clone(), nested_shell.clone()].into();
+        app.repository_generations.insert(project_id, 1);
+
+        // Initial RepositoryLoaded seeds all 12 worker-canonicalized worktrees
+        // without calling canonicalize on the UI thread.
+        UI_CANONICALIZE_CALLS.with(|calls| calls.set(0));
+        drop(app.update(Message::RepositoryLoaded {
+            open_cards: false,
+            project_id,
+            generation: 1,
+            result: Ok(Box::new(make_loaded())),
+        }));
+        assert_eq!(UI_CANONICALIZE_CALLS.with(|calls| calls.get()), 0);
+
+        // First selection resolves the uncached subdirectory card once (not the
+        // 12 already-seeded worktrees), then caches it.
+        drop(app.select_worktree(worktree_paths[0].clone(), false));
+        assert_eq!(UI_CANONICALIZE_CALLS.with(|calls| calls.get()), 1);
+        assert_eq!(app.worktree_owners[&shell.id], worktree_paths[3]);
+        assert_eq!(app.worktree_owners[&nested_shell.id], worktree_paths[3]);
+
+        // Switching across all 12 worktrees reuses cached canonical forms for
+        // every root and card directory with zero UI-thread canonicalize calls.
+        UI_CANONICALIZE_CALLS.with(|calls| calls.set(0));
+        for path in &worktree_paths {
+            drop(app.select_worktree(path.clone(), false));
+        }
+        assert_eq!(UI_CANONICALIZE_CALLS.with(|calls| calls.get()), 0);
+        assert_eq!(app.worktree_owners[&shell.id], worktree_paths[3]);
+        assert_eq!(app.worktree_owners[&nested_shell.id], worktree_paths[3]);
+
+        // Repeated RepositoryLoaded for the unchanged root set performs zero
+        // UI-thread canonicalize calls and spawns no passive owner worker.
+        for generation in 2..=4 {
+            app.repository_generations.insert(project_id, generation);
+            drop(app.update(Message::RepositoryLoaded {
+                open_cards: false,
+                project_id,
+                generation,
+                result: Ok(Box::new(make_loaded())),
+            }));
+            assert_eq!(UI_CANONICALIZE_CALLS.with(|calls| calls.get()), 0);
+            assert!(app.channel_ui.pending_worktree_owners.is_none());
+        }
+        assert_eq!(app.worktree_owners[&shell.id], worktree_paths[3]);
+        assert_eq!(app.worktree_owners[&nested_shell.id], worktree_paths[3]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn passive_folder_load_resolves_symlink_aliases_off_the_ui_thread() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let real_folder = root.join("real-folder");
+        let alias_folder = root.join("alias-folder");
+        std::fs::create_dir_all(real_folder.join("sub")).unwrap();
+        std::os::unix::fs::symlink(&real_folder, &alias_folder).unwrap();
+
+        let shell = terminal(real_folder.join("sub").to_str().unwrap());
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        Arc::make_mut(&mut app.durable).cards = vec![shell.clone()].into();
+        let folder_id = ProjectId::new();
+        *app.sidebar_model.projects = vec![
+            SidebarProject::new(
+                folder_id,
+                RepositoryId::new(),
+                "alias-folder".into(),
+                alias_folder.clone(),
+                Vec::new(),
+                Vec::new(),
+            )
+            .with_kind(ProjectKind::Folder),
+        ];
+
+        UI_CANONICALIZE_CALLS.with(|calls| calls.set(0));
+        let background = app.refresh_sidebar_worktree_panes();
+        assert_eq!(
+            UI_CANONICALIZE_CALLS.with(|calls| calls.get()),
+            0,
+            "folder root discovery must not canonicalize synchronously on the UI thread"
+        );
+        assert!(app.channel_ui.pending_worktree_owners.is_some());
+
+        let completion = passive_owner_result(background).await;
+        drop(app.update(completion));
+        assert_eq!(UI_CANONICALIZE_CALLS.with(|calls| calls.get()), 0);
+        assert_eq!(app.worktree_owners[&shell.id], alias_folder);
+        assert!(app.channel_ui.pending_worktree_owners.is_none());
+    }
+
+    #[test]
+    fn seed_canonical_paths_evicts_directory_aliases_on_retarget_and_handles_vanished_roots() {
+        let mut known = KnownWorktreeRoots::default();
+        let alias = PathBuf::from("/tmp/alias-root");
+        let real_a = PathBuf::from("/tmp/real-a");
+        let real_b = PathBuf::from("/tmp/real-b");
+        let sub = alias.join("src");
+        let other = PathBuf::from("/tmp/other/src");
+
+        known.seed_canonical_paths(&HashMap::from([(alias.clone(), Some(real_a.clone()))]));
+        known.record_directory_alias(sub.clone(), Some(real_a.join("src")));
+        known.record_directory_alias(other.clone(), Some(other.clone()));
+        known.canonical.synced_owners = Some((1, 1));
+
+        // Retargeting the existing root to real_b updates canonical_of/roots and
+        // evicts cached subdirectory aliases under the retargeted root only.
+        known.seed_canonical_paths(&HashMap::from([(alias.clone(), Some(real_b.clone()))]));
+        assert_eq!(
+            known.cached_canonical(&alias, false),
+            Some(Some(real_b.clone()))
+        );
+        assert!(known.aliases(&real_a).is_empty());
+        assert_eq!(known.aliases(&real_b), std::slice::from_ref(&alias));
+        assert_eq!(known.cached_canonical(&sub, false), None);
+        assert_eq!(
+            known.cached_canonical(&other, false),
+            Some(Some(other.clone()))
+        );
+        assert_eq!(known.canonical.synced_owners, None);
+
+        // Recording a subdirectory alias again and seeding None (vanished root)
+        // clears canonical_of, moves the root to unresolved, and evicts aliases.
+        known.record_directory_alias(sub.clone(), Some(real_b.join("src")));
+        known.canonical.synced_owners = Some((2, 2));
+        known.seed_canonical_paths(&HashMap::from([(alias.clone(), None)]));
+        assert_eq!(known.cached_canonical(&alias, false), Some(None));
+        assert!(known.aliases(&real_b).is_empty());
+        assert_eq!(known.aliases(&alias), std::slice::from_ref(&alias));
+        assert!(known.canonical.unresolved.contains(&alias));
+        assert_eq!(known.cached_canonical(&sub, false), None);
+        assert_eq!(known.cached_canonical(&other, false), Some(Some(other)));
+        assert_eq!(known.canonical.synced_owners, None);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn passive_folder_load_during_inflight_owner_read_drains_after_stale_completion() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let repo = root.join("repo");
+        let real_folder = root.join("real-folder");
+        let alias_folder = root.join("alias-folder");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(real_folder.join("sub")).unwrap();
+        std::os::unix::fs::symlink(&real_folder, &alias_folder).unwrap();
+
+        let shell = terminal(real_folder.join("sub").to_str().unwrap());
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        register_worktrees(&mut app, &[repo.to_str().unwrap()]);
+        Arc::make_mut(&mut app.durable).cards = vec![shell.clone()].into();
+        let project = app.sidebar_model.projects[0].id;
+        drop(app.select_worktree(repo.clone(), false));
+        app.repository_generations.insert(project, 1);
+
+        // Start an in-flight passive owner read for `repo`.
+        let inflight = app.read_passive_owners(project, 1, repo.clone());
+        assert!(app.channel_ui.pending_worktree_owners.is_some());
+
+        // While it is in flight, a Folder symlink project arrives and queues
+        // background alias resolution without touching disk on the UI thread.
+        app.sidebar_model.projects.push(
+            SidebarProject::new(
+                ProjectId::new(),
+                RepositoryId::new(),
+                "alias-folder".into(),
+                alias_folder.clone(),
+                Vec::new(),
+                Vec::new(),
+            )
+            .with_kind(ProjectKind::Folder),
+        );
+        UI_CANONICALIZE_CALLS.with(|calls| calls.set(0));
+        let queued = app.refresh_sidebar_worktree_panes();
+        assert_eq!(UI_CANONICALIZE_CALLS.with(|calls| calls.get()), 0);
+        assert!(iced::runtime::task::into_stream(queued).is_none());
+        assert!(app.channel_ui.queued_background_worktree_owners);
+
+        // Make the in-flight selection stale with no strip adoption pending.
+        app.workspace_view_generation += 1;
+        app.channel_ui.strip_adoption_pending = false;
+        let Message::PassiveWorktreeOwners(stale) = passive_owner_result(inflight).await else {
+            unreachable!();
+        };
+        let drained = app.apply_passive_owners(*stale);
+        assert!(!app.channel_ui.queued_background_worktree_owners);
+        assert!(
+            app.channel_ui.pending_worktree_owners.is_some(),
+            "stale completion must drain the queued background Folder owner read"
+        );
+
+        let completion = passive_owner_result(drained).await;
+        drop(app.update(completion));
+        assert_eq!(UI_CANONICALIZE_CALLS.with(|calls| calls.get()), 0);
+        assert_eq!(app.worktree_owners[&shell.id], alias_folder);
+        assert!(app.channel_ui.pending_worktree_owners.is_none());
     }
 }

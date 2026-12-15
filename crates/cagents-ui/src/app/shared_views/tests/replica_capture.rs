@@ -755,6 +755,7 @@ fn presentation_replica_capture_repository_reconciliation_is_a_structural_barrie
         },
         repository: None,
         worktrees: vec![],
+        canonical_paths: HashMap::new(),
         github: GitHubAvailability::NotAssociated,
         review_binding: None,
         head_repositories: HashMap::new(),

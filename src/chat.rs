@@ -7183,6 +7183,31 @@ pub fn fresh_session(
     working_directory: std::path::PathBuf,
     account: &crate::account::Account,
 ) -> Result<Session, String> {
+    fresh_session_inner(provider, id, working_directory, account, true)
+}
+
+/// Like [`fresh_session`], without synchronously reading Claude's on-disk
+/// settings files on the caller's thread. UI drafts resolve the effective
+/// default off-thread for display and the daemon resolves it at launch when
+/// the recipe leaves permission mode unset.
+#[cfg(any(feature = "host", feature = "ui"))]
+pub fn fresh_draft_session(
+    provider: Provider,
+    id: crate::model::TerminalId,
+    working_directory: std::path::PathBuf,
+    account: &crate::account::Account,
+) -> Result<Session, String> {
+    fresh_session_inner(provider, id, working_directory, account, false)
+}
+
+#[cfg(any(feature = "host", feature = "ui"))]
+fn fresh_session_inner(
+    provider: Provider,
+    id: crate::model::TerminalId,
+    working_directory: std::path::PathBuf,
+    account: &crate::account::Account,
+    resolve_claude_default: bool,
+) -> Result<Session, String> {
     let mut recipe = LaunchRecipe {
         unset_environment: account
             .credential_overrides()
@@ -7229,7 +7254,7 @@ pub fn fresh_session(
             // logins follow the current global default; independent homes
             // retain their own. Explicit environment choices and project
             // settings remain under Claude's own handling.
-            if let Some(mode) = claude_configured_default_mode(&recipe) {
+            if resolve_claude_default && let Some(mode) = claude_configured_default_mode(&recipe) {
                 recipe.arguments.extend(["--permission-mode".into(), mode]);
             }
         }

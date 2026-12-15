@@ -548,6 +548,7 @@ pub struct State {
     pub(in crate::app) pending_worktree_owners: Option<worktree_ui::PassiveOwnerRead>,
     pub(super) superseded_worktree_owners: Option<u64>,
     pub(super) queued_worktree_owners: Option<worktree_ui::PassiveOwnerSelection>,
+    pub(super) queued_background_worktree_owners: bool,
     /// Projects of worktrees already retired when the window loaded. Their
     /// rows are gone, but older window-only panes can still be filed there.
     pub(in crate::app) retired_worktree_projects: HashMap<PathBuf, ProjectId>,

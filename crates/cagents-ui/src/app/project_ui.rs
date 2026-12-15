@@ -1504,10 +1504,11 @@ impl Cagents {
             Task::none()
         };
         self.refresh_sidebar_channels();
-        self.refresh_sidebar_worktree_panes();
+        let worktree_owners = self.refresh_sidebar_worktree_panes();
         self.persist();
         Task::batch([
             select,
+            worktree_owners,
             self.lifecycle_sweep(),
             self.sync_chrome(),
             self.update_review_requests(review_request_ui::Action::Tick),

@@ -842,7 +842,7 @@ fn projection_tail_timing() {
         app.prune_sidebar_row_selection()
     });
     timed("  worktree_panes", &mut app, &mut |app| {
-        app.refresh_sidebar_worktree_panes()
+        drop(app.refresh_sidebar_worktree_panes())
     });
     timed("  pane_inspectors", &mut app, &mut |app| {
         app.sync_pane_inspectors()
