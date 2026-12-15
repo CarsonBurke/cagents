@@ -27,5 +27,6 @@ pub mod protocol;
 #[cfg(all(feature = "engine", target_os = "linux"))]
 pub mod sandbox;
 pub mod snapshot;
+pub mod touch;
 #[cfg(target_os = "linux")]
 pub mod transport;

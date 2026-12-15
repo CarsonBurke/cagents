@@ -8,17 +8,16 @@ browser host as well and sets the variable.
 
 CEF works on Linux only so far. CEF panes render pages, resize, follow
 navigation and history, and report their address, title and loading state.
-They take the pointer, the wheel, the keyboard and input methods, show the
-page's pointer shape, and open a page's own drop-down lists over it. Text
-copied, cut or pasted in a page goes to and from the system clipboard, and
-a page's file input opens the system's file dialog.
+They take the pointer, the wheel, touch, the keyboard and input methods,
+show the page's pointer shape, and open a page's own drop-down lists over
+it. Text copied, cut or pasted in a page goes to and from the system
+clipboard, and a page's file input opens the system's file dialog.
 
 A pane that hibernates, or that cagents reopens after a restart, comes
 back on the page it showed, scrolled where it was left, with its back and
 forward history.
 
-Touch input is dropped, and a page's popup becomes a new-window request.
-Only text reaches the
+A page's popup becomes a new-window request. Only text reaches the
 clipboard: a page that copies an image is refused, and a page that reads
 the clipboard with `navigator.clipboard.read` or `readText` reads its text
 only, and only once the person allows it each time. A paste is plain
@@ -250,6 +249,13 @@ Chromium's subprocesses.
   focus, however it got it, and off otherwise; a password field asks the
   input method for no composition. Until an input method composes, its
   window opens where the field was clicked, or else at the field's start.
+- A touchscreen reaches the page as touch, not as a mouse: each finger
+  the pane takes goes to Chromium from its press to its lift, and
+  Chromium makes taps and scrolls of them, as it does on a touchscreen of
+  its own. A finger's press counts as a click does for the
+  clipboard and the input method. Chromium follows up to 16 fingers;
+  more are left out. When the pane loses focus or is hidden, the host
+  cancels the fingers still on it, since their lifts go elsewhere.
 - Chromium opens a page's file dialog itself, through the desktop's file
   chooser portal.
 - Chromium downloads a file in the person's pane itself, so the page's
@@ -385,5 +391,5 @@ sharded release builds the host in the `browserless-ui` shard, beside the
 editor; the assembling job prepares the same pinned distribution and verifies
 it before packaging.
 
-The macOS bundle, touch, the per-pane DevTools bridge for agents and removing
+The macOS bundle, the per-pane DevTools bridge for agents and removing
 Servo follow in later phases of #5557.
