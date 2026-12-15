@@ -22,6 +22,8 @@ pub mod keys;
 #[cfg(feature = "engine")]
 pub mod profile_state;
 pub mod protocol;
+#[cfg(all(feature = "engine", target_os = "linux"))]
+pub mod sandbox;
 pub mod snapshot;
 #[cfg(target_os = "linux")]
 pub mod transport;

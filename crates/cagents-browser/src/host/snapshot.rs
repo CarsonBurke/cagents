@@ -172,6 +172,8 @@ pub fn handle(request: Option<Request>, page: Option<Vec<u8>>) {
                 Event::Ready {
                     protocol: wire::PROTOCOL_VERSION,
                     engine: crate::host::engine_version(),
+                    // It doesn't start without it.
+                    sandbox: wire::Sandbox::On,
                 },
                 Vec::new(),
             );

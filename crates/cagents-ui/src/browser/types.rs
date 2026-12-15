@@ -430,6 +430,9 @@ pub enum BrowserEvent {
     /// them, asks; it does once per profile, and again when its keyring is
     /// lost. Answer with [`super::BrowserHandle::import_offered`].
     OfferImport(super::ImportOffer),
+    /// The browser runs its pages outside Chromium's sandbox, for this
+    /// reason, and the person hasn't been told. Only CEF says so.
+    Unsandboxed(cagents_browser::protocol::Unsandboxed),
     Error(BrowserError),
     Crashed {
         reason: String,

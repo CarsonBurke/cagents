@@ -29,6 +29,19 @@ use crate::{client, shm, vk};
 
 /// The CEF and Chromium versions, for the UI's diagnostics. The executable
 /// links exactly the distribution these headers came from.
+/// Whether this host's pages run in Chromium's sandbox, as `main` decided
+/// before CEF started.
+static SANDBOX: OnceLock<wire::Sandbox> = OnceLock::new();
+
+/// Records whether the pages run sandboxed, for [`Event::Ready`] to say.
+pub fn set_sandbox(sandbox: wire::Sandbox) {
+    let _ = SANDBOX.set(sandbox);
+}
+
+fn sandbox() -> wire::Sandbox {
+    SANDBOX.get().copied().unwrap_or_default()
+}
+
 pub fn engine_version() -> String {
     let version = sys::CEF_VERSION
         .strip_suffix(b"\0")
@@ -426,6 +439,7 @@ pub fn handle(request: Option<Request>) {
                     Event::Ready {
                         protocol: wire::PROTOCOL_VERSION,
                         engine: engine_version(),
+                        sandbox: sandbox(),
                     },
                     Vec::new(),
                 );
@@ -441,6 +455,7 @@ pub fn handle(request: Option<Request>) {
                 Event::Ready {
                     protocol: wire::PROTOCOL_VERSION,
                     engine: engine_version(),
+                    sandbox: sandbox(),
                 },
                 Vec::new(),
             );

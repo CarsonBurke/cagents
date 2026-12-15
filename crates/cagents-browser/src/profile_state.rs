@@ -1,6 +1,8 @@
 //! What cagents keeps about the person's CEF profile beside Chromium's own
-//! files: which password store its cookies are encrypted under, and whether
-//! the person was offered an import of their sign-ins from another browser.
+//! files: which password store its cookies are encrypted under, whether
+//! the person was offered an import of their sign-ins from another browser,
+//! and why its pages last ran outside Chromium's sandbox, if the person was
+//! told.
 //!
 //! The pane host reads it before CEF starts and writes it once the store is
 //! chosen, and again when the UI says it made the offer. A profile without
@@ -16,7 +18,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     keyring::{Choice, PasswordStore},
-    protocol::ImportOffer,
+    protocol::{ImportOffer, Unsandboxed},
 };
 
 /// The file's name, in the profile's root.
@@ -29,6 +31,10 @@ pub struct ProfileState {
     pub password_store: Option<PasswordStore>,
     /// The store a launch used when the person was last offered an import.
     pub import_offered: Option<PasswordStore>,
+    /// Why the profile's pages ran outside Chromium's sandbox when the
+    /// person was told so; `None` once they run inside it again.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unsandboxed: Option<Unsandboxed>,
 }
 
 impl ProfileState {
@@ -54,6 +60,16 @@ impl ProfileState {
     /// The person was offered an import while the profile used `store`.
     pub fn offered(&mut self, store: PasswordStore) {
         self.import_offered = Some(store);
+    }
+
+    /// Records that this launch runs the profile's pages outside the
+    /// sandbox for `why`, or inside it for `None`, and whether the person
+    /// should be told: once for each reason, and again if the sandbox ran
+    /// in between.
+    pub fn unsandboxed(&mut self, why: Option<Unsandboxed>) -> bool {
+        let notify = why.is_some() && why != self.unsandboxed;
+        self.unsandboxed = why;
+        notify
     }
 
     fn path(profile: &Path) -> PathBuf {
@@ -98,6 +114,7 @@ mod tests {
         let state = ProfileState {
             password_store: Some(PasswordStore::Libsecret),
             import_offered: None,
+            unsandboxed: None,
         };
         state.save(profile.path()).unwrap();
         assert_eq!(ProfileState::load(profile.path()), state);
@@ -108,7 +125,6 @@ mod tests {
         std::fs::write(profile.path().join(FILE), b"{").unwrap();
         assert_eq!(ProfileState::load(profile.path()), ProfileState::default());
     }
-
     #[test]
     fn the_import_is_offered_once_and_again_each_time_the_keyring_is_lost() {
         use PasswordStore::*;
@@ -158,5 +174,31 @@ mod tests {
             }),
             Some(ImportOffer::New)
         );
+    }
+
+    #[test]
+    fn the_person_is_told_once_per_reason_the_pages_run_unsandboxed() {
+        let mut state = ProfileState::default();
+        assert!(
+            !state.unsandboxed(None),
+            "inside the sandbox, nothing to tell"
+        );
+        assert!(state.unsandboxed(Some(Unsandboxed::AppArmor)));
+        assert!(!state.unsandboxed(Some(Unsandboxed::AppArmor)), "told once");
+        assert!(
+            state.unsandboxed(Some(Unsandboxed::Refused)),
+            "a new reason"
+        );
+        // Fixed, then restricted again.
+        assert!(!state.unsandboxed(None));
+        assert!(state.unsandboxed(Some(Unsandboxed::Refused)));
+
+        let profile = tempfile::tempdir().unwrap();
+        state.save(profile.path()).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(profile.path().join(FILE)).unwrap(),
+            r#"{"password_store":null,"import_offered":null,"unsandboxed":"refused"}"#
+        );
+        assert!(!ProfileState::load(profile.path()).unsandboxed(Some(Unsandboxed::Refused)));
     }
 }
