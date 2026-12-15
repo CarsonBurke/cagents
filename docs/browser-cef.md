@@ -49,6 +49,22 @@ Chromium's subprocesses.
   pane.
 - Each cagents instance has its own CEF profile, `browser-cef` in its data
   directory, apart from Servo's.
+- Chromium encrypts the profile's cookies with a key it keeps in the
+  desktop keyring when the host names one (#7813). Before CEF starts, the
+  host asks the session bus, within two seconds and without asking anything
+  that prompts, which keyring the profile can use. On KDE that is KWallet 6
+  or 5 if its network wallet exists. Elsewhere, or failing that, it is the
+  Secret Service if its `default` alias names a collection, locked or not;
+  unlocking it is the desktop's usual prompt. Otherwise it is `basic`,
+  Chromium's built-in key, which anyone who can read the profile can use.
+  Chromium's own detection isn't used: with a Secret Service that has no
+  default collection, it asks for a password for a new keyring and holds
+  every cookie until it is answered.
+- A key in one store can't read cookies written under another, so the
+  store is pinned in the profile's `cagents-profile.json`. A probe that
+  times out keeps the pinned store; a different answer changes it, and the
+  cookies written before can no longer be read. The snapshot host keeps
+  `basic`: its profile is in memory and never signed in.
 - When the host exits, every open CEF pane shows that the browser stopped,
   and why when the host can tell: it couldn't start, its CEF runtime is
   missing, or it speaks another version's protocol. The next pane to open
@@ -188,6 +204,6 @@ built against. The build host and this computer use the same path, so the
 development runner prepares the distribution here too before it starts the
 host.
 
-Packaging the runtime, the macOS bundle, touch, the keyring probe, the
-per-pane DevTools bridge for agents and removing Servo follow in later
+Packaging the runtime, the macOS bundle, touch, the per-pane DevTools
+bridge for agents and removing Servo follow in later
 phases of #5557.

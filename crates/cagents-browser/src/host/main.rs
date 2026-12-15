@@ -22,6 +22,8 @@ use std::{
 };
 
 use cagents_browser::{
+    keyring::{self, PasswordStore},
+    profile_state::ProfileState,
     protocol::{self as wire, Request},
     transport::{self, Channel, Received},
 };
@@ -81,6 +83,10 @@ fn run(args: &Args, app: &mut App, channel: &Arc<Channel>) -> Result<(), String>
     // Chromium's sandbox and keeps no profile on disk; without a sandbox
     // it doesn't start.
     let snapshots = snapshot::role();
+    // The snapshot host keeps nothing on disk, so the built-in key does.
+    if !snapshots {
+        client::set_password_store(password_store(&profile));
+    }
     let settings = Settings {
         no_sandbox: i32::from(!snapshots),
         windowless_rendering_enabled: 1,
@@ -131,6 +137,30 @@ fn run(args: &Args, app: &mut App, channel: &Arc<Channel>) -> Result<(), String>
     let _ = channel.shutdown();
     let _ = reader.join();
     Ok(())
+}
+
+/// The store the person's profile keeps its cookie key in: the one it is
+/// pinned to unless the session bus says it can't be used, then the best the
+/// desktop offers. A change is pinned, so the profile's cookies are read under
+/// the store they were written under from then on.
+fn password_store(profile: &Path) -> PasswordStore {
+    let mut state = ProfileState::load(profile);
+    let probe = keyring::detect(keyring::kde_desktop(), keyring::DEADLINE);
+    let store = keyring::choose(state.password_store, probe);
+    if state.password_store != Some(store) {
+        if let Some(pinned) = state.password_store {
+            eprintln!(
+                "cagents-browser: the profile's password store changed from {} to {}; cookies stored under {0} can't be read",
+                pinned.switch(),
+                store.switch()
+            );
+        }
+        state.password_store = Some(store);
+        if let Err(error) = state.save(profile) {
+            eprintln!("cagents-browser: could not pin the profile's password store: {error}");
+        }
+    }
+    store
 }
 
 /// The host's end of the socket pair, set to close on exec at once so no
