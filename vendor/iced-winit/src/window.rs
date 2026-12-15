@@ -306,6 +306,14 @@ where
     }
 
     pub fn request_redraw(&mut self, redraw_request: RedrawRequest) {
+        if self.visibility.skips_frames() {
+            if !matches!(redraw_request, RedrawRequest::Wait) {
+                self.needs_draw = true;
+            }
+            self.redraw_at = None;
+            self.redraw_requested = false;
+            return;
+        }
         match redraw_request {
             RedrawRequest::NextFrame => {
                 self.needs_draw = true;
@@ -321,6 +329,17 @@ where
             }
             RedrawRequest::Wait => {}
         }
+    }
+
+    /// Drops pending timed redraws and animation deadlines when the window
+    /// enters a hidden or occluded state, marking it as needing a full draw
+    /// once it becomes visible again.
+    pub fn pause_for_visibility(&mut self) {
+        self.needs_draw = true;
+        self.redraw_at = None;
+        self.animation_at = None;
+        self.frame_at = None;
+        self.redraw_requested = false;
     }
 
     /// Requests a frame that draws the window's widgets.
@@ -357,6 +376,10 @@ where
     /// asked for it at once. Otherwise it is due at the display's next
     /// refresh.
     fn ask_for_frame(&mut self, cause: Cause) -> bool {
+        if self.visibility.skips_frames() {
+            self.needs_draw = true;
+            return false;
+        }
         match self.frame_pacing.request_frame(
             self.raw.as_ref(),
             Instant::now(),
@@ -476,6 +499,10 @@ where
     /// Asks for the next frame of the window's animation, if it has one,
     /// after a frame presented at `now`.
     pub fn schedule_animation(&mut self, now: Instant) {
+        if self.visibility.skips_frames() {
+            self.animation_at = None;
+            return;
+        }
         match self.animation {
             AnimationRequest::EveryFrame => {
                 // At the display's next refresh. See `frame_pacing`.

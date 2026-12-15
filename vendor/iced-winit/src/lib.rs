@@ -45,6 +45,7 @@ pub mod visibility;
 mod error;
 mod proxy;
 mod window;
+mod x11_visibility;
 
 pub use clipboard::Clipboard;
 pub use error::Error;
@@ -102,6 +103,17 @@ where
     // TODO this is new..
     let graphics_settings = settings.clone().into();
     let display_handle = event_loop.owned_display_handle();
+    let is_x11 = matches!(
+        winit::raw_window_handle::HasDisplayHandle::display_handle(
+            &display_handle
+        )
+        .map(|handle| handle.as_raw()),
+        Ok(
+            winit::raw_window_handle::RawDisplayHandle::Xlib(_)
+                | winit::raw_window_handle::RawDisplayHandle::Xcb(_)
+        )
+    );
+    platform_specific::set_x11(is_x11);
 
     let (event_sender, event_receiver) = mpsc::unbounded();
     let (proxy, worker): (Proxy<<P as Program>::Message>, _) =
@@ -609,6 +621,11 @@ where
                                     .start_send(Event::ClipboardReadCompleted { window, failed })
                                     .unwrap();
                             }
+                            Control::WindowHidden { id, hidden } => {
+                                self.sender
+                                    .start_send(Event::WindowHidden { id, hidden })
+                                    .unwrap();
+                            }
                             #[cfg(feature = "a11y")]
                             Control::Accessibility(id, event) => {
                                 self.process_event(
@@ -892,6 +909,10 @@ enum Event<Message: 'static> {
         window: Option<window::Id>,
         failed: bool,
     },
+    WindowHidden {
+        id: window::Id,
+        hidden: bool,
+    },
     #[cfg(feature = "a11y")]
     Accessibility(window::Id, iced_accessibility::accesskit::ActionRequest),
     #[cfg(feature = "a11y")]
@@ -931,6 +952,10 @@ enum Control {
     ClipboardReadCompleted {
         window: Option<window::Id>,
         failed: bool,
+    },
+    WindowHidden {
+        id: window::Id,
+        hidden: bool,
     },
     #[cfg(feature = "a11y")]
     Accessibility(window::Id, iced_accessibility::accesskit::ActionRequest),
@@ -997,6 +1022,8 @@ async fn run_instance<P>(
     let mut ui_caches = FxHashMap::default();
     let mut user_interfaces = ManuallyDrop::new(FxHashMap::default());
     let mut clipboard = Clipboard::unconnected();
+    let mut x11_visibility =
+        x11_visibility::Watcher::new(control_sender.clone(), proxy.raw.clone());
     let mut cur_dnd_surface: Option<window::Id> = None;
 
     let mut dnd_surface: Option<
@@ -1063,6 +1090,7 @@ async fn run_instance<P>(
                 &mut platform_specific_handler,
                 &mut dnd_surface,
                 &mut dnd_surface_id,
+                &mut x11_visibility,
                 is_daemon,
             )
         };
@@ -1185,6 +1213,7 @@ async fn run_instance<P>(
                 if make_visible {
                     window.raw.set_visible(true);
                 }
+                x11_visibility.watch(id, window.raw.as_ref());
 
                 events.push((
                     Some(id),
@@ -1613,8 +1642,14 @@ async fn run_instance<P>(
                         window.request_frame();
                     }
                     winit::event::WindowEvent::Occluded(occluded) => {
+                        log::debug!(
+                            target: "iced::winit::visibility",
+                            "window {id:?} occluded={occluded}"
+                        );
                         if window.visibility.set_occluded(occluded) {
                             window.request_draw();
+                        } else if window.visibility.skips_frames() {
+                            window.pause_for_visibility();
                         }
                     }
                     winit::event::WindowEvent::ThemeChanged(theme) => {
@@ -1959,6 +1994,20 @@ async fn run_instance<P>(
                         event: core::Event::ClipboardReadFailed,
                         status: core::event::Status::Ignored,
                     });
+                }
+            }
+            Event::WindowHidden { id, hidden } => {
+                if let Some(window) = window_manager.get_mut(id) {
+                    log::debug!(
+                        target: "iced::winit::visibility",
+                        "window {id:?} hidden={hidden}"
+                    );
+                    if window.visibility.set_hidden(hidden) {
+                        window.display_may_have_changed();
+                        window.request_draw();
+                    } else if window.visibility.skips_frames() {
+                        window.pause_for_visibility();
+                    }
                 }
             }
             Event::Dnd(e) => {
@@ -2483,6 +2532,7 @@ fn run_action<'a, P, C>(
         Arc<Box<dyn HasWindowHandle + Send + Sync + 'static>>,
     >,
     dnd_surface_id: &mut Option<window::Id>,
+    x11_visibility: &mut x11_visibility::Watcher,
     is_daemon: bool,
 ) -> bool
 where
@@ -2548,6 +2598,7 @@ where
             window::Action::Close(id) => {
                 let _ = ui_caches.remove(&id);
                 let _ = interfaces.remove(&id);
+                x11_visibility.unwatch(id);
                 #[cfg(feature = "a11y")]
                 {
                     _ = control_sender.start_send(Control::Cleanup(id)).ok();

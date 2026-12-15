@@ -7186,9 +7186,10 @@ impl Cagents {
     }
 
     /// Whether the window's outer corners are drawn square: always on macOS,
-    /// where AppKit rounds and clips a titled window itself.
+    /// where AppKit rounds and clips a titled window itself, and on opaque
+    /// X11 windows, which have no alpha channel to clip client-side corners.
     pub(super) fn window_corners_sharp(&self) -> bool {
-        cfg!(target_os = "macos") || self.core.window.sharp_corners
+        !crate::window_system::main_window_transparent() || self.core.window.sharp_corners
     }
 
     /// The trailing inset that keeps the interface out of the window's resize
