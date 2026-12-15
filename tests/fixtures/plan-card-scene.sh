@@ -91,6 +91,8 @@ rm -f "$config"/fixture-release.*
 cp "$here/plan-card-scene/frames.jsonl" "$config/fixture-frames.jsonl"
 printf '%s\n' 'The total now rounds once. The tax export check and the changelog are next.' \
     >"$config/fixture-reply.md"
+# The first turn settles a moment after it answers, as later ones do.
+printf '1\n' >"$config/fixture-first-turn-seconds"
 # A fresh fixture has no project open yet; opening one again is harmless.
 "$ne" cli project open "$fixture/project" >/dev/null 2>&1 || log "project open failed"
 sleep 2
