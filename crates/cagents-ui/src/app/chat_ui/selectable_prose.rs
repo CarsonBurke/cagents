@@ -33,6 +33,13 @@ pub(super) struct State {
     paragraph: std::cell::OnceCell<ParagraphBuffer>,
     flow: Option<flow_layout::Handle>,
     flow_ready: Option<Arc<flow_layout::Prepared>>,
+    /// When the reader first saw this text without its layout, and whether
+    /// it has waited [`FLOW_PLACEHOLDER_DELAY`] since and says it is loading.
+    flow_waiting: Option<iced::time::Instant>,
+    flow_placeholder: bool,
+    /// The text as last shaped before it grew long enough to be laid out off
+    /// the UI thread, drawn in its place until that layout arrives.
+    stand_in: Option<StandIn>,
     flow_projection: std::cell::RefCell<
         Option<(
             std::sync::Weak<flow_layout::Prepared>,
@@ -70,6 +77,9 @@ impl Default for State {
             paragraph: std::cell::OnceCell::new(),
             flow: None,
             flow_ready: None,
+            flow_waiting: None,
+            flow_placeholder: false,
+            stand_in: None,
             flow_projection: std::cell::RefCell::new(None),
             #[cfg(test)]
             paragraph_builds: std::cell::Cell::new(0),
@@ -80,6 +90,46 @@ impl Default for State {
             link: None,
             pressed: false,
         }
+    }
+}
+
+/// A paragraph shaped on the UI thread, with the spans and inline content it
+/// was shaped from, which its decorations are drawn from.
+struct StandIn {
+    paragraph: ParagraphBuffer,
+    spans: Arc<[Span<'static, markdown::Uri>]>,
+    inlines: Option<Arc<markdown::Inlines>>,
+}
+
+/// How long long text the reader sees stays blank while it is shaped before
+/// it says it is loading. Shaping usually finishes well within this, and a
+/// label replaced by the text a few frames later reads as a flicker.
+const FLOW_PLACEHOLDER_DELAY: std::time::Duration = std::time::Duration::from_millis(250);
+
+impl State {
+    /// What long text without its layout says in its place, if anything.
+    fn flow_label(&self, failed: bool) -> Option<&'static str> {
+        if failed {
+            Some("Text could not be displayed")
+        } else {
+            self.flow_placeholder.then_some("Loading…")
+        }
+    }
+}
+
+/// Starts shaping the long text whose widget state this is, for a row
+/// mounted around the transcript's viewport but outside it, so that its
+/// layout is usually ready by the time it scrolls into view.
+///
+/// A transcript column passes every widget state in such rows here
+/// ([`virtualized::observed_column`]); the requests it queues go out after
+/// those of the rows the reader sees.
+pub(super) fn prepare_nearby(state: &mut dyn std::any::Any) {
+    if let Some(state) = state.downcast_mut::<State>()
+        && let Some(flow) = &state.flow
+        && let Some((target, request)) = flow.borrow_mut().request_nearby()
+    {
+        flow_layout::queue_nearby(target, request);
     }
 }
 
@@ -941,6 +991,127 @@ pub(super) fn whole_formulas<'a>(
     }
     std::borrow::Cow::Owned(widened)
 }
+/// Paints a paragraph shaped on the UI thread from `spans`: its inline
+/// surfaces, Find `matches` and `selection` washes, decorations, pull request
+/// glyphs and formulas, then its glyphs.
+#[allow(clippy::too_many_arguments)]
+fn paint_shaped(
+    renderer: &mut cosmic::Renderer,
+    theme: &cosmic::Theme,
+    defaults: &renderer::Style,
+    position: Point,
+    viewport: &Rectangle,
+    paragraph: &ParagraphBuffer,
+    spans: &[Span<'static, markdown::Uri>],
+    inlines: Option<&markdown::Inlines>,
+    matches: &[std::ops::Range<usize>],
+    selection: std::ops::Range<usize>,
+    size: iced::Pixels,
+    shape: Option<Shape>,
+) {
+    let translation = position - Point::ORIGIN;
+    // Preserve inline code surfaces, emphasis, links and strike-throughs
+    // without allocating a second rich-text widget or shaped buffer.
+    for (index, span) in spans.iter().enumerate() {
+        if span.highlight.is_none() {
+            continue;
+        }
+        for bounds in paragraph.span_bounds(index) {
+            if let Some(highlight) = span.highlight {
+                renderer.fill_quad(
+                    renderer::Quad {
+                        bounds: Rectangle::new(
+                            bounds.position()
+                                - iced::Vector::new(span.padding.left, span.padding.top),
+                            bounds.size() + Size::new(span.padding.x(), span.padding.y()),
+                        ) + translation,
+                        border: highlight.border,
+                        ..Default::default()
+                    },
+                    highlight.background,
+                );
+            }
+        }
+    }
+    let formulas = formula_bytes(spans, inlines);
+    paint_ranges(
+        renderer,
+        paragraph,
+        &whole_formulas(matches, &formulas),
+        translation,
+        design::accent_wash(theme),
+    );
+    if !selection.is_empty() {
+        paint_ranges(
+            renderer,
+            paragraph,
+            &whole_formulas(&[selection], &formulas),
+            translation,
+            design::selection_wash(theme),
+        );
+    }
+    // Decorations remain visible over opaque selection/Find backgrounds.
+    for (index, span) in spans.iter().enumerate() {
+        if !span.underline && !span.strikethrough {
+            continue;
+        }
+        for bounds in paragraph.span_bounds(index) {
+            let size = span.size.unwrap_or(size);
+            let line_height = span.line_height.unwrap_or_default().to_absolute(size).0;
+            let baseline = size.0 + (line_height - size.0) / 2.0;
+            for (draw, shift) in [
+                (span.underline, size.0 * 0.08),
+                (span.strikethrough, size.0 / 2.0),
+            ] {
+                if draw {
+                    renderer.fill_quad(
+                        renderer::Quad {
+                            bounds: Rectangle::new(
+                                bounds.position()
+                                    + translation
+                                    + iced::Vector::new(0.0, baseline - shift),
+                                Size::new(bounds.width, 1.0),
+                            ),
+                            ..Default::default()
+                        },
+                        span.color.unwrap_or(defaults.text_color),
+                    );
+                }
+            }
+        }
+    }
+    for (index, glyph) in inlines.iter().flat_map(|inlines| inlines.glyphs.iter()) {
+        let Some(span) = spans.get(*index) else {
+            continue;
+        };
+        // A label wider than the line can be split even inside its
+        // glyph's room; the glyph goes once, where the label starts.
+        if let Some(bounds) = paragraph.span_bounds(*index).into_iter().next() {
+            pull_request_links::draw_glyph(
+                renderer,
+                *glyph,
+                bounds + translation,
+                span.size.unwrap_or(size).0,
+                theme,
+                *viewport,
+            );
+        }
+    }
+    if let Some(inlines) = inlines {
+        draw_formulas(
+            renderer,
+            paragraph.buffer(),
+            spans,
+            inlines,
+            translation,
+            shape.map_or(f32::INFINITY, |shape| shape.bounds.width),
+            size,
+            defaults.text_color,
+            *viewport,
+        );
+    }
+    renderer.fill_paragraph(paragraph, position, defaults.text_color, *viewport);
+}
 
 /// Draws the formulas `inlines` places among the spans laid out in
 /// `buffer`, whose origin is at `origin`, each over its box where it starts,
@@ -1062,7 +1233,31 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selectable {
         state.logical = self.logical.clone();
         if !same_flow {
             state.flow_ready = None;
+            state.flow_waiting = None;
+            state.flow_placeholder = false;
             state.flow_projection.borrow_mut().take();
+            // Text that grew long enough to be laid out off the UI thread
+            // shows as it was last shaped until its layout arrives; text of
+            // another block or transcript this widget last showed must not
+            // stand in for it. The block's new text is not at hand to compare
+            // (a pending Markdown layout has not materialized it), and only
+            // stands in until that block's own layout arrives.
+            let grew = self.flow.is_some() && same_target && same_logical;
+            state.stand_in = if grew {
+                // Text that was already long keeps standing in as it grows.
+                state
+                    .paragraph
+                    .take()
+                    .zip(state.spans.clone())
+                    .map(|(paragraph, spans)| StandIn {
+                        paragraph,
+                        spans,
+                        inlines: state.inlines.clone(),
+                    })
+                    .or(state.stand_in.take())
+            } else {
+                None
+            };
         }
         state.flow = flow;
         if state
@@ -1103,16 +1298,35 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selectable {
             flow.bind_target(self.target);
             state.flow_ready = flow.prepared();
             if let Some(ready) = &state.flow_ready {
+                state.stand_in = None;
+                state.flow_waiting = None;
+                state.flow_placeholder = false;
                 state.plain = ready.plain.clone();
                 state.inlines = ready.inlines.clone();
                 state.spans = Some(ready.spans.clone());
             }
             state.validate_selection(&state.plain.clone());
-            return layout::Node::new(limits.resolve(
-                Length::Shrink,
-                Length::Shrink,
-                flow.bounds(state.plain.len()),
-            ));
+            if flow.failed() {
+                state.stand_in = None;
+            }
+            // Text standing in for a pending layout rewraps to the current
+            // width, and takes the room it is drawn in, so the message grows
+            // once, when the layout arrives, rather than first jumping to an
+            // estimate of it.
+            if let Some(stand_in) = &mut state.stand_in {
+                match stand_in.paragraph.compare(shape.text(())) {
+                    iced::advanced::text::Difference::None => {}
+                    iced::advanced::text::Difference::Bounds => {
+                        stand_in.paragraph.resize(shape.bounds);
+                    }
+                    iced::advanced::text::Difference::Shape => state.stand_in = None,
+                }
+            }
+            let bounds = state.stand_in.as_ref().map_or_else(
+                || flow.bounds(state.plain.len()),
+                |stand_in| stand_in.paragraph.min_bounds(),
+            );
+            return layout::Node::new(limits.resolve(Length::Shrink, Length::Shrink, bounds));
         }
         if state
             .spans
@@ -1230,11 +1444,33 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selectable {
                         viewport,
                     );
                 }
+            } else if let Some(stand_in) = &state.stand_in {
+                // A streamed paragraph that just grew past the length laid
+                // out off the UI thread keeps showing its last shaped text,
+                // rather than blanking until its new layout arrives.
+                paint_shaped(
+                    renderer,
+                    theme,
+                    defaults,
+                    layout.position(),
+                    viewport,
+                    &stand_in.paragraph,
+                    &stand_in.spans,
+                    stand_in.inlines.as_deref(),
+                    &[],
+                    0..0,
+                    self.size,
+                    state.shape,
+                );
             } else if let Some(shape) = state.shape {
-                let label = if flow.borrow().failed() {
-                    "Text could not be displayed"
-                } else {
-                    "Loading…"
+                // Counts, under `CAGENTS_UI_TRACE`, the frames that show long
+                // text in view without its layout, blank or labeled.
+                let _waiting = crate::performance::ui_trace::part(
+                    crate::performance::ui_trace::Phase::Draw,
+                    "long text without layout",
+                );
+                let Some(label) = state.flow_label(flow.borrow().failed()) else {
+                    return;
                 };
                 renderer.fill_text(
                     shape.text(label.to_owned()),
@@ -1246,115 +1482,20 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selectable {
             return;
         }
         let paragraph = state.paragraph();
-        let translation = layout.position() - Point::ORIGIN;
-        // Preserve inline code surfaces, emphasis, links and strike-throughs
-        // without allocating a second rich-text widget or shaped buffer.
-        for (index, span) in self.spans.iter().enumerate() {
-            if span.highlight.is_none() {
-                continue;
-            }
-            for bounds in paragraph.span_bounds(index) {
-                if let Some(highlight) = span.highlight {
-                    renderer.fill_quad(
-                        renderer::Quad {
-                            bounds: Rectangle::new(
-                                bounds.position()
-                                    - iced::Vector::new(span.padding.left, span.padding.top),
-                                bounds.size() + Size::new(span.padding.x(), span.padding.y()),
-                            ) + translation,
-                            border: highlight.border,
-                            ..Default::default()
-                        },
-                        highlight.background,
-                    );
-                }
-            }
-        }
-        let formulas = formula_bytes(&self.spans, self.inlines.as_deref());
-        paint_ranges(
+        paint_shaped(
             renderer,
+            theme,
+            defaults,
+            layout.position(),
+            viewport,
             paragraph,
-            &whole_formulas(&self.matches, &formulas),
-            translation,
-            design::accent_wash(theme),
+            &self.spans,
+            self.inlines.as_deref(),
+            &self.matches,
+            state.anchor.min(state.end)..state.anchor.max(state.end),
+            self.size,
+            state.shape,
         );
-        let selection = state.anchor.min(state.end)..state.anchor.max(state.end);
-        if !selection.is_empty() {
-            paint_ranges(
-                renderer,
-                paragraph,
-                &whole_formulas(&[selection], &formulas),
-                translation,
-                design::selection_wash(theme),
-            );
-        }
-        // Decorations remain visible over opaque selection/Find backgrounds.
-        for (index, span) in self.spans.iter().enumerate() {
-            if !span.underline && !span.strikethrough {
-                continue;
-            }
-            for bounds in paragraph.span_bounds(index) {
-                let size = span.size.unwrap_or(self.size);
-                let line_height = span.line_height.unwrap_or_default().to_absolute(size).0;
-                let baseline = size.0 + (line_height - size.0) / 2.0;
-                for (draw, shift) in [
-                    (span.underline, size.0 * 0.08),
-                    (span.strikethrough, size.0 / 2.0),
-                ] {
-                    if draw {
-                        renderer.fill_quad(
-                            renderer::Quad {
-                                bounds: Rectangle::new(
-                                    bounds.position()
-                                        + translation
-                                        + iced::Vector::new(0.0, baseline - shift),
-                                    Size::new(bounds.width, 1.0),
-                                ),
-                                ..Default::default()
-                            },
-                            span.color.unwrap_or(defaults.text_color),
-                        );
-                    }
-                }
-            }
-        }
-        for (index, glyph) in self
-            .inlines
-            .iter()
-            .flat_map(|inlines| inlines.glyphs.iter())
-        {
-            let Some(span) = self.spans.get(*index) else {
-                continue;
-            };
-            // A label wider than the line can be split even inside its
-            // glyph's room; the glyph goes once, where the label starts.
-            if let Some(bounds) = paragraph.span_bounds(*index).into_iter().next() {
-                pull_request_links::draw_glyph(
-                    renderer,
-                    *glyph,
-                    bounds + translation,
-                    span.size.unwrap_or(self.size).0,
-                    theme,
-                    *viewport,
-                );
-            }
-        }
-        if let Some(inlines) = self.inlines.as_deref() {
-            draw_formulas(
-                renderer,
-                paragraph.buffer(),
-                &self.spans,
-                inlines,
-                translation,
-                state
-                    .shape
-                    .map_or(f32::INFINITY, |shape| shape.bounds.width),
-                self.size,
-                defaults.text_color,
-                *viewport,
-            );
-        }
-        renderer.fill_paragraph(paragraph, layout.position(), defaults.text_color, *viewport);
     }
     fn update(
         &mut self,
@@ -1372,14 +1513,20 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selectable {
             shell.invalidate_layout();
             shell.request_redraw();
         }
-        if matches!(
-            event,
-            Event::Window(iced::window::Event::RedrawRequested(_))
-        ) && layout.bounds().intersection(viewport).is_some()
+        if let Event::Window(iced::window::Event::RedrawRequested(now)) = event
+            && layout.bounds().intersection(viewport).is_some()
             && let Some(flow) = &state.flow
-            && let Some(request) = flow.borrow_mut().request()
         {
-            shell.publish(action(Action::FlowRequest(self.target, request)));
+            if let Some(request) = flow.borrow_mut().request() {
+                shell.publish(action(Action::FlowRequest(self.target, request)));
+            }
+            if state.flow_ready.is_none() {
+                let due = *state.flow_waiting.get_or_insert(*now) + FLOW_PLACEHOLDER_DELAY;
+                state.flow_placeholder = *now >= due;
+                if !state.flow_placeholder {
+                    shell.request_redraw_at(due);
+                }
+            }
         }
         if matches!(
             event,
@@ -2723,6 +2870,472 @@ mod flow_tests {
             matches!(messages[0], Message::ChatUi(Action::FlowRequest(found, _)) if found == target)
         );
         assert_eq!(tree.state.downcast_ref::<State>().paragraph_builds.get(), 0);
+    }
+
+    /// A transcript row mounted below the viewport gets its long text shaped
+    /// before the reader scrolls to it, instead of first showing a
+    /// placeholder that the text replaces a few frames later (#7921).
+    #[test]
+    fn long_text_mounted_around_the_viewport_is_shaped_before_it_is_seen() {
+        use std::cell::{Cell, RefCell};
+        use std::rc::Rc;
+        use virtualized::{Row, Viewport, observed_column};
+
+        let renderer = crate::app::tests::headless_renderer();
+        let target = Target {
+            card: CardId::new(),
+            generation: 0,
+        };
+        let cache = flow_layout::Cache::default();
+        // 2,500 bytes lays out about 580 px tall at 720 px, so with a 400 px
+        // viewport the first row is seen, the second is mounted in the
+        // column's overscan and the third is not mounted.
+        let spans: Arc<[Span<'static, markdown::Uri>]> =
+            vec![Span::new("word ".repeat(500))].into();
+        let entries = Rc::new(RefCell::new(Vec::new()));
+        let window = Rc::new(Cell::new(Some(Viewport {
+            top: 0.0,
+            height: 400.0,
+            bottom: false,
+        })));
+        let column = || {
+            let rows = (0..3u64)
+                .map(|identity| {
+                    let cache = cache.clone();
+                    let spans = spans.clone();
+                    let entries = entries.clone();
+                    Row::new(identity, 0, 580.0, None, move || {
+                        let flow = cache.entry(identity, spans.clone());
+                        entries.borrow_mut().push((identity, Rc::downgrade(&flow)));
+                        flow_text(
+                            spans.clone(),
+                            iced::Pixels(16.0),
+                            iced::Font::DEFAULT,
+                            target,
+                            None,
+                            Logical::new(identity, 0),
+                            flow,
+                        )
+                    })
+                })
+                .collect();
+            observed_column(
+                rows,
+                window.clone(),
+                || {},
+                Some(prepare_nearby),
+                flow_layout::publish_nearby,
+            )
+        };
+        let limits = layout::Limits::new(Size::ZERO, Size::new(720.0, f32::INFINITY));
+        let viewport = Rectangle::with_size(Size::new(720.0, 400.0));
+        let mut element = column();
+        let mut tree = Tree::new(&element);
+        let redraw = |element: &mut Element<'_, Message>, tree: &mut Tree| {
+            let node = element.as_widget_mut().layout(tree, &renderer, &limits);
+            let mut messages = Vec::new();
+            element.as_widget_mut().update(
+                tree,
+                &Event::Window(iced::window::Event::RedrawRequested(
+                    iced::time::Instant::now(),
+                )),
+                Layout::new(&node),
+                mouse::Cursor::Unavailable,
+                &renderer,
+                &mut iced::advanced::clipboard::Null,
+                &mut Shell::new(&mut messages),
+                &viewport,
+            );
+            messages
+                .into_iter()
+                .map(|message| match message {
+                    Message::ChatUi(Action::FlowRequest(found, request)) => {
+                        assert_eq!(found, target);
+                        entries
+                            .borrow()
+                            .iter()
+                            .find(|(_, entry)| {
+                                entry
+                                    .upgrade()
+                                    .is_some_and(|entry| entry.borrow().accepts(&request))
+                            })
+                            .map(|(identity, _)| *identity)
+                            .expect("a mounted row's request")
+                    }
+                    _ => panic!("only layout requests"),
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            redraw(&mut element, &mut tree),
+            vec![0, 1],
+            "the seen row asks first, then the one mounted below it; the unmounted one never"
+        );
+        assert!(
+            redraw(&mut element, &mut tree).is_empty(),
+            "an outstanding request is not repeated"
+        );
+
+        // Scroll far away, which evicts the rows and releases their layouts,
+        // then back: the row below the viewport is again shaped before it is
+        // seen.
+        window.set(Some(Viewport {
+            top: 100_000.0,
+            height: 400.0,
+            bottom: false,
+        }));
+        element
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &limits);
+        window.set(Some(Viewport {
+            top: 0.0,
+            height: 400.0,
+            bottom: false,
+        }));
+        element = column();
+        tree.diff(element.as_widget_mut());
+        assert_eq!(redraw(&mut element, &mut tree), vec![0, 1]);
+    }
+
+    /// Long text below the fold of a message whose top is in view is shaped
+    /// before the reader reaches it too, while text farther down the same
+    /// message than the column's overscan waits (#7921).
+    #[test]
+    fn long_text_below_the_fold_of_a_tall_message_is_shaped_before_it_is_seen() {
+        use std::cell::{Cell, RefCell};
+        use std::rc::Rc;
+        use virtualized::{Row, Viewport, observed_column};
+
+        let renderer = crate::app::tests::headless_renderer();
+        let target = Target {
+            card: CardId::new(),
+            generation: 0,
+        };
+        let cache = flow_layout::Cache::default();
+        // Each paragraph lays out about 580 px tall at 720 px: the first is
+        // seen in a 400 px viewport, the second starts within the 600 px
+        // overscan below it and the third beyond it.
+        let spans: Arc<[Span<'static, markdown::Uri>]> =
+            vec![Span::new("word ".repeat(500))].into();
+        let entries = Rc::new(RefCell::new(Vec::new()));
+        let window = Rc::new(Cell::new(Some(Viewport {
+            top: 0.0,
+            height: 400.0,
+            bottom: false,
+        })));
+        let message = {
+            let cache = cache.clone();
+            let spans = spans.clone();
+            let entries = entries.clone();
+            Row::new(0, 0, 1_750.0, None, move || {
+                widget::column::with_children((0..3u64).map(|paragraph| {
+                    let flow = cache.entry(paragraph, spans.clone());
+                    entries.borrow_mut().push((paragraph, Rc::downgrade(&flow)));
+                    flow_text(
+                        spans.clone(),
+                        iced::Pixels(16.0),
+                        iced::Font::DEFAULT,
+                        target,
+                        None,
+                        Logical::new(paragraph, 0),
+                        flow,
+                    )
+                }))
+                .into()
+            })
+        };
+        let mut element = observed_column(
+            vec![message],
+            window,
+            || {},
+            Some(prepare_nearby),
+            flow_layout::publish_nearby,
+        );
+        let mut tree = Tree::new(&element);
+        let limits = layout::Limits::new(Size::ZERO, Size::new(720.0, f32::INFINITY));
+        let node = element
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &limits);
+        assert!(
+            node.size().height > 1_600.0,
+            "one message taller than the overscan"
+        );
+        let mut messages = Vec::new();
+        element.as_widget_mut().update(
+            &mut tree,
+            &Event::Window(iced::window::Event::RedrawRequested(
+                iced::time::Instant::now(),
+            )),
+            Layout::new(&node),
+            mouse::Cursor::Unavailable,
+            &renderer,
+            &mut iced::advanced::clipboard::Null,
+            &mut Shell::new(&mut messages),
+            &Rectangle::with_size(Size::new(720.0, 400.0)),
+        );
+        let requested: Vec<_> = messages
+            .into_iter()
+            .map(|message| match message {
+                Message::ChatUi(Action::FlowRequest(_, request)) => entries
+                    .borrow()
+                    .iter()
+                    .find(|(_, entry)| {
+                        entry
+                            .upgrade()
+                            .is_some_and(|entry| entry.borrow().accepts(&request))
+                    })
+                    .map(|(paragraph, _)| *paragraph)
+                    .expect("a mounted paragraph's request"),
+                _ => panic!("only layout requests"),
+            })
+            .collect();
+        assert_eq!(requested, vec![0, 1]);
+    }
+
+    /// Text not yet bound to a transcript asks for nothing from the nearby
+    /// pass, and stays free to ask once it is, rather than wait on a request
+    /// no one sends.
+    #[test]
+    fn unbound_text_is_not_left_waiting_on_a_nearby_request() {
+        let cache = flow_layout::Cache::default();
+        let flow = cache.entry(0, vec![Span::new("w".repeat(4096))].into());
+        flow.borrow_mut()
+            .configure(720.0, iced::Pixels(16.0), iced::Font::DEFAULT);
+        assert!(flow.borrow_mut().request_nearby().is_none());
+        flow.borrow_mut().bind_target(Target {
+            card: CardId::new(),
+            generation: 0,
+        });
+        assert!(flow.borrow_mut().request_nearby().is_some());
+    }
+
+    /// A paragraph streaming past the length laid out off the UI thread keeps
+    /// its last shaped text until its new layout arrives, instead of going
+    /// blank or saying it is loading for a few frames (#7921).
+    #[test]
+    fn text_that_grows_into_flow_layout_keeps_its_last_shape_until_ready() {
+        let renderer = crate::app::tests::headless_renderer();
+        let target = Target {
+            card: CardId::new(),
+            generation: 0,
+        };
+        let limits = layout::Limits::new(Size::ZERO, Size::new(720.0, f32::INFINITY));
+        let short: Arc<[Span<'static, markdown::Uri>]> =
+            vec![Span::new("word ".repeat(300))].into();
+        let mut element = logical_text(
+            short.clone(),
+            iced::Pixels(16.0),
+            iced::Font::DEFAULT,
+            target,
+            None,
+            Logical::new(3, 0),
+        );
+        let mut tree = Tree::new(&element);
+        element
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &limits);
+        assert!(tree.state.downcast_ref::<State>().paragraph.get().is_some());
+
+        // As the transcript builds it: a block whose layout is pending has
+        // no text at hand yet.
+        let long: Arc<[Span<'static, markdown::Uri>]> = vec![Span::new("word ".repeat(600))].into();
+        let cache = flow_layout::Cache::default();
+        let flow = cache.entry(3, long.clone());
+        element = flow_source(
+            iced::Pixels(16.0),
+            iced::Font::DEFAULT,
+            target,
+            None,
+            Logical::new(3, 0),
+            flow,
+        );
+        tree.diff(element.as_widget_mut());
+        let node = element
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &limits);
+        let state = tree.state.downcast_ref::<State>();
+        assert!(state.flow.is_some() && state.flow_ready.is_none());
+        assert!(state.paragraph.get().is_none());
+        let stand_in = state
+            .stand_in
+            .as_ref()
+            .expect("the text as last shaped stands in until its layout arrives");
+        assert!(
+            Arc::ptr_eq(&stand_in.spans, &short),
+            "with the spans its decorations are drawn from"
+        );
+        assert_eq!(
+            node.size().height,
+            stand_in.paragraph.min_bounds().height,
+            "in the room it is drawn in, not an estimate of the new layout"
+        );
+
+        // A narrower pane rewraps it rather than letting it overflow.
+        let narrow = layout::Limits::new(Size::ZERO, Size::new(360.0, f32::INFINITY));
+        let narrowed = element
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &narrow);
+        let stand_in = tree.state.downcast_ref::<State>().stand_in.as_ref();
+        let stand_in = stand_in.expect("still standing in");
+        assert!(stand_in.paragraph.min_bounds().width <= 360.0);
+        assert!(narrowed.size().height > node.size().height);
+        assert_eq!(
+            narrowed.size().height,
+            stand_in.paragraph.min_bounds().height
+        );
+        element
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &limits);
+
+        assert!(cache.complete_fixture());
+        element
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &limits);
+        let state = tree.state.downcast_ref::<State>();
+        assert!(state.flow_ready.is_some());
+        assert!(state.stand_in.is_none(), "and goes once it has");
+
+        // Another block this widget showed before never stands in.
+        let mut element = logical_text(
+            vec![Span::new("other ".repeat(300))].into(),
+            iced::Pixels(16.0),
+            iced::Font::DEFAULT,
+            target,
+            None,
+            Logical::new(4, 0),
+        );
+        let mut tree = Tree::new(&element);
+        element
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &limits);
+        let long: Arc<[Span<'static, markdown::Uri>]> = vec![Span::new("word ".repeat(600))].into();
+        element = flow_text(
+            long.clone(),
+            iced::Pixels(16.0),
+            iced::Font::DEFAULT,
+            target,
+            None,
+            Logical::new(3, 0),
+            cache.entry(3, long),
+        );
+        tree.diff(element.as_widget_mut());
+        element
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &limits);
+        assert!(tree.state.downcast_ref::<State>().stand_in.is_none());
+    }
+
+    /// Text too long to shape in a moment waits until it is seen, and a
+    /// worker that frees up shapes a seen row's text before a nearby one's.
+    #[test]
+    fn nearby_shaping_is_bounded_and_waits_behind_seen_text() {
+        let cache = flow_layout::Cache::default();
+        let target = Target {
+            card: CardId::new(),
+            generation: 0,
+        };
+        let entry = |identity: u64, bytes: usize| {
+            let flow = cache.entry(identity, vec![Span::new("w".repeat(bytes))].into());
+            {
+                let mut flow = flow.borrow_mut();
+                flow.configure(720.0, iced::Pixels(16.0), iced::Font::DEFAULT);
+                flow.bind_target(target);
+            }
+            flow
+        };
+        let huge = entry(0, 65 * 1024);
+        assert!(huge.borrow_mut().request_nearby().is_none());
+        assert!(huge.borrow_mut().request().is_some());
+
+        let nearby = entry(1, 4096);
+        let seen = entry(2, 4096);
+        let (_, nearby_request) = nearby.borrow_mut().request_nearby().expect("nearby");
+        let seen_request = seen.borrow_mut().request().expect("seen");
+        // Both found the worker busy; neither epoch is the current one.
+        nearby.borrow_mut().defer(&nearby_request, u64::MAX);
+        seen.borrow_mut().defer(&seen_request, u64::MAX);
+        let retried = flow_layout::deferred_requests(target);
+        assert_eq!(retried.len(), 2);
+        assert!(seen.borrow().accepts(&retried[0]));
+        assert!(nearby.borrow().accepts(&retried[1]));
+    }
+
+    /// Long text in view whose layout is still being shaped stays blank for a
+    /// moment rather than flashing a label, and says it is loading only once
+    /// shaping takes noticeably long.
+    #[test]
+    fn long_text_says_it_is_loading_only_after_a_delay() {
+        let renderer = crate::app::tests::headless_renderer();
+        let spans: Arc<[Span<'static, markdown::Uri>]> =
+            vec![Span::new("word ".repeat(1_000))].into();
+        let cache = flow_layout::Cache::default();
+        let flow = cache.entry(5, spans.clone());
+        let target = Target {
+            card: CardId::new(),
+            generation: 0,
+        };
+        let mut element = flow_text(
+            spans,
+            iced::Pixels(16.0),
+            iced::Font::DEFAULT,
+            target,
+            None,
+            Logical::new(5, 0),
+            flow.clone(),
+        );
+        let mut tree = Tree::new(&element);
+        let limits = layout::Limits::new(Size::ZERO, Size::new(720.0, f32::INFINITY));
+        let node = element
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &limits);
+        let viewport = Rectangle::with_size(Size::new(720.0, 400.0));
+        let seen = iced::time::Instant::now();
+        let mut redraw = |at: iced::time::Instant| {
+            let mut messages = Vec::new();
+            let mut shell = Shell::new(&mut messages);
+            element.as_widget_mut().update(
+                &mut tree,
+                &Event::Window(iced::window::Event::RedrawRequested(at)),
+                Layout::new(&node),
+                mouse::Cursor::Unavailable,
+                &renderer,
+                &mut iced::advanced::clipboard::Null,
+                &mut shell,
+                &viewport,
+            );
+            let request = shell.redraw_request();
+            (
+                tree.state.downcast_ref::<State>().flow_label(false),
+                request,
+                messages,
+            )
+        };
+        let (label, due, messages) = redraw(seen);
+        assert_eq!(label, None, "blank at first");
+        assert_eq!(
+            due,
+            iced::window::RedrawRequest::At(seen + FLOW_PLACEHOLDER_DELAY),
+            "with a frame due when the label would show"
+        );
+        let [Message::ChatUi(Action::FlowRequest(_, request))] = &messages[..] else {
+            panic!("the seen text asks for its layout at once");
+        };
+        assert_eq!(redraw(seen + FLOW_PLACEHOLDER_DELAY).0, Some("Loading…"));
+        assert_eq!(
+            tree.state.downcast_ref::<State>().flow_label(true),
+            Some("Text could not be displayed"),
+            "a failure says so at once"
+        );
+
+        // Hand the outstanding request back so the fixture can complete it.
+        flow.borrow_mut().defer(request, u64::MAX);
+        assert!(cache.complete_fixture());
+        element
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &limits);
+        let state = tree.state.downcast_ref::<State>();
+        assert!(state.flow_ready.is_some());
+        assert_eq!(state.flow_label(false), None);
     }
 
     #[test]
