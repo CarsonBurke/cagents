@@ -8535,8 +8535,8 @@ mod tests {
     /// A press of any button beyond a transient surface, Back and Forward
     /// and the rest included, or a touch, dismisses it, and nothing beneath
     /// answers; a press on the surface itself does not. So it is over every
-    /// kind of layer: one beside its base, one that takes the keyboard, and
-    /// one that owns its region.
+    /// kind of layer: one beside its base, one that takes the keyboard, one
+    /// that owns its region, and one that hides its base.
     #[test]
     fn any_press_beyond_a_click_away_surface_dismisses_it() {
         use cosmic::iced::touch;
@@ -8561,10 +8561,11 @@ mod tests {
             match kind {
                 0 => layer(base.into(), front),
                 1 => focus_holding_layer(base.into(), front, true),
-                _ => covering_layer(base.into(), front),
+                2 => covering_layer(base.into(), front),
+                _ => exclusive_layer(base.into(), Some(front)),
             }
         };
-        for kind in 0..3 {
+        for kind in 0..4 {
             let mut element = view(kind);
             let mut tree = Tree::new(element.as_widget());
             let beyond = Point::new(200.0, 200.0);
