@@ -1495,13 +1495,14 @@ mod tests {
     fn session_listing_frames_match_the_recording() {
         use crate::agent_execution::{
             Authority,
-            directory::{
-                Context, Listed, Listing, ListingWithAnswerers, Members, Scope, Sessions,
-                SessionsWithPlacement,
-            },
+            directory::{Listed, Listing, ListingWithAnswerers, Members},
         };
         // Recorded with CAGENTS_RECORD_WIRE_FORMAT=1; the payload never
-        // changes shape afterwards.
+        // changes shape afterwards. A capability fixture holds one request and
+        // one response, so this records the channel form; the scope form's
+        // `Listed::Scope` and `Listing::Sessions` are the baseline reads' own
+        // types. `answerers_left_out` is sent whatever `answerers` asked; it
+        // counts only what a read without them left out.
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/wire-formats/capabilities/agent.session_listing.v1.json");
         let proof = HostSessionProof {
@@ -1511,79 +1512,41 @@ mod tests {
         };
         let feature = SessionListing::CAPABILITY;
         let channel = crate::model::ChannelId::from_uuid(uuid::Uuid::from_u128(1));
+        let request = NamedEnvelope::new(
+            305,
+            41,
+            proof.clone(),
+            feature,
+            SessionListing {
+                authority: Authority::default(),
+                listed: Listed::Channel(Some(channel)),
+                answerers: true,
+            },
+        )
+        .unwrap();
+        let listing = ListingWithAnswerers {
+            listing: Listing::Members(Members {
+                channel,
+                caller: None,
+                sessions: Vec::new(),
+            }),
+            answerers_left_out: 2,
+        };
+        let response = NamedEnvelope::new(305, 41, proof, feature, listing.clone()).unwrap();
+        assert_eq!(
+            response.decode_payload::<ListingWithAnswerers>().unwrap(),
+            listing
+        );
         let mut frames = serde_json::Map::new();
         frames.insert("feature".into(), feature.name().into());
-        // A channel's members read with the answerers' sessions, and a
-        // project's sessions read without them. `answerers_left_out` is sent
-        // either way; it counts only what a read without them left out.
-        let reads = [
-            (
-                "request",
-                "response",
-                Listed::Channel(Some(channel)),
-                true,
-                Listing::Members(Members {
-                    channel,
-                    caller: None,
-                    sessions: Vec::new(),
-                }),
-                2,
-            ),
-            (
-                "scope_request",
-                "scope_response",
-                Listed::Scope(Scope::Project("/repo".into())),
-                false,
-                Listing::Sessions(SessionsWithPlacement {
-                    context: Context {
-                        sessions: Sessions {
-                            caller: None,
-                            scope: Scope::Project("/repo".into()),
-                            sessions: Vec::new(),
-                        },
-                        lineage_channel: None,
-                    },
-                    placement: Default::default(),
-                }),
-                2,
-            ),
-        ];
-        for (request_name, response_name, listed, answerers, listing, left_out) in reads {
-            let request = NamedEnvelope::new(
-                305,
-                41,
-                proof.clone(),
-                feature,
-                SessionListing {
-                    authority: Authority::default(),
-                    listed: listed.clone(),
-                    answerers,
-                },
-            )
-            .unwrap();
-            assert_eq!(
-                request.decode_payload::<SessionListing>().unwrap().listed,
-                listed
-            );
-            let listing = ListingWithAnswerers {
-                listing,
-                answerers_left_out: left_out,
-            };
-            let response =
-                NamedEnvelope::new(305, 41, proof.clone(), feature, listing.clone()).unwrap();
-            assert_eq!(
-                response.decode_payload::<ListingWithAnswerers>().unwrap(),
-                listing
-            );
-            for (name, envelope) in [(request_name, request), (response_name, response)] {
-                let mut bytes = Vec::new();
-                write_frame(&mut bytes, &envelope.wire()).unwrap();
-                let mut hex = String::new();
-                for byte in bytes {
-                    write!(hex, "{byte:02x}").unwrap();
-                }
-                frames.insert(name.into(), hex.into());
+        for (name, envelope) in [("request", request), ("response", response)] {
+            let mut bytes = Vec::new();
+            write_frame(&mut bytes, &envelope.wire()).unwrap();
+            let mut hex = String::new();
+            for byte in bytes {
+                write!(hex, "{byte:02x}").unwrap();
             }
+            frames.insert(name.into(), hex.into());
         }
         let current = serde_json::Value::Object(frames);
         if std::env::var_os("CAGENTS_RECORD_WIRE_FORMAT").is_some() {
