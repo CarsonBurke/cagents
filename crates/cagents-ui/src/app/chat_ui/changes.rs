@@ -691,8 +691,9 @@ impl Runtime {
                 if file.imported > 0 {
                     detail.push_str(" · Earlier history");
                 }
+                let shown = self.shown_change_path(&file.key.path);
                 let mut file_rows: Vec<Element<'_, Message>> = vec![
-                    crate::ui_controls::fade_text(&file.key.path)
+                    crate::ui_controls::fade_text(shown.clone())
                         .edge(crate::ui_controls::FadeEdge::Start)
                         .font(iced::Font::MONOSPACE)
                         .width(Length::Fill)
@@ -706,7 +707,7 @@ impl Runtime {
                     file_rows.push(
                         widget::row::with_children(vec![
                             design::caption("from").into(),
-                            crate::ui_controls::FadeText::caption(from.as_str())
+                            crate::ui_controls::FadeText::caption(self.shown_change_path(from))
                                 .edge(crate::ui_controls::FadeEdge::Start)
                                 .width(Length::Fill)
                                 .into(),
@@ -718,10 +719,11 @@ impl Runtime {
                 files.push(crate::interaction::tooltip(
                     widget::button::custom(widget::column::with_children(file_rows).spacing(2))
                         .name(format!(
-                            "View reported edits for {}. {detail}{}",
-                            file.key.path,
+                            "View reported edits for {shown}. {detail}{}",
                             match &file.kind {
-                                chat::ChangeKind::Renamed { from } => format!(". from {from}"),
+                                chat::ChangeKind::Renamed { from } => {
+                                    format!(". from {}", self.shown_change_path(from))
+                                }
                                 _ => String::new(),
                             }
                         ))
@@ -733,7 +735,7 @@ impl Runtime {
                             readable
                                 .then(|| action(Action::ChangeSelect(target, file.key.clone()))),
                         ),
-                    format!("{}\n{detail}", file.key.path),
+                    format!("{shown}\n{detail}"),
                 ));
             }
             if summary.files.is_empty() {
@@ -865,13 +867,21 @@ impl Runtime {
         )
     }
 
+    /// A reported path as the panel shows it: within the conversation's
+    /// folder, relative to it, as its edit cards show it; elsewhere, from the
+    /// home directory. A provider that reports paths in full would otherwise
+    /// fill the panel with the folder's place, home directory and all.
+    fn shown_change_path<'a>(&self, path: &'a str) -> std::borrow::Cow<'a, str> {
+        super::turn::shown_path(path, self.working_directory())
+    }
+
     fn change_detail(&self, readable: bool, width: f32) -> Element<'_, Message> {
         let target = self.target;
         let Some(key) = &self.changes.selected else {
             return design::caption("Choose a file to review its reported edits.").into();
         };
         let interrupted = matches!(self.changes.edits_error, Some(LoadError::Interrupted));
-        let path = design::body(&key.path)
+        let path = design::body(self.shown_change_path(&key.path))
             .font(iced::Font::MONOSPACE)
             .width(Length::Fill);
         let mut rows: Vec<Element<'_, Message>> = match self.changes.resolved_path.as_deref() {
@@ -1732,6 +1742,57 @@ mod tests {
             texts(&mut panel, iced::Size::new(360.0, 600.0))
                 .iter()
                 .any(|line| line == UNANSWERED)
+        );
+    }
+
+    /// A provider that reports paths in full doesn't fill the panel with the
+    /// conversation folder's place: its files read as its edit cards name them.
+    #[test]
+    fn the_panel_names_files_within_the_conversation_folder_relative_to_it() {
+        use super::super::{test_support::texts, tests::live_runtime};
+
+        let (mut runtime, _handle) = live_runtime(crate::agent::Provider::Claude, Vec::new());
+        runtime.session.launch.recipe.working_directory = PathBuf::from("/work/tree");
+        let file = |path: &str, kind| chat::FileChangeSummary {
+            ownership_unverified: false,
+            resolved_path: None,
+            revision: 1,
+            key: key(path),
+            kind,
+            succeeded: 1,
+            pending: 0,
+            failed: 0,
+            additions: Some(1),
+            deletions: Some(0),
+            imported: 0,
+        };
+        let files = vec![
+            file(
+                "/work/tree/src/moved.rs",
+                chat::ChangeKind::Renamed {
+                    from: "/work/tree/src/old.rs".to_owned(),
+                },
+            ),
+            file("/elsewhere/notes.md", chat::ChangeKind::Updated),
+        ];
+        runtime.changes.list = Some(chat::FileChangesSummary {
+            total_files: files.len(),
+            files,
+            ..Default::default()
+        });
+        runtime.changes.show();
+        runtime.changes.select(key("/work/tree/src/moved.rs"));
+        let mut panel = runtime.changes_view(900.0);
+        let lines = texts(&mut panel, iced::Size::new(900.0, 600.0));
+        for shown in ["src/moved.rs", "src/old.rs", "/elsewhere/notes.md"] {
+            assert!(
+                lines.iter().any(|line| line == shown),
+                "{shown} in {lines:?}"
+            );
+        }
+        assert!(
+            lines.iter().all(|line| !line.contains("/work/tree")),
+            "{lines:?}"
         );
     }
 

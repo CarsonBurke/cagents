@@ -214,7 +214,7 @@ impl Runtime {
         })
     }
 
-    fn working_directory(&self) -> &Path {
+    pub(super) fn working_directory(&self) -> &Path {
         self.session.launch.recipe.working_directory.as_path()
     }
 
