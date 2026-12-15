@@ -192,6 +192,26 @@ fn a_pacer_starts_one_more_frame_per_refresh_for_input() {
     );
 }
 
+// A reply that draws before a key in the same refresh takes its own frame,
+// so the key still draws at once.
+#[test]
+fn a_reply_leaves_the_input_frame_to_input() {
+    let mut pacer = Pacer::default();
+    let start = Instant::now();
+
+    assert_eq!(pacer.request(start, Cause::Content, hz_60), None);
+    pacer.frame_started(start);
+    assert_eq!(pacer.request(start + MS(5), Cause::Reply, hz_60), None);
+    assert_eq!(pacer.frame_started(start + MS(5)), Cause::Reply);
+
+    assert_eq!(pacer.request(start + MS(8), Cause::Input, hz_60), None);
+    assert_eq!(pacer.frame_started(start + MS(8)), Cause::Input);
+    assert_eq!(
+        pacer.request(start + MS(10), Cause::Reply, hz_60),
+        Some(start + HZ_60)
+    );
+}
+
 // The first frame in a refresh is its paced frame, whatever asked for it, so
 // input in the same refresh after it may still draw at once, but only once.
 // A frame the grid held for input counts the same way as one drawn at once.

@@ -116,6 +116,7 @@ where
                 redraw_requested: false,
                 input_pending: false,
                 replies: None,
+                awaits_reply: false,
                 pointer_buttons: 0,
                 resize_enabled: false,
                 visibility: crate::visibility::Visibility::default(),
@@ -270,6 +271,9 @@ where
     /// Until when, and for how many more frames, a frame asked for may show
     /// the answer to handled input.
     replies: Option<(Instant, u8)>,
+    /// Whether the input not yet handled may be answered later, as a key is
+    /// by a terminal's echo.
+    awaits_reply: bool,
     /// How many pointer buttons are held, so that a drag counts as input.
     pointer_buttons: u8,
     pub resize_enabled: bool,
@@ -369,6 +373,8 @@ where
     /// a key, a click, a scroll, a drag or a resize, makes a frame asked for
     /// until it has been handled a frame for input. Hovering, moving the
     /// window and focus changes are not: their frames keep the display's pace.
+    /// A key, IME text or a click may also be answered later; a scroll, drag
+    /// or resize is answered in its own frame.
     pub fn note_event(&mut self, event: &winit::event::WindowEvent) {
         use winit::event::{ElementState, WindowEvent};
 
@@ -376,6 +382,7 @@ where
             WindowEvent::PointerButton { state, .. } => {
                 self.pointer_buttons = match state {
                     ElementState::Pressed => {
+                        self.awaits_reply = true;
                         self.pointer_buttons.saturating_add(1)
                     }
                     ElementState::Released => {
@@ -384,15 +391,23 @@ where
                 };
                 true
             }
-            WindowEvent::Focused(false) | WindowEvent::PointerLeft { .. } => {
+            // A mouse leaving the window mid-drag still holds its button,
+            // but a touch that leaves has been cancelled.
+            WindowEvent::Focused(false)
+            | WindowEvent::PointerLeft {
+                kind: winit::event::PointerKind::Touch(_),
+                ..
+            } => {
                 self.pointer_buttons = 0;
                 false
             }
+            WindowEvent::KeyboardInput { .. } | WindowEvent::Ime(_) => {
+                self.awaits_reply = true;
+                true
+            }
             WindowEvent::PointerMoved { .. }
             | WindowEvent::DragMoved { .. } => self.pointer_buttons > 0,
-            WindowEvent::KeyboardInput { .. }
-            | WindowEvent::Ime(_)
-            | WindowEvent::MouseWheel { .. }
+            WindowEvent::MouseWheel { .. }
             | WindowEvent::PinchGesture { .. }
             | WindowEvent::PanGesture { .. }
             | WindowEvent::RotationGesture { .. }
@@ -408,11 +423,14 @@ where
     /// Notes that the window's input has been handled, and any frame it
     /// needs requested.
     ///
-    /// The next two frames may show its answer, if they start soon: the
-    /// input's own frame, and one after it for an answer that arrives later,
-    /// such as a terminal's echo of a key.
+    /// After a key, IME text or a click, the next two frames for it may
+    /// show its answer, if they start soon: the input's own frame, and one
+    /// after it for an answer that arrives later, such as a terminal's echo
+    /// of a key.
     pub fn input_handled(&mut self) {
-        if std::mem::take(&mut self.input_pending) {
+        if std::mem::take(&mut self.input_pending)
+            && std::mem::take(&mut self.awaits_reply)
+        {
             self.replies = Some((Instant::now() + INPUT_REPLY_WAIT, 2));
         }
     }
@@ -475,10 +493,12 @@ where
     /// for the display.
     pub fn frame_started(&mut self) {
         self.frame_at = None;
-        self.replies = self.replies.and_then(|(until, frames)| {
-            Some((until, frames.checked_sub(1).filter(|&left| left > 0)?))
-        });
-        self.frame_pacing.frame_started(Instant::now());
+        // An animation's or content's frame leaves the answer its frame.
+        if self.frame_pacing.frame_started(Instant::now()) >= Cause::Input {
+            self.replies = self.replies.and_then(|(until, frames)| {
+                Some((until, frames.checked_sub(1).filter(|&left| left > 0)?))
+            });
+        }
     }
 
     pub fn request_input_method(&mut self, input_method: InputMethod) {

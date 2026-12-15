@@ -76,11 +76,13 @@ impl FramePacing {
         due
     }
 
-    /// Notes that a frame started at `now`. It satisfies every frame asked
-    /// for until then, including one still due.
-    pub(crate) fn frame_started(&mut self, now: Instant) {
-        if let Self::Paced(pacer) = self {
-            pacer.frame_started(now);
+    /// Notes that a frame started at `now`, and returns why it was asked
+    /// for: as far as the platform paces frames, for content. It satisfies
+    /// every frame asked for until then, including one still due.
+    pub(crate) fn frame_started(&mut self, now: Instant) -> Cause {
+        match self {
+            Self::Platform => Cause::Content,
+            Self::Paced(pacer) => pacer.frame_started(now),
         }
     }
 
@@ -150,18 +152,26 @@ impl Refresh {
     /// Whether a frame for `cause` may still start in this refresh.
     fn admits(&self, cause: Cause) -> bool {
         !self.paced
-            || (cause >= Cause::Input && !self.input)
-            || (cause == Cause::Reply && !self.reply)
+            || match cause {
+                Cause::Content => false,
+                Cause::Input => !self.input,
+                Cause::Reply => !self.reply || !self.input,
+            }
     }
 
-    /// Counts a frame for `cause` in the first slot it may take.
+    /// Counts a frame for `cause` in the first slot it may take. A reply
+    /// takes the input frame only once its own is taken, so that input later
+    /// in the refresh keeps its frame.
     fn count(&mut self, cause: Cause) {
         if !self.paced {
             self.paced = true;
-        } else if cause >= Cause::Input && !self.input {
-            self.input = true;
-        } else if cause == Cause::Reply {
-            self.reply = true;
+        } else {
+            match cause {
+                Cause::Content => {}
+                Cause::Input => self.input = true,
+                Cause::Reply if !self.reply => self.reply = true,
+                Cause::Reply => self.input = true,
+            }
         }
     }
 }
@@ -194,16 +204,18 @@ impl Pacer {
         }
     }
 
-    /// Notes that a frame started at `now`. It satisfies every frame asked
-    /// for until then.
-    pub fn frame_started(&mut self, now: Instant) {
+    /// Notes that a frame started at `now`, and returns why it was asked
+    /// for. It satisfies every frame asked for until then.
+    pub fn frame_started(&mut self, now: Instant) -> Cause {
         let interval = self.interval.unwrap_or(DEFAULT_REFRESH_INTERVAL);
         let grid = *self.grid.get_or_insert(now);
         let refresh = latest_refresh(grid, interval, now);
+        let cause = std::mem::take(&mut self.requested);
         let mut frames = self.frames_in(refresh);
-        frames.count(std::mem::take(&mut self.requested));
+        frames.count(cause);
         self.refresh = frames;
         self.last_frame = Some(now);
+        cause
     }
 
     /// Forgets the refresh interval, because the window may now be on
