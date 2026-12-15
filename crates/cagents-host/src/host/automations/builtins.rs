@@ -84,9 +84,10 @@ fn seed_one(host: &SharedHost, key: &str, legacy_file: Option<&Path>) -> Result<
     let Some(project) = project else {
         return Ok(false);
     };
+    // It runs in the project's own checkout, not its Git directory.
     let target = Target {
-        repository: project.repository.clone(),
-        directory: project.repository,
+        directory: crate::workspace_model::primary_checkout(&project.repository).to_path_buf(),
+        repository: project.repository,
         placement: None,
     };
     let definition = builtin::default(key, target).ok_or("Unknown built-in automation")?;
