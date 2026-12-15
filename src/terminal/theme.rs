@@ -222,22 +222,24 @@ mod tests {
     }
 
     #[test]
-    fn drawings_and_blank_cells_keep_their_colors() {
+    fn drawings_keep_their_colors_and_blank_cells_follow_the_text() {
         let (black, background) = (rgb(0x3b4252), rgb(0x101010));
         let mut ink = LegibleInk::default();
-        for text in [
-            "",
-            "\u{2500}",
-            "\u{2580}",
-            "\u{2588}",
-            "\u{e0b0}",
-            "\u{1fb00}",
-        ] {
+        for text in ["\u{2500}", "\u{2580}", "\u{2588}", "\u{e0b0}", "\u{1fb00}"] {
             assert_eq!(ink.ink(text, black, background, true), black, "{text:?}");
         }
-        // A space is lifted with the text around it, so a selection, drawn
-        // in the foreground, stays one color across the words it covers.
-        for text in ["x", " ", "\u{2800}\u{28ff}", "\u{25a0}"] {
+        // A space or an empty cell is lifted with the text around it, so a
+        // selection, drawn in the foreground, stays one color across the
+        // words it covers.
+        for text in [
+            "x",
+            " ",
+            "",
+            "\u{2800}\u{28ff}",
+            "\u{25a0}",
+            "\u{e0a0}",
+            "\u{1fbf7}",
+        ] {
             assert_ne!(ink.ink(text, black, background, true), black, "{text:?}");
         }
         // Text a program drew in its background's own color was hidden on
@@ -484,9 +486,10 @@ impl From<ThemeColor> for super::Rgb {
 /// bright chip keeps its contrast.
 ///
 /// Text a program drew in exactly its background's color is left hidden,
-/// as it meant, unless that color is one of the theme's sixteen, which the
-/// theme rather than the program chose: Solarized Dark's bright black, which
-/// fish draws its autosuggestions in, is that theme's background.
+/// as it meant, unless the theme rather than the program put the two
+/// together: one of the theme's sixteen colors on the terminal's own
+/// background, as Solarized Dark's bright black, which fish draws its
+/// autosuggestions in, is that theme's background.
 ///
 /// Block, box-drawing and Powerline glyphs are drawings whose edges meet
 /// the cells beside them, such as a half block pairing two colors into an
@@ -501,7 +504,8 @@ pub struct LegibleInk {
 
 impl LegibleInk {
     /// `themed` says the text's color is one of the theme's sixteen ANSI
-    /// colors rather than one the program chose itself.
+    /// colors and the cell's background is the terminal's own, so the theme
+    /// rather than the program chose both.
     pub fn ink(
         &mut self,
         text: &str,
@@ -509,15 +513,14 @@ impl LegibleInk {
         background: super::Rgb,
         themed: bool,
     ) -> super::Rgb {
-        // A space is lifted with its neighbours, because a selection and an
-        // underline are drawn in a cell's foreground. Text a program drew in
-        // its own background's color is hidden on purpose, as an editor
-        // hides the filler past a buffer's end.
-        match text.chars().next() {
-            None => return foreground,
-            Some(first) if is_cell_drawing(first) => return foreground,
-            Some(_) if foreground == background && !themed => return foreground,
-            Some(_) => {}
+        // A space or an empty cell, such as a wide glyph's second half, is
+        // lifted with its neighbours, because a selection and an underline
+        // are drawn in a cell's foreground. Text a program drew in its own
+        // background's color is hidden on purpose, as an editor hides the
+        // filler past a buffer's end.
+        if text.chars().next().is_some_and(is_cell_drawing) || (foreground == background && !themed)
+        {
+            return foreground;
         }
         if let Some((from, on, ink)) = self.last
             && (from, on) == (foreground, background)
@@ -538,10 +541,12 @@ fn is_cell_drawing(glyph: char) -> bool {
         u32::from(glyph),
         // Box drawing and block elements.
         0x2500..=0x259f
-            // Powerline separators and their Nerd Font extensions.
-            | 0xe0a0..=0xe0d7
-            // Symbols for Legacy Computing: sextants, octants and wedges.
-            | 0x1fb00..=0x1fbff
+            // Powerline separators and their Nerd Font extensions, after
+            // its branch, line-number and padlock symbols, which are text.
+            | 0xe0b0..=0xe0d7
+            // Symbols for Legacy Computing: sextants, octants and wedges,
+            // before its segmented digits.
+            | 0x1fb00..=0x1fbef
     )
 }
 

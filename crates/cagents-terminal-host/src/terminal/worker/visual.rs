@@ -304,16 +304,18 @@ fn localize_file_links(
     }
 }
 
-/// Whether a cell's text is drawn in one of the theme's sixteen ANSI colors,
-/// which the theme chose, rather than in a color the program chose itself.
+/// Whether a cell's text is one of the theme's sixteen ANSI colors on the
+/// terminal's own background: the theme chose both, so where they are the
+/// same color the program did not mean to hide the text. Black on black is
+/// a program's choice, and stays hidden.
 fn themed_text(style: &ghostty_vt::style::Style) -> bool {
     use ghostty_vt::style::StyleColor;
-    let text = if style.inverse {
-        style.bg_color
+    let (text, ground) = if style.inverse {
+        (style.bg_color, style.fg_color)
     } else {
-        style.fg_color
+        (style.fg_color, style.bg_color)
     };
-    matches!(text, StyleColor::Palette(index) if index.0 < 16)
+    matches!(text, StyleColor::Palette(index) if index.0 < 16) && ground == StyleColor::None
 }
 
 fn map_underline(value: GhosttyUnderline) -> Underline {
@@ -1378,7 +1380,7 @@ mod tests {
         .unwrap();
         terminal.vt_write(
             b"\x1b]11;#101010\x07\x1b]4;0;#3b4252;8;#4c566a;3;#ebcb8b\x07\
-              \x1b[30mK\x1b[90mB\x1b[0;40m \x1b[100m \x1b[30;43mY\x1b[0;30m\xe2\x96\x80\x1b[0m",
+              \x1b[30mK\x1b[90mB\x1b[0;40m \x1b[100m \x1b[30;43mY\x1b[0;30m\xe2\x96\x80\x1b[30;40mH\x1b[0m",
         );
         let rgb = |value: u32| Rgb {
             red: (value >> 16) as u8,
@@ -1404,6 +1406,8 @@ mod tests {
             // Black on yellow already reads, and a half block is a drawing.
             assert_eq!(cells[4].foreground, rgb(0x3b4252));
             assert_eq!(cells[5].foreground, rgb(0x3b4252));
+            // Black text on black was hidden on purpose.
+            assert_eq!(cells[6].foreground, rgb(0x3b4252));
         }
     }
 
