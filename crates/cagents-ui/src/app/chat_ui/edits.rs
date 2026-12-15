@@ -29,10 +29,10 @@ struct Tally<'a> {
     first: &'a ChangeKind,
     last: &'a ChangeKind,
     renamed: Option<&'a str>,
-    counts: Option<(u32, u32)>,
+    counts: Option<(u64, u64)>,
     lines: Vec<edit_card::Line>,
     /// Changed lines its edits have, where they could be counted.
-    changed: u32,
+    changed: u64,
 }
 
 impl Runtime {
@@ -146,10 +146,7 @@ impl Runtime {
                         )
                     },
                 );
-                tally.changed = tally
-                    .changed
-                    .saturating_add(preview.hidden())
-                    .saturating_add(preview.lines.len() as u32);
+                tally.changed = tally.changed.saturating_add(preview.changed());
                 let room = edit_card::PREVIEW_LINES.saturating_sub(tally.lines.len());
                 tally.lines.extend(preview.lines.iter().take(room).cloned());
             }
@@ -175,13 +172,15 @@ impl Runtime {
                         None => Change::Edited,
                     },
                 };
-                let hidden = tally.changed.saturating_sub(tally.lines.len() as u32);
+                let hidden = tally.changed.saturating_sub(tally.lines.len() as u64);
+                let mut lines = tally.lines;
+                edit_card::dedent(&mut lines);
                 (
                     File {
                         path: turn::shown_path(tally.path, directory).into_owned(),
                         change,
                         counts: tally.counts,
-                        lines: tally.lines,
+                        lines,
                         hidden,
                     },
                     FileChangeKey {

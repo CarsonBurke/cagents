@@ -47,54 +47,6 @@ fn unresolved_file_identity(source: &str, path: &str) -> String {
     format!("u:{}", serde_json::to_string(&(source, path)).unwrap())
 }
 
-/// Only unified hunk lines represent additions/deletions. An empty/opaque patch
-/// has unknown counts; a recognizable zero-edit hunk has known zero counts.
-fn counts(patch: &str) -> Option<(u64, u64)> {
-    fn range(text: &str) -> Option<u64> {
-        let (start, count) = text.split_once(',').unwrap_or((text, "1"));
-        start.parse::<u64>().ok()?;
-        count.parse().ok()
-    }
-    let mut remaining = (0_u64, 0_u64);
-    let mut recognized = false;
-    let (mut added, mut deleted) = (0, 0);
-    for line in patch.lines() {
-        if let Some(header) = line.strip_prefix("@@ -") {
-            if remaining != (0, 0) {
-                return None;
-            }
-            let (old, new) = header.split_once(" +")?;
-            let new = new.split_once(" @@")?.0;
-            remaining = (range(old)?, range(new)?);
-            recognized = true;
-        } else if remaining != (0, 0) {
-            match line.as_bytes().first()? {
-                b'+' => {
-                    remaining.1 = remaining.1.checked_sub(1)?;
-                    added += 1;
-                }
-                b'-' => {
-                    remaining.0 = remaining.0.checked_sub(1)?;
-                    deleted += 1;
-                }
-                b' ' => {
-                    remaining.0 = remaining.0.checked_sub(1)?;
-                    remaining.1 = remaining.1.checked_sub(1)?;
-                }
-                b'\\' => {} // \ No newline at end of file
-                _ => return None,
-            }
-        } else if (line.starts_with('+') && !line.starts_with("+++ "))
-            || (line.starts_with('-') && !line.starts_with("--- "))
-        {
-            // Declared hunk lengths must account for every edit line. File
-            // headers outside hunks are metadata; extra edits are malformed.
-            return None;
-        }
-    }
-    (recognized && remaining == (0, 0)).then_some((added, deleted))
-}
-
 fn kind_bytes(kind: &crate::chat::ChangeKind) -> usize {
     match kind {
         crate::chat::ChangeKind::Renamed { from } => from.len(),
@@ -420,7 +372,7 @@ impl Store {
                 } else {
                     &change.diff
                 };
-                let count = counts(patch);
+                let count = change.kind.line_counts(patch);
                 self.db.execute(
                     "INSERT INTO file_edits VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
                     params![
@@ -1736,26 +1688,6 @@ mod tests {
         assert!(result.coverage.has_uncached_changes);
         assert_eq!(result.total_files, 10);
     }
-    #[test]
-    fn file_changes_counts_literal_header_like_source_and_rejects_partial_hunks() {
-        assert_eq!(
-            counts("@@ -1,2 +1,2 @@\n--- marker\n-old\n+++ marker\n+new\n"),
-            Some((2, 2))
-        );
-        assert_eq!(counts("@@ -0,0 +1,0 @@\n"), Some((0, 0)));
-        assert_eq!(counts("@@ -1 +1 @@\n-old\n"), None);
-        assert_eq!(counts("@@ gibberish\n+new\n"), None);
-        assert_eq!(counts("opaque provider patch"), None);
-        assert_eq!(counts("@@ -0,0 +1,0 @@\n+unaccounted\n"), None);
-        assert_eq!(counts("@@ -1 +1 @@\n-old\n+new\n+extra\n"), None);
-        assert_eq!(
-            counts(
-                "@@ -1 +1 @@\n-old\n+new\n\\ No newline at end of file\n--- a/b.rs\n+++ b/b.rs\n@@ -0,0 +1 @@\n+another\n"
-            ),
-            Some((2, 1))
-        );
-    }
-
     #[test]
     fn file_changes_count_resolved_paths_once_without_losing_owner_rows() {
         let mut store = Store::new().unwrap();

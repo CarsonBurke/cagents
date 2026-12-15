@@ -41,27 +41,25 @@ pub struct Line {
 /// What a card shows of one file's change, read from its patch.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Preview {
-    /// The lines the patch adds and removes, where it can be read as one.
-    /// A text that is neither hunks nor a new or deleted file's content
-    /// has none.
-    pub counts: Option<(u32, u32)>,
+    /// The lines the patch adds and removes, as the conversation's list of
+    /// changed files counts them ([`ChangeKind::line_counts`]), so a card
+    /// and that list never disagree. `None` where they can't be counted.
+    pub counts: Option<(u64, u64)>,
     /// Its first [`PREVIEW_LINES`] changed lines, in order.
     pub lines: Vec<Line>,
+    /// Every changed line the patch shows, however its hunks add up.
+    changed: u64,
 }
 
 /// A hunk's `@@ -start,count +start,count @@` line counts.
-fn hunk_counts(line: &str) -> Option<(u32, u32)> {
+fn hunk_counts(line: &str) -> Option<(u64, u64)> {
     let ranges = line.strip_prefix("@@ -")?;
     let (old, rest) = ranges.split_once(" +")?;
     let (new, _) = rest.split_once(" @@")?;
-    let count = |range: &str| -> Option<u32> {
-        match range.split_once(',') {
-            Some((start, count)) => {
-                start.parse::<u32>().ok()?;
-                count.parse().ok()
-            }
-            None => range.parse::<u32>().ok().map(|_| 1),
-        }
+    let count = |range: &str| -> Option<u64> {
+        let (start, count) = range.split_once(',').unwrap_or((range, "1"));
+        start.parse::<u64>().ok()?;
+        count.parse().ok()
     };
     Some((count(old)?, count(new)?))
 }
@@ -88,20 +86,18 @@ impl Preview {
     /// Reads `diff`, the patch a provider reported for one file changed as
     /// `kind`.
     ///
-    /// A hunk is read for as many lines as its header declares, so a file
-    /// header after it is not taken for a removed line; a hunk whose header
-    /// can't be read runs to the next one. A patch with no hunk is the
-    /// file's content where the file was added or deleted, as Codex reports
-    /// those, and otherwise not something this can count.
+    /// The lines shown are read leniently: a hunk runs for as many lines as
+    /// its header declares, so a file header after it is not taken for a
+    /// removed line, and one whose header can't be read runs to the next. A
+    /// patch with no hunk is the file's content where the file was added or
+    /// deleted, as Codex reports those, and otherwise shows nothing.
     pub fn read(diff: &str, kind: &ChangeKind) -> Self {
-        let start = if diff.starts_with("@@") {
-            Some(0)
-        } else {
-            diff.find("\n@@").map(|at| at + 1)
+        let mut preview = Self {
+            counts: kind.line_counts(diff),
+            ..Self::default()
         };
-        let mut preview = Self::default();
-        let (mut added, mut removed) = (0u32, 0u32);
         let keep = |preview: &mut Self, added: bool, text: &str| {
+            preview.changed = preview.changed.saturating_add(1);
             if preview.lines.len() < PREVIEW_LINES {
                 preview.lines.push(Line {
                     added,
@@ -109,22 +105,25 @@ impl Preview {
                 });
             }
         };
+        let start = if diff.starts_with("@@") {
+            Some(0)
+        } else {
+            diff.find("\n@@").map(|at| at + 1)
+        };
         let Some(start) = start else {
-            let added_file = match kind {
+            let added = match kind {
                 ChangeKind::Added => true,
                 ChangeKind::Deleted => false,
                 _ => return preview,
             };
             for line in diff.lines() {
-                keep(&mut preview, added_file, line);
+                keep(&mut preview, added, line);
             }
-            let lines = u32::try_from(diff.lines().count()).unwrap_or(u32::MAX);
-            preview.counts = Some(if added_file { (lines, 0) } else { (0, lines) });
             return preview;
         };
         // What the open hunk still has to show of each side, or `None` for
         // one whose header gave no counts, which runs to the next header.
-        let mut remaining: Option<(u32, u32)> = Some((0, 0));
+        let mut remaining: Option<(u64, u64)> = Some((0, 0));
         for line in diff[start..].lines() {
             if line.starts_with("@@") {
                 remaining = hunk_counts(line);
@@ -139,15 +138,10 @@ impl Preview {
                 Some(b'-') => (Some(false), &line[1..]),
                 Some(b'\\') => continue,
                 // A context line, or a blank one with its space trimmed.
-                _ => (None, line.get(1..).unwrap_or_default()),
+                _ => (None, ""),
             };
-            match sign {
-                Some(true) => added = added.saturating_add(1),
-                Some(false) => removed = removed.saturating_add(1),
-                None => {}
-            }
-            if let Some(sign) = sign {
-                keep(&mut preview, sign, text);
+            if let Some(added) = sign {
+                keep(&mut preview, added, text);
             }
             if let Some((old, new)) = &mut remaining {
                 if sign != Some(true) {
@@ -158,15 +152,35 @@ impl Preview {
                 }
             }
         }
-        preview.counts = Some((added, removed));
         preview
     }
 
-    /// The changed lines the patch has that the preview leaves out.
-    pub fn hidden(&self) -> u32 {
-        self.counts
-            .map_or(0, |(added, removed)| added.saturating_add(removed))
-            .saturating_sub(self.lines.len() as u32)
+    /// Every changed line the patch shows, the preview's and the rest.
+    pub fn changed(&self) -> u64 {
+        self.changed
+    }
+
+    /// The changed lines the patch shows that the preview leaves out.
+    pub fn hidden(&self) -> u64 {
+        self.changed.saturating_sub(self.lines.len() as u64)
+    }
+}
+
+/// Takes off `lines`' common indentation, which says nothing in a few lines
+/// lifted out of their file and would push them toward the card's edge.
+pub fn dedent(lines: &mut [Line]) {
+    let indent = lines
+        .iter()
+        .filter(|line| !line.text.trim().is_empty())
+        .map(|line| line.text.len() - line.text.trim_start_matches(' ').len())
+        .min()
+        .unwrap_or(0);
+    if indent == 0 {
+        return;
+    }
+    for line in lines {
+        let cut = indent.min(line.text.len() - line.text.trim_start_matches(' ').len());
+        line.text = line.text[cut..].into();
     }
 }
 
@@ -207,11 +221,11 @@ pub struct File {
     pub change: Change,
     /// What its edits added and removed between them, where every one of
     /// them could be counted.
-    pub counts: Option<(u32, u32)>,
+    pub counts: Option<(u64, u64)>,
     /// Its first changed lines.
     pub lines: Vec<Line>,
     /// The changed lines its edits have past those.
-    pub hidden: u32,
+    pub hidden: u64,
 }
 
 /// About how tall a card drawing `lines` lines under its heading is, before
@@ -221,7 +235,7 @@ pub fn estimate(lines: usize) -> f32 {
 }
 
 /// `+12 −4`, leaving out a side that is zero, or nothing for no lines.
-pub fn counts_label((added, removed): (u32, u32)) -> Option<String> {
+pub fn counts_label((added, removed): (u64, u64)) -> Option<String> {
     match (added, removed) {
         (0, 0) => None,
         (added, 0) => Some(format!("+{added}")),
@@ -356,44 +370,42 @@ fn line<M: 'static>(line: &Line) -> Element<'static, M> {
     .into()
 }
 
-/// A card's frame: a raised surface inside a hairline, which the pointer
-/// over it deepens, ringed in the accent while it has keyboard focus.
+/// A card's frame: a raised surface inside a hairline. The pointer over it
+/// deepens the heading's surface and draws its edge in ink, since the
+/// changed lines cover most of it in their own tones; keyboard focus rings
+/// it in the accent.
 fn card_style() -> cosmic::theme::Button {
-    let appearance = |focused: bool, theme: &cosmic::Theme, fill: iced::Color| {
+    // How far toward the ink the edge of a card under the pointer goes.
+    const EDGE: f32 = 0.35;
+    let appearance = |focused: bool, theme: &cosmic::Theme, tint: Option<f32>| {
+        let ink: iced::Color = theme.current_container().on.into();
+        let raised = design::raised(theme);
         ui_controls::focus_ring(
             widget::button::Style {
-                background: Some(iced::Background::Color(fill)),
+                background: Some(iced::Background::Color(
+                    tint.map_or(raised, |tint| design::mix(raised, ink, tint)),
+                )),
                 border_radius: design::RADIUS_S.into(),
                 border_width: design::BORDER_WIDTH,
-                border_color: design::hairline(theme),
-                text_color: Some(theme.current_container().on.into()),
+                border_color: match tint {
+                    Some(_) => design::mix(design::hairline(theme), ink, EDGE),
+                    None => design::hairline(theme),
+                },
+                text_color: Some(ink),
                 ..design::button_style()
             },
             focused,
             theme,
         )
     };
-    let hovered = |theme: &cosmic::Theme| {
-        design::mix(
-            design::raised(theme),
-            theme.current_container().on.into(),
-            design::HOVERED_TINT,
-        )
-    };
     cosmic::theme::Button::Custom {
-        active: Box::new(move |focused, theme| appearance(focused, theme, design::raised(theme))),
-        disabled: Box::new(move |theme| appearance(false, theme, design::raised(theme))),
-        hovered: Box::new(move |focused, theme| appearance(focused, theme, hovered(theme))),
+        active: Box::new(move |focused, theme| appearance(focused, theme, None)),
+        disabled: Box::new(move |theme| appearance(false, theme, None)),
+        hovered: Box::new(move |focused, theme| {
+            appearance(focused, theme, Some(design::HOVERED_TINT))
+        }),
         pressed: Box::new(move |focused, theme| {
-            appearance(
-                focused,
-                theme,
-                design::mix(
-                    design::raised(theme),
-                    theme.current_container().on.into(),
-                    design::PRESSED_TINT,
-                ),
-            )
+            appearance(focused, theme, Some(design::PRESSED_TINT))
         }),
     }
 }
@@ -464,10 +476,33 @@ mod tests {
     }
 
     #[test]
-    fn a_hunk_without_counts_runs_to_the_next_and_no_newline_notes_are_skipped() {
+    fn a_patch_that_does_not_add_up_shows_its_lines_without_counting_them() {
         let preview = read("@@ edit @@\n-a\n+b\n\\ No newline at end of file\n+c\n");
-        assert_eq!(preview.counts, Some((2, 1)));
+        assert_eq!(
+            preview.counts, None,
+            "counted as the list of changed files counts it"
+        );
         assert_eq!(shown(&preview), ["-a", "+b", "+c"]);
+        assert_eq!(preview.changed(), 3);
+    }
+
+    #[test]
+    fn shown_lines_lose_only_their_common_indentation() {
+        let line = |text: &str| Line {
+            added: true,
+            text: text.into(),
+        };
+        let mut lines = vec![
+            line("        let a = 1;"),
+            line(""),
+            line("            run(a);"),
+        ];
+        dedent(&mut lines);
+        let texts: Vec<_> = lines.iter().map(|line| &*line.text).collect();
+        assert_eq!(texts, ["let a = 1;", "", "    run(a);"]);
+        let mut flush = vec![line("fn main() {"), line("    run();")];
+        dedent(&mut flush);
+        assert_eq!(&*flush[1].text, "    run();");
     }
 
     #[test]
