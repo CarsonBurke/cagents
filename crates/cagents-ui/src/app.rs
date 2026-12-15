@@ -4926,8 +4926,12 @@ pub enum Message {
         open_from: Option<(CardId, u64)>,
     },
     WorkUi(crate::work_ui::Action),
-    /// A new reading of this window's device's load.
+    /// A new reading of this window's device's load (used directly in tests).
     DeviceLoad(device_load_ui::DeviceLoad),
+    /// A watcher-published availability transition (`Waiting`/`Unavailable` <->
+    /// `Live`) whose new reading is already stored in `device_ui.load`; wakes
+    /// the view to rebuild without overwriting newer live readings.
+    DeviceLoadTransition,
     WorktreesUi(crate::worktrees_ui::Action),
     CandidatesUi(crate::candidates_ui::Action),
     AutomationApproval(automation_approval::Action),
@@ -18175,6 +18179,7 @@ impl Cagents {
             self.chrome_ui.close_popup(chrome_ui::Popup::Device);
             self.chrome_ui.close_popup(chrome_ui::Popup::Phone);
             tasks.push(self.accounts_surface_changed());
+            tasks.push(self.sync_device_load_watch());
         } else if self.account_ui.set_turned_off(&self.settings) {
             // A provider turned back on is read again at once, rather than
             // showing what it last reported until the next check.
@@ -19291,6 +19296,7 @@ impl Application for Cagents {
             app.update_update_ui(update_ui::Action::Poll),
             app.update_update_ui(update_ui::Action::InspectInstallation),
             app.load_accounts(),
+            app.sync_device_load_watch(),
             app.update_prompt_answering(crate::prompt_answering_ui::Action::Refresh),
             app.pull_request_memory.load(),
         ];
@@ -19353,7 +19359,6 @@ impl Application for Cagents {
             part!("prompt answering", self.prompt_answering_subscription()),
             part!("work", self.work_subscription()),
             part!("candidates", self.candidates_subscription()),
-            part!("device load", self.device_load_subscription()),
             part!("device copies", self.device_copy_subscription()),
             part!(
                 "conversation pull request",
@@ -22885,7 +22890,16 @@ impl Cagents {
                 if !self.update_tail_may_close_or_commit() {
                     projection = Projection::Unchanged;
                 }
-                self.device_ui.load = load;
+                self.device_ui.load.set(load);
+                Task::none()
+            }
+            Message::DeviceLoadTransition => {
+                // The watcher already atomically updated `device_ui.load`; this
+                // message only asks iced to rebuild the view without risking a
+                // stale payload clobbering a newer live sample.
+                if !self.update_tail_may_close_or_commit() {
+                    projection = Projection::Unchanged;
+                }
                 Task::none()
             }
             Message::CursorBlink(blink) => {

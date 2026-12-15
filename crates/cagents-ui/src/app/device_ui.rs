@@ -604,7 +604,8 @@ pub(super) struct State {
     switching: Option<String>,
     ready_switch: Option<OpenedSwitch>,
     /// How loaded this window's device is, for the status bar.
-    pub load: super::device_load_ui::DeviceLoad,
+    pub load: super::device_load_ui::SharedDeviceLoad,
+    pub(super) load_watch: Option<super::device_load_ui::LoadWatch>,
     generation: u64,
     pending: Option<Operation>,
     directory_read: Option<DirectoryRead>,
@@ -986,6 +987,7 @@ impl Default for State {
             switching: None,
             ready_switch: None,
             load: Default::default(),
+            load_watch: None,
             generation: 0,
             pending: None,
             directory_read: None,

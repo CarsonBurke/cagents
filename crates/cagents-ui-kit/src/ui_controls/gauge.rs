@@ -432,15 +432,74 @@ struct BudgetRadial {
     tone: Option<crate::design::Tone>,
 }
 
-/// The ring's tessellated geometry and what it was built from.
+/// Cached tessellated geometry for a radial ring gauge and the inputs it was
+/// built from.
 ///
 /// A status line redraws with the rest of the window many times a second
-/// while its budget changes a few times a minute, so the two strokes are
-/// rebuilt only when the figure or a color actually moves.
+/// while its budget or device load changes much less often, so the two strokes
+/// are rebuilt only when the figure, theme colors, or size actually move.
 #[derive(Default)]
-struct RadialState {
+pub struct RadialGaugeCache {
     geometry: cosmic::widget::canvas::Cache,
     drawn: std::cell::Cell<Option<RadialKey>>,
+}
+
+impl RadialGaugeCache {
+    /// Draws a radial gauge ring at `bounds` using cached geometry when
+    /// `fraction`, `tone`, `theme`, and `bounds.size()` are unchanged.
+    pub fn draw(
+        &self,
+        renderer: &mut cosmic::Renderer,
+        theme: &cosmic::Theme,
+        bounds: cosmic::iced::Rectangle,
+        viewport: &cosmic::iced::Rectangle,
+        fraction: f32,
+        tone: Option<crate::design::Tone>,
+    ) {
+        use cosmic::iced::advanced::Renderer as _;
+        use cosmic::iced::advanced::graphics::geometry::Renderer as _;
+        use cosmic::widget::canvas;
+
+        let radius = (bounds.width.min(bounds.height) - crate::design::RADIAL_GAUGE_STROKE) / 2.0;
+        if radius <= 0.0 || !bounds.intersects(viewport) {
+            return;
+        }
+        let key = RadialKey {
+            sweep: radial_sweep(fraction),
+            track: crate::design::track(theme),
+            used: tone.map_or_else(
+                || crate::design::accent_color(theme),
+                |tone| tone.resolve(theme),
+            ),
+            size: bounds.size(),
+        };
+        if self.drawn.replace(Some(key)) != Some(key) {
+            self.geometry.clear();
+        }
+        let geometry = self.geometry.draw(renderer, key.size, |frame| {
+            let stroke = canvas::Stroke::default().with_width(crate::design::RADIAL_GAUGE_STROKE);
+            // The unfilled ring is drawn whatever the occupancy, because a
+            // gauge has to read as a whole for its filled part to mean
+            // anything.
+            let mut track = canvas::path::Builder::new();
+            track.circle(frame.center(), radius);
+            frame.stroke(&track.build(), stroke.with_color(key.track));
+            if let Some((start, end)) = key.sweep {
+                let mut used = canvas::path::Builder::new();
+                used.arc(canvas::path::Arc {
+                    center: frame.center(),
+                    radius,
+                    start_angle: cosmic::iced::Radians(start),
+                    end_angle: cosmic::iced::Radians(end),
+                });
+                frame.stroke(&used.build(), stroke.with_color(key.used));
+            }
+        });
+
+        renderer.with_translation(cosmic::iced::Vector::new(bounds.x, bounds.y), |renderer| {
+            renderer.draw_geometry(geometry);
+        });
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -455,11 +514,11 @@ impl<Message> cosmic::iced::advanced::Widget<Message, cosmic::Theme, cosmic::Ren
     for BudgetRadial
 {
     fn tag(&self) -> cosmic::iced::advanced::widget::tree::Tag {
-        cosmic::iced::advanced::widget::tree::Tag::of::<RadialState>()
+        cosmic::iced::advanced::widget::tree::Tag::of::<RadialGaugeCache>()
     }
 
     fn state(&self) -> cosmic::iced::advanced::widget::tree::State {
-        cosmic::iced::advanced::widget::tree::State::new(RadialState::default())
+        cosmic::iced::advanced::widget::tree::State::new(RadialGaugeCache::default())
     }
 
     fn size(&self) -> cosmic::iced::Size<Length> {
@@ -492,51 +551,14 @@ impl<Message> cosmic::iced::advanced::Widget<Message, cosmic::Theme, cosmic::Ren
         _cursor: cosmic::iced::mouse::Cursor,
         viewport: &cosmic::iced::Rectangle,
     ) {
-        use cosmic::iced::advanced::Renderer as _;
-        use cosmic::iced::advanced::graphics::geometry::Renderer as _;
-        use cosmic::widget::canvas;
-
-        let bounds = layout.bounds();
-        let radius = (bounds.width.min(bounds.height) - crate::design::RADIAL_GAUGE_STROKE) / 2.0;
-        if radius <= 0.0 || !bounds.intersects(viewport) {
-            return;
-        }
-        let key = RadialKey {
-            sweep: radial_sweep(self.fraction),
-            track: crate::design::track(theme),
-            used: self.tone.map_or_else(
-                || crate::design::accent_color(theme),
-                |tone| tone.resolve(theme),
-            ),
-            size: bounds.size(),
-        };
-        let state = tree.state.downcast_ref::<RadialState>();
-        if state.drawn.replace(Some(key)) != Some(key) {
-            state.geometry.clear();
-        }
-        let geometry = state.geometry.draw(renderer, key.size, |frame| {
-            let stroke = canvas::Stroke::default().with_width(crate::design::RADIAL_GAUGE_STROKE);
-            // The unfilled ring is drawn whatever the occupancy, because a
-            // gauge has to read as a whole for its filled part to mean
-            // anything.
-            let mut track = canvas::path::Builder::new();
-            track.circle(frame.center(), radius);
-            frame.stroke(&track.build(), stroke.with_color(key.track));
-            if let Some((start, end)) = key.sweep {
-                let mut used = canvas::path::Builder::new();
-                used.arc(canvas::path::Arc {
-                    center: frame.center(),
-                    radius,
-                    start_angle: cosmic::iced::Radians(start),
-                    end_angle: cosmic::iced::Radians(end),
-                });
-                frame.stroke(&used.build(), stroke.with_color(key.used));
-            }
-        });
-
-        renderer.with_translation(cosmic::iced::Vector::new(bounds.x, bounds.y), |renderer| {
-            renderer.draw_geometry(geometry);
-        });
+        tree.state.downcast_ref::<RadialGaugeCache>().draw(
+            renderer,
+            theme,
+            layout.bounds(),
+            viewport,
+            self.fraction,
+            self.tone,
+        );
     }
 }
 
