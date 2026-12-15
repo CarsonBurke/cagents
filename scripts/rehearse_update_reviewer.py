@@ -162,7 +162,8 @@ def seed(rehearsal, spawn, alpha, *, timeout=120):
         first = attempts[0]
         evidence['retried'] = (f'the Permission reviewer did not approve {AGENT}\'s request'
                                + (', which it left for the person' if first['left'] else '')
-                               + f'; the seed retried with {reviewed["name"]}')
+                               + f'; the seed retried with {reviewed["name"]}, and {AGENT} goes through '
+                               'the update still waiting on that request')
     if not decision:
         errors.append(f'the Permission reviewer did not approve {reviewed["name"]}\'s request to run the tests '
                       f'within {timeout} s (its run is {reviewed["state"] or "unknown"}'
