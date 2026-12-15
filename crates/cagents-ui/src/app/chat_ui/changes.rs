@@ -63,9 +63,12 @@ pub(super) struct State {
     pub(super) list_epoch: u64,
     file_open_request: Option<u64>,
     selected: Option<FileChangeKey>,
-    /// The edit of the selected file to show first, by the id of the item
-    /// that made it, until its page arrives.
-    wanted: Option<String>,
+    /// The edit of the selected file to show first, until the page that
+    /// has it arrives.
+    seek: Option<Seek>,
+    /// The control of the edit card the list was opened from, which closing
+    /// it returns the keyboard to.
+    pub(super) opened_from: Option<String>,
     pub(super) resolved_path: Option<String>,
     pub(super) list: Option<chat::FileChangesSummary>,
     page: Option<Arc<chat::FileChangePage>>,
@@ -88,6 +91,21 @@ pub(super) struct State {
     /// [`Runtime::edited_under`] last read them, with the summary and root
     /// they were read from.
     edited: std::cell::RefCell<Option<(EditedFrom, Option<Rc<HashSet<PathBuf>>>)>>,
+}
+
+/// An edit of the selected file asked for by name, as opening its card
+/// does, sought on the file's pages of edits in turn. The pages before the
+/// one that has it are not shown, so the panel does not flash through them.
+struct Seek {
+    /// The id of the item that made the edit.
+    item: String,
+    /// The file's first page, with its patches read for drawing: what is
+    /// shown if no page lists the edit, as for a file chosen from the list.
+    first: Option<(Arc<chat::FileChangePage>, Arc<[patch_view::PatchModel]>)>,
+    /// The page to read next, until it is asked for.
+    next: Option<chat::FilePatchCursor>,
+    /// The revision of the file's edits the pages are read at.
+    revision: u64,
 }
 
 /// What an edited set was read from: the summary's revision and coverage,
@@ -113,7 +131,8 @@ impl State {
         self.list_scroll = 0.0;
         self.file_open_request = None;
         self.selected = None;
-        self.wanted = None;
+        self.seek = None;
+        self.opened_from = None;
         self.resolved_path = None;
         self.list = None;
         self.page = None;
@@ -155,7 +174,7 @@ impl State {
             self.waiting.remove(&previous);
         }
         self.selected = None;
-        self.wanted = None;
+        self.seek = None;
         self.resolved_path = None;
         self.page = None;
         self.models = Arc::new([]);
@@ -171,7 +190,7 @@ impl State {
             self.waiting.remove(&previous);
         }
         self.selected = Some(key);
-        self.wanted = None;
+        self.seek = None;
         self.resolved_path = None;
         self.page = None;
         self.models = Arc::new([]);
@@ -186,14 +205,19 @@ impl State {
     /// once its edits arrive.
     pub(super) fn select_edit(&mut self, key: FileChangeKey, item: String) {
         self.select(key);
-        self.wanted = Some(item);
+        self.seek = Some(Seek {
+            item,
+            first: None,
+            next: None,
+            revision: 0,
+        });
     }
 
     /// The page to read next for the edit asked for by name, where the
-    /// page shown does not have it and a later one may.
-    pub(super) fn seeking(&self) -> Option<chat::FilePatchCursor> {
-        self.wanted.as_ref()?;
-        self.page()?.next.clone()
+    /// pages read so far do not have it and a later one may: given once,
+    /// to be asked for.
+    pub(super) fn seeking(&mut self) -> Option<chat::FilePatchCursor> {
+        self.seek.as_mut()?.next.take()
     }
 
     fn request(&mut self, read: Read<'_>) -> u64 {
@@ -244,25 +268,41 @@ impl State {
                     && page.request_id == id
                     && self.selected.as_ref() == Some(&page.key) =>
             {
-                // An edit asked for by name is shown where the page has
-                // it, and sought on the pages after it, as [`Self::seeking`]
-                // says; one on none of them, such as an edit too large for
-                // the store to list, leaves the last page's first edit shown.
-                if let Some(wanted) = &self.wanted {
+                // An edit asked for by name is shown where a page has it,
+                // and sought on the pages after it, as [`Self::seeking`]
+                // says, without showing the pages before. One on none of
+                // them, such as an edit too large for the store to list,
+                // leaves the file's first page shown.
+                let mut page = Arc::new(page);
+                let mut models = models;
+                if let Some(seek) = &mut self.seek {
                     match page
                         .patches
                         .iter()
-                        .position(|patch| &patch.item_id == wanted)
+                        .position(|patch| patch.item_id == seek.item)
                     {
                         Some(at) => {
                             self.patch_index = at;
-                            self.wanted = None;
+                            self.seek = None;
                         }
-                        None if page.next.is_some() => {}
-                        None => self.wanted = None,
+                        None => match page.next.clone() {
+                            Some(next) => {
+                                seek.next = Some(next);
+                                seek.revision = page.revision;
+                                seek.first.get_or_insert((page, models));
+                                return true;
+                            }
+                            None => {
+                                if let Some((first, first_models)) = seek.first.take() {
+                                    self.patch_request = Some(first.request_id);
+                                    (page, models) = (first, first_models);
+                                }
+                                self.seek = None;
+                            }
+                        },
                     }
                 }
-                self.page = Some(Arc::new(page));
+                self.page = Some(page);
                 self.models = models;
                 self.sync();
                 return true;
@@ -1065,7 +1105,12 @@ impl Cagents {
             return Task::none();
         }
         let revision = if cursor.is_some() {
-            runtime.changes.page().map_or(0, |page| page.revision)
+            runtime
+                .changes
+                .page()
+                .map(|page| page.revision)
+                .or_else(|| Some(runtime.changes.seek.as_ref()?.revision))
+                .unwrap_or(0)
         } else {
             runtime
                 .changes
@@ -1356,31 +1401,52 @@ mod tests {
         assert_eq!(state.patch_index, 0);
         assert_eq!(state.seeking(), None, "with no page after it");
 
-        // One on a later page is sought there.
+        // One on a later page is sought there, without showing the pages
+        // before it.
         let cursor = chat::FilePatchCursor {
             ordinal: 32,
             file_index: 0,
             offset: 0,
         };
+        let paged = |id: u64, item: Option<&str>, next: Option<&chat::FilePatchCursor>| {
+            let chat::FileChangeReply::Patches(mut page) = page(id, key("src/lib.rs"), "+new\n", 0)
+            else {
+                unreachable!()
+            };
+            if let Some(item) = item {
+                let mut wanted = page.patches[0].clone();
+                wanted.item_id = item.into();
+                page.patches.push(wanted);
+            }
+            page.next = next.cloned();
+            chat::FileChangeReply::Patches(page)
+        };
         state.select_edit(key("src/lib.rs"), "edit-40".into());
+        let first = state.request(Read::Edits);
+        assert!(state.receive(first, Ok(paged(first, None, Some(&cursor)))));
+        assert!(state.page().is_none(), "the first page is not shown");
+        assert_eq!(state.seeking(), Some(cursor.clone()));
+        assert_eq!(state.seeking(), None, "the next page is given once");
         let id = state.request(Read::Edits);
-        let chat::FileChangeReply::Patches(mut first) = page(id, key("src/lib.rs"), "+new\n", 0)
-        else {
-            unreachable!()
-        };
-        first.next = Some(cursor.clone());
-        assert!(state.receive(id, Ok(chat::FileChangeReply::Patches(first))));
-        assert_eq!(state.seeking(), Some(cursor));
-        let id = state.request(Read::Edits);
-        let chat::FileChangeReply::Patches(mut later) = page(id, key("src/lib.rs"), "+new\n", 0)
-        else {
-            unreachable!()
-        };
-        let mut wanted = later.patches[0].clone();
-        wanted.item_id = "edit-40".into();
-        later.patches.push(wanted);
-        assert!(state.receive(id, Ok(chat::FileChangeReply::Patches(later))));
+        assert!(state.receive(id, Ok(paged(id, Some("edit-40"), None))));
+        assert_eq!(state.page().map(|page| page.request_id), Some(id));
         assert_eq!(state.patch_index, 1);
+        assert_eq!(state.seeking(), None);
+
+        // One that no page lists shows the file's first page again.
+        state.select_edit(key("src/lib.rs"), "edit-99".into());
+        let first = state.request(Read::Edits);
+        assert!(state.receive(first, Ok(paged(first, None, Some(&cursor)))));
+        assert_eq!(state.seeking(), Some(cursor.clone()));
+        let last = state.request(Read::Edits);
+        assert!(state.receive(last, Ok(paged(last, None, None))));
+        assert_eq!(
+            state.page().map(|page| page.request_id),
+            Some(first),
+            "the first page, not the last"
+        );
+        assert_eq!(state.patch_index, 0);
+        assert_eq!(state.loaded_patch, Some((first, 0)));
         assert_eq!(state.seeking(), None);
     }
 

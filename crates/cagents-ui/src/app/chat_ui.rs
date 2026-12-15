@@ -208,6 +208,16 @@ fn math_rendered() -> impl iced::futures::Stream<Item = Message> + Send {
     })
 }
 
+/// [`Action::EditPreviewsRead`] each time a large patch has been read for
+/// its edit card.
+fn edit_previews_read() -> impl iced::futures::Stream<Item = Message> + Send {
+    iced::futures::stream::unfold(edit_card::read(), |mut receiver| async move {
+        receiver.changed().await.ok()?;
+        receiver.borrow_and_update();
+        Some((action(Action::EditPreviewsRead), receiver))
+    })
+}
+
 fn action(action: Action) -> Message {
     Message::ChatUi(action)
 }
@@ -504,6 +514,9 @@ pub enum Action {
     /// Formulas have been rasterized, which drawing the visible
     /// conversations again shows; see [`math`].
     MathRendered,
+    /// A large patch has been read for its edit card, which drawing the
+    /// visible conversations again shows; see [`edit_card::Slot`].
+    EditPreviewsRead,
     FlowRequest(Target, flow_layout::Request),
     FlowReady(
         Target,
@@ -904,8 +917,9 @@ pub enum Action {
     ChangePatches(Target, Option<chat::FilePatchCursor>),
     ChangePatch(Target, usize),
     /// Opens a file's edits where the conversation's changes are reviewed,
-    /// at the one made by the item with this id.
-    OpenEdit(Target, chat::FileChangeKey, String),
+    /// at the one made by the item with this id, from its card among those
+    /// of the exchange whose group has the last key.
+    OpenEdit(Target, chat::FileChangeKey, String, String),
     /// Shows every edit card of the exchange whose group has this key, or
     /// only its first few again.
     UnfoldEdits(Target, String, bool),
@@ -1292,6 +1306,7 @@ impl Action {
             Self::PreparationAvailable
             | Self::FlowAvailable
             | Self::MathRendered
+            | Self::EditPreviewsRead
             | Self::FindAvailable
             | Self::RefreshDraftPermissions
             | Self::ChatCloseAcknowledgementsFinished { .. }
@@ -1329,6 +1344,7 @@ impl Action {
             Self::ReopenStopped(..) => "ReopenStopped",
             Self::FlowAvailable => "FlowAvailable",
             Self::MathRendered => "MathRendered",
+            Self::EditPreviewsRead => "EditPreviewsRead",
             Self::FlowRequest(..) => "FlowRequest",
             Self::FlowReady(..) => "FlowReady",
             Self::DraftModel(..) => "DraftModel",
@@ -1612,6 +1628,7 @@ impl Action {
                 | Self::PreparationAvailable
                 | Self::FlowAvailable
                 | Self::MathRendered
+                | Self::EditPreviewsRead
                 | Self::FlowRequest(..)
                 | Self::FlowReady(..)
                 | Self::AccountCommitted(..)
@@ -3065,7 +3082,7 @@ struct CachedItem {
     /// What an edit's cards show of each file it changed, one per change,
     /// each read when its card is first drawn and kept while the item's
     /// changes stay the same. Empty for any other item.
-    edits: Box<[std::sync::OnceLock<edit_card::Preview>]>,
+    edits: Arc<[edit_card::Slot]>,
     token: ChangeToken,
     item: Option<Arc<chat::Item>>,
     /// Unique presentation identity for retained turns, including tail collisions.
@@ -3427,6 +3444,11 @@ impl CachedItem {
                 .chain(self.patches.iter())
                 .map(tool_text::ToolText::retained_bytes)
                 .sum::<usize>()
+            + self
+                .edits
+                .iter()
+                .map(edit_card::Slot::retained_bytes)
+                .sum::<usize>()
     }
 
     fn estimated_heap_bytes(&self) -> usize {
@@ -3611,8 +3633,8 @@ impl CachedItem {
                 })
                 .map(|cached| std::mem::take(&mut cached.edits))
                 .filter(|edits| edits.len() == changes.len())
-                .unwrap_or_else(|| changes.iter().map(|_| std::sync::OnceLock::new()).collect()),
-            _ => Box::default(),
+                .unwrap_or_else(|| edit_card::Slot::for_changes(changes.len())),
+            _ => Arc::default(),
         };
         let (input, output, preview, patches) = previous
             .map(|mut cached| {
@@ -14797,6 +14819,7 @@ impl Cagents {
         }
         if visible().next().is_some() {
             subscriptions.push(Subscription::run(math_rendered));
+            subscriptions.push(Subscription::run(edit_previews_read));
         }
         if visible().any(|runtime| runtime.inherits_antigravity_permissions()) {
             // Device reads carry the whole account list over the connection.
@@ -20486,7 +20509,7 @@ impl Cagents {
                 }
             }
             // Only a redraw, which every update brings.
-            Action::MathRendered => {}
+            Action::MathRendered | Action::EditPreviewsRead => {}
             Action::FlowAvailable => {
                 let targets: Vec<_> = self
                     .cards
@@ -23865,10 +23888,12 @@ impl Cagents {
                     runtime.close_footer_menus();
                     runtime.changes.show();
                 } else {
+                    // Back to the card it was opened from, where it was.
+                    let back = runtime.changes.opened_from.take();
                     runtime.changes.close();
                     return iced::widget::operation::focus(card_control_id(
                         target.card,
-                        "chat-composer",
+                        back.as_deref().unwrap_or("chat-composer"),
                     ))
                     .map(cosmic::Action::App);
                 }
@@ -23886,16 +23911,26 @@ impl Cagents {
             }
             Action::UnfoldEdits(target, key, unfold) => {
                 if let Some(runtime) = self.chat_runtime_mut(target)
-                    && runtime.turns.iter().any(|turn| turn.key == key)
+                    && let Some(turn) = runtime.turns.iter().position(|turn| turn.key == key)
                 {
                     if unfold {
                         runtime.edits_unfolded.insert(key);
                     } else {
                         runtime.edits_unfolded.remove(&key);
                     }
+                    // The control pressed is gone: keep the keyboard among
+                    // the cards, on the first one shown, or on the control
+                    // that shows them again.
+                    if let Some(control) = runtime.edits_focus(&runtime.turns[turn], unfold) {
+                        return iced::widget::operation::focus(card_control_id(
+                            target.card,
+                            &control,
+                        ))
+                        .map(cosmic::Action::App);
+                    }
                 }
             }
-            Action::OpenEdit(target, key, item) => {
+            Action::OpenEdit(target, key, item, turn) => {
                 if !matches!(self.cards.get(&target.card), Some(CardRuntime::Chat(runtime)) if runtime.target == target)
                 {
                     return Task::none();
@@ -23919,6 +23954,7 @@ impl Cagents {
                     .iter()
                     .find(|file| file.key == key)
                     .and_then(|file| file.resolved_path.clone());
+                runtime.changes.opened_from = Some(edits::card_control(&turn, &key.path));
                 runtime.changes.select_edit(key, item);
                 runtime.changes.resolved_path = resolved_path;
                 return Task::batch([
