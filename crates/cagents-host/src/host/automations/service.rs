@@ -564,28 +564,38 @@ pub(super) struct Moved {
     pub(super) to: u64,
 }
 
+/// What [`move_stranded`] did.
+#[derive(Default)]
+pub(super) struct Moves {
+    pub(super) moved: Vec<Moved>,
+    /// Those whose project closed that can't move yet; none of their runs
+    /// can start until they do.
+    pub(super) waiting: Vec<Uuid>,
+}
+
 /// Moves each automation answering prompts in every project whose own
 /// project closed to the first open project, keeping it on or off. One
 /// still running, or whose idle agent can't be closed yet, moves at a later
 /// look. With no project open there is nowhere to move: closing the last
 /// one turned them off. The caller holds shared control admission and is
 /// the only one starting their runs.
-pub(super) fn move_stranded(host: &SharedHost) -> Result<Vec<Moved>, String> {
+pub(super) fn move_stranded(host: &SharedHost) -> Result<Moves, String> {
     let registry = agent_execution::registry(host)?;
     let (stranded, project) = {
         let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
         let stranded = registry.stranded_automations()?;
         if stranded.is_empty() {
-            return Ok(Vec::new());
+            return Ok(Moves::default());
         }
         (stranded, registry.projects()?.into_iter().next())
     };
+    let mut moves = Moves::default();
     let Some(project) = project else {
-        return Ok(Vec::new());
+        return Ok(moves);
     };
-    let mut moved = Vec::new();
     for automation in stranded {
         if automation.active_firing.is_some() || automation.blocked.is_some() {
+            moves.waiting.push(automation.id);
             continue;
         }
         let result =
@@ -607,19 +617,22 @@ pub(super) fn move_stranded(host: &SharedHost) -> Result<Vec<Moved>, String> {
                     )
             });
         match result {
-            Ok(after) => moved.push(Moved {
+            Ok(after) => moves.moved.push(Moved {
                 id: automation.id,
                 from: automation.revision,
                 to: after.revision,
             }),
-            Err(error) => tracing::warn!(
-                %error,
-                automation = %automation.id,
-                "an automation answering prompts in every project can't move to an open project yet"
-            ),
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    automation = %automation.id,
+                    "an automation answering prompts in every project can't move to an open project yet"
+                );
+                moves.waiting.push(automation.id);
+            }
         }
     }
-    Ok(moved)
+    Ok(moves)
 }
 
 /// When a scheduled automation next runs after `now_ms`; none for one an

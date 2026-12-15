@@ -3003,7 +3003,7 @@ impl State {
                     let query = self.search.to_lowercase();
                     for row in self.rows.iter().filter(|row| {
                         row.name.to_lowercase().contains(&query)
-                            || [row.directory.to_string_lossy(), scope_label(row).into()]
+                            || [row.directory.to_string_lossy(), scope_label(row)]
                                 .iter()
                                 .any(|path| path.to_lowercase().contains(&query))
                     }) {

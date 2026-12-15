@@ -288,11 +288,13 @@ impl Handle {
         }
         // One answering in every project whose project closed moves to an
         // open one, still watching: what it was deciding stays its own.
-        let moved = super::service::move_stranded(host).unwrap_or_else(|error| {
+        // Until one can move, the prompts it would answer wait for it rather
+        // than going to the person.
+        let moves = super::service::move_stranded(host).unwrap_or_else(|error| {
             tracing::warn!(%error, "cannot look for automations to move to an open project");
-            Vec::new()
+            Default::default()
         });
-        for moved in moved {
+        for moved in &moves.moved {
             let mut work = self.work();
             if work.armed.get(&moved.id) == Some(&moved.from) {
                 work.armed.insert(moved.id, moved.to);
@@ -388,8 +390,9 @@ impl Handle {
                 let Some(answerer) = answerers.iter().find(|answerer| answerer.id == owner) else {
                     continue;
                 };
-                // Its last run is still being wound up; the next starts after.
-                if answerer.active_firing.is_some() {
+                // Its last run is still being wound up, or it is moving to
+                // an open project; the next starts after.
+                if answerer.active_firing.is_some() || moves.waiting.contains(&owner) {
                     continue;
                 }
                 match self.begin(

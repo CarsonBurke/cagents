@@ -268,13 +268,15 @@ fn the_reviewer_moves_to_an_open_project_when_its_own_closes() {
             .unwrap();
     }
     // Nothing to move while its project is open.
-    assert!(service::move_stranded(&host).unwrap().is_empty());
+    assert!(service::move_stranded(&host).unwrap().moved.is_empty());
     registry
         .lock()
         .unwrap()
         .apply(&ModelEdit::CloseProject { repository: home })
         .unwrap();
-    let moved = service::move_stranded(&host).unwrap();
+    let moves = service::move_stranded(&host).unwrap();
+    assert!(moves.waiting.is_empty());
+    let moved = moves.moved;
     assert_eq!(moved.len(), 1);
     assert_eq!(moved[0].id, PERMISSION_REVIEWER_ID);
     let reviewer = registry
@@ -292,5 +294,5 @@ fn the_reviewer_moves_to_an_open_project_when_its_own_closes() {
         builtin::unedited(&reviewer.definition),
         "moving isn't an edit"
     );
-    assert!(service::move_stranded(&host).unwrap().is_empty());
+    assert!(service::move_stranded(&host).unwrap().moved.is_empty());
 }
