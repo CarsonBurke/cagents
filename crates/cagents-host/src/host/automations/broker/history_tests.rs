@@ -65,6 +65,7 @@ fn retired_precheck_worker_keeps_retry_custody_until_history_ack_commits() {
             builtin: None,
             visibility: None,
             session_mode: SessionMode::Fresh,
+            reuse_minutes: None,
             precheck: Some(crate::automations::Precheck {
                 command: "exit 7".into(),
                 timeout_seconds: 5,

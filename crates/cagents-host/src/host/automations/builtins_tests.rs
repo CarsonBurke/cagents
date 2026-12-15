@@ -87,9 +87,14 @@ fn what_the_permission_reviewer_kept_is_carried_over() {
         .unwrap();
     }
 
-    let (legacy, agents) = read_legacy_from(&db, now).unwrap();
+    let Kept {
+        legacy,
+        agents,
+        reuse_minutes,
+    } = read_legacy_from(&db, now).unwrap();
     assert!(legacy.enabled, "on before, on after");
     assert_eq!(agents, vec![reviewer, retiring]);
+    assert_eq!(reuse_minutes, Some(30));
     assert_eq!(legacy.opt_outs, vec![opted_out]);
     assert_eq!(legacy.decisions.len(), 1);
     let decision = &legacy.decisions[0];
@@ -112,12 +117,13 @@ fn what_the_permission_reviewer_kept_is_carried_over() {
 
 #[test]
 fn a_reviewer_never_turned_on_stays_off() {
-    let (legacy, agents) = read_legacy_from(&legacy_file(r#"{"enabled":false}"#), 0).unwrap();
-    assert!(!legacy.enabled);
-    assert!(agents.is_empty());
+    let kept = read_legacy_from(&legacy_file(r#"{"enabled":false}"#), 0).unwrap();
+    assert!(!kept.legacy.enabled);
+    assert!(kept.agents.is_empty());
+    assert_eq!(kept.reuse_minutes, None, "the default, not a choice");
     // A damaged record reads as off too.
-    let (legacy, _) = read_legacy_from(&legacy_file("not json"), 0).unwrap();
-    assert!(!legacy.enabled);
+    let kept = read_legacy_from(&legacy_file("not json"), 0).unwrap();
+    assert!(!kept.legacy.enabled);
 }
 
 #[test]
@@ -295,4 +301,56 @@ fn the_reviewer_moves_to_an_open_project_when_its_own_closes() {
         "moving isn't an edit"
     );
     assert!(service::move_stranded(&host).unwrap().moved.is_empty());
+}
+
+#[test]
+fn the_reviewers_reuse_time_carries_over_when_added_or_brought_up_to_date() {
+    use crate::host::agent_execution::tests::{fixture, isolated};
+    if isolated(
+        "host::automations::builtins::tests::the_reviewers_reuse_time_carries_over_when_added_or_brought_up_to_date",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let (host, _, path) = fixture();
+    let legacy = path.with_file_name(LEGACY_FILE);
+    legacy_file_at(
+        &legacy,
+        r#"{"enabled":false,"provider":"Codex","ttl_ms":2700000}"#,
+    );
+    let reviewer = || {
+        let (id, _) = seeded_reviewer(&host).unwrap();
+        agent_execution::registry(&host)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .automation(id)
+            .unwrap()
+    };
+    // Added with the earlier reviewer's own reuse time.
+    assert!(seed_from(&host, Some(&legacy)));
+    assert_eq!(reviewer().definition.reuse_minutes, Some(45));
+
+    // One added before built-ins had a reuse time takes it when brought up
+    // to date: the earlier reviewer's, or else the default.
+    for (file, minutes) in [
+        (Some(legacy.as_path()), 45),
+        (None, builtin::REVIEWER_REUSE_MINUTES),
+    ] {
+        let automation = reviewer();
+        let mut first = builtin::default_at(
+            PERMISSION_REVIEWER,
+            1,
+            automation.definition.agent.target.clone(),
+        )
+        .unwrap();
+        first.agent.account = automation.definition.agent.account.clone();
+        service::edit(&host, automation.id, automation.revision, first).unwrap();
+        assert_eq!(reviewer().definition.reuse_minutes, None);
+        assert!(seed_from(&host, file));
+        let upgraded = reviewer().definition;
+        assert_eq!(upgraded.builtin.unwrap().version, 2);
+        assert_eq!(upgraded.reuse_minutes, Some(minutes));
+    }
 }

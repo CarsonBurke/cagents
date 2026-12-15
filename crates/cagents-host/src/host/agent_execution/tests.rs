@@ -1417,6 +1417,7 @@ fn cancelled_automation_waits_for_its_starting_provider_before_release() {
             builtin: None,
             visibility: None,
             session_mode: crate::automations::SessionMode::Fresh,
+            reuse_minutes: None,
             precheck: None,
         },
     )
@@ -1619,6 +1620,7 @@ fn exercise_automation_takeover(deferred: bool) {
             builtin: None,
             visibility: None,
             session_mode: crate::automations::SessionMode::Reuse,
+            reuse_minutes: None,
             precheck: None,
         },
     )
@@ -1914,6 +1916,7 @@ fn automation_fixture(host: &SharedHost, request: &Submit) -> crate::automations
             builtin: None,
             visibility: None,
             session_mode: crate::automations::SessionMode::Reuse,
+            reuse_minutes: None,
             precheck: None,
         },
     )
@@ -6488,6 +6491,7 @@ fn a_prompt_answering_automations_sessions_list_only_when_everything_is_asked_fo
             builtin: None,
             visibility: None,
             session_mode: crate::automations::SessionMode::Reuse,
+            reuse_minutes: None,
             precheck: None,
         },
     )

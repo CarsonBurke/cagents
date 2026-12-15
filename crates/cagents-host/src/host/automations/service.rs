@@ -501,6 +501,41 @@ fn retire_reuse_under_control(
     }
 }
 
+/// Closes the idle agents automations keep for their next run once they
+/// have waited longer than their automation's reuse time, so that run starts
+/// a new conversation; `only` narrows it to one automation. Returns when the
+/// next will have waited that long, and whether one couldn't be closed yet
+/// and needs another try. The caller holds shared control admission.
+pub(super) fn retire_expired_reuse(
+    host: &SharedHost,
+    only: Option<Uuid>,
+    now_ms: u64,
+) -> Result<(Option<u64>, bool), String> {
+    let (expired, next) = agent_execution::registry(host)?
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .expired_reuse_agents(only, now_ms)?;
+    let mut retry = false;
+    for run in expired {
+        // The close is fenced on this exact run, so one that a new run
+        // reached first is left to that run, and reused.
+        let outcome = agent_execution::reconcile_agent_run_under_control(
+            host,
+            &run,
+            agent_execution::AutomationRelease::Close,
+        );
+        if !matches!(outcome, Ok(agent_execution::Reconciliation::Closed)) {
+            retry = true;
+            tracing::debug!(
+                agent = %run.agent,
+                ?outcome,
+                "an automation's idle agent outlived its reuse time but isn't closed yet"
+            );
+        }
+    }
+    Ok((next, retry))
+}
+
 pub(super) fn enabled(
     host: &SharedHost,
     id: Uuid,
@@ -895,6 +930,7 @@ mod tests {
                 builtin: None,
                 visibility: None,
                 session_mode: SessionMode::Fresh,
+                reuse_minutes: None,
                 precheck: None,
             };
             let own = registry
@@ -1089,6 +1125,7 @@ mod tests {
                 builtin: None,
                 visibility: None,
                 session_mode: SessionMode::Fresh,
+                reuse_minutes: None,
                 precheck: Some(Precheck {
                     command: "exit 1".into(),
                     timeout_seconds: 1,
@@ -1275,6 +1312,7 @@ mod tests {
                     builtin: None,
                     visibility: None,
                     session_mode: SessionMode::Fresh,
+                    reuse_minutes: None,
                     precheck: None,
                 },
             },

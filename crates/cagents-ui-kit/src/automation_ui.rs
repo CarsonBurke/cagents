@@ -44,6 +44,31 @@ const TRIGGERS: [&str; 2] = ["On a schedule", "When an agent asks for permission
 /// The editor's index of a run started by a permission prompt.
 const PERMISSION_PROMPT: usize = 1;
 const SCOPES: [PromptScope; 2] = [PromptScope::Everywhere, PromptScope::Project];
+/// The reuse times the editor offers, in minutes; `None` keeps the agent for
+/// as long as it stays open. A saved time not among them is offered too.
+const REUSE_TIMES: [Option<u32>; 7] = [
+    None,
+    Some(15),
+    Some(30),
+    Some(60),
+    Some(4 * 60),
+    Some(24 * 60),
+    Some(7 * 24 * 60),
+];
+
+/// A reuse time as the editor and an automation's page say it.
+pub fn reuse_time_label(minutes: Option<u32>) -> String {
+    const DAY: u32 = 24 * 60;
+    let plural =
+        |count: u32, unit: &str| format!("{count} {unit}{}", if count == 1 { "" } else { "s" });
+    match minutes {
+        None => "Never".into(),
+        Some(minutes) if minutes % (7 * DAY) == 0 => plural(minutes / (7 * DAY), "week"),
+        Some(minutes) if minutes % DAY == 0 => plural(minutes / DAY, "day"),
+        Some(minutes) if minutes % 60 == 0 => plural(minutes / 60, "hour"),
+        Some(minutes) => plural(minutes, "minute"),
+    }
+}
 /// The decisions an answering automation's page shows until all are asked
 /// for.
 const RECENT_DECISIONS: usize = 10;
@@ -117,6 +142,9 @@ pub enum Action {
     Weekday(usize),
     ShowAgent(bool),
     Reuse(bool),
+    /// Chooses how long its agent stays for the next run, from
+    /// [`Draft::reuse_times`].
+    ReuseTime(usize),
     Precheck(bool),
     ToggleAdvanced,
     /// Shows or hides the selected automation's instructions and launch
@@ -434,6 +462,7 @@ struct DraftValues {
     weekday: usize,
     visibility: Visibility,
     reuse: bool,
+    reuse_minutes: Option<u32>,
     precheck: bool,
     prompt: String,
     shell: String,
@@ -472,6 +501,8 @@ pub struct Draft {
     weekday: usize,
     visibility: Visibility,
     reuse: bool,
+    /// How long its agent stays for the next run, when it reuses one.
+    reuse_minutes: Option<u32>,
     precheck: bool,
     advanced: bool,
     /// The built-in it began as, which saving keeps.
@@ -518,6 +549,7 @@ impl Draft {
             weekday: 0,
             visibility: Visibility::Headfull,
             reuse: false,
+            reuse_minutes: None,
             precheck: false,
             advanced: false,
             prompt: text_editor::Content::new(),
@@ -574,6 +606,7 @@ impl Draft {
         }
         self.visibility = definition.visibility.unwrap_or_default();
         self.reuse = definition.session_mode == SessionMode::Reuse;
+        self.reuse_minutes = definition.reuse_minutes;
         self.prompt = text_editor::Content::with_text(&definition.prompt);
         self.builtin = definition.builtin.clone();
         self.precheck = definition.precheck.is_some();
@@ -677,11 +710,29 @@ impl Draft {
             weekday: self.weekday,
             visibility: self.visibility,
             reuse: self.reuse,
+            reuse_minutes: self.reuse_minutes,
             precheck: self.precheck,
             prompt: self.prompt.text(),
             shell: self.shell.text(),
         }
     }
+    /// The reuse times offered: [`REUSE_TIMES`], with the saved and chosen
+    /// times when neither is among them, shortest first after "Never".
+    fn reuse_times(&self) -> Vec<Option<u32>> {
+        let mut times = REUSE_TIMES.to_vec();
+        let saved = self
+            .baseline
+            .as_ref()
+            .and_then(|values| values.reuse_minutes);
+        for time in [saved, self.reuse_minutes] {
+            if !times.contains(&time) {
+                times.push(time);
+            }
+        }
+        times.sort();
+        times
+    }
+
     /// Whether a permission prompt starts its runs, rather than a schedule.
     fn answers_prompts(&self) -> bool {
         self.trigger == PERMISSION_PROMPT
@@ -869,6 +920,7 @@ impl Draft {
             } else {
                 SessionMode::Fresh
             },
+            reuse_minutes: self.reuse_minutes.filter(|_| self.reuse),
             precheck: if self.precheck && !self.answers_prompts() {
                 Some(crate::automations::Precheck {
                     command: self.shell.text(),
@@ -1300,6 +1352,10 @@ impl State {
             | Action::ShowAgent(..)
             | Action::Reuse(..)
             | Action::Precheck(..) => self.draft.is_some(),
+            Action::ReuseTime(index) => self
+                .draft
+                .as_ref()
+                .is_some_and(|draft| *index < draft.reuse_times().len()),
             Action::Provider(index) => self.draft.as_ref().is_some_and(|draft| {
                 *index < AUTOMATION_PROVIDERS.len() && *index != draft.provider
             }),
@@ -2554,6 +2610,13 @@ impl State {
             Action::Reuse(value) => {
                 if let Some(draft) = &mut self.draft {
                     draft.reuse = value;
+                }
+            }
+            Action::ReuseTime(index) => {
+                if let Some(draft) = &mut self.draft
+                    && let Some(time) = draft.reuse_times().get(index).copied()
+                {
+                    draft.reuse_minutes = time;
                 }
             }
             Action::Precheck(value) => {
@@ -4049,7 +4112,21 @@ impl Draft {
                 Surface::Terminal => {
                     "Otherwise, each run starts a fresh session. Taking over the agent pauses reuse."
                 }
-            }))
+            }));
+        if self.reuse {
+            let times = self.reuse_times();
+            let chosen = times.iter().position(|time| *time == self.reuse_minutes);
+            schedule = schedule
+                .push(crate::design::caption(
+                    "Start a new conversation after idle for",
+                ))
+                .push(crate::ui_controls::field::select(
+                    times.into_iter().map(reuse_time_label).collect::<Vec<_>>(),
+                    chosen,
+                    Action::ReuseTime,
+                ));
+        }
+        schedule = schedule
             .push(
                 crate::ui_controls::field::checkbox(self.visibility == Visibility::Headfull)
                     .label("Show the agent in the workspace")
@@ -4312,10 +4389,13 @@ fn launch_description<'a>(
             .permission_mode
             .as_deref()
             .unwrap_or("Provider default"),
-        if definition.session_mode == SessionMode::Fresh {
-            "Fresh"
-        } else {
-            "Reuse this automation's agent"
+        match (definition.session_mode, definition.reuse_minutes) {
+            (SessionMode::Fresh, _) => "Fresh".to_owned(),
+            (SessionMode::Reuse, None) => "Reuse this automation's agent".to_owned(),
+            (SessionMode::Reuse, Some(minutes)) => format!(
+                "Reuse this automation's agent, starting a new one after {} idle",
+                reuse_time_label(Some(minutes))
+            ),
         },
         match &definition.when {
             When::Schedule(schedule) => format!(
@@ -4784,6 +4864,7 @@ pub mod test_support {
                 builtin: None,
                 visibility: Some(Visibility::Headless),
                 session_mode: SessionMode::Fresh,
+                reuse_minutes: None,
                 precheck: None,
             },
             target_identity: crate::automations::DirectoryIdentity {
@@ -7478,6 +7559,60 @@ mod tests {
             assert_eq!(definition.visibility, Some(expected));
             assert!(definition.same_execution_as(&existing.definition));
         }
+    }
+
+    #[test]
+    fn a_reuse_time_is_offered_with_a_saved_one_and_saves_only_while_reusing() {
+        assert_eq!(reuse_time_label(None), "Never");
+        assert_eq!(reuse_time_label(Some(1)), "1 minute");
+        assert_eq!(reuse_time_label(Some(45)), "45 minutes");
+        assert_eq!(reuse_time_label(Some(240)), "4 hours");
+        assert_eq!(reuse_time_label(Some(2 * 24 * 60)), "2 days");
+        assert_eq!(reuse_time_label(Some(7 * 24 * 60)), "1 week");
+
+        let (mut state, mut existing) = editing(None, None);
+        state.update(Action::CancelEdit);
+        existing.definition.session_mode = SessionMode::Reuse;
+        existing.definition.reuse_minutes = Some(45);
+        state.selected = Some(existing.clone());
+        state.update(Action::Edit);
+        let times = state.draft.as_ref().unwrap().reuse_times();
+        assert_eq!(
+            times,
+            [
+                None,
+                Some(15),
+                Some(30),
+                Some(45),
+                Some(60),
+                Some(240),
+                Some(1440),
+                Some(10080)
+            ]
+        );
+        assert!(!state.draft_dirty());
+
+        // Choosing another keeps the saved one offered, to choose again.
+        state.update(Action::ReuseTime(2));
+        assert!(state.draft_dirty());
+        assert_eq!(state.draft.as_ref().unwrap().reuse_times(), times);
+        state.update(Action::ReuseTime(3));
+        assert!(!state.draft_dirty());
+        state.update(Action::ReuseTime(2));
+        // A fresh agent each run has no reuse time to save.
+        state.update(Action::Reuse(false));
+        let draft = state.draft.as_ref().unwrap();
+        assert_eq!(draft.definition(&state.models).unwrap().reuse_minutes, None);
+        state.update(Action::Reuse(true));
+        let Some(Effect::Request {
+            request: Request::Edit { definition, .. },
+            ..
+        }) = state.update(Action::Save)
+        else {
+            panic!("the reuse time should save: {:?}", state.error);
+        };
+        assert_eq!(definition.reuse_minutes, Some(30));
+        assert!(definition.same_execution_as(&existing.definition));
     }
 
     #[test]

@@ -325,9 +325,15 @@ fn approval_summary(
             crate::agent_execution::Surface::Chat => "A chat",
             crate::agent_execution::Surface::Terminal => "A terminal",
         },
-        match definition.session_mode {
-            crate::automations::SessionMode::Fresh => "Starts a new conversation",
-            crate::automations::SessionMode::Reuse => "Continues the same conversation",
+        match (definition.session_mode, definition.reuse_minutes) {
+            (crate::automations::SessionMode::Fresh, _) => "Starts a new conversation".to_owned(),
+            (crate::automations::SessionMode::Reuse, None) => {
+                "Continues the same conversation".to_owned()
+            }
+            (crate::automations::SessionMode::Reuse, minutes) => format!(
+                "Continues the same conversation, starting a new one after {} idle",
+                crate::automation_ui::reuse_time_label(minutes)
+            ),
         },
         crate::automation_ui::when_description(&definition.when, calendar),
     )
@@ -1241,6 +1247,7 @@ mod tests {
             }),
             visibility: None,
             session_mode: SessionMode::Fresh,
+            reuse_minutes: None,
             precheck: None,
             builtin: None,
         };

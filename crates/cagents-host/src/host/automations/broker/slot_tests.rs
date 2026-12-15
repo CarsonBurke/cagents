@@ -95,6 +95,7 @@ impl SlotFixture {
                 builtin: None,
                 visibility: None,
                 session_mode: SessionMode::Fresh,
+                reuse_minutes: None,
                 precheck: None,
             },
         )

@@ -591,6 +591,7 @@ mod tests {
                 builtin: None,
                 visibility: None,
                 session_mode: SessionMode::Reuse,
+                reuse_minutes: None,
                 precheck: None,
             },
             100,

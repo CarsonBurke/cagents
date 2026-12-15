@@ -148,6 +148,15 @@ pub(in crate::host) struct Broker {
 /// precheck worker, whose retries no other event announces.
 const OWNED_WORK_RECHECK: Duration = Duration::from_secs(60);
 
+/// Closes `id`'s idle agent before a run claims it, if it outlived the
+/// automation's reuse time. One that can't be closed now is reused.
+fn retire_expired_reuse(host: &SharedHost, id: Uuid) {
+    let result = service::now().and_then(|now| service::retire_expired_reuse(host, Some(id), now));
+    if let Err(error) = result {
+        tracing::warn!(automation = %id, %error, "cannot check the automation's reuse time");
+    }
+}
+
 fn warn_slot_retry(firing: Uuid, error: &str) {
     let diagnostic: String = error
         .chars()
@@ -300,6 +309,7 @@ impl Handle {
         }
         service::validate_target(&host, &automation.definition, &identity)?;
         agent_execution::selected_account(&automation.definition.agent)?;
+        retire_expired_reuse(&host, id);
         let (claim, launching) = self.claim_manual(
             id,
             revision,
@@ -335,6 +345,9 @@ impl Handle {
         if agent_execution::mailbox::defers_for_update(&host) {
             return Err(agent_execution::NEW_WORK_HELD.into());
         }
+        // The scheduler closes an agent that outlived its reuse time when it
+        // wakes; a prompt can arrive first, as after the computer sleeps.
+        retire_expired_reuse(&host, id);
         let claim = self
             .0
             .registry
@@ -744,6 +757,24 @@ impl Handle {
         if agent_execution::mailbox::defers_for_update(host) {
             return Ok(Some(Duration::from_millis(250)));
         }
+        // Before this wake's claims, so a run due now starts a new
+        // conversation rather than one that outlived its reuse time.
+        // Like a schedule, a reuse time is wall-clock: recheck at least once
+        // a minute, so a suspend or clock change is noticed.
+        let reuse_delay = match service::retire_expired_reuse(host, None, now) {
+            Ok((deadline, retry)) => deadline
+                .map(|due| {
+                    Duration::from_millis(due.saturating_sub(now).max(50))
+                        .min(Duration::from_secs(60))
+                })
+                .into_iter()
+                .chain(retry.then_some(OWNED_WORK_RECHECK))
+                .min(),
+            Err(error) => {
+                tracing::warn!(%error, "cannot check automations' reuse times");
+                Some(OWNED_WORK_RECHECK)
+            }
+        };
         // Before this wake's claims, so a freed slot goes to the firing that
         // has waited for it rather than to a later occurrence.
         let mut slot_delay = self.retry_slots(host, now)?;
@@ -860,10 +891,16 @@ impl Handle {
             .unwrap_or_else(|p| p.into_inner())
             .is_empty();
         let owned_delay = owns_work.then_some(OWNED_WORK_RECHECK);
-        let delay = [automation_delay, history_delay, owned_delay, slot_delay]
-            .into_iter()
-            .flatten()
-            .min();
+        let delay = [
+            automation_delay,
+            history_delay,
+            owned_delay,
+            slot_delay,
+            reuse_delay,
+        ]
+        .into_iter()
+        .flatten()
+        .min();
         let delay = if checking {
             Some(delay.map_or(Duration::from_millis(250), |delay| {
                 delay.min(Duration::from_millis(250))
@@ -2180,6 +2217,7 @@ mod tests {
                 builtin: None,
                 visibility: None,
                 session_mode: SessionMode::Fresh,
+                reuse_minutes: None,
                 precheck: None,
             };
             proposals.push(
@@ -2395,6 +2433,7 @@ mod tests {
                         builtin: None,
                         visibility: None,
                         session_mode: mode,
+                        reuse_minutes: None,
                         precheck: None,
                     },
                 )
