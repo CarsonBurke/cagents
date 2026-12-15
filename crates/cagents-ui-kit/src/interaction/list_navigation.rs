@@ -301,7 +301,11 @@ impl ListScroll {
     /// its rows built for that.
     pub fn reported(&mut self, offset: f32, view: f32) {
         self.built = (offset, view);
-        self.seen.set(Some(offset));
+        // The list has drawn since it reported, and set where it is then,
+        // which may be further on than the report.
+        if self.seen.get().is_none() {
+            self.seen.set(Some(offset));
+        }
     }
 
     /// The application scrolls the list to `offset` itself, as to reveal a
@@ -735,6 +739,81 @@ mod tests {
         assert!(reports <= 40, "{reports} reports over 20 views");
         assert!(reports >= 20, "{reports} reports kept the rows built");
     }
+
+    /// A list shown twice over one [`ListScroll`], as a dialog drawn on a
+    /// surface of its own is while the window keeps an undrawn copy of it,
+    /// knows where the copy the wheel moved is: the other, still seeing the
+    /// window's redraws, doesn't put back where it stayed.
+    #[test]
+    fn a_kept_copy_of_a_list_leaves_where_the_shown_one_is() {
+        use cosmic::iced::{
+            Event, Point, Rectangle, Size,
+            advanced::{Layout, Shell, clipboard, layout, widget::Tree},
+            mouse,
+        };
+        let view = 8.0 * ROWS.pitch();
+        let count = 1_000;
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let bounds = Rectangle::new(Point::ORIGIN, Size::new(300.0, view));
+        fn list(list: &ListScroll, view: f32, count: usize) -> Element<'_, (f32, f32)> {
+            ROWS.report_scroll(
+                widget::scrollable(ROWS.column(list.offset(), view, count, |index| {
+                    widget::container(widget::text(format!("Row {index}")))
+                        .height(ROWS.height)
+                        .into()
+                }))
+                .width(iced::Length::Fill)
+                .height(view),
+                list,
+                count,
+                |offset, view| (offset, view),
+            )
+        }
+        let mut state = ListScroll::default();
+        let mut shown = Tree::new(list(&state, view, count).as_widget());
+        let mut kept = Tree::new(list(&state, view, count).as_widget());
+        let frame = |state: &ListScroll, tree: &mut Tree, event: &Event| {
+            let mut element = list(state, view, count);
+            tree.diff(element.as_widget_mut());
+            let node = element.as_widget_mut().layout(
+                tree,
+                &renderer,
+                &layout::Limits::new(Size::ZERO, bounds.size()),
+            );
+            let mut published = Vec::new();
+            element.as_widget_mut().update(
+                tree,
+                event,
+                Layout::new(&node),
+                mouse::Cursor::Available(bounds.center()),
+                &renderer,
+                &mut clipboard::Null,
+                &mut Shell::new(&mut published),
+                &bounds,
+            );
+            published
+        };
+        let redraw = Event::Window(cosmic::iced::window::Event::RedrawRequested(
+            cosmic::iced::time::Instant::now(),
+        ));
+        for tree in [&mut shown, &mut kept] {
+            for (offset, height) in frame(&state, tree, &redraw) {
+                state.reported(offset, height);
+            }
+        }
+        let wheel = Event::Mouse(mouse::Event::WheelScrolled {
+            delta: mouse::ScrollDelta::Pixels { x: 0.0, y: -1.0 },
+        });
+        for _ in 0..10 {
+            for (offset, height) in frame(&state, &mut shown, &wheel) {
+                state.reported(offset, height);
+            }
+        }
+        assert_eq!(state.current(), 10.0);
+        // The window redraws, as a terminal's output beside it asks.
+        let _ = frame(&state, &mut kept, &redraw);
+        assert_eq!(state.current(), 10.0, "the kept copy put back its own");
+    }
 }
 
 /// See [`UniformRows::report_scroll`].
@@ -773,8 +852,9 @@ impl Operation for FirstScrollable {
 
 /// Where the scrollable was last seen scrolled, and how tall its view: as
 /// with a scrollable's own `on_scroll`, a list says where it is as it is
-/// first drawn, and after that only as that changes.
-struct Seen(Option<(f32, f32)>);
+/// first drawn, and after that only as that changes. Beside it, where it
+/// was at the last event, whether drawn or not.
+struct Seen(Option<(f32, f32)>, Option<f32>);
 
 impl<Message> iced::advanced::Widget<Message, cosmic::Theme, cosmic::Renderer>
     for ScrollReport<'_, Message>
@@ -783,7 +863,7 @@ impl<Message> iced::advanced::Widget<Message, cosmic::Theme, cosmic::Renderer>
         iced::advanced::widget::tree::Tag::of::<Seen>()
     }
     fn state(&self) -> iced::advanced::widget::tree::State {
-        iced::advanced::widget::tree::State::new(Seen(None))
+        iced::advanced::widget::tree::State::new(Seen(None, None))
     }
     fn children(&self) -> Vec<iced::advanced::widget::Tree> {
         vec![iced::advanced::widget::Tree::new(&self.content)]
@@ -849,8 +929,15 @@ impl<Message> iced::advanced::Widget<Message, cosmic::Theme, cosmic::Renderer>
         let Some(now) = found.0 else {
             return;
         };
-        // Wherever it is, the application knows without a message.
-        self.seen.set(Some(now.0));
+        // Wherever it moves to, the application knows without a message.
+        // Only a move says so: a copy of the list kept undrawn while
+        // another is shown, such as the window's copy of a dialog drawn on
+        // a surface of its own, still sees the window's events, and would
+        // otherwise put back where it stayed.
+        let last = tree.state.downcast_mut::<Seen>().1.replace(now.0);
+        if last.is_some_and(|last| last != now.0) || self.seen.get().is_none() {
+            self.seen.set(Some(now.0));
+        }
         // Shown, it says where it is once, as it is first drawn, should
         // that differ from what its rows were built for, such as a view
         // height not known before; then only a change says anything.
