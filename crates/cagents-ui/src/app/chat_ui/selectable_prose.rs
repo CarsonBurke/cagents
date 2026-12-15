@@ -1237,12 +1237,12 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selectable {
             state.flow_placeholder = false;
             state.flow_projection.borrow_mut().take();
             // Text that grew long enough to be laid out off the UI thread
-            // shows as it was last shaped until its layout arrives; anything
-            // else this widget last showed must not stand in for it.
-            let grew = self.flow.is_some()
-                && same_target
-                && same_logical
-                && self.plain.starts_with(state.plain.as_ref());
+            // shows as it was last shaped until its layout arrives; text of
+            // another block or transcript this widget last showed must not
+            // stand in for it. The block's new text is not at hand to compare
+            // (a pending Markdown layout has not materialized it), and only
+            // stands in until that block's own layout arrives.
+            let grew = self.flow.is_some() && same_target && same_logical;
             state.stand_in = if grew {
                 // Text that was already long keeps standing in as it grows.
                 state
@@ -3136,11 +3136,12 @@ mod flow_tests {
             .layout(&mut tree, &renderer, &limits);
         assert!(tree.state.downcast_ref::<State>().paragraph.get().is_some());
 
+        // As the transcript builds it: a block whose layout is pending has
+        // no text at hand yet.
         let long: Arc<[Span<'static, markdown::Uri>]> = vec![Span::new("word ".repeat(600))].into();
         let cache = flow_layout::Cache::default();
         let flow = cache.entry(3, long.clone());
-        element = flow_text(
-            long,
+        element = flow_source(
             iced::Pixels(16.0),
             iced::Font::DEFAULT,
             target,
@@ -3194,14 +3195,14 @@ mod flow_tests {
         assert!(state.flow_ready.is_some());
         assert!(state.stand_in.is_none(), "and goes once it has");
 
-        // Other text this widget showed before never stands in.
+        // Another block this widget showed before never stands in.
         let mut element = logical_text(
             vec![Span::new("other ".repeat(300))].into(),
             iced::Pixels(16.0),
             iced::Font::DEFAULT,
             target,
             None,
-            Logical::new(3, 0),
+            Logical::new(4, 0),
         );
         let mut tree = Tree::new(&element);
         element
