@@ -9,6 +9,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import tomllib
 import unittest
@@ -544,8 +545,10 @@ if Path('warning-' + lane).exists():
             verdict = sentinel.require_tests(self.repo, self.state, self.first)
         self.assertTrue(verdict["passed"])
         self.assertEqual(verdict["sha"], self.first)
-        self.assertEqual([lane for _, lane in self.recorded_tests()],
-                         ["cli", "host", *list(sentinel.TEST_LANES)[1:]])
+        self.assertEqual(list(verdict["lanes"]), list(sentinel.TEST_LANES))
+        recorded = [lane for _, lane in self.recorded_tests()]
+        self.assertEqual(recorded[:2], ["cli", "host"])
+        self.assertEqual(sorted(recorded[2:]), sorted(list(sentinel.TEST_LANES)[1:]))
 
     def test_bisection_defers_then_queues_under_sustained_contention(self):
         self.tick()
@@ -905,7 +908,9 @@ if Path('warning-' + lane).exists():
             verdict = sentinel.require_tests(self.repo, self.state, tested)
             self.assertEqual(verdict["outside_code"], ["cli"])
             self.assertEqual(json.loads(path.read_text())["background_tests"]["lanes"], {})
-            self.assertEqual(self.recorded_tests()[2:], [[tested, lane] for lane in sentinel.TEST_LANES])
+            self.assertEqual(sorted(self.recorded_tests()[2:]),
+                             sorted([[tested, lane] for lane in sentinel.TEST_LANES]))
+            self.assertEqual(list(verdict["lanes"]), list(sentinel.TEST_LANES))
 
     def test_an_exact_request_uses_its_own_fixture_marker_baseline(self):
         root, marker = self.stray_fixture_root()
@@ -1898,6 +1903,108 @@ for name in BINS:
         (self.state / "builds" / ".abandoned.new").mkdir(parents=True)
         self.tick()
         self.assertFalse((self.state / "builds" / ".abandoned.new").exists())
+
+    def test_require_tests_runs_ui_and_core_tracks_concurrently_in_separate_worktrees(self):
+        self.tick()
+        (self.origin / "litter-cli").touch()
+        tip = self.commit("parallel require_tests")
+        ui_started = threading.Event()
+        core_started = threading.Event()
+        seen_worktrees = {}
+        real_run = subprocess.run
+
+        def coordinated_run(command, *args, **kwargs):
+            cwd = kwargs.get("cwd")
+            if isinstance(command, list) and len(command) >= 2 and command[1] == "test":
+                lane = next(name for name, spec in sentinel.TEST_LANES.items()
+                            if all(token in command for token in spec))
+                seen_worktrees[lane] = Path(cwd).name
+                if lane == "ui":
+                    ui_started.set()
+                    self.assertTrue(core_started.wait(timeout=5),
+                                    "core track did not start concurrently with ui track")
+                elif lane == "cli":
+                    core_started.set()
+                    self.assertTrue(ui_started.wait(timeout=5),
+                                    "ui track did not start concurrently with core track")
+            return real_run(command, *args, **kwargs)
+
+        with patch.object(sentinel.subprocess, "run", side_effect=coordinated_run):
+            verdict = sentinel.require_tests(self.repo, self.state, tip)
+        self.assertTrue(verdict["passed"])
+        self.assertEqual(list(verdict["lanes"]), list(sentinel.TEST_LANES))
+        for lane in sentinel.UI_TEST_TRACK:
+            self.assertEqual(seen_worktrees[lane], "main-build-sentinel")
+        for lane in set(sentinel.TEST_LANES) - set(sentinel.UI_TEST_TRACK):
+            self.assertEqual(seen_worktrees[lane], sentinel.CORE_WORKTREE)
+        # Dirty files written during core track tests are cleaned before returning.
+        core_checkout = self.repo / ".worktrees" / sentinel.CORE_WORKTREE
+        self.assertEqual(sentinel.checkout_changes(core_checkout), [])
+        # trim_build includes both worktrees and their mirrored build directories.
+        self.now += sentinel.BUILD_TRIM_SECONDS + 1
+        sentinel.trim_build(self.repo, self.state)
+        prune_roots = json.loads(self.prunes.read_text().splitlines()[-1])[1].split(":")
+        self.assertIn(str(core_checkout), prune_roots)
+        self.assertIn(str(Path("/var/tmp/cargo-build") / core_checkout.resolve().relative_to("/")),
+                      prune_roots)
+
+    def test_non_rust_commits_fast_path_checks_and_inherit_passing_verdicts(self):
+        self.tick()
+        first_verdict = sentinel.read_verdict(self.state, self.first)
+        self.assertTrue(first_verdict["passed"])
+        tests_before = len(self.recorded_tests())
+
+        # A docs/CI/README-only commit near the end of TEST_PASS_COOLDOWN skips Rust
+        # checks, inherits the passing verdict, and preserves the original finished time.
+        doc_path = self.origin / "docs/notes.md"
+        doc_path.parent.mkdir(parents=True, exist_ok=True)
+        doc_path.write_text("updated docs\n")
+        (self.origin / "README.md").write_text("updated readme\n")
+        docs_sha = self.commit("docs only")
+        self.now += sentinel.TEST_PASS_COOLDOWN - 60
+        with patch.object(sentinel, "check_commit", side_effect=AssertionError("should skip Rust checks")):
+            self.tick()
+        verdict = sentinel.read_verdict(self.state, docs_sha)
+        self.assertIsNotNone(verdict)
+        self.assertTrue(verdict["passed"])
+        self.assertEqual(verdict["inherited_from"], self.first)
+        self.assertEqual(verdict["finished"], first_verdict["finished"])
+        self.assertEqual(len(self.recorded_tests()), tests_before)
+
+        # Direct require_tests on a second chained docs commit inherits immediately
+        # and traces inherited_from back to the actually-tested commit.
+        doc_path.write_text("more docs\n")
+        docs_sha2 = self.commit("chained docs")
+        self.command("git", "-C", str(self.repo), "fetch", "--no-tags", "origin", "main")
+        verdict2 = sentinel.require_tests(self.repo, self.state, docs_sha2)
+        self.assertTrue(verdict2["passed"])
+        self.assertEqual(verdict2["inherited_from"], self.first)
+        self.assertEqual(verdict2["finished"], first_verdict["finished"])
+        self.assertEqual(len(self.recorded_tests()), tests_before)
+
+        # Moving past the ORIGINAL cooldown (only +120s after docs_sha, not a full
+        # new cooldown!) must allow the next Rust commit to run tests without delay.
+        (self.origin / "src").mkdir(exist_ok=True)
+        (self.origin / "src/lib.rs").write_text("// changed\n")
+        rust_sha = self.commit("rust change")
+        self.now += 120
+        self.tick()
+        rust_verdict = sentinel.read_verdict(self.state, rust_sha)
+        self.assertIsNotNone(rust_verdict)
+        self.assertTrue(rust_verdict["passed"])
+        self.assertNotIn("inherited_from", rust_verdict)
+        self.assertGreater(len(self.recorded_tests()), tests_before)
+
+        # Renaming a Rust source file into docs/ must NOT fast-path checks or tests.
+        self.command("git", "-C", str(self.origin), "mv", "src/lib.rs", "docs/lib.rs")
+        rename_sha = self.commit("move rust file into docs")
+        tests_before_rename = len(self.recorded_tests())
+        self.now += sentinel.TEST_PASS_COOLDOWN + 120
+        self.tick()
+        rename_verdict = sentinel.read_verdict(self.state, rename_sha)
+        self.assertIsNotNone(rename_verdict)
+        self.assertNotIn("inherited_from", rename_verdict)
+        self.assertGreater(len(self.recorded_tests()), tests_before_rename)
 
 
 class HandOverTests(unittest.TestCase):
