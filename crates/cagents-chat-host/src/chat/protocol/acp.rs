@@ -682,6 +682,12 @@ struct Acp {
     /// A model response of the running turn is streaming: the agent has
     /// written of it since the last response reported its usage.
     responding: bool,
+    /// The message ID of the model response the agent last wrote in the
+    /// running turn. Antigravity names each response's chunks by its step,
+    /// thinking and words alike, so more under this ID goes on with that
+    /// response, even after usage that seemed to end it, such as a working
+    /// subagent's. A call the agent makes ends it for good.
+    response_message: Option<String>,
     /// A model response of the running turn is being generated, streaming
     /// or not yet: one begins with the turn and as the foreground tools it
     /// called finish, and ends as it reports its usage.
@@ -755,6 +761,7 @@ impl Acp {
             queued: Vec::new(),
             steered: Vec::new(),
             responding: false,
+            response_message: None,
             generating: false,
             courier_steer: None,
             queued_turn_reserved: false,
@@ -1607,6 +1614,7 @@ impl Acp {
         self.first_run_mode = None;
         self.segment = None;
         self.responding = false;
+        self.response_message = None;
         self.generating = true;
         let reserved = self.activity.reserve_turn();
         debug_assert!(reserved);
@@ -2089,6 +2097,7 @@ impl Acp {
             )
         };
         self.responding = false;
+        self.response_message = None;
         self.generating = false;
         self.segment = None;
         // Ending a steered turn can settle it through a different
@@ -2851,11 +2860,16 @@ impl Acp {
                     self.went_on();
                     self.at_work(&mut events);
                     // The first words of a model response: one that began
-                    // after a steer has read it.
-                    if !self.responding {
+                    // after a steer has read it. Words of the response last
+                    // written go on with it and read nothing: a steer joins
+                    // the transcript between responses, never inside one.
+                    let message = update["messageId"].as_str();
+                    let goes_on = message.is_some() && message == self.response_message.as_deref();
+                    if !self.responding && !goes_on {
                         self.read_steered(&mut events);
-                        self.responding = true;
                     }
+                    self.responding = true;
+                    self.response_message = message.map(str::to_owned);
                     self.generating = true;
                 }
                 let voice = match kind {
@@ -2927,9 +2941,11 @@ impl Acp {
                     // Antigravity runs the calls a model response made once
                     // the response has ended, and begins the next response
                     // once those it waits on finish, though that may not
-                    // show for a while.
+                    // show for a while. Words after the call belong to the
+                    // next response, whatever ID they carry.
                     if live && new_parent_call {
                         self.response_ended();
+                        self.response_message = None;
                     }
                     if live && (waited || new_parent_call) && !self.calls.foreground_live() {
                         self.generating = true;

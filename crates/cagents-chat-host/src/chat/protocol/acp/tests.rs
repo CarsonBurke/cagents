@@ -2814,6 +2814,183 @@ fn usage_while_only_subagents_work_reads_no_steer() {
     assert_eq!(user_texts(&step), ["Only the source files."]);
 }
 
+/// A subagent's usage can arrive while the parent writes a reply, and seem
+/// to end it. A message sent after that is still read only once the reply
+/// ends: the rest of the reply, under the same message ID, goes on in the
+/// same message, and the message joins the transcript after it.
+#[test]
+fn a_steer_never_splits_the_reply_it_was_sent_during() {
+    let mut acp = adapter(&[], None);
+    let session = ready(&mut acp);
+    prompt(&mut acp, "Have a subagent list the files, then report.");
+    let call = "call_12362618081845022504";
+    let usage = || {
+        update(
+            &session,
+            json!({"sessionUpdate": "usage_update", "used": 12000, "size": 1048576}),
+        )
+    };
+    let say = |step: &str, text: &str| {
+        update(
+            &session,
+            json!({"sessionUpdate": "agent_message_chunk", "messageId": step,
+                "content": {"type": "text", "text": text}}),
+        )
+    };
+    acp.receive(usage()).unwrap();
+    acp.receive(update(
+        &session,
+        invoke(call, "File Lister", "List the files.", "in_progress"),
+    ))
+    .unwrap();
+    acp.receive(update(
+        &session,
+        invoke(call, "File Lister", "List the files.", "completed"),
+    ))
+    .unwrap();
+    assert!(acp.subagents.working());
+    let mut reply = Vec::new();
+    let mut take = |step: &Step| {
+        assert!(user_texts(step).is_empty(), "{:?}", step.events);
+        reply.extend(step.events.iter().filter_map(|event| match event {
+            Event::Item(item) if item.role == Role::Assistant => Some(item.id.clone()),
+            Event::TextDelta { id, .. } => Some(id.clone()),
+            _ => None,
+        }));
+    };
+    take(&acp.receive(say("step-3", "Status: the build is ")).unwrap());
+    // The subagent's usage, reported on the parent's session mid-reply.
+    take(&acp.receive(usage()).unwrap());
+    let steered = acp
+        .command(send("And the tests?", PromptMode::Steer))
+        .unwrap();
+    assert_eq!(
+        queue_timing(&steered),
+        Some(vec![("And the tests?", chat::QueueDelivery::WithAgent)])
+    );
+    take(
+        &acp.receive(say("step-3", "green, and folding `uint8"))
+            .unwrap(),
+    );
+    take(&acp.receive(say("step-3", "` lands next.")).unwrap());
+    take(&acp.receive(usage()).unwrap());
+    reply.dedup();
+    assert_eq!(reply.len(), 1, "the reply stays one message: {reply:?}");
+    assert_eq!(queue_texts(&acp), ["And the tests?"]);
+    // The next response read it, and answers it after the whole reply.
+    let step = acp.receive(say("step-5", "The tests pass.")).unwrap();
+    assert_eq!(user_texts(&step), ["And the tests?"]);
+    let shown = items(&step);
+    assert_eq!(shown.last().unwrap().role, Role::Assistant);
+    assert_ne!(shown.last().unwrap().id, reply[0]);
+    assert!(queue_texts(&acp).is_empty());
+}
+
+/// Antigravity 1.5.30, recorded: a response's thinking and its words share
+/// its step's message ID. A steer sent between them, after a subagent's
+/// usage, waits for the response to end, and neither joins the other.
+#[test]
+fn a_steer_waits_out_a_reply_whose_thinking_shares_its_message_id() {
+    let mut acp = adapter(&[], None);
+    let session = ready(&mut acp);
+    prompt(&mut acp, "Have a subagent list the files, then report.");
+    let call = "call_12362618081845022504";
+    let usage = || {
+        update(
+            &session,
+            json!({"sessionUpdate": "usage_update", "used": 12000, "size": 1048576}),
+        )
+    };
+    let chunk = |kind: &str, step: &str, text: &str| {
+        update(
+            &session,
+            json!({"sessionUpdate": kind, "messageId": step,
+                "content": {"type": "text", "text": text}}),
+        )
+    };
+    acp.receive(usage()).unwrap();
+    for status in ["in_progress", "completed"] {
+        acp.receive(update(
+            &session,
+            invoke(call, "File Lister", "List the files.", status),
+        ))
+        .unwrap();
+    }
+    assert!(acp.subagents.working());
+    let mut events = Vec::new();
+    let mut take = |step: Step| {
+        assert!(user_texts(&step).is_empty(), "{:?}", step.events);
+        events.extend(step.events);
+    };
+    take(
+        acp.receive(chunk(
+            "agent_thought_chunk",
+            "step-3",
+            "Summarizing the build.",
+        ))
+        .unwrap(),
+    );
+    take(acp.receive(usage()).unwrap());
+    acp.command(send("And the tests?", PromptMode::Steer))
+        .unwrap();
+    take(
+        acp.receive(chunk(
+            "agent_message_chunk",
+            "step-3",
+            "The build is green.",
+        ))
+        .unwrap(),
+    );
+    take(acp.receive(usage()).unwrap());
+    assert_eq!(queue_texts(&acp), ["And the tests?"]);
+    let shown = texts(&transcript(events));
+    assert_eq!(shown.len(), 2, "{shown:?}");
+    assert_eq!(shown[0].0, "Summarizing the build.");
+    assert_eq!(shown[1].0, "The build is green.");
+    // The thinking keeps its own voice, apart from the reply.
+    assert_ne!((shown[0].1, shown[0].2), (shown[1].1, shown[1].2));
+    let step = acp
+        .receive(chunk("agent_message_chunk", "step-5", "The tests pass."))
+        .unwrap();
+    assert_eq!(user_texts(&step), ["And the tests?"]);
+}
+
+/// A call the agent makes ends its response, whatever ID the words after
+/// it carry: a steer sent while the call ran is read before them.
+#[test]
+fn words_after_a_call_read_a_steer_even_under_the_same_message_id() {
+    let mut acp = adapter(&[], None);
+    let session = ready(&mut acp);
+    prompt(&mut acp, "Build it, then report.");
+    let say = |text: &str| {
+        update(
+            &session,
+            json!({"sessionUpdate": "agent_message_chunk", "messageId": "step-3",
+                "content": {"type": "text", "text": text}}),
+        )
+    };
+    acp.receive(say("Building now.")).unwrap();
+    acp.receive(update(
+        &session,
+        json!({"sessionUpdate": "tool_call", "toolCallId": "build", "kind": "execute",
+            "title": "cargo build", "status": "in_progress"}),
+    ))
+    .unwrap();
+    acp.command(send("Use the release profile.", PromptMode::Steer))
+        .unwrap();
+    let step = acp
+        .receive(update(
+            &session,
+            json!({"sessionUpdate": "tool_call_update", "toolCallId": "build",
+                "status": "completed", "rawOutput": {"output": "ok", "exit_code": 0}}),
+        ))
+        .unwrap();
+    assert!(user_texts(&step).is_empty());
+    let step = acp.receive(say("Switching to release.")).unwrap();
+    assert_eq!(user_texts(&step), ["Use the release profile."]);
+    assert_eq!(items(&step).last().unwrap().role, Role::Assistant);
+}
+
 /// A response that only calls tools while a subagent works may report
 /// usage that is not taken for its own; the call it makes shows it began,
 /// and read what was sent before it.
