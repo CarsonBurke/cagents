@@ -415,21 +415,9 @@ pub enum ReturnRefused {
     Unconfirmed(String),
 }
 
-/// Why an image a draft's text names could not join a chat already at its
-/// provider's attachment limit.
-const ATTACHMENT_LIMIT_REACHED: &str = "this chat has reached its attachment limit.";
-
 /// Why an image a draft's text names could not join a chat whose current
 /// model takes none.
 const IMAGES_NOT_ACCEPTED: &str = "the current model cannot accept images.";
-
-/// Why an image could not join a chat whose provider takes files but
-/// refuses images (see [`chat::Capabilities::refuses_images`]).
-const PROVIDER_REFUSES_IMAGES: &str = "This provider does not accept images.";
-
-/// What Enter and Send say of a draft holding images such a provider refuses.
-const DRAFT_IMAGES_REFUSED: &str =
-    "This provider does not accept images. Remove them to send; your message is kept.";
 
 /// What Enter and Send say while the file chooser this composer opened is
 /// still up: what it picks lands in the draft.
@@ -637,19 +625,16 @@ pub enum Action {
         attachment_inserts::Work<draft_input::Image>,
         Result<Attachment, clipboard_image::StagingError>,
     ),
-    /// Chosen files staged, with whether the provider refused any images.
+    /// Chosen files staged.
     AttachmentsPrepared(
         attachment_inserts::Work<draft_input::Files>,
-        bool,
         Result<Vec<Attachment>, clipboard_image::StagingError>,
     ),
-    /// Dropped files staged, with the text to insert and whether the
-    /// provider refused any images.
+    /// Dropped files staged, with the text to insert.
     DropPrepared(
         attachment_inserts::Work<draft_input::Files>,
         Provider,
         Arc<attachment_inserts::DropText>,
-        bool,
         Result<Vec<Attachment>, clipboard_image::StagingError>,
     ),
     /// How much of an attachment being sent to a device window's device has
@@ -782,6 +767,9 @@ pub enum Action {
     /// A picture whose preview couldn't be drawn, from the app's stored
     /// copy, opened in another app.
     OpenImageExternally(Target, RowTarget),
+    /// A file the reader attached by its path, such as a spreadsheet,
+    /// opened with the application the system opens it with.
+    OpenAttachedFile(Target, RowTarget),
     /// A Markdown image came near the viewport and may need loading.
     LoadFigure(Target, u64),
     FigureLoaded(Target, u64, u64, images::figure::Outcome),
@@ -1450,6 +1438,7 @@ impl Action {
             Self::LoadImage(..) => "LoadImage",
             Self::ImageLoaded(..) => "ImageLoaded",
             Self::OpenImageExternally(..) => "OpenImageExternally",
+            Self::OpenAttachedFile(..) => "OpenAttachedFile",
             Self::LoadFigure(..) => "LoadFigure",
             Self::FigureLoaded(..) => "FigureLoaded",
             Self::LoadPagePreview(..) => "LoadPagePreview",
@@ -1794,6 +1783,7 @@ impl Action {
             ) => Some(*target),
             // Copying an image's path or link reads nothing.
             Self::OpenImageExternally(target, _)
+            | Self::OpenAttachedFile(target, _)
             | Self::ImageExternal(ViewerHost::Pane(target))
             | Self::Image(
                 ImageRef::Transcript(target, _) | ImageRef::Viewer(ViewerHost::Pane(target), _),
@@ -5490,7 +5480,6 @@ impl Runtime {
                 held.reference.as_ref().map(|r| r.id) == image.reference.as_ref().map(|r| r.id)
             })
         };
-        let rules = chat::AttachmentRules::for_provider(self.session.launch.provider);
         let fits: Vec<Attachment> = carried
             .into_images()
             .into_iter()
@@ -5499,34 +5488,14 @@ impl Runtime {
         if fits.is_empty() {
             return;
         }
-        let accepts_images = self.accepts_draft_images();
-        let room = if accepts_images {
-            rules.max_count.map_or(usize::MAX, |limit| {
-                limit.saturating_sub(self.attachments.len() + self.attachment_inserts.image_saves())
-            })
-        } else {
-            0
-        };
-        let over = fits.get(room..).unwrap_or_default();
-        let reason = if accepts_images {
-            ATTACHMENT_LIMIT_REACHED
-        } else {
-            self.images_not_accepted()
-        };
-        if let Some(note) = not_attached(over.iter().map(Attachment::label).collect(), reason) {
-            self.note_attempt(note);
+        if !self.accepts_draft_attachments() {
+            let labels = fits.iter().map(Attachment::label).collect();
+            if let Some(note) = not_attached(labels, IMAGES_NOT_ACCEPTED) {
+                self.note_attempt(note);
+            }
+            return;
         }
-        // An image left out only for the limit is kept as one whose
-        // reference was taken out, so bringing the reference back once there
-        // is room, as a redo of this paste does, attaches it.
-        let mut fits = fits;
-        let over = if accepts_images {
-            fits.split_off(room.min(fits.len()))
-        } else {
-            Vec::new()
-        };
-        draft_images::wait(&mut self.detached_attachments, &self.attachments, over);
-        self.merge_attachments(fits.into_iter().take(room));
+        self.merge_attachments(fits);
         self.follow_caret_reference();
     }
 
@@ -5596,17 +5565,14 @@ impl Runtime {
         let Some(counts) = self.reference_counts.as_ref() else {
             return false;
         };
-        // An image a reference brings back counts toward the provider's
-        // limit as a new one would, with the pastes still being saved. It is
-        // not refused for the current model, as the images the draft holds
-        // are not dropped when the model changes: undo restores the draft as
-        // it was, which may be before the provider has said what it takes.
-        let capacity = self.attachment_capacity();
+        // An image a reference brings back is not refused for the current
+        // model, as the images the draft holds are not dropped when the
+        // model changes: undo restores the draft as it was, which may be
+        // before the provider has said what it takes.
         let reconciled = draft_images::reconcile_by(
             inline,
             &mut self.attachments,
             &mut self.detached_attachments,
-            capacity,
             |reference| counts.contains(reference.number),
         );
         draft_images::place_restored(
@@ -5615,24 +5581,11 @@ impl Runtime {
             &reconciled.restored,
             place,
         );
-        if let Some(note) = not_attached(reconciled.refused, ATTACHMENT_LIMIT_REACHED) {
-            self.note_attempt(note);
-        }
         if reconciled.changed {
             self.sync_thumbnails();
             self.revision = self.revision.wrapping_add(1);
         }
         !reconciled.restored.is_empty()
-    }
-
-    /// The most attachments the draft may hold once the pastes still being
-    /// saved arrive: the provider's limit, less those.
-    fn attachment_capacity(&self) -> usize {
-        chat::AttachmentRules::for_provider(self.session.launch.provider)
-            .max_count
-            .map_or(usize::MAX, |limit| {
-                limit.saturating_sub(self.attachment_inserts.image_saves())
-            })
     }
 
     /// Steps the composer's undo history back, or forward with `redo`. The
@@ -5643,7 +5596,6 @@ impl Runtime {
         // An insertion still loading, and where dictation writes next,
         // follow the step's text as they follow any edit; only one whose
         // place the step rewrote is given up.
-        let capacity = self.attachment_capacity();
         let track_inputs = self.attachment_inserts.has_jobs()
             || self.attachment_inserts.admission.has_pending_send();
         let mut edited = false;
@@ -5670,8 +5622,6 @@ impl Runtime {
                 .as_mut()
                 .map_or_else(Vec::new, dictation::Pane::places),
             attachments: &mut self.attachments,
-            capacity,
-            refused: Vec::new(),
             changed: false,
         };
         let replay = if redo {
@@ -5682,14 +5632,11 @@ impl Runtime {
         if replay == crate::editor_history::Replay::Empty {
             return false;
         }
-        let (refused, changed) = (draft.refused, draft.changed);
+        let changed = draft.changed;
         if !edited {
             self.mutate_attachment_draft(draft_input::Mutation::Attachments);
         }
         self.cleanup_attachment_input(cleanup);
-        if let Some(note) = not_attached(refused, ATTACHMENT_LIMIT_REACHED) {
-            self.note_attempt(note);
-        }
         if changed {
             self.sync_thumbnails();
         }
@@ -7087,36 +7034,6 @@ impl Runtime {
     /// resume. Do not turn this into a provider capability or send permission.
     fn accepts_draft_attachments(&self) -> bool {
         self.snapshot.capabilities.attachments || self.has_connected_saved_history(&self.snapshot)
-    }
-
-    /// Whether the provider takes files but refuses images. It is fixed for
-    /// the connection, so the handle's newer snapshot can say it before the
-    /// pane presents that snapshot.
-    fn provider_refuses_images(&self) -> bool {
-        self.snapshot.capabilities.refuses_images
-            || self.latest_snapshot().capabilities.refuses_images
-    }
-
-    /// Whether an image can join this draft now.
-    fn accepts_draft_images(&self) -> bool {
-        self.accepts_draft_attachments() && !self.provider_refuses_images()
-    }
-
-    /// Why Send can't take this draft's images to a provider that refuses
-    /// them. The draft stays, so removing them sends the rest.
-    fn draft_images_refusal(&self) -> Option<(SendRefusal, String)> {
-        (self.provider_refuses_images() && self.attachments.iter().any(view::is_image_attachment))
-            .then(|| (SendRefusal::ImagesRefused, DRAFT_IMAGES_REFUSED.into()))
-    }
-
-    /// Why an image can't join this draft when [`Self::accepts_draft_images`]
-    /// says so, in the words [`not_attached`] completes.
-    fn images_not_accepted(&self) -> &'static str {
-        if self.accepts_draft_attachments() {
-            "this provider does not accept images."
-        } else {
-            IMAGES_NOT_ACCEPTED
-        }
     }
 
     /// A failed handoff can prove the provider stopped before its last
@@ -23184,27 +23101,6 @@ impl Cagents {
                 // A confirmed update holds new turns: the prompt waits in
                 // the queue like any other until the update is installed.
                 if runtime.holds_composer_prompt(mode, held_for_update) {
-                    // Held follow-ups go out as one prompt, so together they
-                    // have to fit what one prompt may carry.
-                    let (_, held) = runtime.combined_followups();
-                    let count = held.len()
-                        + runtime
-                            .attachments
-                            .iter()
-                            .filter(|attachment| {
-                                !held.iter().any(|old| old.path == attachment.path)
-                            })
-                            .count();
-                    if chat::AttachmentRules::for_provider(runtime.session.launch.provider)
-                        .max_count
-                        .is_some_and(|limit| count > limit)
-                    {
-                        return self.decline_send(
-                            target,
-                            SendRefusal::QueuedAttachmentLimit,
-                            "The combined queued message exceeds this chat's attachment limit.",
-                        );
-                    }
                     let id = runtime.next_written;
                     runtime.next_written += 1;
                     let text = runtime.composer.text().trim_end().to_owned();
@@ -25032,6 +24928,16 @@ impl Cagents {
                         reference,
                         remote: crate::device::is_remote(),
                     });
+                }
+            }
+            Action::OpenAttachedFile(target, row) => {
+                let path = self
+                    .chat_runtime(target)
+                    .and_then(|runtime| runtime.action_item(&row))
+                    .and_then(|item| item.content.attached_file())
+                    .map(PathBuf::from);
+                if let Some(path) = path {
+                    return self.open_in_system(path);
                 }
             }
             Action::OpenImage(..)

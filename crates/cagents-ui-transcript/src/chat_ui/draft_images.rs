@@ -464,23 +464,18 @@ pub fn tracked(attachments: &[Attachment], detached: &[Detached]) -> bool {
 /// reference was in the draft before the edit (`before`) and is not now
 /// leaves; a detached image whose reference is back returns. An image whose
 /// reference was never in the draft, such as an image-only message brought
-/// back from history, stays: no edit removed anything of it. No image comes
-/// back past `capacity` attachments; one that would stays detached, and its
-/// reference stays text. `before` also holds the detached images whose
-/// references the text held, and only an edit that brings a reference back
-/// returns its image. So an image refused once is reported once, and does
-/// not slip in later through an unrelated edit, such as removing another
-/// tile, which an undo of that edit would then fail to reverse.
+/// back from history, stays: no edit removed anything of it. `before` also
+/// holds the detached images whose references the text held, and only an
+/// edit that brings a reference back returns its image.
 #[cfg(test)]
 pub(crate) fn reconcile(
     text: &str,
     before: &HashSet<uuid::Uuid>,
     attachments: &mut Vec<Attachment>,
     detached: &mut Vec<Detached>,
-    capacity: usize,
 ) -> Reconciled {
     let present = tokens(text);
-    reconcile_by(before, attachments, detached, capacity, |reference| {
+    reconcile_by(before, attachments, detached, |reference| {
         present.contains(&reference.number)
     })
 }
@@ -489,7 +484,6 @@ pub fn reconcile_by(
     before: &HashSet<uuid::Uuid>,
     attachments: &mut Vec<Attachment>,
     detached: &mut Vec<Detached>,
-    capacity: usize,
     contains: impl Fn(&crate::chat::ImageReference) -> bool,
 ) -> Reconciled {
     let holds = |attachment: &Attachment| attachment.reference.as_ref().is_some_and(&contains);
@@ -525,7 +519,6 @@ pub fn reconcile_by(
         }
         !back
     });
-    let mut refused = Vec::new();
     let mut restored = Vec::new();
     for entry in returning.into_iter().rev() {
         let Some(reference) = entry.attachment.reference.as_ref() else {
@@ -538,31 +531,14 @@ pub fn reconcile_by(
         {
             continue;
         }
-        if attachments.len() >= capacity {
-            refused.push(entry);
-            continue;
-        }
         attachments.insert(entry.place(attachments), entry.attachment);
         restored.push(id);
         changed = true;
     }
-    let refused = refused
-        .into_iter()
-        .rev()
-        .map(|entry| {
-            let label = entry.attachment.label();
-            detached.push(entry);
-            label
-        })
-        .collect();
     if detached.len() > MAX_DETACHED {
         detached.drain(..detached.len() - MAX_DETACHED);
     }
-    Reconciled {
-        changed,
-        refused,
-        restored,
-    }
+    Reconciled { changed, restored }
 }
 
 /// Where an image returns to the tray when an edit brings its reference back.
@@ -637,36 +613,11 @@ pub fn place_restored(
     }
 }
 
-/// Keeps `refused` images, whose references the draft holds as text, as
-/// detached at the end of `attachments`: like an image whose reference was
-/// taken out, one returns when an edit brings its reference back with room.
-pub fn wait(
-    detached: &mut Vec<Detached>,
-    attachments: &[Attachment],
-    refused: impl IntoIterator<Item = Attachment>,
-) {
-    let id = |attachment: &Attachment| attachment.reference.as_ref().map(|r| r.id);
-    for attachment in refused {
-        if !detached
-            .iter()
-            .any(|entry| id(&entry.attachment) == id(&attachment))
-        {
-            detached.push(Detached::new(attachments, attachments.len(), attachment));
-        }
-    }
-    if detached.len() > MAX_DETACHED {
-        detached.drain(..detached.len() - MAX_DETACHED);
-    }
-}
-
 /// What [`reconcile`] did.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Reconciled {
     /// Whether the attachments changed.
     pub changed: bool,
-    /// The labels of images whose references this edit brought back while
-    /// the draft was full, in the order they were detached.
-    pub refused: Vec<String>,
     /// The images the edit brought back to the tray.
     pub restored: Vec<uuid::Uuid>,
 }
@@ -734,10 +685,6 @@ pub struct Draft<'a> {
     /// next.
     pub followers: Vec<&'a mut Bookmark>,
     pub attachments: &'a mut Vec<Attachment>,
-    /// The most attachments a tile coming back may make.
-    pub capacity: usize,
-    /// The labels of tiles that could not come back for the limit.
-    pub refused: Vec<String>,
     /// Whether the attachments changed.
     pub changed: bool,
 }
@@ -783,9 +730,6 @@ impl EditBuffer<Removed> for Draft<'_> {
             .iter()
             .position(|attachment| same(attachment, &entry.attachment));
         match (undone, held) {
-            (true, None) if self.attachments.len() >= self.capacity => {
-                self.refused.push(entry.attachment.label());
-            }
             (true, None) => {
                 let index = entry.place(self.attachments);
                 self.attachments.insert(index, entry.attachment.clone());
@@ -938,19 +882,10 @@ mod tests {
             let mut detached = Vec::new();
             let before = inline(&full, &attachments);
             let without = format!("{} {}", token(&first), token(&third));
-            assert!(
-                reconcile(
-                    &without,
-                    &before,
-                    &mut attachments,
-                    &mut detached,
-                    usize::MAX
-                )
-                .changed
-            );
+            assert!(reconcile(&without, &before, &mut attachments, &mut detached).changed);
             assert_eq!(attachments, [first.clone(), third.clone()]);
             let before = inline(&without, &attachments);
-            assert!(reconcile(&full, &before, &mut attachments, &mut detached, usize::MAX).changed);
+            assert!(reconcile(&full, &before, &mut attachments, &mut detached).changed);
             assert_eq!(ids(&attachments), ids(&all), "same receipts, same labels");
             assert!(detached.is_empty());
         });
@@ -967,17 +902,11 @@ mod tests {
             let mut attachments = vec![first.clone(), second.clone(), third.clone()];
             let mut detached = Vec::new();
             let before = inline(&full, &attachments);
-            reconcile(
-                &without,
-                &before,
-                &mut attachments,
-                &mut detached,
-                usize::MAX,
-            );
+            reconcile(&without, &before, &mut attachments, &mut detached);
             // Something else reorders the tray while the second image is out.
             attachments.reverse();
             let before = inline(&without, &attachments);
-            reconcile(&full, &before, &mut attachments, &mut detached, usize::MAX);
+            reconcile(&full, &before, &mut attachments, &mut detached);
             assert_eq!(ids(&attachments), ids(&[third, first, second]));
         });
     }
@@ -1003,84 +932,16 @@ mod tests {
 
             let before = inline(&full, &attachments);
             let typed = format!("{full}and one more sentence");
-            assert!(
-                !reconcile(&typed, &before, &mut attachments, &mut detached, usize::MAX).changed
-            );
+            assert!(!reconcile(&typed, &before, &mut attachments, &mut detached).changed);
             assert_eq!(attachments, all, "an edit elsewhere keeps every image");
 
             let without = draft(Some(4));
-            assert!(
-                reconcile(
-                    &without,
-                    &before,
-                    &mut attachments,
-                    &mut detached,
-                    usize::MAX
-                )
-                .changed
-            );
+            assert!(reconcile(&without, &before, &mut attachments, &mut detached).changed);
             let mut expected = all.clone();
             let removed = expected.remove(4);
             assert_eq!(attachments, expected);
             assert_eq!(detached.len(), 1);
             assert_eq!(detached[0].attachment, removed);
-        });
-    }
-
-    #[test]
-    fn a_reference_brought_back_to_a_full_draft_stays_text_until_brought_back_with_room() {
-        attachment_assets::with_test_image(|first| {
-            let second = attachment_assets::test_image("second.png");
-            let third = attachment_assets::test_image("third.png");
-            let token = |a: &Attachment| a.reference.as_ref().unwrap().token();
-            let mut attachments = vec![first.clone(), second.clone()];
-            let mut detached = Vec::new();
-            let full = format!("{} {}", token(&first), token(&second));
-            let cut = token(&first);
-            let reconciled =
-                |text: &str, before: &str, attachments: &mut Vec<_>, detached: &mut Vec<_>| {
-                    let present = tokens(before);
-                    let before = references(attachments, detached)
-                        .filter(|reference| present.contains(&reference.number))
-                        .map(|reference| reference.id)
-                        .collect();
-                    reconcile(text, &before, attachments, detached, 2)
-                };
-            assert!(reconciled(&cut, &full, &mut attachments, &mut detached).changed);
-            // A third image takes the freed place, at the provider's limit.
-            attachments.push(third.clone());
-
-            // Pasting the reference back leaves it text and says so once.
-            let back = format!("{full} {}", token(&third));
-            let pasted = reconciled(&back, &cut, &mut attachments, &mut detached);
-            assert_eq!(
-                pasted,
-                Reconciled {
-                    changed: false,
-                    refused: vec![second.label()],
-                    restored: Vec::new(),
-                }
-            );
-            assert_eq!(attachments, [first.clone(), third.clone()]);
-            let typed = format!("{back}.");
-            let later = reconciled(&typed, &back, &mut attachments, &mut detached);
-            assert_eq!(
-                later,
-                Reconciled::default(),
-                "a later edit says nothing new"
-            );
-
-            // Freeing a place doesn't slip it in through an unrelated edit,
-            // which the edit's undo could not then reverse; bringing the
-            // reference back again does return it.
-            attachments.pop();
-            let freed = reconciled(&typed, &typed, &mut attachments, &mut detached);
-            assert_eq!(freed, Reconciled::default());
-            let deleted = typed.replacen(&token(&second), "", 1);
-            assert!(!reconciled(&deleted, &typed, &mut attachments, &mut detached).changed);
-            assert!(reconciled(&typed, &deleted, &mut attachments, &mut detached).changed);
-            assert_eq!(attachments, [first.clone(), second.clone()]);
-            assert!(detached.is_empty());
         });
     }
 
@@ -1097,10 +958,10 @@ mod tests {
             // One cut takes the first two.
             let before = inline(&full, &attachments);
             let cut = token(&third);
-            assert!(reconcile(&cut, &before, &mut attachments, &mut detached, usize::MAX).changed);
+            assert!(reconcile(&cut, &before, &mut attachments, &mut detached).changed);
             assert_eq!(attachments, [third.clone()]);
             let before = inline(&cut, &attachments);
-            assert!(reconcile(&full, &before, &mut attachments, &mut detached, usize::MAX).changed);
+            assert!(reconcile(&full, &before, &mut attachments, &mut detached).changed);
             assert_eq!(attachments, all);
         });
     }
@@ -1124,16 +985,11 @@ mod tests {
                 for image in gone {
                     let before = inline(&text, &attachments);
                     text = text.replacen(&token(image), "", 1);
-                    assert!(
-                        reconcile(&text, &before, &mut attachments, &mut detached, usize::MAX)
-                            .changed
-                    );
+                    assert!(reconcile(&text, &before, &mut attachments, &mut detached).changed);
                 }
                 assert_eq!(attachments.len(), 1);
                 let before = inline(&text, &attachments);
-                assert!(
-                    reconcile(&full, &before, &mut attachments, &mut detached, usize::MAX).changed
-                );
+                assert!(reconcile(&full, &before, &mut attachments, &mut detached).changed);
                 assert_eq!(attachments, all);
                 assert!(detached.is_empty());
             }
@@ -1191,16 +1047,7 @@ mod tests {
             let mut attachments = vec![image.clone(), Attachment::file("/notes.txt")];
             let mut detached = Vec::new();
             let before = inline("", &attachments);
-            assert!(
-                !reconcile(
-                    "typed",
-                    &before,
-                    &mut attachments,
-                    &mut detached,
-                    usize::MAX
-                )
-                .changed
-            );
+            assert!(!reconcile("typed", &before, &mut attachments, &mut detached).changed);
             assert_eq!(attachments.len(), 2);
         });
     }

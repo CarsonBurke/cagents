@@ -384,6 +384,38 @@ fn styled_control(selected: bool, tone: Option<Tone>, outlined: bool) -> cosmic:
     }
 }
 
+/// A chip that opens what it names, such as a file attached to a message.
+/// At rest it keeps the sunken face of a chip that does nothing, so the two
+/// read alike; under the pointer and when pressed it deepens as a control
+/// does, and keyboard focus rings it.
+pub fn sunken_control_style() -> cosmic::theme::Button {
+    let appearance = |focused: bool, theme: &cosmic::Theme, over: Option<iced::Color>| {
+        let fill = over.map_or_else(
+            || design::sunken(theme),
+            |over| design::mix(design::sunken(theme), over, over.a),
+        );
+        focus_ring(
+            widget::button::Style {
+                background: Some(iced::Background::Color(fill)),
+                border_radius: design::RADIUS_S.into(),
+                ..design::button_style()
+            },
+            focused,
+            theme,
+        )
+    };
+    cosmic::theme::Button::Custom {
+        active: Box::new(move |focused, theme| appearance(focused, theme, None)),
+        disabled: Box::new(move |theme| appearance(false, theme, None)),
+        hovered: Box::new(move |focused, theme| {
+            appearance(focused, theme, Some(hover_fill(theme)))
+        }),
+        pressed: Box::new(move |focused, theme| {
+            appearance(focused, theme, Some(pressed_fill(theme)))
+        }),
+    }
+}
+
 /// A control floating over content that scrolls beneath it, such as the
 /// jump to a transcript's latest activity: an opaque raised pill with a
 /// hairline edge, so the rows passing under it never show through. Disabled,

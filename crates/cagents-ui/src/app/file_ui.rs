@@ -268,13 +268,7 @@ impl Cagents {
         let remote = crate::device::is_remote();
         match resolved {
             Ok(DocumentLink::Local { path, .. }) if opener == FileOpener::System => {
-                match system_open(remote, &path) {
-                    SystemOpen::Here => self.open_file_in_system(path),
-                    SystemOpen::DeviceCopy => self.open_device_file_in_system(path),
-                    SystemOpen::DeviceFolder => {
-                        self.update_device(super::device_ui::Action::OpenAt(path))
-                    }
-                }
+                self.open_in_system(path)
             }
             Ok(DocumentLink::Local { path, fragment }) => {
                 // A device's folder opens in Device files; its file opens in
@@ -341,6 +335,17 @@ impl Cagents {
 
     /// Opens a local file, or folder, with the application the system
     /// chooses for it, through the same opener as a web link.
+    /// Opens `path` with the application the system opens it with. In a
+    /// device window it names the device's file: a file is copied here
+    /// first, and a folder opens in Device files.
+    pub(super) fn open_in_system(&mut self, path: PathBuf) -> Task<Message> {
+        match system_open(crate::device::is_remote(), &path) {
+            SystemOpen::Here => self.open_file_in_system(path),
+            SystemOpen::DeviceCopy => self.open_device_file_in_system(path),
+            SystemOpen::DeviceFolder => self.update_device(super::device_ui::Action::OpenAt(path)),
+        }
+    }
+
     pub(super) fn open_file_in_system(&mut self, path: PathBuf) -> Task<Message> {
         if self.workspace_inputs_blocked() {
             return Task::none();

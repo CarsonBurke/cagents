@@ -266,6 +266,16 @@ pub(super) fn file_name_and_type(name: &str) -> (&str, Option<String>) {
 /// when long, and its type. `trailing` is the room kept at its end, as for
 /// the composer's ×.
 fn file_chip<'a>(name: &str, trailing: f32) -> widget::Container<'a, Message, cosmic::Theme> {
+    file_chip_face(name, trailing).class(design::surface(
+        Some(design::sunken),
+        [design::RADIUS_S; 4],
+        true,
+    ))
+}
+
+/// A file chip's glyph, name and type, laid out without its surface, for a
+/// chip that draws its own, such as one that opens the file.
+fn file_chip_face<'a>(name: &str, trailing: f32) -> widget::Container<'a, Message, cosmic::Theme> {
     let (stem, kind) = file_name_and_type(name);
     let mut row = vec![
         crate::ui_controls::passive_icon(Icon::TextFile, design::ROW_ICON_SIZE),
@@ -284,11 +294,6 @@ fn file_chip<'a>(name: &str, trailing: f32) -> widget::Container<'a, Message, co
     .padding(iced::Padding::from([0.0, step::GAP_S]).right(trailing))
     .height(Length::Fixed(ATTACHMENT_CHIP))
     .align_y(iced::alignment::Vertical::Center)
-    .class(design::surface(
-        Some(design::sunken),
-        [design::RADIUS_S; 4],
-        true,
-    ))
 }
 
 /// Where an image came from, under its reference: the file it was attached
@@ -7044,12 +7049,7 @@ impl Runtime {
                         match row {
                             ComposerRow::Attach => (
                                 Icon::Attachment,
-                                if self.provider_refuses_images() {
-                                    "Attach files…"
-                                } else {
-                                    "Attach files or images…"
-                                }
-                                .into(),
+                                "Attach files or images…".into(),
                                 "Add to this draft".into(),
                                 None,
                             ),
@@ -9839,14 +9839,28 @@ impl Runtime {
 
     /// A file the reader attached that the provider was handed by its path,
     /// as its chip, where the reader's own messages are; its path shows on
-    /// hover.
+    /// hover. The chip opens the file with the application the system
+    /// opens it with.
     fn attached_file_message(
         &self,
         item: &chat::Item,
         name: String,
         path: String,
     ) -> Element<'static, Message> {
-        let chip = crate::interaction::tooltip(file_chip(&name, step::GAP_S), path);
+        let open = crate::interaction::a11y_target(
+            widget::button::custom(file_chip_face(&name, step::GAP_S))
+                .name(name.clone())
+                .class(crate::ui_controls::sunken_control_style())
+                .padding(0)
+                .on_press(action(Action::OpenAttachedFile(
+                    self.target,
+                    self.row_target(item),
+                ))),
+        );
+        let chip = crate::interaction::tooltip(
+            crate::ui_controls::owned(self.row_target(item), open),
+            path,
+        );
         widget::container(message_actions(
             chip,
             self.message_copy(item),
