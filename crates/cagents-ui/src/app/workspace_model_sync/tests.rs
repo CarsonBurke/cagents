@@ -7643,7 +7643,8 @@ fn shared_folder_reopen_loads_new_rows_and_keeps_an_adopted_terminal_in_its_fold
     assert!(
         before_rows
             .iter()
-            .any(|(label, _)| label == "Open project parent, agent working")
+            .any(|(label, _)| label == "Open project parent, 1 working, 1 unread conversation"),
+        "{before_rows:?}"
     );
     assert!(
         !before_rows

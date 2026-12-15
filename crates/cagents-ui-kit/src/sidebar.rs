@@ -9035,7 +9035,10 @@ impl FoldedContents {
 struct ProjectIdentityDetails<'a> {
     contents: Option<&'a str>,
     scheduled: Option<&'a str>,
-    activity: Option<crate::agent::ActivityState>,
+    /// What the header's trailing indicator shows, which its name says in
+    /// the words the indicator's tooltip does, as a channel or pane row's
+    /// name says its own.
+    attention: AttentionSummary,
 }
 
 /// A project header's identity row: its icon and its name, across the whole
@@ -9065,13 +9068,10 @@ fn project_identity_row(
         name.push_str(", ");
         name.push_str(contents);
     }
-    match details.activity {
-        Some(state) if state.waits_on_user() => {
-            name.push_str(", agent ");
-            name.push_str(agent_wait_name(state));
-        }
-        Some(crate::agent::ActivityState::Working) => name.push_str(", agent working"),
-        _ => {}
+    let attention = details.attention.description();
+    if !attention.is_empty() {
+        name.push_str(", ");
+        name.push_str(&attention);
     }
     if let Some(scheduled) = details.scheduled {
         name.push_str(", ");
@@ -9635,7 +9635,11 @@ fn worktree_group_row(
     } else {
         let label = widget::row::with_children(vec![
             design::body("Worktrees").into(),
-            crate::ui_controls::count_badge(count.to_string(), Default::default()),
+            // The row's name says the count.
+            crate::ui_controls::decorative(crate::ui_controls::count_badge(
+                count.to_string(),
+                Default::default(),
+            )),
             widget::Space::new().width(Length::Fill).into(),
         ])
         .spacing(space::XS)
@@ -9866,15 +9870,6 @@ fn project_view<'a>(
         };
         FoldedContents::of(entity.channels.len(), others, noun)
     });
-    let activity = if project.state.worktree_display(project_id)
-        == crate::settings::SidebarWorktrees::Hidden
-        || project.state.filter == SidebarFilter::Attention
-        || (expanded && entity.kind == ProjectKind::Folder)
-    {
-        header_attention.activity()
-    } else {
-        None
-    };
     let project_identity = project_identity_row(
         entity,
         selection == Some(SidebarSelection::Project(project_id)),
@@ -9886,7 +9881,7 @@ fn project_view<'a>(
                 .as_ref()
                 .map(|contents| contents.described.as_str()),
             scheduled,
-            activity,
+            attention: header_attention,
         },
     );
 
@@ -9933,10 +9928,12 @@ fn project_view<'a>(
         .spacing(space::XS)
         .align_y(Alignment::Center)
         .width(Length::Fill);
+    // The badge and the indicator sit beside the header's control rather
+    // than in it, and its name already says both, so assistive technology
+    // hears them once, as part of the control they describe.
     if let Some(contents) = contents {
-        identity = identity.push(crate::ui_controls::count_badge(
-            contents.badge,
-            Default::default(),
+        identity = identity.push(crate::ui_controls::decorative(
+            crate::ui_controls::count_badge(contents.badge, Default::default()),
         ));
     }
     // The adjacent identity's tooltip shows the project path.
@@ -9952,7 +9949,7 @@ fn project_view<'a>(
             crate::interaction::tooltip(scheduled_status().element, scheduled_line(scheduled))
         })
     }) {
-        identity = identity.push(indicator);
+        identity = identity.push(crate::ui_controls::decorative(indicator));
     }
     let header = project_header_row(
         identity.into(),
@@ -10704,7 +10701,11 @@ fn channel_status(
                 let label = rail::count_label(chats);
                 RowStatus {
                     width_bound: crate::ui_controls::count_badge_width_bound(&label),
-                    element: crate::ui_controls::count_badge(label, Default::default()),
+                    // The row's name says how many chats it holds.
+                    element: crate::ui_controls::decorative(crate::ui_controls::count_badge(
+                        label,
+                        Default::default(),
+                    )),
                 }
             })
         })
@@ -10717,7 +10718,13 @@ fn worktree_status(row_state: &WorktreeRowState) -> Option<RowStatus<SidebarActi
     match worktree_indicator(row_state)? {
         // The row tooltip describes the checkout and its schedule. Live
         // attention still needs the mark's own tooltip.
-        WorktreeIndicator::Attention(summary) => attention_status(summary, StatusTooltip::Mark),
+        // The row's name says the same news and its agent's state, so the
+        // mark is not read again after it.
+        WorktreeIndicator::Attention(summary) => attention_status(summary, StatusTooltip::Mark)
+            .map(|status| RowStatus {
+                element: crate::ui_controls::decorative(status.element),
+                width_bound: status.width_bound,
+            }),
         WorktreeIndicator::Scheduled => Some(scheduled_status()),
     }
 }
@@ -10887,7 +10894,7 @@ fn status_of<Message: Clone + 'static>(
         let mark = attention_mark(state, ROW_ICON_SIZE);
         return RowStatus {
             element: match tooltip {
-                StatusTooltip::Row => mark,
+                StatusTooltip::Row => crate::ui_controls::decorative(mark),
                 StatusTooltip::Mark => crate::interaction::tooltip(mark, state.look().label),
             },
             width_bound: ROW_STATUS_WIDTH,
@@ -10913,7 +10920,9 @@ fn status_of<Message: Clone + 'static>(
     };
     RowStatus {
         element: match tooltip {
-            StatusTooltip::Row => indicator,
+            // The row's own name says the count, in the summary's words, so
+            // its digits are not read again after it.
+            StatusTooltip::Row => crate::ui_controls::decorative(indicator),
             StatusTooltip::Mark => crate::interaction::tooltip(indicator, summary.description()),
         },
         width_bound,
