@@ -35,6 +35,8 @@ const LINE_HEIGHT: f32 = 20.0;
 const MARKER_WIDTH: f32 = 16.0;
 /// The card's heading: its icon, the path and the counts.
 const HEAD_HEIGHT: f32 = 28.0;
+/// The room above and below the hairline between two hunks' lines.
+const DIVIDER_GAP: f32 = space::XS;
 /// The largest patch read for its card while the card is drawn. Reading one
 /// counts every line it changes, which for a patch this size takes a few
 /// microseconds; a larger one is read in the background.
@@ -389,10 +391,13 @@ pub struct File {
     pub pending: bool,
 }
 
-/// About how tall a card drawing `lines` lines under its heading is, before
-/// it is first drawn.
-pub fn estimate(lines: usize) -> f32 {
-    HEAD_HEIGHT + lines as f32 * LINE_HEIGHT + 2.0 * design::BORDER_WIDTH
+/// About how tall a card drawing `lines` lines under its heading, with
+/// `dividers` between hunks, is before it is first drawn.
+pub fn estimate(lines: usize, dividers: usize) -> f32 {
+    HEAD_HEIGHT
+        + lines as f32 * LINE_HEIGHT
+        + dividers as f32 * (2.0 * DIVIDER_GAP + design::BORDER_WIDTH)
+        + 2.0 * design::BORDER_WIDTH
 }
 
 /// `+12 −4`, leaving out a side that is zero, or nothing for no lines.
@@ -507,20 +512,26 @@ impl File {
     }
 }
 
-/// The hairline between lines from different hunks or edits.
+/// What sets apart lines from different hunks or edits: a strip of the
+/// card's own surface across its tinted lines, with a hairline through it,
+/// since they lie elsewhere in the file.
 fn divider<M: 'static>() -> Element<'static, M> {
     widget::container(
-        widget::Space::new()
-            .width(Length::Fill)
-            .height(design::BORDER_WIDTH),
+        widget::container(
+            widget::Space::new()
+                .width(Length::Fill)
+                .height(design::BORDER_WIDTH),
+        )
+        .width(Length::Fill)
+        .class(cosmic::theme::Container::custom(|theme| {
+            widget::container::Style {
+                background: Some(iced::Background::Color(design::hairline(theme))),
+                ..Default::default()
+            }
+        })),
     )
+    .padding([DIVIDER_GAP, 0.0])
     .width(Length::Fill)
-    .class(cosmic::theme::Container::custom(|theme| {
-        widget::container::Style {
-            background: Some(iced::Background::Color(design::hairline(theme))),
-            ..Default::default()
-        }
-    }))
     .into()
 }
 

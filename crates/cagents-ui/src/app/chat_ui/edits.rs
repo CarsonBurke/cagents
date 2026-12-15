@@ -279,9 +279,9 @@ impl Runtime {
         let (tallies, owners) = tally(&edits, self.working_directory());
         let unfolded = self.unfolded(turn, tallies.len());
         let shown = shown(tallies.len(), unfolded);
-        // Each shown card's changed lines, and how many of them it shows,
-        // where all of its patches were read.
-        let mut cards: Vec<Option<(u64, usize)>> = vec![Some((0, 0)); shown];
+        // Each shown card's changed lines, how many of them it shows and
+        // how many of those open a hunk, where all of its patches were read.
+        let mut cards: Vec<Option<(u64, usize, usize)>> = vec![Some((0, 0, 0)); shown];
         let mut owner = owners.iter();
         for edit in &edits {
             for index in 0..edit.changes.len() {
@@ -291,21 +291,25 @@ impl Runtime {
                 };
                 *card = card
                     .zip(edit.read(index))
-                    .map(|((changed, lines), preview)| {
+                    .map(|((changed, lines, opened), preview)| {
+                        let taken = &preview.lines
+                            [..preview.lines.len().min(edit_card::PREVIEW_LINES - lines)];
                         (
                             changed.saturating_add(preview.changed()),
-                            (lines + preview.lines.len()).min(edit_card::PREVIEW_LINES),
+                            lines + taken.len(),
+                            opened + taken.iter().filter(|line| line.opens).count(),
                         )
                     });
             }
         }
         let cards: f32 = cards
             .iter()
-            .map(|card| {
-                edit_card::estimate(match card {
-                    Some((changed, lines)) => lines + usize::from(*changed > *lines as u64),
-                    None => edit_card::PREVIEW_LINES,
-                })
+            .map(|card| match card {
+                Some((changed, lines, opened)) => edit_card::estimate(
+                    lines + usize::from(*changed > *lines as u64),
+                    opened.saturating_sub(1),
+                ),
+                None => edit_card::estimate(edit_card::PREVIEW_LINES, 0),
             })
             .sum();
         let controls = usize::from(shown < tallies.len() || unfolded);
