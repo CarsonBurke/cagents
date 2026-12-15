@@ -87,8 +87,8 @@ saved conversation:
 
 ```sh
 scripts/native-evidence env python3 "$PWD/tests/fixtures/claude-long-history.py" \
-    "$CAGENTS_EVIDENCE_TASK/fixture/project" --tool-bytes 4194304
-scripts/native-evidence cli project open "$CAGENTS_EVIDENCE_TASK/fixture/project"
+    "$CAGENTS_EVIDENCE_TASK/fixture/home/project" --tool-bytes 4194304
+scripts/native-evidence cli project open "$CAGENTS_EVIDENCE_TASK/fixture/home/project"
 ```
 
 Choose **Resume conversation** from the new-tab menu and open **History paging
@@ -111,7 +111,7 @@ in that project:
 
 ```sh
 scripts/native-evidence env python3 "$PWD/tests/fixtures/claude-long-history.py" \
-    "$CAGENTS_EVIDENCE_TASK/fixture/project" --turns 129 --final-bytes 7900000 \
+    "$CAGENTS_EVIDENCE_TASK/fixture/home/project" --turns 129 --final-bytes 7900000 \
     --bare-fences --tag bare --title "Bare fenced report"
 ```
 
@@ -227,11 +227,11 @@ evidence env python3 "$tool/tests/fixtures/conversation-work.py" >/dev/null
 # From here GitHub answers 3 s late, so nothing about the project's pull
 # requests is known before the inspector opens; the replay asks GitHub nothing.
 evidence env sh -c 'echo 3 >"$CAGENTS_EVIDENCE_FIXTURE/home/.config/fixture-forge-delay"'
-evidence cli project open '{fixture}/project' >/dev/null
-channel=$(evidence cli --json channel spawn --repository '{fixture}/project' --title 'Locale cache work' |
+evidence cli project open '{fixture}/home/project' >/dev/null
+channel=$(evidence cli --json channel spawn --repository '{fixture}/home/project' --title 'Locale cache work' |
     python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["channel"]["id"])')
 evidence cli --json agent spawn --provider claude --model haiku --surface chat \
-    --repository '{fixture}/project' --channel "$channel" \
+    --repository '{fixture}/home/project' --channel "$channel" \
     --prompt 'Key the response cache by locale, finish the retry budget and land the legacy flag cleanup.' >/dev/null
 # The turn has replayed once its answer is in the transcript.
 evidence env sh -c 'for _ in $(seq 60); do grep -qs work-answer "$HOME"/.claude/projects/*/*.jsonl && exit 0; sleep 1; done; exit 1'
@@ -754,8 +754,8 @@ prs='[{"number": 12, "title": "Teach the sidebar about avatars", "state": "OPEN"
   "author": {"login": "fixture"}, "updatedAt": "2026-11-02T00:00:00Z",
   "url": "https://github.com/octo-org/fixture-app/pull/12"}]'
 evidence env sh -c 'printf "%s\n" "$1" >"$CAGENTS_EVIDENCE_FIXTURE/home/.config/fixture-forge-prs.json"' sh "$prs"
-evidence env git -C '{fixture}/project' remote add origin https://github.com/octo-org/fixture-app
-evidence cli project open '{fixture}/project'
+evidence env git -C '{fixture}/home/project' remote add origin https://github.com/octo-org/fixture-app
+evidence cli project open '{fixture}/home/project'
 # The app reads GitHub in the background; give it time before the shot.
 sleep 12
 evidence shot sidebar-avatar
@@ -772,7 +772,7 @@ repository.
 
 ```sh
 scripts/native-evidence env python3 -I "$PWD/tests/fixtures/offline-review-cache.py" --live
-scripts/native-evidence cli project open '{fixture}/project'
+scripts/native-evidence cli project open '{fixture}/home/project'
 ```
 
 Open **Pull requests in project** from the Worktrees pane and select
@@ -872,7 +872,7 @@ no authority for, and the app panics. A steps file:
 
 ```sh
 evidence env python3 -I "$tool/tests/fixtures/offline-review-cache.py" >/dev/null
-evidence cli project open '{fixture}/project' >/dev/null
+evidence cli project open '{fixture}/home/project' >/dev/null
 evidence drive wait 'Worktrees' --timeout 60 >/dev/null
 evidence drive key ctrl+shift+e >/dev/null
 evidence drive wait 'Pull requests in project' --timeout 60 >/dev/null
@@ -1018,7 +1018,7 @@ evidence env touch '{fixture}/home/.config/fixture-omp-release-extension'
 
 ```sh
 evidence cli --json agent spawn --provider omp --surface chat \
-    --repository '{fixture}/project' --prompt 'Run the offline check.'
+    --repository '{fixture}/home/project' --prompt 'Run the offline check.'
 ```
 
 To replay a late roster reply, run `evidence env touch
@@ -1148,9 +1148,9 @@ prompt with a file attached:
 ```sh
 evidence env sh -c 'c=$CODEX_HOME; touch "$c/fixture-user-items"
 printf %s "{\"name\": \"Read the budget\", \"items\": [], \"answer\": \"One sheet.\"}" >"$c/fixture-turn.json"'
-evidence cli project open '{fixture}/project' >/dev/null
+evidence cli project open '{fixture}/home/project' >/dev/null
 evidence cli --json agent spawn --provider codex --surface chat \
-    --repository '{fixture}/project' --prompt 'Fixture: read the budget.' >/dev/null
+    --repository '{fixture}/home/project' --prompt 'Fixture: read the budget.' >/dev/null
 evidence drive click 'Open channel Read the budget' >/dev/null
 evidence drive wait 'One sheet.' --timeout 20 >/dev/null
 evidence drive click 'Attach files and more actions' >/dev/null
@@ -1484,7 +1484,7 @@ Save its JSON output and pass that unchanged to `close PREPARED.json`.
 
 Start the ordinary empty native session first; `native-evidence cli` requires a
 live session. For an initial legacy fixture, create a new channel with
-`native-evidence cli channel spawn --repository "$task/fixture/project" --title 'Codex Fresh fixture'`,
+`native-evidence cli channel spawn --repository "$task/fixture/home/project" --title 'Codex Fresh fixture'`,
 where `task` is the absolute task directory on the execution host.
 Use its channel ID for `scope` and new pane/native UUIDs in the target. Start
 only your own isolated Codex listener at
@@ -1564,11 +1564,11 @@ From the build host's User shell, in a fresh task with `TASK` its directory:
 helper=tests/fixtures/cleared-terminal-recovery.py
 scripts/native-evidence --task "$TASK" start before
 python3 -I "$helper" history "$TASK/fixture"
-scripts/native-evidence --task "$TASK" cli project open "$TASK/fixture/project"
+scripts/native-evidence --task "$TASK" cli project open "$TASK/fixture/home/project"
 scripts/native-evidence --task "$TASK" drive click main --settle 2
-scripts/native-evidence --task "$TASK" cli terminal spawn --cwd "$TASK/fixture/project" -- \
+scripts/native-evidence --task "$TASK" cli terminal spawn --cwd "$TASK/fixture/home/project" -- \
     claude --resume a1b2c3d4-1111-4111-8111-000000003390   # prints the terminal ID
-scripts/native-evidence --task "$TASK" cli terminal spawn --cwd "$TASK/fixture/project" -- \
+scripts/native-evidence --task "$TASK" cli terminal spawn --cwd "$TASK/fixture/home/project" -- \
     claude --resume a1b2c3d4-2222-4111-8111-000000003390
 scripts/native-evidence --task "$TASK" cli terminal write FIRST_TERMINAL_ID $'/clear\r'
 python3 -I "$helper" inspect "$TASK/fixture"   # hint_version 2 for the first, 1 for the second
@@ -1593,7 +1593,7 @@ an option recovery doesn't know beside the conversation it resumes, and
 `/clear` it too:
 
 ```sh
-scripts/native-evidence --task "$TASK" cli terminal spawn --cwd "$TASK/fixture/project" -- \
+scripts/native-evidence --task "$TASK" cli terminal spawn --cwd "$TASK/fixture/home/project" -- \
     claude --resume a1b2c3d4-2222-4111-8111-000000003390 --fixture-unrecognized-option
 scripts/native-evidence --task "$TASK" cli terminal write THIRD_TERMINAL_ID $'/clear\r'
 ```
@@ -1616,7 +1616,7 @@ build host and `SIDE` the session's side, `before` or `after`:
 
 ```sh
 scripts/native-evidence --task "$TASK" drive click main --settle 3   # the saved pane
-scripts/native-evidence --task "$TASK" cli terminal spawn --cwd "$TASK/fixture/project" -- \
+scripts/native-evidence --task "$TASK" cli terminal spawn --cwd "$TASK/fixture/home/project" -- \
     claude --resume a1b2c3d4-2222-4111-8111-000000003390
 pkill -KILL -f "^$TASK/target-$SIDE/dev-runtime/cagentsd"
 scripts/native-evidence --task "$TASK" cli terminal list   # a new daemon lists the spawned terminal
@@ -2001,7 +2001,7 @@ Write the scene as steps, not as instructions in a PR comment, so the next
 agent can rerun it:
 
 ```sh
-evidence cli project open '{fixture}/project'
+evidence cli project open '{fixture}/home/project'
 evidence env sh -c 'printf "%s\n" "# Findings" "The cache key ignores the locale." \
     >"$CAGENTS_EVIDENCE_FIXTURE/home/.claude/fixture-reply.md"'
 evidence drive click 'Open repository'
@@ -2221,7 +2221,7 @@ evidence() {
 }
 evidence build after HEAD
 evidence start after --acp --width 1500 --height 900
-evidence cli project open '{fixture}/project'
+evidence cli project open '{fixture}/home/project'
 evidence env rm -f '{fixture}/acp/agy/release-broken-pipe'
 ```
 

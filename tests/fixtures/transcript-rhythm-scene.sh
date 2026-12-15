@@ -69,7 +69,7 @@ if [ "$scene" = theme ]; then
 fi
 
 # Never create a provider directory except inside an existing evidence fixture.
-[ -d "$fixture/bin" ] && [ -d "$fixture/project/.git" ] && [ -d "$config" ] || {
+[ -d "$fixture/bin" ] && [ -d "$fixture/home/project/.git" ] && [ -d "$config" ] || {
     printf '%s\n' 'transcript-rhythm-scene: start native-evidence first' >&2
     exit 2
 }
@@ -147,11 +147,11 @@ scroll_top() {
 start_turn() {
     cp "$here/transcript-rhythm-scene/frames.jsonl" "$config/fixture-frames.jsonl.next"
     mv "$config/fixture-frames.jsonl.next" "$config/fixture-frames.jsonl"
-    evidence cli project open "$fixture/project" >/dev/null
-    channel=$(evidence cli --json channel spawn --repository "$fixture/project" --title "$title" |
+    evidence cli project open "$fixture/home/project" >/dev/null
+    channel=$(evidence cli --json channel spawn --repository "$fixture/home/project" --title "$title" |
         /usr/bin/python3 -c 'import json,sys; print(json.load(sys.stdin)["data"]["channel"]["id"])')
     evidence cli --json agent spawn --provider claude --model haiku --surface chat \
-        --repository "$fixture/project" --channel "$channel" \
+        --repository "$fixture/home/project" --channel "$channel" \
         --prompt 'Draft five sidebar directions and consolidate them.' \
         >"$fixture/state/transcript-rhythm-spawn.json"
     open_channel

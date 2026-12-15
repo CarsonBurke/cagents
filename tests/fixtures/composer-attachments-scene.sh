@@ -25,8 +25,8 @@ mode=${1:?usage: composer-attachments-scene.sh open|paste N [TEXT]|composer}
 here=$(cd "$(dirname "$0")" && pwd)
 ne=${CAGENTS_EVIDENCE_COMMAND:-$here/../../scripts/native-evidence}
 : "${CAGENTS_EVIDENCE_TASK:?name the native-evidence task}"
-project=$CAGENTS_EVIDENCE_TASK/fixture/project
-[ -z "${CAGENTS_EVIDENCE_REMOTE:-}" ] || project='{fixture}/project'
+project=$CAGENTS_EVIDENCE_TASK/fixture/home/project
+[ -z "${CAGENTS_EVIDENCE_REMOTE:-}" ] || project='{fixture}/home/project'
 
 locate() {
     "$ne" drive observe 2>/dev/null |

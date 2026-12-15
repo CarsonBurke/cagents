@@ -79,9 +79,9 @@ shot() {
 mkdir -p "$config"
 cp "$frames/launch.jsonl" "$config/fixture-frames.jsonl"
 : >"$config/fixture-reply.md"
-"$ne" cli project open "$fixture/project" >/dev/null || log "project open failed"
+"$ne" cli project open "$fixture/home/project" >/dev/null || log "project open failed"
 "$ne" cli --json agent spawn --provider claude --model haiku --surface chat \
-    --repository "$fixture/project" --prompt 'Review the release.' >/dev/null ||
+    --repository "$fixture/home/project" --prompt 'Review the release.' >/dev/null ||
     log "spawn failed"
 # Open the conversation from its channel's row once its first turn has said
 # the reviewers are running. A busy build host can take a minute to show it.

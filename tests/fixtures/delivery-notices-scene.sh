@@ -18,8 +18,8 @@ ne=$here/../../scripts/native-evidence
 frames=$(cat "$here/delivery-notices-scene/frames.jsonl")
 "$ne" env sh -c 'mkdir -p "$CAGENTS_EVIDENCE_FIXTURE/home/.claude"; printf "%s\n" "$1" > "$CAGENTS_EVIDENCE_FIXTURE/home/.claude/fixture-frames.jsonl"' sh "$frames"
 [ "$scene" != prepare ] || exit 0
-project=$CAGENTS_EVIDENCE_TASK/fixture/project
-[ -z "${CAGENTS_EVIDENCE_REMOTE:-}" ] || project='{fixture}/project'
+project=$CAGENTS_EVIDENCE_TASK/fixture/home/project
+[ -z "${CAGENTS_EVIDENCE_REMOTE:-}" ] || project='{fixture}/home/project'
 "$ne" cli project open "$project" >/dev/null
 "$ne" cli --json agent spawn --provider claude --model haiku --surface chat \
     --repository "$project" --prompt 'Fixture: inspect the background GPU job notices.' >/dev/null

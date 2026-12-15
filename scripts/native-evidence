@@ -956,13 +956,25 @@ prepare_fixture() {
     # writes into both without creating them.
     require_fixture_environment
     local path
-    for path in bin bin/lib bin/lib/fixture-link.py bin/curl bin/muse bin/ssh devices home/.config home/.gemini avatars project \
+    for path in bin bin/lib bin/lib/fixture-link.py bin/curl bin/muse bin/ssh devices home/.config home/.gemini home/project avatars project \
                 libexec libexec/claude-terminal libexec/omp scripts acp/agy acp/muse; do
         require_task_path 'fixture state' "$fixture/$path"
     done
     require_task_path 'fixture sign-in record' "$fixture/config/muse/auth.json"
     require_task_path 'fixture device home' "$fixture/devices/fixture-device/home"
-    mkdir -p "$fixture"/{bin,home/.claude,home/.config,avatars,data,config,cache,state,project}
+    mkdir -p "$fixture"/{bin,home/.claude,home/.config,avatars,data,config,cache,state}
+    # The default project is home/project: the app writes the fixture's home
+    # as ~, so a view that shows the project's path shows ~/project rather than
+    # the task's place under the operator's home, login name and all. project
+    # links to it for steps that still name {fixture}/project. A fixture made
+    # before keeps its project where its seed's state names it, and home/project
+    # links there instead.
+    if [ ! -e "$fixture/project" ] && [ ! -L "$fixture/project" ]; then
+        mkdir -p "$fixture/home/project"
+        ln -s home/project "$fixture/project"
+    elif [ ! -e "$fixture/home/project" ] && [ ! -L "$fixture/home/project" ]; then
+        ln -s ../project "$fixture/home/project"
+    fi
     mkdir -p "$fixture/bin/lib" "$fixture/scripts"
     install -m 644 "$tool_root/tests/fixtures/lib/fixture-home.sh" "$fixture/bin/lib/fixture-home.sh"
     install -m 644 "$tool_root/scripts/fixture_home.py" "$fixture/scripts/fixture_home.py"
@@ -993,11 +1005,11 @@ prepare_fixture() {
     install_codex
     install_acp
     install_omp
-    if [ ! -e "$fixture/project/.git" ]; then
+    if [ ! -e "$fixture/home/project/.git" ]; then
         (
             export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
-            git init --quiet --initial-branch=main "$fixture/project"
-            git -C "$fixture/project" -c user.name=Fixture -c user.email=fixture@example.invalid \
+            git init --quiet --initial-branch=main "$fixture/home/project"
+            git -C "$fixture/home/project" -c user.name=Fixture -c user.email=fixture@example.invalid \
                 commit --quiet --allow-empty --message 'Fixture project'
         )
     fi

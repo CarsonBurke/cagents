@@ -45,7 +45,14 @@ STUBS = {
         done
         [ "$1" = buildhost ] || { echo "ssh: unknown host $1" >&2; exit 255; }
         shift
-        tee -a "$STUB_LOG/ssh-input" | ON_HOST=1 "$@"
+        # As sshd does, the host's shell runs the words as one command line.
+        tee -a "$STUB_LOG/ssh-input" | ON_HOST=1 HOME="${HOST_HOME:-$HOME}" sh -c "$*"
+    """,
+    # The host's login name, where the test gives it one.
+    "id": """
+        #!/bin/sh
+        if [ -n "${ON_HOST:-}" ] && [ -n "${HOST_LOGIN:-}" ] && [ "$*" = -un ]; then echo "$HOST_LOGIN"; exit 0; fi
+        exec /usr/bin/id "$@"
     """,
 }
 
@@ -204,6 +211,39 @@ class PrScreenshots(unittest.TestCase):
         self.assertNotIn("Jordan", (self.logs / "ssh").read_text())
         broken = self.run_tool("scan", shown, extra={"NO_LOCAL_OCR": "1", "CAGENTS_EVIDENCE_REMOTE": "elsewhere"})
         self.assertEqual(broken.returncode, 3)
+
+    def test_the_login_names_and_homes_here_and_on_the_evidence_host_are_refused(self):
+        here = {"LOGNAME": "localperson"}
+        host = {**here, "CAGENTS_EVIDENCE_REMOTE": "buildhost", "HOST_LOGIN": "hostperson",
+                "HOST_HOME": "/srv/users/h-person"}
+        local = self.image("after-local.webp", "Files changed  /home/LocalPerson/.local/state/cev/x/fixture/src/a.rs")
+        result = self.run_tool("scan", local, extra=here)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn(f"{local} shows a private identity (l…n, from this machine's login name)", result.stderr)
+        self.assertNotIn("localperson", result.stderr.casefold())
+        home = self.image("after-home.webp", f"Open {self.root}/home/notes.md")
+        result = self.run_tool("scan", home, extra=here)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("from this machine's home directory", result.stderr)
+        # The fixture's own home is ~, so a path in it shows no one.
+        clean = self.image("after-clean.webp", "Files changed  ~/project/src/a.rs")
+        self.assertEqual(self.run_tool("scan", clean, extra=host).returncode, 0)
+        shown = self.image("after-host.webp", "Files changed  /srv/users/h-person/state/fixture/src/a.rs")
+        result = self.run_tool("scan", shown, extra=host)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("from buildhost's home directory", result.stderr)
+        login = self.image("after-host-login.webp", "Signed in as HostPerson")
+        result = self.run_tool("scan", login, extra=host)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("(h…n, from buildhost's login name)", result.stderr)
+        self.assertIn("buildhost sh -c", (self.logs / "ssh").read_text())
+        self.assertNotIn("localperson", (self.logs / "ssh").read_text())
+        self.assertEqual(self.run_tool("scan", "--allow", "hostperson", login, extra=host).returncode, 0)
+        # A host that cannot answer is said so, and the rest is still checked.
+        result = self.run_tool("scan", login, extra={**here, "CAGENTS_EVIDENCE_REMOTE": "elsewhere"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("elsewhere did not say its login name", result.stderr)
+        self.assertEqual(self.run_tool("scan", "--evidence-host", "none", local, extra=here).returncode, 1)
 
     def test_warn_reports_without_failing(self):
         shown = self.image("after-account.webp", "someone@example.com")

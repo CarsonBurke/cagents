@@ -3,7 +3,7 @@
 set -eu
 
 evidence cli daemon protocol-version
-evidence cli project open '{fixture}/project'
+evidence cli project open '{fixture}/home/project'
 # Let the newly registered worktree settle, then activate its workspace.
 # The draft's empty state proves terminal creation will use the fixture scope.
 evidence drive click main --settle 2

@@ -98,7 +98,7 @@ case $cases in
         require_fixture_home CLAUDE_CONFIG_DIR "$config/fixture-stop-answer-seconds"
         ;;
 esac
-[ -d "$fixture/bin" ] && [ -d "$fixture/project/.git" ] && [ -d "$config" ] || {
+[ -d "$fixture/bin" ] && [ -d "$fixture/home/project/.git" ] && [ -d "$config" ] || {
     printf '%s\n' 'courier-steer-scene: start native-evidence first' >&2
     exit 2
 }
@@ -183,7 +183,7 @@ await_idle() {
 }
 
 channel() {
-    evidence cli --json channel spawn --repository "$fixture/project" --title "$1" |
+    evidence cli --json channel spawn --repository "$fixture/home/project" --title "$1" |
         jq -er '.data.channel.id'
 }
 
@@ -228,7 +228,7 @@ spawn() {
     local id
     id=$(channel "$3")
     evidence cli --json agent spawn --provider "$2" --surface chat --name "$1" \
-        --repository "$fixture/project" --channel "$id" --prompt "$4" >/dev/null
+        --repository "$fixture/home/project" --channel "$id" --prompt "$4" >/dev/null
 }
 
 # The transcript's notices ("N") and peer-message rows ("M"), top to
@@ -318,7 +318,7 @@ stopped_case() {
     esac
 }
 
-evidence cli project open "$fixture/project" >/dev/null
+evidence cli project open "$fixture/home/project" >/dev/null
 sleep 2
 rm -f "$config/fixture-frames.jsonl" "$config/fixture-run-once" "$config/fixture-reply.md" \
     "$config/fixture-queue-seconds" "$config"/fixture-release.* \

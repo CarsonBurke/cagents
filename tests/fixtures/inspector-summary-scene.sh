@@ -10,7 +10,7 @@ case ${1:-} in
     seed|up-to-date)
         evidence env sh -eu -c '
             . "$CAGENTS_EVIDENCE_FIXTURE/bin/lib/fixture-home.sh"
-            project=$CAGENTS_EVIDENCE_FIXTURE/project
+            project=$CAGENTS_EVIDENCE_FIXTURE/home/project
             remote=$CAGENTS_EVIDENCE_FIXTURE/inspector-upstream.git
             require_fixture_home CAGENTS_EVIDENCE_FIXTURE "$project"
             require_fixture_home CAGENTS_EVIDENCE_FIXTURE "$remote"
@@ -37,7 +37,7 @@ case ${1:-} in
 esac
 
 if [ "$1" = seed ]; then
-    project='{fixture}/project'
+    project='{fixture}/home/project'
     evidence cli project open "$project" >/dev/null
     channel=$(evidence cli --json channel spawn --repository "$project" --title 'Cache settings' |
         python3 -c 'import json, sys; print(json.load(sys.stdin)["data"]["channel"]["id"])')

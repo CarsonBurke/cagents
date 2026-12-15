@@ -155,7 +155,7 @@ peer_exits() { # End the conversation's own Codex process on the first account.
     done; :'
 }
 
-project=$CAGENTS_EVIDENCE_TASK/fixture/project
+project=$CAGENTS_EVIDENCE_TASK/fixture/home/project
 "$ne" cli project open "$project" >/dev/null
 "$ne" cli channel spawn --repository "$project" --title 'Account switching fixture' >/dev/null
 "$ne" drive wait switching --timeout 30 >/dev/null

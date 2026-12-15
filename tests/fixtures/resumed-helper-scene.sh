@@ -38,10 +38,10 @@ jq -c 'select(.type != "result") | del(.session_id)' \
     /"name":"Agent"/ && /"parent_tool_use_id":"toolu_/ { skip = 1 }
     /"name":"SendMessage"/ { skip = 0 }
     !skip' >"$config/fixture-frames.jsonl"
-"$ne" cli project open "$CAGENTS_EVIDENCE_TASK/fixture/project" >/dev/null || log "project open failed"
+"$ne" cli project open "$CAGENTS_EVIDENCE_TASK/fixture/home/project" >/dev/null || log "project open failed"
 printf '%s\n' 'Outer has finished.' >"$config/fixture-reply.md"
 "$ne" cli --json agent spawn --provider claude --model haiku --surface chat \
-    --repository "$CAGENTS_EVIDENCE_TASK/fixture/project" --prompt 'Run the outer agent.' >/dev/null ||
+    --repository "$CAGENTS_EVIDENCE_TASK/fixture/home/project" --prompt 'Run the outer agent.' >/dev/null ||
     log "spawn failed"
 # The agent's conversation opens from its channel's row in the sidebar once
 # its turn has replied.

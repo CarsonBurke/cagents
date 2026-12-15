@@ -53,10 +53,10 @@ shot() {
     "$ne" shot "$1" >/dev/null && log "shot $1" || log "shot failed: $1"
 }
 
-mkdir -p "$config" "$fixture/project"
-cp "$here/artifact-card-scene/report.html" "$fixture/project/bundle-report.html"
+mkdir -p "$config" "$fixture/home/project"
+cp "$here/artifact-card-scene/report.html" "$fixture/home/project/bundle-report.html"
 printf '%s\n' \
-    "cagents artifact show $fixture/project/bundle-report.html --title 'Bundle size after the split'" \
+    "cagents artifact show $fixture/home/project/bundle-report.html --title 'Bundle size after the split'" \
     >"$config/fixture-run-once"
 cp "$here/artifact-card-scene/tools.jsonl" "$config/fixture-tools.jsonl"
 printf '%s\n' 'The split saves 212 KB on first load; the report is above.' >"$config/fixture-reply.md"
@@ -64,10 +64,10 @@ reply='212 KB|first load|report is above'
 prompt='How much did splitting the bundle save?'
 
 # A fresh fixture has no project open yet; opening one again is harmless.
-"$ne" cli project open "$fixture/project" >/dev/null 2>&1 || log "project open failed"
+"$ne" cli project open "$fixture/home/project" >/dev/null 2>&1 || log "project open failed"
 sleep 2
 "$ne" cli --json agent spawn --provider claude --model haiku --surface chat \
-    --repository "$fixture/project" --prompt "$prompt" >/dev/null ||
+    --repository "$fixture/home/project" --prompt "$prompt" >/dev/null ||
     log "spawn failed"
 opened=
 for _ in $(seq 20); do

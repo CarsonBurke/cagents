@@ -2618,6 +2618,10 @@ class Evidence(unittest.TestCase):
         self.assertTrue((self.task / ".cagents-fixture-root").is_file())
         self.assertTrue((fixture / "bin" / "claude").is_file())
         self.assertFalse((fixture / "bin" / "claude").is_symlink())
+        # The project is in the fixture's home, which the app shows as ~;
+        # project links to it for older steps.
+        self.assertTrue((fixture / "home" / "project" / ".git").is_dir())
+        self.assertEqual(os.readlink(fixture / "project"), "home/project")
         self.assertEqual(
             subprocess.run(["git", "-C", str(fixture / "project"), "rev-list", "--count", "HEAD"],
                            capture_output=True, text=True, env=self.env).stdout.strip(),

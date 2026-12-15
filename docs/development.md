@@ -3137,7 +3137,7 @@ scripts/native-evidence build after .
 
 # Prepare data once, then keep it. Every later start restores this seed.
 scripts/native-evidence start before
-scripts/native-evidence cli project open "$CAGENTS_EVIDENCE_TASK/fixture/project"
+scripts/native-evidence cli project open "$CAGENTS_EVIDENCE_TASK/fixture/home/project"
 scripts/native-evidence stop
 scripts/native-evidence save-seed
 
@@ -3361,8 +3361,8 @@ harness, it provides:
   evidence drive wait Projects --timeout 60
   # The offline provider's first turn then finishes after 3 seconds.
   evidence env sh -c 'echo 3 >"$CAGENTS_EVIDENCE_FIXTURE/home/.claude/fixture-first-turn-seconds"'
-  evidence cli project open '{fixture}/project'
-  evidence cli agent spawn --provider claude --name loader --project '{fixture}/project' 'Tidy the settings loader'
+  evidence cli project open '{fixture}/home/project'
+  evidence cli agent spawn --provider claude --name loader --project '{fixture}/home/project' 'Tidy the settings loader'
   evidence notification wait --timeout 60
   evidence shot loader-finished --notification
   ```
@@ -3422,7 +3422,7 @@ command is the same, and the screenshots come back here:
 ```sh
 mkdir -p ~/.local/state/cev-steps
 cat >~/.local/state/cev-steps/pr1234-prs.sh <<'STEPS'
-evidence cli project open '{fixture}/project'
+evidence cli project open '{fixture}/home/project'
 evidence drive click 'Open repository'
 evidence shot channel-prs
 STEPS
@@ -3595,7 +3595,14 @@ scripts/native-evidence stop
 - **Fixture paths.** `{fixture}` in `cli` and `env` arguments becomes the
   fixture's root on the host, both on the command line here and in a steps
   file. A path you type into a file chooser is a host path, so put the file to
-  attach under the fixture first, as in `evidence env sh -c 'cp ... "$CAGENTS_EVIDENCE_FIXTURE/project/"'`.
+  attach under the fixture first, as in `evidence env sh -c 'cp ... "$CAGENTS_EVIDENCE_FIXTURE/home/project/"'`.
+- **The fixture project.** The default project is `{fixture}/home/project`.
+  It lies in the fixture's home, which the app writes as `~`, so the app shows
+  its paths as `~/project/...` rather than the host's home directory and login
+  name. `{fixture}/project` links to it for older steps; name the project by
+  `{fixture}/home/project`, since a path that goes through the link shows
+  where the link is. Anything else under `{fixture}` but outside `home` shows
+  the host's home, so keep files a view will show in the project.
 - **Cleaning up.** `clean` stops the task's session, if any, and removes its
   checkouts, the refs that pinned their commits, and its task directory from
   the host. The shots here stay. If the session won't stop, `clean` removes

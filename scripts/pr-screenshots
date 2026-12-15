@@ -13,7 +13,13 @@ scan reads each image's text by OCR and refuses any that shows
     names, logins, addresses or anything else that must not appear in a
     public image, one per line, # starting a comment. For each address, its
     part before the @ counts too when it has five or more characters, so a
-    misread or cut-off address is still found. None of these leave this machine.
+    misread or cut-off address is still found;
+  - the login name or home directory of this machine or of the evidence host,
+    where native-evidence runs the app, as in a path such as
+    /home/LOGIN/.local/state/cev/TASK/fixture/... . The evidence host is asked
+    for its own over SSH; when it cannot answer, the check goes on without them
+    and says so.
+None of these leave this machine.
 Matching ignores case and spaces, which OCR adds and drops, and reads the
 symbols OCR mistakes @ for as @. The report names each image and what kind of
 identity it shows, masked. --warn reports without failing, as native-evidence
@@ -32,6 +38,9 @@ CHECK OPTIONS:
   --identity TEXT  refuse TEXT as well; repeatable
   --allow TEXT     accept this address or identity, or any address at this
                    domain; repeatable
+  --evidence-host HOST  whose login name and home directory to refuse as well
+                   as this machine's. Defaults to CAGENTS_EVIDENCE_REMOTE, then
+                   fw16; "none" refuses only this machine's.
   --ocr-host HOST  where to read text over SSH when this machine has no
                    tesseract with English data; the images go there, the
                    identities never do. Defaults to CAGENTS_SCREENSHOT_OCR_HOST,
@@ -45,11 +54,13 @@ an identity or publishing failed, 2 for a usage error, 3 when no OCR could run.
 """
 
 import argparse
+import getpass
 import json
 import os
 from pathlib import Path
 import re
 import shutil
+import socket
 import subprocess
 import sys
 
@@ -110,9 +121,41 @@ def account_addresses() -> list[str]:
             if isinstance(account, dict) and isinstance(account.get("name"), str) and "@" in account["name"]]
 
 
-def private_identities(extra: list[str], allow: list[str]) -> list[tuple[str, str]]:
+def local_logins() -> list[tuple[str, str]]:
+    """This machine's login name and home directory, which a full path shows."""
+    found = []
+    try:
+        found.append((getpass.getuser(), "this machine's login name"))
+    except (OSError, KeyError):
+        pass
+    found.append((str(Path.home()), "this machine's home directory"))
+    return found
+
+
+def host_logins(host: str) -> list[tuple[str, str]]:
+    """The evidence host's login name and home directory: what a fixture path
+    there shows in the app. Nothing is sent but the question."""
+    if host in ("", "none") or host in {socket.gethostname(), socket.getfqdn(), "localhost"}:
+        return []
+    try:
+        answer = subprocess.run([*SSH, host, """sh -c 'id -un && printf "%s\\n" "$HOME"'"""],
+                                capture_output=True, text=True, timeout=20, stdin=subprocess.DEVNULL)
+        login, home = answer.stdout.splitlines()[:2] if answer.returncode == 0 else ("", "")
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        login = home = ""
+    if not login.strip() or not home.startswith("/"):
+        print(f"pr-screenshots: warning: {host} did not say its login name and home directory, so they are not "
+              "checked; name them with --identity, or the host with --evidence-host", file=sys.stderr)
+        return []
+    return [(login.strip(), f"{host}'s login name"), (home.strip(), f"{host}'s home directory")]
+
+
+def private_identities(extra: list[str], allow: list[str], evidence_host: str = "none") -> list[tuple[str, str]]:
     """(identity, where it came from) for everything that must not show."""
     found = [(text, "--identity") for text in extra]
+    # A home directory of / or one under it names no one.
+    found += [(text, source) for text, source in local_logins() + host_logins(evidence_host)
+              if text.strip("/") and text != "root"]
     found += [(address, "a cagents account") for address in account_addresses()]
     email = subprocess.run(["git", "config", "user.email"], capture_output=True, text=True).stdout.strip()
     if email:
@@ -220,7 +263,7 @@ def read_text(image: Path, data: bytes, route: list[str], seconds: int) -> str:
 
 def check(images: dict[Path, bytes], options, seconds: int) -> dict[Path, list[str]]:
     """What each image shows that it must not; raises Unreadable."""
-    identities = private_identities(options.identity, options.allow)
+    identities = private_identities(options.identity, options.allow, options.evidence_host)
     route = ocr_route(options.ocr_host, seconds)
     return {image: findings(read_text(image, data, route, seconds), identities, options.allow)
             for image, data in images.items()}
@@ -321,6 +364,8 @@ def main(arguments: list[str]) -> int:
         command.add_argument("images", nargs="+", type=Path, metavar="IMAGE")
         command.add_argument("--identity", action="append", default=[])
         command.add_argument("--allow", action="append", default=[])
+        command.add_argument("--evidence-host",
+                             default=os.environ.get("CAGENTS_EVIDENCE_REMOTE") or DEFAULT_OCR_HOST)
         command.add_argument("--ocr-host", default=os.environ.get("CAGENTS_SCREENSHOT_OCR_HOST")
                              or os.environ.get("CAGENTS_EVIDENCE_REMOTE") or DEFAULT_OCR_HOST)
         if name == "scan":
