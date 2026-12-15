@@ -2435,8 +2435,6 @@ pub struct UpdateViewport {
     clip: Option<Rectangle>,
     pending: Option<(Rectangle, Vector)>,
     pub changed: bool,
-    touches: usize,
-    exchanges: Vec<usize>,
 }
 impl Operation for UpdateViewport {
     fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
@@ -2472,18 +2470,6 @@ impl Operation for UpdateViewport {
             policy.visit = false;
             return;
         }
-        if let Some(invalidation) = state.downcast_mut::<retained::LayoutInvalidation>() {
-            match invalidation {
-                retained::LayoutInvalidation::Enter => self.exchanges.push(self.touches),
-                retained::LayoutInvalidation::Exit { changed } => {
-                    *changed = self
-                        .exchanges
-                        .pop()
-                        .is_some_and(|before| before != self.touches)
-                }
-            }
-            return;
-        }
         if let (Some(state), Some(viewport)) = (state.downcast_mut::<State>(), self.clip) {
             let (top, height) = match state.axis {
                 Axis::Vertical => (
@@ -2498,7 +2484,7 @@ impl Operation for UpdateViewport {
             let wanted = visible(&state.offsets, top, height);
             if wanted != state.realized {
                 self.changed = true;
-                self.touches += 1;
+                operation::invalidate_layout();
             }
             state.observed = Some(Viewport {
                 top,
@@ -2795,7 +2781,7 @@ mod tests {
                     &mut observation,
                 );
                 assert!(
-                    !observation.changed && observation.touches == 0,
+                    !observation.changed,
                     "an empty realized window does not request another layout"
                 );
                 let mut probe = Probe::default();

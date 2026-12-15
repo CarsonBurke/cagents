@@ -23,7 +23,7 @@ use iced::advanced::{
     Clipboard, Layout, Shell, Widget,
     clipboard::DndDestinationRectangles,
     layout, mouse, overlay, renderer,
-    widget::{Operation, Tree, tree},
+    widget::{Operation, Tree, operation, tree},
 };
 use iced::{Event, Rectangle, Size, Vector};
 use std::cell::{Cell, RefCell};
@@ -81,8 +81,6 @@ pub(super) fn has_fingerprint<Message: 'static>(tree: &Tree, fingerprint: u64) -
     tree.tag == tree::Tag::of::<Memo<Message>>()
         && tree.state.downcast_ref::<Memo<Message>>().fingerprint() == Some(fingerprint)
 }
-
-pub use cagents_ui_kit::retained_subtree::LayoutInvalidation;
 
 enum Builder<'a, Message> {
     Repeat(Box<dyn Fn() -> Element<'static, Message> + 'a>),
@@ -211,12 +209,11 @@ impl<Message: 'static> Widget<Message, cosmic::Theme, cosmic::Renderer> for Reta
         renderer: &cosmic::Renderer,
         operation: &mut dyn Operation,
     ) {
-        operation.custom(None, layout.bounds(), &mut LayoutInvalidation::Enter);
-        let (element, child) = self.parts(tree);
-        element.operate(child, layout, renderer, operation);
-        let mut exit = LayoutInvalidation::Exit { changed: false };
-        operation.custom(None, layout.bounds(), &mut exit);
-        if matches!(exit, LayoutInvalidation::Exit { changed: true }) {
+        let (_, invalidated) = operation::track_layout_invalidation(|| {
+            let (element, child) = self.parts(tree);
+            element.operate(child, layout, renderer, operation);
+        });
+        if invalidated {
             tree.state.downcast_mut::<Memo<Message>>().laid_out = None;
         }
     }
@@ -232,21 +229,15 @@ impl<Message: 'static> Widget<Message, cosmic::Theme, cosmic::Renderer> for Reta
         shell: &mut Shell<'_, Message>,
         viewport: &Rectangle,
     ) {
-        // The exchange runs against a shell of its own, so a relayout it asks
-        // for is told apart from one a widget before it asked for.
-        let mut messages = Vec::new();
-        let mut inner = Shell::new(&mut messages);
-        if shell.is_event_captured() {
-            inner.capture_event();
-        }
-        let (element, child) = self.parts(tree);
-        element.update(
-            child, event, layout, cursor, renderer, clipboard, &mut inner, viewport,
-        );
-        if inner.is_layout_invalid() {
+        let invalidated = shell.track_layout_invalidation(|shell| {
+            let (element, child) = self.parts(tree);
+            element.update(
+                child, event, layout, cursor, renderer, clipboard, shell, viewport,
+            );
+        });
+        if invalidated {
             tree.state.downcast_mut::<Memo<Message>>().laid_out = None;
         }
-        shell.merge(inner, std::convert::identity);
     }
 
     fn draw(

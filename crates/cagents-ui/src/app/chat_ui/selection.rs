@@ -1159,7 +1159,6 @@ struct Apply<'a> {
     ranges: &'a [Range<usize>],
     index: usize,
     changed: usize,
-    exchanges: Vec<usize>,
 }
 
 struct DragScroll {
@@ -1241,18 +1240,6 @@ impl Operation for Apply<'_> {
             policy.visit = false;
             return;
         }
-        if let Some(invalidation) = state.downcast_mut::<retained::LayoutInvalidation>() {
-            match invalidation {
-                retained::LayoutInvalidation::Enter => self.exchanges.push(self.changed),
-                retained::LayoutInvalidation::Exit { changed } => {
-                    *changed = self
-                        .exchanges
-                        .pop()
-                        .is_some_and(|before| before != self.changed);
-                }
-            }
-            return;
-        }
         let Some(prose) = state.downcast_mut::<Prose>() else {
             return;
         };
@@ -1275,6 +1262,7 @@ impl Operation for Apply<'_> {
             // invalidates its retained layout. Only changed exchanges reflow.
             prose.dirty = true;
             self.changed += 1;
+            operation::invalidate_layout();
         }
     }
 }
@@ -1446,7 +1434,6 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selection<'_> {
                 ranges: ranges.as_deref().unwrap_or(&[]),
                 index: 0,
                 changed: 0,
-                exchanges: Vec::new(),
             };
             self.content.as_widget_mut().operate(
                 &mut tree.children[0],
@@ -1757,7 +1744,6 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selection<'_> {
                 ranges: ranges.as_deref().unwrap_or(&[]),
                 index: 0,
                 changed: 0,
-                exchanges: Vec::new(),
             };
             self.content.as_widget_mut().operate(
                 &mut tree.children[0],
@@ -1843,7 +1829,6 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selection<'_> {
                 ranges: ranges.as_deref().unwrap_or(&[]),
                 index: 0,
                 changed: 0,
-                exchanges: Vec::new(),
             };
             self.content.as_widget_mut().operate(
                 &mut tree.children[0],

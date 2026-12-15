@@ -39,9 +39,8 @@ pub(crate) fn release_parked_children(tree: &mut Tree) -> bool {
         let released = !tree.children.is_empty();
         tree.children = Vec::new();
         released
-    } else if let Some(released) = crate::retained_subtree::release_parked_node(tree) {
-        released
     } else {
+        crate::retained_subtree::release_parked_node(tree);
         let mut released = false;
         for child in &mut tree.children {
             released |= release_parked_children(child);
