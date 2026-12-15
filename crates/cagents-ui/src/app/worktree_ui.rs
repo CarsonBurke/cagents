@@ -232,40 +232,77 @@ impl KnownWorktreeRoots {
                 }
                 continue;
             }
-            if let Some(form) = resolved {
-                let previous = self.canonical.canonical_of.get(path);
-                if previous == Some(form)
-                    && !self.canonical.pending.iter().any(|pending| pending == path)
-                    && !self.canonical.unresolved.contains(path)
-                {
-                    continue;
-                }
-                if let Some(old_form) = previous.cloned()
-                    && let Some(aliases) = self.canonical.roots.get_mut(&old_form)
-                {
-                    aliases.retain(|alias| alias != path);
-                    if aliases.is_empty() {
-                        self.canonical.roots.remove(&old_form);
+            match resolved {
+                Some(form) => {
+                    let previous = self.canonical.canonical_of.get(path);
+                    if previous == Some(form)
+                        && !self.canonical.pending.iter().any(|pending| pending == path)
+                        && !self.canonical.unresolved.contains(path)
+                    {
+                        continue;
                     }
-                }
-                if self.canonical.unresolved.remove(path)
-                    && let Some(aliases) = self.canonical.roots.get_mut(path)
-                {
-                    aliases.retain(|alias| alias != path);
-                    if aliases.is_empty() {
-                        self.canonical.roots.remove(path);
+                    let changed_target = previous.is_some_and(|old| old != form);
+                    if let Some(old_form) = previous.cloned()
+                        && let Some(aliases) = self.canonical.roots.get_mut(&old_form)
+                    {
+                        aliases.retain(|alias| alias != path);
+                        if aliases.is_empty() {
+                            self.canonical.roots.remove(&old_form);
+                        }
                     }
+                    if self.canonical.unresolved.remove(path)
+                        && let Some(aliases) = self.canonical.roots.get_mut(path)
+                    {
+                        aliases.retain(|alias| alias != path);
+                        if aliases.is_empty() {
+                            self.canonical.roots.remove(path);
+                        }
+                    }
+                    self.canonical.pending.retain(|pending| pending != path);
+                    self.canonical.listed.retain(|listed| listed != path);
+                    self.canonical
+                        .canonical_of
+                        .insert(path.clone(), form.clone());
+                    let aliases = self.canonical.roots.entry(form.clone()).or_default();
+                    if !aliases.contains(path) {
+                        aliases.push(path.clone());
+                    }
+                    if changed_target {
+                        self.canonical
+                            .directory_aliases
+                            .retain(|dir, _| !dir.starts_with(path));
+                    }
+                    self.canonical.synced_owners = None;
                 }
-                self.canonical.pending.retain(|pending| pending != path);
-                self.canonical.listed.retain(|listed| listed != path);
-                self.canonical
-                    .canonical_of
-                    .insert(path.clone(), form.clone());
-                let aliases = self.canonical.roots.entry(form.clone()).or_default();
-                if !aliases.contains(path) {
-                    aliases.push(path.clone());
+                None => {
+                    let was_resolved = self.canonical.canonical_of.remove(path);
+                    let was_pending = self.canonical.pending.iter().any(|pending| pending == path);
+                    if was_resolved.is_none()
+                        && !was_pending
+                        && self.canonical.unresolved.contains(path)
+                    {
+                        continue;
+                    }
+                    if let Some(old_form) = was_resolved
+                        && let Some(aliases) = self.canonical.roots.get_mut(&old_form)
+                    {
+                        aliases.retain(|alias| alias != path);
+                        if aliases.is_empty() {
+                            self.canonical.roots.remove(&old_form);
+                        }
+                    }
+                    self.canonical.pending.retain(|pending| pending != path);
+                    self.canonical.listed.retain(|listed| listed != path);
+                    self.canonical.unresolved.insert(path.clone());
+                    let aliases = self.canonical.roots.entry(path.clone()).or_default();
+                    if !aliases.contains(path) {
+                        aliases.push(path.clone());
+                    }
+                    self.canonical
+                        .directory_aliases
+                        .retain(|dir, _| !dir.starts_with(path));
+                    self.canonical.synced_owners = None;
                 }
-                self.canonical.synced_owners = None;
             }
         }
     }
@@ -1690,14 +1727,26 @@ impl Cagents {
 
     fn start_background_owner_read(&mut self) -> Task<Message> {
         if self.channel_ui.pending_worktree_owners.is_some() {
+            self.channel_ui.queued_background_worktree_owners = true;
             return Task::none();
         }
+        self.channel_ui.queued_background_worktree_owners = false;
         self.refresh_known_worktree_roots();
         let paths = self.passive_ownership_paths(None);
         if paths.is_empty() {
             return Task::none();
         }
         self.spawn_passive_owner_read(None, true, paths)
+    }
+
+    fn drain_queued_background_owner_read(&mut self) -> Task<Message> {
+        if self.channel_ui.pending_worktree_owners.is_none()
+            && std::mem::take(&mut self.channel_ui.queued_background_worktree_owners)
+        {
+            self.start_background_owner_read()
+        } else {
+            Task::none()
+        }
     }
 
     fn spawn_passive_owner_read(
@@ -1765,7 +1814,7 @@ impl Cagents {
                 queued.repository_generation = generation;
                 self.request_passive_owner_read(queued)
             } else {
-                Task::none()
+                self.drain_queued_background_owner_read()
             };
         }
         if self
@@ -1793,7 +1842,7 @@ impl Cagents {
         });
         if selection.is_none() && !self.channel_ui.strip_adoption_pending && !read.background_roots
         {
-            return Task::none();
+            return self.drain_queued_background_owner_read();
         }
         if selection_requested && selection.is_none() {
             // Once the selection is stale, read again for the live strips.
@@ -1806,14 +1855,14 @@ impl Cagents {
             return if selection_requested && self.channel_ui.strip_adoption_pending {
                 self.start_passive_owner_read(None)
             } else {
-                Task::none()
+                self.drain_queued_background_owner_read()
             };
         };
         if selection.is_none()
             && (read.model != self.workspace_model.identity
                 || read.repository_load_sequence != self.repository_load_sequence)
         {
-            return if read.background_roots {
+            return if read.background_roots || self.channel_ui.queued_background_worktree_owners {
                 self.start_background_owner_read()
             } else {
                 self.start_passive_owner_read(None)
@@ -1833,7 +1882,7 @@ impl Cagents {
             return if let Some((mut scope, generation)) = selection {
                 scope.repository_generation = generation;
                 self.start_passive_owner_read(Some(scope))
-            } else if read.background_roots {
+            } else if read.background_roots || self.channel_ui.queued_background_worktree_owners {
                 self.start_background_owner_read()
             } else {
                 self.start_passive_owner_read(None)
@@ -1865,7 +1914,14 @@ impl Cagents {
                     .1
             });
         self.adopt_strip_cards();
-        task
+        let followup = if std::mem::take(&mut self.channel_ui.queued_background_worktree_owners)
+            && self.has_unresolved_ownership_paths(None)
+        {
+            self.start_background_owner_read()
+        } else {
+            Task::none()
+        };
+        Task::batch([task, followup])
     }
 
     /// Rebuilds the index of the paths Projects lists, and places each
@@ -5573,8 +5629,11 @@ mod tests {
         };
 
         let mut app = super::super::tests::context_inspector_test_app(false);
+        let subdir = worktree_paths[3].join("src");
+        std::fs::create_dir_all(&subdir).unwrap();
         let shell = terminal(worktree_paths[3].to_str().unwrap());
-        Arc::make_mut(&mut app.durable).cards = vec![shell.clone()].into();
+        let nested_shell = terminal(subdir.to_str().unwrap());
+        Arc::make_mut(&mut app.durable).cards = vec![shell.clone(), nested_shell.clone()].into();
         app.repository_generations.insert(project_id, 1);
 
         // Initial RepositoryLoaded seeds all 12 worker-canonicalized worktrees
@@ -5588,13 +5647,22 @@ mod tests {
         }));
         assert_eq!(UI_CANONICALIZE_CALLS.with(|calls| calls.get()), 0);
 
-        // Selecting and switching across all 12 worktrees reuses cached
-        // canonical forms and performs zero UI-thread canonicalize calls.
+        // First selection resolves the uncached subdirectory card once (not the
+        // 12 already-seeded worktrees), then caches it.
+        drop(app.select_worktree(worktree_paths[0].clone(), false));
+        assert_eq!(UI_CANONICALIZE_CALLS.with(|calls| calls.get()), 1);
+        assert_eq!(app.worktree_owners[&shell.id], worktree_paths[3]);
+        assert_eq!(app.worktree_owners[&nested_shell.id], worktree_paths[3]);
+
+        // Switching across all 12 worktrees reuses cached canonical forms for
+        // every root and card directory with zero UI-thread canonicalize calls.
+        UI_CANONICALIZE_CALLS.with(|calls| calls.set(0));
         for path in &worktree_paths {
             drop(app.select_worktree(path.clone(), false));
         }
         assert_eq!(UI_CANONICALIZE_CALLS.with(|calls| calls.get()), 0);
         assert_eq!(app.worktree_owners[&shell.id], worktree_paths[3]);
+        assert_eq!(app.worktree_owners[&nested_shell.id], worktree_paths[3]);
 
         // Repeated RepositoryLoaded for the unchanged root set performs zero
         // UI-thread canonicalize calls and spawns no passive owner worker.
@@ -5610,6 +5678,7 @@ mod tests {
             assert!(app.channel_ui.pending_worktree_owners.is_none());
         }
         assert_eq!(app.worktree_owners[&shell.id], worktree_paths[3]);
+        assert_eq!(app.worktree_owners[&nested_shell.id], worktree_paths[3]);
     }
 
     #[cfg(unix)]
@@ -5648,6 +5717,113 @@ mod tests {
         assert!(app.channel_ui.pending_worktree_owners.is_some());
 
         let completion = passive_owner_result(background).await;
+        drop(app.update(completion));
+        assert_eq!(UI_CANONICALIZE_CALLS.with(|calls| calls.get()), 0);
+        assert_eq!(app.worktree_owners[&shell.id], alias_folder);
+        assert!(app.channel_ui.pending_worktree_owners.is_none());
+    }
+
+    #[test]
+    fn seed_canonical_paths_evicts_directory_aliases_on_retarget_and_handles_vanished_roots() {
+        let mut known = KnownWorktreeRoots::default();
+        let alias = PathBuf::from("/tmp/alias-root");
+        let real_a = PathBuf::from("/tmp/real-a");
+        let real_b = PathBuf::from("/tmp/real-b");
+        let sub = alias.join("src");
+        let other = PathBuf::from("/tmp/other/src");
+
+        known.seed_canonical_paths(&HashMap::from([(alias.clone(), Some(real_a.clone()))]));
+        known.record_directory_alias(sub.clone(), Some(real_a.join("src")));
+        known.record_directory_alias(other.clone(), Some(other.clone()));
+        known.canonical.synced_owners = Some((1, 1));
+
+        // Retargeting the existing root to real_b updates canonical_of/roots and
+        // evicts cached subdirectory aliases under the retargeted root only.
+        known.seed_canonical_paths(&HashMap::from([(alias.clone(), Some(real_b.clone()))]));
+        assert_eq!(
+            known.cached_canonical(&alias, false),
+            Some(Some(real_b.clone()))
+        );
+        assert!(known.aliases(&real_a).is_empty());
+        assert_eq!(known.aliases(&real_b), std::slice::from_ref(&alias));
+        assert_eq!(known.cached_canonical(&sub, false), None);
+        assert_eq!(
+            known.cached_canonical(&other, false),
+            Some(Some(other.clone()))
+        );
+        assert_eq!(known.canonical.synced_owners, None);
+
+        // Recording a subdirectory alias again and seeding None (vanished root)
+        // clears canonical_of, moves the root to unresolved, and evicts aliases.
+        known.record_directory_alias(sub.clone(), Some(real_b.join("src")));
+        known.canonical.synced_owners = Some((2, 2));
+        known.seed_canonical_paths(&HashMap::from([(alias.clone(), None)]));
+        assert_eq!(known.cached_canonical(&alias, false), Some(None));
+        assert!(known.aliases(&real_b).is_empty());
+        assert_eq!(known.aliases(&alias), std::slice::from_ref(&alias));
+        assert!(known.canonical.unresolved.contains(&alias));
+        assert_eq!(known.cached_canonical(&sub, false), None);
+        assert_eq!(known.cached_canonical(&other, false), Some(Some(other)));
+        assert_eq!(known.canonical.synced_owners, None);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn passive_folder_load_during_inflight_owner_read_drains_after_stale_completion() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let repo = root.join("repo");
+        let real_folder = root.join("real-folder");
+        let alias_folder = root.join("alias-folder");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(real_folder.join("sub")).unwrap();
+        std::os::unix::fs::symlink(&real_folder, &alias_folder).unwrap();
+
+        let shell = terminal(real_folder.join("sub").to_str().unwrap());
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        register_worktrees(&mut app, &[repo.to_str().unwrap()]);
+        Arc::make_mut(&mut app.durable).cards = vec![shell.clone()].into();
+        let project = app.sidebar_model.projects[0].id;
+        drop(app.select_worktree(repo.clone(), false));
+        app.repository_generations.insert(project, 1);
+
+        // Start an in-flight passive owner read for `repo`.
+        let inflight = app.read_passive_owners(project, 1, repo.clone());
+        assert!(app.channel_ui.pending_worktree_owners.is_some());
+
+        // While it is in flight, a Folder symlink project arrives and queues
+        // background alias resolution without touching disk on the UI thread.
+        app.sidebar_model.projects.push(
+            SidebarProject::new(
+                ProjectId::new(),
+                RepositoryId::new(),
+                "alias-folder".into(),
+                alias_folder.clone(),
+                Vec::new(),
+                Vec::new(),
+            )
+            .with_kind(ProjectKind::Folder),
+        );
+        UI_CANONICALIZE_CALLS.with(|calls| calls.set(0));
+        let queued = app.refresh_sidebar_worktree_panes();
+        assert_eq!(UI_CANONICALIZE_CALLS.with(|calls| calls.get()), 0);
+        assert!(iced::runtime::task::into_stream(queued).is_none());
+        assert!(app.channel_ui.queued_background_worktree_owners);
+
+        // Make the in-flight selection stale with no strip adoption pending.
+        app.workspace_view_generation += 1;
+        app.channel_ui.strip_adoption_pending = false;
+        let Message::PassiveWorktreeOwners(stale) = passive_owner_result(inflight).await else {
+            unreachable!();
+        };
+        let drained = app.apply_passive_owners(*stale);
+        assert!(!app.channel_ui.queued_background_worktree_owners);
+        assert!(
+            app.channel_ui.pending_worktree_owners.is_some(),
+            "stale completion must drain the queued background Folder owner read"
+        );
+
+        let completion = passive_owner_result(drained).await;
         drop(app.update(completion));
         assert_eq!(UI_CANONICALIZE_CALLS.with(|calls| calls.get()), 0);
         assert_eq!(app.worktree_owners[&shell.id], alias_folder);

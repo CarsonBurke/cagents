@@ -17710,19 +17710,49 @@ impl Cagents {
                     return Task::none();
                 }
                 let shown = runtime.chosen_permission_mode().map(str::to_owned);
-                if account.is_some() && shown.is_none() {
-                    return self.decline_send(
-                        target,
-                        SendRefusal::PermissionModeChanged,
-                        "The available account couldn't keep this draft's permission mode. Your message wasn’t sent.",
-                    );
-                }
-                let requested = shown.clone().unwrap_or(remembered);
+                let requested = if account.is_some() {
+                    let Some(shown_mode) = shown.clone() else {
+                        let check = self.read_draft_permission(target, true);
+                        let kept = self.decline_send(
+                            target,
+                            SendRefusal::PermissionModeChanged,
+                            "The available account couldn't keep this draft's permission mode. Your message wasn’t sent.",
+                        );
+                        return Task::batch([check, kept]);
+                    };
+                    shown_mode
+                } else {
+                    remembered
+                };
                 clear_draft_permission_override(recipe, provider);
                 verify_local = Some((shown, requested, account));
             }
+        } else if backend.is_none()
+            && automatic_account
+            && provider == Provider::Claude
+            && matches!(
+                recipe_permission_mode(recipe, provider),
+                PermissionPreview::ReadConfig
+            )
+        {
+            if runtime.draft_permission.checking_start.is_some() {
+                return Task::none();
+            }
+            let Some(shown) = runtime.chosen_permission_mode().map(str::to_owned) else {
+                let check = self.read_draft_permission(target, true);
+                let kept = self.decline_send(
+                    target,
+                    SendRefusal::PermissionModeChanged,
+                    "Checking permission settings before switching accounts. Your message wasn’t sent.",
+                );
+                return Task::batch([check, kept]);
+            };
+            clear_draft_permission_override(recipe, provider);
+            verify_local = Some((Some(shown.clone()), shown, account));
         }
-        if automatic_account
+        if verify_local.is_none()
+            && verify_route.is_none()
+            && automatic_account
             && matches!(provider, Provider::Claude | Provider::Codex)
             && matches!(
                 recipe_permission_mode(recipe, provider),
@@ -18111,6 +18141,7 @@ impl Cagents {
             }
         } else if !resolution.apply_remembered || effective != Some(requested.as_str()) {
             if let Some(runtime) = self.chat_card_runtime_mut(target) {
+                runtime.draft_permission.pending = None;
                 runtime.draft_permission.mode.clone_from(&resolution.mode);
                 runtime.draft_permission.device_allows_preference =
                     Some(resolution.apply_remembered);
@@ -20831,13 +20862,15 @@ impl Cagents {
                     )
                 {
                     runtime.draft_permission.pending = None;
-                    // A paste or the final dictated words may still be on
-                    // their way. Their Send keeps the mode it already showed.
-                    let freeze = (runtime.session.launch.provider == Provider::Antigravity
-                        || runtime.inherits_remembered_draft_permission())
-                        && (starting
-                            || runtime.attachment_inserts.admission.has_pending_send()
-                            || runtime.has_deferred_dictation_send());
+                    // A paste, final dictated words, or an in-flight start
+                    // permission check may still be under way. Their Send keeps
+                    // the mode it already showed.
+                    let freeze = runtime.draft_permission.checking_start.is_some()
+                        || ((runtime.session.launch.provider == Provider::Antigravity
+                            || runtime.inherits_remembered_draft_permission())
+                            && (starting
+                                || runtime.attachment_inserts.admission.has_pending_send()
+                                || runtime.has_deferred_dictation_send()));
                     if !freeze {
                         let (mode, allowed) = match reading {
                             DraftPermissionReading::Preview(mode) => (mode, None),
