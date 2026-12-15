@@ -975,7 +975,7 @@ fn settings_category_controls<'a>(
                 vec![
                     setting_field(
                         "App theme",
-                        "Colors for the entire application, including terminals that follow the app theme. Syntax colors set to Match app follow only its light or dark tone.",
+                        "Colors for the entire application, including terminals and syntax colors that follow the app theme.",
                         ui_controls::field::select(
                             AppTheme::ALL
                                 .iter()

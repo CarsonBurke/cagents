@@ -1893,7 +1893,7 @@ fn diff_scroll_range_matches_shaped_content_and_real_split_half_layout() {
                 new_label: "new".into(),
             },
             Path::new("kernel.cu"),
-            crate::settings::EditorSyntaxTheme::Auto,
+            crate::settings::SyntaxTheme::Auto,
             Font::MONOSPACE,
             &CancellationToken::new(),
         ) else {
@@ -2583,7 +2583,7 @@ fn editor_dirty_state_and_markdown_preview_follow_edits() {
     )));
     assert!(document.dirty);
     assert!(document.markdown_items.is_empty());
-    document.sync_markdown(crate::settings::EditorSyntaxTheme::Auto);
+    document.sync_markdown(crate::settings::SyntaxTheme::Auto);
     assert!(!document.markdown_items.is_empty());
     assert_eq!(document.preview_text, document.content.text());
     assert!(!document.markdown_stale);
@@ -2592,7 +2592,7 @@ fn editor_dirty_state_and_markdown_preview_follow_edits() {
     assert!(document.active_save.is_none());
     assert_eq!(document.content.text(), "# Title\n");
     assert!(document.markdown_stale);
-    document.sync_markdown(crate::settings::EditorSyntaxTheme::Auto);
+    document.sync_markdown(crate::settings::SyntaxTheme::Auto);
     assert_eq!(document.preview_text, "# Title\n");
     assert_eq!(document.markdown_items.len(), 1);
 }
@@ -5549,7 +5549,7 @@ fn a_syntax_theme_change_requests_the_comparison_again_on_the_same_row() {
     };
     let read = reading(&runtime);
 
-    runtime.set_syntax_theme(crate::settings::EditorSyntaxTheme::Mocha);
+    runtime.set_syntax_theme(crate::settings::SyntaxTheme::Mocha);
     // The old rows stay readable while their successor is requested.
     assert!(runtime.diff_model().is_some());
     drop(runtime.refresh_diff_presentation(card));
@@ -5572,7 +5572,7 @@ fn a_syntax_theme_change_requests_the_comparison_again_on_the_same_row() {
 #[test]
 fn a_presentation_change_keeps_what_was_unfolded_and_the_reading_row() {
     let theme = |runtime: &mut RepositoryRuntime| {
-        runtime.set_syntax_theme(crate::settings::EditorSyntaxTheme::Ocean);
+        runtime.set_syntax_theme(crate::settings::SyntaxTheme::Ocean);
     };
     let family = |runtime: &mut RepositoryRuntime| {
         runtime.set_editor_font(
@@ -5670,7 +5670,7 @@ fn a_presentation_change_restyles_the_live_comparison_and_keeps_its_markers() {
     let cancellation = active.cancellation.clone();
 
     // The palette changes while a job styled the old way is running.
-    runtime.set_syntax_theme(crate::settings::EditorSyntaxTheme::Mocha);
+    runtime.set_syntax_theme(crate::settings::SyntaxTheme::Mocha);
     drop(runtime.refresh_diff_presentation(card));
     assert!(cancellation.is_cancelled());
     drop(runtime.finish_working_diff(
@@ -5734,7 +5734,7 @@ fn a_presentation_change_restyles_the_live_comparison_and_keeps_its_markers() {
 fn a_restyle_rebuilds_from_the_buffer_without_asking_git() {
     let card = CardId::new();
     let (mut runtime, identity) = working_diff_runtime(card, "removed\nkept\n", "added\nkept\n");
-    runtime.set_syntax_theme(crate::settings::EditorSyntaxTheme::Mocha);
+    runtime.set_syntax_theme(crate::settings::SyntaxTheme::Mocha);
     drop(runtime.refresh_diff_presentation(card));
     assert!(runtime.diff_state(&DiffBasis::IndexToWorktree).is_none());
     assert!(runtime.diff_model().is_some(), "the retained rows stay");
@@ -5773,7 +5773,7 @@ fn a_git_refresh_replaces_a_retained_comparison_from_git() {
         let card = CardId::new();
         let (mut runtime, _) = working_diff_runtime(card, "removed\nkept\n", "added\nkept\n");
         if restyled {
-            runtime.set_syntax_theme(crate::settings::EditorSyntaxTheme::Mocha);
+            runtime.set_syntax_theme(crate::settings::SyntaxTheme::Mocha);
             drop(runtime.refresh_diff_presentation(card));
             assert!(runtime.diff_state(&DiffBasis::IndexToWorktree).is_none());
         }
@@ -8997,7 +8997,7 @@ fn a_symlink_comparison_reads_the_target_text() {
         Path::new("AGENTS.md"),
         &DiffBasis::IndexToWorktree,
         None,
-        crate::settings::EditorSyntaxTheme::Auto,
+        crate::settings::SyntaxTheme::Auto,
         Font::MONOSPACE,
         &token,
     );
@@ -9010,7 +9010,7 @@ fn a_symlink_comparison_reads_the_target_text() {
         Path::new("CLAUDE.md"),
         &DiffBasis::IndexToWorktree,
         None,
-        crate::settings::EditorSyntaxTheme::Auto,
+        crate::settings::SyntaxTheme::Auto,
         Font::MONOSPACE,
         &token,
     );
@@ -9602,7 +9602,7 @@ fn the_grammar_follows_the_file_name_and_the_scheme_follows_the_palette() {
     ] {
         let settings = crate::diff_view::highlighter_settings(
             Path::new(path),
-            crate::settings::EditorSyntaxTheme::Auto,
+            crate::settings::SyntaxTheme::Auto,
             true,
         );
         assert!(
@@ -9620,24 +9620,24 @@ fn the_grammar_follows_the_file_name_and_the_scheme_follows_the_palette() {
     // A scheme picks its foregrounds for a background of its own kind, so
     // reading a dark one off a light surface is what makes highlighted
     // text illegible.
-    assert!(
-        crate::diff_view::highlighter_settings(
+    let dark = |app_is_dark: bool| {
+        let code = crate::diff_view::highlighter_settings(
             Path::new("main.rs"),
-            crate::settings::EditorSyntaxTheme::Auto,
-            true,
-        )
-        .theme
-        .is_dark(),
+            crate::settings::SyntaxTheme::Auto,
+            app_is_dark,
+        );
+        let ground = crate::syntax_theme::syntect_theme(code.theme, code.dark)
+            .settings
+            .background
+            .unwrap();
+        u16::from(ground.r) + u16::from(ground.g) + u16::from(ground.b) < 3 * 128
+    };
+    assert!(
+        dark(true),
         "a dark application must highlight with a dark scheme"
     );
     assert!(
-        !crate::diff_view::highlighter_settings(
-            Path::new("main.rs"),
-            crate::settings::EditorSyntaxTheme::Auto,
-            false,
-        )
-        .theme
-        .is_dark(),
+        !dark(false),
         "a light application must highlight with a light scheme"
     );
 }
@@ -12748,7 +12748,7 @@ fn editable(runtime: &RepositoryRuntime) -> &EditorDocument {
 
 fn highlight_token(runtime: &RepositoryRuntime) -> String {
     editable(runtime)
-        .highlighter(crate::settings::EditorSyntaxTheme::Auto, true)
+        .highlighter(crate::settings::SyntaxTheme::Auto, true)
         .token
 }
 
@@ -13568,7 +13568,7 @@ fn the_preview_highlights_its_fences_in_the_editor_syntax_theme() {
     }));
     assert_eq!(
         editable(&runtime).fences.theme(),
-        Some(crate::settings::EditorSyntaxTheme::default())
+        Some(crate::settings::SyntaxTheme::default())
     );
     assert_eq!(editable(&runtime).fences.len(), 1);
     drop(view(card, &runtime));
@@ -13576,14 +13576,14 @@ fn the_preview_highlights_its_fences_in_the_editor_syntax_theme() {
     runtime.set_editor_hover(Some("```rust\nfn hovered() {}\n```\n"), None);
     assert_eq!(runtime.language.hover_fences.len(), 1);
 
-    runtime.set_syntax_theme(crate::settings::EditorSyntaxTheme::Mocha);
+    runtime.set_syntax_theme(crate::settings::SyntaxTheme::Mocha);
     assert_eq!(
         editable(&runtime).fences.theme(),
-        Some(crate::settings::EditorSyntaxTheme::Mocha)
+        Some(crate::settings::SyntaxTheme::Mocha)
     );
     assert_eq!(
         runtime.language.hover_fences.theme(),
-        Some(crate::settings::EditorSyntaxTheme::Mocha)
+        Some(crate::settings::SyntaxTheme::Mocha)
     );
 }
 

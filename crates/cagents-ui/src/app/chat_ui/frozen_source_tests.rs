@@ -58,7 +58,7 @@ fn source(
         session.clone(),
         Connection::Live(handle.clone()),
         true,
-        app.settings.editor_syntax_theme,
+        app.settings.syntax_theme(),
     );
     state.refresh();
     preparation::drain_fixture(&mut state);
@@ -321,7 +321,7 @@ fn hide_newer_chats_and_trim(app: &mut Cagents) {
             session,
             Connection::Live(handle),
             true,
-            app.settings.editor_syntax_theme,
+            app.settings.syntax_theme(),
         );
         preparation::drain_fixture(&mut state);
         state.set_visible(false).unwrap();
@@ -730,7 +730,7 @@ fn an_ordinary_cold_hidden_chat_reveals_its_dead_clients_final_publication() {
         session,
         Connection::Live(handle.clone()),
         false,
-        crate::settings::EditorSyntaxTheme::default(),
+        crate::settings::SyntaxTheme::default(),
     );
     state.replace_draft(text_editor::Content::with_text(DRAFT));
     for _ in 0..3 {

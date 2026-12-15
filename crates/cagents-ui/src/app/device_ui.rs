@@ -1001,7 +1001,7 @@ pub(super) struct Preview {
 }
 
 impl Preview {
-    fn of(text: &str, theme: crate::settings::EditorSyntaxTheme) -> Self {
+    fn of(text: &str, theme: crate::settings::SyntaxTheme) -> Self {
         let items = crate::code_fence::parse(text);
         let mut fences = crate::code_fence::Fences::default();
         fences.sync(theme, [&items]);
@@ -2559,8 +2559,7 @@ impl Cagents {
             Action::DiscardChanges => {
                 self.device_ui.unconfirmed_save = None;
                 self.device_ui.content = text_editor::Content::with_text(&self.device_ui.original);
-                self.device_ui
-                    .refresh_preview(self.settings.editor_syntax_theme);
+                self.device_ui.refresh_preview(self.settings.syntax_theme());
                 self.device_ui.notice = Some("Unsaved changes discarded".into());
                 return Task::none();
             }
@@ -2705,7 +2704,7 @@ impl Cagents {
                 if self.device_ui.markdown() {
                     self.device_ui.preview = Some(Preview::of(
                         &self.device_ui.content.text(),
-                        self.settings.editor_syntax_theme,
+                        self.settings.syntax_theme(),
                     ));
                 }
                 return Task::none();
@@ -3053,7 +3052,7 @@ impl Cagents {
                         // unless a link asked for a place in it, which only
                         // the text can show.
                         self.device_ui.preview = (self.device_ui.markdown() && fragment.is_none())
-                            .then(|| Preview::of(&text, self.settings.editor_syntax_theme));
+                            .then(|| Preview::of(&text, self.settings.syntax_theme()));
                         self.device_ui.original = text;
                         if let Some(fragment) = fragment {
                             self.device_ui.jump_to_fragment(&fragment);
@@ -4952,14 +4951,14 @@ impl State {
     }
 
     /// Renders the preview again from the text, which was replaced.
-    fn refresh_preview(&mut self, theme: crate::settings::EditorSyntaxTheme) {
+    fn refresh_preview(&mut self, theme: crate::settings::SyntaxTheme) {
         if self.preview.is_some() {
             self.preview = Some(Preview::of(&self.content.text(), theme));
         }
     }
 
     /// Highlights the preview's fences in `theme` from now on.
-    pub(super) fn set_syntax_theme(&mut self, theme: crate::settings::EditorSyntaxTheme) {
+    pub(super) fn set_syntax_theme(&mut self, theme: crate::settings::SyntaxTheme) {
         if let Some(preview) = &mut self.preview {
             preview.fences.sync(theme, [&preview.items]);
         }

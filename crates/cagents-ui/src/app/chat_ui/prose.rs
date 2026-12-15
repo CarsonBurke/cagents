@@ -1092,7 +1092,7 @@ mod tests {
                 thinking: false,
                 phase: chat::Phase::Final,
             },
-            crate::settings::EditorSyntaxTheme::Auto,
+            crate::settings::SyntaxTheme::Auto,
         );
         let renderer = renderer_for_test(
             &cached,
@@ -1123,7 +1123,7 @@ mod tests {
     #[test]
     fn a_streamed_append_keys_anew_only_the_block_it_grew() {
         use std::hash::Hasher;
-        let theme = crate::settings::EditorSyntaxTheme::Auto;
+        let theme = crate::settings::SyntaxTheme::Auto;
         let target = Target {
             card: CardId::new(),
             generation: 0,
@@ -1195,7 +1195,7 @@ mod tests {
         );
         assert_ne!(keys(&presented_anew)[0], after[0]);
 
-        cached.rehighlight(crate::settings::EditorSyntaxTheme::SolarizedDark);
+        cached.rehighlight(crate::settings::SyntaxTheme::SolarizedDark);
         let recoloured = keys(&cached);
         assert_ne!(recoloured[1], after[1], "a recoloured fence is drawn again");
         assert_eq!(recoloured[0], after[0], "text without a fence is kept");
@@ -1226,7 +1226,7 @@ mod tests {
                 thinking: false,
                 phase: chat::Phase::Final,
             },
-            crate::settings::EditorSyntaxTheme::Auto,
+            crate::settings::SyntaxTheme::Auto,
         );
         let target = Target {
             card: CardId::new(),
@@ -1374,7 +1374,7 @@ mod tests {
                 thinking: false,
                 phase: chat::Phase::Final,
             },
-            crate::settings::EditorSyntaxTheme::Auto,
+            crate::settings::SyntaxTheme::Auto,
         );
         let target = Target {
             card: CardId::new(),
@@ -1502,7 +1502,7 @@ mod tests {
 
     #[test]
     fn prepared_palette_maps_are_shared_across_views_in_both_appearances() {
-        let theme = crate::settings::EditorSyntaxTheme::Auto;
+        let theme = crate::settings::SyntaxTheme::Auto;
         let body = (0..200)
             .map(|index| format!("```rust\nlet value = {index};\n```\n\n"))
             .collect::<String>();
@@ -1785,7 +1785,7 @@ mod tests {
                     thinking: false,
                     phase: chat::Phase::Final,
                 },
-                crate::settings::EditorSyntaxTheme::Auto,
+                crate::settings::SyntaxTheme::Auto,
             );
             assert_eq!(
                 cached.markdown.items().len(),
@@ -2196,7 +2196,7 @@ mod tests {
                 thinking: false,
                 phase: chat::Phase::Final,
             },
-            crate::settings::EditorSyntaxTheme::Auto,
+            crate::settings::SyntaxTheme::Auto,
         );
         let mut element = view(
             &cached,
@@ -2327,7 +2327,7 @@ mod tests {
                     thinking: false,
                     phase: chat::Phase::Final,
                 },
-                crate::settings::EditorSyntaxTheme::Auto,
+                crate::settings::SyntaxTheme::Auto,
             );
             assert!(matches!(
                 cached.markdown.items(),
@@ -2426,7 +2426,7 @@ mod tests {
                 thinking: false,
                 phase: chat::Phase::Final,
             },
-            crate::settings::EditorSyntaxTheme::Auto,
+            crate::settings::SyntaxTheme::Auto,
         );
         let item = markdown::Item::CodeBlock {
             language: None,

@@ -127,7 +127,7 @@ pub struct DiffSyntax {
     /// Which palette pair `old` and `new` were coloured from. Two models built
     /// from the same text under different themes are genuinely different
     /// models, so this belongs in the identity the cache compares.
-    theme: crate::settings::EditorSyntaxTheme,
+    theme: crate::settings::SyntaxTheme,
 }
 
 impl DiffSyntax {
@@ -166,54 +166,17 @@ pub(crate) fn syntax_token(path: &Path) -> String {
     }
 }
 
-/// Native bundled grammar names are shared by the editable buffer and diffs.
+/// The grammar and palette the editable buffer highlights `path` with, the
+/// same grammar and palette its diffs are coloured in.
 pub(crate) fn highlighter_settings(
     path: &Path,
-    theme: crate::settings::EditorSyntaxTheme,
+    theme: crate::settings::SyntaxTheme,
     dark: bool,
-) -> cosmic::iced::highlighter::Settings {
-    cosmic::iced::highlighter::Settings {
-        theme: syntax_highlighter_theme(theme, dark),
+) -> crate::editor_highlight::Code {
+    crate::editor_highlight::Code {
+        theme,
+        dark,
         token: syntax_token(path),
-    }
-}
-
-pub(crate) fn syntax_highlighter_theme(
-    theme: crate::settings::EditorSyntaxTheme,
-    dark: bool,
-) -> cosmic::iced::highlighter::Theme {
-    use cosmic::iced::highlighter::Theme;
-    match theme {
-        crate::settings::EditorSyntaxTheme::Auto => {
-            if dark {
-                Theme::Base16Ocean
-            } else {
-                Theme::InspiredGitHub
-            }
-        }
-        crate::settings::EditorSyntaxTheme::SolarizedDark => Theme::SolarizedDark,
-        crate::settings::EditorSyntaxTheme::Mocha => Theme::Base16Mocha,
-        crate::settings::EditorSyntaxTheme::Ocean => Theme::Base16Ocean,
-        crate::settings::EditorSyntaxTheme::Eighties => Theme::Base16Eighties,
-        crate::settings::EditorSyntaxTheme::InspiredGitHub => Theme::InspiredGitHub,
-    }
-}
-
-/// syntect's own name for the palette [`syntax_highlighter_theme`] selects.
-///
-/// The diff worker drives syntect directly — it colours every scope for both
-/// palettes from one parse, which iced's per-line `Stream` cannot do — and
-/// iced keeps `Theme::key` private, so the name has to be repeated here. It is
-/// derived from the same function the editable buffer uses, so the two
-/// surfaces cannot disagree about *which* palette the setting means.
-fn syntect_theme_name(theme: crate::settings::EditorSyntaxTheme, dark: bool) -> &'static str {
-    use cosmic::iced::highlighter::Theme;
-    match syntax_highlighter_theme(theme, dark) {
-        Theme::SolarizedDark => "Solarized (dark)",
-        Theme::Base16Mocha => "base16-mocha.dark",
-        Theme::Base16Ocean => "base16-ocean.dark",
-        Theme::Base16Eighties => "base16-eighties.dark",
-        Theme::InspiredGitHub => "InspiredGitHub",
     }
 }
 
@@ -232,7 +195,7 @@ pub(crate) type SyntaxLines = [Vec<Vec<SyntaxSpan>>; 2];
 fn highlight_side(
     text: &str,
     path: &Path,
-    theme: crate::settings::EditorSyntaxTheme,
+    theme: crate::settings::SyntaxTheme,
     cancellation: &CancellationToken,
 ) -> Result<SyntaxLines, Cancelled> {
     let settings = highlighter_settings(path, theme, false);
@@ -245,7 +208,7 @@ fn highlight_side(
 pub fn highlight_snippet(
     code: &str,
     token: &str,
-    theme: crate::settings::EditorSyntaxTheme,
+    theme: crate::settings::SyntaxTheme,
 ) -> SyntaxLines {
     highlight_lines(code, token, theme, &CancellationToken::new())
         .unwrap_or_else(|Cancelled| unreachable!("a fresh token is never cancelled"))
@@ -271,13 +234,13 @@ pub struct SnippetHighlighter {
 }
 
 impl SnippetHighlighter {
-    pub fn new(token: &str, theme: crate::settings::EditorSyntaxTheme) -> Self {
+    pub fn new(token: &str, theme: crate::settings::SyntaxTheme) -> Self {
         Self::with_syntaxes(token, theme, syntax_lease())
     }
 
     /// Joins a live grammar only after it has coloured a snippet. A cold
     /// syntax set or grammar goes to the Markdown worker.
-    pub(crate) fn try_warm(token: &str, theme: crate::settings::EditorSyntaxTheme) -> Option<Self> {
+    pub(crate) fn try_warm(token: &str, theme: crate::settings::SyntaxTheme) -> Option<Self> {
         let cache = syntax_cache();
         let mut current = cache.current.try_lock().ok()?;
         let syntaxes = current.shared.upgrade()?;
@@ -298,7 +261,7 @@ impl SnippetHighlighter {
 
     fn with_syntaxes(
         token: &str,
-        theme: crate::settings::EditorSyntaxTheme,
+        theme: crate::settings::SyntaxTheme,
         syntaxes: SyntaxLease,
     ) -> Self {
         Self {
@@ -474,17 +437,6 @@ impl SyntaxLease {
     }
 }
 
-/// The syntect palette the `theme` setting selects for a light or dark
-/// application, from the same bundled set iced's highlighter loads.
-pub(crate) fn syntect_theme(
-    theme: crate::settings::EditorSyntaxTheme,
-    dark: bool,
-) -> &'static highlighting::Theme {
-    static THEMES: LazyLock<highlighting::ThemeSet> =
-        LazyLock::new(highlighting::ThemeSet::load_defaults);
-    &THEMES.themes[syntect_theme_name(theme, dark)]
-}
-
 fn syntax_cache() -> &'static Arc<SyntaxCache> {
     static CACHE: LazyLock<Arc<SyntaxCache>> = LazyLock::new(|| Arc::new(SyntaxCache::new(LINGER)));
     &CACHE
@@ -509,13 +461,13 @@ struct HighlightParser {
 }
 
 impl HighlightParser {
-    fn new(token: &str, theme: crate::settings::EditorSyntaxTheme) -> Self {
+    fn new(token: &str, theme: crate::settings::SyntaxTheme) -> Self {
         Self::with_syntaxes(token, theme, syntax_lease())
     }
 
     fn with_syntaxes(
         token: &str,
-        theme: crate::settings::EditorSyntaxTheme,
+        theme: crate::settings::SyntaxTheme,
         syntaxes: SyntaxLease,
     ) -> Self {
         let syntax = syntax_for(syntaxes.syntaxes(), token);
@@ -524,8 +476,9 @@ impl HighlightParser {
             syntaxes,
             parser,
             stack: parsing::ScopeStack::new(),
-            highlighters: [false, true]
-                .map(|dark| highlighting::Highlighter::new(syntect_theme(theme, dark))),
+            highlighters: [false, true].map(|dark| {
+                highlighting::Highlighter::new(crate::syntax_theme::syntect_theme(theme, dark))
+            }),
             styles: HashMap::new(),
         }
     }
@@ -558,19 +511,27 @@ impl HighlightParser {
             if start < end {
                 // Theme selector matching allocates and sorts; identical lexical
                 // scopes recur throughout a file, so resolve each stack once.
-                let resolved =
-                    self.styles
-                        .get(self.stack.scopes.as_slice())
-                        .copied()
-                        .unwrap_or_else(|| {
-                            let resolved = self.highlighters.each_ref().map(|highlighter| {
-                                highlighter.style_mod_for_stack(&self.stack.scopes)
-                            });
-                            if self.styles.len() < 4096 {
-                                self.styles.insert(self.stack.scopes.clone(), resolved);
+                let Self {
+                    stack,
+                    highlighters,
+                    styles,
+                    ..
+                } = &mut *self;
+                let resolved = crate::syntax_theme::style_token(
+                    &mut stack.scopes,
+                    &line[start..end],
+                    |scopes| {
+                        styles.get(scopes).copied().unwrap_or_else(|| {
+                            let resolved = highlighters
+                                .each_ref()
+                                .map(|highlighter| highlighter.style_mod_for_stack(scopes));
+                            if styles.len() < 4096 {
+                                styles.insert(scopes.to_vec(), resolved);
                             }
                             resolved
-                        });
+                        })
+                    },
+                );
                 for (palette, style) in resolved.into_iter().enumerate() {
                     let color = style.foreground.map(|color| {
                         let color = cosmic::iced::Color::from_rgba8(
@@ -586,24 +547,11 @@ impl HighlightParser {
                             color.a.to_bits(),
                         ]
                     });
-                    let font = style.font_style.and_then(|style| {
-                        use cosmic::iced::{Font, font};
-                        let bold = style.contains(highlighting::FontStyle::BOLD);
-                        let italic = style.contains(highlighting::FontStyle::ITALIC);
-                        (bold || italic).then_some(Font {
-                            weight: if bold {
-                                font::Weight::Bold
-                            } else {
-                                font::Weight::Normal
-                            },
-                            style: if italic {
-                                font::Style::Italic
-                            } else {
-                                font::Style::Normal
-                            },
-                            ..Font::MONOSPACE
-                        })
-                    });
+                    // The diff's own font replaces the family where it is drawn.
+                    let font = crate::syntax_theme::token_font(
+                        cosmic::iced::Font::MONOSPACE,
+                        style.font_style,
+                    );
                     spans[palette].push(SyntaxSpan {
                         range: start..end,
                         color,
@@ -625,7 +573,7 @@ impl HighlightParser {
 fn highlight_lines(
     text: &str,
     token: &str,
-    theme: crate::settings::EditorSyntaxTheme,
+    theme: crate::settings::SyntaxTheme,
     cancellation: &CancellationToken,
 ) -> Result<SyntaxLines, Cancelled> {
     let mut parser = HighlightParser::new(token, theme);
@@ -645,7 +593,7 @@ pub fn highlight_comparison(
     before: &str,
     after: &str,
     path: &Path,
-    theme: crate::settings::EditorSyntaxTheme,
+    theme: crate::settings::SyntaxTheme,
     cancellation: &CancellationToken,
 ) -> Result<DiffSyntax, Cancelled> {
     check_cancelled(cancellation)?;
@@ -758,7 +706,7 @@ pub fn build_document_diff(
     before: impl Into<Arc<str>>,
     after: &str,
     path: &Path,
-    theme: crate::settings::EditorSyntaxTheme,
+    theme: crate::settings::SyntaxTheme,
     font: cosmic::iced::Font,
     cancellation: &CancellationToken,
 ) -> Option<DiffModel> {
@@ -1131,7 +1079,7 @@ impl DiffModel {
     /// The syntax theme this model's spans were coloured with, so a cached
     /// model can be rebuilt when the user changes the setting.
     #[must_use]
-    pub fn syntax_theme(&self) -> crate::settings::EditorSyntaxTheme {
+    pub fn syntax_theme(&self) -> crate::settings::SyntaxTheme {
         self.syntax.theme
     }
 }
@@ -1177,7 +1125,7 @@ impl RenderedDiff {
     pub fn from_content(
         content: DiffContent,
         path: &Path,
-        theme: crate::settings::EditorSyntaxTheme,
+        theme: crate::settings::SyntaxTheme,
         font: cosmic::iced::Font,
         cancellation: &CancellationToken,
     ) -> Self {
@@ -1241,7 +1189,7 @@ pub fn load_repository_diff(
     relative_path: &Path,
     basis: &DiffBasis,
     previous_path: Option<&Path>,
-    theme: crate::settings::EditorSyntaxTheme,
+    theme: crate::settings::SyntaxTheme,
     font: cosmic::iced::Font,
     cancellation: &CancellationToken,
 ) -> RenderedDiff {
@@ -1265,7 +1213,7 @@ pub fn load_repository_diff_with(
     relative_path: &Path,
     basis: &DiffBasis,
     previous_path: Option<&Path>,
-    theme: crate::settings::EditorSyntaxTheme,
+    theme: crate::settings::SyntaxTheme,
     font: cosmic::iced::Font,
     cancellation: &CancellationToken,
 ) -> RenderedDiff {
@@ -1830,42 +1778,13 @@ fn color_over(
 }
 
 /// `foreground` as drawn over `background`, moved toward black or white only
-/// as far as it takes to reach a 4.5:1 contrast.
+/// as far as it takes to reach a 4.5:1 contrast; see
+/// [`crate::syntax_theme::readable`].
 pub(crate) fn readable_diff_color(
     foreground: cosmic::iced::Color,
     background: cosmic::iced::Color,
 ) -> cosmic::iced::Color {
-    use cosmic::iced::Color;
-    let foreground = color_over(foreground, background);
-    if foreground.relative_contrast(background) >= 4.5 {
-        return foreground;
-    }
-    let target = if Color::BLACK.relative_contrast(background)
-        >= Color::WHITE.relative_contrast(background)
-    {
-        Color::BLACK
-    } else {
-        Color::WHITE
-    };
-    // Correct only as much luminance as necessary. Replacing a syntax color
-    // outright with black/white erased the distinction between token kinds.
-    let mix = |amount: f32| {
-        Color::from_rgb(
-            foreground.r + (target.r - foreground.r) * amount,
-            foreground.g + (target.g - foreground.g) * amount,
-            foreground.b + (target.b - foreground.b) * amount,
-        )
-    };
-    let (mut low, mut high) = (0.0, 1.0);
-    for _ in 0..12 {
-        let mid = (low + high) * 0.5;
-        if mix(mid).relative_contrast(background) >= 4.5 {
-            high = mid;
-        } else {
-            low = mid;
-        }
-    }
-    mix(high)
+    crate::syntax_theme::readable(color_over(foreground, background), &[background])
 }
 
 /// Mix diff tints in display color space, then draw an opaque background.
@@ -2392,7 +2311,7 @@ mod tests {
 
     /// The default syntax theme, spelled once for the call sites that only
     /// need *a* theme rather than a particular one.
-    const AUTO: crate::settings::EditorSyntaxTheme = crate::settings::EditorSyntaxTheme::Auto;
+    const AUTO: crate::settings::SyntaxTheme = crate::settings::SyntaxTheme::Auto;
     const MONO: cosmic::iced::Font = cosmic::iced::Font::MONOSPACE;
 
     #[test]
@@ -2593,10 +2512,10 @@ mod tests {
         assert!(grammar.upgrade().is_none());
     }
 
-    /// The diff surface and the editable buffer must agree for *every* theme
-    /// the setting offers, not only the default: they are two independent
-    /// highlighters over the same grammar, so the same file would otherwise
-    /// show different colours depending on which tab it is open in.
+    /// The diff surface and the editable buffer must agree for *every*
+    /// palette, not only the default: they are two highlighters over the same
+    /// grammar, so the same file would otherwise show different colours
+    /// depending on which tab it is open in.
     #[test]
     fn shared_parser_matches_editor_highlighting_across_multiline_and_unicode() {
         for (path, source) in [
@@ -2610,20 +2529,34 @@ mod tests {
             ),
             (
                 "sample.js",
-                "const template = `a\n${value + \"雪\"}\nz`;\n/* comment\n*/ let b = /x+/g;",
+                "const template = `a\n${value + \"雪\"}\nz`;\n/* comment\n*/ let b = /x+/g;\nif (typeof b in c) {}",
             ),
             ("unknown.unsupported", "plain\t雪\r\n\nlast"),
         ] {
-            for &theme in crate::settings::EditorSyntaxTheme::ALL {
+            use crate::settings::{AppTheme, SyntaxTheme};
+            use cosmic::iced::advanced::text::Highlighter as _;
+            for theme in [
+                SyntaxTheme::Auto,
+                SyntaxTheme::SolarizedDark,
+                SyntaxTheme::Mocha,
+                SyntaxTheme::Ocean,
+                SyntaxTheme::Eighties,
+                SyntaxTheme::InspiredGitHub,
+                SyntaxTheme::App(AppTheme::Dracula),
+                SyntaxTheme::App(AppTheme::CatppuccinLatte),
+            ] {
                 let actual =
                     highlight_side(source, Path::new(path), theme, &CancellationToken::new())
                         .unwrap();
                 for (palette, dark) in [false, true].into_iter().enumerate() {
-                    let mut stream = cosmic::iced::highlighter::Stream::new(&highlighter_settings(
-                        Path::new(path),
-                        theme,
-                        dark,
-                    ));
+                    let mut editor = crate::editor_highlight::Highlighter::new(
+                        &crate::editor_highlight::Settings {
+                            code: highlighter_settings(Path::new(path), theme, dark),
+                            markdown: false,
+                            font: cosmic::iced::Font::MONOSPACE,
+                        },
+                    );
+                    let ink = cosmic::Theme::dark();
                     let expected = source
                         .split_inclusive('\n')
                         .map(|line| {
@@ -2631,23 +2564,24 @@ mod tests {
                                 .strip_suffix("\r\n")
                                 .or_else(|| line.strip_suffix('\n'))
                                 .unwrap_or(line);
-                            let spans = stream
+                            editor
                                 .highlight_line(line)
-                                .map(|(range, highlight)| SyntaxSpan {
-                                    range,
-                                    color: highlight.color().map(|color| {
-                                        [
-                                            color.r.to_bits(),
-                                            color.g.to_bits(),
-                                            color.b.to_bits(),
-                                            color.a.to_bits(),
-                                        ]
-                                    }),
-                                    font: highlight.font(),
+                                .map(|(range, highlight)| {
+                                    let format = crate::editor_highlight::format(&highlight, &ink);
+                                    SyntaxSpan {
+                                        range,
+                                        color: format.color.map(|color| {
+                                            [
+                                                color.r.to_bits(),
+                                                color.g.to_bits(),
+                                                color.b.to_bits(),
+                                                color.a.to_bits(),
+                                            ]
+                                        }),
+                                        font: format.font,
+                                    }
                                 })
-                                .collect::<Vec<_>>();
-                            stream.commit();
-                            spans
+                                .collect::<Vec<_>>()
                         })
                         .collect::<Vec<_>>();
                     assert_eq!(actual[palette], expected, "{path}, {theme:?}, dark={dark}");

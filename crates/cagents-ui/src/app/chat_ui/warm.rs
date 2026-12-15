@@ -165,7 +165,7 @@ mod tests {
             session,
             Connection::Live(handle.clone()),
             true,
-            crate::settings::EditorSyntaxTheme::default(),
+            crate::settings::SyntaxTheme::default(),
         );
         (runtime, handle)
     }
@@ -365,12 +365,31 @@ mod tests {
         assert!(runtime.warm_stamp().is_some());
         let card = runtime.target.card;
         app.chat_ui.parked.insert(card, Box::new(runtime));
-        let previous = app.settings.clone();
-        let next = crate::settings::EditorSyntaxTheme::Ocean;
-        assert_ne!(previous.editor_syntax_theme, next);
-        app.settings.editor_syntax_theme = next;
-        drop(app.synchronize_settings(&previous));
-        assert_eq!(app.chat_ui.parked[&card].syntax_theme, next);
+        use crate::settings::{AppTheme, EditorSyntaxTheme, SyntaxTheme};
+        let mut change = |set: &dyn Fn(&mut crate::settings::AppSettings)| {
+            let previous = app.settings.clone();
+            set(&mut app.settings);
+            assert_ne!(previous.syntax_theme(), app.settings.syntax_theme());
+            drop(app.synchronize_settings(&previous));
+            app.chat_ui.parked[&card].syntax_theme
+        };
+        assert_eq!(
+            change(&|settings| settings.editor_syntax_theme = EditorSyntaxTheme::Ocean),
+            SyntaxTheme::Ocean
+        );
+        // Under Match app, the palette is a named app theme's own, so
+        // switching between two of them recolours code too.
+        assert_eq!(
+            change(&|settings| {
+                settings.editor_syntax_theme = EditorSyntaxTheme::Auto;
+                settings.app_theme = AppTheme::Dracula;
+            }),
+            SyntaxTheme::App(AppTheme::Dracula)
+        );
+        assert_eq!(
+            change(&|settings| settings.app_theme = AppTheme::Nord),
+            SyntaxTheme::App(AppTheme::Nord)
+        );
     }
 
     #[test]

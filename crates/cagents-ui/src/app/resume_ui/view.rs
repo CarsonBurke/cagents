@@ -90,7 +90,7 @@ pub(in crate::app) struct Preview {
     reply: Arc<[markdown::Item]>,
     fences: crate::code_fence::Fences,
     /// The syntax theme its fences were highlighted in.
-    theme: crate::settings::EditorSyntaxTheme,
+    theme: crate::settings::SyntaxTheme,
 }
 
 /// The panel's size in a window, for `rows` matches.
@@ -151,7 +151,7 @@ impl Cagents {
             state.preview = None;
             return;
         };
-        let theme = self.settings.editor_syntax_theme;
+        let theme = self.settings.syntax_theme();
         if state.preview.as_ref().is_some_and(|preview| {
             preview.card == card
                 && Arc::ptr_eq(&preview.summary, &summary)

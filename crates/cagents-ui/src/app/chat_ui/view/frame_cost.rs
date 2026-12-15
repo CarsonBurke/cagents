@@ -642,7 +642,7 @@ fn cold_runtime(items: &[chat::Item]) -> (Runtime, Arc<ClientHandle>) {
         session,
         Connection::Live(handle.clone()),
         true,
-        crate::settings::EditorSyntaxTheme::default(),
+        crate::settings::SyntaxTheme::default(),
     );
     (runtime, handle)
 }

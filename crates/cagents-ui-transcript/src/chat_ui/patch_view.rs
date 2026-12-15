@@ -100,7 +100,7 @@ struct Rows {
 pub struct PatchModel {
     text: Arc<str>,
     origin: chat::LineOrigin,
-    theme: Option<crate::settings::EditorSyntaxTheme>,
+    theme: Option<crate::settings::SyntaxTheme>,
     /// `None` when the text is not a patch this can read: no hunk, or an
     /// excerpt of one that starts partway through. It is shown as the text
     /// it is.
@@ -439,7 +439,7 @@ impl PatchModel {
         text: Arc<str>,
         path: &Path,
         origin: chat::LineOrigin,
-        theme: Option<crate::settings::EditorSyntaxTheme>,
+        theme: Option<crate::settings::SyntaxTheme>,
     ) -> Self {
         let rows = Self::rows_of(&text, path, origin, theme);
         Self {
@@ -454,7 +454,7 @@ impl PatchModel {
         text: &str,
         path: &Path,
         origin: chat::LineOrigin,
-        theme: Option<crate::settings::EditorSyntaxTheme>,
+        theme: Option<crate::settings::SyntaxTheme>,
     ) -> Option<Rows> {
         let uncancelled = crate::repository::CancellationToken::new();
         let parser = Parser {
@@ -574,7 +574,7 @@ pub struct Options {
     pub width: f32,
     /// The syntax theme the view is drawn in. A model coloured in another
     /// is drawn in the text colour until it is built again.
-    pub theme: crate::settings::EditorSyntaxTheme,
+    pub theme: crate::settings::SyntaxTheme,
     /// What the two sides are, which decides the colours their lines take.
     pub sides: Sides,
 }

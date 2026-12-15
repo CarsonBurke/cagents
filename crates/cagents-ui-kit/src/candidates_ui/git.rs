@@ -17,7 +17,7 @@ use crate::{
     diff_view::{RenderedDiff, load_repository_diff},
     process::CancellationToken,
     repository::{DiffBasis, DiffEntry, Oid, RepositoryService, ValidatedRefName},
-    settings::EditorSyntaxTheme,
+    settings::SyntaxTheme,
 };
 
 /// The most commits the Commits tab lists.
@@ -427,7 +427,7 @@ pub fn compare(candidate: &Candidate) -> Result<Comparison, String> {
 pub fn render(
     comparison: &Comparison,
     files: &[usize],
-    theme: EditorSyntaxTheme,
+    theme: SyntaxTheme,
 ) -> Vec<(usize, Arc<RenderedDiff>)> {
     let cancellation = CancellationToken::new();
     let basis = match comparison.basis() {

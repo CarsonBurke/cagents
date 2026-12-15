@@ -155,7 +155,7 @@ fn refused_draft_offers_retry_when_the_workspace_writer_returns() {
         session,
         Snapshot::default(),
         true,
-        crate::settings::EditorSyntaxTheme::default(),
+        crate::settings::SyntaxTheme::default(),
     );
     draft.composer = text_editor::Content::with_text(text);
     draft.view_refused = Some(scope.clone());
@@ -236,7 +236,7 @@ fn draft_send_shares_the_workspace_hold_between_the_view_and_dispatch() {
         session,
         Snapshot::default(),
         true,
-        crate::settings::EditorSyntaxTheme::default(),
+        crate::settings::SyntaxTheme::default(),
     );
     let original = "/review Keep this first message";
     draft.composer = text_editor::Content::with_text("/rev Keep this first message");
@@ -342,7 +342,7 @@ fn a_workspace_hold_answers_session_controls_in_the_pane() {
         session,
         Snapshot::default(),
         true,
-        crate::settings::EditorSyntaxTheme::default(),
+        crate::settings::SyntaxTheme::default(),
     );
     let target = mount_focused(&mut app, draft);
     // A draft another window may host is the workspace's to change.
@@ -2106,7 +2106,7 @@ fn unstarted_conversation_footer_is_a_neutral_draft_not_a_pending_connection() {
             session.clone(),
             Snapshot::default(),
             true,
-            crate::settings::EditorSyntaxTheme::default(),
+            crate::settings::SyntaxTheme::default(),
         );
         assert!(draft.is_draft());
         assert!(draft.handle().is_none());
@@ -2135,7 +2135,7 @@ fn unstarted_conversation_footer_is_a_neutral_draft_not_a_pending_connection() {
             session,
             Connection::Connecting,
             true,
-            crate::settings::EditorSyntaxTheme::default(),
+            crate::settings::SyntaxTheme::default(),
         );
         assert!(!connecting.is_draft());
         assert!(connecting.handle().is_none());
@@ -8132,7 +8132,7 @@ fn prompt_notice_and_raw_output_share_transcript_selection() {
             notice_identity(None, "Provider warning"),
         ),
         output.view(
-            crate::settings::EditorSyntaxTheme::Auto,
+            crate::settings::SyntaxTheme::Auto,
             None,
             runtime.target,
             None,
@@ -9462,7 +9462,7 @@ fn waiting_queue_is_bounded_and_independent_of_transcript_scroll() {
         },
         Snapshot::default(),
         true,
-        crate::settings::EditorSyntaxTheme::default(),
+        crate::settings::SyntaxTheme::default(),
     );
     assert!(runtime.queue_view(false).is_none());
     runtime.followups.push(super::super::Followup::new(
@@ -11042,7 +11042,7 @@ fn an_exchange_is_drawn_again_when_its_presentation_changes() {
     runtime.opened.edit().insert(key, !open);
     let toggled = fingerprint(&runtime, false);
     assert_ne!(light, toggled, "the strip opening or closing");
-    runtime.set_syntax_theme(crate::settings::EditorSyntaxTheme::SolarizedDark);
+    runtime.set_syntax_theme(crate::settings::SyntaxTheme::SolarizedDark);
     assert_ne!(toggled, fingerprint(&runtime, false), "the syntax theme");
 }
 
@@ -11085,7 +11085,7 @@ fn every_markdown_block_is_drawn() {
             thinking: false,
             phase: chat::Phase::Final,
         },
-        crate::settings::EditorSyntaxTheme::Auto,
+        crate::settings::SyntaxTheme::Auto,
     );
     assert_eq!(
         cached.fences.len(),
@@ -14507,7 +14507,7 @@ fn send_now_is_offered_only_while_the_running_turn_can_take_the_queue() {
         },
         Snapshot::default(),
         true,
-        crate::settings::EditorSyntaxTheme::default(),
+        crate::settings::SyntaxTheme::default(),
     );
     let snapshot = Arc::make_mut(&mut runtime.snapshot);
     snapshot.capabilities.queue_remove = true;

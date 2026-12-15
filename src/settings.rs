@@ -34,7 +34,7 @@ const PREVIOUS_SETTINGS_SCHEMA_VERSION: u32 = 2;
 const LEGACY_SIDEBAR_WIDTH_MIN: f32 = 180.0;
 const LEGACY_SIDEBAR_WIDTH_MAX: f32 = 480.0;
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AppTheme {
     #[default]
@@ -112,8 +112,8 @@ impl AppTheme {
         }
     }
 
-    /// App surfaces use their own selection; a chosen terminal palette and
-    /// syntax palettes remain independent. COSMIC derives the component
+    /// App surfaces use their own selection; a chosen terminal palette or
+    /// syntax palette stays as chosen. COSMIC derives the component
     /// states, which `component_states_toward_ink` keeps visible.
     #[cfg(feature = "ui")]
     pub fn resolve(self, system: &cosmic::Theme) -> cosmic::Theme {
@@ -2049,7 +2049,8 @@ impl SidebarWorktrees {
     }
 }
 
-/// Syntax colors for native editors and diffs. `Auto` follows the app theme.
+/// Syntax colors for native editors and diffs, as chosen. `Auto` follows the
+/// app theme; [`EditorSyntaxTheme::resolve`] says how.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EditorSyntaxTheme {
@@ -2102,6 +2103,49 @@ impl EditorSyntaxTheme {
 
     pub fn from_key(key: &str) -> Option<Self> {
         Self::ALL.iter().copied().find(|theme| theme.key() == key)
+    }
+
+    /// The palette code is drawn in under `app`. Match app takes a named app
+    /// theme's own palette, and otherwise follows the appearance's light or
+    /// dark tone; any other choice is drawn as chosen.
+    pub fn resolve(self, app: AppTheme) -> SyntaxTheme {
+        match self {
+            Self::Auto if app.terminal_theme().is_some() => SyntaxTheme::App(app),
+            Self::Auto => SyntaxTheme::Auto,
+            Self::SolarizedDark => SyntaxTheme::SolarizedDark,
+            Self::Mocha => SyntaxTheme::Mocha,
+            Self::Ocean => SyntaxTheme::Ocean,
+            Self::Eighties => SyntaxTheme::Eighties,
+            Self::InspiredGitHub => SyntaxTheme::InspiredGitHub,
+        }
+    }
+}
+
+/// The palette code is drawn in: the [`EditorSyntaxTheme`] setting resolved
+/// against the app theme by [`AppSettings::syntax_theme`]. Highlights are
+/// cached under this value, so a change of either setting that changes the
+/// palette is seen as a change of theme.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum SyntaxTheme {
+    /// A built-in palette for each tone, which the appearance picks between:
+    /// Match app under System, Dark or Light.
+    #[default]
+    Auto,
+    SolarizedDark,
+    Mocha,
+    Ocean,
+    Eighties,
+    InspiredGitHub,
+    /// Generated from a named app theme's terminal palette ([`AppTheme::terminal_theme`]),
+    /// in both tones. Only [`EditorSyntaxTheme::resolve`] makes one, so the
+    /// theme is always named.
+    App(AppTheme),
+}
+
+impl From<EditorSyntaxTheme> for SyntaxTheme {
+    /// A choice as drawn under an app theme without a palette of its own.
+    fn from(theme: EditorSyntaxTheme) -> Self {
+        theme.resolve(AppTheme::System)
     }
 }
 
@@ -3541,6 +3585,13 @@ impl AppSettings {
             }),
             chosen => chosen,
         }
+    }
+
+    /// The palette code is drawn in, from the syntax theme setting and the
+    /// app theme; see [`EditorSyntaxTheme::resolve`]. Every surface that
+    /// highlights code takes its palette from here.
+    pub fn syntax_theme(&self) -> SyntaxTheme {
+        self.editor_syntax_theme.resolve(self.app_theme)
     }
 
     /// Whether to ask before the routine action `confirmation` guards.
@@ -6059,6 +6110,49 @@ mod tests {
         assert_eq!(
             restored.editor_syntax_theme,
             EditorSyntaxTheme::InspiredGitHub
+        );
+    }
+
+    #[test]
+    fn match_app_syntax_takes_a_named_app_themes_palette_and_choices_stay_as_chosen() {
+        let chosen = [
+            (EditorSyntaxTheme::SolarizedDark, SyntaxTheme::SolarizedDark),
+            (EditorSyntaxTheme::Mocha, SyntaxTheme::Mocha),
+            (EditorSyntaxTheme::Ocean, SyntaxTheme::Ocean),
+            (EditorSyntaxTheme::Eighties, SyntaxTheme::Eighties),
+            (
+                EditorSyntaxTheme::InspiredGitHub,
+                SyntaxTheme::InspiredGitHub,
+            ),
+        ];
+        assert_eq!(chosen.len() + 1, EditorSyntaxTheme::ALL.len());
+        for app_theme in AppTheme::ALL {
+            let settings = |editor_syntax_theme| AppSettings {
+                app_theme,
+                editor_syntax_theme,
+                ..AppSettings::default()
+            };
+            let auto = settings(EditorSyntaxTheme::Auto).syntax_theme();
+            match app_theme {
+                AppTheme::System | AppTheme::Dark | AppTheme::Light => {
+                    assert_eq!(auto, SyntaxTheme::Auto, "{app_theme:?}");
+                }
+                named => {
+                    assert!(named.terminal_theme().is_some(), "{named:?}");
+                    assert_eq!(auto, SyntaxTheme::App(named));
+                }
+            }
+            for (setting, expected) in chosen {
+                assert_eq!(
+                    settings(setting).syntax_theme(),
+                    expected,
+                    "{app_theme:?} {setting:?}"
+                );
+            }
+        }
+        assert_eq!(
+            SyntaxTheme::from(EditorSyntaxTheme::default()),
+            SyntaxTheme::default()
         );
     }
 

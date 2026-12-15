@@ -7674,13 +7674,13 @@ impl Cagents {
             self.settings.editor_find_options,
             self.settings.editor_replace_preserve_case,
         );
-        runtime.set_syntax_theme(self.settings.editor_syntax_theme);
+        runtime.set_syntax_theme(self.settings.syntax_theme());
         drop(runtime.set_diff_hide_unchanged(self.settings.diff_hide_unchanged));
         let mut review =
             pull_request_review::State::with_git(api, git).with_cache(self.session.as_ref().map(
                 |session| session.operation_store() as Arc<dyn pull_request_review::cache::Store>,
             ));
-        review.set_syntax_theme(self.settings.editor_syntax_theme);
+        review.set_syntax_theme(self.settings.syntax_theme());
         review.set_review_requests_tracked(self.tracks_review_requests(&view.repository));
         review.set_checkout_device(crate::device::selected().map(|device| device.name.clone()));
         PullRequestPane {
@@ -8424,7 +8424,7 @@ impl Cagents {
             self.settings.editor_find_options,
             self.settings.editor_replace_preserve_case,
         );
-        runtime.set_syntax_theme(self.settings.editor_syntax_theme);
+        runtime.set_syntax_theme(self.settings.syntax_theme());
         drop(runtime.set_diff_hide_unchanged(self.settings.diff_hide_unchanged));
         runtime.set_external_editors(self.sidebar_model.external_editors.clone());
         let released = self.released_repository_navigation.remove(&card);
@@ -18132,11 +18132,10 @@ impl Cagents {
         } else if previous.terminal_theme != self.settings.terminal_theme {
             self.synchronize_terminal_theme();
         }
-        let (wrap, syntax_theme) = (
-            self.settings.editor_wrap(),
-            self.settings.editor_syntax_theme,
-        );
-        if previous.editor_wrap() != wrap || previous.editor_syntax_theme != syntax_theme {
+        // A named app theme colours code under Match app, so changing the app
+        // theme can change the palette too.
+        let (wrap, syntax_theme) = (self.settings.editor_wrap(), self.settings.syntax_theme());
+        if previous.editor_wrap() != wrap || previous.syntax_theme() != syntax_theme {
             for (&card, runtime) in self.cards.iter_mut() {
                 let runtime = match runtime {
                     CardRuntime::Repository(runtime) => runtime,

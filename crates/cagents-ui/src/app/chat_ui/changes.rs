@@ -297,7 +297,7 @@ impl State {
 /// Reads a reply's patches for drawing, as [`prepare_page`] does.
 pub(super) fn prepare(
     reply: &chat::FileChangeReply,
-    theme: crate::settings::EditorSyntaxTheme,
+    theme: crate::settings::SyntaxTheme,
 ) -> Arc<[patch_view::PatchModel]> {
     match reply {
         chat::FileChangeReply::Patches(page) => prepare_page(page, theme),
@@ -310,7 +310,7 @@ pub(super) fn prepare(
 /// received, not where it is drawn.
 fn prepare_page(
     page: &chat::FileChangePage,
-    theme: crate::settings::EditorSyntaxTheme,
+    theme: crate::settings::SyntaxTheme,
 ) -> Arc<[patch_view::PatchModel]> {
     page.patches
         .iter()
@@ -1060,7 +1060,7 @@ fn send(
     handle: Arc<ClientHandle>,
     id: u64,
     command: Command,
-    theme: crate::settings::EditorSyntaxTheme,
+    theme: crate::settings::SyntaxTheme,
 ) -> Task<Message> {
     cosmic::task::future(async move {
         let loaded = tokio::task::spawn_blocking(move || {
@@ -1090,7 +1090,7 @@ impl State {
     ) -> bool {
         let models = result.as_ref().map_or_else(
             |_| Arc::from([]),
-            |reply| prepare(reply, crate::settings::EditorSyntaxTheme::default()),
+            |reply| prepare(reply, crate::settings::SyntaxTheme::default()),
         );
         self.complete(id, result, models)
     }
@@ -1294,7 +1294,7 @@ mod tests {
         state.patch_view.apply(patch_view::Event::ShowMore);
         let recoloured = prepare_page(
             state.page().unwrap(),
-            crate::settings::EditorSyntaxTheme::default(),
+            crate::settings::SyntaxTheme::default(),
         );
         state.recoloured(id + 1, recoloured.clone());
         assert!(!Arc::ptr_eq(&state.models, &recoloured), "another page's");

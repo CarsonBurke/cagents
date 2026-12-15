@@ -8650,7 +8650,7 @@ pub(super) fn live_runtime(
         session,
         Connection::Live(handle.clone()),
         true,
-        crate::settings::EditorSyntaxTheme::default(),
+        crate::settings::SyntaxTheme::default(),
     );
     (runtime, handle)
 }
@@ -28561,7 +28561,7 @@ fn failed_resume_retains_history_and_refusal_when_a_stale_connected_handle_canno
             source.clone(),
             Connection::Live(handle.clone()),
             true,
-            app.settings.editor_syntax_theme,
+            app.settings.syntax_theme(),
         );
         runtime.refresh();
         runtime.replace_draft(text_editor::Content::with_text("keep this draft"));
@@ -29206,8 +29206,8 @@ fn a_chat_switch_names_the_unsent_attachment_blocker_before_clicking() {
 
 #[test]
 fn retheme_preserves_completed_and_hidden_continuation_release() {
-    let theme = crate::settings::EditorSyntaxTheme::Auto;
-    let next = crate::settings::EditorSyntaxTheme::Ocean;
+    let theme = crate::settings::SyntaxTheme::Auto;
+    let next = crate::settings::SyntaxTheme::Ocean;
     let body = "```rust\nlet value = 1;\n```";
     let mut finished = CachedItem::new(&text(body), theme);
     let mut hidden = CachedItem::updated(&text(body), theme, None, false, true, None);
@@ -29369,7 +29369,7 @@ fn hidden_selected_child_resumes_actual_appended_body_after_scratch_release() {
 
 #[test]
 fn finished_prose_releases_rewriter_tail_without_reparsing_unchanged_text() {
-    let theme = crate::settings::EditorSyntaxTheme::Auto;
+    let theme = crate::settings::SyntaxTheme::Auto;
     let content = text(&"x".repeat(512 * 1024));
     let mut cached = CachedItem::new(&content, theme);
     assert_eq!(cached.source.retained_tail_capacity(), 0);
@@ -29383,7 +29383,7 @@ fn finished_prose_releases_rewriter_tail_without_reparsing_unchanged_text() {
 
 #[test]
 fn suspended_prose_resumes_to_the_same_full_rendering_and_fences() {
-    let theme = crate::settings::EditorSyntaxTheme::Auto;
+    let theme = crate::settings::SyntaxTheme::Auto;
     let start = "Intro\n\n```rust\nlet value = 1;\n";
     let body = format!("{start}let next = 2;\n```\nUse Vec<Option<α>>");
     let mut cached = CachedItem::updated(&text(start), theme, None, false, true, None);
@@ -29488,7 +29488,7 @@ fn hidden_prose_releases_graph_and_scratch_and_rehydrates_reader_state() {
 /// than fail loudly.
 #[test]
 fn streamed_body_finds_the_same_code_blocks_as_a_whole_one() {
-    const THEME: crate::settings::EditorSyntaxTheme = crate::settings::EditorSyntaxTheme::Auto;
+    const THEME: crate::settings::SyntaxTheme = crate::settings::SyntaxTheme::Auto;
     const BODY: &str =
         "Intro\n\n```rust\nfn main() {}\nlet total = 1;\n```\n\nAfter\n\n~~~\nplain\n~~~\n";
     let whole = CachedItem::new(&text(BODY), THEME);
@@ -29528,7 +29528,7 @@ fn streamed_body_finds_the_same_code_blocks_as_a_whole_one() {
 /// both palettes.
 #[test]
 fn streamed_fences_draw_what_a_whole_message_does() {
-    const THEME: crate::settings::EditorSyntaxTheme = crate::settings::EditorSyntaxTheme::Auto;
+    const THEME: crate::settings::SyntaxTheme = crate::settings::SyntaxTheme::Auto;
     const BODY: &str = "Intro\n\n```rust\n/* a comment\n   over lines */ fn main() {\n    \
              let text = \"a string\n        over two\";\n}\n```\n\nBetween\n\n\
              - a list\n\n  ```sh\n  echo \"one\"\r\n  ls # caf\u{e9}\n  ```\n\n> ```rust\n> let quoted = 1;\n> ```\n\n\
@@ -29567,7 +29567,7 @@ fn streamed_fences_draw_what_a_whole_message_does() {
 /// plain rather than guessed at.
 #[test]
 fn a_named_fence_is_highlighted_in_both_palettes() {
-    const THEME: crate::settings::EditorSyntaxTheme = crate::settings::EditorSyntaxTheme::Auto;
+    const THEME: crate::settings::SyntaxTheme = crate::settings::SyntaxTheme::Auto;
     let cached = CachedItem::new(
         &text("```rust\nfn main() {}\nlet x = 1;\n```\n\n```\nplain\n```\n"),
         THEME,
@@ -29712,7 +29712,7 @@ fn outline(items: &[markdown::Item]) -> String {
 /// block is a code block with its code in it.
 #[test]
 fn an_answer_keeps_what_the_parser_would_drop() {
-    const THEME: crate::settings::EditorSyntaxTheme = crate::settings::EditorSyntaxTheme::Auto;
+    const THEME: crate::settings::SyntaxTheme = crate::settings::SyntaxTheme::Auto;
     for (body, expected) in [
         (
             "Intro\n\n---\nSecond part\nstill second\n\n---\nThird part\n",
@@ -29790,7 +29790,7 @@ fn an_answer_keeps_what_the_parser_would_drop() {
 /// without the rewrite, and that is not what this is about.
 #[test]
 fn a_streamed_answer_parses_as_the_whole_one_does() {
-    const THEME: crate::settings::EditorSyntaxTheme = crate::settings::EditorSyntaxTheme::Auto;
+    const THEME: crate::settings::SyntaxTheme = crate::settings::SyntaxTheme::Auto;
     for body in [
         "Intro\n\n---\nNext <part>\n\n---\n\nUse Vec<Option<String>> and `Vec<T>`.\n",
         "See <https://example.com/a> or <me@example.com>.\n\n| a | b |\n|---|---|\n| one<br>two | Option<T> |\n",
@@ -29838,7 +29838,7 @@ fn a_streamed_answer_parses_as_the_whole_one_does() {
 /// after; the grammar and the caption both go by the language.
 #[test]
 fn a_fence_is_highlighted_by_the_first_word_of_its_info_string() {
-    const THEME: crate::settings::EditorSyntaxTheme = crate::settings::EditorSyntaxTheme::Auto;
+    const THEME: crate::settings::SyntaxTheme = crate::settings::SyntaxTheme::Auto;
     for (info, language) in [
         ("rust", Some("rust")),
         ("rust,ignore", Some("rust")),
@@ -29867,7 +29867,7 @@ fn a_fence_is_highlighted_by_the_first_word_of_its_info_string() {
 /// presentation flags, rather than a bounded digest of that prefix.
 #[test]
 fn change_token_refuses_a_rewritten_body() {
-    const THEME: crate::settings::EditorSyntaxTheme = crate::settings::EditorSyntaxTheme::Auto;
+    const THEME: crate::settings::SyntaxTheme = crate::settings::SyntaxTheme::Auto;
     let cached = CachedItem::new(&text("hello world"), THEME);
     assert_eq!(
         cached
@@ -30141,7 +30141,7 @@ fn file_review_replies_finish_while_modal_input_is_blocked() {
             1,
             Err("reply".into()),
             Arc::from([]),
-            crate::settings::EditorSyntaxTheme::default(),
+            crate::settings::SyntaxTheme::default(),
         )
         .allowed_while_modal()
     );
@@ -34037,7 +34037,7 @@ fn flow_dispatch_prepares_cached_tools_and_recreated_temporary_contexts() {
         }
     }
     let (mut app, card, target) = live_app(Some(KNOWN_THREAD));
-    let theme = crate::settings::EditorSyntaxTheme::Auto;
+    let theme = crate::settings::SyntaxTheme::Auto;
     let source = "x".repeat(6000);
     let renderer = crate::app::tests::headless_renderer();
     let executor = tokio::runtime::Builder::new_current_thread()
@@ -35709,7 +35709,7 @@ fn ended_acp_queue_returns_to_the_existing_draft_once() {
             chat_runtime(&app, card).session.clone(),
             Connection::Live(handle.clone()),
             true,
-            app.settings.editor_syntax_theme,
+            app.settings.syntax_theme(),
         );
         app.restore_saved_draft(card, &mut replacement);
         app.cards
@@ -35848,7 +35848,7 @@ fn retained_exit_queue_replay_restores_only_unseen_messages_after_reopen() {
                 source.clone(),
                 Connection::Live(Arc::new(ClientHandle::fixture(source.clone(), exit))),
                 true,
-                app.settings.editor_syntax_theme,
+                app.settings.syntax_theme(),
             );
             app.restore_saved_draft(card, &mut runtime);
             if residency == Residency::Hibernated {

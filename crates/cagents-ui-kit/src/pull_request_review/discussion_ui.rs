@@ -83,7 +83,7 @@ struct Composer {
 
 impl Composer {
     /// Parses what the reader has written, for its preview.
-    fn parse(&mut self, theme: crate::settings::EditorSyntaxTheme) {
+    fn parse(&mut self, theme: crate::settings::SyntaxTheme) {
         self.markdown = crate::code_fence::parse(&self.content.text());
         self.fences.sync(theme, [&self.markdown]);
     }
@@ -184,7 +184,7 @@ impl DiscussionState {
 
     /// Highlights the fences of the comments and of the comment being
     /// written in `theme`, unless they already are.
-    pub(super) fn restyle(&mut self, theme: crate::settings::EditorSyntaxTheme) {
+    pub(super) fn restyle(&mut self, theme: crate::settings::SyntaxTheme) {
         if self.fences.theme() != Some(theme) || self.fences.was_evicted() {
             self.fences.sync(theme, self.markdown.values());
         }
@@ -3514,9 +3514,9 @@ pub(crate) mod tests {
     /// theme, and parses only when the reader turns to it.
     #[test]
     fn the_comment_preview_highlights_its_code_in_the_editor_syntax_theme() {
-        use crate::settings::EditorSyntaxTheme;
+        use crate::settings::SyntaxTheme;
         let mut state = ready();
-        state.set_syntax_theme(EditorSyntaxTheme::Mocha);
+        state.set_syntax_theme(SyntaxTheme::Mocha);
         drop(state.update_discussion(Action::Begin(anchor())));
         drop(
             state.update_discussion(Action::Composer(text_editor::Action::Edit(
@@ -3529,16 +3529,13 @@ pub(crate) mod tests {
         drop(state.update_discussion(Action::Preview));
         let composer = state.discussion.composer.as_ref().unwrap();
         assert_eq!(composer.markdown.len(), 1);
-        assert_eq!(composer.fences.theme(), Some(EditorSyntaxTheme::Mocha));
+        assert_eq!(composer.fences.theme(), Some(SyntaxTheme::Mocha));
         assert_eq!(composer.fences.len(), 1);
 
-        state.set_syntax_theme(EditorSyntaxTheme::Auto);
+        state.set_syntax_theme(SyntaxTheme::Auto);
         let composer = state.discussion.composer.as_ref().unwrap();
-        assert_eq!(composer.fences.theme(), Some(EditorSyntaxTheme::Auto));
-        assert_eq!(
-            state.discussion.fences.theme(),
-            Some(EditorSyntaxTheme::Auto)
-        );
+        assert_eq!(composer.fences.theme(), Some(SyntaxTheme::Auto));
+        assert_eq!(state.discussion.fences.theme(), Some(SyntaxTheme::Auto));
 
         let parsed = Arc::downgrade(&composer.markdown);
         drop(state.update_discussion(Action::Preview));

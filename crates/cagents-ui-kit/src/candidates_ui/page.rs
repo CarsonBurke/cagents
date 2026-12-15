@@ -30,7 +30,7 @@ use crate::{
     },
     diff_view::{DiffRowKind, RenderedDiff},
     model::{ChannelId, TerminalId},
-    settings::EditorSyntaxTheme,
+    settings::SyntaxTheme,
 };
 
 pub(super) use view::Context;
@@ -310,7 +310,7 @@ pub enum Effect {
     Render {
         comparison: Arc<git::Comparison>,
         files: Vec<usize>,
-        theme: EditorSyntaxTheme,
+        theme: SyntaxTheme,
         ticket: u64,
     },
     /// Record that the user has seen the candidate as of this update.
@@ -391,7 +391,7 @@ pub struct Page {
     ensuring_channel: bool,
     /// Why the last action failed.
     notice: Option<String>,
-    theme: EditorSyntaxTheme,
+    theme: SyntaxTheme,
 }
 
 impl Page {
@@ -441,7 +441,7 @@ impl Page {
             discarding: false,
             ensuring_channel: false,
             notice: None,
-            theme: EditorSyntaxTheme::default(),
+            theme: SyntaxTheme::default(),
         }
     }
 
@@ -493,7 +493,7 @@ impl Page {
     }
 
     /// Restyles the diffs and fences for the window's syntax theme.
-    pub fn set_theme(&mut self, theme: EditorSyntaxTheme) -> Vec<Effect> {
+    pub fn set_theme(&mut self, theme: SyntaxTheme) -> Vec<Effect> {
         if self.theme == theme {
             return Vec::new();
         }

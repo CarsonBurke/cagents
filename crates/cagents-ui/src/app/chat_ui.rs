@@ -907,14 +907,14 @@ pub enum Action {
         u64,
         Result<chat::FileChangeReply, String>,
         Arc<[patch_view::PatchModel]>,
-        crate::settings::EditorSyntaxTheme,
+        crate::settings::SyntaxTheme,
     ),
     /// The shown page's patches, coloured again in a changed syntax theme.
     ChangesRecoloured(
         Target,
         u64,
         Arc<[patch_view::PatchModel]>,
-        crate::settings::EditorSyntaxTheme,
+        crate::settings::SyntaxTheme,
     ),
     Files(
         Target,
@@ -2457,7 +2457,7 @@ impl State {
     /// shown again as it is.
     pub(super) fn set_parked_syntax_theme(
         &mut self,
-        theme: crate::settings::EditorSyntaxTheme,
+        theme: crate::settings::SyntaxTheme,
     ) -> Task<Message> {
         Task::batch(
             self.parked
@@ -3337,7 +3337,7 @@ impl CachedItem {
         })
     }
 
-    fn preparing(item: &Arc<chat::Item>, theme: crate::settings::EditorSyntaxTheme) -> Self {
+    fn preparing(item: &Arc<chat::Item>, theme: crate::settings::SyntaxTheme) -> Self {
         let empty = ItemContent::Text {
             text: String::new(),
             thinking: false,
@@ -3359,7 +3359,7 @@ impl CachedItem {
 
     fn preparing_replacement(
         item: &Arc<chat::Item>,
-        theme: crate::settings::EditorSyntaxTheme,
+        theme: crate::settings::SyntaxTheme,
         previous: Option<&Self>,
     ) -> Self {
         let mut cached = Self::preparing(item, theme);
@@ -3427,7 +3427,7 @@ impl CachedItem {
     }
 
     #[cfg(test)]
-    fn new(content: &ItemContent, theme: crate::settings::EditorSyntaxTheme) -> Self {
+    fn new(content: &ItemContent, theme: crate::settings::SyntaxTheme) -> Self {
         Self::updated(content, theme, None, false, false, None)
     }
 
@@ -3435,7 +3435,7 @@ impl CachedItem {
     /// `coordination` what the item did to work with other agents.
     fn updated(
         content: &ItemContent,
-        theme: crate::settings::EditorSyntaxTheme,
+        theme: crate::settings::SyntaxTheme,
         mut previous: Option<Self>,
         expanded: bool,
         growing: bool,
@@ -3839,7 +3839,7 @@ impl CachedItem {
     /// and open fences have incremental paths; unfinished rich paragraphs
     /// can still require full trailing-block reparsing. Large changed prose
     /// uses the background preparation engine rather than this UI helper.
-    fn extend(&mut self, body: &str, growing: bool, theme: crate::settings::EditorSyntaxTheme) {
+    fn extend(&mut self, body: &str, growing: bool, theme: crate::settings::SyntaxTheme) {
         if self.reasoning.is_some() {
             self.reasoning = Some(reasoning::Preview::new(body));
         }
@@ -3882,7 +3882,7 @@ impl CachedItem {
     /// does this on the UI thread: a presentation of a growing answer keeps
     /// no unfinished lines, so `refresh` has the worker finish it instead.
     #[cfg(test)]
-    fn settle(&mut self, content: &ItemContent, theme: crate::settings::EditorSyntaxTheme) {
+    fn settle(&mut self, content: &ItemContent, theme: crate::settings::SyntaxTheme) {
         if self.source.provisional()
             && let Some(body) = Self::prose(content)
         {
@@ -3904,7 +3904,7 @@ impl CachedItem {
 
     fn highlight_fences(
         &mut self,
-        theme: crate::settings::EditorSyntaxTheme,
+        theme: crate::settings::SyntaxTheme,
         edit: syntax_fences::InlineEdit,
     ) {
         let _stage = chat_stage::scope(Stage::Highlight);
@@ -3918,7 +3918,7 @@ impl CachedItem {
     }
 
     /// Discards the highlighting and does it again in `theme`.
-    fn rehighlight(&mut self, theme: crate::settings::EditorSyntaxTheme) {
+    fn rehighlight(&mut self, theme: crate::settings::SyntaxTheme) {
         self.preview.rehighlight(theme);
         self.highlight_fences(theme, syntax_fences::InlineEdit::Recolour);
     }
@@ -4856,7 +4856,7 @@ pub(super) struct Runtime {
     /// in an older gallery loads the gallery rather than one tile at a time.
     preview_gallery: Vec<RowTarget>,
     /// The palette the cache's code blocks are highlighted in.
-    syntax_theme: crate::settings::EditorSyntaxTheme,
+    syntax_theme: crate::settings::SyntaxTheme,
     /// How the conversation's pull request links read, from what the window
     /// already holds of the pull requests it mentions.
     pull_request_labels: Arc<pull_request_links::Labels>,
@@ -6558,7 +6558,7 @@ impl Runtime {
         session: chat::Session,
         connection: Connection,
         visible: bool,
-        syntax_theme: crate::settings::EditorSyntaxTheme,
+        syntax_theme: crate::settings::SyntaxTheme,
     ) -> Self {
         let permission_mode =
             match recipe_permission_mode(&session.launch.recipe, session.launch.provider) {
@@ -7003,7 +7003,7 @@ impl Runtime {
         session: chat::Session,
         snapshot: Snapshot,
         visible: bool,
-        syntax_theme: crate::settings::EditorSyntaxTheme,
+        syntax_theme: crate::settings::SyntaxTheme,
     ) -> Self {
         let mut runtime = Self::new(target, session, Connection::Draft, visible, syntax_theme);
         runtime.snapshot = Arc::new(snapshot);
@@ -7671,7 +7671,7 @@ impl Runtime {
     /// `theme` from now on, recolouring the patches only when it changed.
     pub(in crate::app) fn change_syntax_theme(
         &mut self,
-        theme: crate::settings::EditorSyntaxTheme,
+        theme: crate::settings::SyntaxTheme,
     ) -> Task<Message> {
         if self.syntax_theme == theme {
             return Task::none();
@@ -7681,7 +7681,7 @@ impl Runtime {
     }
 
     /// Highlights the transcript's code blocks in `theme` from now on.
-    pub(super) fn set_syntax_theme(&mut self, theme: crate::settings::EditorSyntaxTheme) {
+    pub(super) fn set_syntax_theme(&mut self, theme: crate::settings::SyntaxTheme) {
         if self.syntax_theme == theme {
             return;
         }
@@ -9448,7 +9448,7 @@ impl Runtime {
         fn collapse_reports(
             cache: &mut HashMap<String, CachedItem>,
             collapsed: Vec<String>,
-            theme: crate::settings::EditorSyntaxTheme,
+            theme: crate::settings::SyntaxTheme,
         ) {
             for id in collapsed {
                 #[cfg(test)]
@@ -14685,7 +14685,7 @@ impl Cagents {
             session,
             snapshot,
             visible,
-            self.settings.editor_syntax_theme,
+            self.settings.syntax_theme(),
         );
         runtime.draft_model_chosen = model_chosen;
         runtime.tool_groups_expanded = self.settings.chat_expand_tool_groups;
@@ -21518,7 +21518,7 @@ impl Cagents {
                                 session.clone(),
                                 Connection::Live(handle),
                                 visible,
-                                self.settings.editor_syntax_theme,
+                                self.settings.syntax_theme(),
                             );
                             // Whatever was typed before this card last left the
                             // chat surface comes back with it.

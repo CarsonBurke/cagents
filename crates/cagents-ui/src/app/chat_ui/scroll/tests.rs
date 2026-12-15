@@ -3131,7 +3131,7 @@ fn logical_find_realizes_a_distant_chunk_and_centers_its_mounted_glyph() {
                 thinking: false,
                 phase: chat::Phase::Final,
             },
-            crate::settings::EditorSyntaxTheme::Auto,
+            crate::settings::SyntaxTheme::Auto,
         );
         let identity = selection::logical_identity(&format!("unbound-{}", cached.revision), &path);
         cases.push((
