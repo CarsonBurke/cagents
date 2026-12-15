@@ -546,7 +546,7 @@ struct EditorLanguageState {
     diagnostics: Vec<crate::lsp::LspDiagnostic>,
     selected_diagnostic: Option<usize>,
     hover_diagnostic: Option<crate::lsp::LspDiagnostic>,
-    marks: Vec<text_editor::Diagnostic>,
+    marks: text_editor::Diagnostics,
     completions: Vec<Arc<LspCompletionItem>>,
     completion_epoch: CompletionEpoch,
     completion_popup: bool,
@@ -5083,18 +5083,20 @@ impl RepositoryRuntime {
 
     pub fn set_editor_diagnostics(&mut self, diagnostics: Vec<crate::lsp::LspDiagnostic>) {
         self.language.marks = if let DocumentState::Editable(document) = &self.document {
-            diagnostics
-                .iter()
-                .filter_map(|diagnostic| {
-                    Some(text_editor::Diagnostic {
-                        start: caret_for_position(&document.content, diagnostic.range.start)?,
-                        end: caret_for_position(&document.content, diagnostic.range.end)?,
-                        severity: diagnostic.severity,
+            text_editor::Diagnostics::new(
+                diagnostics
+                    .iter()
+                    .filter_map(|diagnostic| {
+                        Some(text_editor::Diagnostic {
+                            start: caret_for_position(&document.content, diagnostic.range.start)?,
+                            end: caret_for_position(&document.content, diagnostic.range.end)?,
+                            severity: diagnostic.severity,
+                        })
                     })
-                })
-                .collect()
+                    .collect(),
+            )
         } else {
-            vec![]
+            text_editor::Diagnostics::default()
         };
         if self.language.hover_diagnostic.is_some() {
             self.dismiss_editor_results();

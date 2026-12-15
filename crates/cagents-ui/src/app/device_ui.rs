@@ -18,6 +18,36 @@ const FILE_ROWS: crate::interaction::UniformRows = crate::interaction::UniformRo
     rail_in_padding: false,
 };
 
+fn content_matches_str(content: &text_editor::Content<cosmic::Renderer>, expected: &str) -> bool {
+    let line_count = content.line_count();
+    let mut rest = expected;
+    for index in 0..line_count {
+        let is_last = index + 1 == line_count;
+        let matched = content.with_line(index, |line| {
+            let Some(after_text) = rest.strip_prefix(line.text.as_ref()) else {
+                return false;
+            };
+            rest = after_text;
+            if !is_last {
+                let ending = if line.ending == text_editor::LineEnding::None {
+                    text_editor::LineEnding::default().as_str()
+                } else {
+                    line.ending.as_str()
+                };
+                let Some(after_ending) = rest.strip_prefix(ending) else {
+                    return false;
+                };
+                rest = after_ending;
+            }
+            true
+        });
+        if matched != Some(true) {
+            return false;
+        }
+    }
+    rest.is_empty()
+}
+
 fn can_open_entry(entry: &crate::device_service::Entry) -> bool {
     entry.directory || !entry.symlink
 }
@@ -550,6 +580,11 @@ pub(super) struct State {
     file_revision: Option<FileRevision>,
     unconfirmed_save: Option<UnconfirmedFileSave>,
     content: text_editor::Content<cosmic::Renderer>,
+    /// Whether `content` currently differs from `original`, maintained on
+    /// edits and baseline changes so `dirty()` stays O(1) on every frame.
+    content_dirty: bool,
+    #[cfg(test)]
+    dirty_recomputes: usize,
     /// The open Markdown file rendered, while it is read rather than edited.
     preview: Option<Preview>,
     output: String,
@@ -932,6 +967,9 @@ impl Default for State {
             file_revision: None,
             unconfirmed_save: None,
             content: text_editor::Content::new(),
+            content_dirty: false,
+            #[cfg(test)]
+            dirty_recomputes: 0,
             preview: None,
             output: String::new(),
             worktree_output: String::new(),
@@ -2557,7 +2595,7 @@ impl Cagents {
             }
             Action::DiscardChanges => {
                 self.device_ui.unconfirmed_save = None;
-                self.device_ui.content = text_editor::Content::with_text(&self.device_ui.original);
+                self.device_ui.discard_content_changes();
                 self.device_ui.refresh_preview(self.settings.syntax_theme());
                 self.device_ui.notice = Some("Unsaved changes discarded".into());
                 return Task::none();
@@ -2689,8 +2727,12 @@ impl Cagents {
                 return Task::none();
             }
             Action::Edit(action) => {
-                if !action.is_edit() || self.device_ui.file_revision.is_some() {
+                let is_edit = action.is_edit();
+                if !is_edit || self.device_ui.file_revision.is_some() {
                     self.device_ui.content.perform(action);
+                    if is_edit {
+                        self.device_ui.sync_content_dirty();
+                    }
                 }
                 return Task::none();
             }
@@ -2962,8 +3004,7 @@ impl Cagents {
                     self.device_ui.file = None;
                     self.device_ui.file_revision = None;
                     self.device_ui.preview = None;
-                    self.device_ui.original.clear();
-                    self.device_ui.content = text_editor::Content::new();
+                    self.device_ui.clear_file_content();
                     self.device_ui.refused = Some(RefusedFile {
                         name: path.clone(),
                         refusal,
@@ -3044,7 +3085,6 @@ impl Cagents {
                         self.device_ui.refused = None;
                         self.device_ui.unconfirmed_save = None;
                         self.device_ui.file_revision = file_revision;
-                        self.device_ui.content = text_editor::Content::with_text(&text);
                         let linked = self.device_ui.linked_file.take().is_some();
                         let fragment = self.device_ui.linked_fragment.take();
                         // Markdown opens rendered, as in a repository pane,
@@ -3052,7 +3092,7 @@ impl Cagents {
                         // the text can show.
                         self.device_ui.preview = (self.device_ui.markdown() && fragment.is_none())
                             .then(|| Preview::of(&text, self.settings.syntax_theme()));
-                        self.device_ui.original = text;
+                        self.device_ui.load_file_content(text);
                         if let Some(fragment) = fragment {
                             self.device_ui.jump_to_fragment(&fragment);
                         }
@@ -3133,7 +3173,7 @@ impl Cagents {
                             return Task::none();
                         };
                         self.device_ui.unconfirmed_save = None;
-                        self.device_ui.original = content;
+                        self.device_ui.set_original(content);
                         self.device_ui.file_revision = file_revision;
                         self.device_ui.notice = Some(match reply {
                             Reply::SavedUnconfirmed { error } => format!(
@@ -3616,7 +3656,7 @@ impl Cagents {
             }
 
             self.device_ui.unconfirmed_save = None;
-            self.device_ui.original = observed.clone();
+            self.device_ui.set_original(observed.clone());
             self.device_ui.file_revision = Some(revision);
             if content == observed {
                 self.device_ui.notice = Some("Saved text verified on device".into());
@@ -4966,9 +5006,44 @@ impl State {
         }
     }
 
+    fn sync_content_dirty(&mut self) {
+        #[cfg(test)]
+        {
+            self.dirty_recomputes += 1;
+        }
+        self.content_dirty = !content_matches_str(&self.content, &self.original);
+    }
+
+    fn load_file_content(&mut self, text: String) {
+        self.content = text_editor::Content::with_text(&text);
+        self.original = text;
+        self.content_dirty = false;
+    }
+
+    fn clear_file_content(&mut self) {
+        self.original.clear();
+        self.content = text_editor::Content::new();
+        self.content_dirty = false;
+    }
+
+    fn discard_content_changes(&mut self) {
+        self.content = text_editor::Content::with_text(&self.original);
+        self.content_dirty = false;
+    }
+
+    fn set_original(&mut self, original: String) {
+        self.original = original;
+        self.sync_content_dirty();
+    }
+
+    #[cfg(test)]
+    fn replace_content_text(&mut self, text: &str) {
+        self.content = text_editor::Content::with_text(text);
+        self.sync_content_dirty();
+    }
+
     pub(super) fn dirty(&self) -> bool {
-        self.file.is_some()
-            && (self.unconfirmed_save.is_some() || self.content.text() != self.original)
+        self.file.is_some() && (self.unconfirmed_save.is_some() || self.content_dirty)
     }
     pub(super) fn busy(&self) -> bool {
         self.busy
@@ -8609,7 +8684,7 @@ mod tests {
             })),
         }));
         assert!(!app.device_ui.dirty());
-        app.device_ui.content = text_editor::Content::with_text("unsaved draft");
+        app.device_ui.replace_content_text("unsaved draft");
         app
     }
 
@@ -8642,14 +8717,14 @@ mod tests {
             ));
             assert!(!app.device_ui.busy, "another file stays");
 
-            app.device_ui.content = text_editor::Content::with_text("edited in Files");
+            app.device_ui.replace_content_text("edited in Files");
             drop(app.reload_device_file_saved_elsewhere(
                 Path::new("/remote/project/docs"),
                 Path::new("notes.md"),
             ));
             assert!(!app.device_ui.busy, "edits in Files stay");
 
-            app.device_ui.content = text_editor::Content::with_text("notes");
+            app.device_ui.replace_content_text("notes");
             drop(app.reload_device_file_saved_elsewhere(
                 Path::new("/remote/project/docs"),
                 Path::new("notes.md"),
@@ -8681,7 +8756,7 @@ mod tests {
 
         drop(app.update_device(Action::Preview(false)));
         assert!(app.device_ui.preview.is_none());
-        app.device_ui.content = text_editor::Content::with_text("# Plan\n\nSecond");
+        app.device_ui.replace_content_text("# Plan\n\nSecond");
         drop(app.update_device(Action::Preview(true)));
         let rendered =
             |app: &Cagents| format!("{:?}", app.device_ui.preview.as_ref().unwrap().items);
@@ -9540,11 +9615,11 @@ mod tests {
             fail_device_save(&mut app, "connection closed before replying", true);
             assert_eq!(app.device_ui.original, "original");
 
-            app.device_ui.content = text_editor::Content::with_text("second draft");
+            app.device_ui.replace_content_text("second draft");
             drop(app.update_device(Action::Save));
             let verifying = app.device_ui.generation;
             assert!(!app.device_ui.can_close());
-            app.device_ui.content = text_editor::Content::with_text("third draft");
+            app.device_ui.replace_content_text("third draft");
             drop(app.update_device(Action::SaveVerified {
                 generation: verifying,
                 result: Ok(editor::Loaded {
@@ -9572,7 +9647,7 @@ mod tests {
         drop(app.update_device(Action::Save));
         fail_device_save(&mut app, "connection closed before replying", true);
 
-        app.device_ui.content = text_editor::Content::with_text("second draft");
+        app.device_ui.replace_content_text("second draft");
         drop(app.update_device(Action::Save));
         drop(app.update_device(Action::SaveVerified {
             generation: app.device_ui.generation,
@@ -9650,7 +9725,7 @@ mod tests {
         let mut app = loaded_file();
         drop(app.update_device(Action::Save));
         fail_device_save(&mut app, "connection closed before replying", true);
-        app.device_ui.content = text_editor::Content::with_text("new edits");
+        app.device_ui.replace_content_text("new edits");
 
         drop(app.update_device(Action::Save));
         let generation = app.device_ui.generation;
@@ -9689,7 +9764,7 @@ mod tests {
                 .contains("changed on the device")
         );
 
-        app.device_ui.content = text_editor::Content::with_text("unsaved draft");
+        app.device_ui.replace_content_text("unsaved draft");
         drop(app.update_device(Action::Save));
         drop(app.update_device(Action::SaveVerified {
             generation: app.device_ui.generation,
@@ -9711,7 +9786,7 @@ mod tests {
             let replacement = editor_revision(5);
             app.device_ui.file_revision = Some(original);
             if submitted_baseline {
-                app.device_ui.content = text_editor::Content::with_text("original");
+                app.device_ui.replace_content_text("original");
             }
             drop(app.update_device(Action::Save));
             fail_device_save(&mut app, "connection closed before replying", true);
@@ -11360,5 +11435,108 @@ mod tests {
             HashSet::from([lost]),
             "a closed project isn't probed"
         );
+    }
+
+    #[test]
+    fn dirty_tracks_edits_undo_save_and_reload_without_recomputing_on_reads() {
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        app.device_ui.open = true;
+        app.device_ui.directory = "/remote/project".into();
+        app.device_ui.path = "/remote/project".into();
+
+        // Loading a file starts clean with zero recomputes.
+        drop(app.update_device(Action::Read("notes.txt".into())));
+        drop(app.update_device(Action::EditorLoaded {
+            generation: app.device_ui.generation,
+            result: Ok(editor::Reply::Read(editor::Loaded {
+                text: "alpha\nbeta".into(),
+                revision: Some(editor_revision(1)),
+            })),
+        }));
+        assert!(!app.device_ui.dirty());
+        assert_eq!(app.device_ui.dirty_recomputes, 0);
+
+        // Repeated dirty() calls and non-edit actions (cursor moves,
+        // selection, scrolling) never recompute or serialize the buffer.
+        for _ in 0..32 {
+            assert!(!app.device_ui.dirty());
+        }
+        drop(app.update_device(Action::Edit(text_editor::Action::Move(
+            text_editor::Motion::DocumentEnd,
+        ))));
+        drop(app.update_device(Action::Edit(text_editor::Action::SelectWord)));
+        drop(app.update_device(Action::Edit(text_editor::Action::ClearSelection)));
+        assert!(!app.device_ui.dirty());
+        assert_eq!(app.device_ui.dirty_recomputes, 0);
+
+        // Typing makes it dirty; repeated dirty() reads stay cached.
+        drop(app.update_device(Action::Edit(text_editor::Action::Move(
+            text_editor::Motion::DocumentEnd,
+        ))));
+        drop(app.update_device(Action::Edit(text_editor::Action::Edit(
+            text_editor::Edit::Insert('!'),
+        ))));
+        assert!(app.device_ui.dirty());
+        let after_insert = app.device_ui.dirty_recomputes;
+        assert_eq!(after_insert, 1);
+        for _ in 0..32 {
+            assert!(app.device_ui.dirty());
+        }
+        assert_eq!(app.device_ui.dirty_recomputes, after_insert);
+
+        // Editing back to the exact original text clears dirty cleanly.
+        drop(app.update_device(Action::Edit(text_editor::Action::Edit(
+            text_editor::Edit::Backspace,
+        ))));
+        assert!(!app.device_ui.dirty());
+        assert_eq!(app.device_ui.dirty_recomputes, after_insert + 1);
+
+        // Edit again, save, and verify clean after acknowledgement.
+        drop(app.update_device(Action::Edit(text_editor::Action::Edit(
+            text_editor::Edit::Insert('?'),
+        ))));
+        assert!(app.device_ui.dirty());
+        drop(app.update_device(Action::Save));
+        acknowledge_editor_save(&mut app, None);
+        assert!(!app.device_ui.dirty());
+        let after_save = app.device_ui.dirty_recomputes;
+        for _ in 0..16 {
+            assert!(!app.device_ui.dirty());
+        }
+        assert_eq!(app.device_ui.dirty_recomputes, after_save);
+
+        // Reloading a new version resets dirty without scanning.
+        drop(app.update_device(Action::Read("notes.txt".into())));
+        drop(app.update_device(Action::EditorLoaded {
+            generation: app.device_ui.generation,
+            result: Ok(editor::Reply::Read(editor::Loaded {
+                text: "alpha\nbeta?\ngamma".into(),
+                revision: Some(editor_revision(3)),
+            })),
+        }));
+        assert!(!app.device_ui.dirty());
+        assert_eq!(app.device_ui.dirty_recomputes, after_save);
+    }
+
+    #[test]
+    fn content_matches_str_agrees_with_serialized_text() {
+        let samples = [
+            "",
+            "single",
+            "alpha\nbeta",
+            "trailing\n",
+            "windows\r\nlines\r\n",
+            "unicode café 雪\nsecond",
+        ];
+        for sample in samples {
+            let content = text_editor::Content::with_text(sample);
+            let serialized = content.text();
+            assert!(content_matches_str(&content, &serialized));
+            assert!(!content_matches_str(&content, &format!("{serialized}x")));
+            if !serialized.is_empty() {
+                let shorter = &serialized[..serialized.floor_char_boundary(serialized.len() - 1)];
+                assert!(!content_matches_str(&content, shorter));
+            }
+        }
     }
 }

@@ -608,6 +608,48 @@ fn decode_raster(bytes: &[u8], format: image::ImageFormat) -> Result<FileContent
     })
 }
 
+fn cached_svg_fontdb<V: Copy + PartialOrd>(
+    cache: &std::sync::Mutex<Option<(V, std::sync::Arc<resvg::usvg::fontdb::Database>)>>,
+    version: V,
+    load: impl FnOnce() -> resvg::usvg::fontdb::Database,
+) -> std::sync::Arc<resvg::usvg::fontdb::Database> {
+    use std::sync::Arc;
+    {
+        let guard = cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some((cached_version, db)) = guard.as_ref()
+            && *cached_version >= version
+        {
+            return Arc::clone(db);
+        }
+    }
+    let cloned = Arc::new(load());
+    let mut guard = cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some((cached_version, db)) = guard.as_ref()
+        && *cached_version >= version
+    {
+        return Arc::clone(db);
+    }
+    *guard = Some((version, Arc::clone(&cloned)));
+    cloned
+}
+
+fn svg_fontdb() -> std::sync::Arc<resvg::usvg::fontdb::Database> {
+    use cosmic::iced::advanced::graphics::text::{Version, font_system};
+    use std::sync::{Arc, Mutex};
+
+    static CACHE: Mutex<Option<(Version, Arc<resvg::usvg::fontdb::Database>)>> = Mutex::new(None);
+
+    let system = font_system()
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let version = system.version();
+    cached_svg_fontdb(&CACHE, version, || system.db().clone())
+}
+
 pub(crate) fn decode_svg(bytes: &[u8]) -> Result<FileContent, String> {
     if bytes.len() > MAX_SVG_BYTES {
         return Err("SVG exceeds the 256 KiB safe preview limit.".into());
@@ -646,15 +688,10 @@ pub(crate) fn decode_svg(bytes: &[u8]) -> Result<FileContent, String> {
             resolve_data: Box::new(|_, _, _| None),
             resolve_string: Box::new(|_, _| None),
         },
-        // Reuse the application's already-discovered fonts, without rescanning
-        // the filesystem or resolving any SVG-provided font file.
-        fontdb: std::sync::Arc::new(
-            cosmic::iced::advanced::graphics::text::font_system()
-                .read()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .db()
-                .clone(),
-        ),
+        // Reuse the application's already-discovered fonts via a versioned
+        // cache, without rescanning the filesystem, cloning the full font
+        // database on every SVG render, or resolving any SVG-provided font.
+        fontdb: svg_fontdb(),
         ..Default::default()
     };
     let tree = resvg::usvg::Tree::from_str(text, &options).map_err(|error| error.to_string())?;
@@ -2355,5 +2392,47 @@ mod tests {
             load_file(root.path(), Path::new("../outside"), PdfTone::Original),
             Err(FileIoError::InvalidRepositoryPath)
         );
+    }
+
+    #[test]
+    fn svg_preview_reuses_cached_fontdb_until_font_version_changes() {
+        let first = svg_fontdb();
+        let second = svg_fontdb();
+        assert!(std::sync::Arc::ptr_eq(&first, &second));
+
+        // Verify decode_svg works cleanly on repeated renders using the cache.
+        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8" fill="red"/></svg>"#;
+        let rendered_a = decode_svg(svg).expect("first svg render");
+        let rendered_b = decode_svg(svg).expect("second svg render");
+        assert_eq!(rendered_a, rendered_b);
+
+        // Verify the cache invalidates when the font version advances and
+        // never regresses to an older version.
+        let cache = std::sync::Mutex::new(None);
+        let mut loads = 0usize;
+        let a = cached_svg_fontdb(&cache, 1u32, || {
+            loads += 1;
+            resvg::usvg::fontdb::Database::new()
+        });
+        let b = cached_svg_fontdb(&cache, 1u32, || {
+            loads += 1;
+            resvg::usvg::fontdb::Database::new()
+        });
+        assert!(std::sync::Arc::ptr_eq(&a, &b));
+        assert_eq!(loads, 1);
+
+        let c = cached_svg_fontdb(&cache, 2u32, || {
+            loads += 1;
+            resvg::usvg::fontdb::Database::new()
+        });
+        assert!(!std::sync::Arc::ptr_eq(&a, &c));
+        assert_eq!(loads, 2);
+
+        let d = cached_svg_fontdb(&cache, 1u32, || {
+            loads += 1;
+            resvg::usvg::fontdb::Database::new()
+        });
+        assert!(std::sync::Arc::ptr_eq(&c, &d));
+        assert_eq!(loads, 2);
     }
 }
