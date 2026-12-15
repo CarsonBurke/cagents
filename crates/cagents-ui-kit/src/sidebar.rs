@@ -8942,8 +8942,8 @@ impl RowGrid {
         }
         button::custom(content)
             .class(match self.kind {
-                RowKind::Project => row_button_style::<false, false>(selected),
-                RowKind::Child => row_button_style::<true, false>(selected),
+                RowKind::Project => row_button_style::<false, false, false>(selected),
+                RowKind::Child => row_button_style::<true, false, false>(selected),
             })
             .selected(selected)
             .padding([0.0, self.gutter()])
@@ -16372,13 +16372,13 @@ fn gated(action: SidebarAction, modal_open: bool) -> Option<SidebarAction> {
 
 /// Neutral text, transparent rows, and restrained pointer/keyboard feedback.
 pub fn sidebar_button_style(selected: bool) -> theme::Button {
-    row_button_style::<true, false>(selected)
+    row_button_style::<true, false, false>(selected)
 }
 
 /// A navigation row outside the sidebar, such as the workspace switcher's,
 /// selected as the sidebar's rows are. It takes no hover fill of its own.
 pub fn navigation_row_style(selected: bool) -> theme::Button {
-    row_button_style::<false, false>(selected)
+    row_button_style::<false, false, false>(selected)
 }
 
 /// A row of a menu or of a picker's list: the row the keyboard is on is
@@ -16395,7 +16395,23 @@ pub fn navigation_row_style(selected: bool) -> theme::Button {
 /// [`crate::ui_controls::pointer_moves_focus`] so the pointer moves the
 /// keyboard's row and only one row is ever filled.
 pub fn menu_row_style() -> theme::Button {
-    row_button_style::<true, true>(false)
+    row_button_style::<true, true, true>(false)
+}
+
+/// A row of a list whose highlight a field's keys move while the keyboard
+/// stays in the field, as the command palette's results: the highlighted
+/// row is the one Enter takes, and no focus ring marks it, so it is filled
+/// at a selected control's strength, as a menu's keyboard row is, which
+/// stands off the pointer's hover fill in every theme. The sidebar's
+/// selection, a shade lighter, sits beside a focus ring and the pointer's
+/// hover would come close to it in a light theme. A row that has the
+/// keyboard itself is ringed as a sidebar row is.
+pub fn highlighted_row_style(highlighted: bool) -> theme::Button {
+    if highlighted {
+        row_button_style::<true, false, true>(true)
+    } else {
+        row_button_style::<true, false, true>(false)
+    }
 }
 
 /// How strongly a selected navigation row is tinted with the text color.
@@ -16407,8 +16423,11 @@ pub(crate) const PRESSED_ROW_ALPHA: f32 = 0.10;
 
 /// Inset navigation fills use the theme radius; project labels remain plain
 /// on hover. `MENU` fills the row the keyboard is on rather than ringing it:
-/// see [`menu_row_style`].
-fn row_button_style<const HOVER: bool, const MENU: bool>(selected: bool) -> theme::Button {
+/// see [`menu_row_style`]. `STRONG` fills a selection at a selected
+/// control's strength: see [`highlighted_row_style`].
+fn row_button_style<const HOVER: bool, const MENU: bool, const STRONG: bool>(
+    selected: bool,
+) -> theme::Button {
     fn appearance(
         theme: &cosmic::Theme,
         focused: bool,
@@ -16416,6 +16435,7 @@ fn row_button_style<const HOVER: bool, const MENU: bool>(selected: bool) -> them
         alpha: f32,
         disabled: bool,
         menu: bool,
+        strong: bool,
     ) -> button::Style {
         let mut style = button::Style::new();
         let foreground: cosmic::iced::Color = theme.current_container().on.into();
@@ -16437,7 +16457,7 @@ fn row_button_style<const HOVER: bool, const MENU: bool>(selected: bool) -> them
             surface.a = if disabled {
                 0.04
             } else {
-                (match (selected, menu) {
+                (match (selected, strong) {
                     (false, _) => 0.0,
                     (true, false) => SELECTED_ROW_ALPHA,
                     // Alone the fill must show where the keyboard is, so it
@@ -16457,12 +16477,13 @@ fn row_button_style<const HOVER: bool, const MENU: bool>(selected: bool) -> them
     }
     // Noncapturing closures keep the boxed callbacks allocation-free for the
     // hundreds of file rows rebuilt on terminal wakes.
-    fn class<const SELECTED: bool, const HOVER: bool, const MENU: bool>() -> theme::Button {
+    fn class<const SELECTED: bool, const HOVER: bool, const MENU: bool, const STRONG: bool>()
+    -> theme::Button {
         theme::Button::Custom {
             active: Box::new(|focused, theme| {
-                appearance(theme, focused, SELECTED, 0.0, false, MENU)
+                appearance(theme, focused, SELECTED, 0.0, false, MENU, STRONG)
             }),
-            disabled: Box::new(|theme| appearance(theme, false, SELECTED, 0.0, true, MENU)),
+            disabled: Box::new(|theme| appearance(theme, false, SELECTED, 0.0, true, MENU, STRONG)),
             // In a menu the pointer over the keyboard's row adds nothing:
             // the two are one row, and stacking the fills would make a row
             // the pointer moved the keyboard to stronger than one it stepped
@@ -16479,6 +16500,7 @@ fn row_button_style<const HOVER: bool, const MENU: bool>(selected: bool) -> them
                     },
                     false,
                     MENU,
+                    STRONG,
                 )
             }),
             pressed: Box::new(|focused, theme| {
@@ -16489,14 +16511,15 @@ fn row_button_style<const HOVER: bool, const MENU: bool>(selected: bool) -> them
                     if HOVER { PRESSED_ROW_ALPHA } else { 0.0 },
                     false,
                     MENU,
+                    STRONG,
                 )
             }),
         }
     }
     if selected {
-        class::<true, HOVER, MENU>()
+        class::<true, HOVER, MENU, STRONG>()
     } else {
-        class::<false, HOVER, MENU>()
+        class::<false, HOVER, MENU, STRONG>()
     }
 }
 

@@ -200,6 +200,57 @@ impl UniformRows {
         }
     }
 
+    /// `scrollable`, the list of `count` of these rows whose rows were built
+    /// for `scroll` in a view `view` tall, telling `on_scroll` where it is
+    /// scrolled, and how tall its view is, only when it needs other rows
+    /// built: its view changed height, or it scrolled within half a view of
+    /// the edge of the rows built.
+    ///
+    /// A scrollable's own `on_scroll` reports every offset it passes
+    /// through, each a message, an update and a view of the whole window,
+    /// while [`Self::built`] builds a view's worth of rows either side of
+    /// the view: half a view of travel each way needs nothing new.
+    pub fn report_scroll<'a, Message: 'a>(
+        self,
+        scrollable: impl Into<Element<'a, Message>>,
+        scroll: f32,
+        view: f32,
+        count: usize,
+        on_scroll: impl Fn(f32, f32) -> Message + 'a,
+    ) -> Element<'a, Message> {
+        Element::new(ScrollReport {
+            content: scrollable.into(),
+            rows: self,
+            scroll,
+            view,
+            count,
+            on_scroll: Box::new(on_scroll),
+        })
+    }
+
+    /// Whether a list of `count` scrolled to `scroll` in a view `view` tall
+    /// is to be built again, as last built for `known` in a view
+    /// `known_view` tall: its view changed height, or it came within half a
+    /// view of the edge of the rows built, so a fast turn of the wheel could
+    /// show the room past them before the view caught up.
+    fn rebuilds(
+        self,
+        (scroll, view): (f32, f32),
+        (known, known_view): (f32, f32),
+        count: usize,
+    ) -> bool {
+        if (view - known_view).abs() > 0.5 {
+            return true;
+        }
+        let built = self.built(known, view, count);
+        let scroll = scroll.min((self.content(count) - view).max(0.0));
+        let top = scroll - self.padding - view / 2.0;
+        let bottom = scroll - self.padding + 1.5 * view;
+        let first = (top / self.pitch()).floor().max(0.0) as usize;
+        let end = ((bottom / self.pitch()).ceil().max(0.0) as usize).min(count);
+        first < built.start || end > built.end
+    }
+
     /// The scroll offset that reveals row `index` from `current`, in a view
     /// `view` tall over `count` rows: see [`selection_offset`].
     pub fn reveal(self, index: usize, view: f32, count: usize, current: f32) -> f32 {
@@ -532,5 +583,288 @@ mod tests {
         assert_eq!(selection_offset(0.0, 40.0, 160.0, 1000.0, 200.0), 0.0);
         assert_eq!(selection_offset(960.0, 40.0, 160.0, 1000.0, 0.0), 840.0);
         assert_eq!(selection_offset(84.0, 40.0, 160.0, 100.0, 200.0), 0.0);
+    }
+
+    /// A list scrolled through tells its view where it is only as it needs
+    /// other rows built, half a view of travel at a time, not at every
+    /// offset the wheel passes through; and its view changing height says
+    /// so at once.
+    #[test]
+    fn a_scrolled_list_reports_only_when_it_needs_other_rows() {
+        let view = 8.0 * ROWS.pitch();
+        let count = 1_000;
+        assert!(!ROWS.rebuilds((0.0, view), (0.0, view), count));
+        assert!(!ROWS.rebuilds((view / 2.0 - 1.0, view), (0.0, view), count));
+        assert!(ROWS.rebuilds((view / 2.0 + ROWS.pitch(), view), (0.0, view), count));
+        assert!(ROWS.rebuilds((0.0, view - 40.0), (0.0, view), count));
+        // Back up toward the top from deep in the list, likewise.
+        let deep = 400.0 * ROWS.pitch();
+        assert!(!ROWS.rebuilds((deep - view / 2.0 + 1.0, view), (deep, view), count));
+        assert!(ROWS.rebuilds((deep - view, view), (deep, view), count));
+        // At the end, past which it can't scroll, nothing more is needed.
+        let end = ROWS.content(count) - view;
+        assert!(!ROWS.rebuilds((end + 500.0, view), (end, view), count));
+
+        // Driven by the wheel, pixel by pixel, as a touchpad scrolls.
+        use cosmic::iced::{
+            Event, Point, Rectangle, Size,
+            advanced::{Layout, Shell, clipboard, layout, widget::Tree},
+            mouse,
+        };
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let bounds = Rectangle::new(Point::ORIGIN, Size::new(300.0, view));
+        let (mut scroll, mut known_view) = (0.0, 0.0);
+        let mut reports = 0;
+        let list = |scroll: f32, known_view: f32| -> Element<'static, (f32, f32)> {
+            ROWS.report_scroll(
+                widget::scrollable(ROWS.column(scroll, view, count, |index| {
+                    widget::container(widget::text(format!("Row {index}")))
+                        .height(ROWS.height)
+                        .into()
+                }))
+                .width(iced::Length::Fill)
+                .height(view),
+                scroll,
+                known_view,
+                count,
+                |offset, view| (offset, view),
+            )
+        };
+        let mut element = list(scroll, known_view);
+        let mut tree = Tree::new(element.as_widget());
+        for _ in 0..(20.0 * view) as usize {
+            tree.diff(element.as_widget_mut());
+            let node = element.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(Size::ZERO, bounds.size()),
+            );
+            let mut published = Vec::new();
+            element.as_widget_mut().update(
+                &mut tree,
+                &Event::Mouse(mouse::Event::WheelScrolled {
+                    delta: mouse::ScrollDelta::Pixels { x: 0.0, y: -1.0 },
+                }),
+                Layout::new(&node),
+                mouse::Cursor::Available(bounds.center()),
+                &renderer,
+                &mut clipboard::Null,
+                &mut Shell::new(&mut published),
+                &bounds,
+            );
+            for (offset, height) in published {
+                reports += 1;
+                (scroll, known_view) = (offset, height);
+                element = list(scroll, known_view);
+            }
+        }
+        assert!(scroll > 19.0 * view, "it scrolled: {scroll}");
+        // One as it first moves, telling its view, then one each half view
+        // at most.
+        assert!(reports <= 1 + 40, "{reports} reports over 20 views");
+        assert!(reports >= 20, "{reports} reports kept the rows built");
+    }
+}
+
+/// See [`UniformRows::report_scroll`].
+struct ScrollReport<'a, Message> {
+    content: Element<'a, Message>,
+    rows: UniformRows,
+    scroll: f32,
+    view: f32,
+    count: usize,
+    on_scroll: Box<dyn Fn(f32, f32) -> Message + 'a>,
+}
+
+/// Where the first scrollable it meets is scrolled, and how tall its view.
+#[derive(Default)]
+struct FirstScrollable(Option<(f32, f32)>);
+
+impl Operation for FirstScrollable {
+    fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+        if self.0.is_none() {
+            visit(self);
+        }
+    }
+    fn scrollable(
+        &mut self,
+        _id: Option<&Id>,
+        bounds: iced::Rectangle,
+        _content: iced::Rectangle,
+        translation: iced::Vector,
+        _state: &mut dyn operation::Scrollable,
+    ) {
+        self.0.get_or_insert((translation.y, bounds.height));
+    }
+}
+
+/// Where the scrollable was last seen scrolled, and how tall its view: as
+/// a scrollable's own `on_scroll`, only a change tells anything, so a list
+/// just shown says nothing until it moves or its view changes.
+struct Seen(Option<(f32, f32)>);
+
+impl<Message> iced::advanced::Widget<Message, cosmic::Theme, cosmic::Renderer>
+    for ScrollReport<'_, Message>
+{
+    fn tag(&self) -> iced::advanced::widget::tree::Tag {
+        iced::advanced::widget::tree::Tag::of::<Seen>()
+    }
+    fn state(&self) -> iced::advanced::widget::tree::State {
+        iced::advanced::widget::tree::State::new(Seen(None))
+    }
+    fn children(&self) -> Vec<iced::advanced::widget::Tree> {
+        vec![iced::advanced::widget::Tree::new(&self.content)]
+    }
+    fn diff(&mut self, tree: &mut iced::advanced::widget::Tree) {
+        tree.diff_children(std::slice::from_mut(&mut self.content));
+    }
+    fn size(&self) -> iced::Size<iced::Length> {
+        self.content.as_widget().size()
+    }
+    fn size_hint(&self) -> iced::Size<iced::Length> {
+        self.content.as_widget().size_hint()
+    }
+    fn layout(
+        &mut self,
+        tree: &mut iced::advanced::widget::Tree,
+        renderer: &cosmic::Renderer,
+        limits: &iced::advanced::layout::Limits,
+    ) -> iced::advanced::layout::Node {
+        self.content
+            .as_widget_mut()
+            .layout(&mut tree.children[0], renderer, limits)
+    }
+    fn operate(
+        &mut self,
+        tree: &mut iced::advanced::widget::Tree,
+        layout: iced::advanced::Layout<'_>,
+        renderer: &cosmic::Renderer,
+        operation: &mut dyn Operation,
+    ) {
+        self.content
+            .as_widget_mut()
+            .operate(&mut tree.children[0], layout, renderer, operation);
+    }
+    fn update(
+        &mut self,
+        tree: &mut iced::advanced::widget::Tree,
+        event: &iced::Event,
+        layout: iced::advanced::Layout<'_>,
+        cursor: iced::mouse::Cursor,
+        renderer: &cosmic::Renderer,
+        clipboard: &mut dyn iced::advanced::Clipboard,
+        shell: &mut iced::advanced::Shell<'_, Message>,
+        viewport: &iced::Rectangle,
+    ) {
+        self.content.as_widget_mut().update(
+            &mut tree.children[0],
+            event,
+            layout,
+            cursor,
+            renderer,
+            clipboard,
+            shell,
+            viewport,
+        );
+        // The offset moves in the scrollable's own update, or by an
+        // operation such as revealing the selection, which the next event
+        // after it finds.
+        let mut found = FirstScrollable::default();
+        self.content
+            .as_widget_mut()
+            .operate(&mut tree.children[0], layout, renderer, &mut found);
+        let Some(now) = found.0 else {
+            return;
+        };
+        let seen = tree.state.downcast_mut::<Seen>();
+        if seen.0.replace(now).is_none_or(|seen| seen == now) {
+            return;
+        }
+        if self
+            .rows
+            .rebuilds(now, (self.scroll, self.view), self.count)
+        {
+            // Told once: until the view is built again, it is what the
+            // view knows.
+            (self.scroll, self.view) = now;
+            shell.publish((self.on_scroll)(now.0, now.1));
+        }
+    }
+    fn mouse_interaction(
+        &self,
+        tree: &iced::advanced::widget::Tree,
+        layout: iced::advanced::Layout<'_>,
+        cursor: iced::mouse::Cursor,
+        viewport: &iced::Rectangle,
+        renderer: &cosmic::Renderer,
+    ) -> iced::mouse::Interaction {
+        self.content.as_widget().mouse_interaction(
+            &tree.children[0],
+            layout,
+            cursor,
+            viewport,
+            renderer,
+        )
+    }
+    fn draw(
+        &self,
+        tree: &iced::advanced::widget::Tree,
+        renderer: &mut cosmic::Renderer,
+        theme: &cosmic::Theme,
+        style: &iced::advanced::renderer::Style,
+        layout: iced::advanced::Layout<'_>,
+        cursor: iced::mouse::Cursor,
+        viewport: &iced::Rectangle,
+    ) {
+        self.content.as_widget().draw(
+            &tree.children[0],
+            renderer,
+            theme,
+            style,
+            layout,
+            cursor,
+            viewport,
+        );
+    }
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut iced::advanced::widget::Tree,
+        layout: iced::advanced::Layout<'b>,
+        renderer: &cosmic::Renderer,
+        viewport: &iced::Rectangle,
+        translation: iced::Vector,
+    ) -> Option<iced::advanced::overlay::Element<'b, Message, cosmic::Theme, cosmic::Renderer>>
+    {
+        self.content.as_widget_mut().overlay(
+            &mut tree.children[0],
+            layout,
+            renderer,
+            viewport,
+            translation,
+        )
+    }
+    fn a11y_nodes(
+        &self,
+        layout: iced::advanced::Layout<'_>,
+        tree: &iced::advanced::widget::Tree,
+        cursor: iced::mouse::Cursor,
+    ) -> iced_accessibility::A11yTree {
+        self.content
+            .as_widget()
+            .a11y_nodes(layout, &tree.children[0], cursor)
+    }
+    fn drag_destinations(
+        &self,
+        tree: &iced::advanced::widget::Tree,
+        layout: iced::advanced::Layout<'_>,
+        renderer: &cosmic::Renderer,
+        destinations: &mut iced::advanced::clipboard::DndDestinationRectangles,
+    ) {
+        self.content.as_widget().drag_destinations(
+            &tree.children[0],
+            layout,
+            renderer,
+            destinations,
+        );
     }
 }
