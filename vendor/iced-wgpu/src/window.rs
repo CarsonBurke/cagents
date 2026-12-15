@@ -6,7 +6,7 @@ mod wayland;
 mod x11;
 
 pub use compositor::Compositor;
-pub use wgpu::Surface;
+pub use compositor::Surface;
 
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "redox")))]
 use rustix::fs::{major, minor};

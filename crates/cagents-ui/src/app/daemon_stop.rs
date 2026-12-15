@@ -273,7 +273,7 @@ pub fn run_daemon_stop_confirmation(
     )
     .subscription(Shell::subscription)
     .title(|_: &Shell, _| "Stop cagents daemon".to_string())
-    .style(Shell::style)
+    .style(crate::window_system::style)
     .theme(Shell::theme)
     .settings(iced::Settings {
         is_daemon: false,

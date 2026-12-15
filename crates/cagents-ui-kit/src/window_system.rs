@@ -1,6 +1,33 @@
-//! Explains how the window system ended a window that was already running.
+//! How cagents' windows meet the window system: how their surfaces are
+//! cleared, and how the window system ended a window that was already
+//! running.
 
+use cosmic::app::cosmic::Cosmic;
 use cosmic::iced;
+
+/// The style every cagents window is drawn with: libcosmic's, except that a
+/// macOS window clears to the theme's background.
+///
+/// libcosmic clears a window that isn't maximized to transparent, so its
+/// rounded corners can show what lies beneath. cagents' macOS windows are
+/// opaque and AppKit rounds them, so iced-wgpu presents them on an opaque
+/// layer (see `vendor/iced-wgpu/README.cagents.md`), which ignores alpha:
+/// wherever nothing is drawn over the clear, as outside libcosmic's rounded
+/// content container, a transparent clear would show as black.
+pub fn style<App: cosmic::Application>(
+    shell: &Cosmic<App>,
+    theme: &cosmic::Theme,
+) -> iced::theme::Style {
+    let style = shell.style(theme);
+    if cfg!(target_os = "macos") {
+        iced::theme::Style {
+            background_color: theme.cosmic().bg_color().into(),
+            ..style
+        }
+    } else {
+        style
+    }
+}
 use iced_winit::winit::error::EventLoopError;
 
 /// Why the event loop stopped a window that had opened, as a clause a person

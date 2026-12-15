@@ -62,6 +62,12 @@ x11rb = { version = "0.13.1", features = [
     "randr",
 ] }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+# Reads whether a window is opaque so its Metal layer can be; see Surface in
+# src/window/compositor.rs.
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSResponder", "NSView", "NSWindow"] }
+
 [build-dependencies]
 build_helpers = { git = "https://github.com/pop-os/libcosmic.git", rev = "caec74c2559924443f12fc6faf97a5bcefe6271d" }
 

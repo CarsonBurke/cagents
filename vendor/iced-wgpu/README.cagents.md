@@ -123,3 +123,22 @@ To see it in the app, start a native-evidence session with `WGPU_BACKEND=gl`.
 The scissor before the pass ends can go once wgpu resolves the whole
 attachment on OpenGL; the scissored blend and the growing targets are worth
 keeping until the pinned renderer does the same.
+
+## An opaque window presents an opaque surface (#7928)
+
+The pinned compositor chose one alpha mode for every surface and preferred
+`PostMultiplied`, so on Metal every window's `CAMetalLayer` was non-opaque
+and WindowServer blended the whole window with what lay behind it on every
+frame, even though cagents' macOS windows are opaque. A surface now records
+its own alpha mode (`window::Surface`): `Opaque` when the platform reports
+that the window is opaque and the adapter supports it, the compositor's
+choice otherwise. Only macOS reports it, from the `NSWindow`'s `isOpaque`,
+which winit clears only for a window created transparent; Wayland and X11
+surfaces keep blending, which their rounded corners and shadows need. The
+mode is chosen when the surface is created: nothing in cagents calls winit's
+`set_transparent`, and a window made transparent later would need its surface
+recreated. An opaque layer ignores alpha, so cagents clears its macOS windows
+to the theme's background rather than libcosmic's transparent one
+(`cagents_ui_kit::window_system::style`); a transparent clear would show black
+wherever nothing is drawn over it. Remove this when the pinned compositor
+chooses alpha per window.

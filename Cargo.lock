@@ -5274,6 +5274,8 @@ dependencies = [
  "iced_graphics",
  "log",
  "lyon",
+ "objc2 0.6.4",
+ "objc2-app-kit 0.3.2",
  "raw-window-handle",
  "resvg",
  "rustc-hash 2.1.3",
