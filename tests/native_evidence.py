@@ -763,6 +763,20 @@ class Evidence(unittest.TestCase):
                       (self.logs / 'ui-env').read_text())
         self.run_tool('stop')
 
+    def test_a_fixture_made_before_keeps_its_project_and_links_home_project_to_it(self):
+        self.built("after")
+        self.run_tool("start", "after")
+        self.run_tool("stop")
+        fixture = self.task / "fixture"
+        (fixture / "project").unlink()
+        shutil.move(fixture / "home" / "project", fixture / "project")
+        # As a seed saved before restores it.
+        self.run_tool("start", "after", "--keep-state")
+        self.assertFalse((fixture / "project").is_symlink())
+        self.assertEqual(os.readlink(fixture / "home" / "project"), "../project")
+        self.assertTrue((fixture / "home" / "project" / ".git").is_dir())
+        self.run_tool("stop")
+
     def test_narrow_viewport_keeps_its_explicit_height(self):
         self.built("after")
         self.run_tool("start", "after", "--width", "900", "--height", "800")

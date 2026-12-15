@@ -36,8 +36,11 @@ def seed(root, turns=50):
     require_fixture_home("CLAUDE_CONFIG_DIR", home)
     # A rerun cannot overwrite a transcript a running provider may have loaded.
     home.mkdir(parents=True)
-    project = root / "project"
-    project.mkdir(exist_ok=True)
+    # The project native-evidence makes, home/project, which the app shows as
+    # ~/project; an older fixture's own project, by its resolved path, as the
+    # app stores it.
+    project = (root / "project").resolve() if (root / "project").exists() else root / "home" / "project"
+    project.mkdir(parents=True, exist_ok=True)
     thread = "33333333-4444-4aaa-8bbb-cccccccccccc"
     encoded_project = "".join(
         character if character.isascii() and character.isalnum() else "-"

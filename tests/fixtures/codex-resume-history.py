@@ -37,8 +37,11 @@ def seed(root, turns=3):
     # A new provider home cannot contain a real thread or credentials, and a
     # rerun cannot rewrite a rollout a running provider might have loaded.
     home.mkdir(parents=True)
-    project = root / "project"
-    project.mkdir(exist_ok=True)
+    # The project native-evidence makes, home/project, which the app shows as
+    # ~/project; an older fixture's own project, by its resolved path, as the
+    # app stores it.
+    project = (root / "project").resolve() if (root / "project").exists() else root / "home" / "project"
+    project.mkdir(parents=True, exist_ok=True)
     thread = str(uuid.uuid4())
     started = datetime.now(timezone.utc).replace(microsecond=0) - timedelta(minutes=2 * turns)
     directory = home / "sessions" / started.strftime("%Y/%m/%d")

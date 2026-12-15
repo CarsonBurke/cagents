@@ -77,6 +77,8 @@ class PrScreenshots(unittest.TestCase):
             "STUB_LOG": str(self.logs),
             "GIT_CONFIG_GLOBAL": "/dev/null",
             "GIT_CONFIG_NOSYSTEM": "1",
+            # No evidence host but where a test names one.
+            "CAGENTS_SCREENSHOT_EVIDENCE_HOST": "none",
             # No real account registry; a test that needs accounts names its own.
             "CAGENTS_SCREENSHOT_CAGENTS": "/bin/false",
             "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.invalid",
@@ -214,17 +216,26 @@ class PrScreenshots(unittest.TestCase):
 
     def test_the_login_names_and_homes_here_and_on_the_evidence_host_are_refused(self):
         here = {"LOGNAME": "localperson"}
-        host = {**here, "CAGENTS_EVIDENCE_REMOTE": "buildhost", "HOST_LOGIN": "hostperson",
+        host = {**here, "CAGENTS_SCREENSHOT_EVIDENCE_HOST": "buildhost", "HOST_LOGIN": "hostperson",
                 "HOST_HOME": "/srv/users/h-person"}
         local = self.image("after-local.webp", "Files changed  /home/LocalPerson/.local/state/cev/x/fixture/src/a.rs")
         result = self.run_tool("scan", local, extra=here)
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn(f"{local} shows a private identity (l…n, from this machine's login name)", result.stderr)
         self.assertNotIn("localperson", result.stderr.casefold())
+        # OCR's rn for m is still the login.
+        misread = self.image("after-misread.webp", "/home/localpersorn/project")
+        self.assertEqual(self.run_tool("scan", misread, extra={"LOGNAME": "localpersom"}).returncode, 1)
         home = self.image("after-home.webp", f"Open {self.root}/home/notes.md")
         result = self.run_tool("scan", home, extra=here)
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn("from this machine's home directory", result.stderr)
+        # A login is a whole word: a short one inside others, or spread over
+        # two, is not it.
+        words = self.image("after-words.webp", "Open channel  Device stats  Same branch  dev  Annual  an n")
+        result = self.run_tool("scan", words, extra={"LOGNAME": "ann"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.run_tool("scan", words, extra={"LOGNAME": "dev"}).returncode, 1)
         # The fixture's own home is ~, so a path in it shows no one.
         clean = self.image("after-clean.webp", "Files changed  ~/project/src/a.rs")
         self.assertEqual(self.run_tool("scan", clean, extra=host).returncode, 0)
@@ -239,11 +250,19 @@ class PrScreenshots(unittest.TestCase):
         self.assertIn("buildhost sh -c", (self.logs / "ssh").read_text())
         self.assertNotIn("localperson", (self.logs / "ssh").read_text())
         self.assertEqual(self.run_tool("scan", "--allow", "hostperson", login, extra=host).returncode, 0)
-        # A host that cannot answer is said so, and the rest is still checked.
-        result = self.run_tool("scan", login, extra={**here, "CAGENTS_EVIDENCE_REMOTE": "elsewhere"})
+        # Without the host's answer nothing is checked, let alone published;
+        # at shot time, it says so and checks the rest.
+        elsewhere = {**here, "CAGENTS_SCREENSHOT_EVIDENCE_HOST": "elsewhere"}
+        result = self.run_tool("scan", clean, extra=elsewhere)
+        self.assertEqual(result.returncode, 3, result.stderr)
+        self.assertIn("elsewhere, the evidence host, did not say its login name", result.stderr)
+        self.assertEqual(self.run_tool("publish", clean, extra=elsewhere).returncode, 3)
+        self.assertEqual(self.remote_branches(), "")
+        result = self.run_tool("scan", "--warn", local, extra=elsewhere)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("elsewhere did not say its login name", result.stderr)
-        self.assertEqual(self.run_tool("scan", "--evidence-host", "none", local, extra=here).returncode, 1)
+        self.assertIn("did not say its login name", result.stderr)
+        self.assertIn("from this machine's login name", result.stderr)
+        self.assertEqual(self.run_tool("scan", "--evidence-host", "none", local, extra=elsewhere).returncode, 1)
 
     def test_warn_reports_without_failing(self):
         shown = self.image("after-account.webp", "someone@example.com")

@@ -3599,10 +3599,13 @@ scripts/native-evidence stop
 - **The fixture project.** The default project is `{fixture}/home/project`.
   It lies in the fixture's home, which the app writes as `~`, so the app shows
   its paths as `~/project/...` rather than the host's home directory and login
-  name. `{fixture}/project` links to it for older steps; name the project by
-  `{fixture}/home/project`, since a path that goes through the link shows
-  where the link is. Anything else under `{fixture}` but outside `home` shows
-  the host's home, so keep files a view will show in the project.
+  name. `{fixture}/project` links to it for older steps, and the app resolves
+  the link when it opens the project; name it `{fixture}/home/project` all the
+  same, since a path the app takes as given, such as a terminal's folder,
+  shows the way it was named. A task made before keeps its project at
+  `{fixture}/project`, which still shows the host's home, until it is
+  recreated. Anything else under `{fixture}` but outside `home` shows the
+  host's home too, so keep files a view will show in the project.
 - **Cleaning up.** `clean` stops the task's session, if any, and removes its
   checkouts, the refs that pinned their commits, and its task directory from
   the host. The shots here stay. If the session won't stop, `clean` removes
@@ -3635,7 +3638,15 @@ image's text by OCR and refuses:
   account list`, and the repository's Git email;
 - each line of `~/.config/cagents/private-identities` (under
   `XDG_CONFIG_HOME`), a private list of names, logins and addresses that must
-  never appear in a public image. `--identity TEXT` adds one for a single run.
+  never appear in a public image. `--identity TEXT` adds one for a single run;
+- the login name, as a whole word, and the home directory of this machine and
+  of the evidence host, as a path such as
+  `/home/LOGIN/.local/state/cev/TASK/fixture/...` shows them. The evidence
+  host is `--evidence-host`, `CAGENTS_SCREENSHOT_EVIDENCE_HOST`,
+  `CAGENTS_EVIDENCE_REMOTE` or else fw16, asked over SSH for its own; only the
+  question goes there. When it can't answer, nothing is published, so name
+  another host, or `none` when the images came from this machine. OCR's `rn`
+  for `m` still counts as the login.
 
 For each of those addresses on a deliverable domain, the part before the `@`
 counts on its own when it has five or more characters, so an address OCR

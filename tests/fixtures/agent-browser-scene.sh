@@ -189,7 +189,7 @@ start_agent() {
     # with the authority the daemon gave its session.
     in_fixture 'printf "%s\n" "$1" >"$CLAUDE_CONFIG_DIR/fixture-run-once"' "$command"
     evidence cli --json agent spawn --provider claude --surface terminal \
-        --permission-mode bypassPermissions --repository "$(in_fixture 'printf "%s\n" "$CAGENTS_EVIDENCE_FIXTURE/project"' | tail -n 1)" \
+        --permission-mode bypassPermissions --repository "$(in_fixture 'printf "%s\n" "$CAGENTS_EVIDENCE_FIXTURE/home/project"' | tail -n 1)" \
         --channel "$channel" --name "$name" "Open $path" >/dev/null
     opened() { [ "$(panes_of "$name" "$url")" -ge "$count" ]; }
     await opened || {
@@ -230,7 +230,7 @@ drive_agent() {
         printf "bash %q\n" "$out.sh" >"$CLAUDE_CONFIG_DIR/fixture-run-once"' \
         "$name" "$cagents" "$url" "$3" "${DIALOG_HOLD:-0}" "${WATCH_SECONDS:-}" "${WATCH_SECRET:-}" "${PLANT:-}" "${SECOND_ORIGIN:-}" "${HANDBACK:-}" "${FILES:-}" $foreign
     evidence cli --json agent spawn --provider claude --surface terminal \
-        --permission-mode bypassPermissions --repository "$(in_fixture 'printf "%s\n" "$CAGENTS_EVIDENCE_FIXTURE/project"' | tail -n 1)" \
+        --permission-mode bypassPermissions --repository "$(in_fixture 'printf "%s\n" "$CAGENTS_EVIDENCE_FIXTURE/home/project"' | tail -n 1)" \
         --channel "$channel" --name "$name" "Drive $2" >/dev/null
     if [ "${DIALOG_HOLD:-0}" != 0 ]; then
         dialog_open() { in_fixture '[ -e "$pages/drive-$1.dialog" ]' "$name" >/dev/null 2>&1; }
@@ -400,7 +400,7 @@ person_types_across_reload() {
 open_channel() {
     local project channel shown=false
     serve
-    project=$(in_fixture 'printf "%s\n" "$CAGENTS_EVIDENCE_FIXTURE/project"' | tail -n 1)
+    project=$(in_fixture 'printf "%s\n" "$CAGENTS_EVIDENCE_FIXTURE/home/project"' | tail -n 1)
     evidence cli project open "$project" >/dev/null
     channel=$(evidence cli --json channel spawn --repository "$project" --title 'Agent pages' |
         jq -er '.data.channel.id')

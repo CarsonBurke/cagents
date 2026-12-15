@@ -283,7 +283,9 @@ def main():
         fail(f"{fixture} is not a native-evidence fixture whose HOME is this one; start a session first")
     if device is None:
         home = fixture / "home"
-        project = fixture / "project"
+        # As the app stores it: through the link to home/project, which it
+        # shows as ~/project.
+        project = (fixture / "project").resolve()
     else:
         # The device's own home, as fixture-ssh.sh gives its daemon.
         home = fixture / "devices" / device / "home"
