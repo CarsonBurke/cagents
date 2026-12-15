@@ -1173,8 +1173,9 @@ class LandTests(unittest.TestCase):
 
     def test_files_a_build_script_reads_touch_lanes_without_the_root_package(self):
         self.cargo_feature("build/checkout_metadata.rs")
-        # ceditor's build script includes it too, and the editor lane selects ceditor.
-        self.assertEqual(self.touched(), self.root_lanes() | {"dictate", "editor"})
+        # ceditor's and the CEF host's build scripts include it too, and the
+        # editor and CEF lanes select them.
+        self.assertEqual(self.touched(), self.root_lanes() | {"cef", "dictate", "editor"})
         self.git(self.repo, "reset", "-q", "--hard", "origin/main")
         (self.repo / "scripts/cef-dist").write_text("changed\n")
         self.commit("chore: change how CEF is prepared")

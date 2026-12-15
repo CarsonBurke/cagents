@@ -5,6 +5,16 @@
 //! RUNPATH entry after `$ORIGIN`, where a package installs libcef beside the
 //! executable, and as `CAGENTS_CEF_DIR`, where the host finds CEF's resources
 //! when they are not beside it.
+//!
+//! It also stamps the checkout's build metadata, as the other executables of
+//! the matched set do, so `cagents-browser --version` states the same version
+//! as they do. Only the host executable is stamped: the UI lanes use this
+//! package without `engine`, and a stamp there would rebuild them on every
+//! commit.
+
+// Ties this build to the checkout it was built in; see
+// scripts/qualify-checkout-cache.py.
+const _: Option<&str> = option_env!("CAGENTS_CHECKOUT_ROOT");
 
 fn main() {
     println!("cargo::rerun-if-changed=build.rs");
@@ -15,4 +25,17 @@ fn main() {
         .expect("cef-dll-sys reports the CEF distribution's directory");
     println!("cargo::rustc-link-arg-bins=-Wl,-rpath,$ORIGIN:{directory}");
     println!("cargo::rustc-env=CAGENTS_CEF_DIR={directory}");
+
+    // See `crates/cagents-cli/build.rs` for metadata precedence.
+    println!("cargo::rerun-if-env-changed=CAGENTS_CHECKOUT_ROOT");
+    println!("cargo::rerun-if-env-changed=CAGENTS_BUILD_METADATA_SUPPLIED");
+    if std::env::var_os("CAGENTS_BUILD_METADATA_SUPPLIED").is_some_and(|value| value == "1") {
+        return;
+    }
+    let manifest = PathBuf::from(
+        std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR"),
+    );
+    stamp_checkout_metadata(&manifest.join("../.."));
 }
+
+include!("../../build/checkout_metadata.rs");

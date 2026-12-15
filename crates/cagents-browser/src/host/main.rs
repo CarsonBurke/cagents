@@ -31,6 +31,30 @@ use cagents_browser::{
 use cef::{args::Args, *};
 
 fn main() -> ExitCode {
+    // Chromium starts its subprocesses with `--type`, so a lone `--version`
+    // or `--help` is a person's, or a release check's. Answering it shows
+    // that the loader found libcef, which this executable links.
+    let mut arguments = std::env::args_os().skip(1);
+    if let (Some(argument), None) = (arguments.next(), arguments.next()) {
+        match argument.to_str() {
+            Some("--version") => {
+                println!("cagents-browser {}", version());
+                return ExitCode::SUCCESS;
+            }
+            Some("--help") => {
+                println!(
+                    "cagents-browser {} ({})\n\n\
+                     The browser host cagents starts for its CEF browser panes and page\n\
+                     previews. It is started by cagents, not by hand.\n\n\
+                     Options:\n  --version  Print the version\n  --help     Print this help",
+                    version(),
+                    host::engine_version()
+                );
+                return ExitCode::SUCCESS;
+            }
+            _ => {}
+        }
+    }
     let _ = api_hash(sys::CEF_API_VERSION_LAST, 0);
     let args = Args::new();
     let mut app = client::app();
@@ -195,6 +219,22 @@ fn create_private_directory(directory: &Path) -> std::io::Result<()> {
         .create(directory)?;
     std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700))
 }
+
+/// The version of the release this host ships in, with the build metadata
+/// the other executables state, so the release checks can hold the matched
+/// set to one build.
+fn version() -> &'static str {
+    static VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    VERSION.get_or_init(|| {
+        resolve(
+            env!("CARGO_PKG_VERSION"),
+            option_env!("CAGENTS_BUILD_METADATA"),
+            option_env!("CAGENTS_CHECKOUT_METADATA"),
+        )
+    })
+}
+
+include!("../../../../build/stated_version.rs");
 
 /// Where CEF's resources and locales are: beside the executable in a package,
 /// or the distribution directory the build linked.
