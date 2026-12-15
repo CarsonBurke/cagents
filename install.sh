@@ -1567,17 +1567,18 @@ write_archive_inventory "$ARCHIVE_PATH" "$ARCHIVE_LIST" "$ARCHIVE_VERBOSE"
 validate_version_members "$TOP_LEVEL" 0 < "$ARCHIVE_LIST" \
     || fail 'archive has an unexpected or incomplete entry structure'
 
-# The release unpacks beside the installed ones, so refuse now, before
-# anything changes, a prefix too full to take it rather than fail halfway.
-# Each entry is counted in whole 4 KiB blocks. A version already unpacked
-# there needs no room, and only GNU tar's listing has a known layout;
-# elsewhere the extraction's own error stands.
+# Every run unpacks the release into the prefix's staging directory, even
+# for a version already there, which it compares with that copy. So refuse
+# now, before anything changes, a prefix too full to take it rather than
+# fail halfway. The updater's preparing run keeps its copy for the run that
+# installs it, which unpacks it once more: it needs room for both. Each
+# entry is counted in whole 4 KiB blocks. Only GNU tar's listing has a known
+# layout; elsewhere the extraction's own error stands.
 check_prefix_space() {
     [ "$quoted_names" = 1 ] || return 0
-    [ ! -e "$PREFIX/versions/$VERSION" ] && [ ! -L "$PREFIX/versions/$VERSION" ] || return 0
-    needed_kib=$(LC_ALL=C awk '
+    needed_kib=$(LC_ALL=C awk -v copies="$(( ${PREPARE_CANDIDATE:+1} + 1 ))" '
         { kib += (int(($3 + 4095) / 4096) + 1) * 4 }
-        END { printf "%d\n", kib }
+        END { printf "%d\n", kib * copies }
     ' "$ARCHIVE_VERBOSE") || return 0
     space_directory=$PREFIX
     while [ ! -d "$space_directory" ]; do

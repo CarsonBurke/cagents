@@ -970,6 +970,12 @@ os.execv({real_tar!r}, [{real_tar!r}, *args])
             rf"cagents {VERSION} needs 1 MiB free in {re.escape(str(self.directory))}, which has 0 MiB")
         self.environment["FIXTURE_AVAILABLE_KIB"] = "100000"
         self.assert_installed(self.install(), 'candidate')
+        # Installing a version already there unpacks it again to compare.
+        self.environment.update(FIXTURE_SPACE_DIRECTORY=str(self.prefix), FIXTURE_AVAILABLE_KIB="8")
+        result = self.install()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(f"needs 1 MiB free in {self.prefix}, which has 0 MiB", result.stderr)
+        self.assertEqual(list(self.prefix.glob(".staging.*")), [])
 
     def test_archive_requires_the_ui_lease_marker_independently_of_autostart(self):
         self.assert_missing_member_rejected('bin/.cagents-ui-lease-v1')
