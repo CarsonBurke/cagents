@@ -160,6 +160,21 @@ test("the README's screenshots are in the repository", () => {
   for (const path of paths) assert.ok(existsSync(new URL(path, repository)), `${path} is missing`);
 });
 
+test("the README opens with the homepage hero's headline, lede and capture", () => {
+  const readme = readFileSync(new URL("README.md", repository), "utf8");
+  const words = (text) => text.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+  const headline = words(source.match(/<h1 id="hero-title">([\s\S]*?)<\/h1>/)[1]);
+  const lede = words(source.match(/<p class="lede">([\s\S]*?)<\/p>/)[1]);
+  const tagline = readme.match(/<h1 align="center">[\s\S]*?<\/h1>\s*<p align="center">([\s\S]*?)<\/p>/);
+  assert.ok(tagline, "the README has a tagline under its title");
+  assert.equal(words(tagline[1]), headline);
+  const intro = readme.split("</picture>")[1].trim().split(/\n\s*\n/)[0];
+  assert.equal(words(intro), lede);
+  const alt = readme.match(/<img src="website\/src\/screens\/workspace-[a-z]+\.webp"[^>]*alt="([^"]*)"/);
+  assert.ok(alt, "the README shows the workspace capture");
+  assert.equal(alt[1], screens.workspace.alt);
+});
+
 // Made-up captures with the given themes, without reading any files.
 const fakeScreens = (themesByName) =>
   Object.fromEntries(
