@@ -42,6 +42,8 @@ const OPENING_RECORD_BYTES: u64 = 256 * 1024;
 /// Tool output kept per call. A transcript clips it far shorter unless asked
 /// for whole output, and this bounds what a long session holds in memory.
 const TOOL_OUTPUT: usize = 64 * 1024;
+/// The patches kept for one edit's files, as much as a live item may hold.
+const EDIT_PATCHES: usize = 512 * 1024;
 /// Openings of the user-role messages Codex itself injects: project
 /// instructions, environment, skill bodies and app-page context.
 const HARNESS_CONTEXT: &[&str] = &[
@@ -859,7 +861,11 @@ fn parse_from(reader: impl Read, first_line: usize) -> Vec<Item> {
             RecordKind::PatchApplied => {
                 let call = payload["call_id"].as_str().filter(|id| !id.is_empty());
                 turn.record(&serde_json::json!({"type": "FileChange", "id": call}));
-                if turn.edited(call) {
+                if turn.edited(call)
+                    && payload["changes"]
+                        .as_object()
+                        .is_some_and(|changes| !changes.is_empty())
+                {
                     let status = match payload["status"].as_str() {
                         Some(_) => item_status(payload),
                         None if payload["success"] == false => ToolStatus::Failed,
@@ -1174,10 +1180,15 @@ fn item_status(item: &Value) -> ToolStatus {
 /// by the path Codex read. An update gives its patch, and names where it
 /// moved the file, if it did; an added or deleted file gives its content,
 /// which becomes the patch adding or removing it, as a live change's does.
+///
+/// The patches one edit keeps are bounded as a live item is. Past
+/// [`EDIT_PATCHES`], a change keeps its path and kind without its patch, as
+/// every change did before rollouts were read for patches.
 fn recorded_changes(changes: &Value) -> Vec<FileChange> {
     let Some(changes) = changes.as_object() else {
         return Vec::new();
     };
+    let mut budget = EDIT_PATCHES;
     changes
         .iter()
         .map(|(path, change)| {
@@ -1202,6 +1213,13 @@ fn recorded_changes(changes: &Value) -> Vec<FileChange> {
                     };
                     (path, kind, text("unified_diff").to_owned())
                 }
+            };
+            let diff = match budget.checked_sub(diff.len()) {
+                Some(left) => {
+                    budget = left;
+                    diff
+                }
+                None => String::new(),
             };
             FileChange {
                 lines: crate::chat::LineOrigin::File,
@@ -1766,6 +1784,29 @@ mod tests {
                     vec![("/repo/a.rs", ChangeKind::Added, "@@ -0,0 +1,1 @@\n+a\n")]
                 ),
             ]
+        );
+    }
+
+    #[test]
+    fn an_edit_keeps_its_patches_only_within_its_bound() {
+        let large = format!("@@ -0,0 +1 @@\n+{}\n", "x".repeat(EDIT_PATCHES));
+        let rollout = lines(&[completed(
+            json!({"type":"FileChange","id":"edit","status":"completed","changes":{
+                "/repo/a.rs":{"type":"update","unified_diff":"@@ -1 +1 @@\n-a\n+b\n","move_path":null},
+                "/repo/b.rs":{"type":"update","unified_diff":large,"move_path":null}
+            }}),
+        )]);
+        let items = parse(rollout.as_bytes());
+        let ItemContent::Changes { changes, .. } = &items[0].content else {
+            panic!("an edit");
+        };
+        let diffs: Vec<_> = changes
+            .iter()
+            .map(|change| (change.path.as_str(), change.diff.as_str()))
+            .collect();
+        assert_eq!(
+            diffs,
+            [("/repo/a.rs", "@@ -1 +1 @@\n-a\n+b\n"), ("/repo/b.rs", "")]
         );
     }
 
