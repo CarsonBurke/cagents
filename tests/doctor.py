@@ -213,5 +213,109 @@ class CodexWatcher(unittest.TestCase):
                     self.assertEqual(directory.exists(), exists)
 
 
+class PrebuildStatus(unittest.TestCase):
+    def test_doctor_warns_when_compiled_prebuild_or_latest_prebuild_failed(self):
+        doctor = runpy.run_path(str(ROOT / "scripts/doctor"))
+        with tempfile.TemporaryDirectory(prefix="cagents-prebuild-doctor-") as temporary:
+            root = Path(temporary)
+            store = root / "prebuilt"
+            sentinel = root / "sentinel"
+            # Absent store stays silent.
+            report = mock.Mock()
+            doctor["check_prebuild"](report, store, sentinel)
+            report.warn.assert_not_called()
+            report.ok.assert_not_called()
+
+            (store / "failures").mkdir(parents=True)
+            (store / "bundles").mkdir(parents=True)
+            sentinel.mkdir(parents=True)
+            sha = "a" * 40
+            (sentinel / "state.json").write_text(f'{{"compiled": "{sha}"}}\n')
+            (store / "failures" / f"{sha}.json").write_text(
+                f'{{"sha": "{sha}", "status": "build-release-linux exited with status 1", '
+                f'"failed_at": 200, "log_tail": "build-release-linux: cache marker does not match"}}\n'
+            )
+            report = mock.Mock()
+            doctor["check_prebuild"](report, store, sentinel)
+            report.warn.assert_called_once()
+            name, detail = report.warn.call_args.args
+            self.assertEqual(name, "prebuild")
+            self.assertIn(sha[:12], detail)
+            self.assertIn("cache marker does not match", detail)
+            report.fail.assert_not_called()
+
+            # Once a newer bundle exists for the compiled commit, it reports ok.
+            bundle_dir = store / "bundles" / sha
+            bundle_dir.mkdir()
+            (bundle_dir / "bundle.json").write_text(
+                f'{{"sha": "{sha}", "version": "0.2.15", "built_at": 300}}\n'
+            )
+            report = mock.Mock()
+            doctor["check_prebuild"](report, store, sentinel)
+            report.warn.assert_not_called()
+            report.ok.assert_called_once()
+            self.assertEqual(report.ok.call_args.args[0], "prebuild")
+            self.assertIn("0.2.15", report.ok.call_args.args[1])
+
+            # An unrelated newer manual-request failure does not warn when compiled is bundled.
+            other_sha = "b" * 40
+            (store / "failures" / f"{other_sha}.json").write_text(
+                f'{{"sha": "{other_sha}", "status": "build failed", "failed_at": 400}}\n'
+            )
+            report = mock.Mock()
+            doctor["check_prebuild"](report, store, sentinel)
+            report.warn.assert_not_called()
+            report.ok.assert_called_once()
+
+    def test_prebuild_check_handles_malformed_json_dotfiles_symlinks_nan_and_empty_status(self):
+        doctor = runpy.run_path(str(ROOT / "scripts/doctor"))
+        self.assertEqual(doctor["failure_summary"]({"status": "", "log_tail": "detail line\n"}), "detail line")
+        with tempfile.TemporaryDirectory(prefix="cagents-prebuild-doctor-edge-") as temporary:
+            root = Path(temporary)
+            store = root / "prebuilt"
+            sentinel = root / "sentinel"
+            (store / "failures").mkdir(parents=True)
+            (store / "bundles").mkdir(parents=True)
+            sentinel.mkdir(parents=True)
+
+            # Non-dict state.json and empty dirs do not crash or warn.
+            (sentinel / "state.json").write_text("[1, 2, 3]\n")
+            report = mock.Mock()
+            doctor["check_prebuild"](report, store, sentinel)
+            report.warn.assert_not_called()
+            report.ok.assert_not_called()
+
+            # Dotfile .partial bundle and NaN failed_at are ignored.
+            sha = "c" * 40
+            partial = store / "bundles" / f".{sha}.partial"
+            partial.mkdir()
+            (partial / "bundle.json").write_text(f'{{"sha": "{sha}", "version": "0.2.15", "built_at": 999}}\n')
+            (store / "failures" / f"{sha}.json").write_text(
+                f'{{"sha": "{sha}", "status": "err", "failed_at": NaN}}\n'
+            )
+            report = mock.Mock()
+            doctor["check_prebuild"](report, store, sentinel)
+            report.warn.assert_not_called()
+            report.ok.assert_not_called()
+
+            # Real failure newer than no valid bundles warns (dotfile .partial did not mask it).
+            (store / "failures" / f"{sha}.json").write_text(
+                f'{{"sha": "{sha}", "status": "", "failed_at": 100, "log_tail": "cache mismatch"}}\n'
+            )
+            report = mock.Mock()
+            doctor["check_prebuild"](report, store, sentinel)
+            report.warn.assert_called_once()
+            self.assertIn("cache mismatch", report.warn.call_args.args[1])
+
+            # Symlinked failure and symlinked bundle are ignored safely.
+            outside = root / "outside.json"
+            outside.write_text(f'{{"sha": "{sha}", "version": "0.2.15", "built_at": 500}}\n')
+            (store / "bundles" / sha).mkdir()
+            (store / "bundles" / sha / "bundle.json").symlink_to(outside)
+            report = mock.Mock()
+            doctor["check_prebuild"](report, store, sentinel)
+            report.warn.assert_called_once()
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
