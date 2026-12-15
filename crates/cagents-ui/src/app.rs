@@ -13312,7 +13312,9 @@ impl Cagents {
             BrowserEvent::ContextMenu(menu) => tasks.push(self.open_browser_menu(id, menu)),
             // Taken in above.
             BrowserEvent::OfferImport(_) => {}
-            BrowserEvent::FocusChanged(_) | BrowserEvent::TitleChanged(_) => {}
+            BrowserEvent::FocusChanged(_)
+            | BrowserEvent::TitleChanged(_)
+            | BrowserEvent::ScrollChanged { .. } => {}
         }
         if durable_changed {
             self.persist();
