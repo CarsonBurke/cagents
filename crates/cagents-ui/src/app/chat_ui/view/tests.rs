@@ -7226,8 +7226,10 @@ fn narrow_footer_keeps_its_controls_on_one_line_without_an_overflow() {
             );
         }
         assert!(text.contains("Auto-accept edits"), "{text}");
-        assert_eq!(text.contains("Synthetic account"), fit == FooterFit::Wide);
         let roomy = fit != FooterFit::Tight;
+        // A ring alone says nothing about whose allowance it is, so the
+        // account is named down to a split pane.
+        assert_eq!(text.contains("Synthetic account"), roomy, "{text}");
         assert_eq!(text.contains("Claude Sonnet 4.5"), roomy, "{text}");
         assert_eq!(text.contains("42% used"), roomy, "{text}");
         assert_eq!(text.contains("$1.23"), roomy, "{text}");
@@ -7265,6 +7267,92 @@ fn narrow_footer_keeps_its_controls_on_one_line_without_an_overflow() {
     }
 }
 
+/// In a split pane the account's name is what gives way as the pane
+/// narrows: the model, the permission mode and a blocked permission's
+/// control keep their width, and the name, cut short and then left out as
+/// the room runs out, stays to the left of them.
+#[test]
+fn a_split_pane_cuts_the_account_name_before_the_controls_beside_it() {
+    let roles = [
+        "chat-account-picker",
+        "chat-model-picker",
+        "chat-permission-picker",
+        "chat-permission-resolve",
+    ];
+    let lay = |width: f32, blocked: bool| {
+        let (mut runtime, _handle) = furnished_runtime();
+        runtime.connection = Connection::Draft;
+        if blocked {
+            Arc::make_mut(&mut runtime.snapshot)
+                .permission_denials
+                .push(chat::PermissionDenial {
+                    tool_use_id: "toolu_1".into(),
+                    tool_name: "Bash".into(),
+                    tool_input: None,
+                    reason: "Not allowed".into(),
+                    reason_type: None,
+                    agent_id: None,
+                });
+        }
+        lay_out(&runtime, width, Some(fixture_accounts()), &roles)
+    };
+    for blocked in [false, true] {
+        let roomy = lay(599.0, blocked);
+        let mut drawn = f32::INFINITY;
+        for width in [599.0_f32, 520.0, 470.0, 440.0] {
+            assert_eq!(FooterFit::for_width(width), FooterFit::Narrow);
+            let laid = lay(width, blocked);
+            // At 440 the model, permission mode and spend leave the leading
+            // group almost nothing, the name nothing at all.
+            for role in ["chat-model-picker", "chat-permission-picker"]
+                .into_iter()
+                .chain((blocked && width > 440.0).then_some("chat-permission-resolve"))
+            {
+                assert!(
+                    (laid.controls[role].width - roomy.controls[role].width).abs() <= 0.5,
+                    "{role} keeps its width at {width} (blocked {blocked}): {:?} vs {:?}",
+                    laid.controls[role],
+                    roomy.controls[role]
+                );
+            }
+            let account = laid.controls["chat-account-picker"];
+            assert!(
+                account.width <= roomy.controls["chat-account-picker"].width + 0.5,
+                "the account gives way at {width}: {account:?}"
+            );
+            let name = laid
+                .placed_text
+                .iter()
+                .find(|(bounds, text)| {
+                    text.starts_with("Synthetic account") && laid.footer.contains(bounds.center())
+                })
+                .map_or(0.0, |(bounds, _)| bounds.width);
+            // It narrows with the pane, and is drawn while there is room.
+            assert!(
+                name <= drawn + 0.5,
+                "the name narrows with the pane at {width} (blocked {blocked}): {name} after {drawn}"
+            );
+            if width >= 520.0 {
+                assert!(
+                    name > 0.0,
+                    "the name is drawn at {width} (blocked {blocked})"
+                );
+            }
+            drawn = name;
+            let next = if blocked {
+                laid.controls["chat-permission-resolve"].x
+            } else {
+                laid.controls["chat-model-picker"].x
+            };
+            assert!(
+                account.x + account.width <= next + 0.5,
+                "the account stays left of what follows at {width} (blocked {blocked}): \
+                 {account:?} before {next}"
+            );
+        }
+    }
+}
+
 /// The account's usage ring stands where its avatar would, inside the
 /// footer at every width, and says its window and figure to a screen
 /// reader. A sole account shows the ring alone: there is no picker to open,
@@ -7279,7 +7367,7 @@ fn the_account_ring_fits_the_footer_and_a_sole_account_offers_no_picker() {
         notes: Vec::new(),
     };
     let name = "Synthetic account with a long name";
-    for width in [280.0_f32, 440.0, 600.0, 900.0] {
+    for width in [280.0_f32, 440.0, 560.0, 600.0, 900.0] {
         let fit = FooterFit::for_width(width);
         for choosable in [true, false] {
             // A draft, whose account can still be chosen.
@@ -7318,9 +7406,10 @@ fn the_account_ring_fits_the_footer_and_a_sole_account_offers_no_picker() {
                 "a picker only where there is a choice, at {width}"
             );
             assert_eq!(
-                laid.footer_text.join(" | ").contains(name),
-                fit == FooterFit::Wide,
-                "the name is drawn only where the footer is wide, at {width}"
+                // A split pane holds the name to its first characters.
+                laid.footer_text.join(" | ").contains("Synthetic account"),
+                fit != FooterFit::Tight,
+                "the name is given beside the ring unless the footer is tight, at {width}"
             );
         }
     }
@@ -7396,9 +7485,9 @@ fn footer_starts_and_ends_beneath_the_composer_glyphs() {
         // where the picker's was.
         let (runtime, _handle) = furnished_runtime();
         let laid = lay_out(&runtime, width, Some(fixture_accounts()), &roles);
-        if FooterFit::for_width(width) == FooterFit::Wide {
-            // A wide footer names the account beside its glyph, which leads
-            // the row beneath `+`.
+        if FooterFit::for_width(width) != FooterFit::Tight {
+            // The footer names the account beside its glyph, which leads the
+            // row beneath `+`.
             let name = laid
                 .placed_text
                 .iter()
