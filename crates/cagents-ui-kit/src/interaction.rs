@@ -3462,21 +3462,49 @@ struct Tip<'a, Message> {
 }
 
 impl<'a, Message: 'a> Tip<'a, Message> {
-    fn sync(&mut self, children: &mut Vec<Tree>) -> &mut Element<'a, Message> {
-        let refreshed = self.source.refresh();
-        if refreshed {
+    /// Initializes `content` and `children[1]` when opening a tip for the first
+    /// time (or after a fresh view build). Leaves an already-open tip untouched
+    /// so `draw()` / `operate()` never mutate content or tree out from under an
+    /// already-computed `overlay.layout`.
+    fn ensure_initialized(&mut self, children: &mut Vec<Tree>) {
+        if let Some(content) = &self.content {
+            if children.len() < 2 {
+                children.push(Tree::new(content));
+            }
+            return;
+        }
+        if matches!(self.source, TipSource::Dynamic { built: None, .. }) {
+            let _ = self.source.refresh();
+        }
+        let content = self.content.insert(match &self.source {
+            TipSource::Static(label) => tip_content(label),
+            TipSource::Dynamic { built, .. } => {
+                tip_content(&built.as_ref().expect("dynamic tip initialized").1)
+            }
+        });
+        if children.len() < 2 {
+            children.push(Tree::new(&*content));
+        } else {
+            children[1].diff(&mut *content);
+        }
+    }
+
+    /// Refreshes a dynamic tip immediately before layout so `content`,
+    /// `tip_tree`, and the returned layout node always belong to the same
+    /// generation.
+    fn refresh_into(&mut self, tip_tree: &mut Tree) -> &mut Element<'a, Message> {
+        if self.source.refresh() {
             self.content = None;
         }
+        let created = self.content.is_none();
         let content = self.content.get_or_insert_with(|| match &self.source {
             TipSource::Static(label) => tip_content(label),
             TipSource::Dynamic { built, .. } => {
                 tip_content(&built.as_ref().expect("dynamic tip refreshed").1)
             }
         });
-        if children.len() < 2 {
-            children.push(Tree::new(&*content));
-        } else if refreshed {
-            children[1].diff(&mut *content);
+        if created {
+            tip_tree.diff(&mut *content);
         }
         content
     }
@@ -3858,8 +3886,7 @@ impl<'a, Message: 'a> Effect<'a, Message> {
                 )
             }
         };
-        let refreshed = tip.source.refresh();
-        if refreshed {
+        if tip.source.refresh() {
             tip.content = None;
         }
         let Tip {
@@ -3868,6 +3895,7 @@ impl<'a, Message: 'a> Effect<'a, Message> {
         let source: &TipSource<'a> = source;
         let label = source.body();
         surface_tip::claim(anchor, side, label, || {
+            let created = content.is_none();
             let content = content.get_or_insert_with(|| match source {
                 TipSource::Static(label) => tip_content(label),
                 TipSource::Dynamic { built, .. } => {
@@ -3876,7 +3904,7 @@ impl<'a, Message: 'a> Effect<'a, Message> {
             });
             if tree.children.len() < 2 {
                 tree.children.push(Tree::new(&*content));
-            } else if refreshed {
+            } else if created {
                 tree.children[1].diff(&mut *content);
             }
             content
@@ -4795,7 +4823,7 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
         // A host's tips are shown on surfaces of their own.
         let tip_open = tree.state.downcast_ref::<State>().tip_open && !surface_tip::hosted();
         if let Some(tip) = self.tip.as_mut().filter(|_| tip_open) {
-            let _ = tip.sync(&mut tree.children);
+            tip.ensure_initialized(&mut tree.children);
         }
         let (content_state, tip_state) = tree.children.split_at_mut(1);
         let child = self.content.as_widget_mut().overlay(
@@ -4807,14 +4835,11 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
         );
         let state = tree.state.downcast_ref::<State>();
         if tip_open && let Some(tip) = &mut self.tip {
-            let placement = tip.placement;
-            let content = tip.content.as_mut().expect("open tip synced");
             let tip = overlay::Element::new(Box::new(TipOverlay {
-                content,
+                tip,
                 tree: &mut tip_state[0],
                 anchor: layout.bounds() + translation,
                 progress: state.tooltip.interpolate(0.0, 1.0, state.now),
-                placement,
                 pointer: state.tip_pointer,
             }));
             return Some(if let Some(child) = child {
@@ -4889,24 +4914,25 @@ fn control_identity(tree: &Tree) -> Option<&Id> {
 }
 
 struct TipOverlay<'a, 'b, Message> {
-    content: &'a mut Element<'b, Message>,
+    tip: &'a mut Tip<'b, Message>,
     tree: &'a mut Tree,
     anchor: Rectangle,
     progress: f32,
-    placement: TipPlacement,
     /// Where the pointer rested on the anchor, from its top-left corner.
     pointer: Option<Vector>,
 }
 
-impl<Message> overlay::Overlay<Message, Theme, Renderer> for TipOverlay<'_, '_, Message> {
+impl<'b, Message: 'b> overlay::Overlay<Message, Theme, Renderer> for TipOverlay<'_, 'b, Message> {
     fn layout(&mut self, renderer: &Renderer, bounds: Size) -> layout::Node {
-        let node = self.content.as_widget_mut().layout(
+        let placement = self.tip.placement;
+        let content = self.tip.refresh_into(self.tree);
+        let node = content.as_widget_mut().layout(
             self.tree,
             renderer,
             &layout::Limits::new(Size::ZERO, bounds),
         );
         let size = node.size();
-        let (x, y) = match self.placement {
+        let (x, y) = match placement {
             TipPlacement::Beside => {
                 let leading = self.anchor.x - size.width - TIP_GAP;
                 let x = if leading >= 0.0 {
@@ -4945,7 +4971,7 @@ impl<Message> overlay::Overlay<Message, Theme, Renderer> for TipOverlay<'_, '_, 
         cursor: mouse::Cursor,
     ) {
         draw_tip(
-            self.content,
+            self.tip.content.as_ref().expect("open tip initialized"),
             self.tree,
             renderer,
             theme,
@@ -8920,5 +8946,316 @@ mod tests {
             second_width > first_width,
             "refreshed tooltip should relayout to new body: first={first_width}, second={second_width}"
         );
+    }
+
+    #[test]
+    fn live_tooltip_does_not_mutate_overlay_between_layout_and_draw() {
+        use std::sync::{
+            Arc, Mutex,
+            atomic::{AtomicU64, AtomicUsize, Ordering},
+        };
+
+        let generation = Arc::new(AtomicU64::new(1));
+        let builds = Arc::new(AtomicUsize::new(0));
+        let body: Arc<Mutex<TipBody<'static>>> = Arc::new(Mutex::new(TipBody::from("Waiting…")));
+
+        let gen_ref = generation.clone();
+        let builds_ref = builds.clone();
+        let body_ref = body.clone();
+        let mut element: Element<'_, ()> = tooltip_above_live(
+            cosmic::iced::widget::Space::new().width(80).height(20),
+            move || gen_ref.load(Ordering::Acquire),
+            move || {
+                builds_ref.fetch_add(1, Ordering::Relaxed);
+                body_ref.lock().unwrap().clone()
+            },
+        );
+        let mut tree = Tree::new(element.as_widget());
+        let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let viewport = Rectangle::new(Point::ORIGIN, Size::new(500.0, 200.0));
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, viewport.size()),
+        );
+        let inside = mouse::Cursor::Available(Point::new(10.0, 10.0));
+        let mut messages = Vec::new();
+        let mut dispatch = |event: Event, element: &mut Element<'_, ()>, tree: &mut Tree| {
+            let mut shell = Shell::new(&mut messages);
+            element.as_widget_mut().update(
+                tree,
+                &event,
+                Layout::new(&node),
+                inside,
+                &renderer,
+                &mut cosmic::iced::advanced::clipboard::Null,
+                &mut shell,
+                &viewport,
+            );
+        };
+        let start = Instant::now();
+        dispatch(
+            Event::Window(window::Event::Focused),
+            &mut element,
+            &mut tree,
+        );
+        dispatch(
+            Event::Mouse(mouse::Event::CursorMoved {
+                position: Point::new(10.0, 10.0),
+            }),
+            &mut element,
+            &mut tree,
+        );
+        dispatch(
+            Event::Window(window::Event::RedrawRequested(
+                start + TOOLTIP_DELAY + Duration::from_millis(50),
+            )),
+            &mut element,
+            &mut tree,
+        );
+
+        // Step 1: UserInterface::update lays out the overlay at generation 1 (plain text).
+        let layout_v1 = {
+            let overlay = element
+                .as_widget_mut()
+                .overlay(
+                    &mut tree,
+                    Layout::new(&node),
+                    &renderer,
+                    &viewport,
+                    Vector::ZERO,
+                )
+                .expect("overlay open");
+            overlay::Nested::new(overlay).layout(&renderer, viewport.size())
+        };
+        assert_eq!(builds.load(Ordering::Relaxed), 1);
+
+        // Step 2: Generation advances asynchronously BEFORE UserInterface::draw,
+        // changing the tooltip shape completely (Text -> multi-row RichTip).
+        *body.lock().unwrap() = TipBody::Rich(RichTip::new("This computer").rows([
+            TipRow::new("CPU", "98%").detail("16 cores · load average 12.4"),
+            TipRow::new("Memory", "13.6 GB of 16.0 GB").detail("swap 1.2 GB"),
+            TipRow::new("Home disk", "238 GB of 1.98 TB"),
+        ]));
+        generation.store(2, Ordering::Release);
+
+        // Step 3: UserInterface::draw calls root.overlay() and draws with layout_v1.
+        // It MUST NOT rebuild or mutate tree.children[1] out from under layout_v1.
+        let theme = Theme::dark();
+        let style = renderer::Style::default();
+        {
+            let overlay = element
+                .as_widget_mut()
+                .overlay(
+                    &mut tree,
+                    Layout::new(&node),
+                    &renderer,
+                    &viewport,
+                    Vector::ZERO,
+                )
+                .expect("overlay still open");
+            assert_eq!(
+                builds.load(Ordering::Relaxed),
+                1,
+                "overlay() during draw must not mutate tip content out from under cached layout"
+            );
+            overlay::Nested::new(overlay).draw(
+                &mut renderer,
+                &theme,
+                &style,
+                Layout::new(&layout_v1),
+                inside,
+            );
+        }
+
+        // Step 4: Next UserInterface::update calls overlay.layout(), which cleanly
+        // refreshes to generation 2 (RichTip), diffs tree.children[1], and draws.
+        {
+            let overlay = element
+                .as_widget_mut()
+                .overlay(
+                    &mut tree,
+                    Layout::new(&node),
+                    &renderer,
+                    &viewport,
+                    Vector::ZERO,
+                )
+                .expect("overlay open for gen 2");
+            let mut nested = overlay::Nested::new(overlay);
+            let layout_v2 = nested.layout(&renderer, viewport.size());
+            assert_eq!(builds.load(Ordering::Relaxed), 2);
+            assert!(
+                layout_v2.size().height > layout_v1.size().height,
+                "RichTip layout should be taller than single-line text: v1={:?}, v2={:?}",
+                layout_v1.size(),
+                layout_v2.size()
+            );
+            nested.draw(
+                &mut renderer,
+                &theme,
+                &style,
+                Layout::new(&layout_v2),
+                inside,
+            );
+        }
+    }
+
+    #[test]
+    fn hosted_live_tooltip_diffs_tree_after_skipped_surface_claim() {
+        use std::sync::{
+            Arc, Mutex,
+            atomic::{AtomicBool, AtomicU64, Ordering},
+        };
+
+        // Helper widget that claims the host's single surface-tip slot while
+        // `blocking` is true, forcing any later tooltip in the same `tip_host`
+        // to have its measurement closure skipped by `surface_tip::claim`.
+        struct Blocker(Arc<AtomicBool>);
+        impl Widget<Option<SurfaceTip>, Theme, Renderer> for Blocker {
+            fn size(&self) -> Size<Length> {
+                Size::new(Length::Fixed(1.0), Length::Fixed(1.0))
+            }
+            fn layout(
+                &mut self,
+                _tree: &mut Tree,
+                _renderer: &Renderer,
+                limits: &layout::Limits,
+            ) -> layout::Node {
+                layout::atomic(limits, 1.0, 1.0)
+            }
+            fn update(
+                &mut self,
+                _tree: &mut Tree,
+                _event: &Event,
+                _layout: Layout<'_>,
+                _cursor: mouse::Cursor,
+                _renderer: &Renderer,
+                _clipboard: &mut dyn Clipboard,
+                _shell: &mut Shell<'_, Option<SurfaceTip>>,
+                _viewport: &Rectangle,
+            ) {
+                if self.0.load(Ordering::Acquire) {
+                    surface_tip::claim(
+                        Rectangle::new(Point::ORIGIN, Size::new(10.0, 10.0)),
+                        TipSide::Below,
+                        &TipBody::from("Blocker"),
+                        || Size::new(40.0, 20.0),
+                    );
+                }
+            }
+            fn draw(
+                &self,
+                _tree: &Tree,
+                _renderer: &mut Renderer,
+                _theme: &Theme,
+                _style: &renderer::Style,
+                _layout: Layout<'_>,
+                _cursor: mouse::Cursor,
+                _viewport: &Rectangle,
+            ) {
+            }
+        }
+
+        let blocking = Arc::new(AtomicBool::new(false));
+        let generation = Arc::new(AtomicU64::new(1));
+        let body: Arc<Mutex<TipBody<'static>>> = Arc::new(Mutex::new(TipBody::from("Waiting…")));
+
+        let gen_ref = generation.clone();
+        let body_ref = body.clone();
+        let live_tip = tooltip_above_live(
+            cosmic::iced::widget::Space::new().width(80).height(20),
+            move || gen_ref.load(Ordering::Acquire),
+            move || body_ref.lock().unwrap().clone(),
+        );
+        let mut host: Element<'_, Option<SurfaceTip>> = tip_host(
+            widget::row::with_children(vec![Element::new(Blocker(blocking.clone())), live_tip]),
+            true,
+            |tip| tip,
+        );
+        let mut tree = Tree::new(host.as_widget());
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let viewport = Rectangle::new(Point::ORIGIN, Size::new(400.0, 200.0));
+        let node = host.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, viewport.size()),
+        );
+        let mut messages = Vec::new();
+        let on_live = Point::new(40.0, 10.0);
+        let mut dispatch = |event: Event, messages: &mut Vec<Option<SurfaceTip>>| {
+            let mut shell = Shell::new(messages);
+            host.as_widget_mut().update(
+                &mut tree,
+                &event,
+                Layout::new(&node),
+                mouse::Cursor::Available(on_live),
+                &renderer,
+                &mut cosmic::iced::advanced::clipboard::Null,
+                &mut shell,
+                &viewport,
+            );
+        };
+        let t0 = Instant::now();
+        dispatch(Event::Window(window::Event::Focused), &mut messages);
+        dispatch(
+            Event::Mouse(mouse::Event::CursorMoved { position: on_live }),
+            &mut messages,
+        );
+        // Step 1: Open live tip at gen 1 (Text) -> tree.children[1] holds Text tree.
+        let t1 = t0 + TOOLTIP_DELAY + Duration::from_millis(50);
+        dispatch(
+            Event::Window(window::Event::RedrawRequested(t1)),
+            &mut messages,
+        );
+        assert!(matches!(
+            messages.last(),
+            Some(Some(SurfaceTip {
+                body: TipBody::Text(_),
+                ..
+            }))
+        ));
+
+        // Step 2: Advance gen to 2 with a different widget tree shape (RichTip)
+        // while `Blocker` claims the host first. `claim_surface_tip` refreshes
+        // `source.built` to gen 2 and clears `tip.content = None`, then
+        // `surface_tip::claim` skips the measurement closure, leaving
+        // `tree.children[1]` still holding the gen 1 Text tree.
+        blocking.store(true, Ordering::Release);
+        *body.lock().unwrap() = TipBody::Rich(
+            RichTip::new("This computer")
+                .rows([TipRow::new("CPU", "42%").detail("16 cores · load average 1.5")]),
+        );
+        generation.store(2, Ordering::Release);
+        dispatch(
+            Event::Window(window::Event::RedrawRequested(
+                t1 + Duration::from_millis(10),
+            )),
+            &mut messages,
+        );
+        assert!(matches!(
+            messages.last(),
+            Some(Some(SurfaceTip {
+                body: TipBody::Text(text),
+                ..
+            })) if text == "Blocker"
+        ));
+
+        // Step 3: Release blocker at the SAME generation 2. `source.refresh()`
+        // returns false, `tip.content` is newly created as RichTip, and
+        // `tree.children[1]` MUST be diffed before laying out RichTip.
+        blocking.store(false, Ordering::Release);
+        dispatch(
+            Event::Window(window::Event::RedrawRequested(
+                t1 + Duration::from_millis(20),
+            )),
+            &mut messages,
+        );
+        assert!(matches!(
+            messages.last(),
+            Some(Some(SurfaceTip {
+                body: TipBody::Rich(_),
+                ..
+            }))
+        ));
     }
 }

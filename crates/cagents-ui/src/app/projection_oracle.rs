@@ -409,6 +409,7 @@ impl Cagents {
                 Message::ReplicaCaptureDue(_)
                     | Message::NavigationSaveDue(_)
                     | Message::DeviceLoad(_)
+                    | Message::DeviceLoadTransition
                     | Message::AcknowledgeVisiblePane { .. }
                     | Message::TerminalWake { .. }
                     | Message::WorkspaceModelObserved(_)

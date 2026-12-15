@@ -4926,8 +4926,12 @@ pub enum Message {
         open_from: Option<(CardId, u64)>,
     },
     WorkUi(crate::work_ui::Action),
-    /// A new reading of this window's device's load.
+    /// A new reading of this window's device's load (used directly in tests).
     DeviceLoad(device_load_ui::DeviceLoad),
+    /// A watcher-published availability transition (`Waiting`/`Unavailable` <->
+    /// `Live`) whose new reading is already stored in `device_ui.load`; wakes
+    /// the view to rebuild without overwriting newer live readings.
+    DeviceLoadTransition,
     WorktreesUi(crate::worktrees_ui::Action),
     CandidatesUi(crate::candidates_ui::Action),
     AutomationApproval(automation_approval::Action),
@@ -22887,6 +22891,15 @@ impl Cagents {
                     projection = Projection::Unchanged;
                 }
                 self.device_ui.load.set(load);
+                Task::none()
+            }
+            Message::DeviceLoadTransition => {
+                // The watcher already atomically updated `device_ui.load`; this
+                // message only asks iced to rebuild the view without risking a
+                // stale payload clobbering a newer live sample.
+                if !self.update_tail_may_close_or_commit() {
+                    projection = Projection::Unchanged;
+                }
                 Task::none()
             }
             Message::CursorBlink(blink) => {

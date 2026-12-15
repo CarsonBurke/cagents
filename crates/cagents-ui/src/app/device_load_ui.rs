@@ -37,9 +37,10 @@ pub(super) enum LoadChange {
     /// place and only needs a redraw, not a view rebuild or workspace layout.
     LiveUpdated,
     /// Availability or variant transition (`Waiting`/`Unavailable` <-> `Live`,
-    /// or `Waiting` <-> `Unavailable`): route through `Message::DeviceLoad` so
-    /// the view rebuilds cleanly.
-    Transition(DeviceLoad),
+    /// or `Waiting` <-> `Unavailable`): route through
+    /// `Message::DeviceLoadTransition` so the view rebuilds cleanly without
+    /// carrying a payload that could overwrite a newer live reading.
+    Transition,
 }
 
 /// Per-window live device load shared between the background watcher,
@@ -91,12 +92,12 @@ impl SharedDeviceLoad {
             return LoadChange::Unchanged;
         }
         let stay_live = matches!((&*guard, &next), (DeviceLoad::Live(_), DeviceLoad::Live(_)));
-        *guard = next.clone();
+        *guard = next;
         self.0.generation.fetch_add(1, Ordering::Release);
         if stay_live {
             LoadChange::LiveUpdated
         } else {
-            LoadChange::Transition(next)
+            LoadChange::Transition
         }
     }
 
@@ -132,9 +133,9 @@ impl Drop for LoadWatch {
 }
 
 /// What the background watch stream hands to the iced runtime.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WatchUpdate {
-    Rebuild(DeviceLoad),
+    Rebuild,
     Redraw,
 }
 
@@ -298,7 +299,7 @@ impl Cagents {
 
 type CaptionParagraph = <cosmic::Renderer as iced::advanced::text::Renderer>::Paragraph;
 
-fn shape_caption(content: &str) -> CaptionParagraph {
+fn shape_caption(content: &str, font: cosmic::iced::Font) -> CaptionParagraph {
     use iced::{
         Pixels, Size,
         advanced::text::{self, Paragraph as _},
@@ -308,13 +309,20 @@ fn shape_caption(content: &str) -> CaptionParagraph {
         bounds: Size::new(f32::INFINITY, f32::INFINITY),
         size: Pixels(design::TEXT_CAPTION),
         line_height: text::LineHeight::Absolute(Pixels(design::LINE_CAPTION)),
-        font: cosmic::font::default(),
+        font,
         align_x: text::Alignment::Left,
         align_y: iced::alignment::Vertical::Top,
         shaping: text::Shaping::Advanced,
         wrapping: text::Wrapping::None,
         ellipsize: text::Ellipsize::None,
     })
+}
+
+fn font_system_version() -> iced::advanced::graphics::text::Version {
+    iced::advanced::graphics::text::font_system()
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .version()
 }
 
 /// Retained widget state for [`DeviceLoadStatus`]: keeps a stable a11y node
@@ -340,6 +348,8 @@ impl Default for DeviceLoadWidgetState {
 #[derive(Default)]
 struct TextCache {
     metrics: Option<CaptionMetrics>,
+    #[cfg(test)]
+    metrics_builds: usize,
     drawn_generation: Option<u64>,
     values: [Option<CaptionParagraph>; 3],
     value_levels: [Level; 3],
@@ -347,6 +357,8 @@ struct TextCache {
 }
 
 struct CaptionMetrics {
+    font_version: iced::advanced::graphics::text::Version,
+    font: cosmic::iced::Font,
     labels: [CaptionParagraph; 3],
     label_widths: [f32; 3],
     value_slot_width: f32,
@@ -354,19 +366,24 @@ struct CaptionMetrics {
 }
 
 impl CaptionMetrics {
-    fn measure() -> Self {
+    fn measure(
+        font_version: iced::advanced::graphics::text::Version,
+        font: cosmic::iced::Font,
+    ) -> Self {
         use iced::advanced::text::Paragraph as _;
-        let labels = GAUGE_LABELS.map(shape_caption);
+        let labels = GAUGE_LABELS.map(|label| shape_caption(label, font));
         let label_widths = [
             labels[0].min_bounds().width,
             labels[1].min_bounds().width,
             labels[2].min_bounds().width,
         ];
-        let full = shape_caption("100%").min_bounds();
-        let dash = shape_caption("—").min_bounds();
+        let full = shape_caption("100%", font).min_bounds();
+        let dash = shape_caption("—", font).min_bounds();
         let value_slot_width = full.width.max(dash.width).ceil();
         let line_height = full.height.max(dash.height).max(design::LINE_CAPTION);
         Self {
+            font_version,
+            font,
             labels,
             label_widths,
             value_slot_width,
@@ -377,7 +394,21 @@ impl CaptionMetrics {
 
 impl TextCache {
     fn ensure_metrics(&mut self) -> &CaptionMetrics {
-        self.metrics.get_or_insert_with(CaptionMetrics::measure)
+        let font_version = font_system_version();
+        let font = cosmic::font::default();
+        let stale = self
+            .metrics
+            .as_ref()
+            .is_none_or(|cached| cached.font_version != font_version || cached.font != font);
+        if stale {
+            self.metrics = Some(CaptionMetrics::measure(font_version, font));
+            #[cfg(test)]
+            {
+                self.metrics_builds += 1;
+            }
+            self.drawn_generation = None;
+        }
+        self.metrics.as_ref().expect("caption metrics initialized")
     }
 
     fn sync_values(&mut self, load: &SharedDeviceLoad) {
@@ -385,12 +416,16 @@ impl TextCache {
         if self.drawn_generation == Some(generation) && self.values[0].is_some() {
             return;
         }
+        let font = self
+            .metrics
+            .as_ref()
+            .map_or_else(cosmic::font::default, |metrics| metrics.font);
         let current = load.get();
         for (slot, gauge) in gauges(&current).into_iter().enumerate() {
             let value = gauge
                 .percent
                 .map_or_else(|| "—".to_owned(), |percent| format!("{percent}%"));
-            self.values[slot] = Some(shape_caption(&value));
+            self.values[slot] = Some(shape_caption(&value, font));
             self.value_levels[slot] = gauge.level();
             self.ring_specs[slot] = match gauge.percent {
                 Some(percent) => (f32::from(percent) / 100.0, gauge.tone()),
@@ -436,10 +471,9 @@ impl<Message> iced::advanced::Widget<Message, cosmic::Theme, cosmic::Renderer>
     ) -> iced::advanced::layout::Node {
         let state = tree.state.downcast_ref::<DeviceLoadWidgetState>();
         let mut text = state.text.borrow_mut();
-        // Re-measure caption metrics on layout (covers startup, scale changes,
-        // and font changes) and invalidate cached value paragraphs so they
-        // reshape cleanly at the new metrics.
-        let metrics = CaptionMetrics::measure();
+        // Reuse caption metrics while the font system version and default font
+        // are unchanged so unrelated window layouts do zero text shaping.
+        let metrics = text.ensure_metrics();
         let gauges_width: f32 = (0..3)
             .map(|slot| {
                 let label = if self.compact {
@@ -452,8 +486,6 @@ impl<Message> iced::advanced::Widget<Message, cosmic::Theme, cosmic::Renderer>
             .sum();
         let width = 2.0 * space::S + gauges_width + 2.0 * GROUP_GAP;
         let height = design::RADIAL_GAUGE_SIZE.max(metrics.line_height);
-        text.metrics = Some(metrics);
-        text.drawn_generation = None;
         iced::advanced::layout::atomic(limits, width.ceil(), height.ceil())
     }
 
@@ -543,7 +575,7 @@ impl<Message> iced::advanced::Widget<Message, cosmic::Theme, cosmic::Renderer>
 
 fn watch_update_to_task(update: WatchUpdate) -> Task<Message> {
     match update {
-        WatchUpdate::Rebuild(load) => cosmic::task::message(Message::DeviceLoad(load)),
+        WatchUpdate::Rebuild => cosmic::task::message(Message::DeviceLoadTransition),
         WatchUpdate::Redraw => iced::runtime::task::effect(iced::runtime::Action::Window(
             iced::runtime::window::Action::RedrawAll,
         )),
@@ -625,20 +657,30 @@ fn watch_load_stream(
         if let Err(error) = spawned {
             let unavailable =
                 DeviceLoad::Unavailable(format!("The device's load could not be watched: {error}"));
-            if let LoadChange::Transition(load) = shared.apply(unavailable) {
-                let _ = output.send(WatchUpdate::Rebuild(load)).await;
+            let transition = {
+                let guard = lock(&link);
+                !guard.closed && matches!(shared.apply(unavailable), LoadChange::Transition)
+            };
+            if transition {
+                let _ = output.send(WatchUpdate::Rebuild).await;
             }
             return;
         }
         let _closed = CloseOnDrop(link.clone());
         while let Ok(load) = receiver.recv().await {
-            if lock(&link).closed {
-                break;
-            }
-            let update = match shared.apply(load) {
-                LoadChange::Unchanged => continue,
-                LoadChange::LiveUpdated => WatchUpdate::Redraw,
-                LoadChange::Transition(load) => WatchUpdate::Rebuild(load),
+            // Check `link.closed` and publish into `shared` under `link`'s lock
+            // so a dropped `LoadWatch` can never race with a newer watch to
+            // overwrite `shared` with a stale sample.
+            let update = {
+                let guard = lock(&link);
+                if guard.closed {
+                    break;
+                }
+                match shared.apply(load) {
+                    LoadChange::Unchanged => continue,
+                    LoadChange::LiveUpdated => WatchUpdate::Redraw,
+                    LoadChange::Transition => WatchUpdate::Rebuild,
+                }
             };
             if output.send(update).await.is_err() {
                 break;
@@ -936,10 +978,7 @@ mod tests {
         assert_eq!(shared.generation(), 0);
 
         let first = reading(12, 40, 25);
-        assert_eq!(
-            shared.apply(first.clone()),
-            LoadChange::Transition(first.clone())
-        );
+        assert_eq!(shared.apply(first.clone()), LoadChange::Transition);
         assert_eq!(shared.generation(), 1);
 
         // Identical sample produces no wakeup.
@@ -954,16 +993,34 @@ mod tests {
 
         // Live -> Unavailable triggers a view rebuild.
         let lost = DeviceLoad::Unavailable("fw16 isn't reporting".into());
-        assert_eq!(shared.apply(lost.clone()), LoadChange::Transition(lost));
+        assert_eq!(shared.apply(lost), LoadChange::Transition);
         assert_eq!(shared.generation(), 3);
 
         // Unavailable -> Live triggers a view rebuild.
         let recovered = reading(18, 41, 25);
-        assert_eq!(
-            shared.apply(recovered.clone()),
-            LoadChange::Transition(recovered)
-        );
+        assert_eq!(shared.apply(recovered), LoadChange::Transition);
         assert_eq!(shared.generation(), 4);
+    }
+
+    #[test]
+    fn queued_transition_message_never_clobbers_newer_live_reading() {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let before = crate::app::terminal_output_tests::projections();
+
+        // Waiting -> Live(s1) updates shared cell and queues DeviceLoadTransition.
+        let s1 = reading(12, 40, 25);
+        assert_eq!(app.device_ui.load.apply(s1), LoadChange::Transition);
+        // Before UI drains DeviceLoadTransition, Live(s2) arrives on the watcher.
+        let s2 = reading(77, 81, 25);
+        assert_eq!(
+            app.device_ui.load.apply(s2.clone()),
+            LoadChange::LiveUpdated
+        );
+
+        // Draining the earlier transition message rebuilds without overwriting s2.
+        drop(app.update(Message::DeviceLoadTransition));
+        assert_eq!(app.device_ui.load.get(), s2);
+        assert_eq!(crate::app::terminal_output_tests::projections(), before);
     }
 
     #[test]
@@ -1162,16 +1219,57 @@ mod tests {
         }
         assert!(messages.is_empty());
 
-        // Verify layout bounds stay identical even if re-measured across Waiting, 9%, and 100%.
+        // Verify layout bounds stay identical even if re-measured across Waiting, 9%, and 100%,
+        // and that repeated layouts with unchanged font version reuse cached CaptionMetrics
+        // and drawn_generation without reshaping.
+        let drawn_before = tree.children[0]
+            .state
+            .downcast_ref::<DeviceLoadWidgetState>()
+            .text
+            .borrow()
+            .drawn_generation;
+        let builds_before = tree.children[0]
+            .state
+            .downcast_ref::<DeviceLoadWidgetState>()
+            .text
+            .borrow()
+            .metrics_builds;
+        assert_eq!(builds_before, 1);
+
         let after_node = element
             .as_widget_mut()
             .layout(&mut tree, &renderer, &limits);
         assert_eq!(initial_node.size(), after_node.size());
+        {
+            let text = tree.children[0]
+                .state
+                .downcast_ref::<DeviceLoadWidgetState>()
+                .text
+                .borrow();
+            assert_eq!(
+                text.metrics_builds, 1,
+                "layout must reuse cached CaptionMetrics when font version is unchanged"
+            );
+            assert_eq!(
+                text.drawn_generation, drawn_before,
+                "layout must preserve drawn_generation when metrics did not change"
+            );
+        }
+
         shared.set(DeviceLoad::Waiting);
         let waiting_node = element
             .as_widget_mut()
             .layout(&mut tree, &renderer, &limits);
         assert_eq!(initial_node.size(), waiting_node.size());
+        assert_eq!(
+            tree.children[0]
+                .state
+                .downcast_ref::<DeviceLoadWidgetState>()
+                .text
+                .borrow()
+                .metrics_builds,
+            1
+        );
     }
 
     #[test]
@@ -1204,9 +1302,9 @@ mod tests {
         use cosmic::iced::futures::{StreamExt, stream};
 
         let updates = vec![
-            WatchUpdate::Rebuild(reading(10, 40, 25)),
+            WatchUpdate::Rebuild,
             WatchUpdate::Redraw,
-            WatchUpdate::Rebuild(DeviceLoad::Unavailable("offline".into())),
+            WatchUpdate::Rebuild,
         ];
         let task: Task<Message> =
             iced::Task::run(stream::iter(updates), |update| update).then(watch_update_to_task);
@@ -1218,9 +1316,7 @@ mod tests {
         assert_eq!(actions.len(), 3);
         assert!(matches!(
             actions[0],
-            iced::runtime::Action::Output(cosmic::Action::App(Message::DeviceLoad(
-                DeviceLoad::Live(_)
-            )))
+            iced::runtime::Action::Output(cosmic::Action::App(Message::DeviceLoadTransition))
         ));
         assert!(matches!(
             actions[1],
@@ -1228,9 +1324,7 @@ mod tests {
         ));
         assert!(matches!(
             actions[2],
-            iced::runtime::Action::Output(cosmic::Action::App(Message::DeviceLoad(
-                DeviceLoad::Unavailable(_)
-            )))
+            iced::runtime::Action::Output(cosmic::Action::App(Message::DeviceLoadTransition))
         ));
     }
 }
