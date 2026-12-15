@@ -27,11 +27,58 @@ pub enum DiffRowKind {
     Modification,
 }
 
+/// One displayed line's text, referencing a byte slice of [`DiffModel::before`]
+/// or [`DiffModel::after`] without duplicating unchanged context lines across
+/// inline and split rows. Only lines whose displayed form appends a line-ending
+/// marker (such as `[CRLF]`) allocate owned text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DiffLineText {
+    Before(u32, u32),
+    After(u32, u32),
+    Owned(Box<String>),
+}
+
+impl DiffLineText {
+    #[inline]
+    fn as_str<'a>(&'a self, before: &'a str, after: &'a str) -> &'a str {
+        match self {
+            Self::Before(start, end) => &before[*start as usize..*end as usize],
+            Self::After(start, end) => &after[*start as usize..*end as usize],
+            Self::Owned(text) => text.as_str(),
+        }
+    }
+
+    fn from_slice(before_side: bool, start: usize, end: usize, text: &str) -> Self {
+        match (u32::try_from(start), u32::try_from(end)) {
+            (Ok(start), Ok(end)) => {
+                if before_side {
+                    Self::Before(start, end)
+                } else {
+                    Self::After(start, end)
+                }
+            }
+            _ => Self::Owned(Box::new(text.to_owned())),
+        }
+    }
+}
+
+impl From<&str> for DiffLineText {
+    fn from(text: &str) -> Self {
+        Self::Owned(Box::new(text.to_owned()))
+    }
+}
+
+impl From<String> for DiffLineText {
+    fn from(text: String) -> Self {
+        Self::Owned(Box::new(text))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InlineDiffRow {
     pub old_line: Option<u32>,
     pub new_line: Option<u32>,
-    pub text: String,
+    pub text: DiffLineText,
     pub kind: DiffRowKind,
     /// UTF-8 byte ranges in the displayed text, computed once on the diff worker.
     pub changed: Vec<Range<usize>>,
@@ -41,8 +88,8 @@ pub struct InlineDiffRow {
 pub struct SplitDiffRow {
     pub old_line: Option<u32>,
     pub new_line: Option<u32>,
-    pub old_text: Option<String>,
-    pub new_text: Option<String>,
+    pub old_text: Option<DiffLineText>,
+    pub new_text: Option<DiffLineText>,
     pub kind: DiffRowKind,
     pub old_changed: Vec<Range<usize>>,
     pub new_changed: Vec<Range<usize>>,
@@ -110,32 +157,404 @@ pub struct DiffModel {
     pub syntax: DiffSyntax,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Compact syntax span (16 bytes, `Copy`): UTF-8 byte offsets within a line,
+/// optional RGBA8 foreground color, and bold/italic emphasis flags.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SyntaxSpan {
-    range: Range<usize>,
-    color: Option<[u32; 4]>,
-    font: Option<cosmic::iced::Font>,
+    start: u32,
+    end: u32,
+    rgba: [u8; 4],
+    flags: u8,
+}
+
+impl SyntaxSpan {
+    const BOLD: u8 = 1 << 0;
+    const ITALIC: u8 = 1 << 1;
+    const HAS_COLOR: u8 = 1 << 2;
+
+    fn from_style(
+        range: Range<usize>,
+        color: Option<highlighting::Color>,
+        font_style: Option<highlighting::FontStyle>,
+    ) -> Self {
+        let mut flags = 0u8;
+        let rgba = match color {
+            Some(color) => {
+                flags |= Self::HAS_COLOR;
+                [color.r, color.g, color.b, color.a]
+            }
+            None => [0; 4],
+        };
+        if let Some(style) = font_style {
+            if style.contains(highlighting::FontStyle::BOLD) {
+                flags |= Self::BOLD;
+            }
+            if style.contains(highlighting::FontStyle::ITALIC) {
+                flags |= Self::ITALIC;
+            }
+        }
+        Self {
+            start: u32::try_from(range.start).unwrap_or(u32::MAX),
+            end: u32::try_from(range.end).unwrap_or(u32::MAX),
+            rgba,
+            flags,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn range(self) -> Range<usize> {
+        self.start as usize..self.end as usize
+    }
+
+    #[inline]
+    pub(crate) fn color(self) -> Option<cosmic::iced::Color> {
+        (self.flags & Self::HAS_COLOR != 0).then(|| {
+            cosmic::iced::Color::from_rgba8(
+                self.rgba[0],
+                self.rgba[1],
+                self.rgba[2],
+                self.rgba[3] as f32 / 255.0,
+            )
+        })
+    }
+
+    #[inline]
+    pub(crate) fn font(self) -> Option<cosmic::iced::Font> {
+        crate::syntax_theme::emphasized(
+            cosmic::iced::Font::MONOSPACE,
+            self.flags & Self::BOLD != 0,
+            self.flags & Self::ITALIC != 0,
+        )
+    }
+
+    #[inline]
+    fn has_font_style(self) -> bool {
+        self.flags & (Self::BOLD | Self::ITALIC) != 0
+    }
+
+    #[cfg(test)]
+    fn from_parts(
+        range: Range<usize>,
+        color: Option<cosmic::iced::Color>,
+        font: Option<cosmic::iced::Font>,
+    ) -> Self {
+        let mut flags = 0u8;
+        let rgba = match color {
+            Some(color) => {
+                flags |= Self::HAS_COLOR;
+                [
+                    (color.r * 255.0).round() as u8,
+                    (color.g * 255.0).round() as u8,
+                    (color.b * 255.0).round() as u8,
+                    (color.a * 255.0).round() as u8,
+                ]
+            }
+            None => [0; 4],
+        };
+        if let Some(font) = font {
+            if font.weight == cosmic::iced::font::Weight::Bold {
+                flags |= Self::BOLD;
+            }
+            if font.style == cosmic::iced::font::Style::Italic {
+                flags |= Self::ITALIC;
+            }
+        }
+        Self {
+            start: u32::try_from(range.start).unwrap_or(u32::MAX),
+            end: u32::try_from(range.end).unwrap_or(u32::MAX),
+            rgba,
+            flags,
+        }
+    }
+}
+
+/// Flat, contiguous storage for one palette's highlighted spans across all
+/// lines of a side, avoiding per-line `Vec` heap allocations.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct PackedPalette {
+    spans: Vec<SyntaxSpan>,
+    /// `offsets.len() == line_count + 1` (or empty when `line_count == 0`).
+    offsets: Vec<u32>,
+}
+
+impl PackedPalette {
+    fn with_capacity(lines: usize) -> Self {
+        let mut offsets = Vec::with_capacity(lines.saturating_add(1));
+        offsets.push(0);
+        Self {
+            spans: Vec::with_capacity(lines.saturating_mul(4)),
+            offsets,
+        }
+    }
+
+    fn push_line(&mut self, spans: &[SyntaxSpan]) {
+        if self.offsets.is_empty() {
+            self.offsets.push(0);
+        }
+        self.spans.extend_from_slice(spans);
+        self.offsets
+            .push(u32::try_from(self.spans.len()).expect("syntax spans within u32"));
+    }
+
+    fn line_count(&self) -> usize {
+        self.offsets.len().saturating_sub(1)
+    }
+
+    fn line(&self, index: usize) -> &[SyntaxSpan] {
+        let Some(&start) = self.offsets.get(index) else {
+            return &[];
+        };
+        let Some(&end) = self.offsets.get(index + 1) else {
+            return &[];
+        };
+        &self.spans[start as usize..end as usize]
+    }
+
+    fn shrink_to_fit(&mut self) {
+        self.spans.shrink_to_fit();
+        self.offsets.shrink_to_fit();
+    }
+}
+
+/// One side's highlighted spans for light and (when distinct) dark palettes.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct PackedSyntax {
+    light: PackedPalette,
+    /// `None` when the dark palette is identical to `light` (non-`Auto` themes).
+    dark: Option<PackedPalette>,
+    /// Whether any span carries bold or italic style (affects glyph metrics).
+    has_font_style: bool,
+}
+
+impl PackedSyntax {
+    fn with_capacity(lines: usize, distinct_palettes: bool) -> Self {
+        Self {
+            light: PackedPalette::with_capacity(lines),
+            dark: distinct_palettes.then(|| PackedPalette::with_capacity(lines)),
+            has_font_style: false,
+        }
+    }
+
+    fn push_line(&mut self, light: &[SyntaxSpan], dark: &[SyntaxSpan]) {
+        if !self.has_font_style
+            && (light.iter().any(|span| span.has_font_style())
+                || dark.iter().any(|span| span.has_font_style()))
+        {
+            self.has_font_style = true;
+        }
+        self.light.push_line(light);
+        if let Some(palette) = &mut self.dark {
+            palette.push_line(dark);
+        }
+    }
+
+    fn line_count(&self) -> usize {
+        self.light.line_count()
+    }
+
+    fn line(&self, index: usize, dark: bool) -> &[SyntaxSpan] {
+        if dark && let Some(palette) = &self.dark {
+            palette.line(index)
+        } else {
+            self.light.line(index)
+        }
+    }
+
+    fn has_distinct_palettes(&self) -> bool {
+        self.dark.is_some()
+    }
+
+    fn shrink_to_fit(&mut self) {
+        self.light.shrink_to_fit();
+        if let Some(palette) = &mut self.dark {
+            palette.shrink_to_fit();
+        }
+    }
+}
+
+/// Stride (in lines) between saved parser checkpoints in a cached baseline.
+const BASELINE_CHECKPOINT_STRIDE: usize = 128;
+
+/// Highlighted baseline (`before`) side together with sparse lexical state
+/// checkpoints so edits only reparse the changed region and at most
+/// `BASELINE_CHECKPOINT_STRIDE - 1` leading/trailing lines.
+#[derive(Debug)]
+struct CachedBaseline {
+    lines: PackedSyntax,
+    /// Parser `(ParseState, ScopeStack)` before line `i * BASELINE_CHECKPOINT_STRIDE`.
+    checkpoints: Vec<(parsing::ParseState, parsing::ScopeStack)>,
+}
+
+#[derive(Debug, Clone, Default)]
+enum DiffSyntaxNew {
+    #[default]
+    SameAsOld,
+    Patched {
+        /// Leading lines shared directly with `old[0..prefix]`.
+        prefix: usize,
+        /// Newly highlighted lines for `prefix..prefix + middle.line_count()`.
+        middle: Arc<PackedSyntax>,
+        /// Starting line index in `old` for the shared trailing suffix.
+        /// Equal to `old.lines.line_count()` when no suffix lines are shared.
+        suffix_old_start: usize,
+    },
 }
 
 /// Full-side lexical state, cached for the light and dark palettes of one
 /// syntax theme. A context row can have different syntax on each side after a
 /// comment delimiter changes.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default)]
 pub struct DiffSyntax {
-    old: Arc<SyntaxLines>,
-    new: Arc<SyntaxLines>,
+    old: Option<Arc<CachedBaseline>>,
+    new: DiffSyntaxNew,
     /// Which palette pair `old` and `new` were coloured from. Two models built
     /// from the same text under different themes are genuinely different
     /// models, so this belongs in the identity the cache compares.
     theme: crate::settings::SyntaxTheme,
 }
 
+impl PartialEq for DiffSyntax {
+    fn eq(&self, other: &Self) -> bool {
+        if self.theme != other.theme {
+            return false;
+        }
+        let old_eq = match (&self.old, &other.old) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b) || a.lines == b.lines,
+            (Some(a), None) | (None, Some(a)) => a.lines.line_count() == 0,
+        };
+        if !old_eq {
+            return false;
+        }
+        if matches!(
+            (&self.new, &other.new),
+            (DiffSyntaxNew::SameAsOld, DiffSyntaxNew::SameAsOld)
+        ) {
+            return true;
+        }
+        let new_len = self.new_line_count();
+        if new_len != other.new_line_count() {
+            return false;
+        }
+        for dark in [false, true] {
+            for index in 0..new_len {
+                let line = Some((index + 1) as u32);
+                if self.line(false, line, dark) != other.line(false, line, dark) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+}
+
+impl Eq for DiffSyntax {}
+
 impl DiffSyntax {
     pub fn line(&self, old: bool, line: Option<u32>, dark: bool) -> &[SyntaxSpan] {
-        let side = if old { &self.old } else { &self.new };
-        line.and_then(|line| line.checked_sub(1))
-            .and_then(|line| side[usize::from(dark)].get(line as usize))
-            .map_or(&[], Vec::as_slice)
+        let Some(index) = line
+            .and_then(|line| line.checked_sub(1))
+            .map(|line| line as usize)
+        else {
+            return &[];
+        };
+        let Some(baseline) = &self.old else {
+            return &[];
+        };
+        if old {
+            return baseline.lines.line(index, dark);
+        }
+        match &self.new {
+            DiffSyntaxNew::SameAsOld => baseline.lines.line(index, dark),
+            DiffSyntaxNew::Patched {
+                prefix,
+                middle,
+                suffix_old_start,
+            } => {
+                if index < *prefix {
+                    baseline.lines.line(index, dark)
+                } else if index < *prefix + middle.line_count() {
+                    middle.line(index - *prefix, dark)
+                } else {
+                    baseline.lines.line(
+                        *suffix_old_start + (index - *prefix - middle.line_count()),
+                        dark,
+                    )
+                }
+            }
+        }
+    }
+
+    fn new_line_count(&self) -> usize {
+        let Some(baseline) = &self.old else {
+            return 0;
+        };
+        let old_len = baseline.lines.line_count();
+        match &self.new {
+            DiffSyntaxNew::SameAsOld => old_len,
+            DiffSyntaxNew::Patched {
+                prefix,
+                middle,
+                suffix_old_start,
+            } => *prefix + middle.line_count() + old_len.saturating_sub(*suffix_old_start),
+        }
+    }
+
+    fn has_distinct_palettes(&self) -> bool {
+        self.old
+            .as_ref()
+            .is_some_and(|baseline| baseline.lines.has_distinct_palettes())
+            || matches!(&self.new, DiffSyntaxNew::Patched { middle, .. } if middle.has_distinct_palettes())
+    }
+
+    fn has_font_style(&self) -> bool {
+        self.old
+            .as_ref()
+            .is_some_and(|baseline| baseline.lines.has_font_style)
+            || matches!(&self.new, DiffSyntaxNew::Patched { middle, .. } if middle.has_font_style)
+    }
+
+    /// Whether context row `(old_line, new_line)` is guaranteed to have
+    /// identical syntax spans on both sides (so measurement need not repeat it).
+    fn context_sides_share_syntax(&self, old_line: Option<u32>, new_line: Option<u32>) -> bool {
+        let (Some(old_idx), Some(new_idx)) = (
+            old_line
+                .and_then(|line| line.checked_sub(1))
+                .map(|line| line as usize),
+            new_line
+                .and_then(|line| line.checked_sub(1))
+                .map(|line| line as usize),
+        ) else {
+            return false;
+        };
+        match &self.new {
+            DiffSyntaxNew::SameAsOld => old_idx == new_idx,
+            DiffSyntaxNew::Patched {
+                prefix,
+                middle,
+                suffix_old_start,
+            } => {
+                (new_idx < *prefix && old_idx == new_idx)
+                    || (new_idx >= *prefix + middle.line_count()
+                        && old_idx == *suffix_old_start + (new_idx - *prefix - middle.line_count()))
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn to_side_lines(&self, old: bool) -> SyntaxLines {
+        let count = if old {
+            self.old
+                .as_ref()
+                .map_or(0, |baseline| baseline.lines.line_count())
+        } else {
+            self.new_line_count()
+        };
+        [false, true].map(|dark| {
+            (0..count)
+                .map(|index| self.line(old, Some((index + 1) as u32), dark).to_vec())
+                .collect()
+        })
     }
 }
 
@@ -181,7 +600,8 @@ pub(crate) fn highlighter_settings(
 }
 
 /// One text's highlighted lines, the light palette first and the dark second.
-pub(crate) type SyntaxLines = [Vec<Vec<SyntaxSpan>>; 2];
+#[cfg(any(test, feature = "test-support"))]
+pub type SyntaxLines = [Vec<Vec<SyntaxSpan>>; 2];
 
 /// Immutable grammar/theme tables, identical to iced's highlighter. Parsing is
 /// theme-independent: advance one parser and scope stack, then color each scope
@@ -457,6 +877,7 @@ struct HighlightParser {
     parser: parsing::ParseState,
     stack: parsing::ScopeStack,
     highlighters: [highlighting::Highlighter<'static>; 2],
+    distinct_palettes: bool,
     styles: HashMap<Vec<parsing::Scope>, [highlighting::StyleModifier; 2]>,
 }
 
@@ -472,13 +893,18 @@ impl HighlightParser {
     ) -> Self {
         let syntax = syntax_for(syntaxes.syntaxes(), token);
         let parser = parsing::ParseState::new(syntax);
+        let light_theme = crate::syntax_theme::syntect_theme(theme, false);
+        let dark_theme = crate::syntax_theme::syntect_theme(theme, true);
+        let distinct_palettes = !std::ptr::eq(light_theme, dark_theme);
         Self {
             syntaxes,
             parser,
             stack: parsing::ScopeStack::new(),
-            highlighters: [false, true].map(|dark| {
-                highlighting::Highlighter::new(crate::syntax_theme::syntect_theme(theme, dark))
-            }),
+            highlighters: [
+                highlighting::Highlighter::new(light_theme),
+                highlighting::Highlighter::new(dark_theme),
+            ],
+            distinct_palettes,
             styles: HashMap::new(),
         }
     }
@@ -488,17 +914,28 @@ impl HighlightParser {
         line: &str,
         cancellation: &CancellationToken,
     ) -> Result<[Vec<SyntaxSpan>; 2], Cancelled> {
+        let mut spans: [Vec<SyntaxSpan>; 2] = Default::default();
+        self.line_into(line, &mut spans, true, cancellation)?;
+        Ok(spans)
+    }
+
+    fn line_into(
+        &mut self,
+        line: &str,
+        spans: &mut [Vec<SyntaxSpan>; 2],
+        fill_both: bool,
+        cancellation: &CancellationToken,
+    ) -> Result<(), Cancelled> {
         check_cancelled(cancellation)?;
-        let line = line
-            .strip_suffix("\r\n")
-            .or_else(|| line.strip_suffix('\n'))
-            .unwrap_or(line);
+        spans[0].clear();
+        spans[1].clear();
+        let line = strip_line_ending(line);
         let ops = self
             .parser
             .parse_line(line, &self.syntaxes.0)
             .unwrap_or_default();
         check_cancelled(cancellation)?;
-        let mut spans: [Vec<SyntaxSpan>; 2] = Default::default();
+        let emit_dark = self.distinct_palettes || fill_both;
         let mut start = 0;
         // Apply even zero-length operations: they carry multiline lexical
         // state. This is iced's scope iteration, shared across both themes.
@@ -514,6 +951,7 @@ impl HighlightParser {
                 let Self {
                     stack,
                     highlighters,
+                    distinct_palettes,
                     styles,
                     ..
                 } = &mut *self;
@@ -522,9 +960,13 @@ impl HighlightParser {
                     &line[start..end],
                     |scopes| {
                         styles.get(scopes).copied().unwrap_or_else(|| {
-                            let resolved = highlighters
-                                .each_ref()
-                                .map(|highlighter| highlighter.style_mod_for_stack(scopes));
+                            let light = highlighters[0].style_mod_for_stack(scopes);
+                            let dark = if *distinct_palettes {
+                                highlighters[1].style_mod_for_stack(scopes)
+                            } else {
+                                light
+                            };
+                            let resolved = [light, dark];
                             if styles.len() < 4096 {
                                 styles.insert(scopes.to_vec(), resolved);
                             }
@@ -532,31 +974,23 @@ impl HighlightParser {
                         })
                     },
                 );
-                for (palette, style) in resolved.into_iter().enumerate() {
-                    let color = style.foreground.map(|color| {
-                        let color = cosmic::iced::Color::from_rgba8(
-                            color.r,
-                            color.g,
-                            color.b,
-                            color.a as f32 / 255.0,
-                        );
-                        [
-                            color.r.to_bits(),
-                            color.g.to_bits(),
-                            color.b.to_bits(),
-                            color.a.to_bits(),
-                        ]
-                    });
-                    // The diff's own font replaces the family where it is drawn.
-                    let font = crate::syntax_theme::token_font(
-                        cosmic::iced::Font::MONOSPACE,
-                        style.font_style,
-                    );
-                    spans[palette].push(SyntaxSpan {
-                        range: start..end,
-                        color,
-                        font,
-                    });
+                let light_span = SyntaxSpan::from_style(
+                    start..end,
+                    resolved[0].foreground,
+                    resolved[0].font_style,
+                );
+                spans[0].push(light_span);
+                if emit_dark {
+                    let dark_span = if self.distinct_palettes {
+                        SyntaxSpan::from_style(
+                            start..end,
+                            resolved[1].foreground,
+                            resolved[1].font_style,
+                        )
+                    } else {
+                        light_span
+                    };
+                    spans[1].push(dark_span);
                 }
             }
             if let Some(op) = op {
@@ -565,8 +999,219 @@ impl HighlightParser {
             start = end;
         }
 
-        Ok(spans)
+        Ok(())
     }
+
+    fn advance_state_only(
+        &mut self,
+        line: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<(), Cancelled> {
+        check_cancelled(cancellation)?;
+        let line = strip_line_ending(line);
+        let ops = self
+            .parser
+            .parse_line(line, &self.syntaxes.0)
+            .unwrap_or_default();
+        check_cancelled(cancellation)?;
+        for (_, op) in ops {
+            let _ = self.stack.apply(&op);
+        }
+        Ok(())
+    }
+}
+
+fn strip_line_ending(line: &str) -> &str {
+    line.strip_suffix("\r\n")
+        .or_else(|| line.strip_suffix('\n'))
+        .unwrap_or(line)
+}
+
+struct BaselineCacheEntry {
+    text: Option<Weak<str>>,
+    len: usize,
+    hash: blake3::Hash,
+    token: String,
+    theme: crate::settings::SyntaxTheme,
+    baseline: Weak<CachedBaseline>,
+}
+
+static BASELINE_SYNTAX_CACHE: LazyLock<std::sync::Mutex<Vec<BaselineCacheEntry>>> =
+    LazyLock::new(|| std::sync::Mutex::new(Vec::new()));
+
+#[cfg(test)]
+thread_local! {
+    static THREAD_BASELINE_HIGHLIGHT_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn baseline_highlight_build_count() -> usize {
+    THREAD_BASELINE_HIGHLIGHT_BUILDS.with(std::cell::Cell::get)
+}
+
+impl Drop for CachedBaseline {
+    fn drop(&mut self) {
+        // The last strong `Arc<CachedBaseline>` has already dropped its count
+        // to zero. Prune the dead cache entry immediately so its `Weak<str>`
+        // does not keep `before`'s inline `ArcInner<str>` bytes allocated until
+        // an unrelated lookup. No `Arc<CachedBaseline>` is ever dropped while
+        // `BASELINE_SYNTAX_CACHE` is locked, so this cannot deadlock.
+        let mut cache = BASELINE_SYNTAX_CACHE
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        prune_baseline_cache(&mut cache);
+    }
+}
+
+fn prune_baseline_cache(cache: &mut Vec<BaselineCacheEntry>) {
+    cache.retain_mut(|entry| {
+        if entry.baseline.strong_count() == 0 {
+            return false;
+        }
+        if entry
+            .text
+            .as_ref()
+            .is_some_and(|text| text.strong_count() == 0)
+        {
+            entry.text = None;
+        }
+        true
+    });
+}
+
+fn lookup_cached_baseline(
+    before_arc: Option<&Arc<str>>,
+    before: &str,
+    token: &str,
+    theme: crate::settings::SyntaxTheme,
+) -> (Option<Arc<CachedBaseline>>, Option<blake3::Hash>) {
+    let mut found = None;
+    {
+        let mut cache = BASELINE_SYNTAX_CACHE
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        prune_baseline_cache(&mut cache);
+        if let Some(before_arc) = before_arc {
+            for entry in &*cache {
+                if entry.token == token
+                    && entry.theme == theme
+                    && entry
+                        .text
+                        .as_ref()
+                        .and_then(Weak::upgrade)
+                        .is_some_and(|alive| Arc::ptr_eq(&alive, before_arc))
+                    && let Some(baseline) = entry.baseline.upgrade()
+                {
+                    found = Some(baseline);
+                    break;
+                }
+            }
+        }
+        if found.is_none() && cache.is_empty() {
+            return (None, None);
+        }
+    }
+    if let Some(baseline) = found {
+        return (Some(baseline), None);
+    }
+    let hash = blake3::hash(before.as_bytes());
+    {
+        let mut cache = BASELINE_SYNTAX_CACHE
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        prune_baseline_cache(&mut cache);
+        for entry in &mut *cache {
+            if entry.len == before.len()
+                && entry.hash == hash
+                && entry.token == token
+                && entry.theme == theme
+                && let Some(baseline) = entry.baseline.upgrade()
+            {
+                if let Some(before_arc) = before_arc
+                    && entry.text.is_none()
+                {
+                    entry.text = Some(Arc::downgrade(before_arc));
+                }
+                found = Some(baseline);
+                break;
+            }
+        }
+    }
+    (found, Some(hash))
+}
+
+fn store_cached_baseline(
+    before_arc: Option<&Arc<str>>,
+    before: &str,
+    hash: Option<blake3::Hash>,
+    token: &str,
+    theme: crate::settings::SyntaxTheme,
+    baseline: &Arc<CachedBaseline>,
+) {
+    let hash = hash.unwrap_or_else(|| blake3::hash(before.as_bytes()));
+    let mut cache = BASELINE_SYNTAX_CACHE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    prune_baseline_cache(&mut cache);
+    if cache.len() >= 64 {
+        cache.remove(0);
+    }
+    cache.push(BaselineCacheEntry {
+        text: before_arc.map(Arc::downgrade),
+        len: before.len(),
+        hash,
+        token: token.to_owned(),
+        theme,
+        baseline: Arc::downgrade(baseline),
+    });
+}
+
+fn build_baseline_syntax(
+    old_lines: &[&str],
+    parser: &mut HighlightParser,
+    scratch: &mut [Vec<SyntaxSpan>; 2],
+    cancellation: &CancellationToken,
+) -> Result<Arc<CachedBaseline>, Cancelled> {
+    #[cfg(test)]
+    THREAD_BASELINE_HIGHLIGHT_BUILDS.with(|count| count.set(count.get() + 1));
+    let mut lines = PackedSyntax::with_capacity(old_lines.len(), parser.distinct_palettes);
+    let mut checkpoints = Vec::with_capacity(old_lines.len() / BASELINE_CHECKPOINT_STRIDE + 1);
+    for (index, line) in old_lines.iter().enumerate() {
+        if index.is_multiple_of(BASELINE_CHECKPOINT_STRIDE) {
+            checkpoints.push((parser.parser.clone(), parser.stack.clone()));
+        }
+        parser.line_into(line, scratch, false, cancellation)?;
+        lines.push_line(&scratch[0], &scratch[1]);
+    }
+    if old_lines.len().is_multiple_of(BASELINE_CHECKPOINT_STRIDE) {
+        checkpoints.push((parser.parser.clone(), parser.stack.clone()));
+    }
+    lines.shrink_to_fit();
+    Ok(Arc::new(CachedBaseline { lines, checkpoints }))
+}
+
+fn baseline_state_at(
+    baseline: &CachedBaseline,
+    old_lines: &[&str],
+    target: usize,
+    known: Option<(usize, &(parsing::ParseState, parsing::ScopeStack))>,
+    parser: &mut HighlightParser,
+    cancellation: &CancellationToken,
+) -> Result<(parsing::ParseState, parsing::ScopeStack), Cancelled> {
+    let cp_index = target / BASELINE_CHECKPOINT_STRIDE;
+    let cp_line = cp_index * BASELINE_CHECKPOINT_STRIDE;
+    let (start_line, (state_parser, state_stack)) = match known {
+        Some((known_line, known_state)) if known_line <= target && known_line >= cp_line => {
+            (known_line, known_state.clone())
+        }
+        _ => (cp_line, baseline.checkpoints[cp_index].clone()),
+    };
+    parser.parser = state_parser;
+    parser.stack = state_stack;
+    for line in &old_lines[start_line..target] {
+        parser.advance_state_only(line, cancellation)?;
+    }
+    Ok((parser.parser.clone(), parser.stack.clone()))
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -596,8 +1241,39 @@ pub fn highlight_comparison(
     theme: crate::settings::SyntaxTheme,
     cancellation: &CancellationToken,
 ) -> Result<DiffSyntax, Cancelled> {
+    highlight_comparison_inner(None, before, after, path, theme, cancellation)
+}
+
+fn highlight_comparison_inner(
+    before_arc: Option<&Arc<str>>,
+    before: &str,
+    after: &str,
+    path: &Path,
+    theme: crate::settings::SyntaxTheme,
+    cancellation: &CancellationToken,
+) -> Result<DiffSyntax, Cancelled> {
     check_cancelled(cancellation)?;
     let settings = highlighter_settings(path, theme, false);
+    let (cached, hash) = lookup_cached_baseline(before_arc, before, &settings.token, theme);
+    if before == after {
+        let baseline = match cached {
+            Some(baseline) => baseline,
+            None => {
+                let old_lines: Vec<_> = before.split_inclusive('\n').collect();
+                let mut parser = HighlightParser::new(&settings.token, theme);
+                let mut scratch: [Vec<SyntaxSpan>; 2] = Default::default();
+                let baseline =
+                    build_baseline_syntax(&old_lines, &mut parser, &mut scratch, cancellation)?;
+                store_cached_baseline(before_arc, before, hash, &settings.token, theme, &baseline);
+                baseline
+            }
+        };
+        return Ok(DiffSyntax {
+            old: Some(baseline),
+            new: DiffSyntaxNew::SameAsOld,
+            theme,
+        });
+    }
     let old_lines: Vec<_> = before.split_inclusive('\n').collect();
     let new_lines: Vec<_> = after.split_inclusive('\n').collect();
     let prefix = old_lines
@@ -612,77 +1288,116 @@ pub fn highlight_comparison(
         .take_while(|(old, new)| old == new)
         .count();
     let mut parser = HighlightParser::new(&settings.token, theme);
-    let mut prefix_state = None;
-    let mut suffix_state = None;
-    let mut suffix_next_state = None;
-    let mut old: SyntaxLines = Default::default();
-    for index in 0..=old_lines.len() {
-        if index == prefix {
-            prefix_state = Some((parser.parser.clone(), parser.stack.clone()));
+    let mut scratch: [Vec<SyntaxSpan>; 2] = Default::default();
+    let baseline = match cached {
+        Some(baseline) => baseline,
+        None => {
+            let baseline =
+                build_baseline_syntax(&old_lines, &mut parser, &mut scratch, cancellation)?;
+            store_cached_baseline(before_arc, before, hash, &settings.token, theme, &baseline);
+            baseline
         }
-        if index == old_lines.len() - suffix {
-            suffix_state = Some((parser.parser.clone(), parser.stack.clone()));
-        }
-        if suffix > 0 && index == old_lines.len() - suffix + 1 {
-            suffix_next_state = Some((parser.parser.clone(), parser.stack.clone()));
-        }
-        if let Some(line) = old_lines.get(index) {
-            for (lines, spans) in old.iter_mut().zip(parser.line(line, cancellation)?) {
-                lines.push(spans);
-            }
-        }
-    }
-    if before == after {
-        let old = Arc::new(old);
-        return Ok(DiffSyntax {
-            new: Arc::clone(&old),
-            old,
-            theme,
-        });
-    }
-    (parser.parser, parser.stack) = prefix_state.expect("prefix is inside the old side");
-    let mut new: SyntaxLines = std::array::from_fn(|palette| old[palette][..prefix].to_vec());
+    };
+    let prefix_state = baseline_state_at(
+        &baseline,
+        &old_lines,
+        prefix,
+        None,
+        &mut parser,
+        cancellation,
+    )?;
+    let suffix_old_pos = old_lines.len() - suffix;
+    let suffix_state = baseline_state_at(
+        &baseline,
+        &old_lines,
+        suffix_old_pos,
+        Some((prefix, &prefix_state)),
+        &mut parser,
+        cancellation,
+    )?;
+    let suffix_next_state = if suffix > 0 {
+        let mut next = suffix_state.clone();
+        parser.parser = next.0;
+        parser.stack = next.1;
+        parser.advance_state_only(old_lines[suffix_old_pos], cancellation)?;
+        next = (parser.parser.clone(), parser.stack.clone());
+        Some(next)
+    } else {
+        None
+    };
+
+    (parser.parser, parser.stack) = prefix_state;
+    let edited_len = new_lines.len() - prefix - suffix;
+    let mut middle = PackedSyntax::with_capacity(edited_len + 1, parser.distinct_palettes);
     for line in &new_lines[prefix..new_lines.len() - suffix] {
-        for (lines, spans) in new.iter_mut().zip(parser.line(line, cancellation)?) {
-            lines.push(spans);
-        }
+        parser.line_into(line, &mut scratch, false, cancellation)?;
+        middle.push_line(&scratch[0], &scratch[1]);
     }
-    let (suffix_parser, suffix_stack) = suffix_state.expect("suffix is inside the old side");
+    let (suffix_parser, suffix_stack) = suffix_state;
     let mut reused_suffix = suffix;
     let mut can_reuse = parser.parser == suffix_parser && parser.stack == suffix_stack;
     if !can_reuse && suffix > 0 {
         // Inserting a header changes first-line state. One matching suffix
         // line can establish convergence without reparsing the whole file.
-        for (lines, spans) in new
-            .iter_mut()
-            .zip(parser.line(new_lines[new_lines.len() - suffix], cancellation)?)
-        {
-            lines.push(spans);
-        }
+        parser.line_into(
+            new_lines[new_lines.len() - suffix],
+            &mut scratch,
+            false,
+            cancellation,
+        )?;
+        middle.push_line(&scratch[0], &scratch[1]);
         reused_suffix -= 1;
         let (next_parser, next_stack) =
             suffix_next_state.expect("nonempty suffix has an end state");
         can_reuse = parser.parser == next_parser && parser.stack == next_stack;
     }
-    if can_reuse {
-        for (new, old) in new.iter_mut().zip(&old) {
-            for spans in &old[old.len() - reused_suffix..] {
-                check_cancelled(cancellation)?;
-                new.push(spans.clone());
-            }
-        }
+    let suffix_old_start = if can_reuse {
+        old_lines.len() - reused_suffix
     } else {
         for line in &new_lines[new_lines.len() - reused_suffix..] {
-            for (lines, spans) in new.iter_mut().zip(parser.line(line, cancellation)?) {
-                lines.push(spans);
-            }
+            parser.line_into(line, &mut scratch, false, cancellation)?;
+            middle.push_line(&scratch[0], &scratch[1]);
         }
-    }
+        old_lines.len()
+    };
+    middle.shrink_to_fit();
     Ok(DiffSyntax {
-        old: Arc::new(old),
-        new: Arc::new(new),
+        old: Some(baseline),
+        new: DiffSyntaxNew::Patched {
+            prefix,
+            middle: Arc::new(middle),
+            suffix_old_start,
+        },
         theme,
     })
+}
+
+/// Computes 0-based source line indices in `after` that are added or modified
+/// relative to `before`. Runs only the line diff — no row construction,
+/// intraline alignment, syntax highlighting, or text shaping.
+pub fn diff_added_source_lines(
+    before: &str,
+    after: &str,
+    cancellation: &CancellationToken,
+) -> Result<Vec<usize>, Cancelled> {
+    check_cancelled(cancellation)?;
+    if before == after {
+        return Ok(Vec::new());
+    }
+    let input = InternedInput::new(before, after);
+    check_cancelled(cancellation)?;
+    let mut diff = Diff::compute(Algorithm::Histogram, &input);
+    check_cancelled(cancellation)?;
+    diff.postprocess_lines(&input);
+    check_cancelled(cancellation)?;
+    let mut additions = Vec::new();
+    for hunk in diff.hunks() {
+        check_cancelled(cancellation)?;
+        for line in hunk.after.start..hunk.after.end {
+            additions.push(line as usize);
+        }
+    }
+    Ok(additions)
 }
 
 #[derive(Debug)]
@@ -700,11 +1415,11 @@ fn check_cancelled(cancellation: &CancellationToken) -> Result<(), Cancelled> {
 ///
 /// Uses the same rows, syntax, and native metrics as repository comparisons,
 /// without invoking Git. `None` means cancellation; no partial model is exposed.
-/// Pass an existing `Arc<str>` to retain the baseline without copying its bytes.
+/// Pass existing `Arc<str>` values to retain both sides without copying bytes.
 /// Widths are measured in `font`'s family, which the surface renders with.
 pub fn build_document_diff(
     before: impl Into<Arc<str>>,
-    after: &str,
+    after: impl Into<Arc<str>>,
     path: &Path,
     theme: crate::settings::SyntaxTheme,
     font: cosmic::iced::Font,
@@ -712,11 +1427,257 @@ pub fn build_document_diff(
 ) -> Option<DiffModel> {
     check_cancelled(cancellation).ok()?;
     let before = before.into();
-    let mut model = build_diff_rows(&before, after, cancellation).ok()?;
-    model.syntax = highlight_comparison(&before, after, path, theme, cancellation).ok()?;
+    let after = after.into();
+    let mut model = build_diff_rows(&before, &after, cancellation).ok()?;
+    model.syntax =
+        highlight_comparison_inner(Some(&before), &before, &after, path, theme, cancellation)
+            .ok()?;
     measure_diff(&mut model, font, cancellation).ok()?;
     check_cancelled(cancellation).ok()?;
     Some(model)
+}
+
+#[inline]
+fn is_printable_ascii(text: &str) -> bool {
+    text.bytes().all(|byte| (0x20..=0x7E).contains(&byte))
+}
+
+#[derive(Debug, Clone, Copy)]
+enum MonospaceMetric {
+    /// Every printable ASCII character (`0x20..=0x7E`) and common ligature/kerning
+    /// sequence shapes to exact multiples of `cell_width` at [`DIFF_FONT_SIZE`].
+    Fixed(f32),
+    /// Proportional or non-uniform glyph advances; must shape through a worker buffer.
+    Proportional,
+}
+
+/// Worker-local font database and reusable [`cosmic_text::FontSystem`] pool,
+/// snapshotted once per application font version so background diff measurement
+/// never contends on iced's global `font_system().write()` lock.
+struct DiffFonts {
+    version: cosmic::iced::advanced::graphics::text::Version,
+    db: cosmic::iced::advanced::graphics::text::cosmic_text::fontdb::Database,
+    locale: String,
+    idle: std::sync::Mutex<Vec<cosmic::iced::advanced::graphics::text::cosmic_text::FontSystem>>,
+    monospace: std::sync::Mutex<HashMap<cosmic::iced::Font, MonospaceMetric>>,
+}
+
+impl DiffFonts {
+    fn current() -> Arc<Self> {
+        use cosmic::iced::advanced::graphics::text as graphics_text;
+        static CURRENT: std::sync::Mutex<Option<Arc<DiffFonts>>> = std::sync::Mutex::new(None);
+        // Never block behind a UI-thread `font_system().write()` when a
+        // snapshotted font database is already available.
+        let version = graphics_text::font_system()
+            .try_read()
+            .ok()
+            .map(|system| system.version());
+        {
+            let current = CURRENT.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(fonts) = current.as_ref()
+                && version.is_none_or(|version| fonts.version == version)
+            {
+                return Arc::clone(fonts);
+            }
+        }
+        let (version, db, locale) = {
+            let mut system = graphics_text::font_system().write().expect("font system");
+            (
+                system.version(),
+                system.db().clone(),
+                system.raw().locale().to_owned(),
+            )
+        };
+        let mut current = CURRENT.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(fonts) = current.as_ref().filter(|fonts| fonts.version == version) {
+            return Arc::clone(fonts);
+        }
+        let fonts = Arc::new(Self {
+            version,
+            db,
+            locale,
+            idle: std::sync::Mutex::default(),
+            monospace: std::sync::Mutex::default(),
+        });
+        *current = Some(Arc::clone(&fonts));
+        fonts
+    }
+
+    fn checkout(&self) -> cosmic::iced::advanced::graphics::text::cosmic_text::FontSystem {
+        self.idle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop()
+            .unwrap_or_else(|| {
+                cosmic::iced::advanced::graphics::text::cosmic_text::FontSystem::new_with_locale_and_db(
+                    self.locale.clone(),
+                    self.db.clone(),
+                )
+            })
+    }
+
+    fn checkin(&self, system: cosmic::iced::advanced::graphics::text::cosmic_text::FontSystem) {
+        let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
+        if idle.len() < 4 {
+            idle.push(system);
+        }
+    }
+
+    fn cached_metric(&self, font: cosmic::iced::Font) -> Option<MonospaceMetric> {
+        self.monospace
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&font)
+            .copied()
+    }
+
+    fn cache_metric(&self, font: cosmic::iced::Font, metric: MonospaceMetric) {
+        let mut cache = self.monospace.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.len() < 128 {
+            cache.insert(font, metric);
+        }
+    }
+}
+
+struct WorkerShaper {
+    fonts: Arc<DiffFonts>,
+    system: Option<cosmic::iced::advanced::graphics::text::cosmic_text::FontSystem>,
+    buffer: cosmic::iced::advanced::graphics::text::cosmic_text::Buffer,
+}
+
+impl WorkerShaper {
+    fn new() -> Self {
+        use cosmic::iced::advanced::graphics::text::cosmic_text;
+        let fonts = DiffFonts::current();
+        let mut system = fonts.checkout();
+        let mut buffer = cosmic_text::Buffer::new(
+            &mut system,
+            cosmic_text::Metrics::new(DIFF_FONT_SIZE, DIFF_LINE_HEIGHT),
+        );
+        buffer.set_wrap(cosmic_text::Wrap::None);
+        buffer.set_size(Some(f32::INFINITY), Some(f32::INFINITY));
+        Self {
+            fonts,
+            system: Some(system),
+            buffer,
+        }
+    }
+
+    fn shape_plain(&mut self, text: &str, font: cosmic::iced::Font) -> f32 {
+        use cosmic::iced::advanced::graphics::text::{self as graphics_text, cosmic_text};
+        if text.is_empty() {
+            return 0.0;
+        }
+        let attrs = graphics_text::to_attributes(font);
+        self.buffer
+            .set_text(text, &attrs, cosmic_text::Shaping::Advanced, None);
+        let system = self.system.as_mut().expect("active worker font system");
+        self.buffer.shape_until_scroll(system, false);
+        graphics_text::measure(&self.buffer).0.width
+    }
+
+    fn shape_spans(
+        &mut self,
+        text: &str,
+        spans: &[(Range<usize>, cosmic::iced::Font)],
+        base_font: cosmic::iced::Font,
+    ) -> f32 {
+        use cosmic::iced::advanced::graphics::text::{self as graphics_text, cosmic_text};
+        if text.is_empty() {
+            return 0.0;
+        }
+        let base_attrs = graphics_text::to_attributes(base_font);
+        self.buffer.set_rich_text(
+            spans.iter().enumerate().map(|(index, (range, font))| {
+                (
+                    &text[range.clone()],
+                    graphics_text::to_attributes(*font).metadata(index),
+                )
+            }),
+            &base_attrs,
+            cosmic_text::Shaping::Advanced,
+            Some(cosmic_text::Align::Left),
+        );
+        let system = self.system.as_mut().expect("active worker font system");
+        self.buffer.shape_until_scroll(system, false);
+        graphics_text::measure(&self.buffer).0.width
+    }
+
+    fn monospace_metric(&mut self, font: cosmic::iced::Font) -> MonospaceMetric {
+        if let Some(metric) = self.fonts.cached_metric(font) {
+            return metric;
+        }
+        let metric = self.probe_monospace(font);
+        self.fonts.cache_metric(font, metric);
+        metric
+    }
+
+    fn probe_monospace(&mut self, font: cosmic::iced::Font) -> MonospaceMetric {
+        use cosmic::iced::advanced::graphics::text::{self as graphics_text, cosmic_text};
+        const ASCII_COUNT: usize = 95; // 0x20..=0x7E
+        let mut ascii = String::with_capacity(ASCII_COUNT);
+        for byte in 0x20u8..=0x7Eu8 {
+            ascii.push(byte as char);
+        }
+        let attrs = graphics_text::to_attributes(font);
+        self.buffer
+            .set_text(&ascii, &attrs, cosmic_text::Shaping::Advanced, None);
+        let system = self.system.as_mut().expect("active worker font system");
+        self.buffer.shape_until_scroll(system, false);
+        let mut runs = self.buffer.layout_runs();
+        let Some(run) = runs.next() else {
+            return MonospaceMetric::Proportional;
+        };
+        if runs.next().is_some() || run.glyphs.len() != ASCII_COUNT {
+            return MonospaceMetric::Proportional;
+        }
+        let cell = run.glyphs[0].w;
+        if !cell.is_finite() || cell <= 0.0 {
+            return MonospaceMetric::Proportional;
+        }
+        if !run.glyphs.iter().all(|glyph| (glyph.w - cell).abs() < 1e-4) {
+            return MonospaceMetric::Proportional;
+        }
+        if (run.line_w - ASCII_COUNT as f32 * cell).abs() > 0.01 {
+            return MonospaceMetric::Proportional;
+        }
+        // Verify common coding ligatures and Latin kerning pairs preserve exact cell multiples.
+        const PROBE: &str = "!= == === -> => |> ffi ffl fi fl AV To Wa";
+        let probe_width = self.shape_plain(PROBE, font);
+        if (probe_width - PROBE.len() as f32 * cell).abs() > 0.01 {
+            return MonospaceMetric::Proportional;
+        }
+        MonospaceMetric::Fixed(cell)
+    }
+
+    /// Returns `Some(cell_width)` when `font` and all of its bold/italic
+    /// emphasis variants share the exact same fixed ASCII cell width.
+    fn uniform_monospace_cell(&mut self, font: cosmic::iced::Font, styled: bool) -> Option<f32> {
+        let MonospaceMetric::Fixed(base) = self.monospace_metric(font) else {
+            return None;
+        };
+        if !styled {
+            return Some(base);
+        }
+        for (bold, italic) in [(true, false), (false, true), (true, true)] {
+            let Some(variant) = crate::syntax_theme::emphasized(font, bold, italic) else {
+                continue;
+            };
+            match self.monospace_metric(variant) {
+                MonospaceMetric::Fixed(width) if (width - base).abs() < 1e-4 => {}
+                _ => return None,
+            }
+        }
+        Some(base)
+    }
+}
+
+impl Drop for WorkerShaper {
+    fn drop(&mut self) {
+        if let Some(system) = self.system.take() {
+            self.fonts.checkin(system);
+        }
+    }
 }
 
 /// The native shaper joins adjacent spans with the same font attributes.
@@ -747,12 +1708,13 @@ impl<'a> ShapeKey<'a> {
         };
         let mut cursor = 0;
         for span in syntax {
-            let start = span.range.start.min(text.len());
-            let end = span.range.end.min(text.len());
+            let range = span.range();
+            let start = range.start.min(text.len()).max(cursor);
+            let end = range.end.min(text.len()).max(start);
             if cursor < start {
                 append(cursor..start, font);
             }
-            let styled = span.font.map_or(font, |styled| cosmic::iced::Font {
+            let styled = span.font().map_or(font, |styled| cosmic::iced::Font {
                 family: font.family,
                 ..styled
             });
@@ -765,9 +1727,14 @@ impl<'a> ShapeKey<'a> {
         Self { text, fonts }
     }
 
-    fn width(&self, words: &mut HashMap<ShapeKey<'a>, f32>) -> f32 {
+    fn width(
+        &self,
+        words: &mut HashMap<ShapeKey<'a>, f32>,
+        shaper: &mut WorkerShaper,
+        base_font: cosmic::iced::Font,
+    ) -> f32 {
         if !self.text.is_ascii() || self.text.bytes().any(|byte| byte.is_ascii_control()) {
-            return self.native_width();
+            return self.native_width(shaper, base_font);
         }
         let mut width = 0.0;
         let mut start = 0;
@@ -793,7 +1760,7 @@ impl<'a> ShapeKey<'a> {
             let measured = if let Some(width) = words.get(&key) {
                 *width
             } else {
-                let width = key.native_width();
+                let width = key.native_width(shaper, base_font);
                 if words.len() < 32768 {
                     words.insert(key, width);
                 }
@@ -805,73 +1772,117 @@ impl<'a> ShapeKey<'a> {
         width
     }
 
-    fn native_width(&self) -> f32 {
-        use cosmic::iced::Font;
+    fn native_width(&self, shaper: &mut WorkerShaper, base_font: cosmic::iced::Font) -> f32 {
         if self.fonts.len() <= 1 {
-            return plain_line_width(
+            return shaper.shape_plain(
                 self.text,
-                self.fonts
-                    .first()
-                    .map_or(Font::MONOSPACE, |(_, font)| *font),
+                self.fonts.first().map_or(base_font, |(_, font)| *font),
             );
         }
-        let spans: Vec<_> = self
-            .fonts
-            .iter()
-            .map(|(range, font)| {
-                cosmic::iced::widget::text::Span::new(&self.text[range.clone()]).font(*font)
-            })
-            .collect();
-        shaped_spans_width(&spans)
+        shaper.shape_spans(self.text, &self.fonts, base_font)
     }
 }
 
 /// Native widths of many lines at [`DIFF_FONT_SIZE`], sharing the shaping of
-/// every repeated line and word.
+/// every repeated line and word on a worker-local [`cosmic_text::FontSystem`].
 ///
-/// Worker-local and bounded, borrowing the text it measures: no retained
-/// native paragraphs or copies of source text, and no cache shared between
-/// documents.
-#[derive(Default)]
+/// Printable ASCII lines under fixed-width fonts are measured arithmetically
+/// from the font's probed cell width; non-ASCII, control characters, and
+/// proportional fonts shape through the worker-local buffer without taking
+/// iced's global `font_system().write()` lock.
 pub struct LineMeasurer<'a> {
     measured: HashMap<ShapeKey<'a>, f32>,
     words: HashMap<ShapeKey<'a>, f32>,
+    shaper: WorkerShaper,
+}
+
+impl Default for LineMeasurer<'_> {
+    fn default() -> Self {
+        Self {
+            measured: HashMap::new(),
+            words: HashMap::new(),
+            shaper: WorkerShaper::new(),
+        }
+    }
 }
 
 impl<'a> LineMeasurer<'a> {
     /// The width `text` draws at under `syntax`, every span in `font`'s
     /// family.
     pub fn width(&mut self, text: &'a str, syntax: &[SyntaxSpan], font: cosmic::iced::Font) -> f32 {
+        if text.is_empty() {
+            return 0.0;
+        }
+        if is_printable_ascii(text)
+            && let Some(width) = self.ascii_monospace_width(text, syntax, font)
+        {
+            return width;
+        }
         let key = ShapeKey::new(text, syntax, font);
         if let Some(width) = self.measured.get(&key) {
             return *width;
         }
-        let width = key.width(&mut self.words);
+        let width = key.width(&mut self.words, &mut self.shaper, font);
         if self.measured.len() < 32768 {
             self.measured.insert(key, width);
         }
         width
     }
-}
 
-fn plain_line_width(line: &str, font: cosmic::iced::Font) -> f32 {
-    use cosmic::iced::{
-        Pixels, Size,
-        advanced::text::{self, Paragraph as _},
-    };
-    let paragraph = <cosmic::Renderer as text::Renderer>::Paragraph::with_text(text::Text {
-        content: line,
-        bounds: Size::new(f32::INFINITY, f32::INFINITY),
-        size: Pixels(DIFF_FONT_SIZE),
-        line_height: text::LineHeight::Absolute(Pixels(DIFF_LINE_HEIGHT)),
-        font,
-        align_x: text::Alignment::Left,
-        align_y: cosmic::iced::alignment::Vertical::Top,
-        shaping: text::Shaping::Advanced,
-        wrapping: text::Wrapping::None,
-        ellipsize: text::Ellipsize::None,
-    });
-    paragraph.min_bounds().width
+    fn ascii_monospace_width(
+        &mut self,
+        text: &str,
+        syntax: &[SyntaxSpan],
+        font: cosmic::iced::Font,
+    ) -> Option<f32> {
+        let MonospaceMetric::Fixed(base_cell) = self.shaper.monospace_metric(font) else {
+            return None;
+        };
+        if !syntax.iter().any(|span| span.has_font_style()) {
+            return Some(text.len() as f32 * base_cell);
+        }
+        let mut total = 0.0_f32;
+        let mut cursor = 0usize;
+        for span in syntax {
+            let range = span.range();
+            let start = range.start.min(text.len()).max(cursor);
+            let end = range.end.min(text.len()).max(start);
+            if cursor < start {
+                total += (start - cursor) as f32 * base_cell;
+            }
+            if start < end {
+                let cell = match span.font() {
+                    Some(styled) => {
+                        let styled = cosmic::iced::Font {
+                            family: font.family,
+                            ..styled
+                        };
+                        match self.shaper.monospace_metric(styled) {
+                            MonospaceMetric::Fixed(width) => width,
+                            MonospaceMetric::Proportional => return None,
+                        }
+                    }
+                    None => base_cell,
+                };
+                total += (end - start) as f32 * cell;
+            }
+            cursor = end;
+        }
+        if cursor < text.len() {
+            total += (text.len() - cursor) as f32 * base_cell;
+        }
+        Some(total)
+    }
+
+    fn shape_exact(
+        &mut self,
+        text: &'a str,
+        syntax: &[SyntaxSpan],
+        font: cosmic::iced::Font,
+    ) -> f32 {
+        let key = ShapeKey::new(text, syntax, font);
+        key.native_width(&mut self.shaper, font)
+    }
 }
 
 fn measure_diff(
@@ -879,33 +1890,60 @@ fn measure_diff(
     font: cosmic::iced::Font,
     cancellation: &CancellationToken,
 ) -> Result<(), Cancelled> {
-    let palettes = if model
-        .syntax
-        .old
-        .iter()
-        .chain(model.syntax.new.iter())
-        .all(Vec::is_empty)
-    {
-        1
-    } else {
+    let has_font_style = model.syntax.has_font_style();
+    let palettes = if model.syntax.has_distinct_palettes() && has_font_style {
         2
+    } else {
+        1
     };
     let mut widths = [0.0_f32; 2];
     let mut measurer = LineMeasurer::default();
+    let uniform_cell = measurer.shaper.uniform_monospace_cell(font, has_font_style);
+    // For uniform-cell monospace fonts, every printable ASCII line's width is
+    // strictly proportional to its byte length. Track the single longest ASCII
+    // line and shape only that one line at the end for exact float agreement.
+    let mut widest_ascii: Option<(usize, bool, Option<u32>, &str)> = None;
     for row in &model.split_rows {
-        for (old, line, text) in [
-            (true, row.old_line, row.old_text.as_deref()),
-            (false, row.new_line, row.new_text.as_deref()),
-        ] {
-            if let Some(text) = text {
-                for (palette, width) in widths.iter_mut().enumerate().take(palettes) {
-                    check_cancelled(cancellation)?;
-                    let syntax = model.syntax.line(old, line, palette == 1);
-                    let shaped = measurer.width(text, syntax, font);
-                    check_cancelled(cancellation)?;
-                    *width = width.max(shaped);
+        let skip_new = row.kind == DiffRowKind::Context
+            && model
+                .syntax
+                .context_sides_share_syntax(row.old_line, row.new_line);
+        let sides: [(bool, Option<u32>, Option<&str>); 2] = [
+            (true, row.old_line, model.split_old_text(row)),
+            (
+                false,
+                row.new_line,
+                if skip_new {
+                    None
+                } else {
+                    model.split_new_text(row)
+                },
+            ),
+        ];
+        for (old, line, text) in sides {
+            let Some(text) = text else { continue };
+            check_cancelled(cancellation)?;
+            if uniform_cell.is_some() && is_printable_ascii(text) {
+                if widest_ascii.is_none_or(|(best, ..)| text.len() > best) {
+                    widest_ascii = Some((text.len(), old, line, text));
                 }
+                continue;
             }
+            for (palette, width) in widths.iter_mut().enumerate().take(palettes) {
+                check_cancelled(cancellation)?;
+                let syntax = model.syntax.line(old, line, palette == 1);
+                let shaped = measurer.width(text, syntax, font);
+                check_cancelled(cancellation)?;
+                *width = width.max(shaped);
+            }
+        }
+    }
+    if let Some((_, old, line, text)) = widest_ascii {
+        for (palette, width) in widths.iter_mut().enumerate().take(palettes) {
+            check_cancelled(cancellation)?;
+            let syntax = model.syntax.line(old, line, palette == 1);
+            let shaped = measurer.shape_exact(text, syntax, font);
+            *width = width.max(shaped);
         }
     }
     if palettes == 1 {
@@ -917,6 +1955,31 @@ fn measure_diff(
 impl DiffModel {
     pub fn is_empty(&self) -> bool {
         self.additions == 0 && self.deletions == 0
+    }
+
+    /// Resolves a [`DiffLineText`] reference into its displayed text slice.
+    #[inline]
+    pub fn line_text<'a>(&'a self, text: &'a DiffLineText) -> &'a str {
+        match text {
+            DiffLineText::Before(start, end) => &self.before[*start as usize..*end as usize],
+            DiffLineText::After(start, end) => &self.after[*start as usize..*end as usize],
+            DiffLineText::Owned(text) => text.as_str(),
+        }
+    }
+
+    #[inline]
+    pub fn inline_text<'a>(&'a self, row: &'a InlineDiffRow) -> &'a str {
+        self.line_text(&row.text)
+    }
+
+    #[inline]
+    pub fn split_old_text<'a>(&'a self, row: &'a SplitDiffRow) -> Option<&'a str> {
+        row.old_text.as_ref().map(|text| self.line_text(text))
+    }
+
+    #[inline]
+    pub fn split_new_text<'a>(&'a self, row: &'a SplitDiffRow) -> Option<&'a str> {
+        row.new_text.as_ref().map(|text| self.line_text(text))
     }
 
     /// Names hunk `index` of this comparison for an action to carry.
@@ -1251,9 +2314,10 @@ pub(crate) fn diff_request(
 
 pub fn build_diff(before: &str, after: &str) -> DiffModel {
     let cancellation = CancellationToken::new();
-    let before = Arc::from(before);
+    let before: Arc<str> = Arc::from(before);
+    let after: Arc<str> = Arc::from(after);
     let mut model =
-        build_diff_rows(&before, after, &cancellation).expect("local token is not cancelled");
+        build_diff_rows(&before, &after, &cancellation).expect("local token is not cancelled");
     measure_diff(&mut model, cosmic::iced::Font::MONOSPACE, &cancellation)
         .expect("local token is not cancelled");
     model
@@ -1261,28 +2325,29 @@ pub fn build_diff(before: &str, after: &str) -> DiffModel {
 
 fn build_diff_rows(
     before: &Arc<str>,
-    after: &str,
+    after: &Arc<str>,
     cancellation: &CancellationToken,
 ) -> Result<DiffModel, Cancelled> {
     check_cancelled(cancellation)?;
-    if before.as_ref() == after {
+    if before.as_ref() == after.as_ref() {
         // Keep every context row, but skip interning and line diffing entirely.
-        // Display lines borrow the source; output rows are the only text copies.
-        let lines = before
-            .split_inclusive('\n')
-            .map(|line| {
-                check_cancelled(cancellation)?;
-                Ok(display_line(line))
-            })
-            .collect::<Result<Vec<_>, Cancelled>>()?;
+        // Rows reference slices of `before` directly with zero per-line allocations.
+        let mut offset = 0usize;
+        let mut ranges = Vec::new();
+        for raw in before.split_inclusive('\n') {
+            check_cancelled(cancellation)?;
+            let line = display_line(raw);
+            ranges.push((offset, offset + line.text.len()));
+            offset += raw.len();
+        }
         let mut model = DiffModel {
-            line_counts: [lines.len(); 2],
+            line_counts: [ranges.len(); 2],
             before: Arc::clone(before),
             after: Arc::clone(before),
             hunks: Vec::new(),
             absent: [false; 2],
-            inline_rows: Vec::with_capacity(lines.len()),
-            split_rows: Vec::with_capacity(lines.len()),
+            inline_rows: Vec::with_capacity(ranges.len()),
+            split_rows: Vec::with_capacity(ranges.len()),
             inline_change_starts: Vec::new(),
             split_change_starts: Vec::new(),
             unchanged: Default::default(),
@@ -1294,12 +2359,15 @@ fn build_diff_rows(
         let mut old_cursor = 0;
         let mut new_cursor = 0;
         append_context(
-            &lines,
-            &lines,
+            before,
+            before,
+            &ranges,
+            &ranges,
+            true,
             &mut old_cursor,
-            lines.len(),
+            ranges.len(),
             &mut new_cursor,
-            lines.len(),
+            ranges.len(),
             &mut model.inline_rows,
             &mut model.split_rows,
             &mut model.unchanged,
@@ -1308,31 +2376,45 @@ fn build_diff_rows(
         check_cancelled(cancellation)?;
         return Ok(model);
     }
-    let input = InternedInput::new(before.as_ref(), after);
+    let input = InternedInput::new(before.as_ref(), after.as_ref());
     check_cancelled(cancellation)?;
     let mut diff = Diff::compute(Algorithm::Histogram, &input);
     check_cancelled(cancellation)?;
     diff.postprocess_lines(&input);
     check_cancelled(cancellation)?;
 
-    let before_lines = input
-        .before
-        .iter()
-        .map(|token| {
-            check_cancelled(cancellation)?;
-            Ok(display_line(input.interner[*token]))
-        })
-        .collect::<Result<Vec<_>, Cancelled>>()?;
-    let after_lines = input
-        .after
-        .iter()
-        .map(|token| {
-            check_cancelled(cancellation)?;
-            Ok(display_line(input.interner[*token]))
-        })
-        .collect::<Result<Vec<_>, Cancelled>>()?;
-    let mut inline_rows = Vec::new();
-    let mut split_rows = Vec::new();
+    let mut before_offset = 0usize;
+    let mut before_lines = Vec::with_capacity(input.before.len());
+    let mut before_ranges = Vec::with_capacity(input.before.len());
+    for token in &input.before {
+        check_cancelled(cancellation)?;
+        let raw = input.interner[*token];
+        let line = display_line(raw);
+        debug_assert_eq!(
+            &before[before_offset..before_offset + line.text.len()],
+            line.text
+        );
+        before_ranges.push((before_offset, before_offset + line.text.len()));
+        before_lines.push(line);
+        before_offset += raw.len();
+    }
+    let mut after_offset = 0usize;
+    let mut after_lines = Vec::with_capacity(input.after.len());
+    let mut after_ranges = Vec::with_capacity(input.after.len());
+    for token in &input.after {
+        check_cancelled(cancellation)?;
+        let raw = input.interner[*token];
+        let line = display_line(raw);
+        debug_assert_eq!(
+            &after[after_offset..after_offset + line.text.len()],
+            line.text
+        );
+        after_ranges.push((after_offset, after_offset + line.text.len()));
+        after_lines.push(line);
+        after_offset += raw.len();
+    }
+    let mut inline_rows = Vec::with_capacity(before_lines.len().max(after_lines.len()));
+    let mut split_rows = Vec::with_capacity(before_lines.len().max(after_lines.len()));
     let mut inline_change_starts = Vec::new();
     let mut split_change_starts = Vec::new();
     let mut unchanged = <[Vec<Range<usize>>; 2]>::default();
@@ -1351,8 +2433,11 @@ fn build_diff_rows(
             after: hunk.after.clone(),
         });
         append_context(
-            &before_lines,
-            &after_lines,
+            before,
+            after,
+            &before_ranges,
+            &after_ranges,
+            false,
             &mut old_cursor,
             hunk.before.start as usize,
             &mut new_cursor,
@@ -1382,13 +2467,14 @@ fn build_diff_rows(
         for (offset, line) in before_lines[old_start..old_end].iter().enumerate() {
             check_cancelled(cancellation)?;
             let ending_changed = line.ending_differs(&after_endings);
+            let (start, end) = before_ranges[old_start + offset];
             inline_rows.push(InlineDiffRow {
                 old_line: Some((old_start + offset + 1) as u32),
                 new_line: None,
                 text: if ending_changed {
-                    line.changed_text()
+                    DiffLineText::Owned(Box::new(line.changed_text()))
                 } else {
-                    line.text.to_owned()
+                    DiffLineText::from_slice(true, start, end, line.text)
                 },
                 kind: DiffRowKind::Deletion,
                 changed: Vec::new(),
@@ -1397,13 +2483,14 @@ fn build_diff_rows(
         for (offset, line) in after_lines[new_start..new_end].iter().enumerate() {
             check_cancelled(cancellation)?;
             let ending_changed = line.ending_differs(&before_endings);
+            let (start, end) = after_ranges[new_start + offset];
             inline_rows.push(InlineDiffRow {
                 old_line: None,
                 new_line: Some((new_start + offset + 1) as u32),
                 text: if ending_changed {
-                    line.changed_text()
+                    DiffLineText::Owned(Box::new(line.changed_text()))
                 } else {
-                    line.text.to_owned()
+                    DiffLineText::from_slice(false, start, end, line.text)
                 },
                 kind: DiffRowKind::Addition,
                 changed: Vec::new(),
@@ -1435,8 +2522,12 @@ fn build_diff_rows(
             let old_display = old_index.map(|index| inline_rows[inline_start + index].text.clone());
             let new_display =
                 new_index.map(|index| inline_rows[inline_start + old_len + index].text.clone());
-            let old_str = old_display.as_deref().unwrap_or("");
-            let new_str = new_display.as_deref().unwrap_or("");
+            let old_str = old_display
+                .as_ref()
+                .map_or("", |text| text.as_str(before, after));
+            let new_str = new_display
+                .as_ref()
+                .map_or("", |text| text.as_str(before, after));
             let (old_changed, new_changed) = if similar {
                 intraline_changes(old_str, new_str, &mut intraline_budget)
             } else {
@@ -1474,8 +2565,11 @@ fn build_diff_rows(
         new_cursor = new_end;
     }
     append_context(
-        &before_lines,
-        &after_lines,
+        before,
+        after,
+        &before_ranges,
+        &after_ranges,
+        false,
         &mut old_cursor,
         before_lines.len(),
         &mut new_cursor,
@@ -1489,7 +2583,7 @@ fn build_diff_rows(
     Ok(DiffModel {
         line_counts: [before_lines.len(), after_lines.len()],
         before: Arc::clone(before),
-        after: Arc::from(after),
+        after: Arc::clone(after),
         hunks,
         absent: [false; 2],
         inline_rows,
@@ -1542,6 +2636,7 @@ fn shaped_line_width(line: &str, changed: &[Range<usize>], syntax: &[SyntaxSpan]
     ))
 }
 
+#[cfg(test)]
 fn shaped_spans_width(spans: &[cosmic::iced::widget::text::Span<'_>]) -> f32 {
     use cosmic::iced::{
         Font, Pixels, Size,
@@ -1586,7 +2681,7 @@ pub(crate) fn line_spans<'a, Link>(
         }
         while syntax
             .get(syntax_index)
-            .is_some_and(|span| span.range.end <= cursor)
+            .is_some_and(|span| span.range().end <= cursor)
         {
             syntax_index += 1;
         }
@@ -1601,22 +2696,17 @@ pub(crate) fn line_spans<'a, Link>(
         };
         let end = change
             .map_or(text.len(), next_boundary)
-            .min(style.map_or(text.len(), |span| next_boundary(&span.range)))
+            .min(style.map_or(text.len(), |span| next_boundary(&span.range())))
             .min(text.len());
         let mut span = Span::new(&text[cursor..end]);
         if change.is_some_and(|range| range.contains(&cursor)) {
             span = span.background(background);
         }
-        if let Some(style) = style.filter(|span| span.range.contains(&cursor)) {
-            if let Some(color) = style.color {
-                span = span.color(cosmic::iced::Color::from_rgba(
-                    f32::from_bits(color[0]),
-                    f32::from_bits(color[1]),
-                    f32::from_bits(color[2]),
-                    f32::from_bits(color[3]),
-                ));
+        if let Some(style) = style.filter(|span| span.range().contains(&cursor)) {
+            if let Some(color) = style.color() {
+                span = span.color(color);
             }
-            if let Some(font) = style.font {
+            if let Some(font) = style.font() {
                 span = span.font(font);
             }
         }
@@ -2024,8 +3114,11 @@ fn word_ranges(text: &str) -> Vec<Range<usize>> {
 
 #[allow(clippy::too_many_arguments)]
 fn append_context(
-    before: &[DisplayLine<'_>],
-    after: &[DisplayLine<'_>],
+    before: &str,
+    after: &str,
+    before_ranges: &[(usize, usize)],
+    after_ranges: &[(usize, usize)],
+    identical: bool,
     old_cursor: &mut usize,
     old_end: usize,
     new_cursor: &mut usize,
@@ -2041,19 +3134,36 @@ fn append_context(
         check_cancelled(cancellation)?;
         let old_line = *old_cursor + 1;
         let new_line = *new_cursor + 1;
-        let text = before[*old_cursor].text.to_owned();
+        let (old_start, old_end_byte) = before_ranges[*old_cursor];
+        let old_text = DiffLineText::from_slice(
+            true,
+            old_start,
+            old_end_byte,
+            &before[old_start..old_end_byte],
+        );
+        let new_text = if identical {
+            old_text.clone()
+        } else {
+            let (new_start, new_end_byte) = after_ranges[*new_cursor];
+            DiffLineText::from_slice(
+                false,
+                new_start,
+                new_end_byte,
+                &after[new_start..new_end_byte],
+            )
+        };
         inline.push(InlineDiffRow {
             old_line: Some(old_line as u32),
             new_line: Some(new_line as u32),
-            text: text.clone(),
+            text: old_text.clone(),
             kind: DiffRowKind::Context,
             changed: Vec::new(),
         });
         split.push(SplitDiffRow {
             old_line: Some(old_line as u32),
             new_line: Some(new_line as u32),
-            old_text: Some(text),
-            new_text: Some(after[*new_cursor].text.to_owned()),
+            old_text: Some(old_text),
+            new_text: Some(new_text),
             kind: DiffRowKind::Context,
             old_changed: Vec::new(),
             new_changed: Vec::new(),
@@ -2568,18 +3678,7 @@ mod tests {
                                 .highlight_line(line)
                                 .map(|(range, highlight)| {
                                     let format = crate::editor_highlight::format(&highlight, &ink);
-                                    SyntaxSpan {
-                                        range,
-                                        color: format.color.map(|color| {
-                                            [
-                                                color.r.to_bits(),
-                                                color.g.to_bits(),
-                                                color.b.to_bits(),
-                                                color.a.to_bits(),
-                                            ]
-                                        }),
-                                        font: format.font,
-                                    }
+                                    SyntaxSpan::from_parts(range, format.color, format.font)
                                 })
                                 .collect::<Vec<_>>()
                         })
@@ -2631,11 +3730,7 @@ mod tests {
         };
         let key = ShapeKey::new(
             "bold tail",
-            &[SyntaxSpan {
-                range: 0..4,
-                color: None,
-                font: Some(bold_italic),
-            }],
+            &[SyntaxSpan::from_parts(0..4, None, Some(bold_italic))],
             selected,
         );
         assert!(
@@ -2671,8 +3766,8 @@ mod tests {
             let mut expected = 0.0_f32;
             for row in &model.split_rows {
                 for (old, line, text) in [
-                    (true, row.old_line, row.old_text.as_deref()),
-                    (false, row.new_line, row.new_text.as_deref()),
+                    (true, row.old_line, model.split_old_text(row)),
+                    (false, row.new_line, model.split_new_text(row)),
                 ] {
                     let Some(text) = text else { continue };
                     let syntax = model.syntax.line(old, line, palette == 1);
@@ -2710,13 +3805,13 @@ mod tests {
                     (
                         true,
                         row.old_line,
-                        row.old_text.as_deref(),
+                        model.split_old_text(row),
                         &row.old_changed,
                     ),
                     (
                         false,
                         row.new_line,
-                        row.new_text.as_deref(),
+                        model.split_new_text(row),
                         &row.new_changed,
                     ),
                 ] {
@@ -2768,7 +3863,7 @@ mod tests {
             )
             .is_err()
         );
-        assert!(build_diff_rows(&Arc::from("old\n"), "new\n", &cancellation).is_err());
+        assert!(build_diff_rows(&Arc::from("old\n"), &Arc::from("new\n"), &cancellation).is_err());
         assert!(
             build_document_diff(
                 "old\n",
@@ -2817,13 +3912,13 @@ mod tests {
             let line = Some(index as u32 + 1);
             let inline = &restored.inline_rows[index];
             assert_eq!((inline.old_line, inline.new_line), (line, line));
-            assert_eq!(inline.text, text);
+            assert_eq!(restored.inline_text(inline), text);
             assert_eq!(inline.kind, DiffRowKind::Context);
             assert!(inline.changed.is_empty());
             let split = &restored.split_rows[index];
             assert_eq!((split.old_line, split.new_line), (line, line));
-            assert_eq!(split.old_text.as_deref(), Some(text));
-            assert_eq!(split.new_text.as_deref(), Some(text));
+            assert_eq!(restored.split_old_text(split), Some(text));
+            assert_eq!(restored.split_new_text(split), Some(text));
             assert_eq!(split.kind, DiffRowKind::Context);
             assert!(split.old_changed.is_empty());
             assert!(split.new_changed.is_empty());
@@ -2864,7 +3959,16 @@ mod tests {
                 let colors = lines
                     .iter()
                     .flatten()
-                    .filter_map(|span| span.color)
+                    .filter_map(|span| {
+                        span.color().map(|color| {
+                            [
+                                color.r.to_bits(),
+                                color.g.to_bits(),
+                                color.b.to_bits(),
+                                color.a.to_bits(),
+                            ]
+                        })
+                    })
                     .collect::<std::collections::BTreeSet<_>>();
                 assert!(
                     colors.len() > 1,
@@ -2900,7 +4004,7 @@ mod tests {
             .unwrap()[1]
                 .iter()
                 .flatten()
-                .all(|span| span.color.is_none())
+                .all(|span| span.color().is_none())
         );
     }
 
@@ -2926,8 +4030,8 @@ mod tests {
         let color_at = |spans: &[SyntaxSpan], index| {
             spans
                 .iter()
-                .find(|span| span.range.contains(&index))
-                .and_then(|span| span.color)
+                .find(|span| span.range().contains(&index))
+                .and_then(|span| span.color())
         };
         for dark in [false, true] {
             let old = model.syntax.line(true, context.old_line, dark);
@@ -2942,12 +4046,13 @@ mod tests {
             // Every inline row selects its actual source side; split rows use
             // both side maps, even for unchanged text after a delimiter edit.
             for row in &model.inline_rows {
+                let row_text = model.inline_text(row);
                 let syntax =
                     model
                         .syntax
                         .line(row.new_line.is_none(), row.new_line.or(row.old_line), dark);
                 let background = cosmic::iced::Color::from_rgba(0.2, 0.8, 0.3, 0.46);
-                let spans = line_spans::<()>(&row.text, &row.changed, syntax, background);
+                let spans = line_spans::<()>(row_text, &row.changed, syntax, background);
                 let mut offset = 0;
                 for span in spans {
                     let length = span.text.len();
@@ -2960,7 +4065,7 @@ mod tests {
                     }
                     if syntax
                         .iter()
-                        .any(|style| style.range.contains(&offset) && style.color.is_some())
+                        .any(|style| style.range().contains(&offset) && style.color().is_some())
                     {
                         assert!(span.color.is_some());
                     }
@@ -2968,10 +4073,10 @@ mod tests {
                 }
                 assert_eq!(
                     offset,
-                    row.text.len(),
+                    row_text.len(),
                     "highlighting must preserve the complete source"
                 );
-                let width = shaped_line_width(&row.text, &row.changed, syntax);
+                let width = shaped_line_width(row_text, &row.changed, syntax);
                 assert!(width <= model.max_line_width[usize::from(dark)] as f32);
             }
         }
@@ -3036,44 +4141,27 @@ mod tests {
         assert_eq!(model.additions, 2);
         assert_eq!(model.deletions, 1);
         assert_eq!(model.inline_change_starts, vec![1, 4]);
+        let actual: Vec<_> = model
+            .inline_rows
+            .iter()
+            .map(|row| {
+                (
+                    row.old_line,
+                    row.new_line,
+                    model.inline_text(row),
+                    row.kind,
+                    row.changed.clone(),
+                )
+            })
+            .collect();
         assert_eq!(
-            model.inline_rows,
+            actual,
             vec![
-                InlineDiffRow {
-                    old_line: Some(1),
-                    new_line: Some(1),
-                    text: "one".into(),
-                    kind: DiffRowKind::Context,
-                    changed: Vec::new(),
-                },
-                InlineDiffRow {
-                    old_line: Some(2),
-                    new_line: None,
-                    text: "two".into(),
-                    kind: DiffRowKind::Deletion,
-                    changed: vec![0..3],
-                },
-                InlineDiffRow {
-                    old_line: None,
-                    new_line: Some(2),
-                    text: "second".into(),
-                    kind: DiffRowKind::Addition,
-                    changed: vec![0..6],
-                },
-                InlineDiffRow {
-                    old_line: Some(3),
-                    new_line: Some(3),
-                    text: "three".into(),
-                    kind: DiffRowKind::Context,
-                    changed: Vec::new(),
-                },
-                InlineDiffRow {
-                    old_line: None,
-                    new_line: Some(4),
-                    text: "four".into(),
-                    kind: DiffRowKind::Addition,
-                    changed: vec![0..4],
-                },
+                (Some(1), Some(1), "one", DiffRowKind::Context, Vec::new()),
+                (Some(2), None, "two", DiffRowKind::Deletion, vec![0..3]),
+                (None, Some(2), "second", DiffRowKind::Addition, vec![0..6]),
+                (Some(3), Some(3), "three", DiffRowKind::Context, Vec::new()),
+                (None, Some(4), "four", DiffRowKind::Addition, vec![0..4]),
             ]
         );
         assert_eq!(model.split_change_starts, vec![1, 3]);
@@ -3127,18 +4215,18 @@ mod tests {
         let after = "\tlet café = \"你好 new\";  // stay";
         let model = build_diff(&format!("{before}\n"), &format!("{after}\n"));
         let row = &model.split_rows[0];
-        assert_eq!(row.old_text.as_deref(), Some(before));
-        assert_eq!(row.new_text.as_deref(), Some(after));
+        assert_eq!(model.split_old_text(row), Some(before));
+        assert_eq!(model.split_new_text(row), Some(after));
         assert_eq!(highlighted(before, &row.old_changed), ["old", "keep"]);
         assert_eq!(highlighted(after, &row.new_changed), ["new", "stay"]);
         let unicode = build_diff("café = \"旧🙂\";\n", "café = \"新🙃\";\n");
         let row = &unicode.split_rows[0];
         assert_eq!(
-            highlighted(row.old_text.as_deref().unwrap(), &row.old_changed).concat(),
+            highlighted(unicode.split_old_text(row).unwrap(), &row.old_changed).concat(),
             "旧🙂"
         );
         assert_eq!(
-            highlighted(row.new_text.as_deref().unwrap(), &row.new_changed).concat(),
+            highlighted(unicode.split_new_text(row).unwrap(), &row.new_changed).concat(),
             "新🙃"
         );
     }
@@ -3151,11 +4239,17 @@ mod tests {
         );
         let replaced = &model.split_rows[1];
         assert_eq!(
-            highlighted(replaced.old_text.as_deref().unwrap(), &replaced.old_changed),
+            highlighted(
+                model.split_old_text(replaced).unwrap(),
+                &replaced.old_changed
+            ),
             ["old"]
         );
         assert_eq!(
-            highlighted(replaced.new_text.as_deref().unwrap(), &replaced.new_changed),
+            highlighted(
+                model.split_new_text(replaced).unwrap(),
+                &replaced.new_changed
+            ),
             ["new"]
         );
         let inserted = &model.split_rows[2];
@@ -3163,7 +4257,10 @@ mod tests {
         assert_eq!(inserted.old_line, None);
         assert!(inserted.old_changed.is_empty());
         assert_eq!(
-            highlighted(inserted.new_text.as_deref().unwrap(), &inserted.new_changed),
+            highlighted(
+                model.split_new_text(inserted).unwrap(),
+                &inserted.new_changed
+            ),
             ["extra();"]
         );
         assert!(model.split_rows[0].old_changed.is_empty());
@@ -3208,11 +4305,11 @@ mod tests {
                     }
                 );
                 assert_eq!(
-                    highlighted(row.old_text.as_deref().unwrap(), &row.old_changed),
+                    highlighted(model.split_old_text(row).unwrap(), &row.old_changed),
                     [if deleting { "new" } else { "old" }]
                 );
                 assert_eq!(
-                    highlighted(row.new_text.as_deref().unwrap(), &row.new_changed),
+                    highlighted(model.split_new_text(row).unwrap(), &row.new_changed),
                     [if deleting { "old" } else { "new" }]
                 );
             }
@@ -3225,11 +4322,11 @@ mod tests {
         let row = &model.split_rows[0];
         assert_eq!(row.kind, DiffRowKind::Modification);
         assert_eq!(
-            highlighted(row.old_text.as_deref().unwrap(), &row.old_changed),
+            highlighted(model.split_old_text(row).unwrap(), &row.old_changed),
             ["\t"]
         );
         assert_eq!(
-            highlighted(row.new_text.as_deref().unwrap(), &row.new_changed),
+            highlighted(model.split_new_text(row).unwrap(), &row.new_changed),
             ["    "]
         );
     }
@@ -3241,14 +4338,15 @@ mod tests {
             "    gamma  ( fresh );\n    delta  ( modern );\n,,  ;;\n",
         );
         for row in &model.inline_rows {
-            assert_eq!(highlighted(&row.text, &row.changed), [row.text.as_str()]);
+            let text = model.inline_text(row);
+            assert_eq!(highlighted(text, &row.changed), [text]);
         }
         for row in &model.split_rows {
-            if let Some(text) = &row.old_text {
-                assert_eq!(highlighted(text, &row.old_changed), [text.as_str()]);
+            if let Some(text) = model.split_old_text(row) {
+                assert_eq!(highlighted(text, &row.old_changed), [text]);
             }
-            if let Some(text) = &row.new_text {
-                assert_eq!(highlighted(text, &row.new_changed), [text.as_str()]);
+            if let Some(text) = model.split_new_text(row) {
+                assert_eq!(highlighted(text, &row.new_changed), [text]);
             }
         }
     }
@@ -3271,42 +4369,59 @@ mod tests {
     #[test]
     fn line_ending_only_changes_have_distinct_visible_rows() {
         let crlf_to_lf = build_diff("same\r\n", "same\n");
-        assert_eq!(crlf_to_lf.inline_rows[0].text, "same [CRLF]");
-        assert_eq!(crlf_to_lf.inline_rows[1].text, "same [LF]");
         assert_eq!(
-            crlf_to_lf.split_rows[0].old_text.as_deref(),
+            crlf_to_lf.inline_text(&crlf_to_lf.inline_rows[0]),
+            "same [CRLF]"
+        );
+        assert_eq!(
+            crlf_to_lf.inline_text(&crlf_to_lf.inline_rows[1]),
+            "same [LF]"
+        );
+        assert_eq!(
+            crlf_to_lf.split_old_text(&crlf_to_lf.split_rows[0]),
             Some("same [CRLF]")
         );
         assert_eq!(
-            crlf_to_lf.split_rows[0].new_text.as_deref(),
+            crlf_to_lf.split_new_text(&crlf_to_lf.split_rows[0]),
             Some("same [LF]")
         );
 
         let missing_newline = build_diff("same\n", "same");
-        assert_eq!(missing_newline.inline_rows[0].text, "same [LF]");
-        assert_eq!(missing_newline.inline_rows[1].text, "same [no newline]");
+        assert_eq!(
+            missing_newline.inline_text(&missing_newline.inline_rows[0]),
+            "same [LF]"
+        );
+        assert_eq!(
+            missing_newline.inline_text(&missing_newline.inline_rows[1]),
+            "same [no newline]"
+        );
 
         let mixed = build_diff("same\r\nold\n", "same\nnew\n");
         assert!(
             mixed
                 .inline_rows
                 .iter()
-                .any(|row| row.text == "same [CRLF]")
+                .any(|row| mixed.inline_text(row) == "same [CRLF]")
         );
-        assert!(mixed.inline_rows.iter().any(|row| row.text == "same [LF]"));
+        assert!(
+            mixed
+                .inline_rows
+                .iter()
+                .any(|row| mixed.inline_text(row) == "same [LF]")
+        );
 
         let shifted = build_diff("same\r\n", "added\nsame\n");
         assert!(
             shifted
                 .inline_rows
                 .iter()
-                .any(|row| row.text == "same [CRLF]")
+                .any(|row| shifted.inline_text(row) == "same [CRLF]")
         );
         assert!(
             shifted
                 .inline_rows
                 .iter()
-                .any(|row| row.text == "same [LF]")
+                .any(|row| shifted.inline_text(row) == "same [LF]")
         );
     }
 
@@ -3524,7 +4639,7 @@ mod tests {
         // working changes are deliberately absent: a committed comparison
         // never reads the index or the worktree.
         assert_eq!((compared.0.additions, compared.0.deletions), (1, 0));
-        assert_eq!(compared.0.inline_rows[1].text, "two");
+        assert_eq!(compared.0.inline_text(&compared.0.inline_rows[1]), "two");
         let expected_old = format!("main ({})", merge_base.short());
         let expected_new = format!("HEAD ({})", head.short());
         assert_eq!(
@@ -3544,7 +4659,7 @@ mod tests {
         };
         let committed = text_diff(root.path(), "base.txt", &commit, None);
         assert_eq!((committed.0.additions, committed.0.deletions), (1, 0));
-        assert_eq!(committed.0.inline_rows[1].text, "two");
+        assert_eq!(committed.0.inline_text(&committed.0.inline_rows[1]), "two");
         assert_eq!(
             (committed.1.as_str(), committed.2.as_str()),
             (parent.short(), head.short())
@@ -3768,10 +4883,10 @@ mod tests {
         );
         assert_eq!((staged.additions, staged.deletions), (1, 1));
         assert_eq!((unstaged.additions, unstaged.deletions), (1, 1));
-        assert_eq!(staged.inline_rows[0].text, "head");
-        assert_eq!(staged.inline_rows[1].text, "staged");
-        assert_eq!(unstaged.inline_rows[0].text, "staged");
-        assert_eq!(unstaged.inline_rows[1].text, "head");
+        assert_eq!(staged.inline_text(&staged.inline_rows[0]), "head");
+        assert_eq!(staged.inline_text(&staged.inline_rows[1]), "staged");
+        assert_eq!(unstaged.inline_text(&unstaged.inline_rows[0]), "staged");
+        assert_eq!(unstaged.inline_text(&unstaged.inline_rows[1]), "head");
     }
 
     #[test]
@@ -3793,7 +4908,7 @@ mod tests {
         );
         assert_eq!((staged.additions, staged.deletions), (1, 1));
         assert_eq!((unstaged.additions, unstaged.deletions), (0, 1));
-        assert_eq!(unstaged.inline_rows[0].text, "indexed");
+        assert_eq!(unstaged.inline_text(&unstaged.inline_rows[0]), "indexed");
     }
 
     #[test]
@@ -3812,7 +4927,7 @@ mod tests {
             None,
         );
         assert_eq!((unstaged.additions, unstaged.deletions), (0, 1));
-        assert_eq!(unstaged.inline_rows[0].text, "indexed");
+        assert_eq!(unstaged.inline_text(&unstaged.inline_rows[0]), "indexed");
     }
 
     #[test]
@@ -3971,14 +5086,21 @@ mod tests {
             });
         let text = std::fs::read_to_string(&path).unwrap();
         let before: Arc<str> = Arc::from(text.as_str());
-        let after = format!("// inserted header\n{text}");
+        let after: Arc<str> = Arc::from(format!("// inserted header\n{text}"));
         let cancellation = CancellationToken::new();
         for iteration in 0..3 {
             let started = std::time::Instant::now();
             let mut model = build_diff_rows(&before, &after, &cancellation).unwrap();
             let rows = started.elapsed();
-            model.syntax =
-                highlight_comparison(&before, &after, &path, AUTO, &cancellation).unwrap();
+            model.syntax = highlight_comparison_inner(
+                Some(&before),
+                &before,
+                &after,
+                &path,
+                AUTO,
+                &cancellation,
+            )
+            .unwrap();
             let highlighted = started.elapsed();
             measure_diff(&mut model, MONO, &cancellation).unwrap();
             eprintln!(
@@ -3993,7 +5115,7 @@ mod tests {
     #[test]
     fn cached_shaping_runs_match_full_rich_text_including_fonts_and_spaces() {
         use cosmic::iced::{Font, font};
-        let mut words = HashMap::new();
+        let mut measurer = LineMeasurer::default();
         let samples = [
             "",
             " ",
@@ -4026,20 +5148,12 @@ mod tests {
                 }),
             ] {
                 let syntax = vec![
-                    SyntaxSpan {
-                        range: 0..split,
-                        color: None,
-                        font,
-                    },
-                    SyntaxSpan {
-                        range: split..text.len(),
-                        color: None,
-                        font: None,
-                    },
+                    SyntaxSpan::from_parts(0..split, None, font),
+                    SyntaxSpan::from_parts(split..text.len(), None, None),
                 ];
                 let changed = vec![0..split];
                 let native = shaped_line_width(text, &changed, &syntax);
-                let cached = ShapeKey::new(text, &syntax, MONO).width(&mut words);
+                let cached = measurer.width(text, &syntax, MONO);
                 // Darwin's native paragraph can report an unbounded width
                 // for some glyph runs. The cached path must agree there too.
                 #[cfg(target_os = "macos")]
@@ -4076,15 +5190,582 @@ mod tests {
                 highlight_comparison(before, after, Path::new("sample.rs"), AUTO, &cancellation)
                     .unwrap();
             assert_eq!(
-                *result.old,
+                result.to_side_lines(true),
                 highlight_side(before, Path::new("sample.rs"), AUTO, &cancellation).unwrap(),
                 "old side {before:?}"
             );
             assert_eq!(
-                *result.new,
+                result.to_side_lines(false),
                 highlight_side(after, Path::new("sample.rs"), AUTO, &cancellation).unwrap(),
                 "new side {after:?}"
             );
         }
+    }
+
+    #[test]
+    fn baseline_syntax_highlight_is_computed_once_and_reused_across_edits() {
+        // Build a unique multi-checkpoint Rust source (> 3 * BASELINE_CHECKPOINT_STRIDE lines)
+        // so checkpoint seeking, prefix reuse, and suffix reuse are all exercised.
+        let line_count = BASELINE_CHECKPOINT_STRIDE * 3 + 37;
+        let mut lines: Vec<String> = (0..line_count)
+            .map(|i| {
+                format!("pub fn unique_baseline_fn_{i}(x: usize) -> usize {{ x + {i} }} // c{i}\n")
+            })
+            .collect();
+        let before: Arc<str> = Arc::from(lines.concat());
+        let path = Path::new("baseline_reuse_test.rs");
+        let cancellation = CancellationToken::new();
+
+        let builds_before = baseline_highlight_build_count();
+        let mut after_first = lines.clone();
+        after_first[BASELINE_CHECKPOINT_STRIDE + 19] =
+            "pub fn edited_once(x: usize) -> usize { x * 2 }\n".into();
+        let after_first_text = after_first.concat();
+        let first = build_document_diff(
+            Arc::clone(&before),
+            after_first_text.as_str(),
+            path,
+            AUTO,
+            MONO,
+            &cancellation,
+        )
+        .unwrap();
+        let builds_after_first = baseline_highlight_build_count();
+        assert_eq!(
+            builds_after_first - builds_before,
+            1,
+            "initial build must highlight the baseline once"
+        );
+
+        // Second edit at a different checkpoint bucket, keeping `first` alive
+        // (just like `RepositoryRuntime::diffs` retains the live model).
+        lines[BASELINE_CHECKPOINT_STRIDE * 2 + 5] =
+            "/* block comment opened */\npub fn edited_twice() -> &'static str { \"ok\" }\n".into();
+        let after_second_text = lines.concat();
+        let second = build_document_diff(
+            Arc::clone(&before),
+            after_second_text.as_str(),
+            path,
+            AUTO,
+            MONO,
+            &cancellation,
+        )
+        .unwrap();
+        assert_eq!(
+            baseline_highlight_build_count(),
+            builds_after_first,
+            "subsequent edits against the same baseline must reuse cached baseline syntax"
+        );
+        assert!(
+            Arc::ptr_eq(
+                first.syntax.old.as_ref().unwrap(),
+                second.syntax.old.as_ref().unwrap(),
+            ),
+            "reused baseline must share the exact same Arc<CachedBaseline>"
+        );
+        assert_eq!(
+            second.syntax.to_side_lines(false),
+            highlight_side(&after_second_text, path, AUTO, &cancellation).unwrap(),
+            "checkpointed incremental highlight must match full reparse"
+        );
+        // Opening a multiline comment in the middle must still reparse the suffix accurately.
+        let mut after_comment = after_first;
+        after_comment[BASELINE_CHECKPOINT_STRIDE + 19] = "/* unclosed comment\n".into();
+        let after_comment_text = after_comment.concat();
+        let third = build_document_diff(
+            Arc::clone(&before),
+            after_comment_text.as_str(),
+            path,
+            AUTO,
+            MONO,
+            &cancellation,
+        )
+        .unwrap();
+        assert_eq!(
+            baseline_highlight_build_count(),
+            builds_after_first,
+            "multiline comment edit still reuses the baseline cache"
+        );
+        assert_eq!(
+            third.syntax.to_side_lines(false),
+            highlight_side(&after_comment_text, path, AUTO, &cancellation).unwrap(),
+            "unclosed multiline comment must reparse the suffix to match full highlight"
+        );
+    }
+
+    #[test]
+    fn compact_span_and_row_storage_match_rendered_output_without_context_copies() {
+        assert!(
+            std::mem::size_of::<SyntaxSpan>() <= 16,
+            "SyntaxSpan must stay compact (<= 16 bytes), got {}",
+            std::mem::size_of::<SyntaxSpan>()
+        );
+        assert!(
+            std::mem::size_of::<DiffLineText>() <= 16,
+            "DiffLineText must stay compact (<= 16 bytes), got {}",
+            std::mem::size_of::<DiffLineText>()
+        );
+        let before = "fn keep_a() -> i32 { 1 }\nlet value = old_name;\nfn keep_b() {}\n";
+        let after = "fn keep_a() -> i32 { 1 }\nlet value = new_name;\nfn keep_b() {}\n";
+        let model = build_document_diff(
+            before,
+            after,
+            Path::new("compact.rs"),
+            AUTO,
+            MONO,
+            &CancellationToken::new(),
+        )
+        .unwrap();
+
+        // Zero owned String allocations for unchanged context lines or ordinary edits.
+        for row in &model.inline_rows {
+            assert!(
+                !matches!(row.text, DiffLineText::Owned(_)),
+                "ordinary row text should slice before/after rather than allocate: {row:?}"
+            );
+        }
+        for row in &model.split_rows {
+            assert!(
+                !matches!(row.old_text, Some(DiffLineText::Owned(_))),
+                "split old_text should slice before rather than allocate: {row:?}"
+            );
+            assert!(
+                !matches!(row.new_text, Some(DiffLineText::Owned(_))),
+                "split new_text should slice after rather than allocate: {row:?}"
+            );
+        }
+
+        // Verify compact SyntaxSpan produces identical rendered spans and colors.
+        let dark_palette = DiffPalette::new(&cosmic::Theme::dark());
+        let light_palette = DiffPalette::new(&cosmic::Theme::light());
+        let expected_after = highlight_side(
+            after,
+            Path::new("compact.rs"),
+            AUTO,
+            &CancellationToken::new(),
+        )
+        .unwrap();
+        for (dark, palette) in [(false, &light_palette), (true, &dark_palette)] {
+            for row in &model.inline_rows {
+                if let Some(new_line) = row.new_line {
+                    let text = model.inline_text(row);
+                    let compact_spans = styled_line_spans::<()>(
+                        text,
+                        &row.changed,
+                        model.syntax.line(false, Some(new_line), dark),
+                        row.kind,
+                        palette,
+                        Some(MONO.family),
+                    );
+                    let full_spans = styled_line_spans::<()>(
+                        text,
+                        &row.changed,
+                        &expected_after[usize::from(dark)][new_line as usize - 1],
+                        row.kind,
+                        palette,
+                        Some(MONO.family),
+                    );
+                    assert_eq!(compact_spans.len(), full_spans.len());
+                    for (a, b) in compact_spans.iter().zip(&full_spans) {
+                        assert_eq!(a.text.as_ref(), b.text.as_ref());
+                        assert_eq!(a.color, b.color);
+                        assert_eq!(a.font, b.font);
+                        assert_eq!(a.highlight, b.highlight);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn worker_measurement_matches_native_and_never_takes_global_font_write_lock() {
+        use cosmic::iced::{Font, advanced::graphics::text as graphics_text, font};
+
+        // Prime the snapshotted font database once, as the first measurement does.
+        let _ = DiffFonts::current();
+
+        // Hold a shared read lock on iced's global font_system across the entire
+        // measurement pass: any call to `font_system().write()` would deadlock.
+        let _global_read_guard = graphics_text::font_system()
+            .read()
+            .expect("global font system read lock");
+
+        let before = "fn ascii_line() -> usize { let x = 1 + 2; x }\nlet unicode = \"café 日本語 e\u{301}\";\n\tlet tabbed = \"ffi != -> =>\";\n";
+        let after = "fn ascii_line() -> usize { let x = 1 + 2 + 3 + 4; x }\nlet unicode = \"café 日本語 e\u{301} edited\";\n\tlet tabbed = \"ffl == === |>\";\n";
+
+        let proportional = Font {
+            family: font::Family::SansSerif,
+            ..Font::MONOSPACE
+        };
+
+        let mut models = Vec::new();
+        for font_choice in [MONO, proportional] {
+            let model = build_document_diff(
+                before,
+                after,
+                Path::new("lock_free.rs"),
+                AUTO,
+                font_choice,
+                &CancellationToken::new(),
+            )
+            .unwrap();
+            assert!(model.max_line_width[0] > 0);
+            assert!(model.max_line_width[1] > 0);
+            models.push((font_choice, model));
+        }
+
+        // Release the global read lock before calling iced's reference Paragraph
+        // shaper (which takes `font_system().write()`).
+        drop(_global_read_guard);
+
+        for (font_choice, model) in models {
+            for dark in [false, true] {
+                let mut expected = 0.0_f32;
+                for row in &model.split_rows {
+                    for (old, line, text) in [
+                        (true, row.old_line, model.split_old_text(row)),
+                        (false, row.new_line, model.split_new_text(row)),
+                    ] {
+                        let Some(text) = text else { continue };
+                        let syntax = model.syntax.line(old, line, dark);
+                        let mut spans =
+                            line_spans::<()>(text, &[], syntax, cosmic::iced::Color::TRANSPARENT);
+                        for span in &mut spans {
+                            span.font = Some(span.font.map_or(font_choice, |styled| Font {
+                                family: font_choice.family,
+                                ..styled
+                            }));
+                        }
+                        expected = expected.max(shaped_spans_width(&spans));
+                    }
+                }
+                assert_eq!(
+                    model.max_line_width[usize::from(dark)],
+                    expected.ceil() as u32,
+                    "worker measurement must match native Paragraph width for {font_choice:?} dark={dark}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn diff_added_source_lines_matches_full_diff_without_syntax_work() {
+        let before = "one\ntwo\nthree\nfour\n";
+        let after = "one\ntwo_edited\nadded\nthree\nfour\nfive\n";
+        let builds = baseline_highlight_build_count();
+        let additions = diff_added_source_lines(before, after, &CancellationToken::new()).unwrap();
+        assert_eq!(
+            baseline_highlight_build_count(),
+            builds,
+            "gutter-only diff must not invoke syntax highlighting"
+        );
+        let full = build_diff(before, after);
+        let expected: Vec<usize> = full
+            .inline_rows
+            .iter()
+            .filter_map(|row| {
+                (row.kind == DiffRowKind::Addition)
+                    .then_some(row.new_line.map(|line| line as usize - 1))
+                    .flatten()
+            })
+            .collect();
+        assert_eq!(additions, expected);
+    }
+
+    #[test]
+    fn baseline_cache_releases_weak_text_on_drop_and_clears_dead_text_refs() {
+        let content =
+            "pub fn baseline_weak_release_regression_unique_marker() -> usize {\n    42\n}\n";
+        let hash = blake3::hash(content.as_bytes());
+        let path = Path::new("weak_release.rs");
+        let cancellation = CancellationToken::new();
+
+        // 1. Dropping the last DiffModel immediately prunes the cache entry so
+        // `before`'s Weak<str> is released and does not retain ArcInner<str>.
+        let before_1: Arc<str> = Arc::from(content);
+        let model_1 = build_document_diff(
+            Arc::clone(&before_1),
+            "pub fn baseline_weak_release_regression_unique_marker() -> usize {\n    43\n}\n",
+            path,
+            AUTO,
+            MONO,
+            &cancellation,
+        )
+        .unwrap();
+        assert_eq!(
+            Arc::weak_count(&before_1),
+            1,
+            "live cached baseline tracks before_1 via a single Weak<str>"
+        );
+        drop(model_1);
+        assert_eq!(
+            Arc::weak_count(&before_1),
+            0,
+            "dropping the last DiffModel must immediately release the cached Weak<str>"
+        );
+
+        // 2. If a baseline stays alive via DiffSyntax while its original `Arc<str>`
+        // drops, a lookup clears the dead Weak<str> instead of pinning dead bytes,
+        // and subsequent hits do not overwrite a live Weak<str> with a transient one.
+        let before_a: Arc<str> = Arc::from(content);
+        let model_a = build_document_diff(
+            Arc::clone(&before_a),
+            "pub fn baseline_weak_release_regression_unique_marker() -> usize {\n    44\n}\n",
+            path,
+            AUTO,
+            MONO,
+            &cancellation,
+        )
+        .unwrap();
+        let kept_syntax = model_a.syntax.clone();
+        drop(model_a);
+        drop(before_a);
+
+        // Lookup without an Arc<str> still reuses the baseline and clears the dead weak ref.
+        let token = syntax_token(path);
+        let (reused, _) = lookup_cached_baseline(None, content, &token, AUTO);
+        assert!(Arc::ptr_eq(
+            kept_syntax.old.as_ref().unwrap(),
+            reused.as_ref().unwrap(),
+        ));
+        drop(reused);
+        {
+            let cache = BASELINE_SYNTAX_CACHE.lock().unwrap();
+            let entry = cache
+                .iter()
+                .find(|entry| entry.hash == hash && entry.len == content.len())
+                .expect("cached baseline entry still alive via kept_syntax");
+            assert!(
+                entry.text.is_none(),
+                "lookup must clear dead Weak<str> when original before Arc has dropped"
+            );
+        }
+
+        // Re-attaching a fresh Arc<str> works and a third Arc<str> does not overwrite it.
+        let before_b: Arc<str> = Arc::from(content);
+        let model_b = build_document_diff(
+            Arc::clone(&before_b),
+            "pub fn baseline_weak_release_regression_unique_marker() -> usize {\n    46\n}\n",
+            path,
+            AUTO,
+            MONO,
+            &cancellation,
+        )
+        .unwrap();
+        assert_eq!(Arc::weak_count(&before_b), 1);
+
+        let before_c: Arc<str> = Arc::from(content);
+        let model_c = build_document_diff(
+            Arc::clone(&before_c),
+            "pub fn baseline_weak_release_regression_unique_marker() -> usize {\n    47\n}\n",
+            path,
+            AUTO,
+            MONO,
+            &cancellation,
+        )
+        .unwrap();
+        assert_eq!(
+            Arc::weak_count(&before_b),
+            1,
+            "live Weak<str> stays attached instead of churn-replacing it"
+        );
+        assert_eq!(
+            Arc::weak_count(&before_c),
+            0,
+            "transient before_c must not be retained while before_b is live"
+        );
+
+        drop(model_c);
+        drop(model_b);
+        drop(kept_syntax);
+        assert_eq!(
+            Arc::weak_count(&before_b),
+            0,
+            "dropping all holders of the baseline must release before_b's Weak<str>"
+        );
+    }
+
+    #[test]
+    fn ascii_monospace_width_clamps_empty_past_eof_and_overlapping_spans() {
+        use cosmic::iced::{Font, font};
+
+        let bold = Font {
+            weight: font::Weight::Bold,
+            ..MONO
+        };
+        let italic = Font {
+            style: font::Style::Italic,
+            ..MONO
+        };
+        let text = "fn alpha(beta: usize) -> usize { beta + 1 }";
+        let cases: &[(&str, Vec<SyntaxSpan>)] = &[
+            (
+                "empty span after gap",
+                vec![
+                    SyntaxSpan::from_parts(4..4, None, Some(bold)),
+                    SyntaxSpan::from_parts(10..10, None, Some(italic)),
+                ],
+            ),
+            (
+                "past-eof clamped spans",
+                vec![
+                    SyntaxSpan::from_parts(30..999, None, Some(bold)),
+                    SyntaxSpan::from_parts(999..1024, None, Some(italic)),
+                ],
+            ),
+            (
+                "overlapping spans",
+                vec![
+                    SyntaxSpan::from_parts(0..10, None, Some(bold)),
+                    SyntaxSpan::from_parts(4..16, None, Some(italic)),
+                    SyntaxSpan::from_parts(2..8, None, Some(bold)),
+                ],
+            ),
+            (
+                "combined empty, overlapping, and past-eof",
+                vec![
+                    SyntaxSpan::from_parts(3..3, None, Some(bold)),
+                    SyntaxSpan::from_parts(3..12, None, Some(bold)),
+                    SyntaxSpan::from_parts(6..18, None, Some(italic)),
+                    SyntaxSpan::from_parts(25..25, None, Some(italic)),
+                    SyntaxSpan::from_parts(32..500, None, Some(bold)),
+                ],
+            ),
+        ];
+
+        let mut measurer = LineMeasurer::default();
+        for (label, spans) in cases {
+            let measured = measurer.width(text, spans, MONO);
+            let native = shaped_line_width(text, &[], spans);
+            let exact = measurer.shape_exact(text, spans, MONO);
+            assert!(
+                (measured - native).abs() < 0.05,
+                "{label}: LineMeasurer::width ({measured}) diverged from shaped_line_width ({native})"
+            );
+            assert!(
+                (measured - exact).abs() < 0.05,
+                "{label}: LineMeasurer::width ({measured}) diverged from ShapeKey::native_width ({exact})"
+            );
+        }
+    }
+
+    #[test]
+    fn context_sides_share_syntax_rejects_zero_line_numbers() {
+        let model = build_document_diff(
+            "fn a() {}\nfn b() {}\n",
+            "fn a() {}\nfn c() {}\n",
+            Path::new("zero_line.rs"),
+            AUTO,
+            MONO,
+            &CancellationToken::new(),
+        )
+        .unwrap();
+        assert!(!model.syntax.context_sides_share_syntax(Some(0), Some(1)));
+        assert!(!model.syntax.context_sides_share_syntax(Some(1), Some(0)));
+        assert!(!model.syntax.context_sides_share_syntax(Some(0), Some(0)));
+        assert!(model.syntax.context_sides_share_syntax(Some(1), Some(1)));
+    }
+
+    #[test]
+    #[ignore = "50k-line Rust file timing and memory benchmark; run with --ignored --nocapture"]
+    fn benchmark_50k_line_rust_diff_timing_and_memory() {
+        let lines: Vec<String> = (0..50_000)
+            .map(|i| {
+                format!(
+                    "pub fn bench_handler_{i:05}(input: usize, acc: &mut Vec<usize>) -> usize {{ let v = input.wrapping_add({i}); acc.push(v); v }} // line {i}\n"
+                )
+            })
+            .collect();
+        let before: Arc<str> = Arc::from(lines.concat());
+        let mut edited = lines.clone();
+        edited[25_000] = "pub fn bench_handler_25000(input: usize, acc: &mut Vec<usize>) -> usize { let v = input.wrapping_mul(3); acc.push(v); v } // edited\n".into();
+        let after: Arc<str> = Arc::from(edited.concat());
+        let path = Path::new("bench_50k.rs");
+        let cancellation = CancellationToken::new();
+
+        // 1. Gutter-only diff (Edit surface fast path)
+        let t0 = std::time::Instant::now();
+        let gutter = diff_added_source_lines(&before, &after, &cancellation).unwrap();
+        let gutter_ms = t0.elapsed().as_secs_f64() * 1e3;
+        assert_eq!(gutter, vec![25_000]);
+
+        // 2. Cold full diff (populates baseline syntax cache)
+        let t1 = std::time::Instant::now();
+        let cold = build_document_diff(
+            Arc::clone(&before),
+            Arc::clone(&after),
+            path,
+            AUTO,
+            MONO,
+            &cancellation,
+        )
+        .unwrap();
+        let cold_ms = t1.elapsed().as_secs_f64() * 1e3;
+
+        // 3. Incremental edit diff (reuses cached baseline syntax + lock-free monospace width)
+        edited[25_001] = "pub fn bench_handler_25001_v2(x: usize) -> usize { x + 42 }\n".into();
+        let after2: Arc<str> = Arc::from(edited.concat());
+        let t2 = std::time::Instant::now();
+        let warm = build_document_diff(
+            Arc::clone(&before),
+            Arc::clone(&after2),
+            path,
+            AUTO,
+            MONO,
+            &cancellation,
+        )
+        .unwrap();
+        let warm_ms = t2.elapsed().as_secs_f64() * 1e3;
+
+        // Compute exact heap bytes owned by the DiffModel's rows & syntax.
+        let inline_bytes = warm.inline_rows.capacity() * std::mem::size_of::<InlineDiffRow>();
+        let split_bytes = warm.split_rows.capacity() * std::mem::size_of::<SplitDiffRow>();
+        let owned_line_bytes: usize = warm
+            .inline_rows
+            .iter()
+            .filter_map(|row| match &row.text {
+                DiffLineText::Owned(s) => Some(s.capacity()),
+                _ => None,
+            })
+            .sum();
+        let old_syntax_bytes = warm.syntax.old.as_ref().map_or(0, |b| {
+            let light = b.lines.light.spans.capacity() * std::mem::size_of::<SyntaxSpan>()
+                + b.lines.light.offsets.capacity() * std::mem::size_of::<u32>();
+            let dark = b.lines.dark.as_ref().map_or(0, |d| {
+                d.spans.capacity() * std::mem::size_of::<SyntaxSpan>()
+                    + d.offsets.capacity() * std::mem::size_of::<u32>()
+            });
+            light + dark
+        });
+        let new_syntax_bytes = match &warm.syntax.new {
+            DiffSyntaxNew::SameAsOld => 0,
+            DiffSyntaxNew::Patched { middle, .. } => {
+                let light = middle.light.spans.capacity() * std::mem::size_of::<SyntaxSpan>()
+                    + middle.light.offsets.capacity() * std::mem::size_of::<u32>();
+                let dark = middle.dark.as_ref().map_or(0, |d| {
+                    d.spans.capacity() * std::mem::size_of::<SyntaxSpan>()
+                        + d.offsets.capacity() * std::mem::size_of::<u32>()
+                });
+                light + dark
+            }
+        };
+        let total_mib = (before.len()
+            + after2.len()
+            + inline_bytes
+            + split_bytes
+            + owned_line_bytes
+            + old_syntax_bytes
+            + new_syntax_bytes) as f64
+            / (1024.0 * 1024.0);
+        eprintln!(
+            "50k Rust diff bench: gutter={gutter_ms:.2}ms, cold_full={cold_ms:.2}ms, warm_edit={warm_ms:.2}ms | \
+             rows={:.2}MiB (owned_strings={owned_line_bytes}B), old_syntax={:.2}MiB, new_syntax={:.4}MiB, total_model={total_mib:.2}MiB",
+            (inline_bytes + split_bytes) as f64 / (1024.0 * 1024.0),
+            old_syntax_bytes as f64 / (1024.0 * 1024.0),
+            new_syntax_bytes as f64 / (1024.0 * 1024.0),
+        );
+        drop(cold);
+        assert_eq!(warm.additions, 2);
+        assert_eq!(warm.deletions, 2);
     }
 }
