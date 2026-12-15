@@ -83,6 +83,134 @@ pub struct Diagnostic {
     pub severity: crate::lsp::LspSeverity,
 }
 
+/// Sorted diagnostics augmented with subtree maximum end-lines so `draw()`
+/// visits only diagnostics overlapping a visible line in O(log D + K) time,
+/// including multi-line diagnostics starting above the viewport.
+#[derive(Debug, Clone, Default)]
+pub struct Diagnostics {
+    items: Vec<Diagnostic>,
+    subtree_max_end: Vec<usize>,
+}
+
+impl Diagnostics {
+    pub fn new(mut items: Vec<Diagnostic>) -> Self {
+        items.sort_by_key(|diagnostic| {
+            (
+                diagnostic.start.line,
+                diagnostic.start.column,
+                diagnostic.end.line,
+                diagnostic.end.column,
+            )
+        });
+        let mut subtree_max_end = vec![0; items.len()];
+        Self::build_subtree_max_end(&items, &mut subtree_max_end, 0, items.len());
+        Self {
+            items,
+            subtree_max_end,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    pub fn as_slice(&self) -> &[Diagnostic] {
+        &self.items
+    }
+
+    /// Visits every diagnostic whose `[start.line, end.line]` interval covers
+    /// `line`, in sorted order.
+    pub fn for_line<'a>(&'a self, line: usize, mut visit: impl FnMut(&'a Diagnostic)) {
+        self.visit_overlapping(0, self.items.len(), line, &mut visit);
+    }
+
+    fn build_subtree_max_end(
+        items: &[Diagnostic],
+        subtree_max_end: &mut [usize],
+        lo: usize,
+        hi: usize,
+    ) -> usize {
+        if lo >= hi {
+            return 0;
+        }
+        let mid = lo + (hi - lo) / 2;
+        let left = Self::build_subtree_max_end(items, subtree_max_end, lo, mid);
+        let right = Self::build_subtree_max_end(items, subtree_max_end, mid + 1, hi);
+        let max_end = items[mid].end.line.max(left).max(right);
+        subtree_max_end[mid] = max_end;
+        max_end
+    }
+
+    fn visit_overlapping<'a>(
+        &'a self,
+        lo: usize,
+        hi: usize,
+        line: usize,
+        visit: &mut impl FnMut(&'a Diagnostic),
+    ) {
+        if lo >= hi {
+            return;
+        }
+        let mid = lo + (hi - lo) / 2;
+        if self.subtree_max_end[mid] < line {
+            return;
+        }
+        self.visit_overlapping(lo, mid, line, visit);
+        let diagnostic = &self.items[mid];
+        if diagnostic.start.line <= line {
+            if diagnostic.end.line >= line {
+                visit(diagnostic);
+            }
+            self.visit_overlapping(mid + 1, hi, line, visit);
+        }
+    }
+
+    #[cfg(test)]
+    fn visit_overlapping_counted<'a>(
+        &'a self,
+        lo: usize,
+        hi: usize,
+        line: usize,
+        visited_nodes: &mut usize,
+        visit: &mut impl FnMut(&'a Diagnostic),
+    ) {
+        if lo >= hi {
+            return;
+        }
+        *visited_nodes += 1;
+        let mid = lo + (hi - lo) / 2;
+        if self.subtree_max_end[mid] < line {
+            return;
+        }
+        self.visit_overlapping_counted(lo, mid, line, visited_nodes, visit);
+        let diagnostic = &self.items[mid];
+        if diagnostic.start.line <= line {
+            if diagnostic.end.line >= line {
+                visit(diagnostic);
+            }
+            self.visit_overlapping_counted(mid + 1, hi, line, visited_nodes, visit);
+        }
+    }
+}
+
+impl From<Vec<Diagnostic>> for Diagnostics {
+    fn from(items: Vec<Diagnostic>) -> Self {
+        Self::new(items)
+    }
+}
+
+impl std::ops::Deref for Diagnostics {
+    type Target = [Diagnostic];
+
+    fn deref(&self) -> &Self::Target {
+        &self.items
+    }
+}
+
 /// Immutable native lines captured in constant time, without taking a renderer
 /// or font-system lock. Search walks these lines on its background worker;
 /// only an explicit replacement needs the complete source string.
@@ -547,7 +675,7 @@ where
     content: &'a Content<Renderer>,
     line_digits: u32,
     additions: &'a [usize],
-    diagnostics: &'a [Diagnostic],
+    diagnostics: Option<&'a Diagnostics>,
     popup: Option<Element<'a, Message, Theme, Renderer>>,
     popup_at: Option<Position>,
     on_hover: Option<Box<dyn Fn(Option<Position>) -> Message + 'a>>,
@@ -585,7 +713,7 @@ where
             content,
             line_digits: content.line_count().max(1).ilog10() + 1,
             additions: &[],
-            diagnostics: &[],
+            diagnostics: None,
             popup: None,
             popup_at: None,
             on_hover: None,
@@ -647,8 +775,8 @@ where
         self
     }
 
-    pub fn diagnostics(mut self, diagnostics: &'a [Diagnostic]) -> Self {
-        self.diagnostics = diagnostics;
+    pub fn diagnostics(mut self, diagnostics: &'a Diagnostics) -> Self {
+        self.diagnostics = Some(diagnostics);
         self
     }
 
@@ -3035,14 +3163,9 @@ where
         // Paint the added lines under selection and glyphs, using only shaped
         // visible runs. Wrapped continuations share their logical source
         // annotation.
-        //
-        // `draw` is generic over `Theme: Catalog`, and a `text_editor` style
-        // has no semantic slot for "this line is new", so the tint is read off
-        // the process-global active theme - the same theme this frame renders
-        // with. That read locks and clones, so it happens once per draw and
-        // only when there is a tint to paint.
         if !self.additions.is_empty() {
-            let wash = crate::design::added_line_wash(&cosmic::theme::active());
+            let cosmic_theme = resolve_cosmic_theme(theme);
+            let wash = crate::design::added_line_wash(&cosmic_theme);
             for run in internal.editor.buffer().layout_runs() {
                 if self.additions.binary_search(&run.line_i).is_err() {
                     continue;
@@ -3065,37 +3188,27 @@ where
 
         let horizontal = Vector::new(internal.horizontal_translation(), 0.0);
         if let Some(matches) = self.find_matches.filter(|matches| !matches.is_empty()) {
+            let mut normal_color = style.selection;
+            normal_color.a *= 0.18;
+            let mut current_color = style.selection;
+            current_color.a *= 0.55;
             for run in internal.editor.buffer().layout_runs() {
-                for glyph in run.glyphs {
-                    let rect = Rectangle::new(
-                        Point::new(
-                            text_bounds.x + horizontal.x + glyph.x,
-                            text_bounds.y + run.line_top,
-                        ),
-                        Size::new(glyph.w, run.line_height),
-                    );
-                    let Some(bounds) = text_bounds.intersection(&rect) else {
-                        continue;
-                    };
-                    // Seek by the actual glyph's source bytes, including bidi
-                    // and ligatures. Match density outside this glyph cannot
-                    // multiply its paint work or create one quad per hit.
-                    let (first, overlapping) = matches.visible(run.line_i, glyph.start, glyph.end);
-                    if overlapping.len() == 0 {
-                        continue;
-                    }
-                    let current = self.current_match >= first
-                        && self.current_match - first < overlapping.len();
-                    let mut color = style.selection;
-                    color.a *= if current { 0.55 } else { 0.18 };
-                    renderer.fill_quad(
-                        renderer::Quad {
-                            bounds,
-                            ..Default::default()
-                        },
-                        color,
-                    );
-                }
+                emit_find_match_quads(
+                    &run,
+                    matches,
+                    self.current_match,
+                    text_bounds,
+                    horizontal.x,
+                    |bounds, current| {
+                        renderer.fill_quad(
+                            renderer::Quad {
+                                bounds,
+                                ..Default::default()
+                            },
+                            if current { current_color } else { normal_color },
+                        );
+                    },
+                );
             }
         }
         let translation = text_bounds.position() - Point::ORIGIN + horizontal;
@@ -3146,18 +3259,20 @@ where
             );
         }
 
-        if !self.diagnostics.is_empty() {
+        if let Some(diagnostics) = self.diagnostics.filter(|d| !d.is_empty()) {
             use cosmic::iced::advanced::graphics::text::cosmic_text;
-            let theme = cosmic::theme::active();
+            let theme = resolve_cosmic_theme(theme);
+            let error_color = crate::design::destructive_color(&theme);
+            let warning_color = crate::design::warning_color(&theme);
+            let info_color = crate::design::accent_color(&theme);
+            let hint_color = crate::design::muted_color(&theme);
             for run in internal.editor.buffer().layout_runs() {
-                for diagnostic in self.diagnostics.iter().filter(|diagnostic| {
-                    diagnostic.start.line <= run.line_i && diagnostic.end.line >= run.line_i
-                }) {
+                diagnostics.for_line(run.line_i, |diagnostic| {
                     let color = match diagnostic.severity {
-                        crate::lsp::LspSeverity::Error => crate::design::destructive_color(&theme),
-                        crate::lsp::LspSeverity::Warning => crate::design::warning_color(&theme),
-                        crate::lsp::LspSeverity::Information => crate::design::accent_color(&theme),
-                        crate::lsp::LspSeverity::Hint => crate::design::muted_color(&theme),
+                        crate::lsp::LspSeverity::Error => error_color,
+                        crate::lsp::LspSeverity::Warning => warning_color,
+                        crate::lsp::LspSeverity::Information => info_color,
+                        crate::lsp::LspSeverity::Hint => hint_color,
                     };
                     let start = if run.line_i == diagnostic.start.line {
                         diagnostic.start.column
@@ -3217,7 +3332,7 @@ where
                             color,
                         );
                     }
-                }
+                });
             }
         }
 
@@ -3855,6 +3970,88 @@ impl ScrollGeometry {
         } else {
             0.0
         }
+    }
+}
+
+/// Borrows `theme` directly when it is `cosmic::Theme` (zero lock, zero
+/// clone), falling back to the active process theme only for custom generic
+/// `Theme` implementations.
+fn resolve_cosmic_theme<'a, Theme: 'static>(theme: &'a Theme) -> Cow<'a, cosmic::Theme> {
+    if let Some(cosmic) = (theme as &dyn std::any::Any).downcast_ref::<cosmic::Theme>() {
+        Cow::Borrowed(cosmic)
+    } else {
+        Cow::Owned(cosmic::theme::active())
+    }
+}
+
+/// Emits coalesced find-match highlight quads for one visible layout run.
+///
+/// Lines without any overlapping match return in O(log M) without touching
+/// individual glyphs. On matching lines, contiguous glyphs sharing the same
+/// current-match state merge into one quad per match run.
+fn emit_find_match_quads(
+    run: &cosmic::iced::advanced::graphics::text::cosmic_text::LayoutRun<'_>,
+    matches: &MatchIndex,
+    current_match: usize,
+    text_bounds: Rectangle,
+    horizontal_x: f32,
+    mut emit: impl FnMut(Rectangle, bool),
+) {
+    if run.glyphs.is_empty() {
+        return;
+    }
+    let (_, line_matches) = matches.visible(run.line_i, 0, run.text.len());
+    if line_matches.len() == 0 {
+        return;
+    }
+    let mut pending: Option<(Rectangle, bool)> = None;
+    for glyph in run.glyphs {
+        let rect = Rectangle::new(
+            Point::new(
+                text_bounds.x + horizontal_x + glyph.x,
+                text_bounds.y + run.line_top,
+            ),
+            Size::new(glyph.w, run.line_height),
+        );
+        let Some(bounds) = text_bounds.intersection(&rect) else {
+            if let Some((quad, current)) = pending.take() {
+                emit(quad, current);
+            }
+            continue;
+        };
+        // Seek by the actual glyph's source bytes, including bidi and
+        // ligatures. Match density outside this glyph cannot multiply its
+        // paint work or create one quad per hit.
+        let (first, overlapping) = matches.visible(run.line_i, glyph.start, glyph.end);
+        if overlapping.len() == 0 {
+            if let Some((quad, current)) = pending.take() {
+                emit(quad, current);
+            }
+            continue;
+        }
+        let current = current_match >= first && current_match - first < overlapping.len();
+        if let Some((quad, pending_current)) = &mut pending {
+            let pending_right = quad.x + quad.width;
+            // Coalesce contiguous glyphs sharing the same highlight state into
+            // a single quad, allowing tiny float-rounding tolerance without
+            // bridging real horizontal gaps.
+            if *pending_current == current
+                && quad.y == bounds.y
+                && quad.height == bounds.height
+                && bounds.x >= quad.x
+                && bounds.x <= pending_right + 0.5
+            {
+                let right = pending_right.max(bounds.x + bounds.width);
+                quad.width = right - quad.x;
+                continue;
+            }
+            let (quad, current) = pending.take().expect("checked Some");
+            emit(quad, current);
+        }
+        pending = Some((bounds, current));
+    }
+    if let Some((quad, current)) = pending {
+        emit(quad, current);
     }
 }
 
@@ -7425,5 +7622,231 @@ mod tests {
         } else {
             assert_eq!(line, None);
         }
+    }
+
+    #[test]
+    fn find_match_quads_coalesce_contiguous_glyphs_and_separate_distinct_runs() {
+        fn lay_out(text: &str, width: f32, wrapping: Wrapping) -> NativeEditor {
+            let mut editor = NativeEditor::with_text(text);
+            editor.update(
+                Size::new(width, 200.0),
+                cosmic::iced::Font::DEFAULT,
+                Pixels(14.0),
+                LineHeight::Absolute(Pixels(20.0)),
+                wrapping,
+                &mut highlighter::PlainText::new(&()),
+            );
+            editor
+        }
+
+        // Single line with two separate multi-character matches ("foobar"),
+        // plus a non-matching line.
+        let text = "prefix foobar middle foobar suffix\nno hits on this line\nfoobar";
+        let editor = lay_out(text, 800.0, Wrapping::None);
+        let content = Content::<cosmic::Renderer>::with_text(text);
+        let matches = content.find_matches("foobar");
+        assert_eq!(matches.len(), 3);
+        let text_bounds = Rectangle::new(Point::new(10.0, 20.0), Size::new(800.0, 200.0));
+
+        let mut quads = Vec::new();
+        for run in editor.buffer().layout_runs() {
+            let mut run_quads = Vec::new();
+            emit_find_match_quads(&run, &matches, 0, text_bounds, 0.0, |rect, current| {
+                run_quads.push((run.line_i, rect, current));
+            });
+            if run.line_i == 0 {
+                // Two 6-char matches -> exactly 2 coalesced quads (not 12).
+                assert_eq!(run_quads.len(), 2);
+                assert!(run_quads[0].2, "first match is current");
+                assert!(!run_quads[1].2, "second match is not current");
+                assert!(
+                    run_quads[0].1.x + run_quads[0].1.width < run_quads[1].1.x,
+                    "separate matches on the same line stay separate"
+                );
+                // Verify coalesced quad bounds match the exact outer extent of
+                // the glyphs belonging to each match.
+                let first_span: Vec<_> = run
+                    .glyphs
+                    .iter()
+                    .filter(|g| g.start >= 7 && g.end <= 13)
+                    .collect();
+                assert_eq!(first_span.len(), 6);
+                let expected_x = text_bounds.x + first_span.first().unwrap().x;
+                let expected_right =
+                    text_bounds.x + first_span.last().unwrap().x + first_span.last().unwrap().w;
+                assert!((run_quads[0].1.x - expected_x).abs() < 1e-3);
+                assert!(((run_quads[0].1.x + run_quads[0].1.width) - expected_right).abs() < 1e-3);
+            } else if run.line_i == 1 {
+                assert!(run_quads.is_empty(), "non-matching line emits zero quads");
+            } else if run.line_i == 2 {
+                assert_eq!(run_quads.len(), 1);
+                assert!(!run_quads[0].2);
+            }
+            quads.extend(run_quads);
+        }
+        assert_eq!(quads.len(), 3);
+
+        // Adjacent matches with distinct current highlight stay separate.
+        let adjacent_text = "foofoo";
+        let adjacent_editor = lay_out(adjacent_text, 400.0, Wrapping::None);
+        let adjacent_matches =
+            Content::<cosmic::Renderer>::with_text(adjacent_text).find_matches("foo");
+        assert_eq!(adjacent_matches.len(), 2);
+        let mut adjacent_quads = Vec::new();
+        for run in adjacent_editor.buffer().layout_runs() {
+            emit_find_match_quads(
+                &run,
+                &adjacent_matches,
+                0,
+                text_bounds,
+                0.0,
+                |rect, current| adjacent_quads.push((rect, current)),
+            );
+        }
+        assert_eq!(adjacent_quads.len(), 2);
+        assert!(adjacent_quads[0].1);
+        assert!(!adjacent_quads[1].1);
+
+        // Wrapped line match emits one coalesced quad per visual segment.
+        let wrapped_text = "alpha beta gamma delta epsilon targetword omega";
+        let wrapped_editor = lay_out(wrapped_text, 120.0, Wrapping::Word);
+        let wrapped_matches =
+            Content::<cosmic::Renderer>::with_text(wrapped_text).find_matches("targetword");
+        let runs: Vec<_> = wrapped_editor.buffer().layout_runs().collect();
+        assert!(runs.len() > 1, "test input must wrap across visual runs");
+        let mut wrapped_quads = Vec::new();
+        for run in runs {
+            emit_find_match_quads(
+                &run,
+                &wrapped_matches,
+                0,
+                Rectangle::new(Point::ORIGIN, Size::new(120.0, 200.0)),
+                0.0,
+                |rect, current| wrapped_quads.push((rect, current)),
+            );
+        }
+        assert_eq!(wrapped_quads.len(), 1);
+        assert!(wrapped_quads[0].1);
+
+        // A single logical-line match that wraps across two visual lines emits
+        // one coalesced quad per visual segment, both marked current.
+        let wrapped_span_text = "alpha beta gamma delta epsilon targetword omega";
+        let wrapped_span_editor = lay_out(wrapped_span_text, 120.0, Wrapping::Word);
+        let wrapped_span_matches = Content::<cosmic::Renderer>::with_text(wrapped_span_text)
+            .find_matches("gamma delta epsilon targetword");
+        assert_eq!(wrapped_span_matches.len(), 1);
+        let mut wrapped_span_quads = Vec::new();
+        for run in wrapped_span_editor.buffer().layout_runs() {
+            emit_find_match_quads(
+                &run,
+                &wrapped_span_matches,
+                0,
+                Rectangle::new(Point::ORIGIN, Size::new(120.0, 200.0)),
+                0.0,
+                |rect, current| wrapped_span_quads.push((run.line_top, rect, current)),
+            );
+        }
+        assert!(
+            wrapped_span_quads.len() >= 2,
+            "wrapped match should emit one coalesced quad per visual row, got {}",
+            wrapped_span_quads.len()
+        );
+        assert!(wrapped_span_quads.iter().all(|(_, _, current)| *current));
+        for pair in wrapped_span_quads.windows(2) {
+            assert!(
+                pair[0].0 < pair[1].0,
+                "each wrapped visual row should have at most one coalesced quad"
+            );
+        }
+
+        // Horizontal clipping trims a partially visible match into one quad.
+        let clipped_bounds = Rectangle::new(Point::new(10.0, 20.0), Size::new(30.0, 200.0));
+        let clipped_editor = lay_out("foobar", 400.0, Wrapping::None);
+        let clipped_matches =
+            Content::<cosmic::Renderer>::with_text("foobar").find_matches("foobar");
+        let mut clipped_quads = Vec::new();
+        for run in clipped_editor.buffer().layout_runs() {
+            emit_find_match_quads(
+                &run,
+                &clipped_matches,
+                0,
+                clipped_bounds,
+                -8.0,
+                |rect, current| clipped_quads.push((rect, current)),
+            );
+        }
+        assert_eq!(clipped_quads.len(), 1);
+        assert!(clipped_quads[0].0.x >= clipped_bounds.x);
+        assert!(
+            clipped_quads[0].0.x + clipped_quads[0].0.width
+                <= clipped_bounds.x + clipped_bounds.width
+        );
+    }
+
+    #[test]
+    fn diagnostics_for_line_windows_single_and_multiline_ranges() {
+        let diag = |start_line, start_col, end_line, end_col, severity| Diagnostic {
+            start: Position {
+                line: start_line,
+                column: start_col,
+            },
+            end: Position {
+                line: end_line,
+                column: end_col,
+            },
+            severity,
+        };
+        // Unsorted mix: file-spanning multi-line diagnostic, nested multi-line
+        // diagnostics, and 2,000 single-line diagnostics across lines 0..2000.
+        let mut raw = Vec::with_capacity(2005);
+        for line in (0..2000).rev() {
+            raw.push(diag(line, 1, line, 5, crate::lsp::LspSeverity::Warning));
+        }
+        raw.push(diag(0, 0, 1999, 10, crate::lsp::LspSeverity::Error));
+        raw.push(diag(490, 2, 510, 4, crate::lsp::LspSeverity::Information));
+        raw.push(diag(500, 0, 500, 3, crate::lsp::LspSeverity::Hint));
+        raw.push(diag(1200, 0, 1205, 8, crate::lsp::LspSeverity::Error));
+
+        let indexed = Diagnostics::new(raw.clone());
+        assert_eq!(indexed.len(), raw.len());
+
+        // Compare against brute-force scan across representative visible lines,
+        // including boundaries and lines inside multi-line spans.
+        for line in [
+            0, 1, 489, 490, 500, 510, 511, 1199, 1200, 1203, 1205, 1999, 2500,
+        ] {
+            let mut expected: Vec<_> = raw
+                .iter()
+                .filter(|d| d.start.line <= line && d.end.line >= line)
+                .map(|d| (d.start, d.end, d.severity))
+                .collect();
+            expected.sort_by_key(|(s, e, _)| (s.line, s.column, e.line, e.column));
+
+            let mut actual = Vec::new();
+            let mut visited_nodes = 0;
+            indexed.visit_overlapping_counted(
+                0,
+                indexed.len(),
+                line,
+                &mut visited_nodes,
+                &mut |d| {
+                    actual.push((d.start, d.end, d.severity));
+                },
+            );
+            assert_eq!(actual, expected, "line {line} mismatch");
+            // Even with a 0..=1999 file-spanning diagnostic at index 0, node
+            // visits stay O(log D + K) rather than scanning all 2,004 items.
+            assert!(
+                visited_nodes < 128,
+                "expected O(log D + K) visits on line {line}, got {visited_nodes}"
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_cosmic_theme_borrows_passed_cosmic_theme_without_global_lookup() {
+        let dark = cosmic::Theme::dark();
+        let resolved = resolve_cosmic_theme(&dark);
+        assert!(matches!(resolved, Cow::Borrowed(ptr) if std::ptr::eq(ptr, &dark)));
     }
 }
