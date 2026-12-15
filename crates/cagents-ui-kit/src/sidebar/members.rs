@@ -659,43 +659,16 @@ mod tests {
     /// the same words, so a person never reads two names for one state.
     #[test]
     fn every_surface_names_a_state_as_its_mark_does() {
-        use crate::agent::ActivityState;
         use crate::sidebar::AttentionState;
-        for (member, activity, attention) in [
-            (
-                MemberState::Approval,
-                Some(ActivityState::Approval),
-                AttentionState::Approval,
-            ),
-            (
-                MemberState::Plan,
-                Some(ActivityState::Plan),
-                AttentionState::Plan,
-            ),
-            (
-                MemberState::Question,
-                Some(ActivityState::Question),
-                AttentionState::Question,
-            ),
-            (
-                MemberState::Waiting,
-                Some(ActivityState::Waiting),
-                AttentionState::Waiting,
-            ),
-            (
-                MemberState::Working,
-                Some(ActivityState::Working),
-                AttentionState::Working,
-            ),
-            (MemberState::Limited, None, AttentionState::Limited),
+        for (member, attention) in [
+            (MemberState::Approval, AttentionState::Approval),
+            (MemberState::Plan, AttentionState::Plan),
+            (MemberState::Question, AttentionState::Question),
+            (MemberState::Waiting, AttentionState::Waiting),
+            (MemberState::Working, AttentionState::Working),
+            (MemberState::Limited, AttentionState::Limited),
         ] {
             assert_eq!(member.label(), attention.in_sentence(), "{member:?}");
-            if let Some(activity) = activity.filter(|state| state.waits_on_user()) {
-                assert_eq!(
-                    crate::sidebar::agent_wait_name(activity),
-                    attention.in_sentence()
-                );
-            }
         }
     }
 

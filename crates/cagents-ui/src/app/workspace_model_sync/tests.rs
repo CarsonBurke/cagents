@@ -7643,9 +7643,9 @@ fn shared_folder_reopen_loads_new_rows_and_keeps_an_adopted_terminal_in_its_fold
         cosmic::iced::runtime::user_interface::Cache::default(),
     );
     assert!(
-        before_rows
-            .iter()
-            .any(|(label, _)| label == "Open project parent, 1 working, 1 unread conversation"),
+        before_rows.iter().any(
+            |(label, _)| label == "Open project parent, 1 agent working, 1 unread conversation"
+        ),
         "{before_rows:?}"
     );
     assert!(
