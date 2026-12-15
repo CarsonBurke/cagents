@@ -9635,7 +9635,11 @@ fn worktree_group_row(
     } else {
         let label = widget::row::with_children(vec![
             design::body("Worktrees").into(),
-            crate::ui_controls::count_badge(count.to_string(), Default::default()),
+            // The row's name says the count.
+            crate::ui_controls::decorative(crate::ui_controls::count_badge(
+                count.to_string(),
+                Default::default(),
+            )),
             widget::Space::new().width(Length::Fill).into(),
         ])
         .spacing(space::XS)
@@ -10697,7 +10701,11 @@ fn channel_status(
                 let label = rail::count_label(chats);
                 RowStatus {
                     width_bound: crate::ui_controls::count_badge_width_bound(&label),
-                    element: crate::ui_controls::count_badge(label, Default::default()),
+                    // The row's name says how many chats it holds.
+                    element: crate::ui_controls::decorative(crate::ui_controls::count_badge(
+                        label,
+                        Default::default(),
+                    )),
                 }
             })
         })
