@@ -442,15 +442,17 @@ steps, each through `mise run release` (`scripts/release --help`). From 0.2.5
 on, GitHub Actions builds and signs it instead, and it is published once its
 draft is rehearsed; see [Signing in GitHub Actions](#signing-in-github-actions).
 
-Before publishing, land the release's summary for the website's
+Before tagging, land the release's summary for the website's
 [release notes](https://cagents.carsonburke.com/releases/) by adding it to
 `website/releases.json` on main: the tag, the expected date, a one-sentence
 headline, up to five New and up to four Fixed items, and any Install notes
 (new packages or platforms). Write each item as one short sentence about what
 a person can now do or what no longer goes wrong; leave out internal, test and
-release-tooling changes. The site shows a summary only once its release is
-published, dated as GitHub published it, and publishing rebuilds the site from
-main, so the summary appears with the release. A release without one is
+release-tooling changes. The tagged commit's summary also leads the notes
+installed apps show (see [Release notes](#release-notes)). The site shows a
+summary only once its release is published, dated as GitHub published it, and
+publishing rebuilds the site from main, so the summary appears with the
+release. A release without one is
 listed with its date and a link to its GitHub notes.
 
 The GitHub release body leads with the same summary, so the release page and
@@ -464,6 +466,33 @@ none, whatever your checkout holds. Without a summary, the body starts with
 the commit notes. A list the check refuses leaves the summary out of the
 draft, with a warning, and stops publication until main is fixed. A published
 release's body is never rewritten.
+
+### Release notes
+
+The notes an installed cagents shows before it updates are signed into the
+release's metadata, so they are fixed before main can be consulted:
+`scripts/release-metadata notes` reads the summary from the tagged commit's
+own `website/releases.json`. Land the summary before tagging for it to reach
+installed apps. With one, the notes lead with it, as the release body does,
+and the commit notes follow under "Every change"; without one, or with a list
+the check refuses (which it warns about), they are the commit notes alone.
+`scripts/release cut`, `build`, the release workflow and
+`scripts/build-release-linux` all write them this way, so the notes the cut
+prints are the ones that are signed. The release body replaces their summary
+with main's.
+
+The commit notes list the changes since the highest earlier published stable
+release tag on origin (see [Abandoned tags](#abandoned-tags)); if that tag is
+on a maintenance branch, they start where the two histories diverged. `feat`,
+`fix` and `perf` subjects go under New, Fixed and Faster, and every other
+subject under Changed, except `build`, `chore`, `ci`, `docs`, `refactor`,
+`revert`, `style` and `test` commits, `ci`, `docs`, `rehearsal`, `release`,
+`test` and `website` scopes, plain subjects about rehearsals, the website or
+starting, qualifying or abandoning a release version, and commits that change
+only documentation, tests, scripts, workflows or the website. When they would
+pass the 64 KiB limit, the list stops where the limit falls, so the later
+sections and the oldest changes go first, and a closing line counts what is
+left out and links to every commit on GitHub.
 
 Run every release command from an up-to-date checkout of main, such as a
 worktree made with
@@ -495,11 +524,9 @@ pushing a tag any other way skips these checks.
      VERSION is the one the commit declares;
    - checks every file against the size and digest recorded when it was built
      and smoke-tested;
-   - writes the release notes an installed cagents shows before it updates.
-     The default includes `feat`, `fix` and `perf` commits since the highest
-     earlier stable release tag on origin. If that tag is on a maintenance
-     branch, the notes start where the two histories diverged. Pass
-     `--notes FILE` to supply your own notes (at most 64 KiB);
+   - writes the release notes an installed cagents shows before it updates
+     (see [Release notes](#release-notes)). Pass `--notes FILE` to supply
+     your own notes (at most 64 KiB);
    - tags the commit `vVERSION` locally;
    - signs the metadata with KEY (or `CAGENTS_RELEASE_SIGNING_KEY`); touch the
      security key when it asks. Without a key, it prints the signing command

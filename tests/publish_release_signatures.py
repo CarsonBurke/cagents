@@ -688,6 +688,31 @@ class PublisherSignatures(unittest.TestCase):
                                   "[Release notes for v0.2.5 on the website](https://cagents.carsonburke.com/releases/#v0.2.5)\n")
         self.assertTrue(changes.startswith("### New\n- Share chats (#1)\n\n\n## Install\n"), changes)
 
+    def test_notes_that_lead_with_the_tagged_summary_give_the_body_it_once(self):
+        # As release-metadata notes signs them when the tagged source has a summary.
+        tagged = {"tag": "v0.2.5", "date": "2026-11-29", "headline": "Share chats.", "new": ["Share a chat."]}
+        lead = ("Share chats\\.\n\n### New\n- Share a chat\\.\n\n"
+                "[Release notes for v0.2.5 on the website](https://cagents.carsonburke.com/releases/#v0.2.5)\n")
+        self.notes = lead + "\n## Every change\n\n### Changed\n- Share chats (#1)\n"
+        self.summaries(tagged)
+        release = self.drafted()
+        drafted = self.body("0.2.5")
+        self.assertEqual(drafted.split("\n\n", 1)[1].split("\n\n\n## Install\n", 1)[0], self.notes.rstrip("\n"))
+        # Main's newer wording replaces the tagged one rather than preceding it.
+        result = self.promote_with(release, "--summaries", str(self.main_summaries({**tagged, "headline": "Share."})))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        published = self.body("0.2.5").split("\n\n", 1)[1]
+        self.assertTrue(published.startswith("Share\\.\n\n### New\n- Share a chat\\.\n\n[Release notes"), published)
+        self.assertEqual(published.count("[Release notes for v0.2.5 on the website]"), 1)
+        self.assertIn("\n## Every change\n\n### Changed\n- Share chats (#1)\n\n\n## Install\n", published)
+
+    def test_notes_with_a_summary_main_lacks_keep_it_in_the_body(self):
+        self.notes = ("Share chats\\.\n\n"
+                      "[Release notes for v0.2.5 on the website](https://cagents.carsonburke.com/releases/#v0.2.5)\n"
+                      "\n## Every change\n\n### Changed\n- Share chats (#1)\n")
+        self.drafted()
+        self.assertIn("\n\n" + self.notes + "\n\n## Install\n", self.body("0.2.5"))
+
     def test_a_summary_without_commit_notes_has_no_every_change_heading(self):
         self.notes = ""
         self.summaries({"tag": "v0.2.5", "date": "2026-11-29", "headline": "Share chats.", "new": ["Share a chat."]})
