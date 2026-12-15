@@ -99,7 +99,7 @@ for _ in $(seq 20); do
     [ -n "$row" ] || continue
     "$ne" drive click "$row" >/dev/null 2>&1
     sleep 3
-    "$ne" drive observe 2>/dev/null | grep -qE 'of 4|Reproduce the|tasks?|rounding tests' || continue
+    "$ne" drive observe 2>/dev/null | grep -qE 'of 4|Reproduce the|tools|commands|rounding tests' || continue
     opened=1
     break
 done
@@ -137,7 +137,7 @@ await 'rounds once|changelog are next' && sleep 2
 shot plan-finished
 # The turn's strip lists its steps when opened: the tests' run, and before
 # this change a row for each task the agent added or updated.
-strip=$(locate 'Added|tasks|Ran|steps|rounding tests')
+strip=$(locate 'used [0-9]+ tools|Ran [0-9]+ commands|Ran cargo test')
 if [ -n "$strip" ]; then
     "$ne" drive click "$strip" >/dev/null 2>&1
     sleep 2
