@@ -89,7 +89,7 @@ if [ "${CAGENTS_DAEMON_LEASE_FD:-}" = 3 ] \
     if (set -o posix) 2>/dev/null; then set -o posix; fi
     # Preserve command -v detection for optional and missing tools. Aliases
     # apply inside functions and command substitutions too.
-    for installer_utility in awk cat chmod cp curl find flock getconf gh \
+    for installer_utility in awk cat chmod cp curl df find flock getconf gh \
         gtk-update-icon-cache id ln mkdir mktemp mv od readlink rm rmdir sed \
         sha256sum shasum sleep sync tar uname update-desktop-database; do
         if command -v "$installer_utility" >/dev/null 2>&1; then
@@ -1566,6 +1566,33 @@ validate_version_members() {
 write_archive_inventory "$ARCHIVE_PATH" "$ARCHIVE_LIST" "$ARCHIVE_VERBOSE"
 validate_version_members "$TOP_LEVEL" 0 < "$ARCHIVE_LIST" \
     || fail 'archive has an unexpected or incomplete entry structure'
+
+# Every run unpacks the release into the prefix's staging directory, even
+# for a version already there, which it compares with that copy. So refuse
+# now, before anything changes, a prefix too full to take it rather than
+# fail halfway. The updater's preparing run keeps its copy for the run that
+# installs it, which unpacks it once more: it needs room for both. Each
+# entry is counted in whole 4 KiB blocks. Only GNU tar's listing has a known
+# layout; elsewhere the extraction's own error stands.
+check_prefix_space() {
+    [ "$quoted_names" = 1 ] || return 0
+    needed_kib=$(LC_ALL=C awk -v copies="$(( ${PREPARE_CANDIDATE:+1} + 1 ))" '
+        { kib += (int(($3 + 4095) / 4096) + 1) * 4 }
+        END { printf "%d\n", kib * copies }
+    ' "$ARCHIVE_VERBOSE") || return 0
+    space_directory=$PREFIX
+    while [ ! -d "$space_directory" ]; do
+        space_directory=${space_directory%/*}
+        [ -n "$space_directory" ] || space_directory=/
+    done
+    available_kib=$(LC_ALL=C df -Pk -- "$space_directory" 2>/dev/null | LC_ALL=C awk 'NR == 2 { print $4 }')
+    case $available_kib in
+        ''|*[!0-9]*) return 0 ;;
+    esac
+    [ "$available_kib" -ge "$needed_kib" ] \
+        || fail "cagents $VERSION needs $(((needed_kib + 1023) / 1024)) MiB free in $space_directory, which has $((available_kib / 1024)) MiB; free some space, then run the installer again"
+}
+check_prefix_space
 
 # The verified candidate owns the UI launch fence before any installation
 # mutation. Re-entry reuses these downloaded assets and is authorized only by

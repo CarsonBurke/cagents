@@ -1360,8 +1360,11 @@ fn drive_terminal_review_with(
     // rule the worker uses to keep an approval, needs no second answer.
     let mut confirmed: Option<impact::Preview> = None;
     // The worker gives a confirmed wait for turns up to its own limit, and
-    // then needs time to install; follow it that long.
-    let deadline = Instant::now() + Duration::from_secs(45 * 60) + confirmation::DRAIN_LIMIT;
+    // then needs time to install; follow it that long from when it has the
+    // release. The download has its own deadline, which grows with the
+    // release, so it is followed for as long as it takes.
+    let follow = Duration::from_secs(45 * 60) + confirmation::DRAIN_LIMIT;
+    let mut deadline = Instant::now() + follow;
     let mut finishing_message_shown = false;
     #[cfg(target_os = "macos")]
     let mut tried_interrupted_installation = false;
@@ -1377,6 +1380,9 @@ fn drive_terminal_review_with(
             .ok_or_else(|| {
                 invalid("The update job changed; inspect the current update in the app.")
             })?;
+        if matches!(job.phase, UpdatePhase::Starting | UpdatePhase::Downloading) {
+            deadline = Instant::now() + follow;
+        }
         if job.phase.is_terminal() {
             if terminal.worker_running()? {
                 terminal.pause(deadline);
@@ -8043,6 +8049,85 @@ sys.stdin.buffer.read(1)
             terminal.output.is_empty(),
             "settled recovery needs no new prompts"
         );
+    }
+
+    /// A large release on a slow connection downloads for longer than the
+    /// time the CLI gives the rest of the update; it keeps following.
+    #[test]
+    fn the_cli_follows_a_download_for_as_long_as_it_takes() {
+        struct Terminal {
+            phases: Vec<UpdatePhase>,
+            job: UpdateJob,
+            deadlines: Vec<Instant>,
+        }
+        impl Write for Terminal {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        impl TerminalReview for Terminal {
+            fn status(&mut self) -> Result<Option<UpdateJob>, UpdateError> {
+                self.job.phase = self.phases.remove(0);
+                Ok(Some(self.job.clone()))
+            }
+            fn decide(&mut self, _: &str, _: &str, _: UpdateChoice) -> Result<(), UpdateError> {
+                panic!("a download asks nothing");
+            }
+            fn cancel(&mut self, _: &str) -> Result<bool, UpdateError> {
+                panic!("a download is not cancelled");
+            }
+            fn read_line(&mut self, _: &mut String) -> io::Result<usize> {
+                panic!("a download asks nothing");
+            }
+            fn is_terminal(&self) -> bool {
+                true
+            }
+            fn interrupted(&self) -> bool {
+                false
+            }
+            fn worker_running(&mut self) -> Result<bool, UpdateError> {
+                Ok(false)
+            }
+            fn pause(&mut self, deadline: Instant) {
+                self.deadlines.push(deadline);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        let job = UpdateJob {
+            id: uuid::Uuid::new_v4().to_string(),
+            version: "new".into(),
+            phase: UpdatePhase::Starting,
+            message: String::new(),
+            log_path: "/fake/update-worker.log".into(),
+            confirmation: None,
+            refusal: None,
+            in_flight: Vec::new(),
+            recorded_by: None,
+        };
+        let mut terminal = Terminal {
+            phases: vec![
+                UpdatePhase::Downloading,
+                UpdatePhase::Downloading,
+                UpdatePhase::Verifying,
+                UpdatePhase::Verifying,
+                UpdatePhase::Complete,
+                UpdatePhase::Complete,
+            ],
+            job: job.clone(),
+            deadlines: Vec::new(),
+        };
+        drive_terminal_review_with(job, false, impact::Policy::WhenIdle, &mut terminal).unwrap();
+        let [first, second, verifying, verified] = terminal.deadlines[..] else {
+            panic!("{:?}", terminal.deadlines);
+        };
+        // Each look at the download starts the time again; after it, the
+        // time runs.
+        assert!(second > first);
+        assert_eq!(verifying, second);
+        assert_eq!(verified, second);
     }
 }
 
