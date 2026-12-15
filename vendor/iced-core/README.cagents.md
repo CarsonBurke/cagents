@@ -208,3 +208,23 @@ desktop's reduced-motion preference process-wide (mirroring `text::Blink`).
 as transcript history prepends or row settling) can shift both current and
 in-flight wheel-animation targets without cancelling the user's wheel glide,
 and wrappers can distinguish wheel-animation frames from programmatic jumps.
+
+## Isolated named-state subtrees and scoped layout invalidation (#8080)
+
+`Tree::new_isolated` sets `Tree::isolated_named` on a subtree root, causing
+enclosing `Tree::take_all_named` and `Tree::restore_cached_named_states`
+traversals to stop before that descendant so unchanged retained subtrees are
+not walked on every frame while keeping their child `Tree` in `Tree::children`
+(including when wrapped in transparent proxy widgets such as `Container` or
+`Element::map`). Retained containers reconcile their isolated child via
+`Tree::diff_isolated` (panic-safe scoped `NAMED` swap + restore) or
+`Tree::diff_in_place_isolated` (empty `NAMED` scope for structurally stable
+shells), both of which preserve `isolated_named` on the root.
+
+`Shell::track_layout_invalidation` runs an update closure and reports whether it
+invalidated layout without losing any earlier invalidation on the shell.
+`widget::operation::invalidate_layout` and
+`widget::operation::track_layout_invalidation` let widgets and `Operation`
+implementations signal layout-affecting mutations during `operate()` to any
+enclosing retained subtree or row without custom `Operation::custom` sentinels.
+`isolated_subtree_primitives` in `crates/iced-contracts` covers these contracts.

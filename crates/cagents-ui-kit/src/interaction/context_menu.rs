@@ -121,6 +121,7 @@ impl<Message: Clone + 'static> MenuSurface<'_, Message> {
             state: self.native.state(),
             // The only content is Space, whose native tree is stateless and empty.
             children: vec![Tree::empty()],
+            isolated_named: false,
         }
     }
 }

@@ -2229,6 +2229,7 @@ async fn run_instance<P>(
                                 .element
                                 .as_widget()
                                 .children(),
+                            isolated_named: false,
                         };
 
                         let size = icon_surface
