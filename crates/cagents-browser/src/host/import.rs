@@ -206,7 +206,9 @@ fn step(job: u64) {
         // Counted before it is set: its answer may come at once.
         running(job, |import| import.pending += 1);
         if manager.set_cookie(Some(&url), Some(&cookie), Some(&mut callback)) != 1 {
-            running(job, |import| import.pending -= 1);
+            running(job, |import| {
+                import.pending = import.pending.saturating_sub(1)
+            });
             refused += 1;
         }
     }

@@ -146,14 +146,14 @@ fn cookie(name: &str, value: &str, same_site: SameSite, expires: Option<i64>) ->
     Cookie {
         host: "127.0.0.1".into(),
         value: Zeroizing::new(value.into()),
-        ..many(0, name, same_site, expires)
+        ..many("unused", name, same_site, expires)
     }
 }
 
-/// Cookie `name` of the site `sites{site}.test`.
-fn many(site: usize, name: &str, same_site: SameSite, expires: Option<i64>) -> Cookie {
+/// Cookie `name` of the site `{site}.test`.
+fn many(site: &str, name: &str, same_site: SameSite, expires: Option<i64>) -> Cookie {
     Cookie {
-        host: format!("sites{site}.test"),
+        host: format!("{site}.test"),
         domain: false,
         path: "/".into(),
         name: name.into(),
@@ -184,34 +184,39 @@ impl Host {
     }
 }
 
+/// Answers a request on `stream`, sending its `Cookie` header.
+fn answer(mut stream: std::net::TcpStream, sender: &mpsc::Sender<String>) {
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+    let mut line = String::new();
+    if !reader.read_line(&mut line).is_ok_and(|read| read > 2) {
+        return;
+    }
+    line.clear();
+    let mut cookie = String::new();
+    while reader.read_line(&mut line).is_ok_and(|read| read > 2) {
+        if let Some((name, value)) = line.trim_end().split_once(':')
+            && name.eq_ignore_ascii_case("cookie")
+        {
+            cookie = value.trim().to_owned();
+        }
+        line.clear();
+    }
+    let _ = stream.write_all(
+        b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+    );
+    let _ = sender.send(cookie);
+}
+
 /// The `Cookie` header of each request the server is sent.
 fn serve(listener: TcpListener) -> mpsc::Receiver<String> {
     let (sender, headers) = mpsc::channel();
     std::thread::spawn(move || {
         for stream in listener.incoming() {
-            let Ok(mut stream) = stream else { return };
-            let mut cookie = String::new();
-            let mut reader = BufReader::new(stream.try_clone().unwrap());
-            let mut line = String::new();
-            // Chromium may open a connection it never sends on.
-            if !reader.read_line(&mut line).is_ok_and(|read| read > 2) {
-                continue;
-            }
-            line.clear();
-            while reader.read_line(&mut line).is_ok_and(|read| read > 2) {
-                if let Some((name, value)) = line.trim_end().split_once(':')
-                    && name.eq_ignore_ascii_case("cookie")
-                {
-                    cookie = value.trim().to_owned();
-                }
-                line.clear();
-            }
-            let _ = stream.write_all(
-                b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
-            );
-            if sender.send(cookie).is_err() {
-                return;
-            }
+            let Ok(stream) = stream else { return };
+            let sender = sender.clone();
+            // Each on its own, as Chromium may open a connection it never
+            // sends on.
+            std::thread::spawn(move || answer(stream, &sender));
         }
     });
     headers
@@ -257,7 +262,7 @@ fn a_lax_or_strict_login_survives_a_restart_and_the_offer_is_made_once() {
         (0..count)
             .map(|n| {
                 many(
-                    n % sites,
+                    &format!("{prefix}{}", n % sites),
                     &format!("{prefix}{n}"),
                     SameSite::Lax,
                     Some(in_a_year),
