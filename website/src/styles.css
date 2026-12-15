@@ -3021,9 +3021,9 @@ main:has(> .closing:last-child) + .footer {
   height: 14px;
 }
 
-/* The tightest pane keeps the context ring without its figure, as the app's
-   footer does. */
-.a-slot[data-second] .a-context span:not(.a-ring) {
+/* A split pane's footer shows the account by its allowance ring alone, as
+   the app's does below 600 pixels; the model and the context figure stay. */
+.a-slot[data-second] .a-owner {
   display: none;
 }
 
@@ -3358,16 +3358,6 @@ main:has(> .closing:last-child) + .footer {
   margin: 0;
 }
 
-.a-chips > .a-branch {
-  flex: 0 1 auto;
-  min-width: 0;
-}
-
-.a-branch > span {
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
 .a-status .a-right {
   margin-left: auto;
 }
@@ -3402,7 +3392,13 @@ main:has(> .closing:last-child) + .footer {
     transform: scale(calc(100cqw / 440px));
   }
 
-  .hero-frame :is(.a-corner, .a-end, .a-controls, .a-status, .a-sidebar, .a-branch) {
+  .hero-frame :is(.a-corner, .a-end, .a-controls, .a-status, .a-sidebar) {
+    display: none;
+  }
+
+  /* The app's tightest footer, below 440 pixels: the account's ring, the
+     model's provider icon and the context ring stand without their names. */
+  .hero-frame :is(.a-owner, .a-pick.a-right .a-chip-text, .a-context span:not(.a-ring)) {
     display: none;
   }
 

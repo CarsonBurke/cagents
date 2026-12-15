@@ -11,7 +11,7 @@ export const ICONS = [
   "claude", "codex", "antigravity", "muse", "omp", "settings", "alarm", "board", "sidebar", "worktree", "command",
   "draft-pull-request", "split-panel", "search", "plus", "check", "chevron-down", "chevron-right", "chevron-up",
   "attention", "microphone", "terminal", "close", "diff", "plan", "permission", "question", "waiting",
-  "phone", "chat", "stop", "minus", "utilities", "changes", "window-minimize", "window-maximize", "window-close",
+  "phone", "chat", "stop", "minus", "utilities", "changes", "avatar", "window-minimize", "window-maximize", "window-close",
 ];
 
 export const i = (name, className = "") => `<svg class="i${className ? ` ${className}` : ""}" aria-hidden="true"><use href="#app-icon-${name}" /></svg>`;
@@ -135,8 +135,9 @@ function accountChip(key, { interactive }) {
 }
 
 // A chat pane's composer (chat_ui/view.rs): the message box, with Stop
-// while the agent works, then the checkout, the account it runs on, its model,
-// its permission mode and how much context is left. A started chat keeps its
+// while the agent works, then the account it runs on, its model, its
+// permission mode and how much context is left. The branch isn't repeated
+// here: the sidebar and the worktree's Source control name it. A started chat keeps its
 // account, so only a draft offers a choice of them.
 function composer(pane, { interactive }) {
   const provider = PROVIDERS[pane.provider];
@@ -145,14 +146,16 @@ function composer(pane, { interactive }) {
   const mode = Math.max(0, provider.modes.findIndex(([name]) => name === pane.mode));
   const stop = pane.working ? `<span class="a-stop">${i("stop")}</span>` : "";
   const box = `<div class="a-input">${i("plus", "a-dim")}<span>${pane.working ? "Steer this turn" : "Message"}</span>${stop}${i("microphone", "a-dim")}</div>`;
-  const branch = `<span class="a-branch">${i("worktree")}<span>${escapeHtml(pane.branch)}</span></span><span>${gauge(account)}${escapeHtml(account.name)}</span>`;
+  // The account's tightest allowance stands where its avatar would; one
+  // that reports none keeps the avatar. A narrower pane drops the name.
+  const owner = `<span>${headroom(account) === undefined ? i("avatar") : gauge(account)}<span class="a-owner">${escapeHtml(account.name)}</span></span>`;
   const context = `<span class="a-context">${ring(pane.context, "a-quiet")}<span>${left(pane.context)}</span></span>`;
   if (!interactive) {
     return `<div class="a-composer">${box}
-        <div class="a-chips">${branch}<span class="a-right">${i(pane.provider)}${escapeHtml(provider.models[model][0])} ${i("chevron-down", "a-dim")}</span><span>${escapeHtml(provider.modes[mode][0])} ${i("chevron-down", "a-dim")}</span>${context}</div></div>`;
+        <div class="a-chips">${owner}<span class="a-right">${i(pane.provider)}${escapeHtml(provider.models[model][0])} ${i("chevron-down", "a-dim")}</span><span>${escapeHtml(provider.modes[mode][0])} ${i("chevron-down", "a-dim")}</span>${context}</div></div>`;
   }
   return `<div class="a-composer">${box}
-        <div class="a-chips">${branch}${picker("model", "Model", provider.models, model, { icon: i(pane.provider), className: "a-right" })}${picker("mode", "Permissions", provider.modes, mode)}${context}</div></div>`;
+        <div class="a-chips">${owner}${picker("model", "Model", provider.models, model, { icon: i(pane.provider), className: "a-right" })}${picker("mode", "Permissions", provider.modes, mode)}${context}</div></div>`;
 }
 
 // The plan a chat works to, pinned above its transcript (plan_view): the
