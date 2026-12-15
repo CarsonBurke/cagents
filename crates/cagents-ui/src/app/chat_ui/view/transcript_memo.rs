@@ -1,0 +1,2317 @@
+//! Per-turn and whole-transcript descriptor caching for the main chat pane.
+//!
+//! `Runtime::view` runs on every frame for every mounted chat pane, even while
+//! the pane is idle or while only the newest answer streams. Recomputing every
+//! turn's row descriptors, fingerprints, height estimates and alias vectors on
+//! every frame costs O(N_turns) per frame per pane and forces `virtualized::Column`
+//! to rescan every descriptor on layout.
+//!
+//! [`TranscriptMemo`] caches:
+//! 1. The complete flat `Rc<Vec<virtualized::Descriptor>>` and its monotonic
+//!    [`virtualized::DescriptorStamp`] so idle frames hit an O(1) fast path in
+//!    both `view()` and `virtualized::Column::layout()`.
+//! 2. Per-turn [`TurnMemoEntry`] descriptors so streaming into the active tail
+//!    turn (or toggling a single turn's disclosure/copy/find state) recomputes
+//!    only the affected turn(s) and patches the flat table in place when shape
+//!    is preserved.
+
+use super::*;
+use std::collections::BTreeMap;
+use std::hash::{Hash, Hasher};
+use std::ops::Range;
+use std::rc::Rc;
+use std::sync::Weak;
+
+/// Pending targeted invalidations recorded by `Runtime` mutators so streaming
+/// and disclosure edits touch only the affected turn(s).
+#[derive(Default)]
+pub(in crate::app::chat_ui) struct DirtyTranscript {
+    all: bool,
+    items: Vec<usize>,
+    turns: Vec<String>,
+}
+
+impl DirtyTranscript {
+    pub(in crate::app::chat_ui) fn mark_all(&mut self) {
+        self.all = true;
+        self.items.clear();
+        self.turns.clear();
+    }
+
+    pub(in crate::app::chat_ui) fn mark_item(&mut self, index: usize) {
+        if !self.all {
+            self.items.push(index);
+        }
+    }
+
+    pub(in crate::app::chat_ui) fn mark_turn(&mut self, key: String) {
+        if !self.all {
+            self.turns.push(key);
+        }
+    }
+
+    fn take(&mut self) -> Self {
+        std::mem::take(self)
+    }
+}
+
+/// How the shared virtual column builder constructs a row's widget tree once
+/// that row enters the viewport.
+#[derive(Clone)]
+pub(super) enum RowBuild {
+    Space,
+    HistorySpace(f32),
+    EarlierHistory {
+        paging_earlier: bool,
+        disabled: bool,
+    },
+    EmptyState {
+        coming_up: bool,
+    },
+    Notice {
+        incident_index: usize,
+        anchor: iced::advanced::widget::Id,
+    },
+    TurnPart {
+        turn_index: usize,
+        part: TurnPart,
+    },
+    EmptyTurn,
+    UnknownOutcome,
+    ClosingCaption {
+        caption: String,
+        full: String,
+    },
+    Queued,
+    LocalUnconfirmed(usize),
+    LocalAccepted(usize),
+    LocalUnsent(usize),
+    ClosingActivity,
+}
+
+/// Shared descriptor table, parallel row builders and monotonic column stamp
+/// returned to `Runtime::view` for the main transcript.
+pub(super) struct TranscriptBuild {
+    pub(super) descriptors: Rc<Vec<virtualized::Descriptor>>,
+    pub(super) builds: Rc<Vec<RowBuild>>,
+    pub(super) stamp: virtualized::DescriptorStamp,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct GlobalKey {
+    target: Target,
+    dark: bool,
+    syntax_theme: crate::settings::SyntaxTheme,
+    prose_inks: u64,
+    content_width_bits: u32,
+    tool_groups_expanded: bool,
+    failure_revision: u64,
+    failure_expanded_hash: u64,
+    working_dir_hash: u64,
+    provider_compacting: bool,
+    has_incidents: bool,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct PrefixKey {
+    unloaded_before_bits: u32,
+    has_earlier: bool,
+    paging_earlier: bool,
+    paging_disabled: bool,
+    empty_state: Option<bool>,
+    /// `(incident_index, key_hash, revision, card)` for unanchored notices.
+    unanchored: Vec<(usize, u64, u64, bool)>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct SuffixKey {
+    unknown_outcome: bool,
+    closing_caption: Option<(String, String)>,
+    unloaded_after_bits: u32,
+    has_queued: bool,
+    local_unconfirmed: usize,
+    local_accepted: usize,
+    local_unsent: usize,
+    closing_activity: bool,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct TranscriptKey {
+    global: GlobalKey,
+    prefix: PrefixKey,
+    suffix: SuffixKey,
+    snapshot_ptr: usize,
+    prose_layout_ptr: usize,
+    turns_stamp: revised::Stamp,
+    cache_stamp: revised::Stamp,
+    presentation_revision: u64,
+    expanded_stamp: revised::Stamp,
+    opened_stamp: revised::Stamp,
+    edits_unfolded_stamp: revised::Stamp,
+    unfolded_stamp: revised::Stamp,
+    row_expansions_stamp: revised::Stamp,
+    row_unfolded_stamp: revised::Stamp,
+    find_expanded_rows_stamp: revised::Stamp,
+    find_unfolded_rows_stamp: revised::Stamp,
+    find_state: Option<(u64, u64, revised::Stamp)>,
+    copy_feedback_hash: Option<u64>,
+    preview_request_hash: Option<u64>,
+    figures_version: u64,
+    page_previews_version: u64,
+    edit_previews_version: u64,
+    agent_addresses_ptr: usize,
+    closing_answer_hash: Option<u64>,
+    closing_footer_hash: Option<u64>,
+    live_tail: (bool, Option<u64>),
+    strip_global: (bool, bool, bool, usize),
+    clock_sec: Option<u64>,
+}
+
+#[derive(Clone)]
+struct LogicalRowSpec {
+    key: u64,
+    revision: u64,
+    estimate: f32,
+    aliases: Rc<[iced::advanced::widget::Id]>,
+    rhythm: Option<Rhythm>,
+    footer: f32,
+    build: RowBuild,
+}
+
+#[derive(Clone)]
+struct TurnMemoEntry {
+    key: String,
+    turn_hash: u64,
+    rows: Vec<LogicalRowSpec>,
+    items: Vec<usize>,
+    has_live_clock: bool,
+    has_running_glyph: bool,
+    has_coordinating: bool,
+    has_delivery_agent: bool,
+    has_figures: bool,
+    has_page_previews: bool,
+    has_edits: bool,
+    has_thinking: bool,
+    has_notices: bool,
+    had_copy_feedback: bool,
+    had_preview_request: bool,
+    flat_range: Range<usize>,
+    in_rhythm: Option<Rhythm>,
+    in_footer: f32,
+    out_rhythm: Option<Rhythm>,
+    out_footer: f32,
+}
+
+/// Cached descriptor table and per-turn entries for one conversation's main
+/// transcript.
+pub(in crate::app::chat_ui) struct TranscriptMemo {
+    key: Option<TranscriptKey>,
+    snapshot_pin: Weak<Snapshot>,
+    prose_layout_pin: Weak<logical_prose::Layout>,
+    prose_layout_had_continuations: bool,
+    agent_addresses_pin: Weak<BTreeMap<String, String>>,
+    global: Option<GlobalKey>,
+    turns: Vec<TurnMemoEntry>,
+    item_to_turns: HashMap<usize, Vec<usize>>,
+    turn_by_key: HashMap<String, usize>,
+    prefix_rows: Vec<LogicalRowSpec>,
+    prefix_len: usize,
+    prefix_out: (Option<Rhythm>, f32),
+    suffix_start: usize,
+    descriptors: Rc<Vec<virtualized::Descriptor>>,
+    builds: Rc<Vec<RowBuild>>,
+    stamp: virtualized::DescriptorStamp,
+    any_live_clock: bool,
+    last_closing_answer: Option<String>,
+    last_subagents_fp: u64,
+    last_find_matched: Vec<usize>,
+    #[cfg(test)]
+    pub(in crate::app::chat_ui) turn_rebuilds: usize,
+    #[cfg(test)]
+    pub(in crate::app::chat_ui) fast_hits: usize,
+}
+
+impl Default for TranscriptMemo {
+    fn default() -> Self {
+        Self {
+            key: None,
+            snapshot_pin: Weak::new(),
+            prose_layout_pin: Weak::new(),
+            prose_layout_had_continuations: false,
+            agent_addresses_pin: Weak::new(),
+            global: None,
+            turns: Vec::new(),
+            item_to_turns: HashMap::new(),
+            turn_by_key: HashMap::new(),
+            prefix_rows: Vec::new(),
+            prefix_len: 0,
+            prefix_out: (None, 0.0),
+            suffix_start: 0,
+            descriptors: Rc::new(Vec::new()),
+            builds: Rc::new(Vec::new()),
+            stamp: virtualized::DescriptorStamp::fresh(),
+            any_live_clock: false,
+            last_closing_answer: None,
+            last_subagents_fp: 0,
+            last_find_matched: Vec::new(),
+            #[cfg(test)]
+            turn_rebuilds: 0,
+            #[cfg(test)]
+            fast_hits: 0,
+        }
+    }
+}
+
+impl TranscriptMemo {
+    fn rebuild_indices(&mut self) {
+        self.item_to_turns.clear();
+        self.turn_by_key.clear();
+        self.turn_by_key.reserve(self.turns.len());
+        for (turn_index, entry) in self.turns.iter().enumerate() {
+            self.turn_by_key.insert(entry.key.clone(), turn_index);
+            for &item_index in &entry.items {
+                let list = self.item_to_turns.entry(item_index).or_default();
+                if list.last() != Some(&turn_index) {
+                    list.push(turn_index);
+                }
+            }
+        }
+    }
+
+    fn recompute_live_clock(&mut self) {
+        self.any_live_clock = self.turns.iter().any(|turn| turn.has_live_clock);
+    }
+
+    /// Emits `specs` with rhythm-derived spacer rows into `descriptors`/`builds`,
+    /// advancing `(last_rhythm, trailing_footer)`.
+    fn emit_specs(
+        specs: &[LogicalRowSpec],
+        descriptors: &mut Vec<virtualized::Descriptor>,
+        builds: &mut Vec<RowBuild>,
+        last_rhythm: &mut Option<Rhythm>,
+        trailing_footer: &mut f32,
+    ) {
+        for spec in specs {
+            if let (Some(last), Some(next)) = (*last_rhythm, spec.rhythm) {
+                let gap = (last.gap(next) - *trailing_footer).max(0.0);
+                if gap > 0.0 {
+                    let key = match spec.key {
+                        0 => descriptors.len() as u64,
+                        key => key.rotate_left(1) ^ GAP_KEY,
+                    };
+                    descriptors.push(virtualized::Descriptor {
+                        key,
+                        revision: u64::from(gap.to_bits()),
+                        estimate: gap,
+                        aliases: Rc::from([]),
+                        anchor: false,
+                        logical: None,
+                        descendants: virtualized::LogicalRanges::default(),
+                        space: true,
+                    });
+                    builds.push(RowBuild::Space);
+                }
+            }
+            let index = descriptors.len();
+            let key = if spec.key == 0 {
+                index as u64
+            } else {
+                spec.key
+            };
+            descriptors.push(virtualized::Descriptor {
+                key,
+                revision: spec.revision,
+                estimate: spec.estimate,
+                aliases: Rc::clone(&spec.aliases),
+                anchor: false,
+                logical: None,
+                descendants: virtualized::LogicalRanges::default(),
+                space: false,
+            });
+            builds.push(spec.build.clone());
+            if spec.rhythm.is_some() {
+                *last_rhythm = spec.rhythm;
+                *trailing_footer = spec.footer;
+            }
+        }
+    }
+}
+
+fn hash_value<T: Hash + ?Sized>(value: &T) -> u64 {
+    let mut hasher = crate::fingerprint::hasher();
+    value.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn unanchored_incident(incident: &failure::Incident) -> bool {
+    !incident.active_recovery && incident.child_scope.is_none() && incident.anchor.is_none()
+}
+
+/// Scratch builder for one turn's logical rows before freezing aliases into
+/// shared `Rc<[Id]>` slices.
+struct DraftRow {
+    key: u64,
+    revision: u64,
+    estimate: f32,
+    aliases: Vec<iced::advanced::widget::Id>,
+    rhythm: Option<Rhythm>,
+    footer: f32,
+    build: RowBuild,
+}
+
+impl Runtime {
+    fn subagents_fingerprint(&self, now: Option<u64>) -> u64 {
+        let mut hasher = crate::fingerprint::hasher();
+        for agent in &self.snapshot.subagents {
+            (&agent.id, &agent.kind, &agent.description, &agent.model).hash(&mut hasher);
+            self.hash_agent_state(agent, now, &mut hasher);
+        }
+        Arc::as_ptr(&self.agent_addresses).hash(&mut hasher);
+        hasher.finish()
+    }
+
+    fn notice_spec(
+        &self,
+        incident_index: usize,
+        incident: &failure::Incident,
+        reset_controls: Option<&crate::app::account_ui::resets::Controls>,
+    ) -> (LogicalRowSpec, bool) {
+        let anchor = self.find_anchor(&format!("failure:{}", incident.key));
+        let (_, card) = self.failure_notice(incident, reset_controls);
+        let open = self.failure_ui.expanded.contains(&incident.key);
+        let mut key = crate::fingerprint::hasher();
+        ("notice", &incident.key).hash(&mut key);
+        let mut revision = crate::fingerprint::hasher();
+        (self.failure_ui.revision, open, card).hash(&mut revision);
+        let estimate = match (card, open) {
+            (true, _) => 120.0,
+            (false, true) => 140.0,
+            (false, false) => TIMELINE_ROW,
+        };
+        let spec = LogicalRowSpec {
+            key: key.finish(),
+            revision: revision.finish(),
+            estimate,
+            aliases: Rc::from([anchor.clone()]),
+            rhythm: Some(if card { Rhythm::Opening } else { Rhythm::Line }),
+            footer: 0.0,
+            build: RowBuild::Notice {
+                incident_index,
+                anchor,
+            },
+        };
+        (spec, card)
+    }
+
+    fn describe_turn(
+        &self,
+        turn_index: usize,
+        turn: &turn::Turn,
+        content_width: f32,
+        settings: markdown::Settings,
+        dark: bool,
+        reset_controls: Option<&crate::app::account_ui::resets::Controls>,
+        now: Option<u64>,
+    ) -> TurnMemoEntry {
+        let placed = self.placed_turn_notices(turn);
+        let has_notices = !placed.is_empty();
+        let mut draft: Vec<DraftRow> = Vec::with_capacity(turn.prompt.len() + turn.prose.len() + 2);
+        let push_notices = |draft: &mut Vec<DraftRow>, before: usize| {
+            for (_, incident) in placed.iter().filter(|(rows, _)| *rows == before) {
+                if let Some(incident_index) = self
+                    .failure_ui
+                    .incidents
+                    .iter()
+                    .position(|candidate| candidate.key == incident.key)
+                {
+                    let (spec, _) = self.notice_spec(incident_index, incident, reset_controls);
+                    draft.push(DraftRow {
+                        key: spec.key,
+                        revision: spec.revision,
+                        estimate: spec.estimate,
+                        aliases: spec.aliases.to_vec(),
+                        rhythm: spec.rhythm,
+                        footer: spec.footer,
+                        build: spec.build,
+                    });
+                }
+            }
+        };
+
+        let items = &self.snapshot.items;
+        let mut common = self.turn_common_hasher(turn, dark);
+        prose::inks(&settings.style).hash(&mut common);
+        let mut leading = Vec::with_capacity(2);
+        leading.push(self.find_anchor(&turn.key));
+        let mut rows = 0usize;
+
+        let mut touched_items: Vec<usize> =
+            Vec::with_capacity(turn.prompt.len() + turn.steps.len() + turn.prose.len());
+        touched_items.extend_from_slice(&turn.prompt);
+        touched_items.extend(turn.steps.iter().map(|placed| placed.index));
+        touched_items.extend(turn.prose.iter().map(|placed| placed.index));
+        for &(_, report_idx) in &turn.reports {
+            touched_items.push(report_idx);
+        }
+
+        let mut has_live_clock = turn.running;
+        let has_running_glyph = turn.glyph() == Some(chat::ToolStatus::Running.into());
+        let mut has_coordinating = false;
+        let mut has_delivery_agent = false;
+        let mut has_figures = false;
+        let mut has_page_previews = false;
+        let mut has_edits = false;
+        let mut has_thinking = false;
+        let mut had_copy_feedback = false;
+        let mut had_preview_request = false;
+
+        let mut inspect_item =
+            |index: usize, slot: Option<turn::Slot>, cached: Option<&CachedItem>| {
+                let Some(item) = items.get(index) else {
+                    return;
+                };
+                if slot == Some(turn::Slot::Thinking) {
+                    has_thinking = true;
+                }
+                if item.content.is_step()
+                    && item.content.status() == Some(chat::ToolStatus::Running)
+                    && item.started_at.is_some()
+                {
+                    has_live_clock = true;
+                }
+                if self.row_copy_feedback(item).is_some() {
+                    had_copy_feedback = true;
+                }
+                if self.preview_requested(item) {
+                    had_preview_request = true;
+                }
+                if let Some(cached) = cached {
+                    if cached.shows_figures() {
+                        has_figures = true;
+                    }
+                    if let Some(coordinated) = cached.coordination.as_ref() {
+                        has_coordinating = true;
+                        if coordinated.shown_pages().next().is_some() {
+                            has_page_previews = true;
+                        }
+                    }
+                }
+                if let ItemContent::Delivery {
+                    from,
+                    sender,
+                    summary,
+                    ..
+                } = &item.content
+                    && from.is_empty()
+                    && !sender.is_empty()
+                {
+                    has_delivery_agent = true;
+                    if delivery_names_agent(from, sender, summary)
+                        && self.subagent(sender).is_some_and(chat::Subagent::is_live)
+                    {
+                        has_live_clock = true;
+                    }
+                }
+            };
+
+        self.for_each_turn_part(turn, |placement| {
+            let (part, cached) = match placement {
+                Placement::Unplaced(item) => {
+                    let id = scroll::item_id(&item.id);
+                    match rows {
+                        0 => leading.push(id),
+                        _ => {
+                            if let Some(last) = draft.last_mut() {
+                                last.aliases.push(id);
+                            }
+                        }
+                    }
+                    return;
+                }
+                Placement::Row(part, cached) => (part, cached),
+            };
+            let key = self.turn_row_key(turn, part);
+            let mut aliases = match rows {
+                0 => std::mem::take(&mut leading),
+                _ => Vec::with_capacity(1),
+            };
+            let (item, footer) = match part {
+                TurnPart::Steps => {
+                    aliases.reserve(turn.steps.len());
+                    for placed in &turn.steps {
+                        if let Some(item) = items.get(placed.index) {
+                            aliases.push(scroll::item_id(&item.id));
+                            let step_cached =
+                                self.cache.get(row_cache_key(&self.parent_cache_keys, item));
+                            inspect_item(placed.index, Some(placed.slot), step_cached);
+                        }
+                    }
+                    (None, 0.0)
+                }
+                TurnPart::Edits => {
+                    has_edits = true;
+                    (None, 0.0)
+                }
+                TurnPart::Prompt(index) => {
+                    let item = &items[index];
+                    aliases.push(scroll::item_id(&item.id));
+                    inspect_item(index, None, cached);
+                    let footer = match item.content {
+                        ItemContent::Delivery { .. } if !self.delivery_carries_actions(item) => 0.0,
+                        _ => MESSAGE_ACTION_FOOTER,
+                    };
+                    (Some(item), footer)
+                }
+                TurnPart::Card(prose) | TurnPart::Prose(prose) => {
+                    let placed = &turn.prose[prose];
+                    let item = &items[placed.index];
+                    aliases.push(scroll::item_id(&item.id));
+                    inspect_item(placed.index, Some(placed.slot), cached);
+                    let footer = match (part, cached) {
+                        (TurnPart::Prose(_), Some(cached)) => {
+                            self.prose_action_footer(item, cached, placed.slot)
+                        }
+                        _ => 0.0,
+                    };
+                    (Some(item), footer)
+                }
+                TurnPart::Gallery { .. } => {
+                    for index in Self::turn_gallery_indices(turn, part) {
+                        if let Some(item) = items.get(index) {
+                            aliases.push(scroll::item_id(&item.id));
+                            let pic_cached =
+                                self.cache.get(row_cache_key(&self.parent_cache_keys, item));
+                            inspect_item(index, None, pic_cached);
+                        }
+                    }
+                    (None, 0.0)
+                }
+            };
+            let rhythm = match part {
+                TurnPart::Prompt(index)
+                    if matches!(items[index].content, ItemContent::Delivery { .. }) =>
+                {
+                    Rhythm::Line
+                }
+                _ if rows == 0 && !turn.prompt.is_empty() => Rhythm::Opening,
+                TurnPart::Prompt(_) => Rhythm::Block,
+                TurnPart::Steps | TurnPart::Card(_) => Rhythm::Line,
+                TurnPart::Gallery { .. } | TurnPart::Edits => Rhythm::Block,
+                TurnPart::Prose(prose) => {
+                    let placed = &turn.prose[prose];
+                    self.prose_layout
+                        .continuations
+                        .get(&placed.index)
+                        .filter(|_| placed.slot != turn::Slot::Thinking)
+                        .map_or_else(
+                            || Rhythm::of(&items[placed.index], placed.slot, false),
+                            |seam| Rhythm::Continuation(*seam),
+                        )
+                }
+            };
+            let estimate = match (part, item) {
+                (TurnPart::Gallery { .. }, _) => self.gallery_estimate(turn, part, content_width),
+                (TurnPart::Edits, _) => self.turn_edits_estimate(turn),
+                (TurnPart::Card(_), Some(_)) => {
+                    let rows = cached
+                        .and_then(|cached| cached.coordination.as_deref())
+                        .map_or(1, Coordinated::rows);
+                    rows as f32 * TIMELINE_ROW
+                }
+                (_, Some(item)) => row_estimate(item, rhythm, footer, content_width),
+                (_, None) => {
+                    let lines = self.thoughts_after_lone_step(turn).count() as f32;
+                    TIMELINE_ROW + lines * (step::GAP_XS + TIMELINE_ROW)
+                }
+            };
+            if rows == 0 {
+                push_notices(&mut draft, 0);
+            }
+            rows += 1;
+            let fingerprint = self.turn_part_fingerprint(turn, part, key, cached, &common, now);
+            draft.push(DraftRow {
+                key,
+                revision: fingerprint,
+                estimate,
+                aliases,
+                rhythm: Some(rhythm),
+                footer,
+                build: RowBuild::TurnPart { turn_index, part },
+            });
+            push_notices(&mut draft, rows);
+        });
+        if rows == 0 {
+            let mut key = crate::fingerprint::hasher();
+            (0u8, &turn.key).hash(&mut key);
+            draft.push(DraftRow {
+                key: key.finish(),
+                revision: common.finish(),
+                estimate: 0.0,
+                aliases: leading,
+                rhythm: None,
+                footer: 0.0,
+                build: RowBuild::EmptyTurn,
+            });
+            push_notices(&mut draft, 0);
+        }
+        if has_coordinating && self.snapshot.subagents.iter().any(chat::Subagent::is_live) {
+            has_live_clock = true;
+        }
+        let specs = draft
+            .into_iter()
+            .map(|row| LogicalRowSpec {
+                key: row.key,
+                revision: row.revision,
+                estimate: row.estimate,
+                aliases: Rc::from(row.aliases),
+                rhythm: row.rhythm,
+                footer: row.footer,
+                build: row.build,
+            })
+            .collect();
+        TurnMemoEntry {
+            key: turn.key.clone(),
+            turn_hash: turn.structure_fingerprint(),
+            rows: specs,
+            items: touched_items,
+            has_live_clock,
+            has_running_glyph,
+            has_coordinating,
+            has_delivery_agent,
+            has_figures,
+            has_page_previews,
+            has_edits,
+            has_thinking,
+            has_notices,
+            had_copy_feedback,
+            had_preview_request,
+            flat_range: 0..0,
+            in_rhythm: None,
+            in_footer: 0.0,
+            out_rhythm: None,
+            out_footer: 0.0,
+        }
+    }
+
+    fn build_prefix_specs(
+        &self,
+        unloaded: Unloaded,
+        reset_controls: Option<&crate::app::account_ui::resets::Controls>,
+    ) -> (PrefixKey, Vec<LogicalRowSpec>) {
+        let mut specs = Vec::new();
+        let paging_earlier = self.paging() == Some(Page::Earlier);
+        let paging_disabled = self.disconnected || self.paging().is_some();
+        if unloaded.before > 0.0 {
+            let height = unloaded.before;
+            specs.push(LogicalRowSpec {
+                key: HISTORY_BEFORE_KEY,
+                revision: u64::from(height.to_bits()),
+                estimate: height,
+                aliases: Rc::from([]),
+                rhythm: Some(Rhythm::Opening),
+                footer: 0.0,
+                build: RowBuild::HistorySpace(height),
+            });
+        } else if self.snapshot.has_earlier {
+            specs.push(LogicalRowSpec {
+                key: 0,
+                revision: 0,
+                estimate: 80.0,
+                aliases: Rc::from([]),
+                rhythm: Some(Rhythm::Opening),
+                footer: 0.0,
+                build: RowBuild::EarlierHistory {
+                    paging_earlier,
+                    disabled: paging_disabled,
+                },
+            });
+        }
+        let has_unanchored = self.failure_ui.incidents.iter().any(unanchored_incident);
+        let empty_state = (self.turns.is_empty()
+            && self.local_prompt().is_none()
+            && !self.closed_elsewhere
+            && !has_unanchored)
+            .then(|| self.provider_coming_up());
+        if let Some(coming_up) = empty_state {
+            specs.push(LogicalRowSpec {
+                key: 0,
+                revision: 0,
+                estimate: 80.0,
+                aliases: Rc::from([]),
+                rhythm: Some(Rhythm::Opening),
+                footer: 0.0,
+                build: RowBuild::EmptyState { coming_up },
+            });
+        }
+        let mut unanchored_key = Vec::new();
+        for (incident_index, incident) in self.failure_ui.incidents.iter().enumerate() {
+            if unanchored_incident(incident) {
+                let (spec, card) = self.notice_spec(incident_index, incident, reset_controls);
+                unanchored_key.push((incident_index, spec.key, spec.revision, card));
+                specs.push(spec);
+            }
+        }
+        let key = PrefixKey {
+            unloaded_before_bits: unloaded.before.to_bits(),
+            has_earlier: self.snapshot.has_earlier,
+            paging_earlier,
+            paging_disabled,
+            empty_state,
+            unanchored: unanchored_key,
+        };
+        (key, specs)
+    }
+
+    fn build_suffix_specs(
+        &self,
+        unloaded: Unloaded,
+        transitioning: bool,
+    ) -> (SuffixKey, Vec<LogicalRowSpec>) {
+        let mut specs = Vec::new();
+        let unknown_outcome = self.unknown_outcome_notice().is_some();
+        let closing_caption = if !unknown_outcome && self.closing_answer().is_none() {
+            self.closing_caption()
+        } else {
+            None
+        };
+        if unknown_outcome {
+            specs.push(LogicalRowSpec {
+                key: 0,
+                revision: 0,
+                estimate: 80.0,
+                aliases: Rc::from([]),
+                rhythm: Some(Rhythm::Opening),
+                footer: 0.0,
+                build: RowBuild::UnknownOutcome,
+            });
+        } else if let Some((caption, full)) = &closing_caption {
+            specs.push(LogicalRowSpec {
+                key: 0,
+                revision: 0,
+                estimate: 80.0,
+                aliases: Rc::from([]),
+                rhythm: Some(Rhythm::Opening),
+                footer: 0.0,
+                build: RowBuild::ClosingCaption {
+                    caption: caption.clone(),
+                    full: full.clone(),
+                },
+            });
+        }
+        if unloaded.after > 0.0 {
+            let height = unloaded.after;
+            specs.push(LogicalRowSpec {
+                key: HISTORY_AFTER_KEY,
+                revision: u64::from(height.to_bits()),
+                estimate: height,
+                aliases: Rc::from([]),
+                rhythm: Some(Rhythm::Opening),
+                footer: 0.0,
+                build: RowBuild::HistorySpace(height),
+            });
+        }
+        let has_queued = self.queued.is_some();
+        if has_queued {
+            specs.push(LogicalRowSpec {
+                key: 0,
+                revision: 0,
+                estimate: 80.0,
+                aliases: Rc::from([]),
+                rhythm: Some(Rhythm::Opening),
+                footer: 0.0,
+                build: RowBuild::Queued,
+            });
+        }
+        let mut local_unconfirmed = 0;
+        for _ in self
+            .commands
+            .unconfirmed()
+            .iter()
+            .filter(|unconfirmed| unconfirmed.outgoing.in_transcript())
+        {
+            specs.push(LogicalRowSpec {
+                key: 0,
+                revision: 0,
+                estimate: 80.0,
+                aliases: Rc::from([]),
+                rhythm: Some(Rhythm::Opening),
+                footer: 0.0,
+                build: RowBuild::LocalUnconfirmed(local_unconfirmed),
+            });
+            local_unconfirmed += 1;
+        }
+        let mut local_accepted = 0;
+        for _ in self
+            .commands
+            .accepted()
+            .filter(|outgoing| outgoing.in_transcript())
+        {
+            specs.push(LogicalRowSpec {
+                key: 0,
+                revision: 0,
+                estimate: 80.0,
+                aliases: Rc::from([]),
+                rhythm: Some(Rhythm::Opening),
+                footer: 0.0,
+                build: RowBuild::LocalAccepted(local_accepted),
+            });
+            local_accepted += 1;
+        }
+        let mut local_unsent = 0;
+        for _ in self
+            .commands
+            .unsent()
+            .filter(|outgoing| outgoing.in_transcript())
+        {
+            specs.push(LogicalRowSpec {
+                key: 0,
+                revision: 0,
+                estimate: 80.0,
+                aliases: Rc::from([]),
+                rhythm: Some(Rhythm::Opening),
+                footer: 0.0,
+                build: RowBuild::LocalUnsent(local_unsent),
+            });
+            local_unsent += 1;
+        }
+        let closing_activity = self.closing_activity(transitioning, None).is_some();
+        if closing_activity {
+            specs.push(LogicalRowSpec {
+                key: 0,
+                revision: 0,
+                estimate: 80.0,
+                aliases: Rc::from([]),
+                rhythm: Some(Rhythm::Opening),
+                footer: 0.0,
+                build: RowBuild::ClosingActivity,
+            });
+        }
+        let key = SuffixKey {
+            unknown_outcome,
+            closing_caption,
+            unloaded_after_bits: unloaded.after.to_bits(),
+            has_queued,
+            local_unconfirmed,
+            local_accepted,
+            local_unsent,
+            closing_activity,
+        };
+        (key, specs)
+    }
+
+    /// Builds or reuses the main transcript's shared descriptor table.
+    pub(super) fn main_transcript_descriptors(
+        &self,
+        content_width: f32,
+        settings: markdown::Settings,
+        dark: bool,
+        unloaded: Unloaded,
+        transitioning: bool,
+        reset_controls: Option<&crate::app::account_ui::resets::Controls>,
+    ) -> TranscriptBuild {
+        let mut memo_guard = self.transcript_memo.borrow_mut();
+        let memo = &mut *memo_guard;
+
+        let failure_expanded_hash = {
+            let mut hasher = crate::fingerprint::hasher();
+            for incident in &self.failure_ui.incidents {
+                self.failure_ui
+                    .expanded
+                    .contains(&incident.key)
+                    .hash(&mut hasher);
+            }
+            hasher.finish()
+        };
+        let has_incidents = !self.failure_ui.incidents.is_empty();
+        let global = GlobalKey {
+            target: self.target,
+            dark,
+            syntax_theme: self.syntax_theme,
+            prose_inks: hash_value(&prose::inks(&settings.style)),
+            content_width_bits: content_width.to_bits(),
+            tool_groups_expanded: self.tool_groups_expanded,
+            failure_revision: self.failure_ui.revision,
+            failure_expanded_hash,
+            working_dir_hash: hash_value(&self.session.launch.recipe.working_directory),
+            provider_compacting: self.provider_compacting(),
+            has_incidents,
+        };
+
+        let (prefix_key, prefix_specs) = self.build_prefix_specs(unloaded, reset_controls);
+        let (suffix_key, suffix_specs) = self.build_suffix_specs(unloaded, transitioning);
+
+        let find_state = self.find.as_ref().map(|_| {
+            (
+                self.find_navigation.search_epoch(),
+                find_navigation::render_revision(self.target),
+                self.find_matches.stamp(),
+            )
+        });
+        let copy_feedback_hash = self
+            .copy_feedback
+            .as_ref()
+            .map(|feedback| hash_value(&(&feedback.key, feedback.refusal.as_deref())));
+        let preview_request_hash = self.preview_request.as_ref().map(|req| {
+            let mut hasher = crate::fingerprint::hasher();
+            req.hash(&mut hasher);
+            self.preview_gallery.hash(&mut hasher);
+            hasher.finish()
+        });
+        let closing_answer = self.closing_answer();
+        let closing_answer_hash = closing_answer.map(hash_value);
+        let closing_footer_hash = closing_answer
+            .filter(|_| self.finished_outcome() != TurnOutcome::Unknown)
+            .and_then(|_| self.closing_caption())
+            .map(|caption| hash_value(&caption));
+        let live_tail = (
+            self.snapshot.busy && !self.snapshot.has_later,
+            self.snapshot
+                .finished_at
+                .filter(|_| !self.snapshot.has_later),
+        );
+        let strip_global = (
+            self.snapshot.busy && !self.snapshot.has_later,
+            self.work_shown(None),
+            self.closing_spins(),
+            self.snapshot.items.len(),
+        );
+        let now = if memo.any_live_clock || memo.key.is_none() {
+            self.source_now_ms()
+        } else {
+            None
+        };
+        let clock_sec = if memo.any_live_clock {
+            now.map(|millis| millis / 1_000)
+        } else {
+            None
+        };
+
+        let snapshot_ptr = Arc::as_ptr(&self.snapshot) as usize;
+        let prose_layout_ptr = Arc::as_ptr(&self.prose_layout) as usize;
+        let agent_addresses_ptr = Arc::as_ptr(&self.agent_addresses) as usize;
+
+        let key = TranscriptKey {
+            global: global.clone(),
+            prefix: prefix_key,
+            suffix: suffix_key,
+            snapshot_ptr,
+            prose_layout_ptr,
+            turns_stamp: self.turns.stamp(),
+            cache_stamp: self.cache.stamp(),
+            presentation_revision: self.presentation_revision,
+            expanded_stamp: self.expanded.stamp(),
+            opened_stamp: self.opened.stamp(),
+            edits_unfolded_stamp: self.edits_unfolded.stamp(),
+            unfolded_stamp: self.unfolded.stamp(),
+            row_expansions_stamp: self.row_expansions.stamp(),
+            row_unfolded_stamp: self.row_unfolded.stamp(),
+            find_expanded_rows_stamp: self.find_expanded_rows.stamp(),
+            find_unfolded_rows_stamp: self.find_unfolded_rows.stamp(),
+            find_state,
+            copy_feedback_hash,
+            preview_request_hash,
+            figures_version: self.figures.version(),
+            page_previews_version: self.page_previews.version(),
+            edit_previews_version: edit_card::previews_version(),
+            agent_addresses_ptr,
+            closing_answer_hash,
+            closing_footer_hash,
+            live_tail,
+            strip_global,
+            clock_sec,
+        };
+
+        // O(1) steady-state fast path: nothing affecting the main transcript changed.
+        if !has_incidents
+            && memo.key.as_ref() == Some(&key)
+            && memo.snapshot_pin.as_ptr() == Arc::as_ptr(&self.snapshot)
+            && memo.prose_layout_pin.as_ptr() == Arc::as_ptr(&self.prose_layout)
+            && memo.agent_addresses_pin.as_ptr() == Arc::as_ptr(&self.agent_addresses)
+        {
+            #[cfg(test)]
+            {
+                memo.fast_hits += 1;
+            }
+            return TranscriptBuild {
+                descriptors: Rc::clone(&memo.descriptors),
+                builds: Rc::clone(&memo.builds),
+                stamp: memo.stamp,
+            };
+        }
+
+        let dirty = self.dirty_transcript_items.borrow_mut().take();
+        let now = now.or_else(|| self.source_now_ms());
+        let prev_key = memo.key.as_ref();
+
+        let snapshot_changed = prev_key.is_none_or(|prev| {
+            prev.snapshot_ptr != key.snapshot_ptr
+                || memo.snapshot_pin.as_ptr() != Arc::as_ptr(&self.snapshot)
+        });
+        let cache_changed = prev_key.is_none_or(|prev| prev.cache_stamp != key.cache_stamp);
+        let prose_layout_changed = prev_key.is_none_or(|prev| {
+            prev.prose_layout_ptr != key.prose_layout_ptr
+                || memo.prose_layout_pin.as_ptr() != Arc::as_ptr(&self.prose_layout)
+        });
+        let has_continuations = !self.prose_layout.continuations.is_empty();
+
+        // Any disclosure/cache/snapshot mutation not accounted for by a synced
+        // targeted hint falls back cleanly to a full turn rebuild.
+        let untracked_snapshot = snapshot_changed
+            && self.snapshot_synced.borrow().as_ptr() != Arc::as_ptr(&self.snapshot);
+        let untracked_cache =
+            cache_changed && self.cache_synced_stamp.get() != Some(self.cache.stamp());
+        let disclosure_changed = prev_key.is_some_and(|prev| {
+            prev.expanded_stamp != key.expanded_stamp
+                || prev.opened_stamp != key.opened_stamp
+                || prev.edits_unfolded_stamp != key.edits_unfolded_stamp
+                || prev.unfolded_stamp != key.unfolded_stamp
+                || prev.row_expansions_stamp != key.row_expansions_stamp
+                || prev.row_unfolded_stamp != key.row_unfolded_stamp
+                || prev.find_expanded_rows_stamp != key.find_expanded_rows_stamp
+                || prev.find_unfolded_rows_stamp != key.find_unfolded_rows_stamp
+        });
+        let untracked_disclosure = disclosure_changed
+            && self.disclosure_synced_stamp.get() != Some(self.current_disclosure_stamp());
+
+        let rebuild_all = prev_key.is_none()
+            || memo.global.as_ref() != Some(&global)
+            || dirty.all
+            || untracked_snapshot
+            || untracked_cache
+            || untracked_disclosure
+            || (prose_layout_changed && (has_continuations || memo.prose_layout_had_continuations));
+
+        let turns_stamp_changed = prev_key.is_none_or(|prev| prev.turns_stamp != key.turns_stamp);
+        let prefix_changed = prev_key.is_none_or(|prev| prev.prefix != key.prefix);
+        let suffix_changed = prev_key.is_none_or(|prev| prev.suffix != key.suffix);
+
+        let new_subagents_fp = if rebuild_all
+            || snapshot_changed
+            || prev_key.is_none_or(|prev| {
+                prev.agent_addresses_ptr != key.agent_addresses_ptr
+                    || prev.clock_sec != key.clock_sec
+            }) {
+            if self.snapshot.subagents.is_empty() {
+                hash_value(&(Arc::as_ptr(&self.agent_addresses) as usize))
+            } else {
+                self.subagents_fingerprint(now)
+            }
+        } else {
+            memo.last_subagents_fp
+        };
+
+        if rebuild_all {
+            memo.turns.clear();
+            memo.turns.reserve(self.turns.len());
+            for (turn_index, turn) in self.turns.iter().enumerate() {
+                memo.turns.push(self.describe_turn(
+                    turn_index,
+                    turn,
+                    content_width,
+                    settings,
+                    dark,
+                    reset_controls,
+                    now,
+                ));
+            }
+            #[cfg(test)]
+            {
+                memo.turn_rebuilds += self.turns.len();
+            }
+            memo.rebuild_indices();
+            memo.recompute_live_clock();
+            memo.prefix_rows = prefix_specs;
+
+            let descs = Rc::make_mut(&mut memo.descriptors);
+            let builds = Rc::make_mut(&mut memo.builds);
+            descs.clear();
+            builds.clear();
+            let mut last_rhythm = None;
+            let mut trailing_footer = 0.0;
+            TranscriptMemo::emit_specs(
+                &memo.prefix_rows,
+                descs,
+                builds,
+                &mut last_rhythm,
+                &mut trailing_footer,
+            );
+            memo.prefix_len = descs.len();
+            memo.prefix_out = (last_rhythm, trailing_footer);
+            for turn in &mut memo.turns {
+                turn.in_rhythm = last_rhythm;
+                turn.in_footer = trailing_footer;
+                let start = descs.len();
+                TranscriptMemo::emit_specs(
+                    &turn.rows,
+                    descs,
+                    builds,
+                    &mut last_rhythm,
+                    &mut trailing_footer,
+                );
+                turn.flat_range = start..descs.len();
+                turn.out_rhythm = last_rhythm;
+                turn.out_footer = trailing_footer;
+            }
+            memo.suffix_start = descs.len();
+            TranscriptMemo::emit_specs(
+                &suffix_specs,
+                descs,
+                builds,
+                &mut last_rhythm,
+                &mut trailing_footer,
+            );
+            memo.stamp = virtualized::DescriptorStamp {
+                shape: virtualized::next_revision(),
+                revision: virtualized::next_revision(),
+                transition: None,
+            };
+        } else {
+            let prev_key = prev_key.expect("checked above");
+            let mut dirty_turns: Vec<usize> = Vec::new();
+            let mark = |dirty_turns: &mut Vec<usize>, turn_index: usize| {
+                if turn_index < self.turns.len() {
+                    dirty_turns.push(turn_index);
+                }
+            };
+
+            for item_index in dirty.items {
+                if let Some(turns) = memo.item_to_turns.get(&item_index) {
+                    for &turn_index in turns {
+                        mark(&mut dirty_turns, turn_index);
+                    }
+                }
+                if let Some(prev_index) = item_index.checked_sub(1)
+                    && let Some(prev_turns) = memo.item_to_turns.get(&prev_index)
+                {
+                    for &turn_index in prev_turns {
+                        if memo.turns.get(turn_index).is_some_and(|t| t.has_thinking) {
+                            mark(&mut dirty_turns, turn_index);
+                        }
+                    }
+                }
+            }
+            for turn_key in dirty.turns {
+                if let Some(&turn_index) = memo.turn_by_key.get(&turn_key) {
+                    mark(&mut dirty_turns, turn_index);
+                }
+            }
+
+            let turn_count_changed = self.turns.len() != memo.turns.len();
+            if turns_stamp_changed {
+                for (turn_index, turn) in self.turns.iter().enumerate() {
+                    if memo
+                        .turns
+                        .get(turn_index)
+                        .is_none_or(|old| old.turn_hash != turn.structure_fingerprint())
+                    {
+                        mark(&mut dirty_turns, turn_index);
+                    }
+                }
+            }
+
+            if prev_key.clock_sec != key.clock_sec {
+                for (turn_index, turn) in memo.turns.iter().enumerate() {
+                    if turn.has_live_clock {
+                        mark(&mut dirty_turns, turn_index);
+                    }
+                }
+            }
+            if prev_key.closing_answer_hash != key.closing_answer_hash
+                || prev_key.closing_footer_hash != key.closing_footer_hash
+            {
+                for target_id in memo
+                    .last_closing_answer
+                    .as_deref()
+                    .into_iter()
+                    .chain(closing_answer)
+                {
+                    for (index, item) in self.snapshot.items.iter().enumerate() {
+                        if item.id == target_id
+                            && let Some(turns) = memo.item_to_turns.get(&index)
+                        {
+                            for &turn_index in turns {
+                                mark(&mut dirty_turns, turn_index);
+                            }
+                        }
+                    }
+                }
+            }
+            if prev_key.live_tail != key.live_tail {
+                for (turn_index, turn) in memo.turns.iter().enumerate() {
+                    if turn.has_thinking {
+                        mark(&mut dirty_turns, turn_index);
+                    }
+                }
+            }
+            if prev_key.strip_global != key.strip_global {
+                for (turn_index, turn) in memo.turns.iter().enumerate() {
+                    if turn.has_running_glyph {
+                        mark(&mut dirty_turns, turn_index);
+                    }
+                }
+            }
+            if new_subagents_fp != memo.last_subagents_fp {
+                for (turn_index, turn) in memo.turns.iter().enumerate() {
+                    if turn.has_coordinating || turn.has_delivery_agent {
+                        mark(&mut dirty_turns, turn_index);
+                    }
+                }
+            }
+            if prev_key.find_state != key.find_state {
+                for &turn_index in &memo.last_find_matched {
+                    mark(&mut dirty_turns, turn_index);
+                }
+                if self.find.is_some() {
+                    for matched_key in self.find_matches.iter() {
+                        if let Some(&turn_index) = memo.turn_by_key.get(matched_key) {
+                            mark(&mut dirty_turns, turn_index);
+                        }
+                    }
+                }
+            }
+            if prev_key.copy_feedback_hash != key.copy_feedback_hash {
+                for (turn_index, turn) in memo.turns.iter().enumerate() {
+                    if turn.had_copy_feedback {
+                        mark(&mut dirty_turns, turn_index);
+                    }
+                }
+                if let Some(feedback) = &self.copy_feedback {
+                    let target_id = match &feedback.key {
+                        text_copy::CopyKey::Row(row, _) => Some(row.id.as_str()),
+                        #[cfg(test)]
+                        text_copy::CopyKey::Item(id) | text_copy::CopyKey::Block(id, _) => {
+                            Some(id.as_str())
+                        }
+                        text_copy::CopyKey::Failure(_) => None,
+                    };
+                    if let Some(id) = target_id {
+                        for (index, item) in self.snapshot.items.iter().enumerate() {
+                            if item.id == id
+                                && let Some(turns) = memo.item_to_turns.get(&index)
+                            {
+                                for &turn_index in turns {
+                                    mark(&mut dirty_turns, turn_index);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if prev_key.preview_request_hash != key.preview_request_hash {
+                for (turn_index, turn) in memo.turns.iter().enumerate() {
+                    if turn.had_preview_request {
+                        mark(&mut dirty_turns, turn_index);
+                    }
+                }
+                for row in self.preview_request.iter().chain(&self.preview_gallery) {
+                    for (index, item) in self.snapshot.items.iter().enumerate() {
+                        if item.id == row.id
+                            && let Some(turns) = memo.item_to_turns.get(&index)
+                        {
+                            for &turn_index in turns {
+                                mark(&mut dirty_turns, turn_index);
+                            }
+                        }
+                    }
+                }
+            }
+            if prev_key.figures_version != key.figures_version {
+                for (turn_index, turn) in memo.turns.iter().enumerate() {
+                    if turn.has_figures {
+                        mark(&mut dirty_turns, turn_index);
+                    }
+                }
+            }
+            if prev_key.page_previews_version != key.page_previews_version {
+                for (turn_index, turn) in memo.turns.iter().enumerate() {
+                    if turn.has_page_previews {
+                        mark(&mut dirty_turns, turn_index);
+                    }
+                }
+            }
+            if prev_key.edit_previews_version != key.edit_previews_version {
+                for (turn_index, turn) in memo.turns.iter().enumerate() {
+                    if turn.has_edits {
+                        mark(&mut dirty_turns, turn_index);
+                    }
+                }
+            }
+            if has_incidents {
+                for (turn_index, turn) in memo.turns.iter().enumerate() {
+                    if turn.has_notices {
+                        mark(&mut dirty_turns, turn_index);
+                    }
+                }
+            }
+
+            dirty_turns.sort_unstable();
+            dirty_turns.dedup();
+
+            // Nothing changed at all (e.g. metadata-only provider heartbeat).
+            if dirty_turns.is_empty() && !turn_count_changed && !prefix_changed && !suffix_changed {
+                memo.key = Some(key);
+                memo.snapshot_pin = Arc::downgrade(&self.snapshot);
+                memo.prose_layout_pin = Arc::downgrade(&self.prose_layout);
+                memo.prose_layout_had_continuations = has_continuations;
+                memo.agent_addresses_pin = Arc::downgrade(&self.agent_addresses);
+                memo.last_subagents_fp = new_subagents_fp;
+                return TranscriptBuild {
+                    descriptors: Rc::clone(&memo.descriptors),
+                    builds: Rc::clone(&memo.builds),
+                    stamp: memo.stamp,
+                };
+            }
+
+            // Recompute only the dirty turns.
+            #[cfg(test)]
+            {
+                memo.turn_rebuilds += dirty_turns.len();
+            }
+            if self.turns.len() < memo.turns.len() {
+                memo.turns.truncate(self.turns.len());
+            }
+            let mut updated_turns: Vec<(usize, TurnMemoEntry)> =
+                Vec::with_capacity(dirty_turns.len());
+            for &turn_index in &dirty_turns {
+                let entry = self.describe_turn(
+                    turn_index,
+                    &self.turns[turn_index],
+                    content_width,
+                    settings,
+                    dark,
+                    reset_controls,
+                    now,
+                );
+                updated_turns.push((turn_index, entry));
+            }
+
+            // Fast in-place patch when turn count, prefix and suffix are unchanged
+            // and every dirty turn keeps its flat row count and outgoing rhythm.
+            let mut patched_in_place = false;
+            if !turn_count_changed
+                && !prefix_changed
+                && !suffix_changed
+                && !updated_turns.is_empty()
+            {
+                let mut candidate_slices: Vec<(
+                    usize,
+                    Vec<virtualized::Descriptor>,
+                    Vec<RowBuild>,
+                    Option<Rhythm>,
+                    f32,
+                )> = Vec::with_capacity(updated_turns.len());
+                let mut can_patch = true;
+                for (turn_index, entry) in &updated_turns {
+                    let old = &memo.turns[*turn_index];
+                    let mut last_rhythm = old.in_rhythm;
+                    let mut trailing_footer = old.in_footer;
+                    let mut tmp_descs = Vec::with_capacity(old.flat_range.len());
+                    let mut tmp_builds = Vec::with_capacity(old.flat_range.len());
+                    TranscriptMemo::emit_specs(
+                        &entry.rows,
+                        &mut tmp_descs,
+                        &mut tmp_builds,
+                        &mut last_rhythm,
+                        &mut trailing_footer,
+                    );
+                    if tmp_descs.len() != old.flat_range.len()
+                        || last_rhythm != old.out_rhythm
+                        || trailing_footer.to_bits() != old.out_footer.to_bits()
+                    {
+                        can_patch = false;
+                        break;
+                    }
+                    candidate_slices.push((
+                        *turn_index,
+                        tmp_descs,
+                        tmp_builds,
+                        last_rhythm,
+                        trailing_footer,
+                    ));
+                }
+                if can_patch {
+                    let descs = Rc::make_mut(&mut memo.descriptors);
+                    let builds = Rc::make_mut(&mut memo.builds);
+                    let mut shape_same = true;
+                    let mut any_changed = false;
+                    let mut dirty_min = usize::MAX;
+                    let mut dirty_max = 0usize;
+                    for ((turn_index, mut entry), (_, tmp_descs, tmp_builds, out_r, out_f)) in
+                        updated_turns.iter().cloned().zip(candidate_slices)
+                    {
+                        let old = &memo.turns[turn_index];
+                        let range = old.flat_range.clone();
+                        entry.flat_range = range.clone();
+                        entry.in_rhythm = old.in_rhythm;
+                        entry.in_footer = old.in_footer;
+                        entry.out_rhythm = out_r;
+                        entry.out_footer = out_f;
+                        for (offset, (new_desc, new_build)) in
+                            tmp_descs.into_iter().zip(tmp_builds).enumerate()
+                        {
+                            let flat_idx = range.start + offset;
+                            let old_desc = &descs[flat_idx];
+                            if !old_desc.same_shape(&new_desc) {
+                                shape_same = false;
+                                any_changed = true;
+                            } else if old_desc.revision != new_desc.revision
+                                || old_desc.estimate.to_bits() != new_desc.estimate.to_bits()
+                            {
+                                any_changed = true;
+                            }
+                            descs[flat_idx] = new_desc;
+                            builds[flat_idx] = new_build;
+                        }
+                        dirty_min = dirty_min.min(range.start);
+                        dirty_max = dirty_max.max(range.end);
+                        memo.turns[turn_index] = entry;
+                    }
+                    if any_changed {
+                        if shape_same && memo.stamp.shape != 0 {
+                            let prev = memo.stamp.revision;
+                            memo.stamp.revision = virtualized::next_revision();
+                            memo.stamp.transition = Some((prev, (dirty_min, dirty_max)));
+                        } else {
+                            memo.stamp = virtualized::DescriptorStamp {
+                                shape: virtualized::next_revision(),
+                                revision: virtualized::next_revision(),
+                                transition: None,
+                            };
+                        }
+                    }
+                    if turns_stamp_changed {
+                        memo.rebuild_indices();
+                    }
+                    memo.recompute_live_clock();
+                    patched_in_place = true;
+                }
+            }
+
+            if !patched_in_place {
+                // Install updated turns into `memo.turns` (reusing all untouched turns!).
+                let first_dirty_turn = dirty_turns.first().copied();
+                for (turn_index, entry) in updated_turns {
+                    if turn_index < memo.turns.len() {
+                        memo.turns[turn_index] = entry;
+                    } else {
+                        debug_assert_eq!(turn_index, memo.turns.len());
+                        memo.turns.push(entry);
+                    }
+                }
+                if prefix_changed {
+                    memo.prefix_rows = prefix_specs;
+                }
+
+                // Determine earliest flat offset we can keep verbatim.
+                let splice_turn = if prefix_changed {
+                    None
+                } else if let Some(first) = first_dirty_turn {
+                    Some(first)
+                } else {
+                    Some(memo.turns.len())
+                };
+
+                let descs = Rc::make_mut(&mut memo.descriptors);
+                let builds = Rc::make_mut(&mut memo.builds);
+                let (start_turn, mut last_rhythm, mut trailing_footer) = match splice_turn {
+                    None => {
+                        descs.clear();
+                        builds.clear();
+                        let mut r = None;
+                        let mut f = 0.0;
+                        TranscriptMemo::emit_specs(
+                            &memo.prefix_rows,
+                            descs,
+                            builds,
+                            &mut r,
+                            &mut f,
+                        );
+                        memo.prefix_len = descs.len();
+                        memo.prefix_out = (r, f);
+                        (0, r, f)
+                    }
+                    Some(0) => {
+                        descs.truncate(memo.prefix_len);
+                        builds.truncate(memo.prefix_len);
+                        (0, memo.prefix_out.0, memo.prefix_out.1)
+                    }
+                    Some(turn_index) if turn_index <= memo.turns.len() => {
+                        let prev_turn = &memo.turns[turn_index - 1];
+                        let cut = prev_turn.flat_range.end;
+                        descs.truncate(cut);
+                        builds.truncate(cut);
+                        (turn_index, prev_turn.out_rhythm, prev_turn.out_footer)
+                    }
+                    Some(_) => {
+                        descs.truncate(memo.prefix_len);
+                        builds.truncate(memo.prefix_len);
+                        (0, memo.prefix_out.0, memo.prefix_out.1)
+                    }
+                };
+                for turn in &mut memo.turns[start_turn..] {
+                    turn.in_rhythm = last_rhythm;
+                    turn.in_footer = trailing_footer;
+                    let start = descs.len();
+                    TranscriptMemo::emit_specs(
+                        &turn.rows,
+                        descs,
+                        builds,
+                        &mut last_rhythm,
+                        &mut trailing_footer,
+                    );
+                    turn.flat_range = start..descs.len();
+                    turn.out_rhythm = last_rhythm;
+                    turn.out_footer = trailing_footer;
+                }
+                memo.suffix_start = descs.len();
+                TranscriptMemo::emit_specs(
+                    &suffix_specs,
+                    descs,
+                    builds,
+                    &mut last_rhythm,
+                    &mut trailing_footer,
+                );
+                if turns_stamp_changed || turn_count_changed {
+                    memo.rebuild_indices();
+                }
+                memo.recompute_live_clock();
+                memo.stamp = virtualized::DescriptorStamp {
+                    shape: virtualized::next_revision(),
+                    revision: virtualized::next_revision(),
+                    transition: None,
+                };
+            }
+        }
+
+        // Record matched turns for Find delta invalidation.
+        memo.last_find_matched.clear();
+        if self.find.is_some() {
+            for matched_key in self.find_matches.iter() {
+                if let Some(&turn_index) = memo.turn_by_key.get(matched_key) {
+                    memo.last_find_matched.push(turn_index);
+                }
+            }
+        }
+        memo.last_closing_answer = closing_answer.map(str::to_owned);
+        memo.last_subagents_fp = new_subagents_fp;
+        memo.global = Some(global);
+        memo.snapshot_pin = Arc::downgrade(&self.snapshot);
+        memo.prose_layout_pin = Arc::downgrade(&self.prose_layout);
+        memo.prose_layout_had_continuations = has_continuations;
+        memo.agent_addresses_pin = Arc::downgrade(&self.agent_addresses);
+
+        // Recompute `clock_sec` with the updated `any_live_clock` so the very
+        // next frame hits the O(1) fast path!
+        let mut final_key = key;
+        final_key.clock_sec = if memo.any_live_clock {
+            now.map(|millis| millis / 1_000)
+        } else {
+            None
+        };
+        memo.key = Some(final_key);
+        self.mark_snapshot_synced();
+        self.mark_cache_synced();
+        self.mark_disclosure_synced();
+
+        TranscriptBuild {
+            descriptors: Rc::clone(&memo.descriptors),
+            builds: Rc::clone(&memo.builds),
+            stamp: memo.stamp,
+        }
+    }
+
+    /// Instantiates one mounted main-transcript row from its cached [`RowBuild`].
+    pub(super) fn build_transcript_row<'a>(
+        &'a self,
+        row: &RowBuild,
+        revision: u64,
+        markdown_settings: markdown::Settings,
+        transitioning: bool,
+        reset_controls: Option<&crate::app::account_ui::resets::Controls>,
+    ) -> Element<'a, Message> {
+        match row {
+            RowBuild::Space => widget::Space::new().into(),
+            RowBuild::HistorySpace(height) => super::unloaded::space(*height),
+            RowBuild::EarlierHistory {
+                paging_earlier,
+                disabled,
+            } => earlier_history_view(self.target, *paging_earlier, *disabled),
+            RowBuild::EmptyState { coming_up } => widget::container(
+                design::transcript(if *coming_up {
+                    "This conversation is starting."
+                } else {
+                    "Your conversation appears here. Send a message to begin."
+                })
+                .class(cosmic::theme::Text::Custom(design::muted_text)),
+            )
+            .center_x(Length::Fill)
+            .padding(space::XXL)
+            .into(),
+            RowBuild::Notice {
+                incident_index,
+                anchor,
+            } => {
+                if let Some(incident) = self.failure_ui.incidents.get(*incident_index) {
+                    let (notice, _) = self.failure_notice(incident, reset_controls);
+                    widget::container(notice).id(anchor.clone()).into()
+                } else {
+                    widget::Space::new().into()
+                }
+            }
+            RowBuild::TurnPart { turn_index, part } => {
+                let Some(turn) = self.turns.get(*turn_index) else {
+                    return widget::Space::new().into();
+                };
+                let part = *part;
+                retained::kept(revision, move || {
+                    self.turn_part_view(turn, part, markdown_settings)
+                })
+            }
+            RowBuild::EmptyTurn => widget::Space::new().into(),
+            RowBuild::UnknownOutcome => self
+                .unknown_outcome_notice()
+                .unwrap_or_else(|| widget::Space::new().into()),
+            RowBuild::ClosingCaption { caption, full } => widget::tooltip(
+                design::caption(caption.clone())
+                    .class(cosmic::theme::Text::Custom(design::muted_text)),
+                design::caption(full.clone()),
+                widget::tooltip::Position::Top,
+            )
+            .into(),
+            RowBuild::Queued => self
+                .queued
+                .as_ref()
+                .map(|queued| self.queued_view(queued))
+                .unwrap_or_else(|| widget::Space::new().into()),
+            RowBuild::LocalUnconfirmed(nth) => self
+                .commands
+                .unconfirmed()
+                .iter()
+                .filter(|unconfirmed| unconfirmed.outgoing.in_transcript())
+                .nth(*nth)
+                .map(|unconfirmed| {
+                    self.local_prompt_view(
+                        &unconfirmed.outgoing.prompt,
+                        LocalStatus::Unconfirmed(
+                            unconfirmed.outgoing.delivery,
+                            self.can_retry(unconfirmed),
+                        ),
+                        None,
+                    )
+                })
+                .unwrap_or_else(|| widget::Space::new().into()),
+            RowBuild::LocalAccepted(nth) => self
+                .commands
+                .accepted()
+                .filter(|outgoing| outgoing.in_transcript())
+                .nth(*nth)
+                .map(|outgoing| self.local_prompt_view(&outgoing.prompt, LocalStatus::Sent, None))
+                .unwrap_or_else(|| widget::Space::new().into()),
+            RowBuild::LocalUnsent(nth) => self
+                .commands
+                .unsent()
+                .filter(|outgoing| outgoing.in_transcript())
+                .nth(*nth)
+                .map(|outgoing| {
+                    self.local_prompt_view(
+                        &outgoing.prompt,
+                        LocalStatus::Waiting("Sending…".into()),
+                        None,
+                    )
+                })
+                .unwrap_or_else(|| widget::Space::new().into()),
+            RowBuild::ClosingActivity => {
+                if let Some((glyph, label)) = self.closing_activity(transitioning, None) {
+                    let failure = (!self.helpers_shown())
+                        .then(|| self.agent_failure_control())
+                        .flatten();
+                    let label = if failure.is_some() {
+                        self.conversation_status_with_failures(transitioning, false)
+                            .1
+                    } else {
+                        label
+                    };
+                    self.closing_row(glyph, label, failure, None)
+                } else {
+                    widget::Space::new().into()
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::chat_ui::tests::publish_runtime;
+    use iced::advanced::layout;
+    use iced::advanced::widget::Tree;
+
+    fn text_item(id: &str, role: chat::Role, body: &str, at: u64) -> chat::Item {
+        chat::Item {
+            id: id.into(),
+            role,
+            content: ItemContent::Text {
+                text: body.into(),
+                thinking: false,
+                phase: chat::Phase::Final,
+            },
+            at: Some(at),
+            started_at: None,
+        }
+    }
+
+    fn tool_item(id: &str, command: &str, at: u64) -> chat::Item {
+        chat::Item {
+            id: id.into(),
+            role: chat::Role::Assistant,
+            content: ItemContent::Command {
+                command: command.into(),
+                label: String::new(),
+                working_directory: String::new(),
+                action: Default::default(),
+                output: "ok\n".into(),
+                status: chat::ToolStatus::Succeeded,
+                exit_code: Some(0),
+                duration_ms: Some(120),
+            },
+            at: Some(at),
+            started_at: Some(at.saturating_sub(120)),
+        }
+    }
+
+    fn seeded_turns(count: usize) -> Vec<chat::Item> {
+        let mut items = Vec::with_capacity(count * 3);
+        for turn in 0..count {
+            let base = (turn as u64 + 1) * 10_000;
+            items.push(text_item(
+                &format!("p-{turn}"),
+                chat::Role::User,
+                &format!("Prompt for turn {turn}"),
+                base,
+            ));
+            items.push(tool_item(
+                &format!("t-{turn}"),
+                &format!("echo step-{turn}"),
+                base + 1_000,
+            ));
+            items.push(text_item(
+                &format!("a-{turn}"),
+                chat::Role::Assistant,
+                &format!("Answer for turn {turn} with prose content."),
+                base + 2_000,
+            ));
+        }
+        items
+    }
+
+    #[test]
+    fn idle_frames_hit_fast_path_and_skip_anchored_bounds_scan() {
+        let items = seeded_turns(25);
+        let (runtime, _handle) = frame_cost::live_runtime(&items);
+        let shortcuts = crate::settings::KeyboardShortcuts::default();
+        let renderer = crate::app::tests::headless_renderer();
+        let limits = layout::Limits::new(iced::Size::ZERO, iced::Size::new(720.0, 600.0));
+
+        // Frame 1: cold build populates all 25 turns and settles anchoring.
+        let mut elem1 = super::super::tests::view_with(&runtime, &shortcuts, 720.0);
+        let mut tree = Tree::new(&elem1);
+        let _ = elem1.as_widget_mut().layout(&mut tree, &renderer, &limits);
+        assert_eq!(runtime.transcript_memo.borrow().turn_rebuilds, 25);
+        assert_eq!(runtime.transcript_memo.borrow().fast_hits, 0);
+
+        // Frame 2 & 3: completely unchanged idle frames hit the O(1) memo fast
+        // path and skip Anchored::layout's full placeholder bounds scan.
+        let scans_before = scroll::anchored_bounds_scans();
+        for expected_hits in 1..=2 {
+            let mut elem = super::super::tests::view_with(&runtime, &shortcuts, 720.0);
+            tree.diff(elem.as_widget_mut());
+            let _ = elem.as_widget_mut().layout(&mut tree, &renderer, &limits);
+            let memo = runtime.transcript_memo.borrow();
+            assert_eq!(
+                memo.turn_rebuilds, 25,
+                "idle frame must not rebuild any turns"
+            );
+            assert_eq!(memo.fast_hits, expected_hits);
+        }
+        assert_eq!(
+            scroll::anchored_bounds_scans(),
+            scans_before,
+            "steady idle frames must skip Anchored::layout's full ItemBounds scan"
+        );
+    }
+
+    #[test]
+    fn streaming_into_last_turn_reuses_all_earlier_turns_and_preserves_shape_stamp() {
+        let items = seeded_turns(20);
+        let (mut runtime, handle) = frame_cost::live_runtime(&items);
+        publish_runtime(&mut runtime, &handle, |snapshot| {
+            snapshot.busy = true;
+        });
+        let settings = design::markdown_settings(&cosmic::theme::active(), design::TEXT_TRANSCRIPT);
+
+        let initial = runtime.main_transcript_descriptors(
+            720.0,
+            settings,
+            false,
+            Unloaded::default(),
+            false,
+            None,
+        );
+        assert_eq!(runtime.transcript_memo.borrow().turn_rebuilds, 20);
+        let initial_shape = initial.stamp.shape;
+        let initial_first_rev = initial.descriptors[0].revision;
+        let last_turn_range = runtime.transcript_memo.borrow().turns[19]
+            .flat_range
+            .clone();
+        let mut prev_stamp = initial.stamp;
+        let mut prev_last_rev = initial.descriptors[last_turn_range.end - 1].revision;
+        let mut expected_rebuilds = 20;
+
+        // Stream 5 chunks into the last item of turn 19 (preserving earlier Arc<Item>s,
+        // as the daemon/client snapshot delta path does).
+        for chunk in 1..=5 {
+            publish_runtime(&mut runtime, &handle, |snapshot| {
+                snapshot.busy = true;
+                if let ItemContent::Text { text, .. } =
+                    &mut Arc::make_mut(snapshot.items.last_mut().unwrap()).content
+                {
+                    text.push_str(&format!(" streamed-chunk-{chunk}"));
+                }
+            });
+            let built = runtime.main_transcript_descriptors(
+                720.0,
+                settings,
+                false,
+                Unloaded::default(),
+                false,
+                None,
+            );
+            expected_rebuilds += 1;
+            let memo = runtime.transcript_memo.borrow();
+            assert_eq!(
+                memo.turn_rebuilds, expected_rebuilds,
+                "streaming chunk {chunk} must rebuild only the tail turn"
+            );
+            assert_eq!(
+                built.stamp.shape, initial_shape,
+                "streaming text into an existing row must preserve shape stamp"
+            );
+            assert_ne!(built.stamp.revision, prev_stamp.revision);
+            assert_eq!(
+                built.stamp.transition.map(|(from, _)| from),
+                Some(prev_stamp.revision),
+                "streaming update must emit an incremental transition from the prior revision"
+            );
+            let (_, (start, end)) = built.stamp.transition.unwrap();
+            assert!(
+                end - start <= 10,
+                "dirty slice must cover only the tail turn, got {start}..{end}"
+            );
+            assert_eq!(
+                built.descriptors[0].revision, initial_first_rev,
+                "earlier turns must keep identical descriptors"
+            );
+            let new_last_rev = built.descriptors[last_turn_range.end - 1].revision;
+            assert_ne!(new_last_rev, prev_last_rev);
+            prev_stamp = built.stamp;
+            prev_last_rev = new_last_rev;
+        }
+    }
+
+    #[test]
+    fn invalidates_correctly_on_fold_copy_find_theme_width_and_history_prepend() {
+        let mut items = seeded_turns(12);
+        let (mut runtime, handle) = frame_cost::live_runtime(&items);
+        let settings = design::markdown_settings(&cosmic::theme::active(), design::TEXT_TRANSCRIPT);
+        let render = |runtime: &Runtime, width: f32, dark: bool| {
+            runtime.main_transcript_descriptors(
+                width,
+                settings,
+                dark,
+                Unloaded::default(),
+                false,
+                None,
+            )
+        };
+
+        let base = render(&runtime, 720.0, false);
+        assert_eq!(runtime.transcript_memo.borrow().turn_rebuilds, 12);
+        let turn_3_range = runtime.transcript_memo.borrow().turns[3].flat_range.clone();
+        let turn_3_before: Vec<u64> = base.descriptors[turn_3_range.clone()]
+            .iter()
+            .map(|d| d.revision)
+            .collect();
+
+        // 1. Toggle step strip open on turn 3 -> rebuilds ONLY turn 3.
+        let key_3 = runtime.turns[3].key.clone();
+        runtime.ensure_disclosure_synced();
+        runtime.opened.edit().insert(key_3.clone(), true);
+        runtime.note_disclosure_turn(key_3);
+        let after_open = render(&runtime, 720.0, false);
+        assert_eq!(runtime.transcript_memo.borrow().turn_rebuilds, 13);
+        let turn_3_after_open: Vec<u64> = after_open.descriptors[turn_3_range.clone()]
+            .iter()
+            .map(|d| d.revision)
+            .collect();
+        assert_ne!(turn_3_after_open, turn_3_before);
+
+        // 2. Toggle individual tool expanded on turn 5 -> rebuilds ONLY turn 5.
+        let tool_5 = runtime.snapshot.items[5 * 3 + 1].clone();
+        runtime.ensure_disclosure_synced();
+        runtime.expanded.edit().insert(tool_5.id.clone());
+        runtime.note_disclosure_item(&tool_5);
+        let turn_5_range = runtime.transcript_memo.borrow().turns[5].flat_range.clone();
+        let turn_5_before: Vec<u64> = after_open.descriptors[turn_5_range.clone()]
+            .iter()
+            .map(|d| d.revision)
+            .collect();
+        let after_expand = render(&runtime, 720.0, false);
+        assert_eq!(runtime.transcript_memo.borrow().turn_rebuilds, 14);
+        let turn_5_after: Vec<u64> = after_expand.descriptors[turn_5_range.clone()]
+            .iter()
+            .map(|d| d.revision)
+            .collect();
+        assert_ne!(turn_5_after, turn_5_before);
+
+        // 3. Copy feedback on turn 2 answer -> rebuilds ONLY turn 2; clearing restores.
+        let turn_2_range = runtime.transcript_memo.borrow().turns[2].flat_range.clone();
+        let turn_2_before: Vec<u64> = after_expand.descriptors[turn_2_range.clone()]
+            .iter()
+            .map(|d| d.revision)
+            .collect();
+        drop(runtime.tell_copy(text_copy::CopyKey::of("a-2".into(), None), None));
+        let after_copy = render(&runtime, 720.0, false);
+        assert_eq!(runtime.transcript_memo.borrow().turn_rebuilds, 15);
+        let turn_2_copied: Vec<u64> = after_copy.descriptors[turn_2_range.clone()]
+            .iter()
+            .map(|d| d.revision)
+            .collect();
+        assert_ne!(turn_2_copied, turn_2_before);
+        runtime.copy_feedback = None;
+        let after_clear_copy = render(&runtime, 720.0, false);
+        assert_eq!(runtime.transcript_memo.borrow().turn_rebuilds, 16);
+        let turn_2_restored: Vec<u64> = after_clear_copy.descriptors[turn_2_range.clone()]
+            .iter()
+            .map(|d| d.revision)
+            .collect();
+        assert_eq!(turn_2_restored, turn_2_before);
+
+        // 4. Find highlight on turn 4 -> rebuilds ONLY turn 4.
+        let turn_4_range = runtime.transcript_memo.borrow().turns[4].flat_range.clone();
+        let turn_4_before: Vec<u64> = after_clear_copy.descriptors[turn_4_range.clone()]
+            .iter()
+            .map(|d| d.revision)
+            .collect();
+        runtime.find = Some("turn 4".into());
+        runtime
+            .find_matches
+            .edit()
+            .insert(runtime.turns[4].key.clone());
+        let after_find = render(&runtime, 720.0, false);
+        assert_eq!(runtime.transcript_memo.borrow().turn_rebuilds, 17);
+        let turn_4_found: Vec<u64> = after_find.descriptors[turn_4_range.clone()]
+            .iter()
+            .map(|d| d.revision)
+            .collect();
+        assert_ne!(turn_4_found, turn_4_before);
+        runtime.find = None;
+        runtime.find_matches.edit().clear();
+        let _ = render(&runtime, 720.0, false);
+        assert_eq!(runtime.transcript_memo.borrow().turn_rebuilds, 18);
+
+        // 5. Theme change (dark: false -> true) invalidates all turns.
+        let before_theme = render(&runtime, 720.0, false);
+        let after_dark = render(&runtime, 720.0, true);
+        assert_eq!(runtime.transcript_memo.borrow().turn_rebuilds, 30);
+        assert_ne!(
+            after_dark.descriptors[0].revision,
+            before_theme.descriptors[0].revision
+        );
+
+        // 6. Width change invalidates all turns and updates estimates.
+        let _ = render(&runtime, 320.0, true);
+        assert_eq!(runtime.transcript_memo.borrow().turn_rebuilds, 42);
+
+        // 7. History prepend inserts older turn at index 0 and updates aliases/count.
+        let before_len = runtime.transcript_memo.borrow().descriptors.len();
+        items.insert(
+            0,
+            text_item("older-answer", chat::Role::Assistant, "Earlier reply", 500),
+        );
+        items.insert(
+            0,
+            text_item("older-prompt", chat::Role::User, "Earlier prompt", 100),
+        );
+        publish_runtime(&mut runtime, &handle, |snapshot| {
+            snapshot.items = items.iter().cloned().map(Arc::new).collect();
+        });
+        let after_prepend = render(&runtime, 320.0, true);
+        assert!(after_prepend.descriptors.len() > before_len);
+        assert!(
+            after_prepend.descriptors[0]
+                .aliases
+                .contains(&scroll::item_id("older-prompt")),
+            "prepended history must appear at the start of the cached descriptor table"
+        );
+    }
+
+    #[test]
+    fn untracked_cache_edit_before_tracked_prepare_still_rebuilds_affected_turn() {
+        let items = seeded_turns(6);
+        let (mut runtime, handle) = frame_cost::live_runtime(&items);
+        let settings = design::markdown_settings(&cosmic::theme::active(), design::TEXT_TRANSCRIPT);
+        let render = |rt: &Runtime| {
+            rt.main_transcript_descriptors(720.0, settings, false, Unloaded::default(), false, None)
+        };
+
+        let before = render(&runtime);
+        let turn_1_range = runtime.transcript_memo.borrow().turns[1].flat_range.clone();
+        let turn_1_before: Vec<u64> = before.descriptors[turn_1_range.clone()]
+            .iter()
+            .map(|d| d.revision)
+            .collect();
+
+        // Simulate an untracked cache mutation (e.g. images::complete,
+        // rehighlight, set_pull_request_labels) on turn 1's answer.
+        if let Some(cached) = runtime.cache.edit().get_mut("a-1") {
+            cached.revision = CachedItem::next_revision();
+        }
+        // Before view() runs, a tracked snapshot/cache update touches only the
+        // tail turn. The prior untracked edit must NOT be swallowed.
+        publish_runtime(&mut runtime, &handle, |snapshot| {
+            let last = Arc::make_mut(snapshot.items.last_mut().expect("last item"));
+            if let ItemContent::Text { text, .. } = &mut last.content {
+                text.push_str(" tail delta");
+            }
+        });
+
+        let after = render(&runtime);
+        let turn_1_after: Vec<u64> = after.descriptors[turn_1_range]
+            .iter()
+            .map(|d| d.revision)
+            .collect();
+        assert_ne!(
+            turn_1_after, turn_1_before,
+            "untracked cache edit before a tracked update must not be swallowed"
+        );
+    }
+
+    #[test]
+    fn colliding_row_id_toggle_at_earlier_turn_rebuilds_earlier_turn() {
+        let items = vec![
+            text_item("p-0", chat::Role::User, "First prompt", 10_000),
+            tool_item("shared-tool", "echo first", 11_000),
+            text_item("a-0", chat::Role::Assistant, "First answer", 12_000),
+            text_item("p-1", chat::Role::User, "Second prompt", 20_000),
+            tool_item("shared-tool", "echo second", 21_000),
+            text_item("a-1", chat::Role::Assistant, "Second answer", 22_000),
+        ];
+        let (mut runtime, _handle) = frame_cost::live_runtime(&items);
+        let settings = design::markdown_settings(&cosmic::theme::active(), design::TEXT_TRANSCRIPT);
+        let render = |rt: &Runtime| {
+            rt.main_transcript_descriptors(720.0, settings, false, Unloaded::default(), false, None)
+        };
+
+        // Open both strips so the colliding tool rows appear directly in turns 0 and 1.
+        let key_0 = runtime.turns[0].key.clone();
+        let key_1 = runtime.turns[1].key.clone();
+        runtime.opened.edit().insert(key_0, true);
+        runtime.opened.edit().insert(key_1, true);
+        let before = render(&runtime);
+        let turn_0_range = runtime.transcript_memo.borrow().turns[0].flat_range.clone();
+        let turn_0_before: Vec<u64> = before.descriptors[turn_0_range.clone()]
+            .iter()
+            .map(|d| d.revision)
+            .collect();
+        let rebuilds_before = runtime.transcript_memo.borrow().turn_rebuilds;
+
+        // Toggle the EARLIER colliding item (index 1, in turn 0), not index 4 (turn 1).
+        let earlier = runtime.snapshot.items[1].clone();
+        assert_eq!(earlier.id, "shared-tool");
+        let row = runtime.row_target(&earlier);
+        runtime.ensure_disclosure_synced();
+        runtime.row_expansions.edit().push((row, true));
+        runtime.note_disclosure_item(&earlier);
+
+        let after = render(&runtime);
+        let turn_0_after: Vec<u64> = after.descriptors[turn_0_range]
+            .iter()
+            .map(|d| d.revision)
+            .collect();
+        assert_eq!(
+            runtime.transcript_memo.borrow().turn_rebuilds,
+            rebuilds_before + 1,
+            "toggling the earlier colliding item should rebuild only turn 0"
+        );
+        assert_ne!(
+            turn_0_after, turn_0_before,
+            "earlier colliding item's turn must reflect the toggle"
+        );
+    }
+
+    #[test]
+    fn waiting_subagent_elapsed_timer_ticks_while_parent_is_idle() {
+        let items = vec![
+            text_item("p-0", chat::Role::User, "Run subagent", 10_000),
+            chat::Item {
+                id: "delivery-0".into(),
+                role: chat::Role::User,
+                content: ItemContent::Delivery {
+                    kind: chat::DeliveryKind::Report,
+                    from: String::new(),
+                    sender: "worker-1".into(),
+                    summary: "Agent \"Inspect\" finished".into(),
+                    body: "Waiting on approval.".into(),
+                },
+                at: Some(11_000),
+                started_at: Some(11_000),
+            },
+        ];
+        let (mut runtime, handle) = frame_cost::live_runtime(&items);
+        publish_runtime(&mut runtime, &handle, |snapshot| {
+            snapshot.busy = false;
+            snapshot.subagents.push(chat::Subagent {
+                id: "worker-1".into(),
+                kind: "Scout".into(),
+                description: "Waiting on approval".into(),
+                status: chat::ToolStatus::Waiting,
+                model: None,
+                waiting: true,
+                detail: String::new(),
+                background: true,
+                items: vec![Arc::new(text_item(
+                    "child-0",
+                    chat::Role::Assistant,
+                    "Working...",
+                    11_000,
+                ))],
+            });
+        });
+
+        let settings = design::markdown_settings(&cosmic::theme::active(), design::TEXT_TRANSCRIPT);
+        let render = |rt: &Runtime| {
+            rt.main_transcript_descriptors(720.0, settings, false, Unloaded::default(), false, None)
+        };
+
+        let _initial = render(&runtime);
+        assert!(
+            runtime.transcript_memo.borrow().any_live_clock,
+            "a waiting subagent must keep live clock ticking even when parent is idle"
+        );
+        assert!(
+            runtime
+                .transcript_memo
+                .borrow()
+                .key
+                .as_ref()
+                .and_then(|key| key.clock_sec)
+                .is_some(),
+            "memo key must track clock_sec when a waiting subagent is live"
+        );
+        let rebuilds_initial = runtime.transcript_memo.borrow().turn_rebuilds;
+
+        // Simulate the wall clock advancing by 1 second without sleeping:
+        // only the turn owning the waiting subagent must be rebuilt.
+        if let Some(key) = runtime.transcript_memo.borrow_mut().key.as_mut() {
+            key.clock_sec = key.clock_sec.map(|sec| sec.saturating_sub(1));
+        }
+        let _next = render(&runtime);
+        assert_eq!(
+            runtime.transcript_memo.borrow().turn_rebuilds,
+            rebuilds_initial + 1,
+            "clock tick must invalidate the waiting subagent's turn"
+        );
+
+        // Once the subagent settles, the live clock disarms and clock_sec is None.
+        publish_runtime(&mut runtime, &handle, |snapshot| {
+            snapshot.subagents[0].status = chat::ToolStatus::Succeeded;
+            snapshot.subagents[0].waiting = false;
+        });
+        let _settled = render(&runtime);
+        assert!(
+            !runtime.transcript_memo.borrow().any_live_clock,
+            "settled subagent must disarm live clock tracking"
+        );
+        assert!(
+            runtime
+                .transcript_memo
+                .borrow()
+                .key
+                .as_ref()
+                .and_then(|key| key.clock_sec)
+                .is_none(),
+            "memo key must not track clock_sec once no live clocks remain"
+        );
+    }
+
+    #[test]
+    fn local_unconfirmed_uses_filtered_ordinal_after_non_transcript_removal() {
+        let items = seeded_turns(2);
+        let (mut runtime, _handle) = frame_cost::live_runtime(&items);
+        let queued_outgoing = commands::Outgoing::new(
+            "queued non-transcript".into(),
+            Vec::new(),
+            PromptMode::Queue,
+            &runtime.snapshot,
+        );
+        let queued_key = queued_outgoing.delivery;
+        let send_outgoing = commands::Outgoing::new(
+            "visible unconfirmed prompt".into(),
+            Vec::new(),
+            PromptMode::Send,
+            &runtime.snapshot,
+        );
+        runtime
+            .commands
+            .return_unconfirmed(queued_outgoing, chat::Command::Interrupt);
+        runtime
+            .commands
+            .return_unconfirmed(send_outgoing, chat::Command::Interrupt);
+
+        let settings = design::markdown_settings(&cosmic::theme::active(), design::TEXT_TRANSCRIPT);
+        let build1 = runtime.main_transcript_descriptors(
+            720.0,
+            settings,
+            false,
+            Unloaded::default(),
+            false,
+            None,
+        );
+        assert!(
+            build1
+                .builds
+                .iter()
+                .any(|row| matches!(row, RowBuild::LocalUnconfirmed(0))),
+            "in-transcript unconfirmed row must use filtered ordinal 0, not unfiltered vec index 1"
+        );
+
+        // Removing the preceding non-transcript unconfirmed entry keeps the
+        // filtered count at 1; the cached RowBuild::LocalUnconfirmed(0) must
+        // still resolve the surviving in-transcript message rather than blank Space.
+        assert!(runtime.commands.take_unconfirmed(queued_key).is_some());
+        let build2 = runtime.main_transcript_descriptors(
+            720.0,
+            settings,
+            false,
+            Unloaded::default(),
+            false,
+            None,
+        );
+        let row = build2
+            .builds
+            .iter()
+            .find(|row| matches!(row, RowBuild::LocalUnconfirmed(_)))
+            .expect("surviving unconfirmed row");
+        assert!(matches!(row, RowBuild::LocalUnconfirmed(0)));
+        let mut rendered = runtime.build_transcript_row(row, 0, settings, false, None);
+        let labels =
+            crate::app::chat_ui::test_support::texts(&mut rendered, iced::Size::new(720.0, 200.0));
+        assert!(
+            labels
+                .iter()
+                .any(|text| text.contains("visible unconfirmed prompt")),
+            "surviving LocalUnconfirmed row must render its prompt text, got {labels:?}"
+        );
+    }
+}

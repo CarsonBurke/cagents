@@ -600,7 +600,7 @@ fn image_actions_follow_the_displayed_pixels_into_the_clipboard() {
     // Pixels small enough to be the whole picture, so copying them reads
     // nothing again.
     cached.image_whole = true;
-    runtime.cache.insert("image".into(), cached);
+    runtime.cache.edit().insert("image".into(), cached);
     Arc::make_mut(&mut runtime.snapshot).items = vec![
         chat::Item {
             id: "image".into(),
@@ -641,6 +641,7 @@ fn image_actions_follow_the_displayed_pixels_into_the_clipboard() {
         .chat_runtime_mut(target)
         .unwrap()
         .cache
+        .edit()
         .get_mut("image")
         .unwrap();
     cached.image_whole = false;
@@ -650,6 +651,7 @@ fn image_actions_follow_the_displayed_pixels_into_the_clipboard() {
     app.chat_runtime_mut(target)
         .unwrap()
         .cache
+        .edit()
         .get_mut("image")
         .unwrap()
         .image_whole = true;
@@ -658,6 +660,7 @@ fn image_actions_follow_the_displayed_pixels_into_the_clipboard() {
     app.chat_runtime_mut(target)
         .unwrap()
         .cache
+        .edit()
         .get_mut("image")
         .unwrap()
         .image = Some(iced::widget::image::Handle::from_rgba(
@@ -670,6 +673,7 @@ fn image_actions_follow_the_displayed_pixels_into_the_clipboard() {
     app.chat_runtime_mut(target)
         .unwrap()
         .cache
+        .edit()
         .get_mut("image")
         .unwrap()
         .image = Some(shown.clone());
@@ -827,7 +831,7 @@ fn image_loads_ignore_replaced_items_and_retired_runtime_generations() {
     cached.image_source = Some(current.clone());
     cached.image_item = Some(current.clone());
     Arc::make_mut(&mut runtime.snapshot).items = vec![current.clone()];
-    runtime.cache.insert(current.id.clone(), cached);
+    runtime.cache.edit().insert(current.id.clone(), cached);
     let target = runtime.target;
     let handle = || iced::widget::image::Handle::from_rgba(1, 1, vec![0; 4]);
     drop(app.handle_chat_ui(Action::ImageLoaded(
@@ -986,12 +990,16 @@ fn preview_png() -> Vec<u8> {
 fn preview_items(runtime: &mut Runtime, items: &[Arc<chat::Item>]) {
     Arc::make_mut(&mut runtime.snapshot).items = items.to_vec();
     for item in items {
-        runtime.cache.entry(item.id.clone()).or_insert_with(|| {
-            let mut cached = CachedItem::new(&item.content, runtime.syntax_theme);
-            cached.image_item = Some(item.clone());
-            cached.image_source = Some(item.clone());
-            cached
-        });
+        runtime
+            .cache
+            .edit()
+            .entry(item.id.clone())
+            .or_insert_with(|| {
+                let mut cached = CachedItem::new(&item.content, runtime.syntax_theme);
+                cached.image_item = Some(item.clone());
+                cached.image_source = Some(item.clone());
+                cached
+            });
     }
     runtime.visible.store(true, Ordering::Relaxed);
     images::sync(runtime);
@@ -1323,7 +1331,7 @@ fn image_loading_only_subscribes_recent_visible_images_and_explicit_older_reques
     for item in &items {
         let mut cached = CachedItem::new(&item.content, runtime.syntax_theme);
         cached.image_source = Some(item.clone());
-        runtime.cache.insert(item.id.clone(), cached);
+        runtime.cache.edit().insert(item.id.clone(), cached);
     }
     Arc::make_mut(&mut runtime.snapshot).items = items;
     runtime.visible.store(true, Ordering::Relaxed);
@@ -5534,7 +5542,7 @@ fn returning_to_a_parent_whose_answer_finished_parses_it_off_the_ui_thread() {
         publish(&mut app, target, &handle, |snapshot| snapshot.busy = false);
         let runtime = app.chat_runtime_mut(target).unwrap();
         preparation::drain_fixture(runtime);
-        let cached = runtime.cache.get_mut(&answer.id).unwrap();
+        let cached = runtime.cache.edit().get_mut(&answer.id).unwrap();
         assert!(Arc::ptr_eq(cached.item.as_ref().unwrap(), &answer));
         assert!(cached.source.provisional());
         if unmarked {
@@ -5900,6 +5908,7 @@ fn paged_tool_groups_keep_reader_choices_when_their_prompt_is_evicted() {
         app.chat_runtime_mut(target)
             .unwrap()
             .unfolded
+            .edit()
             .insert("boundary-tool#output".into());
         snapshot.generation += 1;
         snapshot.items = vec![full[2].clone()];
@@ -33672,6 +33681,7 @@ fn flow_dispatch_prepares_cached_tools_and_recreated_temporary_contexts() {
             app.chat_runtime_mut(target)
                 .unwrap()
                 .cache
+                .edit()
                 .insert("tool".into(), cached);
         }
         let make = |app: &Cagents| {

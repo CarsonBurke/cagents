@@ -142,6 +142,7 @@ pub(super) struct PagePreviews {
     entries: HashMap<Key, Entry>,
     sight: Rc<Sight>,
     clock: u64,
+    version: u64,
 }
 
 /// What a card draws of its preview.
@@ -160,6 +161,10 @@ pub(super) enum Shown {
 }
 
 impl PagePreviews {
+    pub(super) fn version(&self) -> u64 {
+        self.version
+    }
+
     pub(super) fn revisions(&self, id: Uuid) -> [u64; 2] {
         // Both schemes matter because either can supply the card's initial size.
         [false, true].map(|dark| {
@@ -246,6 +251,7 @@ impl PagePreviews {
             Outcome::Failed(reason) => State::Failed(reason),
         };
         entry.revision += 1;
+        self.version = self.version.wrapping_add(1);
         if matches!(entry.state, State::Ready { .. }) {
             self.trim();
         }
@@ -261,6 +267,7 @@ impl PagePreviews {
             entry.state = State::Unseen { size };
             entry.sight += 1;
             entry.revision += 1;
+            self.version = self.version.wrapping_add(1);
         }
     }
 
@@ -282,10 +289,14 @@ impl PagePreviews {
             return;
         }
         ready.sort_unstable();
+        let mut changed = false;
         for (_, key) in &ready[..ready.len() - READY] {
             if let Some(entry) = self.entries.get_mut(key) {
-                release(entry);
+                changed |= release(entry);
             }
+        }
+        if changed {
+            self.version = self.version.wrapping_add(1);
         }
     }
 
@@ -294,6 +305,9 @@ impl PagePreviews {
     /// what was answered under the other is not this one's to show. A
     /// drawing still on its way finds its preview no longer loading.
     fn forget(&mut self) {
+        if !self.entries.is_empty() {
+            self.version = self.version.wrapping_add(1);
+        }
         for entry in self.entries.values_mut() {
             entry.state = State::Unseen { size: None };
             entry.later = 0;
@@ -305,8 +319,12 @@ impl PagePreviews {
     /// Gives back every preview's pixels, while the conversation is hidden.
     /// Its cards ask again once they are seen.
     fn release_all(&mut self) {
+        let mut changed = false;
         for entry in self.entries.values_mut() {
-            release(entry);
+            changed |= release(entry);
+        }
+        if changed {
+            self.version = self.version.wrapping_add(1);
         }
     }
 
@@ -335,10 +353,13 @@ impl PagePreviews {
 }
 
 /// Gives back `entry`'s pixels, keeping its room, if it has any.
-fn release(entry: &mut Entry) {
+fn release(entry: &mut Entry) -> bool {
     if let State::Ready { size, .. } = entry.state {
         entry.state = State::Unseen { size: Some(size) };
         entry.revision += 1;
+        true
+    } else {
+        false
     }
 }
 
@@ -466,6 +487,29 @@ impl Runtime {
         virtualized::observed_column(
             rows,
             window,
+            || self.page_previews.sight.collecting.set(true),
+            Some(selectable_prose::prepare_nearby),
+            |shell| {
+                self.page_previews.report_sight(self.target, shell);
+                flow_layout::publish_nearby(shell);
+            },
+        )
+    }
+
+    /// Like [`Self::observe_page_cards`], backed by a cached shared descriptor
+    /// table and monotonic [`virtualized::DescriptorStamp`].
+    pub(super) fn observe_page_cards_shared<'a>(
+        &'a self,
+        descriptors: std::rc::Rc<Vec<virtualized::Descriptor>>,
+        stamp: virtualized::DescriptorStamp,
+        window: virtualized::Window,
+        build: impl Fn(usize, u64) -> Element<'a, Message> + 'a,
+    ) -> Element<'a, Message> {
+        virtualized::observed_shared_column(
+            descriptors,
+            stamp,
+            window,
+            build,
             || self.page_previews.sight.collecting.set(true),
             Some(selectable_prose::prepare_nearby),
             |shell| {

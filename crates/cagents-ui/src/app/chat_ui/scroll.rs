@@ -68,11 +68,30 @@ struct PreserveRefresh {
     latest: bool,
 }
 
+#[cfg(test)]
+thread_local! {
+    static ANCHORED_BOUNDS_SCANS: Cell<usize> = const { Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn anchored_bounds_scans() -> usize {
+    ANCHORED_BOUNDS_SCANS.with(Cell::get)
+}
+
+struct SteadyLayout {
+    aliases: std::rc::Weak<Aliases>,
+    subagent: Option<String>,
+    content_bounds: Rectangle,
+    top: Option<f32>,
+    restoration_pending: bool,
+}
+
 struct ReaderState {
     memory: Memory,
     restore: bool,
     revealing: bool,
     needs_layout: bool,
+    steady: Option<SteadyLayout>,
 }
 
 impl Memory {
@@ -2045,6 +2064,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
             restore: true,
             revealing: self.target.is_some(),
             needs_layout: false,
+            steady: None,
         })
     }
 
@@ -2084,6 +2104,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
         state.needs_layout = false;
         if (state.restore || switching) && self.restoration_pending {
             state.restore = true;
+            state.steady = None;
             // An empty hydrated-body wait or a cold source placeholder is not
             // new reader geometry. Keep only the saved IDs/offsets until that
             // exact selected source is prepared; never retain its old widgets.
@@ -2126,8 +2147,55 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
         }
         drop(read_part);
         let content_part = layout_part("anchored content");
+        let layouts_before = virtualized::column_layouts();
+        let changes_before = virtualized::layout_change_epoch();
         let mut node = self.content.as_widget_mut().layout(child, renderer, limits);
+        let content_steady = virtualized::column_layouts() > layouts_before
+            && virtualized::layout_change_epoch() == changes_before;
         drop(content_part);
+        let content_bounds = node.children()[0].bounds();
+        let next = Geometry {
+            viewport: node.size(),
+            content: content_bounds.size(),
+        };
+        let spaced = self.history.unloaded != view::Unloaded::default();
+        if content_steady
+            && !restore
+            && !switching
+            && !state.revealing
+            && self.anchors.is_empty()
+            && self.preparing.is_empty()
+            && anchor.landing.is_none()
+            && let Some(steady) = &state.steady
+            && steady.aliases.as_ptr() == Rc::as_ptr(&self.items)
+            && steady.subagent.as_deref() == self.subagent
+            && steady.content_bounds == content_bounds
+            && steady.top == top.0
+            && steady.restoration_pending == self.restoration_pending
+            && let Some(active) = anchor.active
+            && {
+                let context = &anchor.contexts[active];
+                context.subagent.as_deref() == self.subagent
+                    && context.edge.is_none()
+                    && context.preserve.is_none()
+                    && context.geometry == Some(next)
+                    && context.top == top.0
+                    && !context.rows.is_empty()
+                    && context.follow_end == self.follow_end
+                    && context.spaced == spaced
+            }
+        {
+            anchor.clock += 1;
+            let clock = anchor.clock;
+            let context = &mut anchor.contexts[active];
+            context.used = clock;
+            if !self.restoration_pending {
+                context.history_layout = self.history.window_layout;
+            }
+            state.needs_layout = false;
+            return node;
+        }
+        state.steady = None;
         let aliases = &self.items;
         const PASSES: usize = 4;
         let mut settle = false;
@@ -2137,6 +2205,8 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
                 content: node.children()[0].size(),
             };
             let bounds_part = layout_part("anchored bounds");
+            #[cfg(test)]
+            ANCHORED_BOUNDS_SCANS.with(|scans| scans.set(scans.get() + 1));
             let mut rows: Vec<_> = self
                 .anchors
                 .iter()
@@ -2319,6 +2389,15 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
                 {
                     anchor.contexts[index].history_layout = self.history.window_layout;
                 }
+                if !state.revealing && self.anchors.is_empty() && self.preparing.is_empty() {
+                    state.steady = Some(SteadyLayout {
+                        aliases: Rc::downgrade(&self.items),
+                        subagent: self.subagent.map(str::to_owned),
+                        content_bounds: node.children()[0].bounds(),
+                        top: anchor.active.and_then(|index| anchor.contexts[index].top),
+                        restoration_pending: self.restoration_pending,
+                    });
+                }
                 break;
             }
             // A cold reader is not presentable while its native virtual
@@ -2374,6 +2453,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
                     });
                 if (changed || correction.corrected) && !retain_edge {
                     state.restore = false;
+                    state.steady = None;
                     if let Some(index) = anchor
                         .contexts
                         .iter()

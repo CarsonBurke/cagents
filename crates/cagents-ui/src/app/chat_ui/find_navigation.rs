@@ -964,7 +964,9 @@ impl Runtime {
                 self.find_navigation.raw.cancel();
                 register_highlights(self);
             }
-            self.find_matches.clear();
+            if !self.find_matches.is_empty() {
+                self.find_matches.edit().clear();
+            }
             self.find_index = 0;
             self.find_navigation.cancel();
             return;
@@ -997,7 +999,7 @@ impl Runtime {
             self.find_navigation.raw.cancel();
         }
         self.find_navigation.raw.stamp = Some(stamp);
-        self.find_matches = current_groups(self);
+        self.find_matches = current_groups(self).into();
         self.find_index = previous
             .as_ref()
             .and_then(|key| self.find_matches.get_index_of(key))
@@ -1017,7 +1019,12 @@ impl Runtime {
                     tools,
                     _metadata: metadata,
                 }))));
-                self.find_matches = result.groups.iter().map(|(key, _)| key.clone()).collect();
+                self.find_matches = result
+                    .groups
+                    .iter()
+                    .map(|(key, _)| key.clone())
+                    .collect::<indexmap::IndexSet<_>>()
+                    .into();
                 self.find_index = previous
                     .as_ref()
                     .and_then(|key| self.find_matches.get_index_of(key))
@@ -1123,10 +1130,13 @@ impl Runtime {
                 {
                     if !self.row_part_unfolded(&item, part) {
                         self.find_unfolded_rows
+                            .edit()
                             .insert((row.clone(), part.to_owned()));
                     }
                 }
-                plan.expand && !self.row_expanded(&item) && self.find_expanded_rows.insert(row)
+                plan.expand
+                    && !self.row_expanded(&item)
+                    && self.find_expanded_rows.edit().insert(row)
             } else if let Some(child) = &child {
                 let disclosure = self.child_find_disclosure.entry(child.clone()).or_default();
                 for part in &plan.parts {
@@ -1139,7 +1149,7 @@ impl Runtime {
                     )
             } else {
                 for part in &plan.parts {
-                    self.find_disclosure.part(part, &mut self.unfolded);
+                    self.find_disclosure.part(part, self.unfolded.edit());
                 }
                 plan.expand && self.find_disclosure.item(&plan.id, &mut self.expanded)
             };
@@ -1605,7 +1615,9 @@ impl Cagents {
                 runtime.find_navigation.raw.accepted = None;
                 runtime.find_navigation.raw.highlight_context = None;
                 runtime.find_navigation.raw.complete = false;
-                runtime.find_matches.clear();
+                if !runtime.find_matches.is_empty() {
+                    runtime.find_matches.edit().clear();
+                }
                 runtime.find_index = 0;
                 runtime.find_navigation.raw.deferred = Some(attempt);
                 register_highlights(runtime);
@@ -1627,7 +1639,7 @@ impl Cagents {
             epoch == runtime.find_navigation.raw.clock.load(Ordering::Acquire);
         let previous = runtime.find_matches.get_index(runtime.find_index).cloned();
         runtime.find_navigation.raw.accepted = Some(result);
-        runtime.find_matches = current_groups(runtime);
+        runtime.find_matches = current_groups(runtime).into();
         runtime.find_index = previous
             .and_then(|key| runtime.find_matches.get_index_of(&key))
             .unwrap_or_else(|| runtime.find_matches.len().saturating_sub(1));
@@ -1638,7 +1650,9 @@ impl Cagents {
         if let Some(runtime) = self.chat_runtime_mut(target) {
             runtime.find_navigation.cancel_all();
             runtime.restore_find_disclosures();
-            runtime.find_matches.clear();
+            if !runtime.find_matches.is_empty() {
+                runtime.find_matches.edit().clear();
+            }
             runtime.find_index = 0;
             runtime.refresh_find_work();
         }

@@ -976,7 +976,7 @@ fn a_draft_image_still_loading_stays_closed_once_another_image_opens() {
             1,
             vec![0, 0, 0, 255],
         ));
-        runtime.cache.insert("image".into(), cached);
+        runtime.cache.edit().insert("image".into(), cached);
         Arc::make_mut(&mut runtime.snapshot).items = vec![
             chat::Item {
                 id: "image".into(),

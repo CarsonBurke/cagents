@@ -4803,7 +4803,7 @@ pub(super) struct Runtime {
     find: Option<String>,
     /// The groups Find matched, in transcript order. Every turn asks whether
     /// it is among them on every frame, so membership is a lookup.
-    find_matches: indexmap::IndexSet<String>,
+    find_matches: Revised<indexmap::IndexSet<String>>,
     find_disclosure: find::Disclosure,
     child_find_disclosure: HashMap<String, find::Disclosure>,
     find_index: usize,
@@ -4913,7 +4913,7 @@ pub(super) struct Runtime {
     /// "Yesterday at 23:42") next reads differently, so a clock tick relabels
     /// them then and not before.
     stamps_change_at: Option<jiff::Timestamp>,
-    cache: HashMap<String, CachedItem>,
+    cache: Revised<HashMap<String, CachedItem>>,
     /// Only the selected child uses this cache. Parent grouping continues to
     /// use its own cache, even when a child uses the same opaque item IDs.
     child_cache: HashMap<String, CachedItem>,
@@ -4952,6 +4952,23 @@ pub(super) struct Runtime {
     reports: HashMap<String, (usize, usize)>,
     selected_subagent: Option<String>,
     scroll_aliases: std::cell::RefCell<Option<view::ScrollAliases>>,
+    transcript_memo: std::cell::RefCell<view::TranscriptMemo>,
+    dirty_transcript_items: std::cell::RefCell<view::DirtyTranscript>,
+    snapshot_synced: std::cell::RefCell<std::sync::Weak<Snapshot>>,
+    parent_item_ids_stamp: revised::Stamp,
+    cache_synced_stamp: std::cell::Cell<Option<revised::Stamp>>,
+    disclosure_synced_stamp: std::cell::Cell<
+        Option<(
+            revised::Stamp,
+            revised::Stamp,
+            revised::Stamp,
+            revised::Stamp,
+            revised::Stamp,
+            revised::Stamp,
+            revised::Stamp,
+            revised::Stamp,
+        )>,
+    >,
     observed_scroll: scroll::Observations,
     scroll_memory: scroll::Memory,
     /// The images answers' Markdown shows, decoded as they come into view.
@@ -5009,7 +5026,7 @@ pub(super) struct Runtime {
     opened: Revised<HashMap<String, bool>>,
     /// The exchanges, by their group's key, whose edit cards the reader
     /// asked to see all of rather than the first few.
-    edits_unfolded: HashSet<String>,
+    edits_unfolded: Revised<HashSet<String>>,
     pub(super) tool_groups_expanded: bool,
     composer: text_editor::Content<cosmic::Renderer>,
     revision: u64,
@@ -5042,16 +5059,16 @@ pub(super) struct Runtime {
     parent_cache_keys: HashMap<usize, String>,
     child_cache_keys: HashMap<usize, String>,
     row_owners: row_owners::Owners,
-    row_expansions: Vec<(RowTarget, bool)>,
-    row_unfolded: HashSet<(RowTarget, String)>,
-    find_expanded_rows: HashSet<RowTarget>,
-    find_unfolded_rows: HashSet<(RowTarget, String)>,
+    row_expansions: Revised<Vec<(RowTarget, bool)>>,
+    row_unfolded: Revised<HashSet<(RowTarget, String)>>,
+    find_expanded_rows: Revised<HashSet<RowTarget>>,
+    find_unfolded_rows: Revised<HashSet<(RowTarget, String)>>,
     /// Each child's own disclosures, stamped separately so pruning departed
     /// children never disturbs the selected child's.
     child_expanded: HashMap<String, Revised<HashSet<String>>>,
     child_unfolded: HashMap<String, HashSet<String>>,
     /// Coordination card parts shown in full, as `{item id}#{part}`.
-    unfolded: HashSet<String>,
+    unfolded: Revised<HashSet<String>>,
     answers: view::Answers,
     /// Each pending plan, by its request.
     plans: HashMap<String, PendingPlan>,
@@ -6639,7 +6656,7 @@ impl Runtime {
             fork_seen: None,
             file_suggestions: Default::default(),
             find: None,
-            find_matches: indexmap::IndexSet::new(),
+            find_matches: Revised::default(),
             find_disclosure: find::Disclosure::default(),
             child_find_disclosure: HashMap::new(),
             find_index: 0,
@@ -6648,7 +6665,7 @@ impl Runtime {
             interrupt_armed: None,
             plan_turn: 0,
             drop_hover: false,
-            cache: HashMap::new(),
+            cache: Revised::default(),
             child_cache: HashMap::new(),
             child_cache_context: None,
             kept_children: VecDeque::new(),
@@ -6667,6 +6684,12 @@ impl Runtime {
             reports: HashMap::new(),
             selected_subagent: None,
             scroll_aliases: Default::default(),
+            transcript_memo: Default::default(),
+            dirty_transcript_items: Default::default(),
+            snapshot_synced: std::cell::RefCell::new(Weak::new()),
+            parent_item_ids_stamp: revised::Stamp::fresh(),
+            cache_synced_stamp: std::cell::Cell::new(None),
+            disclosure_synced_stamp: std::cell::Cell::new(None),
             observed_scroll: Default::default(),
             scroll_memory: Default::default(),
             figures: Default::default(),
@@ -6683,7 +6706,7 @@ impl Runtime {
             asked_after: HashSet::new(),
             asked: HashSet::new(),
             opened: Revised::default(),
-            edits_unfolded: HashSet::new(),
+            edits_unfolded: Revised::default(),
             tool_groups_expanded: false,
             composer: text_editor::Content::new(),
             revision: 0,
@@ -6702,13 +6725,13 @@ impl Runtime {
             parent_cache_keys: HashMap::new(),
             child_cache_keys: HashMap::new(),
             row_owners: row_owners::Owners::default(),
-            row_expansions: Vec::new(),
-            row_unfolded: HashSet::new(),
-            find_expanded_rows: HashSet::new(),
-            find_unfolded_rows: HashSet::new(),
+            row_expansions: Revised::default(),
+            row_unfolded: Revised::default(),
+            find_expanded_rows: Revised::default(),
+            find_unfolded_rows: Revised::default(),
             child_expanded: HashMap::new(),
             child_unfolded: HashMap::new(),
-            unfolded: HashSet::new(),
+            unfolded: Revised::default(),
             answers: HashMap::new(),
             plans: HashMap::new(),
             commands: commands::Commands::default(),
@@ -6779,7 +6802,7 @@ impl Runtime {
     fn forget_transcript(&mut self) {
         self.provider_queue.borrow_mut().clear();
         self.preparation.clear();
-        self.cache.clear();
+        self.cache.edit().clear();
         self.child_cache.clear();
         self.child_cache_context = None;
         self.kept_children.clear();
@@ -6802,6 +6825,12 @@ impl Runtime {
         self.scroll_memory.clear();
         self.selection_document.get_mut().clear();
         self.scroll_aliases.get_mut().take();
+        *self.transcript_memo.get_mut() = view::TranscriptMemo::default();
+        self.dirty_transcript_items.get_mut().mark_all();
+        *self.snapshot_synced.get_mut() = Weak::new();
+        self.parent_item_ids_stamp = revised::Stamp::fresh();
+        self.cache_synced_stamp.set(None);
+        self.disclosure_synced_stamp.set(None);
         self.selection_bookmarks.get_mut().clear();
         self.asked_after.clear();
         self.asked.clear();
@@ -6813,10 +6842,10 @@ impl Runtime {
         self.parent_cache_keys.clear();
         self.child_cache_keys.clear();
         self.row_owners.clear();
-        self.row_expansions.clear();
-        self.row_unfolded.clear();
-        self.find_expanded_rows.clear();
-        self.find_unfolded_rows.clear();
+        self.row_expansions.edit().clear();
+        self.row_unfolded.edit().clear();
+        self.find_expanded_rows.edit().clear();
+        self.find_unfolded_rows.edit().clear();
         self.child_expanded.clear();
         self.child_unfolded.clear();
         self.answers.clear();
@@ -7642,7 +7671,12 @@ impl Runtime {
         let mut changed = false;
         // Each prepared message knows what it links to, so this reads no
         // text. One still being prepared is checked when it arrives.
-        for (id, cached) in self.cache.iter_mut().chain(self.child_cache.iter_mut()) {
+        for (id, cached) in self
+            .cache
+            .edit()
+            .iter_mut()
+            .chain(self.child_cache.iter_mut())
+        {
             if reads_alike(cached) {
                 continue;
             }
@@ -7685,7 +7719,12 @@ impl Runtime {
         for plan in self.plans.values_mut() {
             plan.fences.sync(theme, [&plan.items]);
         }
-        for cached in self.cache.values_mut().chain(self.child_cache.values_mut()) {
+        for cached in self
+            .cache
+            .edit()
+            .values_mut()
+            .chain(self.child_cache.values_mut())
+        {
             if cached.item.as_ref().is_some_and(|item| {
                 CachedItem::prose(&item.content).is_some()
                     || chat::coordination::may_recognize(item, self.session.launch.provider)
@@ -7862,7 +7901,94 @@ impl Runtime {
         if self.selected_subagent.is_some() {
             &mut self.child_cache
         } else {
-            &mut self.cache
+            self.cache.edit()
+        }
+    }
+
+    fn current_disclosure_stamp(
+        &self,
+    ) -> (
+        revised::Stamp,
+        revised::Stamp,
+        revised::Stamp,
+        revised::Stamp,
+        revised::Stamp,
+        revised::Stamp,
+        revised::Stamp,
+        revised::Stamp,
+    ) {
+        (
+            self.expanded.stamp(),
+            self.opened.stamp(),
+            self.edits_unfolded.stamp(),
+            self.unfolded.stamp(),
+            self.row_expansions.stamp(),
+            self.row_unfolded.stamp(),
+            self.find_expanded_rows.stamp(),
+            self.find_unfolded_rows.stamp(),
+        )
+    }
+
+    fn ensure_cache_synced(&self) {
+        if self.cache_synced_stamp.get() != Some(self.cache.stamp()) {
+            self.dirty_transcript_items.borrow_mut().mark_all();
+        }
+    }
+
+    fn mark_cache_synced(&self) {
+        self.cache_synced_stamp.set(Some(self.cache.stamp()));
+    }
+
+    fn ensure_disclosure_synced(&self) {
+        if self.disclosure_synced_stamp.get() != Some(self.current_disclosure_stamp()) {
+            self.dirty_transcript_items.borrow_mut().mark_all();
+        }
+    }
+
+    fn mark_disclosure_synced(&self) {
+        self.disclosure_synced_stamp
+            .set(Some(self.current_disclosure_stamp()));
+    }
+
+    fn ensure_snapshot_synced(&self) {
+        if self.snapshot_synced.borrow().as_ptr() != Arc::as_ptr(&self.snapshot) {
+            self.dirty_transcript_items.borrow_mut().mark_all();
+        }
+    }
+
+    fn mark_snapshot_synced(&self) {
+        *self.snapshot_synced.borrow_mut() = Arc::downgrade(&self.snapshot);
+    }
+
+    fn note_disclosure_turn(&mut self, key: String) {
+        self.dirty_transcript_items.borrow_mut().mark_turn(key);
+        self.mark_disclosure_synced();
+    }
+
+    fn note_disclosure_item(&mut self, item: &chat::Item) {
+        if self.selected_subagent.is_none() {
+            let mut dirty = self.dirty_transcript_items.borrow_mut();
+            if let Some(index) = self
+                .snapshot
+                .items
+                .iter()
+                .position(|candidate| std::ptr::eq(candidate.as_ref(), item))
+            {
+                dirty.mark_item(index);
+            } else {
+                let mut matched = false;
+                for (index, candidate) in self.snapshot.items.iter().enumerate() {
+                    if candidate.id == item.id {
+                        dirty.mark_item(index);
+                        matched = true;
+                    }
+                }
+                if !matched {
+                    dirty.mark_all();
+                }
+            }
+            drop(dirty);
+            self.mark_disclosure_synced();
         }
     }
     fn active_items(&self) -> Option<&[Arc<chat::Item>]> {
@@ -7960,11 +8086,12 @@ impl Runtime {
             self.dismiss_image_viewer();
             self.deferred_hold = false;
             self.restore_find_disclosures();
-            self.find_matches.clear();
+            self.find_matches.edit().clear();
             self.find_index = 0;
             self.switch_child_cache(selected.as_deref());
             self.selected_subagent = selected;
             self.row_owners.clear();
+            self.dirty_transcript_items.borrow_mut().mark_all();
         }
         // Paging toward a reader waiting in the main transcript's
         // history waits while they read a subagent, and resumes
@@ -8069,6 +8196,7 @@ impl Runtime {
         let mut changes = None;
         for cached in self
             .cache
+            .edit()
             .values_mut()
             .chain(self.child_cache.values_mut())
             .chain(
@@ -8148,10 +8276,14 @@ impl Runtime {
             .as_ref()
             .and_then(|id| self.child_expanded.get(id))
             .unwrap_or(&self.expanded);
+        let is_parent = context.is_none();
+        let mut dirty_parent_all =
+            is_parent && self.cache_synced_stamp.get() != Some(self.cache.stamp());
+        let mut dirty_parent_items: Vec<usize> = Vec::new();
         let cache = if context.is_some() {
             &mut self.child_cache
         } else {
-            &mut self.cache
+            self.cache.edit()
         };
         // Each transcript has its own streaming lifecycle: a child can keep
         // running after the parent finishes. Only its newest item can grow;
@@ -8200,10 +8332,18 @@ impl Runtime {
                 }
             }
             let live = |row: &RowTarget| self.row_owners.is_live(&row.item);
-            self.row_expansions.retain(|(row, _)| live(row));
-            self.row_unfolded.retain(|(row, _)| live(row));
-            self.find_expanded_rows.retain(live);
-            self.find_unfolded_rows.retain(|(row, _)| live(row));
+            if self.row_expansions.iter().any(|(row, _)| !live(row)) {
+                self.row_expansions.edit().retain(|(row, _)| live(row));
+            }
+            if self.row_unfolded.iter().any(|(row, _)| !live(row)) {
+                self.row_unfolded.edit().retain(|(row, _)| live(row));
+            }
+            if self.find_expanded_rows.iter().any(|row| !live(row)) {
+                self.find_expanded_rows.edit().retain(live);
+            }
+            if self.find_unfolded_rows.iter().any(|(row, _)| !live(row)) {
+                self.find_unfolded_rows.edit().retain(|(row, _)| live(row));
+            }
         }
         let row_expanded = |item: &chat::Item| {
             let identity = self.row_owners.identity(item);
@@ -8247,6 +8387,9 @@ impl Runtime {
             );
         let aliases_changed = resume.is_none() && (had_aliases || !aliases.is_empty());
         if (context_changed || aliases_changed) && !cache.is_empty() {
+            if is_parent {
+                dirty_parent_all = true;
+            }
             // Reused rows must belong to the exact source in this context, at
             // their current key. A duplicate ID's alias may have disappeared.
             let current: HashSet<_> = items.iter().map(Arc::as_ptr).collect();
@@ -8303,6 +8446,9 @@ impl Runtime {
                     cached.figures = self.figures.shared(false);
                     cache.insert(key.to_owned(), cached);
                     presentation_changed = true;
+                    if is_parent {
+                        dirty_parent_items.push(index);
+                    }
                 }
                 continue;
             }
@@ -8347,6 +8493,9 @@ impl Runtime {
                     cached.reader_context.clone_from(&context);
                     cache.insert(key.to_owned(), cached);
                     presentation_changed = true;
+                    if is_parent {
+                        dirty_parent_items.push(index);
+                    }
                 }
                 continue;
             }
@@ -8368,6 +8517,9 @@ impl Runtime {
                     cached.reader_context.clone_from(&context);
                     cache.insert(key.to_owned(), cached);
                     presentation_changed = true;
+                    if is_parent {
+                        dirty_parent_items.push(index);
+                    }
                 }
                 continue;
             }
@@ -8514,9 +8666,15 @@ impl Runtime {
                         );
                         cache.insert(key.to_owned(), replacement);
                         presentation_changed = true;
+                        if is_parent {
+                            dirty_parent_items.push(index);
+                        }
                     }
                     if !cache.contains_key(key) {
                         presentation_changed = true;
+                        if is_parent {
+                            dirty_parent_items.push(index);
+                        }
                     }
                     let cached = cache
                         .entry(key.to_owned())
@@ -8595,6 +8753,9 @@ impl Runtime {
                 {
                     cached.extend(body, growing, theme);
                     presentation_changed = true;
+                    if is_parent {
+                        dirty_parent_items.push(index);
+                    }
                     cached.token = token;
                     cached.item = Some(item.clone());
                     continue;
@@ -8619,6 +8780,9 @@ impl Runtime {
             cached.reader_context.clone_from(&context);
             cache.insert(key.to_owned(), cached);
             presentation_changed = true;
+            if is_parent {
+                dirty_parent_items.push(index);
+            }
         }
         let calendar = crate::ui_controls::Calendar::now();
         let mut changes = self.stamps_change_at;
@@ -8632,6 +8796,9 @@ impl Runtime {
                 let stamp = item.at.and_then(|at| recorded_message_stamp(at, &calendar));
                 changes = sooner(changes, stamp.as_ref().and_then(|(_, changes)| *changes));
                 cached.stamp = stamp.map(|(stamp, _)| stamp);
+                if is_parent {
+                    dirty_parent_items.push(index);
+                }
             }
         }
         self.stamps_change_at = changes;
@@ -8640,6 +8807,18 @@ impl Runtime {
             self.preparation.reschedule();
         }
         self.child_cache_context.clone_from(&context);
+        if is_parent {
+            let mut dirty = self.dirty_transcript_items.borrow_mut();
+            if dirty_parent_all {
+                dirty.mark_all();
+            } else {
+                for index in dirty_parent_items {
+                    dirty.mark_item(index);
+                }
+            }
+            drop(dirty);
+            self.mark_cache_synced();
+        }
         if presentation_changed {
             self.presentation_revision = self.presentation_revision.wrapping_add(1);
             self.find_navigation.changed_document();
@@ -8700,12 +8879,31 @@ impl Runtime {
             // its owned output through the existing queue, never resurrect a
             // closed report or overwrite an exact diagnostic placeholder.
             prepared.discard();
+            if self.selected_subagent.is_none() {
+                let mut dirty = self.dirty_transcript_items.borrow_mut();
+                let mut matched = false;
+                for (index, item) in self.snapshot.items.iter().enumerate() {
+                    if row_cache_key(&self.parent_cache_keys, item) == id {
+                        dirty.mark_item(index);
+                        matched = true;
+                    }
+                }
+                if !matched {
+                    dirty.mark_all();
+                }
+            }
             self.resume_preparation();
             return;
         }
         let labels = self.pull_request_labels.clone();
+        if self.selected_subagent.is_none() {
+            self.ensure_cache_synced();
+        }
         let Some(cached) = self.presentation_cache_mut().get_mut(id) else {
             prepared.discard();
+            if self.selected_subagent.is_none() {
+                self.mark_cache_synced();
+            }
             return;
         };
         let regroup = cached.coordination.is_some() || prepared.is_coordination();
@@ -8720,9 +8918,27 @@ impl Runtime {
         if stale && cached.relabel() {
             self.preparation.forget(id);
             if self.visible.load(Ordering::Relaxed) {
+                if self.selected_subagent.is_none() {
+                    self.mark_cache_synced();
+                }
                 let snapshot = self.snapshot.clone();
                 self.prepare_transcript_cache(&snapshot);
             }
+        }
+        if self.selected_subagent.is_none() {
+            let mut dirty = self.dirty_transcript_items.borrow_mut();
+            let mut matched = false;
+            for (index, item) in self.snapshot.items.iter().enumerate() {
+                if row_cache_key(&self.parent_cache_keys, item) == id {
+                    dirty.mark_item(index);
+                    matched = true;
+                }
+            }
+            if !matched {
+                dirty.mark_all();
+            }
+            drop(dirty);
+            self.mark_cache_synced();
         }
         self.resume_preparation();
         if regroup && self.selected_subagent.is_none() {
@@ -9011,11 +9227,12 @@ impl Runtime {
             self.restore_find_disclosures();
             self.selected_subagent = None;
             self.row_owners.clear();
+            self.dirty_transcript_items.borrow_mut().mark_all();
             // The selected identity disappeared even when parent IDs did not
             // change. Its separate prepared owners cannot survive fallback.
             self.child_cache.clear();
             self.child_cache_context = None;
-            self.find_matches.clear();
+            self.find_matches.edit().clear();
             self.find_index = 0;
         }
         let selected = self
@@ -9034,6 +9251,10 @@ impl Runtime {
             previous_selected.map_or(&[], |agent| agent.items.as_slice()),
             selected.map_or(&[], |agent| agent.items.as_slice()),
         );
+        self.ensure_snapshot_synced();
+        if !same_parent {
+            self.parent_item_ids_stamp = revised::Stamp::fresh();
+        }
         if !same_parent || !same_child {
             // Index each transcript's presentation keys once per window
             // change. Distinct rows can share a provider item ID.
@@ -9048,7 +9269,18 @@ impl Runtime {
                     cache.retain(|id, _| listed.contains(id.as_str()));
                 }
             };
-            retain_listed(&mut self.cache, &self.parent_cache_keys, &snapshot.items);
+            if !same_parent && !self.cache.is_empty() {
+                let listed: HashSet<_> = snapshot
+                    .items
+                    .iter()
+                    .map(|item| row_cache_key(&self.parent_cache_keys, item))
+                    .collect();
+                if self.cache.keys().any(|id| !listed.contains(id.as_str())) {
+                    self.cache
+                        .edit()
+                        .retain(|id, _| listed.contains(id.as_str()));
+                }
+            }
             retain_listed(
                 &mut self.child_cache,
                 &self.child_cache_keys,
@@ -9064,6 +9296,7 @@ impl Runtime {
             || before.has_later != snapshot.has_later
         {
             self.row_owners.clear();
+            self.dirty_transcript_items.borrow_mut().mark_all();
         } else {
             let follows_latest = !page_requested
                 && !before.has_later
@@ -9118,6 +9351,7 @@ impl Runtime {
                 );
             } else {
                 self.row_owners.clear();
+                self.dirty_transcript_items.borrow_mut().mark_all();
             }
         }
         let child_ids: HashSet<&str> = snapshot
@@ -9201,10 +9435,12 @@ impl Runtime {
             // parent footers. Updating a stamp never examines the body.
             let calendar = crate::ui_controls::Calendar::now();
             for item in &snapshot.items {
-                if let Some(cached) = self
+                let cache_key = row_cache_key(&self.parent_cache_keys, item);
+                if self
                     .cache
-                    .get_mut(row_cache_key(&self.parent_cache_keys, item))
-                    && cached.stamp.as_ref().map(|stamp| stamp.0) != item.at
+                    .get(cache_key)
+                    .is_some_and(|cached| cached.stamp.as_ref().map(|stamp| stamp.0) != item.at)
+                    && let Some(cached) = self.cache.edit().get_mut(cache_key)
                 {
                     let stamp = item.at.and_then(|at| recorded_message_stamp(at, &calendar));
                     self.stamps_change_at = sooner(
@@ -9378,11 +9614,40 @@ impl Runtime {
         if self.snapshot.busy && !snapshot.busy {
             images::figure::turn_finished(self);
         }
+        {
+            let mut dirty = self.dirty_transcript_items.borrow_mut();
+            if same_parent {
+                for (index, (old, new)) in
+                    self.snapshot.items.iter().zip(&snapshot.items).enumerate()
+                {
+                    if !Arc::ptr_eq(old, new) {
+                        dirty.mark_item(index);
+                    }
+                }
+            } else if snapshot.items.len() > self.snapshot.items.len()
+                && self
+                    .snapshot
+                    .items
+                    .iter()
+                    .zip(&snapshot.items)
+                    .all(|(old, new)| Arc::ptr_eq(old, new))
+            {
+                if let Some(prev_last) = self.snapshot.items.len().checked_sub(1) {
+                    dirty.mark_item(prev_last);
+                }
+                for index in self.snapshot.items.len()..snapshot.items.len() {
+                    dirty.mark_item(index);
+                }
+            } else {
+                dirty.mark_all();
+            }
+        }
         self.last_presented_tail = snapshot
             .items
             .last()
             .map(|item| (item.id.clone(), ChangeToken::of(&item.content)));
         self.snapshot = snapshot;
+        self.mark_snapshot_synced();
         drop(retired_metadata);
         self.presentation_evicted = false;
         tracing::trace!(target: "cagents::memory", process_id = std::process::id(), owner = "chat_runtime", chat_id = %self.session.id, resident_bytes = self.snapshot.transcript_bytes(), cache_entries = self.cache.len(), exposed_presentation_bytes = self.cache.values().map(CachedItem::retained_bytes).sum::<usize>());
@@ -9402,9 +9667,11 @@ impl Runtime {
 
     fn restore_find_disclosures(&mut self) {
         self.restore_failure_find();
-        let mut collapsed =
-            self.find_disclosure
-                .restore(&mut self.expanded, &mut self.unfolded, &mut self.opened);
+        let mut collapsed = self.find_disclosure.restore(
+            &mut self.expanded,
+            self.unfolded.edit(),
+            &mut self.opened,
+        );
         // Restoring reads a child's disclosures before it writes them; an
         // absent child has nothing to restore, so give it no entry.
         let mut no_items = Revised::default();
@@ -9419,13 +9686,20 @@ impl Runtime {
                 child_collapsed = restored;
             }
         }
-        self.find_unfolded_rows.clear();
-        for row in self.find_expanded_rows.drain() {
+        if !self.find_unfolded_rows.is_empty() {
+            self.find_unfolded_rows.edit().clear();
+        }
+        let drained_find_expanded: Vec<_> = if self.find_expanded_rows.is_empty() {
+            Vec::new()
+        } else {
+            self.find_expanded_rows.edit().drain().collect()
+        };
+        for row in drained_find_expanded {
             let Some(item) = row.item.upgrade() else {
                 continue;
             };
             let (keys, cache, collapsed) = match &row.child {
-                None => (&self.parent_cache_keys, &self.cache, &mut collapsed),
+                None => (&self.parent_cache_keys, &*self.cache, &mut collapsed),
                 Some(child) if self.selected_subagent.as_ref() == Some(child) => (
                     &self.child_cache_keys,
                     &self.child_cache,
@@ -9476,7 +9750,9 @@ impl Runtime {
                 cache.insert(id, cached);
             }
         }
-        collapse_reports(&mut self.cache, collapsed, self.syntax_theme);
+        if !collapsed.is_empty() {
+            collapse_reports(self.cache.edit(), collapsed, self.syntax_theme);
+        }
         collapse_reports(&mut self.child_cache, child_collapsed, self.syntax_theme);
     }
 
@@ -9672,13 +9948,19 @@ impl Runtime {
         self.provider_queue.borrow_mut().clear();
         self.forget_local_presentations();
         self.preparation.clear();
-        self.cache = HashMap::new();
+        self.cache = Revised::default();
         self.child_cache = HashMap::new();
         self.kept_children.clear();
         self.row_owners.clear();
         self.child_cache_context = None;
         self.selection_document.get_mut().clear();
         self.scroll_aliases.get_mut().take();
+        *self.transcript_memo.get_mut() = view::TranscriptMemo::default();
+        self.dirty_transcript_items.get_mut().mark_all();
+        *self.snapshot_synced.get_mut() = Weak::new();
+        self.parent_item_ids_stamp = revised::Stamp::fresh();
+        self.cache_synced_stamp.set(None);
+        self.disclosure_synced_stamp.set(None);
         self.presentation_revision = self.presentation_revision.wrapping_add(1);
         self.find_navigation.changed_document();
         self.presentation_evicted = true;
@@ -20505,25 +20787,57 @@ impl Cagents {
                     && let Some(entry) = flow_layout::find(target, &request)
                     && entry.borrow_mut().complete(&request, ready)
                 {
-                    for cached in runtime
-                        .cache
-                        .values_mut()
-                        .chain(runtime.child_cache.values_mut())
-                        .chain(
-                            runtime
-                                .kept_children
-                                .iter_mut()
-                                .flat_map(|child| child.cache.values_mut()),
-                        )
-                    {
-                        let owns = cached.flow_cache.find(request.id).is_some()
+                    let owns_request = |cached: &CachedItem| {
+                        cached.flow_cache.find(request.id).is_some()
                             || cached
                                 .tool_input
                                 .iter()
                                 .chain(cached.tool_output.iter())
                                 .chain(cached.patches.iter())
-                                .any(|tool| tool.flow_cache.find(request.id).is_some());
-                        if owns {
+                                .any(|tool| tool.flow_cache.find(request.id).is_some())
+                    };
+                    let parent_keys: Vec<String> = runtime
+                        .cache
+                        .iter()
+                        .filter(|(_, cached)| owns_request(cached))
+                        .map(|(key, _)| key.clone())
+                        .collect();
+                    if !parent_keys.is_empty() {
+                        runtime.ensure_cache_synced();
+                        let cache = runtime.cache.edit();
+                        for key in &parent_keys {
+                            if let Some(cached) = cache.get_mut(key) {
+                                cached.revision = CachedItem::next_revision();
+                                cached.flow_revision = cached.revision;
+                            }
+                        }
+                        let mut dirty = runtime.dirty_transcript_items.borrow_mut();
+                        let mut found_all = true;
+                        for key in &parent_keys {
+                            let mut matched = false;
+                            for (index, item) in runtime.snapshot.items.iter().enumerate() {
+                                if row_cache_key(&runtime.parent_cache_keys, item) == key.as_str() {
+                                    dirty.mark_item(index);
+                                    matched = true;
+                                }
+                            }
+                            if !matched {
+                                found_all = false;
+                            }
+                        }
+                        if !found_all {
+                            dirty.mark_all();
+                        }
+                        drop(dirty);
+                        runtime.mark_cache_synced();
+                    }
+                    for cached in runtime.child_cache.values_mut().chain(
+                        runtime
+                            .kept_children
+                            .iter_mut()
+                            .flat_map(|child| child.cache.values_mut()),
+                    ) {
+                        if owns_request(cached) {
                             cached.revision = CachedItem::next_revision();
                             cached.flow_revision = cached.revision;
                         }
@@ -23635,7 +23949,7 @@ impl Cagents {
                     runtime.restore_find_disclosures();
                     runtime.find = None;
                     runtime.refresh_failure_previews();
-                    runtime.find_matches.clear();
+                    runtime.find_matches.edit().clear();
                 }
                 return iced::widget::operation::focus(card_control_id(
                     target.card,
@@ -23858,11 +24172,13 @@ impl Cagents {
                 if let Some(runtime) = self.chat_runtime_mut(target)
                     && let Some(turn) = runtime.turns.iter().position(|turn| turn.key == key)
                 {
+                    runtime.ensure_disclosure_synced();
                     if unfold {
-                        runtime.edits_unfolded.insert(key);
+                        runtime.edits_unfolded.edit().insert(key.clone());
                     } else {
-                        runtime.edits_unfolded.remove(&key);
+                        runtime.edits_unfolded.edit().remove(&key);
                     }
+                    runtime.note_disclosure_turn(key);
                     // The control pressed is gone: keep the keyboard among
                     // the cards, on the first one shown, or on the control
                     // that shows them again.
@@ -24620,13 +24936,15 @@ impl Cagents {
                     let holds_report =
                         runtime.selected_subagent.is_none() && runtime.reports.contains_key(&id);
                     runtime.find_navigation.cancel();
+                    if runtime.selected_subagent.is_none() {
+                        runtime.ensure_disclosure_synced();
+                    }
                     if requires_row_identity(&runtime.colliding_row_ids, &id) {
                         let row = runtime.row_target(&item);
-                        runtime.find_expanded_rows.remove(&row);
-                        runtime
-                            .row_expansions
-                            .retain(|(current, _)| current != &row);
-                        runtime.row_expansions.push((row, open));
+                        runtime.find_expanded_rows.edit().remove(&row);
+                        let expansions = runtime.row_expansions.edit();
+                        expansions.retain(|(current, _)| current != &row);
+                        expansions.push((row, open));
                     } else {
                         let expanded = if let Some(child) = &runtime.selected_subagent {
                             if let Some(disclosure) = runtime.child_find_disclosure.get_mut(child) {
@@ -24647,6 +24965,7 @@ impl Cagents {
                             runtime.follow_lone_step(&id, open);
                         }
                     }
+                    runtime.note_disclosure_item(&item);
                     if matches!(
                         &item.content,
                         ItemContent::Delivery {
@@ -24683,6 +25002,9 @@ impl Cagents {
                         {
                             return Task::none();
                         }
+                        if runtime.selected_subagent.is_none() {
+                            runtime.ensure_cache_synced();
+                        }
                         let previous = runtime.presentation_cache_mut().remove(&key);
                         let mut cached = CachedItem::updated(
                             &item.content,
@@ -24694,6 +25016,9 @@ impl Cagents {
                         );
                         cached.item = Some(item);
                         runtime.presentation_cache_mut().insert(key, cached);
+                        if runtime.selected_subagent.is_none() {
+                            runtime.mark_cache_synced();
+                        }
                     }
                 }
             }
@@ -24712,8 +25037,10 @@ impl Cagents {
                             let row = runtime.row_target(item);
                             return self.handle_chat_action(Action::Toggle(target, row));
                         }
+                        runtime.ensure_disclosure_synced();
                         runtime.find_disclosure.manual_turn(&key);
-                        runtime.opened.edit().insert(key, open);
+                        runtime.opened.edit().insert(key.clone(), open);
+                        runtime.note_disclosure_turn(key);
                     }
                 }
             }
@@ -24927,16 +25254,25 @@ impl Cagents {
                 {
                     if requires_row_identity(&runtime.colliding_row_ids, &item.id) {
                         let choice = (runtime.row_target(item), part);
+                        let item = item.clone();
                         runtime.find_navigation.cancel();
-                        if !runtime.find_unfolded_rows.remove(&choice)
-                            && !runtime.row_unfolded.remove(&choice)
-                        {
-                            runtime.row_unfolded.insert(choice);
+                        if runtime.selected_subagent.is_none() {
+                            runtime.ensure_disclosure_synced();
                         }
+                        let removed_find = runtime.find_unfolded_rows.contains(&choice)
+                            && runtime.find_unfolded_rows.edit().remove(&choice);
+                        if !removed_find && !runtime.row_unfolded.edit().remove(&choice) {
+                            runtime.row_unfolded.edit().insert(choice);
+                        }
+                        runtime.note_disclosure_item(&item);
                         return Task::none();
                     }
                     let key = runtime.fold_key(item, &part);
+                    let item = item.clone();
                     runtime.find_navigation.cancel();
+                    if runtime.selected_subagent.is_none() {
+                        runtime.ensure_disclosure_synced();
+                    }
                     let unfolded = if let Some(child) = &runtime.selected_subagent {
                         if let Some(disclosure) = runtime.child_find_disclosure.get_mut(child) {
                             disclosure.manual_part(&key);
@@ -24944,11 +25280,12 @@ impl Cagents {
                         runtime.child_unfolded.entry(child.clone()).or_default()
                     } else {
                         runtime.find_disclosure.manual_part(&key);
-                        &mut runtime.unfolded
+                        runtime.unfolded.edit()
                     };
                     if !unfolded.remove(&key) {
                         unfolded.insert(key);
                     }
+                    runtime.note_disclosure_item(&item);
                 }
             }
             Action::OpenSession(prefix) => {

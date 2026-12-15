@@ -674,12 +674,12 @@ mod tests {
         assert_eq!(shown(&five), (3, 2, false));
         let folded = five.turn_edits_estimate(&five.turns[0]);
         let key = five.turns[0].key.clone();
-        five.edits_unfolded.insert(key.clone());
+        five.edits_unfolded.edit().insert(key.clone());
         assert_eq!(shown(&five), (5, 0, true));
         assert!(five.turn_edits_estimate(&five.turns[0]) > folded);
 
         let mut many = runtime(UNFOLDED_CARDS + 7);
-        many.edits_unfolded.insert(many.turns[0].key.clone());
+        many.edits_unfolded.edit().insert(many.turns[0].key.clone());
         assert_eq!(
             shown(&many),
             (UNFOLDED_CARDS, 7, true),
@@ -688,7 +688,7 @@ mod tests {
 
         // A reader's choice for an exchange with few files changes nothing.
         let mut few = runtime(2);
-        few.edits_unfolded.insert(few.turns[0].key.clone());
+        few.edits_unfolded.edit().insert(few.turns[0].key.clone());
         assert_eq!(shown(&few), (2, 0, false));
     }
 

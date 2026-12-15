@@ -19,8 +19,16 @@ use cosmic::Element;
 use cosmic::iced::{self, Alignment, Length};
 use cosmic::widget;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock};
+
+static PREVIEWS_VERSION: AtomicU64 = AtomicU64::new(0);
+
+/// Monotonic counter incremented whenever an edit card [`Slot`] finishes
+/// reading its [`Preview`], inline or on the background reader.
+pub fn previews_version() -> u64 {
+    PREVIEWS_VERSION.load(Ordering::Acquire)
+}
 
 /// The changed lines a card shows of each file.
 pub const PREVIEW_LINES: usize = 4;
@@ -224,7 +232,15 @@ impl Slot {
         }
         let patch = diff(owner, index);
         if patch.len() <= INLINE_BYTES {
-            return Some(slot.preview.get_or_init(|| Preview::read(patch)));
+            let mut initialized = false;
+            let preview = slot.preview.get_or_init(|| {
+                initialized = true;
+                Preview::read(patch)
+            });
+            if initialized {
+                PREVIEWS_VERSION.fetch_add(1, Ordering::Release);
+            }
+            return Some(preview);
         }
         if !slot.asked.swap(true, Ordering::Relaxed) {
             // Held weakly, so an item dropped before its turn comes is not
@@ -239,7 +255,9 @@ impl Slot {
                     slots[index].asked.store(false, Ordering::Relaxed);
                     return;
                 };
+                let mut initialized = false;
                 slots[index].preview.get_or_init(|| {
+                    initialized = true;
                     // A patch that cannot be read shows no lines rather
                     // than staying unread, or stopping the reader for
                     // every card after it.
@@ -248,6 +266,9 @@ impl Slot {
                     }))
                     .unwrap_or_default()
                 });
+                if initialized {
+                    PREVIEWS_VERSION.fetch_add(1, Ordering::Release);
+                }
             }));
         }
         None

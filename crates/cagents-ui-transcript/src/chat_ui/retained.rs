@@ -26,7 +26,15 @@ use iced::advanced::{
     widget::{Operation, Tree, tree},
 };
 use iced::{Event, Rectangle, Size, Vector};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+
+thread_local! {
+    static LAYOUT_CACHE_HITS: Cell<u64> = const { Cell::new(0) };
+}
+
+pub(super) fn layout_cache_hits() -> u64 {
+    LAYOUT_CACHE_HITS.with(Cell::get)
+}
 
 type Dyn<'a, Message> = dyn Widget<Message, cosmic::Theme, cosmic::Renderer> + 'a;
 
@@ -137,8 +145,10 @@ impl<Message: 'static> Widget<Message, cosmic::Theme, cosmic::Renderer> for Reta
             && kept_limits == limits
         {
             let _stage = chat_stage::scope(Stage::RetainedClone);
+            LAYOUT_CACHE_HITS.with(|hits| hits.set(hits.get().wrapping_add(1)));
             return node.clone();
         }
+        super::virtualized::note_layout_change();
         let (element, child) = self.parts(tree);
         let node = element.layout(child, renderer, limits).share_children();
         tree.state.downcast_mut::<Memo<Message>>().laid_out = Some((*limits, node.clone()));

@@ -162,7 +162,7 @@ fn click_prompt_controls(
 fn restored_user_image_opens_viewer_from_its_rendered_preview() {
     let item = image("restored-user-image", 17);
     let (mut runtime, _handle) = frame_cost::live_runtime(std::slice::from_ref(&item));
-    ready(runtime.cache.get_mut(&item.id).unwrap());
+    ready(runtime.cache.edit().get_mut(&item.id).unwrap());
     let renderer = crate::app::tests::headless_renderer();
     let Clicked {
         texts, messages, ..
@@ -217,7 +217,7 @@ fn unavailable_user_image_preserves_its_error_without_a_viewer_action() {
             .into();
     *reference = None;
     let (mut runtime, _handle) = frame_cost::live_runtime(std::slice::from_ref(&item));
-    let cached = runtime.cache.get_mut(&item.id).unwrap();
+    let cached = runtime.cache.edit().get_mut(&item.id).unwrap();
     cached.image = None;
     cached.image_source = None;
     cached.image_unavailable = true;
@@ -259,7 +259,7 @@ fn claude_document_placeholder_keeps_its_title_without_image_actions() {
         at: None,
     };
     let (mut runtime, _handle) = frame_cost::live_runtime(std::slice::from_ref(&item));
-    let cached = runtime.cache.get_mut(&item.id).unwrap();
+    let cached = runtime.cache.edit().get_mut(&item.id).unwrap();
     cached.image = None;
     cached.image_source = None;
     cached.image_unavailable = true;
@@ -348,7 +348,7 @@ fn selected_child_user_image_uses_its_own_preview_despite_parent_id_collision() 
     let parent = image("same-image-id", 31);
     let child = image(&parent.id, 47);
     let (mut runtime, handle) = frame_cost::live_runtime(std::slice::from_ref(&parent));
-    let cached = runtime.cache.get_mut(&parent.id).unwrap();
+    let cached = runtime.cache.edit().get_mut(&parent.id).unwrap();
     cached.image = None;
     cached.image_source = None;
     cached.image_unavailable = true;
@@ -406,7 +406,7 @@ fn selected_child_user_image_uses_its_own_preview_despite_parent_id_collision() 
 fn uncached_managed_user_image_keeps_its_stable_label() {
     let item = image("uncached-user-image", 59);
     let (mut runtime, _handle) = frame_cost::live_runtime(std::slice::from_ref(&item));
-    runtime.cache.remove(&item.id);
+    runtime.cache.edit().remove(&item.id);
     let renderer = crate::app::tests::headless_renderer();
     let Clicked {
         texts, messages, ..
@@ -428,7 +428,7 @@ fn uncached_managed_user_image_keeps_its_stable_label() {
 fn a_wide_short_attachment_hugs_its_picture_with_no_caption_beneath() {
     let item = image("wide-user-image", 5);
     let (mut runtime, _handle) = frame_cost::live_runtime(std::slice::from_ref(&item));
-    ready_sized(runtime.cache.get_mut(&item.id).unwrap(), 2400, 300);
+    ready_sized(runtime.cache.edit().get_mut(&item.id).unwrap(), 2400, 300);
     let renderer = crate::app::tests::headless_renderer();
     let Clicked {
         labels,
@@ -465,7 +465,7 @@ fn a_wide_short_attachment_hugs_its_picture_with_no_caption_beneath() {
 fn a_tall_attachment_keeps_to_the_height_cap_at_its_own_ratio() {
     let item = image("tall-user-image", 6);
     let (mut runtime, _handle) = frame_cost::live_runtime(std::slice::from_ref(&item));
-    ready_sized(runtime.cache.get_mut(&item.id).unwrap(), 400, 2000);
+    ready_sized(runtime.cache.edit().get_mut(&item.id).unwrap(), 400, 2000);
     let renderer = crate::app::tests::headless_renderer();
     let Clicked { previews, .. } = click_prompt(&renderer, &runtime, &item);
     let [button] = previews.as_slice() else {
@@ -621,7 +621,7 @@ fn an_undrawable_stored_image_opens_in_another_app_but_an_unreadable_one_does_no
     };
     let digest = reference.sha256.clone();
     let (mut runtime, _handle) = frame_cost::live_runtime(std::slice::from_ref(&item));
-    let cached = runtime.cache.get_mut(&item.id).unwrap();
+    let cached = runtime.cache.edit().get_mut(&item.id).unwrap();
     cached.image = None;
     cached.image_source = None;
     cached.image_unavailable = true;
@@ -639,7 +639,7 @@ fn an_undrawable_stored_image_opens_in_another_app_but_an_unreadable_one_does_no
     );
 
     // Its stored copy couldn't be read: nothing to hand another app.
-    let cached = runtime.cache.get_mut(&item.id).unwrap();
+    let cached = runtime.cache.edit().get_mut(&item.id).unwrap();
     cached.image_unreadable = true;
     cached.image_error = Some("Can't show Image 29. Its stored copy is missing.".into());
     let Clicked { texts, .. } = click_prompt(&renderer, &runtime, &item);
@@ -651,7 +651,12 @@ fn an_undrawable_stored_image_opens_in_another_app_but_an_unreadable_one_does_no
     assert!(!texts.iter().any(|text| text == "Open in another app"));
 
     // Pressed, it reads the stored copy for another app.
-    runtime.cache.get_mut(&item.id).unwrap().image_unreadable = false;
+    runtime
+        .cache
+        .edit()
+        .get_mut(&item.id)
+        .unwrap()
+        .image_unreadable = false;
     let Message::ChatUi(open) = messages.into_iter().next().unwrap() else {
         unreachable!()
     };

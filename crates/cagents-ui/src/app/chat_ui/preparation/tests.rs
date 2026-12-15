@@ -2134,7 +2134,7 @@ fn new_pull_request_labels_reparse_only_the_messages_whose_links_read_otherwise(
     // it keeps, which still shows these links' labels, so a later label
     // change still finds it.
     let card = runtime.active_item("card").cloned().expect("the card");
-    let previous = runtime.cache.remove("card");
+    let previous = runtime.cache.edit().remove("card");
     let toggled = CachedItem::updated(
         &card.content,
         runtime.syntax_theme,
@@ -2145,7 +2145,7 @@ fn new_pull_request_labels_reparse_only_the_messages_whose_links_read_otherwise(
     );
     assert!(toggled.coordination.is_some());
     assert_eq!(toggled.pull_request_links.len(), 1);
-    runtime.cache.insert("card".into(), toggled);
+    runtime.cache.edit().insert("card".into(), toggled);
     runtime.set_pull_request_labels(Arc::new(pull_request_links::Labels::default()));
     assert!(runtime.cache["card"].preparing);
     runtime.show(false);
@@ -3433,11 +3433,11 @@ fn large_coordination_runtime_admits_worker_and_retires_real_graphs() {
         }
         drop(catalog);
         runtime.expanded.edit().remove("message");
-        let previous = runtime.cache.remove("message").unwrap();
+        let previous = runtime.cache.edit().remove("message").unwrap();
         let rebuilt = CachedItem::updated(&source.content, runtime.syntax_theme, Some(previous), true, false, None);
         assert_eq!(rebuilt.coordination.as_ref().unwrap().address(), address, "disclosure reuses the same prepared canonical graphs/palettes");
         assert_eq!(coordination::preparations(), ui_work);
-        runtime.cache.insert("message".into(), rebuilt);
+        runtime.cache.edit().insert("message".into(), rebuilt);
         runtime.show(false);
         runtime.cool();
         let thread = disposed.recv_timeout(Duration::from_secs(5)).expect("actual coordinated canonical graph destructor");
