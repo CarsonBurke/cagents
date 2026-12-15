@@ -9,6 +9,7 @@ OUTPUT=${CAGENTS_DIST_DIR:-"$ROOT_DIR/dist"}
 REF=
 NOTES=
 TIMINGS=false
+TIMINGS_DIR=
 BUILD_SHARD=
 ASSEMBLE_SHARDS=
 BASE_URL=https://cdimage.ubuntu.com/ubuntu-base/releases/22.04/release/ubuntu-base-22.04.5-base-amd64.tar.gz
@@ -21,12 +22,13 @@ fail() {
 
 while (($#)); do
     case $1 in
-        --ref|--output|--notes|--build-shard|--assemble-shards)
+        --ref|--output|--notes|--timings-dir|--build-shard|--assemble-shards)
             (($# >= 2)) && [[ -n $2 ]] || fail "$1 requires a value"
             case $1 in
                 --ref) REF=$2 ;;
                 --output) OUTPUT=$2 ;;
                 --notes) NOTES=$2 ;;
+                --timings-dir) TIMINGS=true; TIMINGS_DIR=$2 ;;
                 --build-shard) BUILD_SHARD=$2 ;;
                 --assemble-shards) ASSEMBLE_SHARDS=$2 ;;
             esac
@@ -35,13 +37,14 @@ while (($#)); do
         --timings) TIMINGS=true; shift ;;
         --help)
             printf '%s\n' \
-                'Usage: scripts/build-release-linux [--ref REF] [--output DIR] [--notes FILE] [--timings] [--build-shard SHARD | --assemble-shards DIR]' \
+                'Usage: scripts/build-release-linux [--ref REF] [--output DIR] [--notes FILE] [--timings | --timings-dir TIMINGS_DIR] [--build-shard SHARD | --assemble-shards DIR]' \
                 'Build and verify Linux releases locally in rootless Ubuntu 22.04.' \
                 'REF defaults to v<Cargo.toml version>; only committed source is exported.' \
                 'DIR defaults to CAGENTS_DIST_DIR or dist and must be empty.' \
                 'FILE holds the release notes in Markdown; by default they are the features,' \
                 'fixes and speedups committed since the previous release tag.' \
-                '--timings retains one Cargo unit report per product and variant in the private build cache.' \
+                '--timings retains one Cargo unit report per product and variant in the private build cache;' \
+                '--timings-dir TIMINGS_DIR writes those reports outside --output and the cache.' \
                 'DIR also receives release-metadata.json, which must be signed before publishing.' \
                 'Requires Linux x86_64, unprivileged user namespaces, bubblewrap, Bash,' \
                 'Git, curl, GNU tar/coreutils, flock, setsid, network access, and ample disk space.' \
@@ -128,6 +131,13 @@ if [[ -n $ASSEMBLE_SHARDS ]]; then
     ASSEMBLE_SHARDS=$(realpath -- "$ASSEMBLE_SHARDS")
     [[ $TIMINGS == false ]] || fail '--timings cannot be used with --assemble-shards'
 fi
+if [[ -n $TIMINGS_DIR ]]; then
+    while [[ $TIMINGS_DIR == */ && $TIMINGS_DIR != / ]]; do
+        TIMINGS_DIR=${TIMINGS_DIR%/}
+    done
+    [[ -n $TIMINGS_DIR && $TIMINGS_DIR != / && ! -L $TIMINGS_DIR && ( ! -e $TIMINGS_DIR || -d $TIMINGS_DIR ) ]] \
+        || fail "invalid --timings-dir directory: $TIMINGS_DIR"
+fi
 if [[ -n $NOTES ]]; then
     [[ -f $NOTES ]] || fail "release notes not found: $NOTES"
     NOTES=$(realpath -- "$NOTES")
@@ -151,6 +161,16 @@ open_release_cache
 mkdir -p -- "$OUTPUT"
 OUTPUT=$(realpath -- "$OUTPUT")
 [[ $OUTPUT != "$CACHE" && $OUTPUT != "$CACHE/"* ]] || fail 'output must be outside the cache'
+if [[ -n $TIMINGS_DIR ]]; then
+    TIMINGS_DIR=$(realpath -m -- "$TIMINGS_DIR")
+    [[ $TIMINGS_DIR != / ]] || fail "invalid --timings-dir directory: $TIMINGS_DIR"
+    [[ $TIMINGS_DIR != "$OUTPUT" && $TIMINGS_DIR != "$OUTPUT/"* && $OUTPUT != "$TIMINGS_DIR/"* ]] \
+        || fail '--timings-dir must not overlap --output'
+    [[ $TIMINGS_DIR != "$CACHE" && $TIMINGS_DIR != "$CACHE/"* && $CACHE != "$TIMINGS_DIR/"* ]] \
+        || fail '--timings-dir must not overlap the cache'
+    mkdir -p -- "$TIMINGS_DIR"
+    TIMINGS_DIR=$(realpath -- "$TIMINGS_DIR")
+fi
 shopt -s nullglob dotglob
 assets=("$OUTPUT"/*)
 ((${#assets[@]} == 0)) || fail 'output directory must be empty; existing assets are never overwritten'
@@ -323,9 +343,15 @@ if [[ -n ${CAGENTS_RELEASE_SCCACHE_DIR:-} || -n ${CAGENTS_RELEASE_SCCACHE_BIN:-}
 fi
 timing_environment=()
 if [[ $TIMINGS == true ]]; then
-    [[ ! -L $CACHE/timings && ! -L $CACHE/rootfs/timings ]] || fail 'unsafe timing reports directory'
-    mkdir -p -- "$CACHE/timings" "$CACHE/rootfs/timings"
-    timing_directory=$(mktemp -d "$CACHE/timings/qualification.${SOURCE_COMMIT:0:12}.XXXXXX")
+    [[ ! -L $CACHE/rootfs/timings ]] || fail 'unsafe timing reports directory'
+    mkdir -p -- "$CACHE/rootfs/timings"
+    if [[ -n $TIMINGS_DIR ]]; then
+        timing_directory=$TIMINGS_DIR
+    else
+        [[ ! -L $CACHE/timings ]] || fail 'unsafe timing reports directory'
+        mkdir -p -- "$CACHE/timings"
+        timing_directory=$(mktemp -d "$CACHE/timings/qualification.${SOURCE_COMMIT:0:12}.XXXXXX")
+    fi
     timing_environment=(--bind "$timing_directory" /timings --setenv CAGENTS_RELEASE_CARGO_TIMINGS_DIR /timings)
     printf 'Cargo unit timings: %s\n' "$timing_directory"
 fi

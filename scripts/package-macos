@@ -165,11 +165,19 @@ build_executable() {
     shift 2
     messages=$WORK_DIR/$name.cargo.json
     set -- rustc --manifest-path "$ROOT_DIR/Cargo.toml" --locked --profile "$PROFILE" \
-        --target "$RELEASE_TARGET" "$@" --bin "$name" --message-format=json-render-diagnostics
+        --target-dir "$TARGET_DIR" --target "$RELEASE_TARGET" "$@" --bin "$name" \
+        --message-format=json-render-diagnostics
+    if [ -n "$TIMINGS_DIR" ]; then
+        set -- "$@" --timings
+    fi
     if [ -n "$plist" ]; then
         set -- "$@" -- -C "link-arg=-Wl,-sectcreate,__TEXT,__info_plist,$plist"
     fi
     cargo "$@" > "$messages" || fail "could not build $name"
+    if [ -n "$TIMINGS_DIR" ]; then
+        cp -- "$TARGET_DIR/cargo-timings/cargo-timing.html" "$TIMINGS_DIR/macos-$name.html" \
+            || fail "could not save Cargo timings for $name"
+    fi
     /usr/bin/python3 -I -c '
 import re
 import subprocess
@@ -234,8 +242,39 @@ else
     unset CAGENTS_BUILD_METADATA_SUPPLIED
     MACOSX_DEPLOYMENT_TARGET=$MINIMUM_SYSTEM_VERSION
     export MACOSX_DEPLOYMENT_TARGET
+    TARGET_DIR=${CARGO_TARGET_DIR:-"$ROOT_DIR/target"}
+    TIMINGS_DIR=
+    if [ -n "${CAGENTS_RELEASE_CARGO_TIMINGS_DIR:-}" ]; then
+        timings_arg=$CAGENTS_RELEASE_CARGO_TIMINGS_DIR
+        while [ "$timings_arg" != / ]; do
+            case $timings_arg in
+                */) timings_arg=${timings_arg%/} ;;
+                *) break ;;
+            esac
+        done
+        if [ -z "$timings_arg" ] || [ "$timings_arg" = / ] || [ -L "$timings_arg" ] \
+            || { [ -e "$timings_arg" ] && [ ! -d "$timings_arg" ]; }; then
+            fail "invalid CAGENTS_RELEASE_CARGO_TIMINGS_DIR: $CAGENTS_RELEASE_CARGO_TIMINGS_DIR"
+        fi
+        forbidden_dir=$DIST_DIR
+        if [ -n "$STAGE_ONLY" ]; then
+            forbidden_dir=$STAGE_ONLY
+        fi
+        TIMINGS_DIR=$(/usr/bin/python3 -I -c '
+import os, sys
+timings = os.path.realpath(sys.argv[1])
+forbidden = os.path.realpath(sys.argv[2])
+if timings == os.sep:
+    sys.exit("invalid CAGENTS_RELEASE_CARGO_TIMINGS_DIR: " + sys.argv[1])
+if (timings == forbidden
+        or timings.startswith(forbidden.rstrip(os.sep) + os.sep)
+        or forbidden.startswith(timings.rstrip(os.sep) + os.sep)):
+    sys.exit("CAGENTS_RELEASE_CARGO_TIMINGS_DIR must not overlap output directory")
+print(timings)
+' "$timings_arg" "$forbidden_dir") || fail "invalid CAGENTS_RELEASE_CARGO_TIMINGS_DIR: $CAGENTS_RELEASE_CARGO_TIMINGS_DIR"
+        mkdir -p -- "$TIMINGS_DIR"
+    fi
     if [ "$SUBSET" != ui ] && [ -z "${SHERPA_ONNX_LIB_DIR:-}" ]; then
-        TARGET_DIR=${CARGO_TARGET_DIR:-"$ROOT_DIR/target"}
         SHERPA_ONNX_LIB_DIR=$("$SCRIPT_DIR/sherpa-onnx-libs" "${CAGENTS_SHERPA_ONNX_CACHE_DIR:-$TARGET_DIR/sherpa-onnx}") \
             || fail 'could not provide the verified sherpa-onnx libraries'
     fi

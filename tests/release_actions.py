@@ -191,7 +191,7 @@ class ReleaseWorkflow(unittest.TestCase):
             self.assertIn("if: steps.download-prepared.outcome == 'success'", macos)
             self.assertIn("github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'"
                           " && format('qualified-macos-{0}', github.run_attempt)", macos)
-            upload = macos.split("- name: Keep the verified Apple Silicon assets", 1)[1]
+            upload = macos.split("- name: Keep the verified Apple Silicon assets", 1)[1].split("- name:", 1)[0]
             self.assertIn("path: ${{ steps.reuse.outputs.valid == 'true' && format('{0}/prepared-macos-dist', runner.temp)"
                           " || format('{0}/macos-dist', runner.temp) }}", upload)
             self.assertIn("overwrite: true", upload)
@@ -252,8 +252,9 @@ class ReleaseWorkflow(unittest.TestCase):
                     if job_name in ("build", "build-macos", "build-macos-fallback"):
                         self.assertIn("steps.reuse.outputs.valid != 'true'", block)
         self.assertIn("run: .github/release-runner-setup\n", jobs()["build-linux-shard"])
-        self.assertIn("--build-shard \"$SHARD\"", jobs()["build-linux-shard"])
+        self.assertIn("--build-shard \"$SHARD\" --timings-dir \"$TIMINGS_DIR\"", jobs()["build-linux-shard"])
         self.assertIn("name: linux-shard-${{ matrix.shard }}\n", jobs()["build-linux-shard"])
+        self.assertIn("name: linux-cargo-timings-${{ matrix.shard }}\n", jobs()["build-linux-shard"])
         self.assertIn("overwrite: true", jobs()["build-linux-shard"])
         self.assertIn("--assemble-shards \"$SHARDS_DIR\"", jobs()["build"])
         for shard in ("full-ui", "core", "browserless-ui"):
@@ -268,13 +269,39 @@ class ReleaseWorkflow(unittest.TestCase):
         )
         self.assertIn("run: .github/release-runner-setup\n", jobs()["build"])
         self.assertIn("run: .github/release-macos-steps build-shard\n", jobs()["build-macos-shard"])
+        self.assertIn("CAGENTS_RELEASE_CARGO_TIMINGS_DIR: ${{ runner.temp }}/cargo-timings", jobs()["build-macos-shard"])
         self.assertIn("name: macos-shard-${{ matrix.shard }}\n", jobs()["build-macos-shard"])
+        self.assertIn("name: macos-cargo-timings-${{ matrix.shard }}\n", jobs()["build-macos-shard"])
         self.assertIn("overwrite: true", jobs()["build-macos-shard"])
-        for job_name in ("build-macos", "build-macos-fallback"):
+        for job_name, timings_artifact in (
+            ("build-macos", "macos-cargo-timings-monolithic"),
+            ("build-macos-fallback", "macos-cargo-timings-fallback"),
+        ):
             for shard in ("ui", "core"):
                 self.assertIn(f"name: macos-shard-{shard}\n", jobs()[job_name])
             self.assertIn("run: .github/release-macos-steps package\n", jobs()[job_name])
             self.assertIn("run: .github/release-macos-steps verify-dmg\n", jobs()[job_name])
+            self.assertIn(f"name: {timings_artifact}\n", jobs()[job_name])
+        for job_name, step_name, expected_if in (
+            ("build-linux-shard", "Keep Linux Cargo build timings",
+             "if: always() && !cancelled() && env.CAGENTS_WORK_ROOT != ''"),
+            ("build", "Keep Linux Cargo build timings",
+             "if: always() && !cancelled() && steps.reuse.outputs.valid != 'true' && needs.build-linux-shard.result != 'success' && env.CAGENTS_WORK_ROOT != ''"),
+            ("build-macos-shard", "Keep Apple Silicon Cargo build timings",
+             "if: always() && !cancelled()"),
+            ("build-macos", "Keep Apple Silicon Cargo build timings",
+             "if: always() && !cancelled() && steps.reuse.outputs.valid != 'true' && needs.build-macos-shard.result != 'success'"),
+            ("build-macos-fallback", "Keep Apple Silicon Cargo build timings",
+             "if: always() && !cancelled() && steps.reuse.outputs.valid != 'true' && needs.build-macos-shard.result != 'success'"),
+        ):
+            timings_block = jobs()[job_name].split(f"- name: {step_name}", 1)[1].split("      - name:", 1)[0]
+            self.assertIn(expected_if, timings_block)
+            self.assertIn("actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9", timings_block)
+            self.assertIn("continue-on-error: true", timings_block)
+            self.assertIn("if-no-files-found: ignore", timings_block)
+            self.assertIn("overwrite: true", timings_block)
+            self.assertIn("retention-days: 7", timings_block)
+        self.assertIn("name: linux-cargo-timings-monolithic\n", jobs()["build"])
         macos_steps = (ROOT / ".github/release-macos-steps").read_text()
         self.assertIn('--stage-only "$RUNNER_TEMP/macos-shard" --subset "$SHARD"', macos_steps)
         self.assertIn('--prebuilt "$PREBUILT_DIR" --dmg', macos_steps)
