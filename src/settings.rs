@@ -128,10 +128,10 @@ impl AppTheme {
                 // each theme the desktop sends later.
                 Self::System => cosmic::Theme::system(std::sync::Arc::new(system.cosmic().clone())),
                 Self::Dark => cosmic::Theme::custom(std::sync::Arc::new(shell_palette(
-                    cosmic::Theme::dark().cosmic().clone(),
+                    with_default_accent(ThemeBuilder::dark()),
                 ))),
                 Self::Light => cosmic::Theme::custom(std::sync::Arc::new(shell_palette(
-                    cosmic::Theme::light().cosmic().clone(),
+                    with_default_accent(ThemeBuilder::light()),
                 ))),
                 named => unreachable!("{named:?} is built from a terminal palette"),
             };
@@ -170,6 +170,108 @@ impl AppTheme {
     }
 }
 
+/// The accent on a dark surface where nobody chose one: a soft periwinkle
+/// blue, `oklch(0.80 0.10 272)`. COSMIC's own default is a cyan. This keeps
+/// that cyan's lightness, so it reads as well everywhere the cyan did: 9.1:1
+/// on the window, 7.9:1 on a pane and 5.8:1 on a selected row there, past
+/// the 4.5:1 its text needs and the 3:1 of a focus ring or a gauge.
+#[cfg(feature = "ui")]
+pub const DEFAULT_ACCENT_ON_DARK: (u8, u8, u8) = (0xA7, 0xBA, 0xFF);
+/// The same blue on a light surface, at the lightness of COSMIC's own light
+/// accent: 5.6:1 on the window, 6.7:1 on a pane and 5.4:1 on a selected row
+/// there, and 8:1 for white text on a button it fills.
+#[cfg(feature = "ui")]
+pub const DEFAULT_ACCENT_ON_LIGHT: (u8, u8, u8) = (0x3B, 0x4A, 0x99);
+
+#[cfg(feature = "ui")]
+fn default_accent(dark: bool) -> cosmic::cosmic_theme::palette::Srgb {
+    let (r, g, b) = if dark {
+        DEFAULT_ACCENT_ON_DARK
+    } else {
+        DEFAULT_ACCENT_ON_LIGHT
+    };
+    cosmic::cosmic_theme::palette::Srgb::new(
+        f32::from(r) / 255.0,
+        f32::from(g) / 255.0,
+        f32::from(b) / 255.0,
+    )
+}
+
+/// The theme `builder` makes, in the default accent unless it names one.
+/// COSMIC derives every accented part from it: buttons, links, focus rings,
+/// selections and the accent's text.
+#[cfg(feature = "ui")]
+fn with_default_accent(
+    mut builder: cosmic::cosmic_theme::ThemeBuilder,
+) -> cosmic::cosmic_theme::Theme {
+    if builder.accent.is_none() {
+        builder.accent = Some(default_accent(builder.palette.is_dark()));
+    }
+    builder.build()
+}
+
+/// A desktop theme in the default accent where nobody chose one, and as it
+/// came where someone did.
+///
+/// A theme whose accent is not its palette's own blue has one chosen for it:
+/// by the user in COSMIC's settings, by the desktop's accent portal, or by
+/// this function already. One in its palette's blue is rebuilt from the
+/// builder `desktop` read from COSMIC's settings, unless that builder names
+/// the accent itself, as it does when the user picked that same blue. The
+/// rebuilt theme takes the palette the desktop sent, so a high-contrast one
+/// stays high-contrast.
+#[cfg(feature = "ui")]
+fn default_accent_unless_chosen(
+    theme: cosmic::cosmic_theme::Theme,
+    desktop: impl FnOnce(bool) -> Option<cosmic::cosmic_theme::ThemeBuilder>,
+) -> cosmic::cosmic_theme::Theme {
+    use cosmic::cosmic_theme::CosmicPalette;
+    let accent = theme.accent.base;
+    let own = theme.palette.accent_blue;
+    let apart = (accent.red - own.red)
+        .abs()
+        .max((accent.green - own.green).abs())
+        .max((accent.blue - own.blue).abs());
+    // Half a step of an 8-bit channel, which a theme read from its RON
+    // settings may be rounded by.
+    if apart > 0.5 / 255.0 {
+        return theme;
+    }
+    let mut builder = desktop(theme.is_dark).unwrap_or_default();
+    if builder.accent.is_some() {
+        return theme;
+    }
+    let inner = theme.palette.clone();
+    builder.palette = match (theme.is_dark, theme.is_high_contrast) {
+        (true, false) => CosmicPalette::Dark(inner),
+        (true, true) => CosmicPalette::HighContrastDark(inner),
+        (false, false) => CosmicPalette::Light(inner),
+        (false, true) => CosmicPalette::HighContrastLight(inner),
+    };
+    with_default_accent(builder)
+}
+
+/// The builder COSMIC's settings keep for the desktop's dark or light theme,
+/// if they keep one.
+#[cfg(feature = "ui")]
+fn desktop_theme_builder(dark: bool) -> Option<cosmic::cosmic_theme::ThemeBuilder> {
+    use cosmic::cosmic_config::CosmicConfigEntry as _;
+    // A test sees the same themes on every machine, not this one's desktop.
+    if cfg!(test) {
+        return None;
+    }
+    use cosmic::cosmic_theme::ThemeBuilder;
+    let config = if dark {
+        ThemeBuilder::dark_config()
+    } else {
+        ThemeBuilder::light_config()
+    }
+    .ok()?;
+    // Keys it lacks or can't read take their defaults, as libcosmic reads the
+    // desktop's theme; a desktop that never saved one lacks them all.
+    Some(ThemeBuilder::get_entry(&config).unwrap_or_else(|(_, builder)| builder))
+}
+
 /// The warning tone on a dark surface: COSMIC's own yellow.
 #[cfg(feature = "ui")]
 const ATTENTION_ON_DARK: (u8, u8, u8) = (0xF7, 0xE0, 0x62);
@@ -186,7 +288,10 @@ const ATTENTION_ON_LIGHT: (u8, u8, u8) = (0x8E, 0x5F, 0x00);
 /// Every theme the shell applies: COSMIC's, as the shell adjusts it.
 #[cfg(feature = "ui")]
 pub fn shell_palette(theme: cosmic::cosmic_theme::Theme) -> cosmic::cosmic_theme::Theme {
-    component_states_toward_ink(warning_in_yellow(theme))
+    component_states_toward_ink(warning_in_yellow(default_accent_unless_chosen(
+        theme,
+        desktop_theme_builder,
+    )))
 }
 
 /// [`shell_palette`], under the name the application registers for the
@@ -5443,6 +5548,116 @@ mod tests {
             );
             assert!(contrast(cosmic.warning.on.into(), mark) >= 4.5);
         }
+    }
+
+    /// Where nobody chose an accent, the stock themes take the default soft
+    /// blue in place of COSMIC's cyan, and it reads: as text on every
+    /// surface, and as a focus ring, gauge or selection mark on a bare or
+    /// selected one.
+    #[cfg(feature = "ui")]
+    #[test]
+    fn stock_themes_take_a_legible_default_accent() {
+        use crate::design::contrast;
+        let ours = |dark: bool| {
+            let (r, g, b) = if dark {
+                DEFAULT_ACCENT_ON_DARK
+            } else {
+                DEFAULT_ACCENT_ON_LIGHT
+            };
+            cosmic::iced::Color::from_rgb8(r, g, b)
+        };
+        for (theme, resolved) in stock_themes() {
+            let cosmic = resolved.cosmic();
+            let accent: cosmic::iced::Color = cosmic.accent.base.into();
+            let expected = ours(cosmic.is_dark);
+            assert!(
+                (accent.r - expected.r).abs() < 0.002
+                    && (accent.g - expected.g).abs() < 0.002
+                    && (accent.b - expected.b).abs() < 0.002,
+                "{theme} accent {accent:?} is not the default {expected:?}"
+            );
+            let text: cosmic::iced::Color = cosmic.accent_text_color().into();
+            for surface in surfaces(cosmic) {
+                assert!(
+                    contrast(text, surface) >= 4.5,
+                    "{theme} accent text is illegible on {surface:?}"
+                );
+            }
+            for surface in surfaces(cosmic).into_iter().chain(selected_grounds(cosmic)) {
+                assert!(
+                    contrast(accent, surface) >= 3.0,
+                    "{theme} accent is not seen on {surface:?}"
+                );
+            }
+            // A suggested button's label on its accent fill.
+            let button = &cosmic.accent_button;
+            assert!(
+                contrast(button.on.into(), button.base.into()) >= 4.5,
+                "{theme} accent button label is illegible"
+            );
+        }
+    }
+
+    /// An accent someone chose stays: the desktop's, whether set in its
+    /// settings or sent by its accent portal, even when it is the palette's
+    /// own blue, and a named theme's.
+    #[cfg(feature = "ui")]
+    #[test]
+    fn a_chosen_accent_is_kept() {
+        use cosmic::cosmic_theme::{ThemeBuilder, palette::Srgb};
+        let dark = ThemeBuilder::dark();
+        let blue = dark.palette.as_ref().accent_blue;
+        let default = default_accent_unless_chosen(dark.clone().build(), |_| None);
+        assert_eq!(
+            default.accent.base,
+            with_default_accent(ThemeBuilder::dark()).accent.base,
+            "an unchosen accent takes the default"
+        );
+        assert_ne!(default.accent.base, blue);
+        // Unchosen on a desktop that keeps other settings: they stay.
+        let mut desktop = ThemeBuilder::dark();
+        desktop.active_hint = 7;
+        let kept = default_accent_unless_chosen(desktop.clone().build(), |_| Some(desktop.clone()));
+        assert_eq!(kept.active_hint, 7);
+        assert_eq!(kept.accent.base, default.accent.base);
+        // A high-contrast palette stays high-contrast.
+        let contrasted =
+            default_accent_unless_chosen(ThemeBuilder::dark_high_contrast().build(), |_| None);
+        assert!(contrasted.is_high_contrast);
+        assert_eq!(contrasted.accent.base, default.accent.base);
+        // Chosen in the desktop's settings, as the palette's own blue.
+        let mut picked = ThemeBuilder::dark();
+        picked.accent = Some(Srgb::new(blue.red, blue.green, blue.blue));
+        let picked_theme = picked.clone().build();
+        assert_eq!(
+            default_accent_unless_chosen(picked_theme, |_| Some(picked.clone()))
+                .accent
+                .base,
+            blue
+        );
+        // Chosen anywhere else: a portal's accent, or another colour.
+        let purple = Srgb::new(0.6, 0.3, 0.8);
+        let chosen = ThemeBuilder::dark().accent(purple).build();
+        let expected = chosen.accent.base;
+        let read = std::cell::Cell::new(false);
+        let kept = default_accent_unless_chosen(chosen, |_| {
+            read.set(true);
+            None
+        });
+        assert_eq!(kept.accent.base, expected);
+        assert!(!read.get(), "a chosen accent needs no settings read");
+        // A named theme keeps its palette's blue.
+        let system = cosmic::Theme::dark();
+        let nord = AppTheme::Nord.resolve(&system);
+        let (r, g, b) = AppTheme::Nord.terminal_theme().unwrap().palette().ansi[4].rgb();
+        let accent = cosmic::iced::Color::from(nord.cosmic().accent.base);
+        let blue = cosmic::iced::Color::from_rgb8(r, g, b);
+        assert!(
+            (accent.r - blue.r).abs() < 0.002
+                && (accent.g - blue.g).abs() < 0.002
+                && (accent.b - blue.b).abs() < 0.002,
+            "Nord's accent {accent:?} is not its blue {blue:?}"
+        );
     }
 
     /// A component's hover, selected and pressed states stand apart from its
