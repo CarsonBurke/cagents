@@ -1,4 +1,5 @@
 use super::retained_save_tests::Checkout;
+use crate::diff_view::DiffSyntax;
 /// Only Save-owning tests use this physical read fixture. The returned
 /// Checkout owns the original checkout and its recovery parent throughout every lazy Task lifetime.
 fn save_fixture(
@@ -893,7 +894,9 @@ fn working_diff_worker_matches_the_native_source_and_leaves_the_editor_alone() {
             card,
             action: text_editor::Action::Edit(text_editor::Edit::Insert('x')),
         }));
+        runtime.source_surface = SourceSurface::Diff;
         runtime.working_diff.applied = None;
+        runtime.working_diff.gutter_applied = None;
         drop(runtime.working_diff_task(card));
         let ticket = runtime.working_diff.timer.unwrap();
         runtime.working_diff.deadline = Some(Instant::now());
@@ -943,14 +946,16 @@ fn working_diff_worker_matches_the_native_source_and_leaves_the_editor_alone() {
         if cancelled {
             assert!(matches!(result, Ok(None)));
         } else {
-            let model = result.as_ref().unwrap().as_ref().unwrap();
+            let Ok(Some(WorkingDiffOutcome::Full(model))) = result else {
+                panic!("expected full working diff outcome in Diff surface, got {result:?}");
+            };
             let expected = crate::diff_view::build_diff(baseline, after);
             for marker in ["[LF]", "[CRLF]", "[no newline]"] {
                 assert!(
                     expected
                         .inline_rows
                         .iter()
-                        .any(|row| row.text.ends_with(marker))
+                        .any(|row| expected.inline_text(row).ends_with(marker))
                 );
             }
             assert_eq!(model.line_counts, expected.line_counts);
@@ -1005,9 +1010,10 @@ fn working_diff_coalesces_edits_and_rejects_cancelled_revision_results() {
         revision,
         timer,
         before.clone(),
-        Ok(Some(crate::diff_view::build_diff(&before, "obsolete\n"))),
+        Ok(Some(WorkingDiffOutcome::Gutter(vec![0]))),
     ));
     assert!(runtime.working_diff.applied.is_none());
+    assert!(runtime.working_diff.gutter_applied.is_none());
     let next = runtime.working_diff.timer.unwrap();
     runtime.working_diff.deadline = Some(Instant::now());
     drop(runtime.start_working_diff(card, next));
@@ -1018,8 +1024,14 @@ fn working_diff_coalesces_edits_and_rejects_cancelled_revision_results() {
         panic!("native buffer")
     };
     let text = document.content.text();
-    let model = crate::diff_view::build_diff(&before, &text);
-    drop(runtime.finish_working_diff(identity, revision, next, before, Ok(Some(model))));
+    let additions = diff_added_source_lines(&before, &text, &CancellationToken::new()).unwrap();
+    drop(runtime.finish_working_diff(
+        identity,
+        revision,
+        next,
+        before,
+        Ok(Some(WorkingDiffOutcome::Gutter(additions))),
+    ));
     assert!(runtime.working_annotations_current());
     assert!(runtime.working_diff.timer.is_none());
     assert!(runtime.working_diff.active.is_none());
@@ -1050,17 +1062,14 @@ fn equal_baseline_bytes_from_a_new_basis_request_cannot_accept_an_old_worker() {
         0,
         ticket,
         before,
-        Ok(Some(crate::diff_view::build_diff("old\n", "obsolete\n"))),
+        Ok(Some(WorkingDiffOutcome::Full(Box::new(
+            crate::diff_view::build_diff("old\n", "obsolete\n"),
+        )))),
     ));
     assert!(runtime.working_diff.applied.is_none());
+    let current = runtime.diff_model().unwrap();
     assert_eq!(
-        runtime
-            .diff_model()
-            .unwrap()
-            .inline_rows
-            .last()
-            .unwrap()
-            .text,
+        current.inline_text(current.inline_rows.last().unwrap()),
         "new"
     );
 }
@@ -1904,7 +1913,7 @@ fn diff_scroll_range_matches_shaped_content_and_real_split_half_layout() {
         for row in &model.inline_rows {
             let mut text: Element<'_, RepositoryAction> =
                 iced::widget::rich_text(crate::diff_view::line_spans::<()>(
-                    &row.text,
+                    model.inline_text(row),
                     &row.changed,
                     model
                         .syntax
@@ -1952,15 +1961,15 @@ fn diff_scroll_range_matches_shaped_content_and_real_split_half_layout() {
                 }
                 let mut row = match mode {
                     DiffMode::Inline => inline_diff_row(
+                        &model,
                         model.inline_rows.last().unwrap(),
-                        &model.syntax,
                         44.0,
                         code_width,
                         offset,
                     ),
                     DiffMode::Split => split_diff_row(
+                        &model,
                         model.split_rows.last().unwrap(),
-                        &model.syntax,
                         44.0,
                         code_width,
                         offset,
@@ -2199,13 +2208,13 @@ fn diff_accessibility_retains_source_and_line_context_through_scrolling() {
                     model
                         .inline_rows
                         .iter()
-                        .map(|row| inline_diff_row(row, &model.syntax, 44.0, 1024.0, horizontal)),
+                        .map(|row| inline_diff_row(&model, row, 44.0, 1024.0, horizontal)),
                 ),
                 DiffMode::Split => rows.extend(
                     model
                         .split_rows
                         .iter()
-                        .map(|row| split_diff_row(row, &model.syntax, 44.0, 1024.0, horizontal)),
+                        .map(|row| split_diff_row(&model, row, 44.0, 1024.0, horizontal)),
                 ),
             }
             let mut element = Element::new(DiffHorizontalContent {
@@ -5659,8 +5668,9 @@ fn a_presentation_change_restyles_the_live_comparison_and_keeps_its_markers() {
     let card = CardId::new();
     let text = "added\nkept\n";
     let (mut runtime, identity) = working_diff_runtime(card, "removed\nkept\n", text);
-    runtime.source_surface = SourceSurface::Editor;
+    runtime.source_surface = SourceSurface::Diff;
     runtime.working_diff.applied = None;
+    runtime.working_diff.gutter_applied = None;
     drop(runtime.working_diff_task(card));
     let ticket = runtime.working_diff.timer.unwrap();
     runtime.working_diff.deadline = Some(Instant::now());
@@ -5678,7 +5688,9 @@ fn a_presentation_change_restyles_the_live_comparison_and_keeps_its_markers() {
         revision,
         ticket,
         Arc::clone(&before),
-        Ok(Some(crate::diff_view::build_diff(&before, text))),
+        Ok(Some(WorkingDiffOutcome::Full(Box::new(
+            crate::diff_view::build_diff(&before, text),
+        )))),
     ));
     assert!(
         runtime.working_diff.applied.is_none(),
@@ -5698,7 +5710,9 @@ fn a_presentation_change_restyles_the_live_comparison_and_keeps_its_markers() {
         revision,
         next,
         Arc::clone(&before),
-        Ok(Some(crate::diff_view::build_diff(&before, text))),
+        Ok(Some(WorkingDiffOutcome::Full(Box::new(
+            crate::diff_view::build_diff(&before, text),
+        )))),
     ));
     assert!(runtime.working_annotations_current());
 
@@ -5721,7 +5735,9 @@ fn a_presentation_change_restyles_the_live_comparison_and_keeps_its_markers() {
         revision,
         rebuild,
         Arc::clone(&before),
-        Ok(Some(crate::diff_view::build_diff(&before, text))),
+        Ok(Some(WorkingDiffOutcome::Full(Box::new(
+            crate::diff_view::build_diff(&before, text),
+        )))),
     ));
     assert!(runtime.working_annotations_current());
     assert!(runtime.working_diff.timer.is_none());
@@ -5824,11 +5840,13 @@ fn diff_rows_lay_out_at_the_editor_size_and_line_height() {
     assert_eq!(default.gutter_size(), 12.0);
     assert_eq!(default.gutter_width(50_000), 5.0 * 8.0 + 12.0);
     assert!(typography.gutter_width(50_000) > default.gutter_width(50_000));
+    let palette = DiffPalette::new(&cosmic::theme::active());
     for mode in [DiffMode::Inline, DiffMode::Split] {
         let mut row = match mode {
             DiffMode::Inline => inline_diff_row_with_review(
+                &model,
                 model.inline_rows.last().unwrap(),
-                &model.syntax,
+                &palette,
                 44.0,
                 code_width,
                 0.0,
@@ -5836,8 +5854,9 @@ fn diff_rows_lay_out_at_the_editor_size_and_line_height() {
                 typography,
             ),
             DiffMode::Split => split_diff_row_with_review(
+                &model,
                 model.split_rows.last().unwrap(),
-                &model.syntax,
+                &palette,
                 44.0,
                 code_width,
                 0.0,
@@ -14324,16 +14343,11 @@ fn a_diff_rows_line_number_is_centred_in_its_row() {
         runtime.line_height = line_height;
         let typography = runtime.diff_typography();
         let height = typography.line_height.ceil() as u32;
+        let palette = DiffPalette::new(&cosmic::theme::active());
         let ink = |action: Option<RepositoryAction>| {
             ink_rows(
                 inline_diff_row_with_review(
-                    row,
-                    &model.syntax,
-                    gutter,
-                    200.0,
-                    0.0,
-                    action,
-                    typography,
+                    &model, row, &palette, gutter, 200.0, 0.0, action, typography,
                 ),
                 (2 * gutter as u32 + 260, height),
                 // The new side's number: a context row takes comments there.
@@ -14361,4 +14375,126 @@ fn a_diff_rows_line_number_is_centred_in_its_row() {
         high - low <= 1.5,
         "the number moves within its row as the row's height changes: {offsets:?}"
     );
+}
+
+#[tokio::test]
+async fn edit_surface_working_diff_runs_gutter_only_off_ui_thread_and_lazily_builds_full_diff() {
+    use cosmic::iced::futures::StreamExt;
+
+    let card = CardId::new();
+    let baseline = "pub fn edit_fast_path_a() {}\npub fn edit_fast_path_b() {}\n";
+    let (mut runtime, _) = working_diff_runtime(card, baseline, baseline);
+    runtime.source_surface = SourceSurface::Editor;
+
+    // Insert a line in Edit mode.
+    drop(runtime.update(RepositoryAction::EditorAction {
+        card,
+        action: text_editor::Action::Move(text_editor::Motion::DocumentStart),
+    }));
+    drop(runtime.update(RepositoryAction::EditorAction {
+        card,
+        action: text_editor::Action::Edit(text_editor::Edit::Paste(Arc::new(
+            "pub fn edit_fast_path_inserted() {}\n".into(),
+        ))),
+    }));
+
+    // Verify `start_working_diff` does NOT materialize the text snapshot on the UI thread.
+    drop(runtime.working_diff_task(card));
+    let ticket = runtime.working_diff.timer.expect("gutter timer scheduled");
+    runtime.working_diff.deadline = Some(Instant::now());
+    let snapshot_before = match &runtime.document {
+        DocumentState::Editable(document) => document.content.text_snapshot(),
+        _ => panic!("editable document"),
+    };
+    assert!(!snapshot_before.is_materialized());
+    let serializations_before = snapshot_before.serialization_count();
+
+    let builds_before = crate::diff_view::baseline_highlight_build_count();
+    let task = runtime.start_working_diff(card, ticket);
+    assert!(
+        !snapshot_before.is_materialized(),
+        "start_working_diff must not serialize the buffer on the UI thread"
+    );
+    assert_eq!(
+        snapshot_before.serialization_count(),
+        serializations_before,
+        "UI thread must not serialize TextSnapshot before spawn_blocking runs"
+    );
+    assert_eq!(
+        runtime.working_diff.active.as_ref().unwrap().mode,
+        WorkingDiffMode::GutterOnly
+    );
+
+    // Run the background worker to completion.
+    let mut stream = iced::runtime::task::into_stream(task).unwrap();
+    let completion = loop {
+        match stream.next().await {
+            Some(iced::runtime::Action::Output(action)) => break action,
+            Some(_) => continue,
+            None => panic!("working diff worker must return completion"),
+        }
+    };
+    assert_eq!(
+        crate::diff_view::baseline_highlight_build_count(),
+        builds_before,
+        "Edit-only gutter diff must not run syntax highlighting"
+    );
+    assert!(
+        matches!(
+            &completion,
+            RepositoryAction::WorkingDiffLoaded {
+                result: Ok(Some(WorkingDiffOutcome::Gutter(lines))),
+                ..
+            } if lines == &vec![0]
+        ),
+        "Edit surface worker must return Gutter outcome with added line 0, got {completion:?}"
+    );
+
+    drop(runtime.update(completion));
+    assert!(runtime.working_annotations_current());
+    assert!(!runtime.working_model_current());
+    assert_eq!(runtime.working_diff.additions, vec![0]);
+    assert!(
+        runtime.working_diff.timer.is_none(),
+        "Edit surface stays settled after gutter update"
+    );
+
+    // Changing syntax theme in Edit must not schedule a diff rebuild while Edit is active.
+    runtime.set_syntax_theme(crate::settings::SyntaxTheme::Mocha);
+    drop(runtime.refresh_diff_presentation(card));
+    assert!(
+        runtime.working_diff.timer.is_none(),
+        "presentation change in Edit defers full diff rebuild until Diff is opened"
+    );
+
+    // Switching to Diff lazily schedules the full diff rebuild with zero debounce delay.
+    drop(runtime.update(RepositoryAction::ApplySourceSurface { card, diff: true }));
+    let full_ticket = runtime
+        .working_diff
+        .timer
+        .expect("entering Diff schedules full working diff");
+    let full_task = runtime.start_working_diff(card, full_ticket);
+    assert_eq!(
+        runtime.working_diff.active.as_ref().unwrap().mode,
+        WorkingDiffMode::Full
+    );
+    let mut full_stream = iced::runtime::task::into_stream(full_task).unwrap();
+    let full_completion = loop {
+        match full_stream.next().await {
+            Some(iced::runtime::Action::Output(action)) => break action,
+            Some(_) => continue,
+            None => panic!("full working diff worker must return completion"),
+        }
+    };
+    assert!(matches!(
+        &full_completion,
+        RepositoryAction::WorkingDiffLoaded {
+            result: Ok(Some(WorkingDiffOutcome::Full(_))),
+            ..
+        }
+    ));
+    drop(runtime.update(full_completion));
+    assert!(runtime.working_model_current());
+    assert!(runtime.working_annotations_current());
+    assert_eq!(runtime.diff_model().unwrap().additions, 1);
 }

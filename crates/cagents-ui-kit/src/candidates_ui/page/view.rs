@@ -1474,7 +1474,7 @@ impl Page {
             palette.dark,
         );
         let spans = styled_line_spans::<()>(
-            &row.text,
+            model.inline_text(row),
             &row.changed,
             syntax,
             row.kind,

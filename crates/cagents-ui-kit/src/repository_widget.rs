@@ -49,10 +49,9 @@ use cosmic::{
 use crate::{
     design::space,
     diff_view::{
-        DIFF_FONT_SIZE, DIFF_LINE_HEIGHT, DiffMode, DiffModel, DiffPalette, DiffRowKind,
-        DiffSyntax, HunkRef, InlineDiffRow, PatchTarget, RenderedDiff, SplitDiffRow, SyntaxSpan,
-        build_document_diff, diff_fold_background, diff_gutter_text, diff_row_background,
-        styled_line_spans,
+        DIFF_FONT_SIZE, DIFF_LINE_HEIGHT, DiffMode, DiffModel, DiffPalette, DiffRowKind, HunkRef,
+        InlineDiffRow, PatchTarget, RenderedDiff, SplitDiffRow, SyntaxSpan, build_document_diff,
+        diff_added_source_lines, diff_fold_background, diff_gutter_text, styled_line_spans,
     },
     editor::{
         FileContent, FileIoError, LinkRefusal, LoadedFile, OversizeKind, ReadOnlyReason,
@@ -745,7 +744,7 @@ pub enum RepositoryAction {
         revision: u64,
         ticket: u64,
         before: Arc<str>,
-        result: Result<Option<Box<DiffModel>>, String>,
+        result: Result<Option<WorkingDiffOutcome>, String>,
     },
     EditorAction {
         card: CardId,
@@ -3170,6 +3169,22 @@ struct DiskComparison {
     scroll_id: widget::Id,
 }
 
+/// What the live working-buffer diff worker produces.
+#[derive(Debug, Clone)]
+pub enum WorkingDiffOutcome {
+    /// Editor surface is active: only 0-based added/modified source line
+    /// indices were computed for the editor gutter.
+    Gutter(Vec<usize>),
+    /// Diff surface is active: full diff model with rows, syntax, and widths.
+    Full(Box<DiffModel>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WorkingDiffMode {
+    GutterOnly,
+    Full,
+}
+
 /// One immutable snapshot is in flight; further edits only advance the desired
 /// revision/deadline. Cancellation does not release the slot until it returns.
 struct WorkingDiffJob {
@@ -3179,6 +3194,7 @@ struct WorkingDiffJob {
     before: Arc<str>,
     /// The [`RepositoryRuntime::diff_presentation`] its rows are styled in.
     presentation: u64,
+    mode: WorkingDiffMode,
     cancellation: CancellationToken,
 }
 
@@ -3202,7 +3218,11 @@ struct WorkingDiffRefresh {
     timer: Option<u64>,
     next_ticket: u64,
     desired: Option<(u64, u64, Arc<str>)>,
+    /// Revision whose full `DiffModel` is installed in `self.diffs`.
     applied: Option<(u64, u64, Arc<str>)>,
+    /// Revision whose editor-gutter `additions` are current. Satisfied by
+    /// either a `GutterOnly` or `Full` completion.
+    gutter_applied: Option<(u64, u64, Arc<str>)>,
     /// The presentation the applied comparison was styled in. Its line
     /// markers hold in any presentation; its rows are rebuilt in a new one.
     presentation: u64,
@@ -4117,7 +4137,9 @@ impl RepositoryRuntime {
     /// styled the old way, so it is cancelled and started again.
     fn discard_rendered_diffs(&mut self) {
         self.diff_presentation = self.diff_presentation.wrapping_add(1);
-        if let Some(active) = &self.working_diff.active {
+        if let Some(active) = &self.working_diff.active
+            && active.mode == WorkingDiffMode::Full
+        {
             active.cancellation.cancel();
         }
         if let Some(path) = self.selected.as_ref().map(|file| file.path.clone())
@@ -6986,7 +7008,7 @@ impl RepositoryRuntime {
         !self.index_mutation_in_flight
             && !self.mutation_refresh_pending
             && self.current_diff_model().is_some()
-            && (!self.editable_working_diff() || self.working_annotations_current())
+            && (!self.editable_working_diff() || self.working_model_current())
     }
 
     fn can_revert_hunks(&self) -> bool {
@@ -7376,16 +7398,43 @@ impl RepositoryRuntime {
         }
     }
 
-    /// Whether the live-buffer comparison wanted is the one applied, styled
-    /// in the current presentation.
-    fn working_diff_settled(&self) -> bool {
-        same_diff_revision(&self.working_diff.desired, &self.working_diff.applied)
-            && self.working_diff.presentation == self.diff_presentation
+    fn wanted_working_diff_mode(&self) -> WorkingDiffMode {
+        match self.source_surface {
+            SourceSurface::Diff => WorkingDiffMode::Full,
+            SourceSurface::Editor => WorkingDiffMode::GutterOnly,
+        }
     }
 
-    fn working_annotations_current(&self) -> bool {
+    /// Whether the live-buffer comparison wanted is satisfied for the active surface.
+    fn working_diff_settled(&self) -> bool {
+        match self.wanted_working_diff_mode() {
+            WorkingDiffMode::GutterOnly => {
+                same_diff_revision(
+                    &self.working_diff.desired,
+                    &self.working_diff.gutter_applied,
+                ) || same_diff_revision(&self.working_diff.desired, &self.working_diff.applied)
+            }
+            WorkingDiffMode::Full => {
+                same_diff_revision(&self.working_diff.desired, &self.working_diff.applied)
+                    && self.working_diff.presentation == self.diff_presentation
+            }
+        }
+    }
+
+    /// Whether the full working-buffer `DiffModel` in `self.diffs` matches the
+    /// current buffer revision.
+    fn working_model_current(&self) -> bool {
         self.editable_working_diff()
             && same_diff_revision(&self.working_diff.applied, &self.wanted_working_diff())
+            && self.working_diff.error.is_none()
+    }
+
+    /// Whether the editor's gutter addition markers match the current buffer revision.
+    fn working_annotations_current(&self) -> bool {
+        let wanted = self.wanted_working_diff();
+        self.editable_working_diff()
+            && (same_diff_revision(&self.working_diff.gutter_applied, &wanted)
+                || same_diff_revision(&self.working_diff.applied, &wanted))
             && self.working_diff.error.is_none()
     }
 
@@ -7402,15 +7451,23 @@ impl RepositoryRuntime {
     /// typing or selection/basis churn. The timer observes the latest deadline.
     pub fn working_diff_task(&mut self, card: CardId) -> Task<RepositoryAction> {
         let wanted = self.wanted_working_diff();
+        let mode = self.wanted_working_diff_mode();
         if !same_diff_revision(&wanted, &self.working_diff.desired) {
             self.working_diff.desired = wanted;
             self.working_diff.deadline = Some(Instant::now() + Duration::from_millis(180));
             if self.working_diff.error.take().is_some() {
                 self.working_diff.applied = None;
+                self.working_diff.gutter_applied = None;
             }
             if let Some(active) = &self.working_diff.active {
                 active.cancellation.cancel();
             }
+        }
+        if mode == WorkingDiffMode::Full
+            && let Some(active) = &self.working_diff.active
+            && active.mode == WorkingDiffMode::GutterOnly
+        {
+            active.cancellation.cancel();
         }
         if self.working_diff.active.is_some()
             || self.working_diff.timer.is_some()
@@ -7431,6 +7488,15 @@ impl RepositoryRuntime {
             tokio::time::sleep(delay).await;
             RepositoryAction::WorkingDiffDue { card, ticket }
         })
+    }
+
+    /// When entering Diff after editing in Edit (where only gutter marks ran),
+    /// trigger the full diff build without waiting another 180ms debounce window.
+    fn trigger_diff_surface_working_diff(&mut self, card: CardId) -> Task<RepositoryAction> {
+        if self.source_surface == SourceSurface::Diff && !self.working_diff_settled() {
+            self.working_diff.deadline = Some(Instant::now());
+        }
+        self.working_diff_task(card)
     }
 
     fn start_working_diff(&mut self, card: CardId, ticket: u64) -> Task<RepositoryAction> {
@@ -7459,12 +7525,12 @@ impl RepositoryRuntime {
         // Highlighting follows the bytes, which is the source; the identity
         // stays the row, which is what the result is matched against.
         let source = document.source.clone();
-        // Only the debounce boundary serializes the native buffer. No Git is
-        // invoked, no second editable Content is created, and queued edits do
-        // not retain copies of superseded text.
-        let after = document.content.text();
-        if after.len() as u64 > MAX_DIFF_SIDE_BYTES {
+        // Capture an O(1) persistent line-tree snapshot on the UI thread;
+        // materialization and diffing run off-thread inside spawn_blocking.
+        let snapshot = document.content.text_snapshot();
+        if snapshot.len() as u64 > MAX_DIFF_SIDE_BYTES {
             self.working_diff.applied = self.working_diff.desired.clone();
+            self.working_diff.gutter_applied = self.working_diff.desired.clone();
             self.working_diff.presentation = self.diff_presentation;
             self.working_diff.error = Some("The unsaved buffer exceeds the diff size limit. Editing and safe saving remain available.".into());
             // A restyle left Git's comparison to this rebuild.
@@ -7473,18 +7539,30 @@ impl RepositoryRuntime {
         let cancellation = CancellationToken::new();
         let syntax_theme = self.syntax_theme;
         let font = self.editor_font;
+        let mode = self.wanted_working_diff_mode();
         self.working_diff.active = Some(WorkingDiffJob {
             identity: identity.clone(),
             revision,
             ticket,
             before: Arc::clone(&before),
             presentation: self.diff_presentation,
+            mode,
             cancellation: cancellation.clone(),
         });
         cosmic::task::future(async move {
             let baseline = Arc::clone(&before);
-            let result = tokio::task::spawn_blocking(move || {
-                build_document_diff(baseline, &after, &source, syntax_theme, font, &cancellation)
+            let result = tokio::task::spawn_blocking(move || match mode {
+                WorkingDiffMode::GutterOnly => {
+                    let after = snapshot.without_cached_text().to_string_uncached();
+                    diff_added_source_lines(&baseline, &after, &cancellation)
+                        .ok()
+                        .map(WorkingDiffOutcome::Gutter)
+                }
+                WorkingDiffMode::Full => {
+                    let after = snapshot.without_cached_text().text();
+                    build_document_diff(baseline, after, &source, syntax_theme, font, &cancellation)
+                        .map(|model| WorkingDiffOutcome::Full(Box::new(model)))
+                }
             })
             .await
             .map_err(|error| format!("Diff worker failed: {error}"));
@@ -7493,7 +7571,7 @@ impl RepositoryRuntime {
                 revision,
                 ticket,
                 before,
-                result: result.map(|model| model.map(Box::new)),
+                result,
             }
         })
     }
@@ -7504,7 +7582,7 @@ impl RepositoryRuntime {
         revision: u64,
         ticket: u64,
         before: Arc<str>,
-        result: Result<Option<DiffModel>, String>,
+        result: Result<Option<WorkingDiffOutcome>, String>,
     ) -> Task<RepositoryAction> {
         let matches_active = self.working_diff.active.as_ref().is_some_and(|active| {
             active.ticket == ticket
@@ -7515,11 +7593,14 @@ impl RepositoryRuntime {
         if !matches_active {
             return Task::none();
         }
-        // A job styled in a superseded presentation is cancelled when that
-        // presentation is dropped; checking both keeps a result already
-        // queued from installing the old palette or measurements.
+        // A full job styled in a superseded presentation is cancelled when that
+        // presentation is dropped; checking both keeps a result already queued
+        // from installing the old palette or measurements. Gutter-only jobs do
+        // not depend on presentation.
         let cancelled = self.working_diff.active.as_ref().is_some_and(|active| {
-            active.cancellation.is_cancelled() || active.presentation != self.diff_presentation
+            active.cancellation.is_cancelled()
+                || (active.mode == WorkingDiffMode::Full
+                    && active.presentation != self.diff_presentation)
         });
         self.working_diff.active = None;
         let mut installed = false;
@@ -7529,7 +7610,24 @@ impl RepositoryRuntime {
             && same_diff_revision(&completed, &self.wanted_working_diff())
         {
             match result {
-                Ok(Some(mut model)) => {
+                Ok(Some(WorkingDiffOutcome::Gutter(additions))) => {
+                    self.working_diff.additions = additions;
+                    if let DocumentState::Editable(document) = &self.document {
+                        let lines = document.content.source_line_ranges();
+                        self.working_diff.additions = self
+                            .working_diff
+                            .additions
+                            .iter()
+                            .filter_map(|line| lines.get(*line))
+                            .cloned()
+                            .flatten()
+                            .collect();
+                    }
+                    self.working_diff.gutter_applied = completed;
+                    self.working_diff.error = None;
+                }
+                Ok(Some(WorkingDiffOutcome::Full(model))) => {
+                    let mut model = *model;
                     model.before = before;
                     // The buffer exists; whether the index has the file is
                     // the baseline's to say.
@@ -7549,7 +7647,8 @@ impl RepositoryRuntime {
                             .flatten()
                             .collect();
                     }
-                    self.working_diff.applied = completed;
+                    self.working_diff.applied = completed.clone();
+                    self.working_diff.gutter_applied = completed;
                     self.working_diff.presentation = self.diff_presentation;
                     self.working_diff.error = None;
                     self.set_diff_state(
@@ -7565,7 +7664,8 @@ impl RepositoryRuntime {
                 }
                 Ok(None) => {}
                 Err(error) => {
-                    self.working_diff.applied = completed;
+                    self.working_diff.applied = completed.clone();
+                    self.working_diff.gutter_applied = completed;
                     self.working_diff.presentation = self.diff_presentation;
                     self.working_diff.error = Some(error);
                 }
@@ -7664,7 +7764,7 @@ impl RepositoryRuntime {
     fn can_navigate_diff(&self) -> bool {
         self.can_change_diff_layout()
             && self.change_count() != 0
-            && (!self.editable_working_diff() || self.working_annotations_current())
+            && (!self.editable_working_diff() || self.working_model_current())
     }
 
     fn can_retry_diff(&self) -> bool {
@@ -8509,8 +8609,8 @@ impl RepositoryRuntime {
             horizontal,
             scroll_id: scroll_id.clone(),
         };
-        let after = document.content.text();
-        if after.len() as u64 > MAX_DIFF_SIDE_BYTES
+        let snapshot = document.content.text_snapshot();
+        if snapshot.len() as u64 > MAX_DIFF_SIDE_BYTES
             || version.text.len() as u64 > MAX_DIFF_SIDE_BYTES
         {
             self.disk_comparison = Some(comparison(DiffState::ready(RenderedDiff::Error(
@@ -8528,7 +8628,8 @@ impl RepositoryRuntime {
         }));
         cosmic::task::future(async move {
             let result = tokio::task::spawn_blocking(move || {
-                build_document_diff(before, &after, &source, syntax_theme, font, &cancellation)
+                let after = snapshot.without_cached_text().text();
+                build_document_diff(before, after, &source, syntax_theme, font, &cancellation)
             })
             .await
             .map_err(|error| format!("Diff worker failed: {error}"));
@@ -9963,6 +10064,7 @@ impl RepositoryRuntime {
                 self.restore_native_viewport();
                 Task::batch([
                     self.ensure_current_diff(card),
+                    self.trigger_diff_surface_working_diff(card),
                     self.restore_visible_scroll(),
                 ])
             }
@@ -10110,7 +10212,11 @@ impl RepositoryRuntime {
                 let task = self.open_file_entry(card, file);
                 self.source_surface = SourceSurface::Diff;
                 self.diff_basis = basis;
-                Task::batch([task, self.ensure_current_diff(card)])
+                Task::batch([
+                    task,
+                    self.ensure_current_diff(card),
+                    self.trigger_diff_surface_working_diff(card),
+                ])
             }
             RepositoryAction::OpenCommittedFile {
                 card,
@@ -10260,8 +10366,9 @@ impl RepositoryRuntime {
                 self.diff_basis = basis;
                 self.reset_diff_viewports();
                 let load = self.ensure_current_diff(card);
+                let working = self.trigger_diff_surface_working_diff(card);
                 self.restore_native_viewport();
-                Task::batch([load, self.restore_visible_scroll()])
+                Task::batch([load, working, self.restore_visible_scroll()])
             }
             RepositoryAction::RetryDiff { card } => {
                 if !self.can_retry_diff() {
@@ -10269,6 +10376,7 @@ impl RepositoryRuntime {
                 }
                 if self.editable_working_diff() && self.working_diff.error.is_some() {
                     self.working_diff.applied = None;
+                    self.working_diff.gutter_applied = None;
                     self.working_diff.error = None;
                     return self.working_diff_task(card);
                 }
@@ -10404,7 +10512,10 @@ impl RepositoryRuntime {
                     self.capture_native_viewport();
                     self.source_surface = SourceSurface::Diff;
                     self.restore_native_viewport();
-                    self.ensure_current_diff(card)
+                    Task::batch([
+                        self.ensure_current_diff(card),
+                        self.trigger_diff_surface_working_diff(card),
+                    ])
                 };
                 // The block being revealed is usually not measured yet. An
                 // anchor at the top of the leading block holds the viewport
@@ -10454,13 +10565,7 @@ impl RepositoryRuntime {
                 ticket,
                 before,
                 result,
-            } => self.finish_working_diff(
-                identity,
-                revision,
-                ticket,
-                before,
-                result.map(|model| model.map(|model| *model)),
-            ),
+            } => self.finish_working_diff(identity, revision, ticket, before, result),
             RepositoryAction::OpenFind { card } => self.open_find(card),
             RepositoryAction::OpenReplace { card } => self.open_replace(card),
             RepositoryAction::CloseFind { card } => self.close_find(card),
@@ -11321,7 +11426,7 @@ impl RepositoryRuntime {
     fn settle_pending_diff_source(&mut self) {
         let current = self.diff_basis != DiffBasis::IndexToWorktree
             || !matches!(self.document, DocumentState::Editable(_))
-            || self.working_annotations_current();
+            || self.working_model_current();
         if self.place_pending_diff_source() && current {
             self.pending_diff_source = None;
         }
@@ -13933,6 +14038,7 @@ fn disk_comparison_view<'a>(
         let horizontal = comparison.horizontal.clamp(0.0, overflow);
         let rows = layout.rows(mode);
         let visible = visible_diff_rows(rows, comparison.viewport);
+        let palette = DiffPalette::new(&cosmic::theme::active());
         let mut children = Vec::with_capacity(visible.end - visible.start + 3);
         if visible.top_space > 0.0 {
             children.push(iced::widget::Space::new().height(visible.top_space).into());
@@ -13940,8 +14046,9 @@ fn disk_comparison_view<'a>(
         for row in visible.start..visible.end {
             children.push(match mode {
                 DiffMode::Inline => inline_diff_row_with_review(
+                    model,
                     &model.inline_rows[row],
-                    &model.syntax,
+                    &palette,
                     gutter,
                     code_width,
                     horizontal,
@@ -13949,8 +14056,9 @@ fn disk_comparison_view<'a>(
                     typography,
                 ),
                 DiffMode::Split => split_diff_row_with_review(
+                    model,
                     &model.split_rows[row],
-                    &model.syntax,
+                    &palette,
                     gutter,
                     code_width,
                     horizontal,
@@ -14754,6 +14862,7 @@ fn diff_model_view<'a>(
             let rows = layout.rows(runtime.diff_mode);
             let folded = layout.folded(runtime.diff_mode);
             let visible = visible_diff_rows(rows, runtime.diff_viewport);
+            let palette = DiffPalette::new(&cosmic::theme::active());
             let context = review.and_then(|review| {
                 let path = runtime.selected.as_ref()?.path.to_str()?;
                 Some(DiffReviewContext {
@@ -14824,8 +14933,9 @@ fn diff_model_view<'a>(
                 let (old, new) = diff_row_lines(model, runtime.diff_mode, row);
                 let code = match runtime.diff_mode {
                     DiffMode::Inline => inline_diff_row_with_review(
+                        model,
                         &model.inline_rows[row],
-                        &model.syntax,
+                        &palette,
                         gutter,
                         code_width,
                         horizontal,
@@ -14833,8 +14943,9 @@ fn diff_model_view<'a>(
                         typography,
                     ),
                     DiffMode::Split => split_diff_row_with_review(
+                        model,
                         &model.split_rows[row],
-                        &model.syntax,
+                        &palette,
                         gutter,
                         code_width,
                         horizontal,
@@ -15356,15 +15467,17 @@ impl DiffScrollGeometry {
 
 #[cfg(test)]
 fn inline_diff_row<'a>(
+    model: &'a DiffModel,
     row: &'a InlineDiffRow,
-    syntax: &DiffSyntax,
     gutter: f32,
     code_width: f32,
     horizontal: f32,
 ) -> Element<'a, RepositoryAction> {
+    let palette = DiffPalette::new(&cosmic::theme::active());
     inline_diff_row_with_review(
+        model,
         row,
-        syntax,
+        &palette,
         gutter,
         code_width,
         horizontal,
@@ -15373,9 +15486,11 @@ fn inline_diff_row<'a>(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn inline_diff_row_with_review<'a>(
+    model: &'a DiffModel,
     row: &'a InlineDiffRow,
-    syntax: &DiffSyntax,
+    palette: &DiffPalette,
     gutter: f32,
     code_width: f32,
     horizontal: f32,
@@ -15412,14 +15527,15 @@ fn inline_diff_row_with_review<'a>(
                 .width(DIFF_MARKER_WIDTH)
                 .into(),
             diff_text(
-                &row.text,
+                model.inline_text(row),
                 &row.changed,
-                syntax.line(
+                model.syntax.line(
                     row.new_line.is_none(),
                     row.new_line.or(row.old_line),
-                    cosmic::theme::is_dark(),
+                    palette.dark,
                 ),
                 row.kind,
+                palette,
                 code_width,
                 horizontal,
                 (row.old_line, row.new_line),
@@ -15427,7 +15543,7 @@ fn inline_diff_row_with_review<'a>(
             ),
         ])
         .align_y(Alignment::Center),
-        row.kind,
+        palette.row_background(row.kind),
         Length::FillPortion(1),
         typography,
     )
@@ -15435,15 +15551,17 @@ fn inline_diff_row_with_review<'a>(
 
 #[cfg(test)]
 fn split_diff_row<'a>(
+    model: &'a DiffModel,
     row: &'a SplitDiffRow,
-    syntax: &DiffSyntax,
     gutter: f32,
     code_width: f32,
     horizontal: f32,
 ) -> Element<'a, RepositoryAction> {
+    let palette = DiffPalette::new(&cosmic::theme::active());
     split_diff_row_with_review(
+        model,
         row,
-        syntax,
+        &palette,
         gutter,
         code_width,
         horizontal,
@@ -15452,9 +15570,11 @@ fn split_diff_row<'a>(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn split_diff_row_with_review<'a>(
+    model: &'a DiffModel,
     row: &'a SplitDiffRow,
-    syntax: &DiffSyntax,
+    palette: &DiffPalette,
     gutter: f32,
     code_width: f32,
     horizontal: f32,
@@ -15475,10 +15595,11 @@ fn split_diff_row_with_review<'a>(
     widget::row::with_children(vec![
         diff_half(
             (row.old_line, None),
-            row.old_text.as_deref().unwrap_or(""),
+            model.split_old_text(row).unwrap_or(""),
             &row.old_changed,
-            syntax.line(true, row.old_line, cosmic::theme::is_dark()),
+            model.syntax.line(true, row.old_line, palette.dark),
             old_kind,
+            palette,
             gutter,
             code_width,
             horizontal,
@@ -15499,10 +15620,11 @@ fn split_diff_row_with_review<'a>(
             .into(),
         diff_half(
             (None, row.new_line),
-            row.new_text.as_deref().unwrap_or(""),
+            model.split_new_text(row).unwrap_or(""),
             &row.new_changed,
-            syntax.line(false, row.new_line, cosmic::theme::is_dark()),
+            model.syntax.line(false, row.new_line, palette.dark),
             new_kind,
+            palette,
             gutter,
             code_width,
             horizontal,
@@ -15514,12 +15636,14 @@ fn split_diff_row_with_review<'a>(
     .into()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn diff_half<'a>(
     lines: (Option<u32>, Option<u32>),
     text: &'a str,
     changed: &'a [Range<usize>],
     syntax: &[SyntaxSpan],
     kind: DiffRowKind,
+    palette: &DiffPalette,
     gutter: f32,
     code_width: f32,
     horizontal: f32,
@@ -15530,11 +15654,11 @@ fn diff_half<'a>(
         widget::row::with_children(vec![
             diff_review_gutter(lines.0.or(lines.1), gutter, action, typography),
             diff_text(
-                text, changed, syntax, kind, code_width, horizontal, lines, typography,
+                text, changed, syntax, kind, palette, code_width, horizontal, lines, typography,
             ),
         ])
         .align_y(Alignment::Center),
-        kind,
+        palette.row_background(kind),
         Length::FillPortion(1),
         typography,
     )
@@ -15580,23 +15704,24 @@ fn diff_gutter(
     .into()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn diff_text<'a>(
     text: &'a str,
     changed: &[Range<usize>],
     syntax: &[SyntaxSpan],
     kind: DiffRowKind,
+    palette: &DiffPalette,
     code_width: f32,
     horizontal: f32,
     lines: (Option<u32>, Option<u32>),
     typography: DiffTypography,
 ) -> Element<'a, RepositoryAction> {
-    let palette = DiffPalette::new(&cosmic::theme::active());
     let spans = styled_line_spans::<()>(
         text,
         changed,
         syntax,
         kind,
-        &palette,
+        palette,
         Some(typography.font.family),
     );
     Element::new(DiffHorizontalContent {
@@ -15613,11 +15738,7 @@ fn diff_text<'a>(
         width: Length::Fill,
         content_width: code_width + 2.0 * DIFF_ROW_PADDING,
         offset: horizontal,
-        accessible_text: Some(DiffAccessibleText {
-            text,
-            lines,
-            id: iced::advanced::widget::Id::unique(),
-        }),
+        accessible_text: Some(DiffAccessibleText { text, lines }),
         viewport: None,
     })
 }
@@ -15627,14 +15748,14 @@ fn diff_text<'a>(
 /// of width-fluid rows there takes its width from nothing and collapses.
 fn diff_container<'a>(
     content: impl Into<Element<'a, RepositoryAction>>,
-    kind: DiffRowKind,
+    background: iced::Color,
     width: Length,
     typography: DiffTypography,
 ) -> Element<'a, RepositoryAction> {
     widget::container(content)
-        .class(cosmic::theme::Container::custom(move |theme| {
+        .class(cosmic::theme::Container::custom(move |_| {
             iced::widget::container::Style {
-                background: Some(iced::Background::Color(diff_row_background(theme, kind))),
+                background: Some(iced::Background::Color(background)),
                 ..Default::default()
             }
         }))
@@ -15649,7 +15770,6 @@ fn diff_container<'a>(
 struct DiffAccessibleText<'a> {
     text: &'a str,
     lines: (Option<u32>, Option<u32>),
-    id: iced::advanced::widget::Id,
 }
 
 /// The scrollable reports layout clamps as well as input. Tag its viewport
@@ -16012,7 +16132,19 @@ impl DiffHorizontalContent<'_> {
     }
 }
 
+struct DiffHorizontalState {
+    a11y_id: iced::advanced::widget::Id,
+}
+
 impl Widget<RepositoryAction, cosmic::Theme, cosmic::Renderer> for DiffHorizontalContent<'_> {
+    fn tag(&self) -> iced::advanced::widget::tree::Tag {
+        iced::advanced::widget::tree::Tag::of::<DiffHorizontalState>()
+    }
+    fn state(&self) -> iced::advanced::widget::tree::State {
+        iced::advanced::widget::tree::State::new(DiffHorizontalState {
+            a11y_id: iced::advanced::widget::Id::unique(),
+        })
+    }
     fn children(&self) -> Vec<Tree> {
         vec![Tree::new(&self.content)]
     }
@@ -16191,7 +16323,13 @@ impl Widget<RepositoryAction, cosmic::Theme, cosmic::Renderer> for DiffHorizonta
                 f64::from(bounds.x + bounds.width),
                 f64::from(bounds.y + bounds.height),
             ));
-            A11yTree::leaf(node, text.id.clone())
+            A11yTree::leaf(
+                node,
+                tree.state
+                    .downcast_ref::<DiffHorizontalState>()
+                    .a11y_id
+                    .clone(),
+            )
         } else {
             self.content
                 .as_widget()
