@@ -1522,6 +1522,7 @@ async fn run_instance<P>(
                 match presented {
                     Ok(()) => {
                         present_span.finish();
+                        window.frame_presented();
                         window.visibility.presented();
                         if let Some(clock) = &frame_clock {
                             clock.presented();
@@ -1597,7 +1598,7 @@ async fn run_instance<P>(
                 };
                 // A frame requested until this input is handled shows it,
                 // and presents at the display's next refresh.
-                window.note_input();
+                window.note_event(&event);
                 // Initiates a drag resize window state when found.
                 if let Some(func) = window.drag_resize_window_func.as_mut() {
                     match func(window.raw.as_ref(), &event) {

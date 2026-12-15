@@ -148,6 +148,11 @@ impl DisplayLink {
         }
     }
 
+    /// Notes that the frame drawing presented at `now`.
+    pub fn frame_presented(&self, now: Instant) {
+        self.tick.ivars().gate.borrow_mut().frame_presented(now);
+    }
+
     /// Notes that a frame started at `now`, which satisfies a redraw still
     /// waiting for the display. The link runs until the next refresh, which
     /// tells the gate when this frame can have been shown.

@@ -18,12 +18,13 @@
 //! - Every other platform, including X11, Windows and earlier macOS,
 //!   schedules the redraw on a grid of the display's refresh intervals.
 //!
-//! On macOS the display link paces every other redraw too: timed widget
-//! redraws, application updates such as streamed content, and input. A window
-//! whose surface does not wait for the display would otherwise present
-//! several frames in one refresh, unevenly spaced, of which the display shows
-//! only the last. [`RefreshGate`] admits at most one frame per refresh, and
-//! one more for input, so that input still presents at the next refresh.
+//! On macOS 14 and later the display link paces every other redraw too:
+//! timed widget redraws, application updates such as streamed content, and
+//! input. A window whose surface does not wait for the display would
+//! otherwise present several frames in one refresh, unevenly spaced, of which
+//! the display shows only the last. [`RefreshGate`] admits at most one frame
+//! per refresh, and one more for input, so that the first input in each
+//! refresh still presents at the next one.
 
 #[cfg(target_os = "macos")]
 mod display_link;
@@ -119,6 +120,16 @@ impl FramePacing {
         }
     }
 
+    /// Notes that the frame that started last presented at `now`.
+    pub(crate) fn frame_presented(&mut self, now: Instant) {
+        #[cfg(target_os = "macos")]
+        if let Self::DisplayLink(link) = self {
+            link.frame_presented(now);
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = now;
+    }
+
     /// Notes that the window may now be on another display, or its display
     /// may refresh at another rate.
     pub(crate) fn display_may_have_changed(&mut self) {
@@ -187,11 +198,13 @@ impl Deadline {
 
 /// Admits at most one frame per display refresh, and one more for input.
 ///
-/// A frame may start at once if none has started since the display last
-/// refreshed. A frame for input may also start if no other frame for input
-/// has, so that input shows at the next refresh even after an animation or
-/// content frame was drawn early in the same refresh. Any other frame waits
-/// for the next refresh.
+/// A frame may start at once if the display has refreshed since the last
+/// frame presented, so that its present has been shown. A frame for input may
+/// also start if the display has refreshed since the last frame for input
+/// presented, so that the first input in each refresh shows at the next one
+/// even after an animation or content frame presented earlier in the same
+/// refresh. Any other frame waits for the next refresh. While a frame draws,
+/// its start stands in for its present.
 ///
 /// The refreshes are those the display link reported, extrapolated by their
 /// interval. Until it reports one, or if it stops, frames are admitted one
@@ -200,12 +213,14 @@ impl Deadline {
 pub struct RefreshGate {
     /// When the display last refreshed, as reported, and its interval.
     refresh: Option<(Instant, Duration)>,
-    /// When the last frame started.
-    started: Option<Instant>,
-    /// When the last frame for input started.
-    input_started: Option<Instant>,
+    /// When the last frame presented, or started if it has not presented.
+    last_frame: Option<Instant>,
+    /// When the last frame for input presented, or started if it has not.
+    last_input_frame: Option<Instant>,
     /// Whether the frame asked of the platform is for input.
     requested_for_input: bool,
+    /// Whether the frame drawing now is for input.
+    drawing_input: bool,
 }
 
 impl RefreshGate {
@@ -219,9 +234,20 @@ impl RefreshGate {
 
     /// Notes that a frame started at `now`.
     pub fn frame_started(&mut self, now: Instant) {
-        self.started = Some(now);
-        if std::mem::take(&mut self.requested_for_input) {
-            self.input_started = Some(now);
+        self.last_frame = Some(now);
+        self.drawing_input = std::mem::take(&mut self.requested_for_input);
+        if self.drawing_input {
+            self.last_input_frame = Some(now);
+        }
+    }
+
+    /// Notes that the frame drawing presented at `now`. A frame that
+    /// started before a refresh and presented after it shows at the next
+    /// refresh, so no other frame may start until that one.
+    pub fn frame_presented(&mut self, now: Instant) {
+        self.last_frame = Some(now);
+        if std::mem::take(&mut self.drawing_input) {
+            self.last_input_frame = Some(now);
         }
     }
 
@@ -232,17 +258,17 @@ impl RefreshGate {
             .refresh
             .map_or(DEFAULT_REFRESH_INTERVAL, |(_, interval)| interval);
         let latest = self.latest_refresh(now);
-        // Whether the display has refreshed since a frame started then.
-        let refreshed_since = |started: Option<Instant>| {
-            started.is_none_or(|started| {
-                latest.is_some_and(|refresh| started < refresh)
-                    || now >= started + interval
+        // Whether the display has refreshed since a frame presented then.
+        let refreshed_since = |frame: Option<Instant>| {
+            frame.is_none_or(|frame| {
+                latest.is_some_and(|refresh| frame < refresh)
+                    || now >= frame + interval
             })
         };
-        if refreshed_since(self.started) {
+        if refreshed_since(self.last_frame) {
             self.requested_for_input |= for_input;
             true
-        } else if for_input && refreshed_since(self.input_started) {
+        } else if for_input && refreshed_since(self.last_input_frame) {
             self.requested_for_input = true;
             true
         } else {

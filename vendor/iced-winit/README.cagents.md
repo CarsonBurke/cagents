@@ -275,16 +275,20 @@ a slow frame starts a new grid. The interval is looked up again when the
 window moves, changes scale, gains focus or becomes visible. Presentation is unchanged. Remove
 this backport when the pinned dependency paces animation frames itself.
 
-On macOS the display link paces every other redraw as well, since timed
-widget redraws, application updates such as streamed content, input and
-resizes otherwise presented between refreshes: a paced spinner still drew
-about 68 unevenly spaced frames a second on a 60 Hz display. Every redraw a
-window asks for goes through `Window::request_frame`, and the window's
-`RefreshGate` starts it at once only if no frame has started since the
-display last refreshed, or, for a frame asked for while the window's input is
-being handled, if no other input frame has. Any other redraw waits for the
-link's next callback. Each frame runs the link until the next refresh, whose
-timestamp tells the gate when the display refreshes. Input therefore still
-presents at the next refresh, while at most one other frame does.
+On macOS 14 and later the display link paces every other redraw as well,
+since timed widget redraws, application updates such as streamed content,
+input and resizes otherwise presented between refreshes: a paced spinner still
+drew about 68 unevenly spaced frames a second on a 60 Hz display. Every redraw
+a window asks for goes through `Window::request_frame`, and the window's
+`RefreshGate` starts it at once only if the display has refreshed since the
+last frame presented, or, for a frame asked for while the window's input is
+being handled, since the last input frame presented. Any other redraw waits
+for the link's next callback. Each frame runs the link until the next
+refresh, whose timestamp tells the gate when the display refreshes. Input is
+a key, IME, click, scroll, gesture, drag, drop or resize; hovering, moving the
+window and focus changes keep the display's pace. The first input in each
+refresh therefore still presents at the next refresh, beside at most one other
+frame; later input in the same refresh waits one refresh. macOS 13 keeps the
+deadline grid for animations and leaves other redraws unpaced.
 `window::State::update` returns whether a theme change must redraw the
 window instead of asking winit directly.

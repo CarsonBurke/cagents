@@ -177,21 +177,67 @@ fn the_gate_admits_one_more_frame_per_refresh_for_input() {
     assert!(gate.admit(refresh + HZ_60 + ms(2), true));
 }
 
-// Until the display link reports a refresh, or if it stops, the gate still
-// admits frames one refresh interval apart rather than holding them.
+// The extra frame is for the first input in each refresh. Further input in
+// the same refresh waits for the next one, and a frame asked for both for
+// content and for input counts as the input frame.
 #[test]
-fn without_refreshes_the_gate_admits_frames_an_interval_apart() {
+fn the_gate_admits_only_the_first_input_frame_in_a_refresh() {
+    let mut gate = RefreshGate::default();
+    let refresh = Instant::now();
+    let ms = Duration::from_millis;
+    gate.refreshed(refresh, HZ_60);
+
+    // Streamed content and a key press share one frame.
+    assert!(gate.admit(refresh + ms(2), false));
+    assert!(gate.admit(refresh + ms(2), true));
+    gate.frame_started(refresh + ms(3));
+    gate.frame_presented(refresh + ms(5));
+
+    // That was this refresh's input frame.
+    assert!(!gate.admit(refresh + ms(9), true));
+    assert!(!gate.admit(refresh + ms(9), false));
+    assert!(gate.admit(refresh + HZ_60 + ms(1), true));
+}
+
+// A frame that starts before a refresh and presents after it shows at the
+// refresh after that, so the next frame waits for it rather than presenting
+// in the same refresh.
+#[test]
+fn the_gate_counts_a_frame_from_when_it_presented() {
+    let mut gate = RefreshGate::default();
+    let refresh = Instant::now();
+    let ms = Duration::from_millis;
+    gate.refreshed(refresh, HZ_60);
+
+    assert!(gate.admit(refresh + ms(12), true));
+    gate.frame_started(refresh + ms(12));
+    // While it draws, its start stands in for its present.
+    assert!(!gate.admit(refresh + ms(14), false));
+    gate.frame_presented(refresh + HZ_60 + ms(2));
+
+    assert!(!gate.admit(refresh + HZ_60 + ms(3), false));
+    assert!(!gate.admit(refresh + HZ_60 + ms(3), true));
+    assert!(gate.admit(refresh + HZ_60 * 2 + ms(1), false));
+}
+
+// Until the display link reports a refresh, the gate admits frames one
+// refresh interval apart rather than holding them. Once it has reported one,
+// refreshes follow at the reported interval, as on a 120 Hz display.
+#[test]
+fn the_gate_admits_frames_an_interval_apart_until_it_knows_the_refreshes() {
     let mut gate = RefreshGate::default();
     let start = Instant::now();
     let ms = Duration::from_millis;
 
     gate.frame_started(start);
-    assert!(!gate.admit(start + ms(10), false));
-    assert!(gate.admit(start + HZ_60, false));
+    gate.frame_presented(start + ms(2));
+    assert!(!gate.admit(start + ms(18), false));
+    assert!(gate.admit(start + ms(2) + HZ_60, false));
 
-    // A refresh reported long ago still bounds frames by its interval.
     let hz_120 = Duration::from_micros(8_333);
-    gate.refreshed(start - ms(500), hz_120);
-    gate.frame_started(start + ms(100));
-    assert!(gate.admit(start + ms(100) + hz_120, false));
+    gate.refreshed(start + ms(100), hz_120);
+    gate.frame_started(start + ms(101));
+    gate.frame_presented(start + ms(103));
+    assert!(!gate.admit(start + ms(105), false));
+    assert!(gate.admit(start + ms(100) + hz_120 + ms(1), false));
 }

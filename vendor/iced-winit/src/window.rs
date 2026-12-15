@@ -107,6 +107,7 @@ where
                 viewport_version: 0,
                 redraw_requested: false,
                 input_pending: false,
+                pointer_buttons: 0,
                 resize_enabled: false,
                 visibility: crate::visibility::Visibility::default(),
                 on_resize_border: false,
@@ -255,6 +256,8 @@ where
     /// Whether the window received input that has not been handled yet, so
     /// that a frame requested meanwhile shows input.
     input_pending: bool,
+    /// How many pointer buttons are held, so that a drag counts as input.
+    pointer_buttons: u8,
     pub resize_enabled: bool,
     /// Whether the platform reports that the window can be seen, and whether
     /// it has presented, which together decide whether it draws a frame.
@@ -326,10 +329,49 @@ where
         )
     }
 
-    /// Notes that the window received input, so that the frame that shows
-    /// it is drawn for input until the input has been handled.
-    pub fn note_input(&mut self) {
-        self.input_pending = true;
+    /// Notes a window event. Input the user waits to see answered, such as
+    /// a key, a click, a scroll, a drag or a resize, makes a frame asked for
+    /// until it has been handled a frame for input. Hovering, moving the
+    /// window and focus changes are not: their frames keep the display's pace.
+    pub fn note_event(&mut self, event: &winit::event::WindowEvent) {
+        use winit::event::{ElementState, WindowEvent};
+
+        let input = match event {
+            WindowEvent::PointerButton { state, .. } => {
+                self.pointer_buttons = match state {
+                    ElementState::Pressed => {
+                        self.pointer_buttons.saturating_add(1)
+                    }
+                    ElementState::Released => {
+                        self.pointer_buttons.saturating_sub(1)
+                    }
+                };
+                true
+            }
+            WindowEvent::Focused(false) => {
+                self.pointer_buttons = 0;
+                false
+            }
+            WindowEvent::PointerMoved { .. }
+            | WindowEvent::DragMoved { .. } => self.pointer_buttons > 0,
+            WindowEvent::KeyboardInput { .. }
+            | WindowEvent::Ime(_)
+            | WindowEvent::MouseWheel { .. }
+            | WindowEvent::PinchGesture { .. }
+            | WindowEvent::PanGesture { .. }
+            | WindowEvent::RotationGesture { .. }
+            | WindowEvent::DoubleTapGesture { .. }
+            | WindowEvent::DragDropped { .. }
+            | WindowEvent::SurfaceResized(_)
+            | WindowEvent::ScaleFactorChanged { .. } => true,
+            _ => false,
+        };
+        self.input_pending |= input;
+    }
+
+    /// Notes that the frame that started last presented.
+    pub fn frame_presented(&mut self) {
+        self.frame_pacing.frame_presented(Instant::now());
     }
 
     /// Notes that the window's input has been handled, and any frame it
