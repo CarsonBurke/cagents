@@ -3,7 +3,9 @@
 //! whose approvals are limited relies on a person to give that answer.
 use super::*;
 use crate::chat::failure::delivery;
+use crate::host::state::DeliberateClose;
 use crate::terminal_ipc::{ProtocolError, ProtocolErrorCode};
+use crate::upgrade::handoff::CloseReason;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::host) enum Reconciliation {
@@ -430,10 +432,14 @@ pub(in crate::host) fn reconcile_agent_run_under_control(
             // Output that follows the turn's result, such as its final usage,
             // can advance an idle actor's generation after the snapshot. That
             // closes nothing; retry from a new snapshot, as below.
-            if let Some(generation) = idle_generation
-                && !handle.try_close_if_idle_for_resume(generation, detached)?
-            {
-                return Ok(Reconciliation::Busy);
+            if let Some(generation) = idle_generation {
+                let stopping =
+                    DeliberateClose::record(host, source.id, CloseReason::AutomationRelease)?;
+                let stopped = handle.try_close_if_idle_for_resume(generation, detached);
+                drop(stopping);
+                if !stopped? {
+                    return Ok(Reconciliation::Busy);
+                }
             }
             super::super::chat::settle_fresh_automation(
                 host,
@@ -455,6 +461,11 @@ pub(in crate::host) fn reconcile_agent_run_under_control(
         if release == AutomationRelease::Reuse {
             return Ok(Reconciliation::Idle);
         }
+        // Only a running conversation is recorded: one already stopped was
+        // not stopped here.
+        let closing = idle_generation
+            .map(|_| DeliberateClose::record(host, source.id, CloseReason::AutomationRelease))
+            .transpose()?;
         if let Some(generation) = idle_generation {
             // An automation nobody took part in leaves nothing running.
             handle.decide_detached_work(super::detached_work_on_close(host, source.id));
@@ -462,12 +473,13 @@ pub(in crate::host) fn reconcile_agent_run_under_control(
                 return Ok(Reconciliation::Busy);
             }
         }
-        super::super::chat::process(
+        let closed = super::super::chat::process(
             host,
             EXECUTION_CLIENT,
             ClientRequest::ChatClose { chat_id: source.id },
-        )
-        .map_err(|error| error.message)?;
+        );
+        drop(closing);
+        closed.map_err(|error| error.message)?;
     } else if release == AutomationRelease::Reuse {
         // A conclusive pre-provider failure has nothing to reuse. Retire only
         // its exact empty dispatch, so normal scheduler release can clear the

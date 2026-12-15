@@ -6220,11 +6220,18 @@ fn a_full_daemon_stops_a_finished_hidden_chat_to_make_room() {
     assert_eq!(refused.code, ProtocolErrorCode::ChatCapacity, "{refused:?}");
     assert!(!first_handle.is_completed());
 
+    // An update handed this chat over; stopping it for room records that,
+    // so the update accounts for the chat it no longer lists.
+    let current = host.lock().unwrap().chats[&first].current_session();
+    let handed = crate::host::agent_execution::tests::HandedOver::record(&host, &current);
+    assert!(!handed.closed_on_purpose());
+
     // Hidden, the finished chat makes room.
     set_visible(first, false);
     let second = start(1).unwrap();
     assert!(first_handle.is_completed() && first_handle.attachment_snapshot().exited);
     assert!(!first_handle.owns_work());
+    assert!(handed.closed_on_purpose());
     {
         let state = host.lock().unwrap();
         assert!(state.chats.contains_key(&first), "the stopped chat stays");

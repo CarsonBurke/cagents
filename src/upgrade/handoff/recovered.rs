@@ -30,16 +30,25 @@ pub struct RecoveredChat {
 /// here accounts for a chat an update's census expects.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum Retirement {
+pub enum CloseReason {
     /// The Permission reviewer's own agents, closed when its built-in
     /// automation takes over from it.
     LegacyPermissionReviewer,
+    /// An automation's agent, stopped or closed once its run finished, its
+    /// reuse time ran out or its automation changed or moved.
+    AutomationRelease,
+    /// A provider left idle past its prompt cache, stopped to free its
+    /// resources until the conversation is next used.
+    IdleProvider,
+    /// An idle provider nobody was looking at, stopped to make room for a
+    /// chat starting on a full daemon.
+    CapacityLimit,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RetiredChat {
-    reason: Retirement,
+    reason: CloseReason,
     /// The recovered entry as it stood when the chat was closed: the exact
     /// replacement its daemon served and the sources it was issued for.
     entry: RecoveredChat,
@@ -623,7 +632,10 @@ impl RecoveredChats {
             .find(|RetiredChat { reason, entry }| {
                 // A new reason must decide whether it accounts for a chat.
                 let deliberate = match reason {
-                    Retirement::LegacyPermissionReviewer => true,
+                    CloseReason::LegacyPermissionReviewer
+                    | CloseReason::AutomationRelease
+                    | CloseReason::IdleProvider
+                    | CloseReason::CapacityLimit => true,
                 };
                 deliberate
                     && entry.replacement.id == source.id
@@ -716,11 +728,18 @@ impl Store {
         &self,
         id: crate::model::TerminalId,
         serving: &HostSessionProof,
-        reason: Retirement,
+        reason: CloseReason,
     ) -> Result<bool, String> {
         let _update = RECOVERED_WRITE.lock().unwrap_or_else(|p| p.into_inner());
-        let Some(saved) = self
-            .read_recovered()?
+        // A head nobody can read proves no chat, recorded or not.
+        let mut head = match self.read_recovered() {
+            Ok(head) => head,
+            Err(error) => {
+                tracing::warn!(%error, "recovered conversation evidence is unreadable");
+                return Ok(false);
+            }
+        };
+        let Some(saved) = head
             .remove(&id)
             .filter(|saved| saved.entry.replacement.proof.as_ref() == Some(serving))
         else {

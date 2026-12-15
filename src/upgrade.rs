@@ -2281,7 +2281,7 @@ pub mod handoff {
     mod terminal_lineage;
     #[cfg(test)]
     use recovered::RECOVERED_FILE;
-    pub use recovered::{RecoveredChat, RecoveredChats, Retirement};
+    pub use recovered::{CloseReason, RecoveredChat, RecoveredChats};
     pub use terminal_lineage::Reference as TerminalHistory;
     pub(super) use terminal_lineage::TerminalHistories;
 

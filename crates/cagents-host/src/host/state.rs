@@ -5893,33 +5893,77 @@ fn deliberate_close_evidence(
     }
 }
 
-/// Records that this daemon is about to close the conversation `id` on
-/// purpose, so the update that handed it over accounts for it rather than
-/// reporting it lost. Its recovered lineage is kept with the record, since
-/// closing forgets it. Nothing to record when no update handed it over.
-pub(super) fn record_retired_upgrade_chat(
-    host: &SharedHost,
+/// A record that this daemon is closing or stopping the conversation `id` on
+/// purpose, without anyone asking, so the update that handed it over accounts
+/// for it rather than reporting it lost. Its recovered lineage is kept with
+/// the record, since closing forgets it.
+///
+/// Take one just before the close or stop, and end it once that returns,
+/// without the host lock held. The record then stands only if the
+/// conversation is no longer listed. One the attempt left running is
+/// withdrawn, so anything that later loses it is a loss. So is one whose stop
+/// was still unconfirmed when the attempt returned: should it stop after
+/// all, the update reports it missing rather than risk hiding a loss.
+pub(super) struct DeliberateClose<'a> {
+    host: &'a SharedHost,
     id: TerminalId,
-    reason: crate::upgrade::handoff::Retirement,
-) -> Result<(), String> {
-    let Some(store) = deliberate_close_evidence(host)? else {
-        return Ok(());
-    };
-    let serving = host
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .proof()
-        .clone();
-    store.record_retired(id, &serving, reason).map(drop)
+    recorded: bool,
 }
 
-/// Withdraws [`record_retired_upgrade_chat`]'s record when the conversation
-/// could not be closed after all.
-pub(super) fn forget_retired_upgrade_chat(host: &SharedHost, id: TerminalId) {
-    let withdrawn = deliberate_close_evidence(host)
-        .and_then(|store| store.map_or(Ok(()), |store| store.forget_retired(id)));
-    if let Err(error) = withdrawn {
-        tracing::warn!(session = %id, %error, "could not withdraw the record of a conversation left open");
+impl<'a> DeliberateClose<'a> {
+    /// Records the close, when an update handed this daemon the
+    /// conversation. Failing to write that record, the caller leaves it
+    /// running. Evidence that can't be read accounts for nothing either way,
+    /// so it does not hold the close back.
+    pub(super) fn record(
+        host: &'a SharedHost,
+        id: TerminalId,
+        reason: crate::upgrade::handoff::CloseReason,
+    ) -> Result<Self, String> {
+        let store = match deliberate_close_evidence(host) {
+            Ok(store) => store,
+            Err(error) => {
+                tracing::warn!(session = %id, %error, "update evidence is unreadable; closing without recording it");
+                None
+            }
+        };
+        let recorded = match store {
+            Some(store) => {
+                let serving = host
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .proof()
+                    .clone();
+                store.record_retired(id, &serving, reason)?
+            }
+            None => false,
+        };
+        Ok(Self { host, id, recorded })
+    }
+}
+
+impl Drop for DeliberateClose<'_> {
+    fn drop(&mut self) {
+        if !self.recorded {
+            return;
+        }
+        // Listed as inventory will list it once the stop releases the fence
+        // that lists it meanwhile.
+        let running = {
+            let state = self.host.lock().unwrap_or_else(|p| p.into_inner());
+            state
+                .chats
+                .get(&self.id)
+                .is_some_and(|record| super::chat::lists_chat_record(&state, record))
+        };
+        if !running {
+            return;
+        }
+        let withdrawn = deliberate_close_evidence(self.host)
+            .and_then(|store| store.map_or(Ok(()), |store| store.forget_retired(self.id)));
+        if let Err(error) = withdrawn {
+            tracing::warn!(session = %self.id, %error, "could not withdraw the record of a conversation left open");
+        }
     }
 }
 

@@ -9339,23 +9339,27 @@ pub(super) fn close_terminal_actor(
 #[cfg(test)]
 pub(in crate::host) mod tests;
 
+/// Whether inventory lists `record`'s chat, apart from any reservation that
+/// fences it.
+pub(super) fn lists_chat_record(state: &HostState, record: &Record) -> bool {
+    record.handle.owns_work()
+        || record.returning_terminal
+        || state
+            .native_actor_startups
+            .get(&record.session.id)
+            .is_some_and(|pending| {
+                pending
+                    .failed_close
+                    .as_ref()
+                    .is_some_and(|target| target.matches(record))
+            })
+}
+
 pub(super) fn chat_list_inventory(state: &HostState) -> Vec<Session> {
     let mut sessions = state
         .chats
         .values()
-        .filter(|record| {
-            record.handle.owns_work()
-                || record.returning_terminal
-                || state
-                    .native_actor_startups
-                    .get(&record.session.id)
-                    .is_some_and(|pending| {
-                        pending
-                            .failed_close
-                            .as_ref()
-                            .is_some_and(|target| target.matches(record))
-                    })
-        })
+        .filter(|record| lists_chat_record(state, record))
         .map(Record::current_session)
         .collect::<Vec<_>>();
     sessions.extend(

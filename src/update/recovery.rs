@@ -2430,7 +2430,7 @@ mod tests {
     /// exact issued lineage, before it did; any other absence still fails.
     #[test]
     fn update_recovery_chat_census_accepts_only_a_chat_its_serving_daemon_recorded_closing() {
-        use crate::upgrade::handoff::{Chat, RecoveredChat, Retirement, Store};
+        use crate::upgrade::handoff::{Chat, CloseReason, RecoveredChat, Store};
         let ordinary = chat();
         let mut reviewer = chat();
         reviewer.launch.provider = crate::agent::Provider::Codex;
@@ -2474,7 +2474,7 @@ mod tests {
 
         let reviewer_retired = |store: &Store, serving: &HostSessionProof| {
             store
-                .record_retired(reviewer.id, serving, Retirement::LegacyPermissionReviewer)
+                .record_retired(reviewer.id, serving, CloseReason::LegacyPermissionReviewer)
                 .unwrap()
         };
 
@@ -2570,7 +2570,7 @@ mod tests {
         assert!(reviewer_retired(&store, &serving));
         assert!(
             !store
-                .record_retired(ordinary.id, &earlier, Retirement::LegacyPermissionReviewer)
+                .record_retired(ordinary.id, &earlier, CloseReason::LegacyPermissionReviewer)
                 .unwrap()
         );
         let lineage = store.recovered_chats().unwrap();

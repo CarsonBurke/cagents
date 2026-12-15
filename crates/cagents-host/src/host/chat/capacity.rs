@@ -288,7 +288,20 @@ fn stop_spare(host: &SharedHost, candidate: Spare) -> bool {
         }
     }
     let detached = super::super::agent_execution::detached_work_on_close(host, candidate.id);
-    match candidate.handle.try_stop_if_idle(generation, detached) {
+    let stopping = match super::super::state::DeliberateClose::record(
+        host,
+        candidate.id,
+        crate::upgrade::handoff::CloseReason::CapacityLimit,
+    ) {
+        Ok(stopping) => stopping,
+        Err(error) => {
+            tracing::warn!(chat = %candidate.id, %error, "an idle chat stays until its stop can be recorded");
+            return false;
+        }
+    };
+    let stopped = candidate.handle.try_stop_if_idle(generation, detached);
+    drop(stopping);
+    match stopped {
         Ok(true) => {
             tracing::info!(chat = %candidate.id, "stopped an idle chat's provider to make room");
             true
