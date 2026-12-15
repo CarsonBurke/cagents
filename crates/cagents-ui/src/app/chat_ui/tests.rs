@@ -7443,6 +7443,53 @@ fn the_footer_names_the_conversations_account_through_a_pending_switch() {
     }
 }
 
+/// A wide footer names the account but not the branch: the sidebar's
+/// worktree row and Source control already say which branch a conversation
+/// works on, and the footer is for what the next message runs with.
+#[test]
+fn a_wide_footer_leaves_the_branch_to_the_sidebar() {
+    use crate::model::{ProjectId, WorktreeId};
+    use crate::repository::RepositoryId;
+    use crate::sidebar::{SidebarProject, SidebarWorktree};
+
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let (card, _target) = limited_automatic_chat(&mut app, "Keep this message");
+    let branch = "feature/footer-branch";
+    app.sidebar_model.projects.push(SidebarProject::new(
+        ProjectId::new(),
+        RepositoryId::new(),
+        "project".into(),
+        FIXTURE_DIRECTORY.into(),
+        vec![SidebarWorktree::from_durable(
+            WorktreeId::new(),
+            chat_runtime(&app, card)
+                .session
+                .launch
+                .recipe
+                .working_directory
+                .clone(),
+            Some(branch.into()),
+        )],
+        Vec::new(),
+    ));
+    let _ = app.workspace.resize_viewport(1200.0);
+    let launch = &chat_runtime(&app, card).session.launch;
+    let account = app
+        .chat_accounts(launch.provider, &launch.recipe)
+        .expect("an account to name")
+        .current
+        .to_owned();
+    let text = visible_text(&app, card);
+    assert!(
+        text.contains(&account),
+        "the footer is wide enough to name the account: {text:?}"
+    );
+    assert!(
+        !text.iter().any(|text| text.contains(branch)),
+        "the footer leaves the branch to the sidebar: {text:?}"
+    );
+}
+
 #[test]
 fn a_late_account_switch_failure_resumes_the_source_without_submitting_the_draft() {
     let mut app = crate::app::tests::context_inspector_test_app(false);
