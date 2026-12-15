@@ -15,6 +15,7 @@ BINARIES='cagents cagents-ui cagentsd cagents-dictate'
 STAGE=
 PACKAGE_STAGE=
 REUSE_DICTATE=
+ONLY_PRODUCTS=
 
 fail() {
     printf '%s: %s\n' "$PROGRAM" "$*" >&2
@@ -24,13 +25,14 @@ fail() {
 USAGE='usage: package-linux.sh [--variant full|browserless] [--archive-only]'
 while [ "$#" -gt 0 ]; do
     case $1 in
-        --variant|--stage|--package-stage|--reuse-dictate)
+        --variant|--stage|--package-stage|--reuse-dictate|--only)
             [ "$#" -ge 2 ] && [ -n "$2" ] || fail "$USAGE"
             case $1 in
                 --variant) VARIANT=$2 ;;
                 --stage) STAGE=$2 ;;
                 --package-stage) PACKAGE_STAGE=$2 ;;
                 --reuse-dictate) REUSE_DICTATE=$2 ;;
+                --only) ONLY_PRODUCTS=$2 ;;
             esac
             shift 2
             ;;
@@ -52,6 +54,35 @@ fi
 if [ -n "$REUSE_DICTATE" ]; then
     [ -n "$STAGE" ] && [ "$VARIANT" = browserless ] && [ -x "$REUSE_DICTATE" ] ||
         fail 'reusing the dictation helper requires a browserless build stage and an executable'
+fi
+if [ -n "$ONLY_PRODUCTS" ]; then
+    [ -n "$STAGE" ] || fail '--only requires --stage'
+    case $ONLY_PRODUCTS in
+        *[!0-9A-Za-z,-]*) fail "unsafe --only product list: $ONLY_PRODUCTS" ;;
+    esac
+fi
+want_product() {
+    if [ -z "$ONLY_PRODUCTS" ]; then
+        return 0
+    fi
+    case ",$ONLY_PRODUCTS," in
+        *",$1,"*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+if [ -n "$ONLY_PRODUCTS" ]; then
+    old_ifs=$IFS
+    IFS=,
+    set -f
+    for item in $ONLY_PRODUCTS; do
+        case $item in
+            cagents|cagentsd|cagents-ui|cagents-dictate) ;;
+            ceditor) [ "$VARIANT" = full ] || fail '--only ceditor requires --variant full' ;;
+            *) set +f; IFS=$old_ifs; fail "unknown --only product: $item" ;;
+        esac
+    done
+    set +f
+    IFS=$old_ifs
 fi
 case $PROFILE in
     ''|*[!0-9A-Za-z_-]*) fail "unsafe Cargo profile: $PROFILE" ;;
@@ -189,11 +220,13 @@ elif [ "${CAGENTS_SKIP_BUILD:-0}" != 1 ]; then
     # Link the dictation helper against sherpa-onnx's verified libraries,
     # never ones its build script downloads unchecked, unless the caller
     # names the libraries to use.
-    if [ -z "$REUSE_DICTATE" ] && [ -z "${SHERPA_ONNX_LIB_DIR:-}" ]; then
-        SHERPA_ONNX_LIB_DIR=$("$SCRIPT_DIR/sherpa-onnx-libs" "$TARGET_DIR/sherpa-onnx") \
+    if want_product cagents-dictate && [ -z "$REUSE_DICTATE" ] && [ -z "${SHERPA_ONNX_LIB_DIR:-}" ]; then
+        SHERPA_ONNX_LIB_DIR=$("$SCRIPT_DIR/sherpa-onnx-libs" "${CAGENTS_SHERPA_ONNX_CACHE_DIR:-$TARGET_DIR/sherpa-onnx}") \
             || fail 'could not provide the verified sherpa-onnx libraries'
     fi
-    export SHERPA_ONNX_LIB_DIR
+    if [ -n "${SHERPA_ONNX_LIB_DIR:-}" ]; then
+        export SHERPA_ONNX_LIB_DIR
+    fi
 
     build_target() {
         product=$1
@@ -218,25 +251,44 @@ elif [ "${CAGENTS_SKIP_BUILD:-0}" != 1 ]; then
         printf '%s\n' "$artifact"
     }
 
+    CLI_BINARY=
+    HOST_BINARY=
+    UI_BINARY=
+    DICTATE_BINARY=
+    EDITOR_BINARY=
     # Keep package feature sets disjoint. A single invocation would unify
     # package features and compile/link both host and UI implementation graphs.
     # Override config build.target with the validated native release target and
     # use Cargo's exact executable paths, including configured output layouts.
     if [ "$VARIANT" = browserless ]; then
-        CLI_BINARY=$(build_target cagents --no-default-features -p cagents-cli --bin cagents)
-        HOST_BINARY=$(build_target cagentsd --no-default-features -p cagents-host --bin cagentsd)
-        UI_BINARY=$(build_target cagents-ui -p cagents-ui --bin cagents-ui)
+        if want_product cagents; then
+            CLI_BINARY=$(build_target cagents --no-default-features -p cagents-cli --bin cagents)
+        fi
+        if want_product cagentsd; then
+            HOST_BINARY=$(build_target cagentsd --no-default-features -p cagents-host --bin cagentsd)
+        fi
+        if want_product cagents-ui; then
+            UI_BINARY=$(build_target cagents-ui -p cagents-ui --bin cagents-ui)
+        fi
     else
-        CLI_BINARY=$(build_target cagents -p cagents-cli --bin cagents)
-        HOST_BINARY=$(build_target cagentsd -p cagents-host --bin cagentsd)
-        UI_BINARY=$(build_target cagents-ui -p cagents-ui --features integrated-browser --bin cagents-ui)
+        if want_product cagents; then
+            CLI_BINARY=$(build_target cagents -p cagents-cli --bin cagents)
+        fi
+        if want_product cagentsd; then
+            HOST_BINARY=$(build_target cagentsd -p cagents-host --bin cagentsd)
+        fi
+        if want_product cagents-ui; then
+            UI_BINARY=$(build_target cagents-ui -p cagents-ui --features integrated-browser --bin cagents-ui)
+        fi
     fi
     # Both variants ship the same helper: it has no browser.
-    DICTATE_BINARY=$REUSE_DICTATE
-    if [ -z "$DICTATE_BINARY" ]; then
-        DICTATE_BINARY=$(build_target cagents-dictate -p cagents-dictate --features engine --bin cagents-dictate)
+    if want_product cagents-dictate; then
+        DICTATE_BINARY=$REUSE_DICTATE
+        if [ -z "$DICTATE_BINARY" ]; then
+            DICTATE_BINARY=$(build_target cagents-dictate -p cagents-dictate --features engine --bin cagents-dictate)
+        fi
     fi
-    if [ "$VARIANT" = full ]; then
+    if [ "$VARIANT" = full ] && want_product ceditor; then
         EDITOR_BUILD_STARTED=$(date +%s)
         set --
         if [ -n "$STAGE" ]; then
@@ -261,8 +313,10 @@ else
     fi
 fi
 
-# Only the release size report reads this.
-if [ "$ARCHIVE_ONLY" = 0 ] && [ -z "$PACKAGE_STAGE" ]; then
+# Only the release size report reads this. Compute it during full stage builds
+# and during the UI shard (whose CARGO_HOME is already warm) so assembly needs
+# no network or Cargo checkout.
+if [ "$ARCHIVE_ONLY" = 0 ] && [ -z "$PACKAGE_STAGE" ] && { [ -z "$ONLY_PRODUCTS" ] || want_product cagents-ui; }; then
     # Report the package's whole resolved graph: the union of the lanes built above.
     # `cargo tree` only reads Cargo.lock, so unifying the features here resolves
     # nothing that a build would compile. Never copy these feature sets into a
@@ -291,26 +345,29 @@ if [ "$ARCHIVE_ONLY" = 0 ] && [ -z "$PACKAGE_STAGE" ]; then
     RESOLVED_PACKAGE_IDS=$((RESOLVED_PACKAGE_IDS))
 fi
 
-for binary in "$CLI_BINARY" "$UI_BINARY" "$HOST_BINARY" "$DICTATE_BINARY"; do
-    [ -x "$binary" ] || fail "missing release binary: $binary"
-done
-if [ "$VARIANT" = full ]; then
+if want_product cagents; then [ -x "$CLI_BINARY" ] || fail "missing release binary: $CLI_BINARY"; fi
+if want_product cagents-ui; then [ -x "$UI_BINARY" ] || fail "missing release binary: $UI_BINARY"; fi
+if want_product cagentsd; then [ -x "$HOST_BINARY" ] || fail "missing release binary: $HOST_BINARY"; fi
+if want_product cagents-dictate; then [ -x "$DICTATE_BINARY" ] || fail "missing release binary: $DICTATE_BINARY"; fi
+if [ "$VARIANT" = full ] && want_product ceditor; then
     [ -x "$EDITOR_BINARY" ] || fail "missing release binary: $EDITOR_BINARY"
 fi
 if [ -n "$STAGE" ]; then
     mkdir -- "$STAGE"
     # Cargo may overwrite a reported executable the next time its name
     # builds with another feature set. Archive workers get their own copies.
-    cp --reflink=auto -- "$CLI_BINARY" "$STAGE/cagents"
-    cp --reflink=auto -- "$HOST_BINARY" "$STAGE/cagentsd"
-    cp --reflink=auto -- "$UI_BINARY" "$STAGE/cagents-ui"
-    cp --reflink=auto -- "$DICTATE_BINARY" "$STAGE/cagents-dictate"
-    if [ "$VARIANT" = full ]; then
+    if want_product cagents; then cp --reflink=auto -- "$CLI_BINARY" "$STAGE/cagents"; fi
+    if want_product cagentsd; then cp --reflink=auto -- "$HOST_BINARY" "$STAGE/cagentsd"; fi
+    if want_product cagents-ui; then cp --reflink=auto -- "$UI_BINARY" "$STAGE/cagents-ui"; fi
+    if want_product cagents-dictate; then cp --reflink=auto -- "$DICTATE_BINARY" "$STAGE/cagents-dictate"; fi
+    if [ "$VARIANT" = full ] && want_product ceditor; then
         cp --reflink=auto -- "$EDITOR_BINARY" "$STAGE/ceditor"
         printf '%s\n' "$EDITOR_BUILD_SECONDS" > "$STAGE/editor-build-seconds"
     fi
     printf '%s\n' "$BUILD_SECONDS" > "$STAGE/build-seconds"
-    printf '%s\n' "$RESOLVED_PACKAGE_IDS" > "$STAGE/resolved-package-ids"
+    if [ -z "$ONLY_PRODUCTS" ] || want_product cagents-ui; then
+        printf '%s\n' "$RESOLVED_PACKAGE_IDS" > "$STAGE/resolved-package-ids"
+    fi
     exit 0
 fi
 if [ "${CAGENTS_SKIP_BUILD:-0}" = 1 ] || [ -n "$PACKAGE_STAGE" ]; then

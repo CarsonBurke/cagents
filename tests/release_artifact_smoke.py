@@ -894,6 +894,96 @@ signal.pause()
         self.assertEqual(forwarded["SCCACHE_IDLE_TIMEOUT"], "0")
         self.assertEqual(forwarded["SCCACHE_SERVER_UDS"], "/tmp/sccache.sock")
 
+    def test_release_builder_validates_and_binds_sharded_modes_and_external_caches(self):
+        cache = self.build_cache()
+        (cache / "ubuntu-base.tar.gz").touch()
+        (cache / "rootfs/opt").mkdir(parents=True)
+        (cache / "rootfs/opt/.cagents-release-provisioned-v7").write_text("provisioned\n")
+        smoke_cache = self.directory / "smoke-cache"
+        smoke_cache.mkdir(mode=0o700)
+        (smoke_cache / ".cagents-release-smoke-cache").write_text(SMOKE_CACHE_ID)
+        (smoke_cache / "ubuntu-base.tar.gz").touch()
+        (smoke_cache / "rootfs/opt").mkdir(parents=True)
+        (smoke_cache / "rootfs/opt/.cagents-release-smoke-provisioned-v5").write_text(SMOKE_CACHE_ID)
+        checksum = self.bin / "sha256sum"
+        checksum.write_text("#!/bin/sh\ncat >/dev/null\n")
+        checksum.chmod(0o755)
+        boundary = self.bin / "bwrap"
+        boundary.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json,os,pathlib,sys\n"
+            "with pathlib.Path(os.environ['SMOKE_CONTRACT_CALLS']).open('a') as out:\n"
+            "    out.write(json.dumps(sys.argv[1:])+'\\n')\n"
+            "sys.exit(17)\n"
+        )
+        boundary.chmod(0o755)
+        self.environment["CAGENTS_RELEASE_SMOKE_CACHE"] = str(smoke_cache)
+
+        shards_dir = self.directory / "shards"
+        shards_dir.mkdir()
+        shards_link = self.directory / "shards-link"
+        shards_link.symlink_to(shards_dir)
+        ghostty_dir = self.directory / "ghostty-cache"
+        ghostty_dir.mkdir(mode=0o700)
+        ghostty_open = self.directory / "ghostty-open"
+        ghostty_open.mkdir(mode=0o755)
+        ghostty_open.chmod(0o755)
+        sherpa_dir = self.directory / "sherpa-cache"
+        sherpa_dir.mkdir(mode=0o700)
+        sherpa_link = self.directory / "sherpa-link"
+        sherpa_link.symlink_to(sherpa_dir)
+
+        invalid = [
+            (["--ref", "HEAD", "--output", str(self.directory / "o1"), "--build-shard", "bogus"], {},
+             "unknown --build-shard"),
+            (["--ref", "HEAD", "--output", str(self.directory / "o2"), "--build-shard", "core",
+              "--assemble-shards", str(shards_dir)], {}, "mutually exclusive"),
+            (["--ref", "HEAD", "--output", str(self.directory / "o3"), "--assemble-shards", f"{shards_link}/"], {},
+             "invalid --assemble-shards"),
+            (["--ref", "HEAD", "--output", str(self.directory / "o4"), "--build-shard", "core"],
+             {"CAGENTS_RELEASE_GHOSTTY_CACHE_DIR": str(ghostty_open)}, "mode 0700"),
+            (["--ref", "HEAD", "--output", str(self.directory / "o5"), "--build-shard", "core"],
+             {"CAGENTS_RELEASE_SHERPA_CACHE_DIR": f"{sherpa_link}/"}, "must not be a symlink"),
+        ]
+        for args, extra, expected in invalid:
+            with self.subTest(args=args, extra=extra):
+                result = self.invoke(BUILD, args, **extra)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(expected, result.stderr)
+                self.assertEqual(self.recorded(), [])
+
+        # --build-shard skips smoke runtime and binds external ghostty/sherpa caches.
+        result = self.invoke(
+            BUILD, ["--ref", "HEAD", "--output", str(self.directory / "shard-out"), "--build-shard", "core"],
+            CAGENTS_RELEASE_GHOSTTY_CACHE_DIR=str(ghostty_dir),
+            CAGENTS_RELEASE_SHERPA_CACHE_DIR=str(sherpa_dir),
+        )
+        self.assertEqual(result.returncode, 17, result.stderr)
+        (bwrap_args,) = self.recorded()
+        self.assertEqual(bwrap_args[-2:], ["--build-shard", "core"])
+        binds = [(bwrap_args[i], bwrap_args[i + 1], bwrap_args[i + 2])
+                 for i, arg in enumerate(bwrap_args) if arg in ("--bind", "--ro-bind")]
+        self.assertIn(("--bind", str(ghostty_dir.resolve()), "/ghostty-vt"), binds)
+        self.assertIn(("--bind", str(sherpa_dir.resolve()), "/sherpa-onnx"), binds)
+        forwarded = {bwrap_args[i + 1]: bwrap_args[i + 2]
+                     for i, arg in enumerate(bwrap_args) if arg == "--setenv"}
+        self.assertEqual(forwarded["GHOSTTY_VT_CACHE_DIR"], "/ghostty-vt")
+        self.assertEqual(forwarded["CAGENTS_SHERPA_ONNX_CACHE_DIR"], "/sherpa-onnx")
+
+        # --assemble-shards mounts shards read-only at /shards and passes --assemble-shards /shards.
+        self.calls.unlink()
+        assemble = self.invoke(
+            BUILD, ["--ref", "HEAD", "--notes", str(self.notes),
+                    "--output", str(self.directory / "assemble-out"),
+                    "--assemble-shards", str(shards_dir)],
+        )
+        self.assertEqual(assemble.returncode, 17, assemble.stderr)
+        (assemble_args,) = self.recorded()
+        self.assertEqual(assemble_args[-2:], ["--assemble-shards", "/shards"])
+        assemble_binds = [(assemble_args[i], assemble_args[i + 1], assemble_args[i + 2])
+                          for i, arg in enumerate(assemble_args) if arg in ("--bind", "--ro-bind")]
+        self.assertIn(("--ro-bind", str(shards_dir.resolve()), "/shards"), assemble_binds)
+
     def test_preparation_respects_existing_cache_lock_before_fetching(self):
         cache = self.directory / "locked-cache"
         cache.mkdir(mode=0o700)

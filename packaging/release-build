@@ -7,12 +7,23 @@ fail() {
     exit 1
 }
 
+BUILD_SHARD=
+ASSEMBLE_SHARDS=
 case ${1:-} in
     --help)
         printf '%s\n' 'Internal Ubuntu entrypoint. Use scripts/build-release-linux --help on the host.'
         exit 0
         ;;
     ''|--provision) [[ $# -le 1 ]] || fail 'unexpected arguments' ;;
+    --build-shard)
+        [[ $# -eq 2 && -n $2 ]] || fail '--build-shard requires a shard name'
+        case $2 in full-ui|core|browserless-ui) ;; *) fail "unknown build shard: $2" ;; esac
+        BUILD_SHARD=$2
+        ;;
+    --assemble-shards)
+        [[ $# -eq 2 && $2 == /shards ]] || fail '--assemble-shards requires /shards'
+        ASSEMBLE_SHARDS=$2
+        ;;
     *) fail 'unexpected argument; use scripts/build-release-linux' ;;
 esac
 . /etc/os-release
@@ -177,7 +188,16 @@ umask 022
 # Every lane's tests gate a release before this runs: main's sentinel runs
 # them per commit in the ordinary test profile, and scripts/release requires
 # the tagged commit's passing verdict. This builds and checks what ships.
-if [[ -x ./scripts/package-release-linux ]]; then
+if [[ -n $BUILD_SHARD ]]; then
+    [[ -x ./scripts/package-release-linux ]] || fail 'source ref does not support sharded Linux release builds'
+    ./scripts/package-release-linux --build-shard "$BUILD_SHARD" --output /dist
+    printf 'Built Linux release shard %s for %s at source %s\n' "$BUILD_SHARD" "$VERSION" "$SOURCE_COMMIT"
+    exit 0
+fi
+if [[ -n $ASSEMBLE_SHARDS ]]; then
+    [[ -x ./scripts/package-release-linux ]] || fail 'source ref does not support sharded Linux release assembly'
+    ./scripts/package-release-linux --assemble-shards "$ASSEMBLE_SHARDS"
+elif [[ -x ./scripts/package-release-linux ]]; then
     ./scripts/package-release-linux
 else
     # An older source ref can be exported with this entrypoint. It has only
