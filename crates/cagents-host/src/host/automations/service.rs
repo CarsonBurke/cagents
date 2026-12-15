@@ -501,39 +501,88 @@ fn retire_reuse_under_control(
     }
 }
 
-/// Closes the idle agents automations keep for their next run once they
-/// have waited longer than their automation's reuse time, so that run starts
-/// a new conversation; `only` narrows it to one automation. Returns when the
-/// next will have waited that long, and whether one couldn't be closed yet
-/// and needs another try. The caller holds shared control admission.
-pub(super) fn retire_expired_reuse(
+/// Keeps the saved reuse time on an edit from a peer whose positional
+/// layout has no place for one, which would otherwise clear it without the
+/// person having changed it.
+pub(in crate::host) fn keep_saved_reuse_time(
     host: &SharedHost,
+    operation: &mut crate::automations::Request,
+) {
+    use crate::automations::{Request, SessionMode};
+    let Request::Edit { id, definition, .. } = operation else {
+        return;
+    };
+    if definition.session_mode != SessionMode::Reuse || definition.reuse_minutes.is_some() {
+        return;
+    }
+    if let Ok(saved) = agent_execution::registry(host).and_then(|registry| {
+        registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .automation(*id)
+    }) && saved.definition.session_mode == SessionMode::Reuse
+    {
+        definition.reuse_minutes = saved.definition.reuse_minutes;
+    }
+}
+
+/// What [`retire_expired_reuse`] did.
+#[derive(Debug, Default)]
+pub(in crate::host) struct ReuseRetirement {
+    /// When the next idle agent outlives its reuse time.
+    pub(in crate::host) next: Option<u64>,
+    /// An agent's provider was still settling; try again shortly.
+    pub(in crate::host) settling: bool,
+    /// The agents whose provider couldn't be stopped, and why. They stay
+    /// their automation's, to try again.
+    pub(in crate::host) failed: Vec<(crate::model::AgentId, String)>,
+}
+
+/// Stops the idle agents automations keep for their next run once they
+/// have waited longer than their automation's reuse time, as a fresh run's
+/// agent is stopped, so that next run starts a new conversation; `only`
+/// narrows it to one automation. The caller holds shared control admission.
+pub(in crate::host) fn retire_expired_reuse(
+    host: &SharedHost,
+    registry: &agent_execution::SharedRegistry,
     only: Option<Uuid>,
     now_ms: u64,
-) -> Result<(Option<u64>, bool), String> {
-    let (expired, next) = agent_execution::registry(host)?
+) -> Result<ReuseRetirement, String> {
+    use agent_execution::Reconciliation;
+    let (expired, next) = registry
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .expired_reuse_agents(only, now_ms)?;
-    let mut retry = false;
-    for run in expired {
-        // The close is fenced on this exact run, so one that a new run
-        // reached first is left to that run, and reused.
-        let outcome = agent_execution::reconcile_agent_run_under_control(
+    let mut done = ReuseRetirement {
+        next,
+        ..Default::default()
+    };
+    for (automation, run) in expired {
+        // Fenced on this exact run: one a new run reached first is left to
+        // that run, and reused.
+        match agent_execution::reconcile_agent_run_under_control(
             host,
             &run,
-            agent_execution::AutomationRelease::Close,
-        );
-        if !matches!(outcome, Ok(agent_execution::Reconciliation::Closed)) {
-            retry = true;
-            tracing::debug!(
-                agent = %run.agent,
-                ?outcome,
-                "an automation's idle agent outlived its reuse time but isn't closed yet"
-            );
+            agent_execution::AutomationRelease::Fresh,
+        ) {
+            Ok(Reconciliation::Closed | Reconciliation::Idle) => {
+                if let Err(error) = registry
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .release_expired_reuse(automation, run.agent)
+                {
+                    done.failed.push((run.agent, error));
+                }
+            }
+            Ok(Reconciliation::Busy | Reconciliation::AwaitingConsoleOutput) => {
+                done.settling = true;
+            }
+            // The person took it over: it is theirs now, not reused.
+            Ok(Reconciliation::UserOwned) => {}
+            Err(error) => done.failed.push((run.agent, error)),
         }
     }
-    Ok((next, retry))
+    Ok(done)
 }
 
 pub(super) fn enabled(

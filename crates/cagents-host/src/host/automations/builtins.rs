@@ -201,7 +201,7 @@ fn read_legacy_from(db: &Connection, now_ms: u64) -> Result<Kept, String> {
     // Its reuse time was 1 minute to 24 hours, in milliseconds.
     let reuse_minutes = config["ttl_ms"]
         .as_u64()
-        .map(|ttl| (ttl / 60_000).clamp(1, 24 * 60) as u32);
+        .map(|ttl| ((ttl + 30_000) / 60_000).clamp(1, 24 * 60) as u32);
     let agents: Vec<AgentId> = config["reviewer"]["agent"]
         .as_str()
         .into_iter()

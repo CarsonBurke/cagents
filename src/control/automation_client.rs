@@ -201,9 +201,6 @@ impl ControlClient {
     }
 }
 
-/// Whether a daemon without `automation.json.v1` understands `operation`:
-/// it knows only scheduled definitions and the requests that predate
-/// answering permission prompts.
 /// What `operation` uses that a daemon without
 /// [`crate::terminal_ipc::named::AutomationJson`] can't carry, as the
 /// refusal names it; `None` when it carries all of it.

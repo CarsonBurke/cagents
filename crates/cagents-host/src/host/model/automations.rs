@@ -1306,19 +1306,20 @@ impl Registry {
     }
 
     /// The idle agents automations keep for their next run that have now
-    /// waited longer than their automation's reuse time, each as the run it
-    /// last finished, and when the next of the others will have. `only`
-    /// narrows it to one automation.
+    /// waited longer than their automation's reuse time, each with its
+    /// automation and the run it last finished, and when the next of the
+    /// others will have. `only` narrows it to one automation.
     ///
     /// An agent is left out while its automation has a run going or one
     /// waiting to be resolved, while the person has taken it over, and while
     /// its last run is unfinished or ended uncertainly: those aren't idle.
+    /// One whose records can't be read is left out too, so it doesn't hold
+    /// up the others.
     pub(crate) fn expired_reuse_agents(
         &self,
         only: Option<Uuid>,
         now_ms: u64,
-    ) -> Result<(Vec<crate::agent_execution::Run>, Option<u64>), String> {
-        use crate::agent_execution::State;
+    ) -> Result<(Vec<(Uuid, crate::agent_execution::Run)>, Option<u64>), String> {
         let mut query = self
             .db
             .prepare_cached(
@@ -1332,41 +1333,97 @@ impl Registry {
             )
             .map_err(|error| error.to_string())?;
         let records = query
-            .query_map([only.map(|id| id.to_string())], |row| {
-                row.get::<_, String>(0)
-            })
+            .query_map([only.map(|id| id.to_string())], |row| row.get::<_, String>(0))
             .map_err(|error| error.to_string())?
             .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(|error| error.to_string())?;
         let (mut expired, mut next) = (Vec::new(), None::<u64>);
         for record in records {
-            let automation: Automation = decode(&record)?;
-            let (Some(agent), Some(minutes)) =
-                (automation.reuse_agent, automation.definition.reuse_minutes)
-            else {
+            let Ok(Some((automation, run, expires))) = self.reuse_expiry(&record) else {
                 continue;
             };
-            if self.agent(agent)?.closed
-                || self.automation_chat_detached(agent)?
-                || self.agent_is_interactive(agent)?
-            {
-                continue;
-            }
-            let run = self.latest_agent_run(agent)?;
-            let Some(finished) = run
-                .finished_ms
-                .filter(|_| run.state.is_terminal() && run.state != State::Interrupted)
-            else {
-                continue;
-            };
-            let expires = finished.saturating_add(u64::from(minutes) * 60_000);
             if expires <= now_ms {
-                expired.push(run);
+                expired.push((automation, run));
             } else {
                 next = Some(next.map_or(expires, |next| next.min(expires)));
             }
         }
         Ok((expired, next))
+    }
+
+    /// The automation saved as `record`, the run its idle agent last
+    /// finished and when that agent outlives its reuse time; `None` when it
+    /// has no idle agent of its own.
+    fn reuse_expiry(
+        &self,
+        record: &str,
+    ) -> Result<Option<(Uuid, crate::agent_execution::Run, u64)>, String> {
+        use crate::agent_execution::State;
+        let automation: Automation = decode(record)?;
+        let (Some(agent), Some(minutes)) =
+            (automation.reuse_agent, automation.definition.reuse_minutes)
+        else {
+            return Ok(None);
+        };
+        if self.agent(agent)?.closed
+            || self.automation_chat_detached(agent)?
+            || self.agent_is_interactive(agent)?
+        {
+            return Ok(None);
+        }
+        let run = self.latest_agent_run(agent)?;
+        let Some(finished) = run
+            .finished_ms
+            .filter(|_| run.state.is_terminal() && run.state != State::Interrupted)
+        else {
+            return Ok(None);
+        };
+        let expires = finished.saturating_add(u64::from(minutes) * 60_000);
+        Ok(Some((automation.id, run, expires)))
+    }
+
+    /// Lets `automation` start its next run in a new agent rather than
+    /// `agent`, which [`Self::expired_reuse_agents`] found idle too long and
+    /// whose provider has since stopped, as a fresh run's does. Its
+    /// conversation stays in the automation's run history, and in the
+    /// workspace only while its pane is shown there. Nothing changes if the
+    /// automation took another agent or started a run meanwhile.
+    pub(crate) fn release_expired_reuse(
+        &mut self,
+        automation: Uuid,
+        agent: crate::model::AgentId,
+    ) -> Result<(), String> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        let mut record = read_automation(&tx, automation)?;
+        if record.reuse_agent != Some(agent) || record.active_firing.is_some() {
+            return Ok(());
+        }
+        record.reuse_agent = None;
+        let agent: crate::agent_execution::Agent = decode(
+            &tx.query_row(
+                "SELECT record FROM agents WHERE id=?1",
+                [agent.to_string()],
+                |row| row.get::<_, String>(0),
+            )
+            .map_err(|error| error.to_string())?,
+        )?;
+        if !agent.closed
+            && agent.spec.surface == crate::agent_execution::Surface::Chat
+            && matches!(
+                &agent.session,
+                Some(crate::agent_execution::HostedSession::Chat(_))
+            )
+            && !super::views::shows_agent(&tx, &agent)?
+        {
+            super::execution::set_workspace_agent_visible(&tx, agent.id, false)?;
+            tx.execute("UPDATE metadata SET sequence=sequence+1 WHERE key=0", [])
+                .map_err(|error| error.to_string())?;
+        }
+        write_automation(&tx, &record)?;
+        tx.commit().map_err(|error| error.to_string())
     }
 
     /// One record summarizes missed deadlines regardless of downtime length.
@@ -5724,7 +5781,7 @@ mod tests {
             registry
                 .expired_reuse_agents(Some(automation.id), expires)
                 .unwrap(),
-            (vec![run], None)
+            (vec![(automation.id, run)], None)
         );
         assert_eq!(
             registry

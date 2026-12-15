@@ -1961,6 +1961,106 @@ fn reconcile_settled(host: &SharedHost, run: &Run, retire: bool) -> Reconciliati
     }
 }
 
+/// A reused agent idle past its automation's reuse time is stopped as a
+/// fresh run's is, and the automation's next run starts a new agent.
+#[test]
+fn a_reused_agent_idle_past_its_reuse_time_stops_and_the_next_run_starts_anew() {
+    if isolated("a_reused_agent_idle_past_its_reuse_time_stops_and_the_next_run_starts_anew")
+        .is_some()
+    {
+        return;
+    }
+    use crate::host::automations::service;
+    let (host, request, _) = fixture();
+    let Destination::New(spec) = request.destination.clone() else {
+        unreachable!()
+    };
+    let automation = service::create(
+        &host,
+        crate::automations::Definition {
+            name: "Reuse time fixture".into(),
+            prompt: request.prompt.clone(),
+            agent: spec,
+            when: crate::automations::When::Schedule(crate::automations::Schedule {
+                pattern: crate::automations::SchedulePattern::Daily { hour: 3, minute: 0 },
+                timezone: "UTC".into(),
+            }),
+            builtin: None,
+            visibility: Some(crate::automations::Visibility::Headless),
+            session_mode: crate::automations::SessionMode::Reuse,
+            reuse_minutes: Some(1),
+            precheck: None,
+        },
+    )
+    .unwrap();
+    let run_once = || {
+        let accepted = registry(&host)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .claim_automation(
+                automation.id,
+                automation.execution_revision,
+                None,
+                crate::automations::Trigger::Manual {
+                    request: uuid::Uuid::new_v4(),
+                },
+                None,
+                true,
+                None,
+                now(),
+            )
+            .unwrap()
+            .accepted
+            .unwrap();
+        dispatch_accepted(&host, accepted.clone()).unwrap();
+        let done = settled(&host, accepted.run.id);
+        release_fixture(&host, &done);
+        done
+    };
+    let first = run_once();
+    let reused = || {
+        registry(&host)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .automation(automation.id)
+            .unwrap()
+            .reuse_agent
+    };
+    assert_eq!(reused(), Some(first.agent));
+    let expires = first.finished_ms.unwrap() + 60_000;
+
+    let early = service::retire_expired_reuse(&host, &registry(&host).unwrap(), None, expires - 1).unwrap();
+    assert_eq!(early.next, Some(expires));
+    assert!(early.failed.is_empty() && !early.settling);
+    assert_eq!(reused(), Some(first.agent), "not idle long enough yet");
+
+    let late = service::retire_expired_reuse(
+        &host,
+        &registry(&host).unwrap(),
+        Some(automation.id),
+        expires,
+    ).unwrap();
+    assert!(late.failed.is_empty(), "{:?}", late.failed);
+    assert_eq!(late.next, None);
+    assert_eq!(reused(), None);
+    {
+        let registry = registry(&host).unwrap();
+        let registry = registry.lock().unwrap();
+        assert!(
+            registry.agent_process_ended(first.agent).unwrap(),
+            "its provider stopped"
+        );
+        // Its conversation stays for run history, as a fresh run's does.
+        assert!(!registry.agent(first.agent).unwrap().closed);
+    }
+
+    let second = run_once();
+    assert_ne!(second.agent, first.agent, "the next run starts a new agent");
+    assert_eq!(reused(), Some(second.agent));
+}
+
 fn release_fixture(host: &SharedHost, run: &Run) {
     assert_eq!(reconcile_settled(host, run, false), Reconciliation::Idle);
     let registry = registry(host).unwrap();
