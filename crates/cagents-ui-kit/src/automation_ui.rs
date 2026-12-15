@@ -26,6 +26,9 @@ use std::{
 use uuid::Uuid;
 
 const PAGE: usize = 50;
+/// How many of an automation's newest lifecycle receipts are read to find
+/// why it was paused: enough to reach past the edits made since.
+const PAUSE_CAUSE_EVENTS: usize = 20;
 /// Narrower than this, the header's primary command is drawn as an icon so
 /// the header keeps one row.
 const COMPACT_HEADER_WIDTH: f32 = 440.0;
@@ -299,6 +302,12 @@ enum Pending {
         id: Uuid,
         append: bool,
     },
+    /// The open automation's newest lifecycle receipts, read by themselves
+    /// to say why the system paused it; see [`State::read_pause_cause`].
+    PauseCause {
+        id: Uuid,
+        updated_ms: u64,
+    },
     RefreshList,
     RefreshLoadedList(LoadedListRefresh),
     RefreshAutomation,
@@ -330,6 +339,7 @@ impl Pending {
             self,
             Self::RefreshList
                 | Self::RefreshLoadedList(_)
+                | Self::PauseCause { .. }
                 | Self::RefreshAutomation
                 | Self::RefreshHistory { .. }
                 | Self::RefreshRun { background: true }
@@ -1041,6 +1051,12 @@ pub struct State {
     confirmation: Option<Confirmation>,
     history: Vec<Firing>,
     lifecycle: Option<crate::automations::LifecyclePage>,
+    /// Why the system paused an automation, as of its last change, read
+    /// from its newest lifecycle receipts by themselves; `None` inside when
+    /// they named no system cause or couldn't be read, so each pause is read
+    /// for once however the read turns out. The Lifecycle list stays as the
+    /// user left it.
+    pause_cause: Option<PauseCause>,
     history_status: HistoryStatus,
     history_next: Option<HistoryCursor>,
     history_newer: bool,
@@ -1214,7 +1230,7 @@ impl State {
         self.history_refresh = None;
         self.selected = None;
         self.run = None;
-        self.lifecycle = None;
+        self.forget_lifecycle();
         self.all_history = false;
         self.clear_error();
         self.notice = None;
@@ -1680,6 +1696,112 @@ impl State {
     }
 
     pub fn update(&mut self, action: Action) -> Option<Effect> {
+        // The open automation's runs are the last of its reads, whether it
+        // was opened, refreshed or polled.
+        let completes_detail = matches!(
+            (&action, self.pending),
+            (
+                Action::Received { sequence, result },
+                Some((
+                    expected,
+                    Pending::History { append: false }
+                        | Pending::RefreshHistory { scope: Some(_) }
+                        | Pending::RefreshOlderHistory {
+                            refresh: HistoryRefresh { scope: Some(_), .. },
+                            ..
+                        }
+                ))
+            ) if *sequence == expected && result.is_ok()
+        );
+        let effect = self.apply(action);
+        // A reply the view refused leaves its error to be read, not
+        // replaced by a read of its own.
+        if !completes_detail
+            || effect.is_some()
+            || self.pending.is_some()
+            || matches!(self.history_status, HistoryStatus::Failed(_))
+        {
+            return effect;
+        }
+        self.read_pause_cause()
+    }
+
+    /// Reads, once the open automation's own reads are done, why the system
+    /// paused it when the receipts at hand don't say: the header names the
+    /// cause, which acknowledging its notice on opening would otherwise
+    /// leave only in the Lifecycle list (#7955).
+    fn read_pause_cause(&mut self) -> Option<Effect> {
+        if self.lifecycle_notice.is_some()
+            || self.discard_draft.is_some()
+            || self.draft.is_some()
+            || self.confirmation.is_some()
+        {
+            return None;
+        }
+        let selected = self
+            .selected
+            .as_ref()
+            .filter(|selected| !selected.enabled)?;
+        let (id, updated_ms) = (selected.id, selected.updated_ms);
+        if self.current_lifecycle().is_some()
+            || self
+                .pause_cause
+                .is_some_and(|read| read.id == id && read.updated_ms == updated_ms)
+        {
+            return None;
+        }
+        self.request(
+            Pending::PauseCause { id, updated_ms },
+            Request::Audit {
+                id,
+                before: None,
+                limit: PAUSE_CAUSE_EVENTS,
+            },
+        )
+    }
+
+    /// The loaded lifecycle receipts when they reach the open automation's
+    /// last change, and so already say why it is paused.
+    fn current_lifecycle(&self) -> Option<&[crate::automations::LifecycleEvent]> {
+        let selected = self.selected.as_ref()?;
+        let events = &self.lifecycle.as_ref()?.events;
+        events
+            .first()
+            .is_some_and(|newest| {
+                newest.automation == selected.id && newest.occurred_ms >= selected.updated_ms
+            })
+            .then_some(events.as_slice())
+    }
+
+    /// Why the system paused the open automation: from the Lifecycle list
+    /// when it is current, otherwise from the receipts read for the purpose.
+    /// Nothing when it is enabled, the user paused it, or the receipts don't
+    /// reach back to the pause.
+    fn pause_cause(&self) -> Option<crate::automations::LifecycleCause> {
+        let selected = self
+            .selected
+            .as_ref()
+            .filter(|selected| !selected.enabled)?;
+        match self.current_lifecycle() {
+            Some(events) => system_pause(events),
+            None => {
+                self.pause_cause
+                    .filter(|read| {
+                        read.id == selected.id && read.updated_ms == selected.updated_ms
+                    })?
+                    .cause
+            }
+        }
+    }
+
+    /// Drops the open automation's lifecycle receipts, and with them what
+    /// was read of its pause, so both are read again when it is shown.
+    fn forget_lifecycle(&mut self) {
+        self.lifecycle = None;
+        self.pause_cause = None;
+    }
+
+    fn apply(&mut self, action: Action) -> Option<Effect> {
         // The application answers it before this view sees it.
         if matches!(action, Action::ShowCommands) {
             return None;
@@ -1707,7 +1829,7 @@ impl State {
             let (_, next) = self.discard_draft.take().expect("checked draft intent");
             if matches!(action, Action::DiscardDraft(_)) {
                 self.draft = None;
-                return self.update(next);
+                return self.apply(next);
             }
             return None;
         }
@@ -1764,6 +1886,30 @@ impl State {
                         }
                         Err(error) => decisions.error = Some(error),
                     }
+                }
+                return None;
+            }
+            if let Pending::PauseCause { id, updated_ms } = pending {
+                // A cause that couldn't be read leaves the header as it was;
+                // the Lifecycle list can still be read on request.
+                let cause = match result {
+                    Ok(Response::Audit(page))
+                        if page.events.iter().all(|event| event.automation == id) =>
+                    {
+                        system_pause(&page.events)
+                    }
+                    _ => None,
+                };
+                if self
+                    .selected
+                    .as_ref()
+                    .is_some_and(|selected| selected.id == id)
+                {
+                    self.pause_cause = Some(PauseCause {
+                        id,
+                        updated_ms,
+                        cause,
+                    });
                 }
                 return None;
             }
@@ -1834,7 +1980,7 @@ impl State {
                 Ok(Response::Automation(automation)) => {
                     let id = automation.id;
                     if self.selected.as_ref().map(|selected| selected.id) != Some(id) {
-                        self.lifecycle = None;
+                        self.forget_lifecycle();
                     }
                     if let Some(row) = self.rows.iter_mut().find(|row| row.id == id) {
                         *row = automation.summary(row.last_state);
@@ -1985,7 +2131,7 @@ impl State {
                     }
                 }
                 Ok(Response::Removed) => {
-                    self.lifecycle = None;
+                    self.forget_lifecycle();
                     if let Some(selected) = self.selected.take() {
                         self.rows.retain(|row| row.id != selected.id);
                         self.last_firings.remove(&selected.id);
@@ -2030,7 +2176,7 @@ impl State {
             // read. Supersede reads using the request sequence; never discard
             // a user's draft, consent, or an in-flight mutation.
             self.selected = None;
-            self.lifecycle = None;
+            self.forget_lifecycle();
             self.all_history = false;
             self.run = None;
             self.history.clear();
@@ -2154,7 +2300,7 @@ impl State {
                 }
                 self.run = None;
                 self.selected = None;
-                self.lifecycle = None;
+                self.forget_lifecycle();
                 self.decisions = None;
                 self.all_history = false;
                 return self.request(
@@ -2275,7 +2421,7 @@ impl State {
                 self.draft = None;
                 self.all_history = false;
                 self.selected = None;
-                self.lifecycle = None;
+                self.forget_lifecycle();
                 if self
                     .decisions
                     .as_ref()
@@ -2539,7 +2685,7 @@ impl State {
                     self.history_next = None;
                     self.history_status = HistoryStatus::Unrequested;
                     self.selected = None;
-                    self.lifecycle = None;
+                    self.forget_lifecycle();
                     self.run = None;
                 }
                 if self.all_history || self.selected.is_some() {
@@ -3195,10 +3341,17 @@ impl State {
                     if let Some(selected) = &self.selected {
                         // Status and actions lead; the instructions and launch
                         // settings, which can run long, unfold on request.
+                        // Opening it acknowledges the pause's notice, so the
+                        // header says what the notice did.
                         let state = if selected.enabled {
-                            "Enabled"
+                            "Enabled".to_owned()
                         } else {
-                            "Paused"
+                            self.pause_cause()
+                                .and_then(|cause| cause.pause_reason())
+                                .map_or_else(
+                                    || "Paused".to_owned(),
+                                    |reason| format!("Paused · {reason}"),
+                                )
                         };
                         let answers = selected.definition.when.is_event();
                         content =
@@ -4197,6 +4350,32 @@ fn launch_description<'a>(
     column.into()
 }
 /// What the header's progress says a command in flight is doing.
+/// What was read of why the system paused an automation; see
+/// [`State::pause_cause`].
+#[derive(Clone, Copy, Debug)]
+struct PauseCause {
+    id: Uuid,
+    updated_ms: u64,
+    cause: Option<crate::automations::LifecycleCause>,
+}
+
+/// The system's cause of the last pause in `events`, newest first: the first
+/// receipt that paused without the user, unless the user paused it or it was
+/// enabled again since.
+fn system_pause(
+    events: &[crate::automations::LifecycleEvent],
+) -> Option<crate::automations::LifecycleCause> {
+    use crate::automations::LifecycleCause as Cause;
+    events
+        .iter()
+        .take_while(|event| !event.enabled)
+        .find(|event| {
+            event.cause.pause_reason().is_some()
+                || matches!(event.cause, Cause::Created | Cause::Disabled)
+        })
+        .and_then(|event| event.cause.pause_reason().map(|_| event.cause))
+}
+
 fn progress_label(pending: Pending) -> &'static str {
     match pending {
         Pending::List { .. } => "Loading automations…",
@@ -4212,6 +4391,7 @@ fn progress_label(pending: Pending) -> &'static str {
         // ever be shown.
         Pending::RefreshList | Pending::RefreshLoadedList(_) => "Refreshing automations…",
         Pending::RefreshAutomation => "Refreshing automation…",
+        Pending::PauseCause { .. } => "Loading lifecycle…",
         Pending::RefreshHistory { .. } | Pending::RefreshOlderHistory { .. } => {
             "Refreshing run history…"
         }
@@ -4549,6 +4729,23 @@ impl State {
 #[doc(hidden)]
 pub mod test_support {
     use super::*;
+
+    /// Answers the read of why the open paused automation is paused, which
+    /// follows its own reads, with receipts that don't say.
+    pub fn settle_pause_cause(state: &mut State) {
+        if let Some((sequence, Pending::PauseCause { .. })) = state.pending {
+            state.update(Action::Received {
+                sequence,
+                result: std::sync::Arc::new(Ok(Response::Audit(
+                    crate::automations::LifecyclePage {
+                        events: vec![],
+                        next: None,
+                        earlier_events_unavailable: false,
+                    },
+                ))),
+            });
+        }
+    }
 
     pub fn automation() -> Automation {
         Automation {
@@ -5356,6 +5553,7 @@ mod tests {
                 next: None,
             }))),
         });
+        settle_pause_cause(&mut state);
         assert!(state.pending.is_none());
         assert!(!state.has_draft());
         assert!(
@@ -7475,6 +7673,225 @@ mod tests {
         state.update(Action::New);
         assert!(state.draft.as_ref().unwrap().accounts.is_empty());
     }
+    /// Opening a paused automation acknowledges the notice that said why
+    /// the system paused it, so its header says why instead (#7955): read
+    /// by itself once nothing else is in flight, without holding up the
+    /// controls, and only once per pause however the read turns out.
+    #[test]
+    fn a_paused_automation_says_why_the_system_paused_it() {
+        use crate::automations::{LifecycleCause, LifecycleEvent, LifecyclePage};
+        let mut automation = automation();
+        automation.updated_ms = 300;
+        let id = automation.id;
+        let event = |sequence, cause: LifecycleCause, enabled, occurred_ms| LifecycleEvent {
+            sequence,
+            automation: id,
+            revision: sequence,
+            occurred_ms,
+            cause,
+            actor: cause.actor(),
+            enabled,
+            blocked: false,
+            firing: None,
+        };
+        let header = |state: &State| {
+            Outline::of(state, 900.0, 700.0)
+                .texts
+                .iter()
+                .find(|(text, _)| text.starts_with("Paused ·"))
+                .map(|(text, _)| text.clone())
+        };
+        let received = |state: &mut State, sequence, response: Result<Response, String>| {
+            state.update(Action::Received {
+                sequence,
+                result: std::sync::Arc::new(response),
+            })
+        };
+        let open = |state: &mut State| {
+            let Some(Effect::Request { sequence, .. }) = state.update(Action::Select(id)) else {
+                panic!("the automation is read");
+            };
+            let Some(Effect::Request { sequence, .. }) = received(
+                state,
+                sequence,
+                Ok(Response::Automation(Box::new(automation.clone()))),
+            ) else {
+                panic!("its runs are read");
+            };
+            received(
+                state,
+                sequence,
+                Ok(Response::History(crate::automations::HistoryPage {
+                    firings: vec![],
+                    next: None,
+                })),
+            )
+        };
+        let mut state = State {
+            rows: vec![automation.summary(None)],
+            list_status: ListStatus::Loaded,
+            ..Default::default()
+        };
+        let Some(Effect::Request { sequence, request }) = open(&mut state) else {
+            panic!("why it is paused is read");
+        };
+        assert_eq!(
+            request,
+            Request::Audit {
+                id,
+                before: None,
+                limit: PAUSE_CAUSE_EVENTS,
+            }
+        );
+        assert!(state.pending.unwrap().1.background_read());
+        assert_eq!(header(&state).as_deref(), Some("Paused · Next: —"));
+        // An edit since doesn't hide the pause before it.
+        received(
+            &mut state,
+            sequence,
+            Ok(Response::Audit(LifecyclePage {
+                events: vec![
+                    event(3, LifecycleCause::Edited, false, 300),
+                    event(2, LifecycleCause::ProjectClosed, false, 200),
+                    event(1, LifecycleCause::Enabled, true, 100),
+                ],
+                next: None,
+                earlier_events_unavailable: false,
+            })),
+        );
+        assert!(state.pending.is_none(), "read once");
+        assert_eq!(
+            header(&state).as_deref(),
+            Some("Paused · project closed · Next: —")
+        );
+        assert!(
+            state.lifecycle.is_none(),
+            "the Lifecycle list stays as the user left it"
+        );
+        assert!(
+            state.read_pause_cause().is_none(),
+            "a poll that finds the same pause doesn't read it again"
+        );
+
+        // Paused again since: the new pause is read.
+        state.selected.as_mut().unwrap().updated_ms = 400;
+        assert_eq!(header(&state).as_deref(), Some("Paused · Next: —"));
+        let Some(Effect::Request { sequence, .. }) = state.read_pause_cause() else {
+            panic!("the new pause is read");
+        };
+        received(
+            &mut state,
+            sequence,
+            Ok(Response::Audit(LifecyclePage {
+                events: vec![
+                    event(5, LifecycleCause::RunInterrupted, false, 400),
+                    event(4, LifecycleCause::Enabled, true, 350),
+                ],
+                next: None,
+                earlier_events_unavailable: false,
+            })),
+        );
+        assert_eq!(
+            header(&state).as_deref(),
+            Some("Paused · run interrupted · Next: —")
+        );
+
+        // A pause the user made needs no reason given, and Lifecycle
+        // receipts the user loaded that reach it are read from directly.
+        state.selected.as_mut().unwrap().updated_ms = 500;
+        state.lifecycle = Some(LifecyclePage {
+            events: vec![
+                event(7, LifecycleCause::Disabled, false, 500),
+                event(6, LifecycleCause::ProjectClosed, false, 450),
+            ],
+            next: None,
+            earlier_events_unavailable: false,
+        });
+        assert_eq!(header(&state).as_deref(), Some("Paused · Next: —"));
+        assert!(state.read_pause_cause().is_none(), "already loaded");
+
+        // A read that fails leaves the header as it was, and isn't repeated
+        // for the same pause.
+        let mut state = State {
+            rows: vec![automation.summary(None)],
+            list_status: ListStatus::Loaded,
+            ..Default::default()
+        };
+        let Some(Effect::Request { sequence, .. }) = open(&mut state) else {
+            panic!("why it is paused is read");
+        };
+        assert!(received(&mut state, sequence, Err("unavailable".into())).is_none());
+        assert!(state.pending.is_none());
+        assert!(
+            state.error.is_none(),
+            "a reason it couldn't give is no error"
+        );
+        assert_eq!(header(&state).as_deref(), Some("Paused · Next: —"));
+        assert!(state.read_pause_cause().is_none());
+    }
+
+    /// The last pause since the automation was enabled names the system's
+    /// cause, past edits; the user's own pause or creation names none.
+    #[test]
+    fn the_system_pause_is_the_last_since_it_was_enabled() {
+        use crate::automations::{LifecycleCause as Cause, LifecycleEvent};
+        let id = Uuid::new_v4();
+        let events = |causes: &[(Cause, bool)]| -> Vec<LifecycleEvent> {
+            causes
+                .iter()
+                .enumerate()
+                .map(|(index, (cause, enabled))| LifecycleEvent {
+                    sequence: (causes.len() - index) as u64,
+                    automation: id,
+                    revision: 1,
+                    occurred_ms: 100,
+                    cause: *cause,
+                    actor: cause.actor(),
+                    enabled: *enabled,
+                    blocked: false,
+                    firing: None,
+                })
+                .collect()
+        };
+        for cause in [
+            Cause::ProjectClosed,
+            Cause::ProjectUnavailable,
+            Cause::StartPaused,
+            Cause::PrecheckPaused,
+            Cause::PrecheckInterrupted,
+            Cause::RunInterrupted,
+            Cause::ReleaseBlocked,
+        ] {
+            assert!(cause.pause_reason().is_some(), "{cause:?}");
+            assert_eq!(
+                system_pause(&events(&[
+                    (Cause::ReleaseRecovered, false),
+                    (Cause::Edited, false),
+                    (cause, false),
+                    (Cause::Enabled, true),
+                ])),
+                Some(cause)
+            );
+        }
+        for user in [Cause::Disabled, Cause::Created] {
+            assert_eq!(
+                system_pause(&events(&[(user, false), (Cause::ProjectClosed, false)])),
+                None,
+                "{user:?}"
+            );
+        }
+        assert_eq!(
+            system_pause(&events(&[
+                (Cause::Edited, false),
+                (Cause::Enabled, true),
+                (Cause::ProjectClosed, false),
+            ])),
+            None,
+            "enabled since"
+        );
+        assert_eq!(system_pause(&[]), None);
+    }
+
     #[test]
     fn automation_lifecycle_pages_are_read_only_bounded_and_deduplicated() {
         use crate::automations::{LifecycleActor, LifecycleCause, LifecycleEvent, LifecyclePage};
@@ -9085,6 +9502,7 @@ mod tests {
                 sequence,
                 result: std::sync::Arc::new(reply),
             });
+            settle_pause_cause(&mut state);
             assert_eq!(state.error.as_deref(), Some(refusal));
         }
         assert_eq!(state.history_status, HistoryStatus::Loaded);
@@ -9925,20 +10343,27 @@ mod tests {
         assert!(
             matches!(selecting.pending, Some((actual, Pending::History { append: false })) if actual == sequence)
         );
-        assert!(
-            selecting
-                .update(Action::Received {
-                    sequence,
-                    result: std::sync::Arc::new(Ok(Response::History(
-                        crate::automations::HistoryPage {
-                            firings: Vec::new(),
-                            next: None,
-                        }
-                    ))),
-                })
-                .is_none()
-        );
-        assert!(selecting.pending.is_none());
+        // The paused owner's cause is read in the background, which a
+        // lifecycle receipt may supersede.
+        assert!(matches!(
+            selecting.update(Action::Received {
+                sequence,
+                result: std::sync::Arc::new(Ok(Response::History(
+                    crate::automations::HistoryPage {
+                        firings: Vec::new(),
+                        next: None,
+                    }
+                ))),
+            }),
+            Some(Effect::Request {
+                request: Request::Audit {
+                    limit: PAUSE_CAUSE_EVENTS,
+                    ..
+                },
+                ..
+            })
+        ));
+        assert!(selecting.pending.unwrap().1.background_read());
         assert!(selecting.show_lifecycle_receipt(id, 42, Ok(notice_page(id, 42))));
         // Existing AgentRun navigation still leaves the historical-only panel.
         let run = crate::model::RunId::new();

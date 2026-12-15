@@ -215,6 +215,30 @@ impl LifecycleCause {
         }
     }
 
+    /// Why an automation is paused when the system paused it with this
+    /// receipt, worded to follow "Paused · " as the receipt's [`label`]
+    /// reads; `None` for a receipt that doesn't pause it.
+    ///
+    /// [`label`]: Self::label
+    pub fn pause_reason(self) -> Option<&'static str> {
+        match self {
+            Self::ProjectClosed => Some("project closed"),
+            Self::ProjectUnavailable => Some("project unavailable"),
+            Self::StartPaused => Some("before launch"),
+            Self::PrecheckPaused => Some("after precheck"),
+            Self::PrecheckInterrupted => Some("precheck interrupted"),
+            Self::RunInterrupted => Some("run interrupted"),
+            Self::ReleaseBlocked => Some("session cleanup blocked"),
+            Self::Created
+            | Self::Edited
+            | Self::Enabled
+            | Self::Disabled
+            | Self::Removed
+            | Self::PrecheckRecovered
+            | Self::ReleaseRecovered => None,
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Created => "Created",
