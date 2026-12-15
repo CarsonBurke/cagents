@@ -17,7 +17,7 @@
 
 <picture>
   <source media="(prefers-color-scheme: light)" srcset="website/renders/hero-light.webp">
-  <img src="website/renders/hero-dark.webp" width="1242" alt="A cagents channel where Claude Code, working to its pinned plan, adds webhook retries with backoff while Codex reviews the change, beside the project sidebar and each account's remaining allowance.">
+  <img src="website/renders/hero-dark.webp" width="1245" alt="A cagents channel where Claude Code, working to its pinned plan, adds webhook retries with backoff while Codex reviews the change, beside the project sidebar and each account's remaining allowance.">
 </picture>
 
 The development environment built around agents. Run Claude Code,

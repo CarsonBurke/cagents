@@ -188,20 +188,30 @@ test("the README's picture is the hero window, rendered from the hero as it is n
   assert.equal(digest, heroDigest(root), "the hero renders are out of date: run npm run hero-renders, then npm run og-images");
 });
 
-test("the hero renders' digest covers the window's styles and nothing else", () => {
-  const css = `/* page */ .nav { color: red; }
-    :root { --sans: x; }
-    .a-window .i, .nav-item { width: 16px; }
+test("the hero renders' digest takes the styles that can reach the window, not the rest of the page's", () => {
+  const css = `@charset "utf-8";
+    /* page */ .nav { color: red; }
+    @font-face { font-family: x; src: url(x.woff2); }
+    :root { --page: blue; --sans: var(--face), sans-serif; --face: x; --line: red }
+    @media (prefers-color-scheme: light) { :root { --page: white; } }
+    .a-window .i, /* the nav's too */ .nav-item { width: 16px; color: var(--line); }
+    .a-window { font-family: var(--sans); }
     @media (max-width: 640px) { .nav { gap: 0; } .hero-frame { aspect-ratio: 4 / 5; } }
+    @supports (container-type: inline-size) { @container (min-width: 1px) { .a-tab { gap: 2px; } } }
     @media (hover: none) { .nav { gap: 1px; } }
+    .hero-copy { margin: 0; }
     @keyframes a-spin { to { transform: rotate(1turn); } }
     @keyframes fade { to { opacity: 0; } }`;
   assert.deepEqual(windowRules(css).map((rule) => rule.replace(/\s+/g, " ")), [
-    ":root{ --sans: x; }",
-    ".a-window .i, .nav-item{ width: 16px; }",
-    "@media (max-width: 640px){.hero-frame{ aspect-ratio: 4 / 5; }}",
-    "@keyframes a-spin{ to { transform: rotate(1turn); } }",
+    ":root{--sans: var(--face), sans-serif;--face: x;--line: red}",
+    "@font-face{font-family: x; src: url(x.woff2);}",
+    ".a-window .i, .nav-item{width: 16px; color: var(--line);}",
+    ".a-window{font-family: var(--sans);}",
+    "@media (max-width: 640px){.hero-frame{aspect-ratio: 4 / 5;}}",
+    "@supports (container-type: inline-size){@container (min-width: 1px){.a-tab{gap: 2px;}}}",
+    "@keyframes a-spin{to { transform: rotate(1turn); }}",
   ]);
+  assert.throws(() => windowRules(".a-x { content: \"}\" } .a-y {}"), /unmatched/);
 });
 
 // Made-up captures with the given themes, without reading any files.

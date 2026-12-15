@@ -1,7 +1,8 @@
 // Draws the home page's hero window, as a visitor first sees it, into
 // renders/hero-dark.webp and renders/hero-light.webp (see lib/hero-render.js).
 // The README shows them, and the download page's link preview the dark one.
-// Run it after changing the hero window's scenes, themes or styles, then
+// Run it after changing the hero window's scenes, themes, styles or what
+// src/main.js does to it on load, then
 // npm run og-images, and commit the images; the tests fail until you do:
 //
 //   npm run hero-renders
@@ -53,8 +54,11 @@ try {
     await page.evaluate(() => document.fonts.ready);
     const frame = page.locator(".hero-frame");
     const box = await frame.boundingBox();
-    // One pixel past the frame on each side holds its edge.
-    const clip = { x: box.x - 1, y: box.y - 1, width: box.width + 2, height: box.height + 2 };
+    // Two pixels past the frame on each side hold its 1px edge whole, out to
+    // the nearest device pixel, since the frame needn't start on one.
+    const [left, top] = [box.x, box.y].map((at) => Math.floor((at - 2) * HERO_SCALE) / HERO_SCALE);
+    const [right, bottom] = [box.x + box.width, box.y + box.height].map((at) => Math.ceil((at + 2) * HERO_SCALE) / HERO_SCALE);
+    const clip = { x: left, y: top, width: right - left, height: bottom - top };
     const png = await page.screenshot({ type: "png", clip, fullPage: true, omitBackground: true, animations: "disabled", caret: "hide" });
     await writeFile(new URL(path, site), await webp(png));
     await context.close();
