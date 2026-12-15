@@ -7,14 +7,6 @@
 # does, unless it is interrupted first. While fixture-turn-seconds holds one,
 # every turn does so.
 set -eu
-# The fixture reads EPOCHREALTIME and mapfile and waits with fractional read
-# timeouts, so it needs bash 5. macOS's /bin/bash is 3.2: put a newer bash,
-# such as Homebrew's, ahead of it on PATH.
-if [ "${BASH_VERSINFO[0]}" -lt 5 ]; then
-    printf '%s needs bash 5 or later, not %s. Put a newer bash ahead of it on PATH.\n' \
-        "$0" "$BASH_VERSION" >&2
-    exit 1
-fi
 . "$(dirname -- "$(readlink -f -- "$0")")/lib/fixture-home.sh"
 require_fixture_home CLAUDE_CONFIG_DIR
 
@@ -51,6 +43,16 @@ if [ -t 0 ] && [ -t 1 ] && [ -f "$terminal_claude" ]; then
         terminal_claude=$(cd -- "${terminal_claude%/*}" && pwd -P)/claude
         exec node "$terminal_claude" "$@"
     fi
+fi
+
+# Everything above runs under any POSIX shell, as the version, sign-in and
+# terminal checks do. The session reads EPOCHREALTIME and mapfile and waits
+# with fractional read timeouts, so it needs bash 5. macOS's /bin/bash is
+# 3.2: put a newer bash, such as Homebrew's, ahead of it on PATH.
+if [ "${BASH_VERSINFO:-0}" -lt 5 ]; then
+    printf '%s needs bash 5 or later, not %s. Put a newer bash ahead of it on PATH.\n' \
+        "$0" "${BASH_VERSION:-a shell that is not bash}" >&2
+    exit 1
 fi
 
 session=aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa
