@@ -433,6 +433,19 @@ class ReleaseActions(unittest.TestCase):
                 self.assertIn(f"crates/{package}/Cargo.toml at v0.2.4 declares 0.2.3, not 0.2.4", result.stderr)
                 manifest.unlink()
 
+    def test_the_browser_host_declares_the_tag_version_from_0_2_16(self):
+        manifest = self.repo / "crates/cagents-browser/Cargo.toml"
+        manifest.parent.mkdir(parents=True)
+        manifest.write_text('[package]\nname = "cagents-browser"\nversion = "0.2.7"\n')
+        # Tags cut before it shipped keep the crate's own version.
+        self.tag("0.2.15", "security", "actions")
+        self.published("v0.2.3")
+        result = self.run_actions("admit", "v0.2.15")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.tag("0.2.16", "security", "actions")
+        result = self.run_actions("admit", "v0.2.16")
+        self.assertIn("crates/cagents-browser/Cargo.toml at v0.2.16 declares 0.2.7, not 0.2.16", result.stderr)
+
     def test_a_tag_must_be_a_commit_on_main_that_declares_its_version(self):
         self.git("checkout", "-q", "-b", "side")
         self.release_commit("0.2.4", "security", "actions")

@@ -62,6 +62,9 @@ VERSION_PATTERN='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
 FW16_TESTS_CONTEXT=cagents/fw16-tests
 MANIFESTS=(Cargo.toml crates/cagents-cli/Cargo.toml crates/cagents-host/Cargo.toml crates/cagents-ui/Cargo.toml crates/ceditor/Cargo.toml
     crates/cagents-dictate/Cargo.toml crates/cagents-browser/Cargo.toml)
+# Manifests that carry the product version only from a release on: earlier
+# tags still declare the package's own version there.
+declare -A MANIFEST_SINCE=([crates/cagents-browser/Cargo.toml]=0.2.16)
 export LC_ALL=C
 SCRATCH=
 DELETE_KEYGEN_TOKEN=false
@@ -213,6 +216,9 @@ admit() {
     fi
     for manifest in "${MANIFESTS[@]}"; do
         repository_git cat-file -e "$sha:$manifest" 2>/dev/null || continue
+        if [[ -n ${MANIFEST_SINCE[$manifest]:-} ]] && version_after "${MANIFEST_SINCE[$manifest]}" "$version"; then
+            continue
+        fi
         declared=$(repository_git show "$sha:$manifest" | sed -n '/^\[package\]/,/^\[/{s/^version = "\([^"]*\)"$/\1/p;}')
         [[ $declared == "$version" ]] || fail "$manifest at $tag declares ${declared:-no version}, not $version"
     done
