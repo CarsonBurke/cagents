@@ -30,6 +30,7 @@ mod menu_focus;
 pub use menu_focus::pointer_moves_focus;
 pub mod listbox;
 mod owned;
+mod pane_toolbar;
 mod placeholder;
 mod popover;
 mod pull_request_state;
@@ -76,6 +77,7 @@ pub use labelled::labelled;
 pub use leading::{empty_icon_slot, icon_slot, leading, leading_first_line, on_label_column};
 pub use list_row::{ListRow, list_row, row_label};
 pub use owned::owned;
+pub use pane_toolbar::{PaneToolbar, pane_toolbar};
 pub use placeholder::{Placeholder, placeholder};
 #[cfg(test)]
 pub(crate) use popover::focuses;

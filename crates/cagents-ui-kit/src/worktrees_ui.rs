@@ -819,30 +819,34 @@ impl<'a> View<'a> {
                 dismiss: Action::Dismiss,
             },
         );
-        let toolbar = widget::row::with_children(vec![
-            design::title("Worktrees").into(),
-            filter,
-            pull_requests,
-            crate::work_ui::layout_switch(Layout::Worktrees, !self.state.hides_candidates).map(
-                |action| match action {
-                    crate::work_ui::Action::Layout(layout) => Action::Layout(layout),
-                    // The switch sends nothing else.
-                    _ => Action::Layout(Layout::Worktrees),
-                },
-            ),
+        // In a pane beside a chat, the controls that do not fit wrap
+        // beneath the title rather than run past the pane's edge.
+        let toolbar = crate::ui_controls::pane_toolbar(design::title("Worktrees"))
+            .push_flexible(filter, design::PRIMARY_CONTROL_SIZE)
+            .push(pull_requests)
+            .push(
+                crate::work_ui::layout_switch(Layout::Worktrees, !self.state.hides_candidates).map(
+                    |action| match action {
+                        crate::work_ui::Action::Layout(layout) => Action::Layout(layout),
+                        // The switch sends nothing else.
+                        _ => Action::Layout(Layout::Worktrees),
+                    },
+                ),
+            )
             // An icon beside the layout switch, as the board's own controls
             // are: a labelled button wrapped onto two lines in a pane beside
             // a chat.
-            icon_button(Icon::OpenFolder, "Open project…")
-                .shortcut(
-                    crate::workspace_widget::GlobalShortcut::OpenProject,
-                    self.shortcuts,
-                )
-                .on_press_maybe(self.sidebar(SidebarAction::OpenRepositoryPicker))
-                .into(),
-        ])
-        .spacing(space::S)
-        .align_y(Alignment::Center);
+            .push(
+                icon_button(Icon::OpenFolder, "Open project…")
+                    .shortcut(
+                        crate::workspace_widget::GlobalShortcut::OpenProject,
+                        self.shortcuts,
+                    )
+                    .on_press_maybe(self.sidebar(SidebarAction::OpenRepositoryPicker)),
+            )
+            .spacing(space::S)
+            .line_spacing(space::XS)
+            .line_height(design::PRIMARY_CONTROL_SIZE);
         widget::container(toolbar)
             .padding(Padding::from([space::S, space::L]))
             .width(Length::Fill)
@@ -996,7 +1000,7 @@ impl<'a> View<'a> {
                 }
             }
         }
-        let mut title = vec![
+        let mut identity = vec![
             icon,
             design::heading(project.name.as_str())
                 .wrapping(iced::widget::text::Wrapping::None)
@@ -1008,13 +1012,27 @@ impl<'a> View<'a> {
                 .into(),
         ];
         if project.kind == ProjectKind::Git {
-            title.push(
+            identity.push(
                 design::caption(worktree_count(project))
                     .class(cosmic::theme::Text::Custom(design::muted_text))
                     .wrapping(iced::widget::text::Wrapping::None)
                     .into(),
             );
         }
+        // The project's words give way to its marks and actions: the path
+        // fades out first, then the name and count are cut at the slot's
+        // end, so the menu and buttons keep their whole size at the pane's
+        // edge however narrow the pane.
+        let mut title = vec![
+            widget::container(
+                widget::row::with_children(identity)
+                    .spacing(space::S)
+                    .align_y(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .clip(true)
+            .into(),
+        ];
         if working > 0 {
             title.push(crate::interaction::tooltip(
                 widget::row::with_children(vec![
@@ -2060,6 +2078,54 @@ mod tests {
         )
     }
 
+    /// #7925: in a pane beside a chat, the header's controls wrap beneath
+    /// its title and a project's heading gives way before its actions, so
+    /// every control is laid out whole inside the pane, as wide as it is in
+    /// a wide one, and reports those bounds to assistive technology.
+    #[test]
+    fn every_header_and_heading_control_stays_whole_inside_a_narrow_pane() {
+        let shortcuts = crate::settings::KeyboardShortcuts::default();
+        let projects = [project(
+            "acme-api-with-a-long-project-name",
+            vec![
+                worktree("/src/acme-api", "main", 0),
+                worktree("/src/acme-api-fix", "fix", 1),
+            ],
+        )];
+        let mut state = State::default();
+        state.refresh(1, &projects);
+        let view = View {
+            state: &state,
+            projects: &projects,
+            editors: &[],
+            device: None,
+            current: None,
+            modal_open: false,
+            shortcuts: &shortcuts,
+        };
+        let widths = [900.0, 360.0, 285.0, 240.0];
+        let header = crate::ui_controls::accessibility_probe::assert_controls_whole(
+            || view.header(),
+            1200.0,
+            &widths,
+        );
+        for expected in ["Board", "Worktrees", "Candidates"] {
+            assert!(header.iter().any(|name| name == expected), "{header:?}");
+        }
+        assert!(
+            header.iter().any(|name| name.starts_with("Open project…")),
+            "{header:?}"
+        );
+        let heading = crate::ui_controls::accessibility_probe::assert_controls_whole(
+            || view.project_heading(&projects[0], true),
+            1200.0,
+            &widths,
+        );
+        for expected in ["New worktree…", "acme-api-with-a-long-project-name actions"] {
+            assert!(heading.iter().any(|name| name == expected), "{heading:?}");
+        }
+    }
+
     /// #5703: a Git project's key is its common Git directory. Its heading
     /// names the folder a person opened, and a bare repository, which has no
     /// checkout, keeps its own path. The project menu's Copy path item names
@@ -2147,12 +2213,17 @@ mod tests {
         let controls = header_controls(&state, &projects, 900.0);
         let button = controls[FILTER_TOGGLE_ID];
         assert!(!controls.contains_key(FILTER_ID));
+        let widths = [900.0, 540.0, 360.0];
+        let buttons =
+            widths.map(|width| header_controls(&state, &projects, width)[FILTER_TOGGLE_ID]);
 
         assert!(matches!(
             state.update(Action::Filter(SearchEvent::Open)),
             Some(Effect::Focus(id)) if id == widget::Id::new(FILTER_ID)
         ));
-        for width in [900.0, 540.0, 360.0] {
+        // In a narrow pane the title's line holds fewer controls, so the
+        // field is compared with the button on its own line.
+        for (width, button) in widths.into_iter().zip(buttons) {
             let field = header_controls(&state, &projects, width)[FILTER_ID];
             assert!(
                 field.width <= crate::ui_controls::search_toggle::WIDTH + 0.5,
