@@ -2737,34 +2737,13 @@ pub fn check_frames(pane: PaneId) {
 /// pane's pool in shared memory and tells the UI to present it, or keeps a
 /// popup's frame to copy over the view's.
 pub fn painted_in_memory(pane: PaneId, popup: bool, dirty: &[Rect], frame: &Pixels<'_>) {
-    if popup {
-        let kept = with_host(|host| {
-            let state = host.panes.get_mut(&pane)?;
-            if !state.software || !state.popup.shown || state.hidden || state.closing {
-                return None;
-            }
-            state.popup.pixels = Some(shm::Image {
-                bytes: frame.bytes.to_vec(),
-                size: frame.size,
-            });
-            Some(())
-        });
-        // The view repaints with it.
-        if kept.is_some()
-            && let Some(browser) = browser_host(pane)
-        {
-            browser.invalidate(PaintElementType::VIEW);
-        }
-        return;
-    }
-    let dirty: Vec<wire::Rect> = dirty.iter().map(wire_rect).collect();
     let mut outgoing = Vec::new();
-    with_host(|host| {
-        let Some(mut state) = host.panes.remove(&pane) else {
-            return;
-        };
+    let dirty: Vec<wire::Rect> = dirty.iter().map(wire_rect).collect();
+    let repaint = with_host(|host| {
+        let mut state = host.panes.remove(&pane)?;
         // Chromium paints in software a browser that asked for GPU frames
-        // when its GPU compositing is off: the pane goes on in memory.
+        // when its GPU compositing is off: the pane goes on in memory, from
+        // whichever of its widgets paints first.
         if !state.software && !state.stopped {
             eprintln!(
                 "cagents-browser: Chromium paints pane {} in software",
@@ -2782,17 +2761,31 @@ pub fn painted_in_memory(pane: PaneId, popup: bool, dirty: &[Rect], frame: &Pixe
             state.software = true;
         }
         host.panes.insert(pane, state);
-        if let Some(state) = host.panes.get_mut(&pane)
-            && state.software
-            && !state.hidden
-            && !state.closing
-            && !state.stopped
-        {
-            paint_in_memory(pane, state, frame, &dirty, &mut outgoing);
+        let state = host.panes.get_mut(&pane)?;
+        if state.hidden || state.closing || state.stopped {
+            return None;
         }
+        if !popup {
+            paint_in_memory(pane, state, frame, &dirty, &mut outgoing);
+            return None;
+        }
+        if !state.popup.shown {
+            return None;
+        }
+        state.popup.pixels = Some(shm::Image {
+            bytes: frame.bytes.to_vec(),
+            size: frame.size,
+        });
+        Some(())
     });
     for (event, fds) in outgoing {
         send(event, fds);
+    }
+    // The view repaints with the popup's new frame over it.
+    if repaint.is_some()
+        && let Some(browser) = browser_host(pane)
+    {
+        browser.invalidate(PaintElementType::VIEW);
     }
 }
 
