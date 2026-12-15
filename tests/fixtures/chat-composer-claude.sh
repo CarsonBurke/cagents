@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # Offline native-chat fixture. The first turn stays busy until interrupted,
 # allowing the UI to exercise both asynchronous delivery priorities. Later
 # turns complete immediately so the same session also covers the idle composer.
@@ -43,6 +43,16 @@ if [ -t 0 ] && [ -t 1 ] && [ -f "$terminal_claude" ]; then
         terminal_claude=$(cd -- "${terminal_claude%/*}" && pwd -P)/claude
         exec node "$terminal_claude" "$@"
     fi
+fi
+
+# Everything above runs under any POSIX shell, as the version, sign-in and
+# terminal checks do. The session reads EPOCHREALTIME and mapfile and waits
+# with fractional read timeouts, so it needs bash 5. macOS's /bin/bash is
+# 3.2: put a newer bash, such as Homebrew's, ahead of it on PATH.
+if [ "${BASH_VERSINFO:-0}" -lt 5 ]; then
+    printf '%s needs bash 5 or later, not %s. Put a newer bash ahead of it on PATH.\n' \
+        "$0" "${BASH_VERSION:-a shell that is not bash}" >&2
+    exit 1
 fi
 
 session=aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa
