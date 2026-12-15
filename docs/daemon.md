@@ -407,7 +407,9 @@ historical protocol recorded since live-update qualification began. `release
 cut` (before it tags), `release publish` (before it pushes the tag), the release
 workflow's admission and publication check the release source against earlier
 published releases that can read signed updates, and refuse a release that
-drops one of their daemon protocols.
+drops one of their daemon protocols. Script contracts run the same check on every change
+(`scripts/release-actions require-live-sources`) against every published
+release, so retiring a published release's protocol fails before it merges.
 `OLDER_CLIENTS` records the separate set of older CLIs the daemon can serve.
 Every other source protocol, including 160, 165, 174, 176, the candidate
 line's 128, and the intermediate protocols 180 to 186 (superseded without

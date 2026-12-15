@@ -447,6 +447,33 @@ class ReleaseActions(unittest.TestCase):
         sha = self.release_commit("0.2.5", "security", protocol=11, released=(9,), retired=(10,))
         self.assertIn("v0.2.4 published protocol 10", self.run_actions("require-update-sources", sha, "0.2.5").stderr)
 
+    def test_require_live_sources_keeps_every_published_release_whatever_the_version(self):
+        # A maintenance release this checkout has neither the tag nor the commit of.
+        clone = self.root / "maintenance"
+        self.git("clone", "-q", "-b", "main", str(self.origin), str(clone), cwd=self.root)
+        self.release_commit("0.2.4", "security", protocol=10, repo=clone)
+        self.git("tag", "-a", "v0.2.4", "-m", "v0.2.4", cwd=clone)
+        self.git("push", "-q", "origin", "v0.2.4", cwd=clone)
+        maintenance = self.git("rev-parse", "v0.2.4^{commit}", cwd=clone)
+        (self.root / "published").write_text("v0.2.3\nv0.2.4\n")
+        # Main still declaring a published version, as between a publication
+        # and its bump, is no exemption.
+        sha = self.release_commit("0.2.4", "security", protocol=11, released=(9,), retired=(10,))
+        result = self.run_actions("require-live-sources", sha)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(self.git("cat-file", "-t", maintenance), "commit")
+        self.assertIn("v0.2.4 published protocol 10, which is retired in this release", result.stderr)
+        self.assertIn("this source drops a published live-update source", result.stderr)
+        # A full checkout stays full.
+        self.assertEqual(self.git("rev-parse", "--is-shallow-repository"), "false")
+        # One API request lists the releases; their tags come from origin.
+        self.assertEqual(self.log_gh().count("release list"), 1)
+        self.assertNotIn("git/ref", self.log_gh())
+        sha = self.release_commit("0.2.4", "security", protocol=11, released=(9, 10))
+        result = self.run_actions("require-live-sources", sha)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Every published release can start a live update by protocol", result.stdout)
+
     def log_gh(self):
         return (self.root / "gh.log").read_text()
 

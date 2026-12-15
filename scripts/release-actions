@@ -23,6 +23,12 @@
 #                 publication does, reading each release's commit from
 #                 GitHub. admit requires it of the tag too, so a tag that
 #                 could never be published is neither pushed nor built.
+#   require-live-sources COMMIT
+#                 Require that COMMIT's src/update/source.rs keeps every
+#                 published release a live-update source, whatever version
+#                 COMMIT declares. Lists the releases with one GitHub API
+#                 request and reads their tags with one `git ls-remote`, so
+#                 every change can run it (script contracts do).
 #   record-tests COMMIT
 #                 Read the passing fw16 sentinel verdict for COMMIT on
 #                 stdin and publish its commit status on GitHub.
@@ -155,6 +161,43 @@ require_update_sources() {
         sources+=("$earlier" "$earlier_commit")
     done <<< "$published"
     require_published_update_sources "$commit" "v$version" "${sources[@]}"
+}
+
+# Every published release must stay a live-update source of main, whatever
+# version main declares: between a publication and its bump, main still
+# declares the published version. Tag commits come from one ls-remote of
+# origin rather than an API request each.
+require_live_sources() {
+    local commit=$1 published remote tag peeled name sources=() missing=()
+    local -A commits=()
+    [[ $commit =~ ^[0-9a-f]{40}$ ]] || fail 'require-live-sources needs COMMIT'
+    published=$(published_releases) || exit 1
+    remote=$(repository_git ls-remote --tags origin 'refs/tags/v*') || fail 'cannot list the tags on origin'
+    while read -r peeled name; do
+        [[ -n $name ]] || continue
+        name=${name#refs/tags/}
+        # An annotated tag's peeled line names its commit and comes after it.
+        if [[ $name == *'^{}' ]]; then commits[${name%'^{}'}]=$peeled; else commits[$name]=${commits[$name]:-$peeled}; fi
+    done <<< "$remote"
+    while IFS= read -r tag; do
+        [[ $tag =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || continue
+        [[ -n ${commits[$tag]:-} ]] || fail "origin has no tag $tag for the published release"
+        repository_git cat-file -e "${commits[$tag]}^{commit}" 2>/dev/null || missing+=("${commits[$tag]}")
+    done <<< "$published"
+    if ((${#missing[@]})); then
+        # A shallow checkout, as CI's, needs only each commit; a full one
+        # must not become shallow.
+        local depth=()
+        [[ $(repository_git rev-parse --is-shallow-repository) != true ]] || depth=(--depth=1)
+        repository_git fetch --quiet "${depth[@]}" --no-tags --no-write-fetch-head --refmap= origin "${missing[@]}" \
+            || fail 'cannot fetch the published releases from origin'
+    fi
+    while IFS= read -r tag; do
+        [[ $tag =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || continue
+        reads_updates "${commits[$tag]}" || continue
+        sources+=("$tag" "${commits[$tag]}")
+    done <<< "$published"
+    require_published_update_sources "$commit" "this source" "${sources[@]}"
 }
 
 admit() {
@@ -351,6 +394,7 @@ case ${1:-} in
     admit) (($# == 2)) || fail 'usage: admit TAG'; admit "$2" ;;
     require-desktop-source) (($# == 3)) || fail 'usage: require-desktop-source COMMIT VERSION'; require_desktop_source "$2" "$3" ;;
     require-update-sources) (($# == 3)) || fail 'usage: require-update-sources COMMIT VERSION'; require_update_sources "$2" "$3" ;;
+    require-live-sources) (($# == 2)) || fail 'usage: require-live-sources COMMIT'; require_live_sources "$2" ;;
     record-tests) (($# == 2)) || fail 'usage: record-tests COMMIT'; record_tests "$2" ;;
     require-tests) (($# == 2)) || fail 'usage: require-tests COMMIT'; require_tests "$2" ;;
     prepared-bundle) (($# == 2)) || fail 'usage: prepared-bundle COMMIT'; prepared_bundle "$2" ;;

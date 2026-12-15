@@ -95,6 +95,15 @@ jobs:
           python3 -I -B tests/check_update_sources.py -v
           python3 -I -B scripts/check-update-sources
 
+      # A published release's daemon protocol must stay a live-update source:
+      # retiring it, as #7964 retired 0.2.12's protocol 304, would leave every
+      # install of that release unable to update live, and a release tag cut
+      # from this source would be refused at admission.
+      - name: Check every published release can update live to this source
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/release-actions require-live-sources "$(git rev-parse HEAD)"
+
       - name: Check every bundled asset's current hash is recorded last
         run: |
           python3 -I -B tests/check_bundled_assets.py -v
