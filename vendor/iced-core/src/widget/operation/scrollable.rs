@@ -14,11 +14,39 @@ pub trait Scrollable {
         None
     }
 
+    /// Returns the target logical offset on each axis when a smooth wheel
+    /// animation is in flight, or [`Self::absolute_offset`] when idle.
+    fn target_offset(
+        &self,
+        bounds: Rectangle,
+        content_bounds: Rectangle,
+    ) -> Option<AbsoluteOffset> {
+        self.absolute_offset(bounds, content_bounds)
+    }
+
+    /// Returns whether a smooth wheel-notch animation is currently active.
+    fn is_wheel_animating(&self) -> bool {
+        false
+    }
+
     /// Snaps the scroll of the widget to the given `percentage` along the horizontal & vertical axis.
     fn snap_to(&mut self, offset: RelativeOffset<Option<f32>>);
 
     /// Scroll the widget to the given [`AbsoluteOffset`] along the horizontal & vertical axis.
     fn scroll_to(&mut self, offset: AbsoluteOffset<Option<f32>>);
+
+    /// Adjust the widget's logical offset to `offset` while shifting any active
+    /// wheel animation's origin and target by `delta`, keeping smooth wheel
+    /// scrolling alive across layout-time anchor corrections.
+    fn anchor_to(
+        &mut self,
+        offset: AbsoluteOffset<Option<f32>>,
+        _delta: AbsoluteOffset,
+        _bounds: Rectangle,
+        _content_bounds: Rectangle,
+    ) {
+        self.scroll_to(offset);
+    }
 
     /// Scroll the widget by the given [`AbsoluteOffset`] along the horizontal & vertical axis.
     fn scroll_by(

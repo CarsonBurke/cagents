@@ -15868,10 +15868,42 @@ impl Widget<RepositoryAction, cosmic::Theme, cosmic::Renderer> for DiffScrollObs
             _ => {}
         }
         let extend = modifiers.shift();
-        let user_initiated = matches!(
+        let wheel_animating = matches!(
             event,
-            iced::Event::Mouse(_) | iced::Event::Touch(_) | iced::Event::Keyboard(_)
-        );
+            iced::Event::Window(iced::window::Event::RedrawRequested(_))
+        ) && {
+            struct Animating(bool);
+            impl Operation for Animating {
+                fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+                    if !self.0 {
+                        visit(self);
+                    }
+                }
+                fn scrollable(
+                    &mut self,
+                    _: Option<&iced::widget::Id>,
+                    _: iced::Rectangle,
+                    _: iced::Rectangle,
+                    _: iced::Vector,
+                    state: &mut dyn iced::advanced::widget::operation::Scrollable,
+                ) {
+                    self.0 |= state.is_wheel_animating();
+                }
+            }
+            let mut check = Animating(false);
+            self.content.as_widget_mut().operate(
+                &mut tree.children[0],
+                layout,
+                renderer,
+                &mut check,
+            );
+            check.0
+        };
+        let user_initiated = wheel_animating
+            || matches!(
+                event,
+                iced::Event::Mouse(_) | iced::Event::Touch(_) | iced::Event::Keyboard(_)
+            );
         let mut messages = Vec::new();
         let mut local = Shell::new(&mut messages);
         if shell.is_event_captured() {

@@ -5205,18 +5205,27 @@ fn native_deferred_latest_fetch_preserves_later_home_and_wheel_across_replacemen
             let mut frame = reader.frame();
             let before = frame.read();
             let mut messages = vec![];
-            frame.element.as_widget_mut().update(
-                frame.tree,
-                &iced::Event::Mouse(iced::mouse::Event::WheelScrolled {
+            let now = iced::time::Instant::now();
+            for event in [
+                iced::Event::Mouse(iced::mouse::Event::WheelScrolled {
                     delta: iced::mouse::ScrollDelta::Lines { x: 0.0, y: 3.0 },
                 }),
-                iced::advanced::Layout::new(&frame.node),
-                iced::mouse::Cursor::Available(before.viewport.center()),
-                frame.renderer,
-                &mut iced::advanced::clipboard::Null,
-                &mut iced::advanced::Shell::new(&mut messages),
-                &before.viewport,
-            );
+                iced::Event::Window(iced::window::Event::RedrawRequested(now)),
+                iced::Event::Window(iced::window::Event::RedrawRequested(
+                    now + std::time::Duration::from_millis(200),
+                )),
+            ] {
+                frame.element.as_widget_mut().update(
+                    frame.tree,
+                    &event,
+                    iced::advanced::Layout::new(&frame.node),
+                    iced::mouse::Cursor::Available(before.viewport.center()),
+                    frame.renderer,
+                    &mut iced::advanced::clipboard::Null,
+                    &mut iced::advanced::Shell::new(&mut messages),
+                    &before.viewport,
+                );
+            }
             let after = frame.read();
             assert!(
                 after.top > 0.0 && after.top < before.top,

@@ -4642,12 +4642,17 @@ mod tests {
         );
         // Within the second lane, In progress, where the cards are.
         let position = iced::Point::new(440.0, 400.0);
+        let now = iced::time::Instant::now();
         let _ = ui.update(
             &[
                 iced::Event::Mouse(iced::mouse::Event::CursorMoved { position }),
                 iced::Event::Mouse(iced::mouse::Event::WheelScrolled {
                     delta: iced::mouse::ScrollDelta::Lines { x: 0.0, y: -2.0 },
                 }),
+                iced::Event::Window(iced::window::Event::RedrawRequested(now)),
+                iced::Event::Window(iced::window::Event::RedrawRequested(
+                    now + std::time::Duration::from_millis(200),
+                )),
             ],
             iced::mouse::Cursor::Available(position),
             &mut renderer,

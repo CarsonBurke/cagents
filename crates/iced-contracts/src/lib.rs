@@ -685,3 +685,80 @@ mod subscription_events {
         );
     }
 }
+
+#[cfg(test)]
+mod smooth_wheel_contracts {
+    use iced_core::animation;
+    use iced_core::widget::operation::{
+        Scrollable,
+        scrollable::{AbsoluteOffset, RelativeOffset},
+    };
+    use iced_core::{Point, Rectangle, Size};
+
+    struct DummyScrollable {
+        offset: AbsoluteOffset,
+    }
+
+    impl Scrollable for DummyScrollable {
+        fn absolute_offset(&self, _: Rectangle, _: Rectangle) -> Option<AbsoluteOffset> {
+            Some(self.offset)
+        }
+
+        fn snap_to(&mut self, offset: RelativeOffset<Option<f32>>) {
+            if let Some(x) = offset.x {
+                self.offset.x = x;
+            }
+            if let Some(y) = offset.y {
+                self.offset.y = y;
+            }
+        }
+
+        fn scroll_to(&mut self, offset: AbsoluteOffset<Option<f32>>) {
+            if let Some(x) = offset.x {
+                self.offset.x = x;
+            }
+            if let Some(y) = offset.y {
+                self.offset.y = y;
+            }
+        }
+
+        fn scroll_by(&mut self, offset: AbsoluteOffset, _: Rectangle, _: Rectangle) {
+            self.offset.x += offset.x;
+            self.offset.y += offset.y;
+        }
+    }
+
+    #[test]
+    fn reduced_motion_preference_round_trips() {
+        assert!(!animation::reduced_motion());
+        animation::set_reduced_motion(true);
+        assert!(animation::reduced_motion());
+        animation::set_reduced_motion(false);
+        assert!(!animation::reduced_motion());
+    }
+
+    #[test]
+    fn scrollable_operation_defaults_preserve_existing_implementors() {
+        let mut dummy = DummyScrollable {
+            offset: AbsoluteOffset { x: 10.0, y: 25.0 },
+        };
+        let bounds = Rectangle::new(Point::ORIGIN, Size::new(400.0, 400.0));
+        let content = Rectangle::new(Point::ORIGIN, Size::new(400.0, 2000.0));
+
+        assert!(!dummy.is_wheel_animating());
+        assert_eq!(
+            dummy.target_offset(bounds, content),
+            Some(AbsoluteOffset { x: 10.0, y: 25.0 })
+        );
+        dummy.anchor_to(
+            AbsoluteOffset {
+                x: None,
+                y: Some(120.0),
+            },
+            AbsoluteOffset { x: 0.0, y: 95.0 },
+            bounds,
+            content,
+        );
+        assert_eq!(dummy.offset, AbsoluteOffset { x: 10.0, y: 120.0 });
+    }
+}

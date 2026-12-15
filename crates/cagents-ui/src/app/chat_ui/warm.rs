@@ -723,9 +723,11 @@ mod tests {
             let (reading, card) = channels[0];
             let mut renderer = crate::app::tests::headless_renderer();
             let mut cache = Cache::default();
+            let mut clock = cosmic::iced::time::Instant::now();
             // One frame of the whole window, as the shell runs it after an
             // update, with the pointer over the transcript.
             let mut frame = |app: &mut Cagents, cache: &mut Cache, events: &[Event]| {
+                clock += std::time::Duration::from_millis(16);
                 let pointer = Point::new(700.0, 500.0);
                 let mut ui = UserInterface::build(
                     app.view(),
@@ -735,7 +737,7 @@ mod tests {
                 );
                 let mut messages = Vec::new();
                 let mut redraw = vec![Event::Window(cosmic::iced::window::Event::RedrawRequested(
-                    cosmic::iced::time::Instant::now(),
+                    clock,
                 ))];
                 redraw.extend_from_slice(events);
                 ui.update(
@@ -779,6 +781,9 @@ mod tests {
             for _ in 0..240 {
                 frame(&mut app, &mut cache, std::slice::from_ref(&wheel));
             }
+            for _ in 0..12 {
+                frame(&mut app, &mut cache, &[]);
+            }
             // Read on up to a place well into an answer, not at its start.
             let mut left = frame(&mut app, &mut cache, &[]).expect("the reader's place");
             for _ in 0..40 {
@@ -786,7 +791,9 @@ mod tests {
                     break;
                 }
                 frame(&mut app, &mut cache, std::slice::from_ref(&wheel));
-                left = frame(&mut app, &mut cache, &[]).expect("the reader's place");
+                for _ in 0..10 {
+                    left = frame(&mut app, &mut cache, &[]).expect("the reader's place");
+                }
             }
             assert!(
                 left.0.ends_with("-answer") && left.1 > 200.0,

@@ -1,7 +1,26 @@
 //! Animate your applications.
 use crate::time::{Duration, Instant};
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 pub use lilt::{Easing, FloatRepresentable as Float, Interpolable};
+
+static REDUCED_MOTION: AtomicBool = AtomicBool::new(false);
+
+/// Returns whether the user or desktop prefers reduced motion.
+///
+/// Widgets that animate input transitions (such as mouse-wheel scrolling)
+/// consult this and apply changes immediately without animation frames when
+/// reduced motion is active.
+pub fn reduced_motion() -> bool {
+    REDUCED_MOTION.load(Ordering::Relaxed)
+}
+
+/// Records whether the user or desktop prefers reduced motion for widgets in
+/// this process.
+pub fn set_reduced_motion(reduced: bool) {
+    REDUCED_MOTION.store(reduced, Ordering::Relaxed);
+}
 
 /// The animation of some particular state.
 ///
