@@ -120,7 +120,7 @@ impl<Message: Clone + 'static> Widget<Message, Theme, Renderer> for ComposerPopo
             tree.state
                 .downcast_mut::<Geometry>()
                 .raised
-                .offer(layout.bounds(), operation);
+                .offer(layout.bounds(), None, operation);
         }
         self.anchor
             .as_widget_mut()
