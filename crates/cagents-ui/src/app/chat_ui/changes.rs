@@ -79,6 +79,8 @@ pub(super) struct State {
     pub(super) patch_index: usize,
     /// The page's patches, read for drawing where the page was received.
     models: Arc<[patch_view::PatchModel]>,
+    /// The syntax theme `models` are coloured in.
+    theme: crate::settings::SyntaxTheme,
     /// The selected patch as plain text, for one that is not rows.
     patch: Option<tool_text::ToolText>,
     /// Which of the selected patch's folds are open and whether it is shown
@@ -99,9 +101,14 @@ pub(super) struct State {
 struct Seek {
     /// The id of the item that made the edit.
     item: String,
-    /// The file's first page, with its patches read for drawing: what is
-    /// shown if no page lists the edit, as for a file chosen from the list.
-    first: Option<(Arc<chat::FileChangePage>, Arc<[patch_view::PatchModel]>)>,
+    /// The file's first page, with its patches read for drawing and the
+    /// theme they are coloured in: what is shown if no page lists the edit,
+    /// as for a file chosen from the list.
+    first: Option<(
+        Arc<chat::FileChangePage>,
+        Arc<[patch_view::PatchModel]>,
+        crate::settings::SyntaxTheme,
+    )>,
     /// The page to read next, until it is asked for.
     next: Option<chat::FilePatchCursor>,
     /// The revision of the file's edits the pages are read at.
@@ -220,6 +227,22 @@ impl State {
         self.seek.as_mut()?.next.take()
     }
 
+    /// Starts the edit asked for by name over from the file's first page,
+    /// as reading the file's edits again from the start does: the pages
+    /// read before are of another revision.
+    fn reseek(&mut self) {
+        if let Some(seek) = &mut self.seek {
+            seek.first = None;
+            seek.next = None;
+        }
+    }
+
+    /// Whether the shown page's patches are coloured in another theme than
+    /// `theme`, as a page read while the theme changed is.
+    pub(super) fn coloured_otherwise(&self, theme: crate::settings::SyntaxTheme) -> bool {
+        self.page().is_some() && self.theme != theme
+    }
+
     fn request(&mut self, read: Read<'_>) -> u64 {
         let id = NEXT_REVIEW_REQUEST.fetch_add(1, Ordering::Relaxed);
         let previous = match read {
@@ -245,12 +268,14 @@ impl State {
         id
     }
 
-    /// `models` are the patches of a page reply, read by [`prepare`].
+    /// `models` are the patches of a page reply, read by [`prepare`] in
+    /// `theme`.
     pub(super) fn complete(
         &mut self,
         id: u64,
         result: Result<chat::FileChangeReply, String>,
         models: Arc<[patch_view::PatchModel]>,
+        theme: crate::settings::SyntaxTheme,
     ) -> bool {
         if !self.waiting.remove(&id) {
             return false;
@@ -272,9 +297,11 @@ impl State {
                 // and sought on the pages after it, as [`Self::seeking`]
                 // says, without showing the pages before. One on none of
                 // them, such as an edit too large for the store to list,
-                // leaves the file's first page shown.
+                // leaves the file's first page shown. A page that reports
+                // why the edits could not be read, such as their having
+                // changed while they were read, is shown as it is.
                 let mut page = Arc::new(page);
-                let mut models = models;
+                let (mut models, mut theme) = (models, theme);
                 if let Some(seek) = &mut self.seek {
                     match page
                         .patches
@@ -286,16 +313,18 @@ impl State {
                             self.seek = None;
                         }
                         None => match page.next.clone() {
-                            Some(next) => {
+                            Some(next) if page.error.is_none() => {
                                 seek.next = Some(next);
                                 seek.revision = page.revision;
-                                seek.first.get_or_insert((page, models));
+                                seek.first.get_or_insert((page, models, theme));
                                 return true;
                             }
-                            None => {
-                                if let Some((first, first_models)) = seek.first.take() {
-                                    self.patch_request = Some(first.request_id);
-                                    (page, models) = (first, first_models);
+                            _ => {
+                                if page.error.is_none()
+                                    && let Some(first) = seek.first.take()
+                                {
+                                    self.patch_request = Some(first.0.request_id);
+                                    (page, models, theme) = first;
                                 }
                                 self.seek = None;
                             }
@@ -304,6 +333,7 @@ impl State {
                 }
                 self.page = Some(page);
                 self.models = models;
+                self.theme = theme;
                 self.sync();
                 return true;
             }
@@ -356,12 +386,18 @@ impl State {
     /// Takes `models`, the shown page's patches coloured again, unless the
     /// page has changed since they were read. Folds stay as they were: the
     /// rows are the same.
-    pub(super) fn recoloured(&mut self, id: u64, models: Arc<[patch_view::PatchModel]>) {
+    pub(super) fn recoloured(
+        &mut self,
+        id: u64,
+        models: Arc<[patch_view::PatchModel]>,
+        theme: crate::settings::SyntaxTheme,
+    ) {
         if self
             .page()
             .is_some_and(|page| page.request_id == id && page.patches.len() == models.len())
         {
             self.models = models;
+            self.theme = theme;
         }
     }
 
@@ -1122,6 +1158,9 @@ impl Cagents {
                 .find(|file| file.key == key)
                 .map_or(0, |file| file.revision)
         };
+        if cursor.is_none() {
+            runtime.changes.reseek();
+        }
         let id = runtime.changes.request(Read::Edits);
         send(
             target,
@@ -1175,7 +1214,7 @@ impl State {
             |_| Arc::from([]),
             |reply| prepare(reply, crate::settings::SyntaxTheme::default()),
         );
-        self.complete(id, result, models)
+        self.complete(id, result, models, crate::settings::SyntaxTheme::default())
     }
 
     /// Opens `page`'s file with the page loaded, as a reply to its request.
@@ -1448,6 +1487,57 @@ mod tests {
         assert_eq!(state.patch_index, 0);
         assert_eq!(state.loaded_patch, Some((first, 0)));
         assert_eq!(state.seeking(), None);
+
+        // The first page read in another theme is coloured again once
+        // shown, though the last page was read in the current one.
+        use crate::settings::SyntaxTheme;
+        state.select_edit(key("src/lib.rs"), "edit-99".into());
+        let first = state.request(Read::Edits);
+        let reply = paged(first, None, Some(&cursor));
+        let models = prepare(&reply, SyntaxTheme::Mocha);
+        assert!(state.complete(first, Ok(reply), models, SyntaxTheme::Mocha));
+        state.seeking();
+        let last = state.request(Read::Edits);
+        assert!(state.receive(last, Ok(paged(last, None, None))));
+        assert_eq!(state.page().map(|page| page.request_id), Some(first));
+        assert!(state.coloured_otherwise(SyntaxTheme::default()));
+
+        // Reading the file again from the start forgets the pages read
+        // before, which are of another revision.
+        state.select_edit(key("src/lib.rs"), "edit-99".into());
+        let stale = state.request(Read::Edits);
+        assert!(state.receive(stale, Ok(paged(stale, None, Some(&cursor)))));
+        state.reseek();
+        assert_eq!(state.seeking(), None);
+        let first = state.request(Read::Edits);
+        assert!(state.receive(first, Ok(paged(first, None, Some(&cursor)))));
+        assert_eq!(state.seeking(), Some(cursor.clone()));
+        let last = state.request(Read::Edits);
+        assert!(state.receive(last, Ok(paged(last, None, None))));
+        assert_eq!(
+            state.page().map(|page| page.request_id),
+            Some(first),
+            "the page read again, not the one before it"
+        );
+
+        // A page that says why the edits could not be read is shown, not
+        // traded for the first page.
+        state.select_edit(key("src/lib.rs"), "edit-99".into());
+        let first = state.request(Read::Edits);
+        assert!(state.receive(first, Ok(paged(first, None, Some(&cursor)))));
+        state.seeking();
+        let failed = state.request(Read::Edits);
+        let chat::FileChangeReply::Patches(mut page) = paged(failed, None, None) else {
+            unreachable!()
+        };
+        page.patches.clear();
+        page.error = Some("Reported edits changed".into());
+        assert!(state.receive(failed, Ok(chat::FileChangeReply::Patches(page))));
+        assert_eq!(
+            state.page().and_then(|page| page.error.as_deref()),
+            Some("Reported edits changed")
+        );
+        assert_eq!(state.seeking(), None);
     }
 
     #[test]
@@ -1465,9 +1555,10 @@ mod tests {
             state.page().unwrap(),
             crate::settings::SyntaxTheme::default(),
         );
-        state.recoloured(id + 1, recoloured.clone());
+        let theme = crate::settings::SyntaxTheme::default();
+        state.recoloured(id + 1, recoloured.clone(), theme);
         assert!(!Arc::ptr_eq(&state.models, &recoloured), "another page's");
-        state.recoloured(id, recoloured.clone());
+        state.recoloured(id, recoloured.clone(), theme);
         assert!(Arc::ptr_eq(&state.models, &recoloured));
         assert!(
             state.patch_view != patch_view::ViewState::default(),
@@ -1495,6 +1586,7 @@ mod tests {
                 chat::failure::actor_transport::DEADLINE
             )),
             Arc::from([]),
+            crate::settings::SyntaxTheme::default(),
         );
         assert!(
             matches!(&state.files_error, Some(LoadError::Other(message)) if message == UNANSWERED)
@@ -1504,6 +1596,7 @@ mod tests {
             request,
             Err("File identity exceeds the limit".into()),
             Arc::from([]),
+            crate::settings::SyntaxTheme::default(),
         );
         assert!(
             matches!(&state.edits_error, Some(LoadError::Other(message)) if message == "File identity exceeds the limit")

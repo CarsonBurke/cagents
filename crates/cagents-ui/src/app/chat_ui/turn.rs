@@ -1457,36 +1457,52 @@ pub(super) fn names_path(content: &ItemContent, title: Option<&Title>) -> bool {
     }
 }
 
+/// The file an edit's `path` names, as one key whether it is named
+/// relative to `directory`, the conversation's folder, or in full within
+/// it: relative to the folder there, and as written elsewhere, without `.`
+/// or repeated separators. A `..` is kept, as the host keeps it, since a
+/// link before it decides where it leads. A path already in that form, as
+/// most are, is borrowed.
+pub(super) fn edited_file<'a>(path: &'a str, directory: &std::path::Path) -> Cow<'a, str> {
+    use std::path::{Component, Path};
+    let named = Path::new(path);
+    let within = named
+        .is_absolute()
+        .then(|| named.strip_prefix(directory).ok())
+        .flatten()
+        .unwrap_or(named);
+    let parts = || {
+        within
+            .components()
+            .filter(|part| !matches!(part, Component::CurDir | Component::RootDir))
+    };
+    // A path is its own key where its text is just its parts, one
+    // separator apart.
+    let text = within.to_str().unwrap_or(path);
+    let written = text.strip_prefix('/').unwrap_or(text);
+    if written
+        .split('/')
+        .eq(parts().map(|part| part.as_os_str().to_str().unwrap_or_default()))
+    {
+        return Cow::Borrowed(text);
+    }
+    let mut key = String::with_capacity(text.len());
+    if within.has_root() {
+        key.push('/');
+    }
+    for (index, part) in parts().enumerate() {
+        if index > 0 {
+            key.push('/');
+        }
+        key.push_str(&part.as_os_str().to_string_lossy());
+    }
+    Cow::Owned(key)
+}
+
 /// A path as a step row shows it: relative to the working directory when it
 /// is inside it, as the agent itself would name it, and otherwise from the
 /// home directory or the root, so it still reads as lying outside.
 ///
-/// The file an edit's `path` names: in full, against `directory` where it is
-/// relative, and without `.` or repeated separators, so a path relative to
-/// the conversation's folder and the same path in full are one file. A `..`
-/// is kept, as the host keeps it, since a link before it decides where it
-/// leads.
-pub(super) fn edited_file<'a>(path: &'a str, directory: &std::path::Path) -> Cow<'a, str> {
-    use std::path::{Component, Path, PathBuf};
-    let named = Path::new(path);
-    let full = if named.is_relative() && directory.is_absolute() {
-        Cow::Owned(directory.join(named))
-    } else {
-        Cow::Borrowed(named)
-    };
-    let mut normal = PathBuf::new();
-    for component in full.components() {
-        match component {
-            Component::CurDir => {}
-            other => normal.push(other.as_os_str()),
-        }
-    }
-    match normal.into_os_string().into_string() {
-        Ok(normal) if normal != path => Cow::Owned(normal),
-        _ => Cow::Borrowed(path),
-    }
-}
-
 /// An absolute path is read as written, without resolving links, but with
 /// `.`, `..` and repeated separators taken out, so `/work/../etc/x` is not
 /// shown as though it lay in `/work`.
@@ -1858,6 +1874,23 @@ fn first_line_of(command: &str) -> &str {
 mod tests {
     use super::*;
     use crate::chat::{ChangeKind, CommandAction, FileChange};
+
+    #[test]
+    fn a_file_named_in_full_within_the_folder_is_the_file_named_relative_to_it() {
+        let folder = std::path::Path::new("/work/project");
+        let key = |path| edited_file(path, folder);
+        assert!(matches!(key("src/lib.rs"), Cow::Borrowed("src/lib.rs")));
+        assert_eq!(key("/work/project/src/lib.rs"), "src/lib.rs");
+        assert!(matches!(key("/work/project/src/lib.rs"), Cow::Borrowed(_)));
+        assert_eq!(key("./src//lib.rs"), "src/lib.rs");
+        assert_eq!(key("/work/project/./src/lib.rs"), "src/lib.rs");
+        assert!(matches!(key("/etc/hosts"), Cow::Borrowed("/etc/hosts")));
+        assert_eq!(key("/etc//hosts"), "/etc/hosts");
+        // A `..` is kept: a link before it decides where it leads.
+        assert_eq!(key("../shared/lib.rs"), "../shared/lib.rs");
+        assert_eq!(key("/work/project/../shared/lib.rs"), "../shared/lib.rs");
+        assert_eq!(key("/work/projects/lib.rs"), "/work/projects/lib.rs");
+    }
 
     fn text(id: &str, role: Role, phase: Phase, thinking: bool) -> Item {
         Item {

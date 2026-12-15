@@ -227,11 +227,22 @@ impl Slot {
             return Some(slot.preview.get_or_init(|| Preview::read(patch)));
         }
         if !slot.asked.swap(true, Ordering::Relaxed) {
-            let (slots, owner) = (Arc::clone(slots), Arc::clone(owner));
+            // Held weakly, so an item replaced or dropped before its turn
+            // comes is not read at all.
+            let (slots, owner) = (Arc::downgrade(slots), Arc::downgrade(owner));
             READER.ask(Box::new(move || {
-                slots[index]
-                    .preview
-                    .get_or_init(|| Preview::read(diff(&owner, index)));
+                let (Some(slots), Some(owner)) = (slots.upgrade(), owner.upgrade()) else {
+                    return;
+                };
+                slots[index].preview.get_or_init(|| {
+                    // A patch that cannot be read shows no lines rather
+                    // than staying unread, or stopping the reader for
+                    // every card after it.
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        Preview::read(diff(&owner, index))
+                    }))
+                    .unwrap_or_default()
+                });
             }));
         }
         None
@@ -428,6 +439,9 @@ impl File {
                 if added == 1 { "line" } else { "lines" }
             ));
         }
+        if self.pending {
+            name.push_str(" · Reading the changes");
+        }
         name
     }
 
@@ -472,10 +486,13 @@ impl File {
         ];
         if self.pending {
             rows.push(
-                widget::Space::new()
-                    .width(Length::Fill)
-                    .height(PREVIEW_LINES as f32 * LINE_HEIGHT)
-                    .into(),
+                widget::container(design::caption("Reading…").line_height(
+                    iced::widget::text::LineHeight::Absolute(iced::Pixels(LINE_HEIGHT)),
+                ))
+                .padding(iced::Padding::ZERO.left(MARKER_WIDTH + space::XS))
+                .width(Length::Fill)
+                .height(PREVIEW_LINES as f32 * LINE_HEIGHT)
+                .into(),
             );
         }
         for (index, shown) in self.lines.iter().enumerate() {

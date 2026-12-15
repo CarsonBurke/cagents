@@ -917,8 +917,8 @@ pub enum Action {
     ChangePatches(Target, Option<chat::FilePatchCursor>),
     ChangePatch(Target, usize),
     /// Opens a file's edits where the conversation's changes are reviewed,
-    /// at the one made by the item with this id, from its card among those
-    /// of the exchange whose group has the last key.
+    /// at the one made by the item with this id, from its card, the control
+    /// named last.
     OpenEdit(Target, chat::FileChangeKey, String, String),
     /// Shows every edit card of the exchange whose group has this key, or
     /// only its first few again.
@@ -23893,13 +23893,18 @@ impl Cagents {
                     runtime.close_footer_menus();
                     runtime.changes.show();
                 } else {
-                    // Back to the card it was opened from, where it was.
+                    // Back to the card it was opened from, where it is
+                    // still drawn, and otherwise to the composer.
                     let back = runtime.changes.opened_from.take();
                     runtime.changes.close();
-                    return iced::widget::operation::focus(card_control_id(
-                        target.card,
-                        back.as_deref().unwrap_or("chat-composer"),
-                    ))
+                    let composer = card_control_id(target.card, "chat-composer");
+                    return match back {
+                        Some(back) => workspace_widget::focus_or(
+                            card_control_id(target.card, &back),
+                            composer,
+                        ),
+                        None => iced::widget::operation::focus(composer),
+                    }
                     .map(cosmic::Action::App);
                 }
                 return Task::batch([
@@ -23935,7 +23940,7 @@ impl Cagents {
                     }
                 }
             }
-            Action::OpenEdit(target, key, item, turn) => {
+            Action::OpenEdit(target, key, item, card) => {
                 if !matches!(self.cards.get(&target.card), Some(CardRuntime::Chat(runtime)) if runtime.target == target)
                 {
                     return Task::none();
@@ -23959,7 +23964,7 @@ impl Cagents {
                     .iter()
                     .find(|file| file.key == key)
                     .and_then(|file| file.resolved_path.clone());
-                runtime.changes.opened_from = Some(edits::card_control(&turn, &key.path));
+                runtime.changes.opened_from = Some(card);
                 runtime.changes.select_edit(key, item);
                 runtime.changes.resolved_path = resolved_path;
                 return Task::batch([
@@ -24029,24 +24034,26 @@ impl Cagents {
                 if let Some(runtime) = self.chat_runtime_mut(target)
                     && theme == runtime.syntax_theme
                 {
-                    runtime.changes.recoloured(id, models);
+                    runtime.changes.recoloured(id, models, theme);
                 }
             }
             Action::ChangesLoaded(target, id, result, models, theme) => {
                 let files = matches!(&result, Ok(chat::FileChangeReply::Files(_)));
                 if let Some(runtime) = self.chat_runtime_mut(target)
-                    && runtime.changes.complete(id, result, models)
+                    && runtime.changes.complete(id, result, models, theme)
                 {
                     // An edit opened from its card is on a later page.
                     if let Some(next) = runtime.changes.seeking() {
                         return self.chat_change_patches(target, Some(next));
                     }
-                    // The theme changed while the page was on its way.
-                    let recolour = if files || theme == runtime.syntax_theme {
-                        Task::none()
-                    } else {
-                        runtime.recolour_changes()
-                    };
+                    // The theme changed while the page shown, perhaps the
+                    // first of several read for an edit, was on its way.
+                    let recolour =
+                        if !files && runtime.changes.coloured_otherwise(runtime.syntax_theme) {
+                            runtime.recolour_changes()
+                        } else {
+                            Task::none()
+                        };
                     return Task::batch([
                         recolour,
                         iced::widget::scrollable::scroll_to(
