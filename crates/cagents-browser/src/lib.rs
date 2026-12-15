@@ -11,6 +11,7 @@
 //! for the UI to share.
 
 pub mod agent;
+pub mod cookies;
 #[cfg(feature = "engine")]
 pub mod drag;
 pub mod frames;

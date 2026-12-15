@@ -31,6 +31,8 @@ static EVENT_SOURCE_ID: AtomicU64 = AtomicU64::new(1);
 #[derive(Debug)]
 pub(crate) enum Command {
     Import(super::ImportRequest),
+    /// The person was offered the import the engine asked for.
+    ImportOffered,
     Navigate(Url),
     /// As [`Command::Navigate`], after forgetting what an agent may have left
     /// for the new address: see [`BrowserHandle::navigate_fresh`].
@@ -618,6 +620,14 @@ impl BrowserHandle {
 
     pub fn import_cookies(&self, request: super::ImportRequest) -> Result<(), BrowserError> {
         self.mailbox.send(Command::Import(request))
+    }
+
+    /// Says the person was offered the import [`BrowserEvent::OfferImport`]
+    /// asked for, so the profile doesn't ask again.
+    ///
+    /// [`BrowserEvent::OfferImport`]: super::BrowserEvent::OfferImport
+    pub fn import_offered(&self) -> Result<(), BrowserError> {
+        self.mailbox.send(Command::ImportOffered)
     }
     /// Registers a browser card on the selected engine's thread, starting that
     /// thread if it is not already running.

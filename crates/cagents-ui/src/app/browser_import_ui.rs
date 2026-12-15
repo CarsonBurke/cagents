@@ -264,6 +264,94 @@ mod tests {
         assert_eq!(app.durable.cards.len(), 1);
         assert_eq!(app.durable.cards[0].id, card);
     }
+
+    #[test]
+    fn a_persistent_profile_offers_the_import_only_when_it_asks() {
+        use crate::browser::{BrowserEvent, BrowserLifecycle, ImportOffer};
+        struct Engine;
+        impl Drop for Engine {
+            fn drop(&mut self) {
+                crate::browser::assume_imports_persist(None);
+            }
+        }
+        let _engine = Engine;
+        let notices = |app: &Cagents| {
+            use cosmic::iced::advanced::{
+                Layout, layout,
+                widget::{Operation, Tree},
+            };
+            struct Texts(String);
+            impl Operation for Texts {
+                fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+                    visit(self);
+                }
+                fn text(&mut self, _: Option<&widget::Id>, _: cosmic::iced::Rectangle, text: &str) {
+                    self.0.push_str(text);
+                    self.0.push('\n');
+                }
+            }
+            let mut dialog = app.browser_import_dialog().expect("the dialog is open");
+            let renderer = super::super::tests::headless_renderer();
+            let mut tree = Tree::new(dialog.as_widget());
+            let node = dialog.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(
+                    cosmic::iced::Size::ZERO,
+                    cosmic::iced::Size::new(900.0, 980.0),
+                ),
+            );
+            let mut texts = Texts(String::new());
+            dialog
+                .as_widget_mut()
+                .operate(&mut tree, Layout::new(&node), &renderer, &mut texts);
+            texts.0
+        };
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        drop(app.update(Message::BrowserImport(Action::Open)));
+        let card = app.durable.cards[0].id;
+        drop(app.update(Message::BrowserImport(Action::Cancel)));
+        let visible = || BrowserEvent::LifecycleChanged(BrowserLifecycle::Visible);
+
+        crate::browser::assume_imports_persist(Some(true));
+        // The profile hasn't asked: the page showing doesn't offer.
+        drop(app.handle_browser_event(card, visible()));
+        assert!(!app.browser_import.open());
+        drop(app.handle_browser_event(card, BrowserEvent::OfferImport(ImportOffer::KeyringLost)));
+        assert!(matches!(app.browser_import.phase, Phase::Intro));
+        let shown = notices(&app);
+        assert!(shown.contains("keyring isn't available"), "{shown}");
+        assert!(shown.contains("saved in the in-app browser"), "{shown}");
+        assert!(!shown.contains("app session"), "{shown}");
+        assert_eq!(app.browser_import.offer, None, "made once");
+        drop(app.update(Message::BrowserImport(Action::Cancel)));
+        drop(app.handle_browser_event(card, visible()));
+        assert!(!app.browser_import.open());
+        // Opened by hand, it gives no reason.
+        drop(app.update(Message::BrowserImport(Action::Open)));
+        assert!(!notices(&app).contains("keyring isn't available"));
+        drop(app.update(Message::BrowserImport(Action::Cancel)));
+
+        // A profile that asks while a dialog is open is offered when the
+        // page next shows.
+        drop(app.update(Message::BrowserImport(Action::Open)));
+        drop(app.handle_browser_event(card, BrowserEvent::OfferImport(ImportOffer::KeyringLost)));
+        assert!(!notices(&app).contains("keyring isn't available"));
+        drop(app.update(Message::BrowserImport(Action::Cancel)));
+        drop(app.handle_browser_event(card, visible()));
+        assert!(notices(&app).contains("keyring isn't available"));
+        drop(app.update(Message::BrowserImport(Action::Cancel)));
+
+        // Servo's imports last the session, which offers once.
+        crate::browser::assume_imports_persist(Some(false));
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        drop(app.update(Message::BrowserImport(Action::Open)));
+        let card = app.durable.cards[0].id;
+        assert!(notices(&app).contains("app session"));
+        drop(app.update(Message::BrowserImport(Action::Cancel)));
+        drop(app.handle_browser_event(card, visible()));
+        assert!(!app.browser_import.open(), "offered already");
+    }
 }
 
 pub struct Transfer {
@@ -301,7 +389,13 @@ pub enum Action {
 
 #[derive(Default)]
 pub(super) struct State {
+    /// The import was offered this session, which is when Servo's imports
+    /// last.
     pub(super) offered: bool,
+    /// The import CEF's profile asks to offer, until it is.
+    pub(super) offer: Option<crate::browser::ImportOffer>,
+    /// Why the import shown was offered, when the profile asked.
+    reason: Option<crate::browser::ImportOffer>,
     phase: Phase,
     generation: u64,
     cancel: Arc<AtomicBool>,
@@ -450,6 +544,17 @@ impl Cagents {
                     return Task::none();
                 }
                 self.browser_import.offered = true;
+                self.browser_import.reason = self.browser_import.offer.take();
+                if self.browser_import.reason.is_some()
+                    && let Some(CardRuntime::Browser(browser)) = self
+                        .cards
+                        .values()
+                        .find(|card| matches!(card, CardRuntime::Browser(_)))
+                {
+                    // The profile asks again at the next launch if this
+                    // doesn't reach it.
+                    let _ = browser.handle.import_offered();
+                }
                 self.browser_import.phase = Phase::Intro;
                 self.browser_import.confirm_cancel = false;
                 self.browser_import.errors.clear();
@@ -794,8 +899,15 @@ impl Cagents {
         } else {
             match &state.phase {
                 Phase::Intro => {
+                    if state.reason == Some(crate::browser::ImportOffer::KeyringLost) {
+                        content.push(notice_body("Your desktop keyring isn't available, so the in-app browser can't read the logins it saved with it. They may return once the keyring is back. Until then, you can import logins from another browser."));
+                    }
                     content.push(notice_body("Read cookie databases from browser profiles on this machine? This covers Chrome, Edge, Brave, Vivaldi, Opera, Helium and other Chromium-based browsers, and Firefox, LibreWolf, Floorp, Waterfox and Zen. You choose the sites before importing. Chromium-based browsers may ask to unlock your desktop keyring."));
-                    content.push(notice_body("Cookie values stay in this app's browser and are never sent to its terminal service. Source profiles are read-only. Imported logins apply to all in-app tabs for this app session; some sites may still require signing in."));
+                    content.push(notice_body(if crate::browser::imports_persist() {
+                        "Cookie values stay in this app's browser and are never sent to its terminal service. Source profiles are read-only. Imported logins are saved in the in-app browser for your tabs, not agents' pages; some sites may still require signing in."
+                    } else {
+                        "Cookie values stay in this app's browser and are never sent to its terminal service. Source profiles are read-only. Imported logins apply to all in-app tabs for this app session; some sites may still require signing in."
+                    }));
                     widget::row::with_children(vec![
                         button("Skip", Action::Cancel),
                         button("Scan local profiles", Action::Consent),

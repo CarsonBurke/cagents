@@ -13069,12 +13069,23 @@ impl Cagents {
     fn handle_browser_event(&mut self, id: CardId, event: BrowserEvent) -> Task<Message> {
         // Logins go to the person's profile, so only the person's page
         // offers them; an agent's page appearing doesn't interrupt with it.
-        if !self.browser_import.offered
+        // CEF's profile keeps them, and asks when to offer; Servo's last the
+        // session, which offers once.
+        if let BrowserEvent::OfferImport(reason) = event {
+            self.browser_import.offer = Some(reason);
+        }
+        let wanted = if crate::browser::imports_persist() {
+            self.browser_import.offer.is_some()
+        } else {
+            !self.browser_import.offered
+        };
+        if wanted
             && !self.modal_is_open()
             && self.card_browser_agent(id).is_none()
             && matches!(
                 event,
                 BrowserEvent::LifecycleChanged(crate::browser::BrowserLifecycle::Visible)
+                    | BrowserEvent::OfferImport(_)
             )
         {
             let _ = self.update_browser_import(browser_import_ui::Action::Open);
@@ -13270,6 +13281,8 @@ impl Cagents {
                 self.browser_document_started(id, arrival);
             }
             BrowserEvent::ContextMenu(menu) => tasks.push(self.open_browser_menu(id, menu)),
+            // Taken in above.
+            BrowserEvent::OfferImport(_) => {}
             BrowserEvent::FocusChanged(_) | BrowserEvent::TitleChanged(_) => {}
         }
         if durable_changed {

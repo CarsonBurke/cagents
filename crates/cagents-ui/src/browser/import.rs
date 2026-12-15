@@ -1,11 +1,17 @@
+//! An import of the person's sign-ins from another browser, as the
+//! application hands it to the browser engine, and what comes back.
+//!
+//! The CEF host sets the cookies in the person's own profile, where they
+//! persist; the cookies travel to it in a sealed memfd and never enter a
+//! message or a log (see [`cagents_browser::cookies`]).
+
+use std::sync::{Arc, atomic::AtomicBool};
+
+use cagents_browser::cookies as wire;
 use cagents_browser_import::{Cookie, SameSite};
-use std::{
-    collections::{BTreeSet, VecDeque},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-};
+
+/// Why the profile asks for the import to be offered.
+pub use cagents_browser::protocol::ImportOffer;
 
 #[derive(Clone, Debug, Default)]
 pub struct ImportReport {
@@ -17,6 +23,7 @@ pub struct ImportReport {
 
 pub struct ImportRequest {
     pub cookies: Vec<Cookie>,
+    /// Stops the import after the cookies already set.
     pub cancel: Arc<AtomicBool>,
     pub result: crossbeam_channel::Sender<Result<ImportReport, String>>,
 }
@@ -29,92 +36,62 @@ impl std::fmt::Debug for ImportRequest {
     }
 }
 
-pub(super) struct Pending {
-    cookies: VecDeque<Cookie>,
-    cancel: Arc<AtomicBool>,
-    result: crossbeam_channel::Sender<Result<ImportReport, String>>,
-    report: ImportReport,
-    sites: BTreeSet<String>,
+/// The cookies laid out for the CEF host. Values are moved, not copied.
+pub(super) fn to_wire(cookies: Vec<Cookie>) -> Vec<wire::Cookie> {
+    cookies
+        .into_iter()
+        .map(|cookie| wire::Cookie {
+            host: cookie.host,
+            domain: cookie.domain,
+            path: cookie.path,
+            name: cookie.name,
+            value: cookie.value,
+            secure: cookie.secure,
+            http_only: cookie.http_only,
+            same_site: match cookie.same_site {
+                SameSite::None => wire::SameSite::None,
+                SameSite::Lax => wire::SameSite::Lax,
+                SameSite::Strict => wire::SameSite::Strict,
+            },
+            expires: cookie.expires_unix,
+        })
+        .collect()
 }
 
-impl From<ImportRequest> for Pending {
-    fn from(request: ImportRequest) -> Self {
-        Self {
-            cookies: request.cookies.into(),
-            cancel: request.cancel,
-            result: request.result,
-            report: ImportReport::default(),
-            sites: BTreeSet::new(),
-        }
-    }
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zeroize::Zeroizing;
 
-impl Pending {
-    /// Bounded work per engine turn: input, close, and Servo wakeups continue
-    /// while a large selected profile is installed in the shared cookie jar.
-    pub fn step(&mut self, servo: &servo::Servo) -> bool {
-        for _ in 0..32 {
-            if self.cancel.load(Ordering::Relaxed) {
-                self.report.cancelled = true;
-                self.cookies.clear();
-                break;
-            }
-            let Some(imported) = self.cookies.pop_front() else {
-                break;
-            };
-            let scheme = if imported.secure { "https" } else { "http" };
-            let Ok(mut origin) = url::Url::parse(&format!("{scheme}://{}/", imported.host)) else {
-                self.report.skipped += 1;
-                continue;
-            };
-            origin.set_path(&imported.path);
-            let mut cookie = cookie::Cookie::new(imported.name.clone(), imported.value.to_string());
-            cookie.set_path(imported.path.clone());
-            if imported.domain {
-                cookie.set_domain(imported.host.clone());
-            }
-            cookie.set_secure(imported.secure);
-            cookie.set_http_only(imported.http_only);
-            // The engine enforces Lax and Strict at request time.
-            cookie.set_same_site(match imported.same_site {
-                SameSite::None => cookie::SameSite::None,
-                SameSite::Lax => cookie::SameSite::Lax,
-                SameSite::Strict => cookie::SameSite::Strict,
-            });
-            if let Some(expires) = imported.expires_unix {
-                match cookie::time::OffsetDateTime::from_unix_timestamp(expires) {
-                    Ok(expires) => cookie.set_expires(expires),
-                    Err(_) => {
-                        self.report.skipped += 1;
-                        continue;
-                    }
-                }
-            }
-            let manager = servo.site_data_manager();
-            manager.set_cookie_for_url(origin.clone(), cookie);
-            // Servo applies prefix and public-suffix policy. Count
-            // only accepted cookies, not merely messages sent to its jar.
-            if manager
-                .cookies_for_url(origin, net_traits::CookieSource::HTTP)
-                .iter()
-                .any(|cookie| {
-                    cookie.name() == imported.name
-                        && cookie.value() == imported.value.as_str()
-                        && cookie.path() == Some(imported.path.as_str())
-                })
-            {
-                self.sites.insert(imported.host);
-                self.report.cookies += 1;
-            } else {
-                self.report.skipped += 1;
-            }
-        }
-        if self.cookies.is_empty() {
-            self.report.sites = self.sites.len();
-            let _ = self.result.send(Ok(self.report.clone()));
-            true
-        } else {
-            false
-        }
+    #[test]
+    fn a_cookie_value_never_reaches_debug_output_or_a_message() {
+        const SECRET: &str = "hunter2-sign-in";
+        let cookie = || Cookie {
+            host: "example.test".into(),
+            domain: true,
+            path: "/".into(),
+            name: "sid".into(),
+            value: Zeroizing::new(SECRET.into()),
+            secure: true,
+            http_only: true,
+            same_site: SameSite::Lax,
+            expires_unix: Some(4_102_444_800),
+        };
+        let (result, _) = crossbeam_channel::bounded(1);
+        let request = ImportRequest {
+            cookies: vec![cookie()],
+            cancel: Arc::default(),
+            result,
+        };
+        let command = super::super::handle::Command::Import(request);
+        let wire = to_wire(vec![cookie()]);
+        let message =
+            serde_json::to_string(&cagents_browser::protocol::Request::ImportCookies { job: 1 })
+                .unwrap();
+        let rendered = format!("{command:?} {command:#?} {wire:?} {wire:#?} {message}");
+        assert!(!rendered.contains(SECRET), "{rendered}");
+        assert_eq!(wire[0].value.as_str(), SECRET, "the value itself travels");
+        assert_eq!(wire[0].same_site, wire::SameSite::Lax);
+        assert_eq!(wire[0].expires, Some(4_102_444_800));
     }
 }

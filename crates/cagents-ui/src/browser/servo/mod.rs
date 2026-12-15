@@ -5,6 +5,7 @@
 //! it renders directly into its own child `wl_surface` while the constellation,
 //! resource threads and font/image caches behind the engine are shared.
 
+mod import;
 mod input;
 mod surface;
 
@@ -214,7 +215,7 @@ struct Engine {
     /// last webview closes would make the next card's engine unwind there and
     /// report [`ENGINE_PANIC_REASON`]. A closed webview is not runtime shutdown.
     servo: Option<servo::Servo>,
-    import: Option<super::import::Pending>,
+    import: Option<import::Pending>,
     /// `None` once the registry has released this engine's channel.
     registrations: Option<Receiver<Registration>>,
     wake_tx: Sender<()>,
@@ -646,6 +647,9 @@ impl Card {
                     "The browser import did not reach its shared runtime.".into(),
                 ));
             }
+            // Servo's imports last the session, so the application offers
+            // one each session itself.
+            Command::ImportOffered => {}
             Command::WakeCoalesced => {
                 return self.apply_coalesced(self.mailbox.drain_coalesced());
             }
