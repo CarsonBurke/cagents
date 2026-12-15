@@ -275,7 +275,7 @@ fn the_reviewer_moves_to_an_open_project_when_its_own_closes() {
         .apply(&ModelEdit::CloseProject { repository: home })
         .unwrap();
     let moves = service::move_stranded(&host).unwrap();
-    assert!(moves.waiting.is_empty());
+    assert!(moves.failed.is_empty());
     let moved = moves.moved;
     assert_eq!(moved.len(), 1);
     assert_eq!(moved[0].id, PERMISSION_REVIEWER_ID);

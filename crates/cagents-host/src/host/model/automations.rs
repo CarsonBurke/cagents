@@ -142,20 +142,27 @@ pub(super) fn close_project(
     repository: &str,
     now_ms: u64,
 ) -> Result<(), String> {
-    let records = tx
-        .prepare("SELECT record FROM automations WHERE repository=?1 AND deleted_ms IS NULL")
-        .map_err(|e| e.to_string())?
-        .query_map([repository], |row| row.get::<_, String>(0))
-        .map_err(|e| e.to_string())?
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(|e| e.to_string())?;
     // An automation answering prompts in every project isn't the closed
-    // project's alone: while another project is open it stays on, and moves
-    // there before it next runs (see `move_automation`).
+    // project's alone: while another project is open it stays on, untouched
+    // but for its channel, which the close removes, and moves there before
+    // it next runs (see `move_automation`). Closing the last open project
+    // turns off every one of them, including one whose earlier project
+    // closed and that hasn't moved yet.
     let another_open: bool = tx
         .query_row("SELECT EXISTS(SELECT 1 FROM projects)", [], |row| {
             row.get(0)
         })
+        .map_err(|e| e.to_string())?;
+    let records = tx
+        .prepare(
+            "SELECT record FROM automations WHERE deleted_ms IS NULL AND (repository=?1
+                 OR (NOT ?2 AND enabled=1 AND repository NOT IN (SELECT repository FROM projects)
+                     AND json_extract(record, '$.definition.permission_prompt.scope') = 'everywhere'))",
+        )
+        .map_err(|e| e.to_string())?
+        .query_map(params![repository, another_open], |row| row.get::<_, String>(0))
+        .map_err(|e| e.to_string())?
+        .collect::<rusqlite::Result<Vec<_>>>()
         .map_err(|e| e.to_string())?;
     for record in records {
         let mut automation: Automation = decode(&record)?;
@@ -163,7 +170,6 @@ pub(super) fn close_project(
             automation.channel = None;
             automation.updated_ms = now_ms;
             write_automation(tx, &automation)?;
-            automation_audit::record(tx, &automation, LifecycleCause::ProjectClosed, None)?;
             continue;
         }
         let was_enabled = automation.enabled;
@@ -1614,6 +1620,12 @@ impl Registry {
         automation.updated_ms = now_ms;
         write_revision(&tx, &automation, &target_identity)?;
         write_automation(&tx, &automation)?;
+        // Its project closing is what moved it, at this revision, and it
+        // is still on. One that is off was turned off by the close of the
+        // last open project, which already said so.
+        if automation.enabled {
+            automation_audit::record(&tx, &automation, LifecycleCause::ProjectClosed, None)?;
+        }
         tx.commit().map_err(|error| error.to_string())?;
         Ok(automation)
     }

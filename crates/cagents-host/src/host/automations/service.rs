@@ -568,15 +568,16 @@ pub(super) struct Moved {
 #[derive(Default)]
 pub(super) struct Moves {
     pub(super) moved: Vec<Moved>,
-    /// Those whose project closed that can't move yet; none of their runs
-    /// can start until they do.
-    pub(super) waiting: Vec<Uuid>,
+    /// Those that couldn't move, and why. Each is tried again at the next
+    /// look; until it moves, its runs are refused, so its prompts go to the
+    /// person.
+    pub(super) failed: Vec<(Uuid, String)>,
 }
 
 /// Moves each automation answering prompts in every project whose own
 /// project closed to the first open project, keeping it on or off. One
-/// still running, or whose idle agent can't be closed yet, moves at a later
-/// look. With no project open there is nowhere to move: closing the last
+/// still running moves at a later look, as does one whose idle agent can't
+/// be closed yet, reported in [`Moves::failed`]. With no project open there is nowhere to move: closing the last
 /// one turned them off. The caller holds shared control admission and is
 /// the only one starting their runs.
 pub(super) fn move_stranded(host: &SharedHost) -> Result<Moves, String> {
@@ -594,8 +595,9 @@ pub(super) fn move_stranded(host: &SharedHost) -> Result<Moves, String> {
         return Ok(moves);
     };
     for automation in stranded {
+        // It moves once its run is wound up; one held by an interrupted
+        // run answers nothing until the person resolves it.
         if automation.active_firing.is_some() || automation.blocked.is_some() {
-            moves.waiting.push(automation.id);
             continue;
         }
         let result =
@@ -622,14 +624,7 @@ pub(super) fn move_stranded(host: &SharedHost) -> Result<Moves, String> {
                 from: automation.revision,
                 to: after.revision,
             }),
-            Err(error) => {
-                tracing::warn!(
-                    %error,
-                    automation = %automation.id,
-                    "an automation answering prompts in every project can't move to an open project yet"
-                );
-                moves.waiting.push(automation.id);
-            }
+            Err(error) => moves.failed.push((automation.id, error)),
         }
     }
     Ok(moves)

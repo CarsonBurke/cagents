@@ -406,15 +406,11 @@ fn one_answering_in_every_project_moves_when_its_project_closes_and_stops_with_t
     let stranded = registry.automation(everywhere.id).unwrap();
     assert!(stranded.enabled);
     assert_eq!(stranded.revision, everywhere.revision);
-    let receipt = registry
+    // Nothing about it changed yet: no receipt until it moves.
+    let before_move = registry
         .automation_audit(everywhere.id, None, 1)
         .unwrap()
-        .events[0]
-        .clone();
-    assert_eq!(
-        (receipt.cause, receipt.enabled),
-        (LifecycleCause::ProjectClosed, true)
-    );
+        .events;
     let noticed: Vec<Uuid> = registry
         .pending_automation_notifications(10)
         .unwrap()
@@ -476,6 +472,17 @@ fn one_answering_in_every_project_moves_when_its_project_closes_and_stops_with_t
     assert_eq!(after.revision, stranded.revision + 1);
     assert_eq!(after.execution_revision, after.revision);
     assert_eq!(after.definition.agent.target.repository, other);
+    // The move, at its revision, is what the close did to it.
+    let receipt = registry
+        .automation_audit(everywhere.id, None, 1)
+        .unwrap()
+        .events[0]
+        .clone();
+    assert_ne!(Some(&receipt), before_move.first());
+    assert_eq!(
+        (receipt.cause, receipt.enabled, receipt.revision),
+        (LifecycleCause::ProjectClosed, true, after.revision)
+    );
     assert!(registry.stranded_automations().unwrap().is_empty());
     assert!(
         registry
@@ -526,4 +533,63 @@ fn closing_the_last_project_turns_one_answering_in_every_project_off() {
     // Off, it still moves to the next project opened, so it can be turned
     // back on there; it isn't turned on by itself.
     assert_eq!(registry.stranded_automations().unwrap().len(), 1);
+}
+
+#[test]
+fn closing_the_last_project_before_a_move_turns_it_off_with_a_notice() {
+    use crate::automations::LifecycleCause;
+    let (mut registry, directory, target) = fixture();
+    let everywhere = registry
+        .add_builtin(
+            PERMISSION_REVIEWER_ID,
+            builtin::default(PERMISSION_REVIEWER, target.clone()).unwrap(),
+            identity(),
+            Legacy {
+                enabled: true,
+                ..Legacy::default()
+            },
+            100,
+        )
+        .unwrap();
+    let open = |registry: &mut Registry, name: &str| {
+        let path = directory.path().join(name);
+        std::fs::create_dir(&path).unwrap();
+        registry
+            .apply(&ModelEdit::OpenProject {
+                repository: path.clone(),
+                name: name.into(),
+                kind: ProjectKind::Folder,
+            })
+            .unwrap();
+        path
+    };
+    let other = open(&mut registry, "other");
+    registry
+        .apply(&ModelEdit::CloseProject {
+            repository: target.repository.clone(),
+        })
+        .unwrap();
+    assert!(registry.automation(everywhere.id).unwrap().enabled);
+    // Its first project's close says nothing: it is still on.
+    assert!(
+        registry
+            .pending_automation_notifications(10)
+            .unwrap()
+            .is_empty()
+    );
+    // The last one closes before it moved there.
+    registry
+        .apply(&ModelEdit::CloseProject { repository: other })
+        .unwrap();
+    let closed = registry.automation(everywhere.id).unwrap();
+    assert!(!closed.enabled);
+    let notices = registry.pending_automation_notifications(10).unwrap();
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0].event().automation, everywhere.id);
+    assert_eq!(notices[0].event().cause, LifecycleCause::ProjectClosed);
+    // The next project opened takes it in, still off.
+    open(&mut registry, "next");
+    let stranded = registry.stranded_automations().unwrap();
+    assert_eq!(stranded.len(), 1);
+    assert!(!stranded[0].enabled);
 }

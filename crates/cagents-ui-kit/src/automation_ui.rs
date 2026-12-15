@@ -4374,7 +4374,6 @@ fn input<'a>(label: &'static str, value: &'a str, field: Field) -> Element<'a, A
         .spacing(space::XS)
         .into()
 }
-/// When `milliseconds` falls on the reader's calendar, as `Today at 08:30`.
 /// Which project a list row's automation belongs to. One answering prompts
 /// in every project belongs to none: its agent runs in whichever is open.
 fn scope_label(row: &Summary) -> std::borrow::Cow<'_, str> {
@@ -4386,6 +4385,7 @@ fn scope_label(row: &Summary) -> std::borrow::Cow<'_, str> {
     }
 }
 
+/// When `milliseconds` falls on the reader's calendar, as `Today at 08:30`.
 fn moment(calendar: &Calendar, milliseconds: u64) -> String {
     crate::ui_controls::timestamp_ms(milliseconds)
         .map_or_else(|| "Unavailable time".into(), |at| calendar.moment(at))
