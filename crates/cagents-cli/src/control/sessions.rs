@@ -827,10 +827,13 @@ fn members(
         return Err(unexpected_reply());
     };
     let now = now_ms();
-    let again = match channel {
+    let mut again = match channel {
         Some(channel) => format!("ls --channel {channel}"),
         None => "ls --channel".to_owned(),
     };
+    if answerers {
+        again.push_str(" --all");
+    }
     Ok(listing_output(
         "sessions",
         &members,
