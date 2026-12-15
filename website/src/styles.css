@@ -3523,6 +3523,14 @@ main:has(> .closing:last-child) + .footer {
   }
 }
 
+/* Says the still phone row scrolls, beside the next window peeking in. */
+.theme-hint {
+  display: none;
+  margin: -1.25rem 0 0;
+  color: var(--muted);
+  font-size: 0.875rem;
+}
+
 /* Still, a phone's wall is one row that swipes sideways. */
 @media (max-width: 640px) and (prefers-reduced-motion: reduce) {
   .theme-stage {
@@ -3533,6 +3541,11 @@ main:has(> .closing:last-child) + .footer {
     scroll-padding-inline: var(--gutter);
     scroll-snap-type: x mandatory;
     scrollbar-width: none;
+  }
+
+  .theme-stage:focus-visible {
+    outline: 2px solid var(--focus);
+    outline-offset: -2px;
   }
 
   .theme-wall {
@@ -3546,11 +3559,16 @@ main:has(> .closing:last-child) + .footer {
   .theme-card {
     scroll-snap-align: start;
   }
+
+  .theme-hint {
+    display: block;
+  }
 }
 
+
 /*
- * In motion, the wall runs past the column to the window's edges and each
- * row slides sideways as it crosses the screen, alternate rows the other way
+ * In motion, the wall spans the page's full width (the main element's, so
+ * a scrollbar doesn't push it off centre) and each row slides sideways as it crosses the screen, alternate rows the other way
  * and each at its own pace, rising to face the reader at the middle. The
  * page's own scroll drives it: nothing holds the page or listens to the
  * wheel. Each card's progress across the screen (view()) runs its
@@ -3559,10 +3577,17 @@ main:has(> .closing:last-child) + .footer {
  * instead, and the paused default holds each card at its middle.
  */
 @media (prefers-reduced-motion: no-preference) {
+  /* The page's width, without the scrollbar, for the stage's 100cqw. */
+  main:has(.theme-stage) {
+    container-type: inline-size;
+  }
+
+  /* A row facing the reader fits between the edge fades whole. */
   .theme-stage {
-    --card: clamp(15rem, 38vw, 38rem);
+    --fade: clamp(1.5rem, 6cqw, 6rem);
+    --card: min(38rem, (100cqw - 2 * var(--fade) - 2 * var(--gap-x)) / 3);
     position: relative;
-    margin-inline: calc(50% - 50vw);
+    margin-inline: calc(50% - 50cqw);
     padding: 1rem 0 3rem;
     overflow-x: clip;
   }
@@ -3575,7 +3600,7 @@ main:has(> .closing:last-child) + .footer {
     inset-block: 0;
     left: 0;
     z-index: 1;
-    width: clamp(1.5rem, 6vw, 6rem);
+    width: var(--fade);
     background: linear-gradient(90deg, var(--bg), transparent);
     content: "";
     pointer-events: none;
@@ -3594,7 +3619,7 @@ main:has(> .closing:last-child) + .footer {
   }
 
   .theme-card {
-    --drift: 24vw;
+    --drift: 24cqw;
     animation: theme-drift 1s linear -0.5s both paused;
     view-timeline: --theme-card;
   }
@@ -3604,11 +3629,11 @@ main:has(> .closing:last-child) + .footer {
   }
 
   .theme-card:nth-child(n + 4) {
-    --drift: -30vw;
+    --drift: -30cqw;
   }
 
   .theme-card:nth-child(n + 7) {
-    --drift: 27vw;
+    --drift: 27cqw;
   }
 
   @supports (animation-timeline: view()) {
@@ -3622,21 +3647,24 @@ main:has(> .closing:last-child) + .footer {
   }
 }
 
+/* Three phone windows side by side would be too small to read, so they
+   run past the screen's edges and slide far enough that each edge window
+   comes whole into view while its row is fully lit. */
 @media (max-width: 640px) and (prefers-reduced-motion: no-preference) {
   .theme-stage {
-    --card: 46vw;
+    --card: 46cqw;
   }
 
   .theme-card {
-    --drift: 48vw;
+    --drift: 76cqw;
   }
 
   .theme-card:nth-child(n + 4) {
-    --drift: -60vw;
+    --drift: -90cqw;
   }
 
   .theme-card:nth-child(n + 7) {
-    --drift: 54vw;
+    --drift: 82cqw;
   }
 }
 
@@ -3648,8 +3676,8 @@ main:has(> .closing:last-child) + .footer {
     opacity: 0.2;
   }
 
-  30%,
-  70% {
+  25%,
+  75% {
     opacity: 1;
   }
 

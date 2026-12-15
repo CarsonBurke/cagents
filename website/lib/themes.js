@@ -195,10 +195,11 @@ export function renderThemeShowcase(head, list = themes()) {
   return `
         <div class="theme-showcase">
 ${head}
-          <div class="theme-stage">
+          <div class="theme-stage" role="group" aria-label="Themes">
             <ol class="theme-wall">${cards}
             </ol>
           </div>
+          <p class="theme-hint" aria-hidden="true">Scroll sideways for all nine themes</p>
         </div>`;
 }
 
