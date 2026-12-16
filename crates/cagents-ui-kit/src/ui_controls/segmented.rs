@@ -192,7 +192,7 @@ pub fn segmented_tabs<'a, Message: Clone + 'a>(
 ) -> Element<'a, Message> {
     let items: Vec<Element<'a, Message>> = segments
         .into_iter()
-        .map(|segment| build_segment(segment, false, false, TAB_SEGMENT_HEIGHT))
+        .map(|segment| build_segment(segment, false, false, false, TAB_SEGMENT_HEIGHT))
         .collect();
     widget::container(
         widget::row::with_children(items)
@@ -211,7 +211,7 @@ pub fn segmented_compact<'a, Message: Clone + 'a>(
 ) -> Element<'a, Message> {
     let items: Vec<Element<'a, Message>> = segments
         .into_iter()
-        .map(|segment| build_segment(segment, true, false, COMPACT_SEGMENT_HEIGHT))
+        .map(|segment| build_segment(segment, true, false, false, COMPACT_SEGMENT_HEIGHT))
         .collect();
     widget::container(
         widget::row::with_children(items)
@@ -232,9 +232,18 @@ pub fn segmented_full_width<'a, Message: Clone + 'a>(
     segments: Vec<Segment<'a, Message>>,
     compact_text: bool,
 ) -> Element<'a, Message> {
+    let proportional = segments.len() > 4;
     let items: Vec<Element<'a, Message>> = segments
         .into_iter()
-        .map(|segment| build_segment(segment, compact_text, true, COMPACT_SEGMENT_HEIGHT))
+        .map(|segment| {
+            build_segment(
+                segment,
+                compact_text,
+                true,
+                proportional,
+                COMPACT_SEGMENT_HEIGHT,
+            )
+        })
         .collect();
     widget::container(
         widget::row::with_children(items)
@@ -252,6 +261,7 @@ fn build_segment<'a, Message: Clone + 'a>(
     segment: Segment<'a, Message>,
     compact_text: bool,
     fill_width: bool,
+    proportional: bool,
     height: f32,
 ) -> Element<'a, Message> {
     let Segment {
@@ -295,8 +305,12 @@ fn build_segment<'a, Message: Clone + 'a>(
     };
 
     let width = if fill_width {
-        let weight = (label_chars.max(3) + 3).min(u16::MAX as usize) as u16;
-        Length::FillPortion(weight)
+        if proportional {
+            let weight = (label_chars.max(3) + 3).min(u16::MAX as usize) as u16;
+            Length::FillPortion(weight)
+        } else {
+            Length::Fill
+        }
     } else {
         Length::Shrink
     };

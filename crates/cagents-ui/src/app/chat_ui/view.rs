@@ -12158,6 +12158,19 @@ fn model_list<'a>(
                 })
             })
             .flatten();
+        let explicit_default_selected = default_resolved_label.as_deref().is_some_and(|resolved| {
+            models.iter().any(|row| {
+                let row_selected =
+                    provider == current.0 && row.model.map(|model| model.id.as_str()) == current.1;
+                row_selected
+                    && row.model.is_some_and(|model| {
+                        model.id != "default"
+                            && model_choice_label(model)
+                                .as_ref()
+                                .eq_ignore_ascii_case(resolved)
+                    })
+            })
+        });
         for row in models {
             let selected =
                 provider == current.0 && row.model.map(|model| model.id.as_str()) == current.1;
@@ -12171,19 +12184,32 @@ fn model_list<'a>(
                     None,
                 ),
             };
+            let is_default_alias = matches!(id, None | Some("default"));
+            if explicit_default_selected && is_default_alias && !selected {
+                continue;
+            }
             if !selected
-                && !matches!(id, None | Some("default"))
+                && !is_default_alias
                 && default_resolved_label
                     .as_deref()
                     .is_some_and(|resolved| resolved.eq_ignore_ascii_case(raw_title.as_ref()))
             {
                 continue;
             }
-            let (title, tag) = match (id, default_display_parts(raw_title.as_ref())) {
-                (None | Some("default"), Some(resolved)) => (
+            let (title, tag) = match (is_default_alias, default_display_parts(raw_title.as_ref())) {
+                (true, Some(resolved)) => (
                     Cow::Owned(resolved.to_owned()),
                     Some(Cow::Borrowed("Default")),
                 ),
+                (false, _)
+                    if explicit_default_selected
+                        && selected
+                        && default_resolved_label.as_deref().is_some_and(|resolved| {
+                            resolved.eq_ignore_ascii_case(raw_title.as_ref())
+                        }) =>
+                {
+                    (raw_title.clone(), Some(Cow::Borrowed("Default")))
+                }
                 _ => (raw_title.clone(), None),
             };
             // Under a heading for each provider the default's own name

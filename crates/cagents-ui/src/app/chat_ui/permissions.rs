@@ -586,7 +586,7 @@ fn permissions_surface(
         widget::column::with_children(content).spacing(design::POPOVER_SECTION_GAP),
         card_control_id(card, "chat-permissions-scroll"),
         440.0,
-        space::XS + space::XXS,
+        space::XXS,
     ))
     .id(card_control_id(card, "chat-permissions-surface"))
     .width(crate::ui_controls::scrolling_width(
