@@ -717,10 +717,9 @@ async fn unavailable_explicit_file_protection_replaces_pixels_and_fences_old_rea
     assert!(matches!(
         runtime.document,
         DocumentState::Image {
-            width: 3,
-            height: 1,
+            ref image,
             ..
-        }
+        } if image.width == 3 && image.height == 1
     ));
     assert_eq!(
         runtime.worktree_protection.as_ref().unwrap().directory(),
@@ -6845,7 +6844,15 @@ fn image_preview_never_enters_edit_save_or_language_server_pipelines() {
             content: FileContent::Image {
                 width: 1,
                 height: 1,
-                rgba: vec![255, 0, 0, 255].into(),
+                file_bytes: 0,
+                has_transparency: false,
+                tiles: vec![crate::editor::ImageTile {
+                    x: 0,
+                    y: 0,
+                    width: 1,
+                    height: 1,
+                    rgba: vec![255, 0, 0, 255].into(),
+                }],
             },
         }),
     }));
@@ -9505,7 +9512,15 @@ fn opening_an_image_reconciles_the_mounted_file_list_and_renders_pixels() {
             content: FileContent::Image {
                 width: 1,
                 height: 1,
-                rgba: vec![200, 20, 40, 255].into(),
+                file_bytes: 0,
+                has_transparency: false,
+                tiles: vec![crate::editor::ImageTile {
+                    x: 0,
+                    y: 0,
+                    width: 1,
+                    height: 1,
+                    rgba: vec![200, 20, 40, 255].into(),
+                }],
             },
         }),
     });
@@ -14855,4 +14870,131 @@ fn markdown_preview_scroll_survives_diff_transitions_and_non_matching_fragment()
     assert_eq!(runtime.source_surface, SourceSurface::Diff);
     assert_eq!(runtime.viewports.preview, 640.0);
     assert_eq!(runtime.preview_scroll_seen.get(), None);
+}
+
+#[test]
+fn tall_screenshot_defaults_to_fit_width_and_supports_zoom_controls() {
+    use crate::editor::{
+        IMAGE_TILE_SIZE, ImageTile, ImageZoom, MAX_IMAGE_FILE_BYTES, OversizeKind,
+    };
+    use iced::advanced::renderer::Headless;
+    use iced::{Rectangle, Size, advanced::widget::tree as widget_tree, mouse};
+
+    let card = CardId::new();
+    let (mut runtime, identity) = RepositoryRuntime::selection_fixture(card, "index1440.png");
+
+    // 1440 × 6000 tiled full-page screenshot (3 GPU-safe tiles)
+    let tiles = vec![
+        ImageTile {
+            x: 0,
+            y: 0,
+            width: 1440,
+            height: IMAGE_TILE_SIZE,
+            rgba: vec![200u8; 1440 * IMAGE_TILE_SIZE as usize * 4].into(),
+        },
+        ImageTile {
+            x: 0,
+            y: IMAGE_TILE_SIZE,
+            width: 1440,
+            height: IMAGE_TILE_SIZE,
+            rgba: vec![180u8; 1440 * IMAGE_TILE_SIZE as usize * 4].into(),
+        },
+        ImageTile {
+            x: 0,
+            y: IMAGE_TILE_SIZE * 2,
+            width: 1440,
+            height: 6000 - IMAGE_TILE_SIZE * 2,
+            rgba: vec![160u8; 1440 * (6000 - IMAGE_TILE_SIZE * 2) as usize * 4].into(),
+        },
+    ];
+    drop(runtime.update(RepositoryAction::FileLoaded {
+        identity: identity.clone(),
+        result: Ok(LoadedFile {
+            source: "index1440.png".into(),
+            content: FileContent::Image {
+                width: 1440,
+                height: 6000,
+                file_bytes: 1_500_000,
+                has_transparency: false,
+                tiles,
+            },
+        }),
+    }));
+
+    assert!(matches!(
+        runtime.document,
+        DocumentState::Image {
+            zoom: ImageZoom::FitWidth,
+            file_bytes: 1_500_000,
+            ref image,
+            ..
+        } if image.width == 1440 && image.height == 6000 && image.tiles.len() == 3
+    ));
+
+    // Switch through Fit, 100%, and stepped zoom levels and render each state
+    // through the headless renderer to verify layout/draw stability.
+    let mut renderer = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(cosmic::Renderer::new(
+            iced::Font::default(),
+            iced::Pixels(14.0),
+            Some("tiny-skia"),
+        ))
+        .unwrap();
+    let viewport = Rectangle::new(iced::Point::ORIGIN, Size::new(1000.0, 720.0));
+    let theme = cosmic::theme::Theme::dark();
+    let style = renderer::Style::default();
+    let mut tree = {
+        let element = view(card, &runtime);
+        widget_tree::Tree::new(element.as_widget())
+    };
+
+    for target_zoom in [
+        ImageZoom::FitWidth,
+        ImageZoom::Fit,
+        ImageZoom::actual(),
+        ImageZoom::actual().larger().unwrap(),
+        ImageZoom::actual().smaller().unwrap(),
+    ] {
+        drop(runtime.update(RepositoryAction::ImageZoom {
+            card,
+            zoom: target_zoom,
+        }));
+        assert!(matches!(
+            runtime.document,
+            DocumentState::Image { zoom, .. } if zoom == target_zoom
+        ));
+        let mut element = view(card, &runtime);
+        tree.diff(element.as_widget_mut());
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, viewport.size()),
+        );
+        element.as_widget().draw(
+            &tree,
+            &mut renderer,
+            &theme,
+            &style,
+            layout::Layout::new(&node),
+            mouse::Cursor::Unavailable,
+            &viewport,
+        );
+    }
+
+    // Oversize images report their dedicated image limit, not the text limit.
+    let detail = read_only_detail(
+        Path::new("huge.png"),
+        &ReadOnlyReason::Oversize {
+            bytes: MAX_IMAGE_FILE_BYTES + 1,
+            limit: MAX_IMAGE_FILE_BYTES,
+            kind: OversizeKind::Image,
+        },
+    );
+    assert!(
+        detail.contains("images are limited to"),
+        "unexpected oversize image detail: {detail}"
+    );
 }

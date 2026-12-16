@@ -178,14 +178,7 @@ fn render_one_cancellable(
         if !required.is_finite() || required > available as f64 {
             return Err("Diagrams exceed this document's 32 MiB preview budget.".into());
         }
-        let crate::editor::FileContent::Image {
-            width,
-            height,
-            rgba,
-        } = crate::editor::decode_svg(svg.as_bytes())?
-        else {
-            unreachable!()
-        };
+        let (width, height, rgba) = crate::editor::decode_svg_rgba(svg.as_bytes())?;
         let bytes = rgba.len();
         if bytes > available {
             return Err("Diagrams exceed this document's preview budget.".into());

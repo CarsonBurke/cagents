@@ -771,3 +771,82 @@ async fn an_adopted_save_that_was_lost_cannot_replace_a_later_one() {
     assert!(!runtime.is_dirty());
     assert_eq!(text(&runtime), "!first\n");
 }
+
+#[tokio::test]
+async fn device_images_above_8mib_use_the_dedicated_image_limit() {
+    use crate::editor::{MAX_EDITABLE_FILE_BYTES, MAX_IMAGE_FILE_BYTES, OversizeKind};
+    use std::io::Cursor;
+
+    let mut png = Vec::new();
+    image::RgbaImage::from_pixel(4, 4, image::Rgba([20, 40, 60, 255]))
+        .write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
+        .unwrap();
+    let iend_offset = png.len() - 12;
+    let pad_len = (MAX_EDITABLE_FILE_BYTES as usize) + 1024;
+    let mut big_png = Vec::with_capacity(png.len() + pad_len + 12);
+    big_png.extend_from_slice(&png[..iend_offset]);
+    big_png.extend_from_slice(&(pad_len as u32).to_be_bytes());
+    big_png.extend_from_slice(b"tESt");
+    big_png.extend(std::iter::repeat_n(b'a', pad_len));
+    big_png.extend_from_slice(&0u32.to_be_bytes());
+    big_png.extend_from_slice(&png[iend_offset..]);
+
+    let device = FixtureDevice::default();
+    device.state().files.insert("large.png".into(), big_png);
+    let (mut runtime, card) = device_pane(&device);
+    open(&mut runtime, card, "large.png").await;
+    assert!(matches!(
+        runtime.document,
+        DocumentState::Image { ref image, .. } if image.width == 4 && image.height == 4
+    ));
+
+    // A PNG header reporting a file larger than MAX_IMAGE_FILE_BYTES is refused
+    // under OversizeKind::Image without downloading the body.
+    struct OversizePngSession;
+    impl DeviceSession for OversizePngSession {
+        fn entries(&mut self, path: &Path) -> Result<(PathBuf, Vec<Entry>), String> {
+            Ok((path.to_owned(), Vec::new()))
+        }
+
+        fn repository(&mut self, request: RepositoryRequest) -> Result<RepositoryReply, String> {
+            match request {
+                RepositoryRequest::ReadFile(read) => {
+                    Ok(RepositoryReply::File(FileReadReply::Part {
+                        source: read.path,
+                        fingerprint: FileFingerprint {
+                            device: 1,
+                            inode: 2,
+                            length: MAX_IMAGE_FILE_BYTES + 1,
+                            modified: 1,
+                            changed: 1,
+                        },
+                        revision: None,
+                        total: MAX_IMAGE_FILE_BYTES + 1,
+                        bytes: b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR".to_vec(),
+                    }))
+                }
+                other => Err(format!("unexpected request: {other:?}")),
+            }
+        }
+
+        fn lost(&self) -> bool {
+            false
+        }
+    }
+    let mut session = OversizePngSession;
+    let (loaded, _revision) = super::read(
+        &mut session,
+        Path::new(WORKTREE),
+        Path::new("too-big.png"),
+        crate::editor::PdfTone::Original,
+    )
+    .unwrap();
+    assert!(matches!(
+        loaded.content,
+        FileContent::ReadOnly(ReadOnlyReason::Oversize {
+            limit: MAX_IMAGE_FILE_BYTES,
+            kind: OversizeKind::Image,
+            ..
+        })
+    ));
+}
