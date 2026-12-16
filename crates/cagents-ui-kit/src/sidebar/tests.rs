@@ -9627,6 +9627,7 @@ fn in_progress_rows_say_where_they_are() {
     navigation_rows(Layout::new(&node), &mut grid);
     assert_eq!(grid.len(), 3, "the header and two rows");
     let status = grid[0].1[2];
+    let chevron = grid[0].1[3];
     let count = drawn_texts(section(), 260.0)
         .into_iter()
         .find(|(text, _)| text == "2")
@@ -9637,13 +9638,17 @@ fn in_progress_rows_say_where_they_are() {
         label.contains(count.center()) && count.x + count.width <= status.x,
         "the count follows the label, as the Worktrees header's does: {count:?} in {label:?}"
     );
-    // The header has no indicator while unfolded and keeps no room for
-    // one; its rows' spinners end where every row's indicator does.
+    assert!(
+        chevron.x >= status.x + status.width,
+        "disclosure chevron sits on the right: {chevron:?} after {status:?}"
+    );
+    // The header's disclosure chevron sits at the trailing edge where its
+    // rows' spinners end.
     for (_, slots) in &grid[1..] {
         assert_eq!(
             slots[2].x + slots[2].width,
-            status.x + status.width,
-            "one indicator column"
+            chevron.x + chevron.width,
+            "one trailing column"
         );
         assert_eq!(slots[2].width, ROW_STATUS_WIDTH);
     }

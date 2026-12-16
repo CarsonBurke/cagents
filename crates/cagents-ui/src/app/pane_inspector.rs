@@ -1563,10 +1563,10 @@ impl Cagents {
     }
 }
 
-/// The surface the inspector's rows sit on: the panel's own background,
-/// which a row's hover actions are drawn over.
+/// The surface the inspector's rows sit on: the floating primary layer's own
+/// background, which a row's hover actions are drawn over.
 pub(super) fn inspector_ground(theme: &cosmic::Theme) -> iced::Color {
-    theme.cosmic().background(false).base.into()
+    theme.cosmic().primary(false).base.into()
 }
 
 /// The scrollable of `card`'s inspector card, which holds its sections.

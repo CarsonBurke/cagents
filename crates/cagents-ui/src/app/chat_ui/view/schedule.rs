@@ -975,6 +975,7 @@ impl Runtime {
                             tip.note("Asks Claude to cancel it")
                         }
                     })
+                    .dense()
                     .id(card_control_id(
                         target.card,
                         &schedule_stop_control(&row.stop),

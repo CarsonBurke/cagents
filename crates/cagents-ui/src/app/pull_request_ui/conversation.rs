@@ -995,28 +995,31 @@ fn pull_request_marks<'a>(
 
 /// What a row of the Work list draws and says.
 ///
-/// A row is one line: it names its work, says in faint text after the name
-/// which pull request it is and whether it finished, or how much a lone
-/// worktree holds uncommitted, and marks at its end what may need the user:
-/// an open pull request's checks and review, and its worktree's uncommitted
-/// changes. It does not say how the conversation came to list it. Sizes and
-/// folders are on hover.
+/// A pull request row uses two lines: the title takes the full top line, and
+/// a muted second line shows its number and line counts (`+added −removed`)
+/// when available, with checks, review and uncommitted marks at the row's end.
+/// A lone worktree row stays one dense line with its uncommitted count.
+/// Folders and staleness details are on hover.
 struct RowParts<'a> {
     glyph: Element<'a, Action>,
     name: String,
     /// The name read out: a pull request's adds its state and number, which
-    /// its glyph and faint text draw.
+    /// its glyph and subtitle draw.
     spoken: String,
-    /// The faint text after the name: a pull request's number, after its
-    /// repository when that is not the conversation's; or a lone
-    /// worktree's uncommitted count. The name gives way to it when the row
-    /// is narrow.
+    /// Faint text after the name on the first line, used for a lone
+    /// worktree's uncommitted count.
     faint: Option<String>,
+    /// Muted pull request number shown on the second line beneath the title,
+    /// after its repository when that is not the conversation's.
+    subtitle_number: Option<String>,
+    /// Pull request diff line counts (`+120 −30`) shown on the second line
+    /// beside the number when available.
+    subtitle_diff: Option<String>,
     /// What the row's name says of the pull request beyond its marks: its
     /// size, and how old its state is.
     number_detail: Vec<String>,
-    /// What the faint text says on hover: the pull request's details, or
-    /// the worktree's uncommitted changes in full.
+    /// What the faint text or subtitle says on hover: the pull request's
+    /// details, or the worktree's uncommitted changes in full.
     faint_tip: Option<String>,
     /// What the label says on hover: the worktree's folder.
     label_tip: Option<String>,
@@ -1086,12 +1089,20 @@ fn row_parts<'a>(
             let state = holds.shown(last_state);
             let number = number_label(list, row);
             // Not yet known, a pull request is named by its number, which
-            // the faint text would only repeat. Its state is its glyph's to
-            // show; words after the number would only say it again.
-            let (name, faint) = match &row.pull_request {
+            // the subtitle would only repeat. When its title is known, the
+            // title takes the full top line and the number and LOC counts sit
+            // on a muted second line beneath it.
+            let (name, subtitle_number) = match &row.pull_request {
                 Some(pull_request) => (pull_request.title.clone(), Some(number.clone())),
                 None => (number.clone(), None),
             };
+            let subtitle_diff = row.diff.and_then(|diff| {
+                let counts = crate::repository::line_change_counts(
+                    Some(diff.additions),
+                    Some(diff.deletions),
+                );
+                (!counts.is_empty()).then_some(counts)
+            });
             let spoken = match state {
                 Some(state) => format!("{name}, {}, {number}", state.label().to_lowercase()),
                 None if last_state.is_some() => {
@@ -1100,8 +1111,8 @@ fn row_parts<'a>(
                 None => format!("{name}, state unknown"),
             };
             // The branch and folder are said on hover of the name, and the
-            // pull request's size and staleness on hover of its number; a
-            // row without a number says them all on its name. Tooltips open
+            // pull request's size and staleness on hover of its subtitle; a
+            // row without a subtitle says them all on its name. Tooltips open
             // below the row, so neither covers the other's text. The branch
             // need not be the pull request's: a rework of someone else's is
             // on a branch of its own.
@@ -1121,12 +1132,14 @@ fn row_parts<'a>(
                     .map(|mark| mark.label().to_owned()),
             );
             let joined = |tip: Vec<String>| (!tip.is_empty()).then(|| tip.join("\n"));
-            let (label_tip, faint_tip) = match faint {
-                Some(_) => (folder, joined(number_detail.clone())),
-                None => (
+            let has_subtitle = subtitle_number.is_some() || subtitle_diff.is_some();
+            let (label_tip, faint_tip) = if has_subtitle {
+                (folder, joined(number_detail.clone()))
+            } else {
+                (
                     joined(folder.into_iter().chain(number_detail.clone()).collect()),
                     None,
-                ),
+                )
             };
             RowParts {
                 // The row's spoken name already says the state, so the
@@ -1144,7 +1157,9 @@ fn row_parts<'a>(
                 ),
                 name,
                 spoken,
-                faint,
+                faint: None,
+                subtitle_number,
+                subtitle_diff,
                 number_detail,
                 faint_tip,
                 label_tip,
@@ -1164,6 +1179,8 @@ fn row_parts<'a>(
                 spoken: name.clone(),
                 name,
                 faint: uncommitted_count(worktree),
+                subtitle_number: None,
+                subtitle_diff: None,
                 number_detail: Vec::new(),
                 faint_tip: uncommitted(worktree),
                 label_tip: Some(folder(&worktree.path)),
@@ -1183,6 +1200,8 @@ fn row_parts<'a>(
                 spoken: format!("{name}, where this conversation runs"),
                 name,
                 faint: None,
+                subtitle_number: None,
+                subtitle_diff: None,
                 number_detail: Vec::new(),
                 faint_tip: None,
                 label_tip: Some(format!(
@@ -1220,6 +1239,8 @@ fn work_row<'a>(
         glyph,
         name,
         faint,
+        subtitle_number,
+        subtitle_diff,
         faint_tip,
         label_tip,
         marks,
@@ -1227,24 +1248,43 @@ fn work_row<'a>(
         uncommitted_mark,
         ..
     } = parts;
-    // The tooltips sit on the name and the faint text rather than the whole
-    // row, so none of them covers another's, or the marks'.
+    // The tooltips sit on the name and the faint/subtitle text rather than
+    // the whole row, so none of them covers another's, or the marks'.
     let tipped = |element: Element<'a, Action>, tip: Option<String>| match tip {
         Some(tip) => crate::interaction::tooltip(element, tip),
         None => element,
     };
-    // The faint text keeps its room and the name fades before it, so a
-    // narrow row still says which pull request it is.
     let label = match faint {
         Some(faint) => crate::ui_controls::trailing(
             tipped(crate::ui_controls::fade_text(name).into(), label_tip),
             tipped(
                 crate::ui_controls::FadeText::caption(faint).into(),
-                faint_tip,
+                faint_tip.clone(),
             ),
             space::S,
         ),
         None => tipped(crate::ui_controls::row_label(name), label_tip),
+    };
+    let subtitle = {
+        let number = subtitle_number.map(|number| {
+            crate::ui_controls::FadeText::caption(number)
+                .line_height(iced::widget::text::LineHeight::Absolute(
+                    list::CAPTION_LINE.into(),
+                ))
+                .into()
+        });
+        let diff = subtitle_diff
+            .as_deref()
+            .map(crate::ui_controls::change_counts);
+        match (number, diff) {
+            (Some(number), Some(diff)) => {
+                Some(crate::ui_controls::trailing(number, diff, space::S))
+            }
+            (Some(number), None) => Some(number),
+            (None, Some(diff)) => Some(diff),
+            (None, None) => None,
+        }
+        .map(|subtitle| tipped(subtitle, faint_tip))
     };
     let mut row = crate::ui_controls::list_row(None, "")
         .label(label)
@@ -1256,6 +1296,9 @@ fn work_row<'a>(
             card,
             key: work.key(),
         });
+    if let Some(subtitle) = subtitle {
+        row = row.caption_element(subtitle);
+    }
     let idle = (!marks.is_empty()).then(|| -> Element<'a, Action> {
         widget::row::with_children(marks.into_iter().map(|(mark, _)| mark).collect::<Vec<_>>())
             .spacing(space::XS)
@@ -1283,6 +1326,7 @@ fn work_row<'a>(
                 Icon::DraftPullRequest,
                 format!("Open candidate {}", candidate.title),
             )
+            .dense()
             .on_press(Action::OpenCandidate(candidate.id))
             .into(),
         );
@@ -1291,12 +1335,14 @@ fn work_row<'a>(
         if let Some(reviewing) = reviewing {
             actions.push(
                 crate::ui_controls::icon_button(Icon::PullRequest, open_label(number, true))
+                    .dense()
                     .on_press(reviewing)
                     .into(),
             );
         }
         actions.push(
             crate::ui_controls::icon_button(Icon::PopOut, open_label(number, false))
+                .dense()
                 .on_press(Action::OpenInBrowser(browser))
                 .into(),
         );
@@ -2359,7 +2405,11 @@ mod tests {
         };
         let mut checked = long(2);
         checked.checks = vec![check("lint", CheckState::Failed)];
-        for (pull_request, marked) in [(long(1), false), (checked, true)] {
+        checked.diff = Some(crate::work::DiffStat {
+            additions: 120,
+            deletions: 30,
+        });
+        for (pull_request, marked, has_diff) in [(long(1), false, false), (checked, true, true)] {
             let title = pull_request
                 .pull_request
                 .as_ref()
@@ -2403,32 +2453,72 @@ mod tests {
                             .texts
                             .iter()
                             .find(|(text, _)| text == said)
-                            .unwrap_or_else(|| panic!("{said:?} is laid out"))
+                            .unwrap_or_else(|| panic!("{said:?} is laid out in {:?}", parts.texts))
                             .1
                     };
-                    (text(&title), text(&number), parts.focusables)
+                    let added = parts
+                        .texts
+                        .iter()
+                        .find(|(text, _)| text == "+120")
+                        .map(|(_, bounds)| *bounds);
+                    let removed = parts
+                        .texts
+                        .iter()
+                        .find(|(text, _)| text == "−30")
+                        .map(|(_, bounds)| *bounds);
+                    (
+                        text(&title),
+                        text(&number),
+                        added,
+                        removed,
+                        parts.focusables,
+                    )
                 };
-            let (resting, faint, focusables) = parts(&mut element, &mut tree, &node);
+            let (resting, subtitle_num, added, removed, focusables) =
+                parts(&mut element, &mut tree, &node);
             let [row, .., browser] = focusables[..] else {
                 panic!("the row and its actions: {focusables:?}");
             };
-            assert_eq!(row.height, design::DENSE_ROW_HEIGHT, "one dense line");
+            assert_eq!(row.height, list::TWO_LINE_HEIGHT, "two-line PR row");
             assert!(
-                resting.x + resting.width < faint.x,
-                "{title:?} {resting:?} gives way to its number {faint:?}"
+                subtitle_num.y >= resting.y + resting.height - 0.5,
+                "number {subtitle_num:?} sits on the second line below title {resting:?}"
+            );
+            assert!(
+                (subtitle_num.x - resting.x).abs() < 0.5,
+                "number {subtitle_num:?} aligns on the title column {resting:?}"
             );
             let content_end = row.x + row.width - list::INSET;
             if marked {
                 assert!(
-                    faint.x + faint.width < content_end - design::COMPACT_ICON_SIZE as f32,
-                    "{number:?} {faint:?} runs under its checks mark"
+                    resting.x + resting.width < content_end - design::COMPACT_ICON_SIZE as f32,
+                    "{title:?} {resting:?} runs under its checks mark"
                 );
             } else {
                 assert!(
-                    (faint.x + faint.width - content_end).abs() < 0.5,
-                    "{number:?} {faint:?} stops short of the row's end at {content_end}"
+                    (resting.x + resting.width - content_end).abs() < 0.5,
+                    "{title:?} {resting:?} takes the full row up to {content_end}"
                 );
             }
+            if has_diff {
+                let added = added.expect("added LOC shown on second line");
+                let removed = removed.expect("removed LOC shown on second line");
+                assert!(
+                    added.x >= subtitle_num.x + subtitle_num.width,
+                    "LOC {added:?} follows number {subtitle_num:?}"
+                );
+                assert!(
+                    removed.x >= added.x + added.width,
+                    "removed LOC {removed:?} follows added LOC {added:?}"
+                );
+            } else {
+                assert!(added.is_none() && removed.is_none());
+            }
+            assert!(
+                ((browser.x + browser.width) - (row.x + row.width)).abs() < 0.5,
+                "hover browser action {browser:?} sits flush with row right edge {:?}",
+                row.x + row.width
+            );
             // The pointer over the shown browser action, over the end of the
             // title, opens the pull request rather than the row.
             let at = browser.center();
@@ -2799,7 +2889,20 @@ mod tests {
             worktree: Some(&checked_out),
         };
         let parts = row_parts(list, 0, work, &|_| true);
-        assert_eq!(parts.faint.as_deref(), Some("#9"), "after the title");
+        assert_eq!(
+            parts.faint, None,
+            "title line is not crammed with PR number"
+        );
+        assert_eq!(
+            parts.subtitle_number.as_deref(),
+            Some("#9"),
+            "number sits on the second line"
+        );
+        assert_eq!(
+            parts.subtitle_diff.as_deref(),
+            Some("+120 −30"),
+            "LOC counts sit on the second line"
+        );
         // The branch and folder are on the title's hover, the pull
         // request's size on its number's.
         assert_eq!(
@@ -2847,7 +2950,9 @@ mod tests {
             worktree: None,
         };
         assert_eq!(
-            row_parts(list, 0, work, &|_| true).faint.as_deref(),
+            row_parts(list, 0, work, &|_| true)
+                .subtitle_number
+                .as_deref(),
             Some("#3")
         );
         merged.pull_request.as_mut().unwrap().state = PullRequestState::Closed;
@@ -2856,13 +2961,14 @@ mod tests {
             worktree: None,
         };
         let parts = row_parts(list, 0, work, &|_| true);
-        assert_eq!(parts.faint.as_deref(), Some("#3"));
+        assert_eq!(parts.subtitle_number.as_deref(), Some("#3"));
+        assert_eq!(parts.subtitle_diff, None);
         assert_eq!(
             parts.described(work, false, false),
             "Show Change 3, closed, #3"
         );
 
-        // Another repository is named with its number, after the title.
+        // Another repository is named with its number, on the second line.
         let mut upstream = row(4, Relation::Reviewed);
         upstream.repository = repo("upstream");
         let work = Work::PullRequest {
@@ -2870,20 +2976,20 @@ mod tests {
             worktree: None,
         };
         let parts = row_parts(list, 0, work, &|_| true);
-        assert_eq!(parts.faint.as_deref(), Some("upstream/repo#4"));
+        assert_eq!(parts.subtitle_number.as_deref(), Some("upstream/repo#4"));
         assert_eq!(
             parts.described(work, false, false),
             "Show Change 4, open, upstream/repo#4"
         );
-        // Not yet read, it is named by its number, with no faint text to
-        // repeat it.
+        // Not yet read, it is named by its number, with no subtitle number
+        // to repeat it.
         upstream.pull_request = None;
         let work = Work::PullRequest {
             row: &upstream,
             worktree: None,
         };
         let parts = row_parts(list, 0, work, &|_| true);
-        assert_eq!(parts.faint, None);
+        assert_eq!(parts.subtitle_number, None);
         assert_eq!(
             parts.described(work, false, false),
             "Show upstream/repo#4, state unknown"
