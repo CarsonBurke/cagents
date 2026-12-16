@@ -6,6 +6,7 @@ import { featureCard, features, renderFeature, renderHub } from "./features.js";
 import { keepFlagsWhole } from "./html.js";
 import { renderLayout } from "./layout.js";
 import { renderArrowLinks } from "./links.js";
+import { renderPerformancePage } from "./performance.js";
 import { renderReleasesPage } from "./releases.js";
 import { renderPage } from "./screens.js";
 import { renderDownloadSeo, renderHomeSeo, renderNotFoundSeo } from "./seo.js";
@@ -19,6 +20,7 @@ const renderers = {
     renderDownloadSeo(renderDownloadPage(html, { root, release }), release, Object.values(features).map(({ summary }) => summary)),
   features: (html) => renderHub(html),
   releases: (html, { releases }) => renderReleasesPage(html, releases),
+  performance: (html) => renderPerformancePage(html),
   "not-found": (html) => renderNotFoundSeo(html)
     .replace("<!--feature-cards-->", () => Object.values(features).map((page) => featureCard(page)).join("")),
 };

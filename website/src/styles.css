@@ -1923,6 +1923,72 @@ pre {
   padding-block: 1.375rem 0;
 }
 
+/*
+ * Measured numbers: each figure large over the sentence that says what it
+ * measures. The figure comes after its description in the markup, so a
+ * screen reader hears what is measured first.
+ */
+.stats {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 14rem), 1fr));
+  gap: 2rem clamp(1.5rem, 3vw, 2.5rem);
+  margin: 0;
+}
+
+.stats > div {
+  display: flex;
+  flex-direction: column-reverse;
+  justify-content: flex-end;
+  gap: 0.5rem;
+  padding-top: 1.25rem;
+  border-top: 1px solid var(--line);
+}
+
+.stats dd {
+  margin: 0;
+  color: var(--text);
+  font-size: clamp(2.75rem, 4vw + 1rem, 3.75rem);
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.02em;
+  line-height: 1;
+}
+
+.stats dd span {
+  color: var(--muted);
+  font-size: 0.45em;
+  font-weight: 600;
+  letter-spacing: 0;
+}
+
+.stats dt {
+  color: var(--muted);
+  font-size: 0.9375rem;
+}
+
+/* The performance page's numbers follow its title closely. */
+.section.measured {
+  padding-top: clamp(1.5rem, 3vw, 2.5rem);
+}
+
+.stats-note {
+  margin: 1.5rem 0 0;
+  color: var(--muted);
+  font-size: 0.875rem;
+}
+
+/* Running text in a section, at a readable measure. */
+.prose {
+  display: grid;
+  gap: 1rem;
+  max-width: 40rem;
+  color: var(--muted);
+}
+
+.prose p {
+  margin: 0;
+}
+
 /* Downloads */
 
 .downloads {

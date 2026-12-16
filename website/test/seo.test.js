@@ -105,7 +105,7 @@ test("the built home page has a canonical preview and structured data matching i
   assert.equal(app.downloadUrl, "https://github.com/CarsonBurke/cagents/releases/download/v1.2.3/cagents-1.2.3-x86_64-unknown-linux-gnu.tar.gz");
 
   assert.equal(faq["@type"], "FAQPage");
-  assert.equal(faq.mainEntity.length, 7);
+  assert.equal(faq.mainEntity.length, 8);
   const section = html.match(/<section[^>]+id="faq"[\s\S]*?<\/section>/)?.[0];
   assert.ok(section);
   const visible = [...section.matchAll(/<details><summary>([^<]+)<\/summary><p>([^<]+)<\/p><\/details>/g)].map(([, ...entry]) => entry);

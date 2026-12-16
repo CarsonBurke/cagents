@@ -1,0 +1,132 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <!--site-head-->
+  </head>
+  <body>
+    <div class="scroll-sentinel" aria-hidden="true"></div>
+    <a class="skip-link" href="#main">Skip to content</a>
+    <!--site-header-->
+
+    <main class="feature-page" id="main">
+      <section class="page-hero hub-hero" aria-labelledby="page-title">
+        <div class="page-hero-copy">
+          <nav class="breadcrumb" aria-label="Breadcrumb"><ol><li><a href="/">cagents</a></li></ol></nav>
+          <h1 id="page-title">Native Rust, drawn on the GPU</h1>
+          <p class="lede">
+            cagents is written in Rust from the window to the background
+            process. Its interface is built with iced and drawn on your
+            graphics card, not in a web page, and the agents it shows run in
+            a separate background process.
+          </p>
+        </div>
+      </section>
+
+      <section class="section measured" aria-labelledby="numbers-title">
+        <h2 class="visually-hidden" id="numbers-title">Measured</h2>
+        <dl class="stats">
+          <div>
+            <dt>Median time from a change of focus to the redraw it requests. 99% arrive within 20&nbsp;ms.</dt>
+            <dd>16<span>&nbsp;ms</span></dd>
+          </div>
+          <div>
+            <dt>From a keypress to its character on screen in a terminal, for 95% of keys, with three busy terminals beside it.</dt>
+            <dd>39<span>&nbsp;ms</span></dd>
+          </div>
+          <div>
+            <dt>Extra draws and measurable interface CPU from a settled, idle terminal.</dt>
+            <dd>0</dd>
+          </div>
+          <div>
+            <dt>Search through 40,000 rows of terminal history that don't contain what you're looking for.</dt>
+            <dd>5.3<span>&nbsp;ms</span></dd>
+          </div>
+        </dl>
+        <p class="stats-note">Release builds on the reference machine. <a class="arrow-link" href="#method">How we measure</a></p>
+      </section>
+
+      <section class="section" aria-labelledby="native-title">
+        <header class="section-head">
+          <h2 id="native-title">Native from the window down</h2>
+          <p class="section-lede">
+            No Electron and no JavaScript runtime. The window, the background
+            process and the command line are all Rust programs.
+          </p>
+        </header>
+        <ul class="points">
+          <li><h3>iced, through COSMIC</h3><p>The interface is built with iced, using System76's libcosmic toolkit, and rendered with wgpu: Vulkan on Linux, Metal on a Mac.</p></li>
+          <li><h3>Ghostty's terminal engine</h3><p>Terminals parse their output with libghostty-vt, the engine inside the Ghostty terminal.</p></li>
+          <li><h3>A background process for the work</h3><p>Terminals and chats live in a separate process, so the window only draws. Closing it, or updating the app, doesn't stop an agent.</p></li>
+          <li><h3>One web engine, only where you want it</h3><p>The optional browser pane uses Chromium. Nothing else in the app is a web page.</p></li>
+        </ul>
+      </section>
+
+      <section class="section" aria-labelledby="idle-title">
+        <header class="section-head">
+          <h2 id="idle-title">Idle means idle</h2>
+          <p class="section-lede">
+            An app you leave open all day should cost nothing while nothing
+            is happening. cagents draws only when something on screen changes.
+          </p>
+        </header>
+        <ul class="points">
+          <li><h3>Quiet terminals don't draw</h3><p>A terminal with nothing new to show asks for no frames, and one scrolled out of view isn't drawn at all while its program keeps running.</p></li>
+          <li><h3>Cursors rest</h3><p>A text cursor stops blinking ten seconds after your last keystroke, as GTK's do, and then asks for no frames.</p></li>
+          <li><h3>Spinners without redraws</h3><p>A working agent's spinner turns the last drawn frame instead of drawing the window again: about 0.7&nbsp;ms of work a frame.</p></li>
+          <li><h3>Idle agents and projects</h3><p>45 idle agent conversations wake the background process about six times a second in all. A project with 800 idle worktrees runs no <code>git status</code> at all.</p></li>
+        </ul>
+      </section>
+
+      <section class="section" aria-labelledby="scale-title">
+        <header class="section-head">
+          <h2 id="scale-title">Long conversations, big reviews</h2>
+          <p class="section-lede">
+            The work behind a long transcript or a large diff happens away
+            from the thread that draws, and only what's on screen is built.
+          </p>
+        </header>
+        <ul class="points">
+          <li><h3>Only nearby rows exist</h3><p>A conversation keeps its messages as cheap descriptions. Shaped text and editors exist only for rows near the viewport, and are dropped as you scroll away.</p></li>
+          <li><h3>Heavy work off the drawing thread</h3><p>Markdown parsing, syntax highlighting, text shaping and Find run on worker threads, and the window shows the result when it's ready.</p></li>
+          <li><h3>Large reviews stay quick</h3><p>A pull request review draws only the rows on screen, however many files changed.</p></li>
+        </ul>
+      </section>
+
+      <section class="section split" id="method" aria-labelledby="method-title">
+        <header class="section-head">
+          <h2 id="method-title">How we measure</h2>
+          <p class="section-lede">
+            Every number here comes from a repeatable workload in the
+            repository, with its raw samples.
+          </p>
+          <a class="arrow-link" href="https://github.com/CarsonBurke/cagents/blob/main/docs/performance.md">Read the measurement guide</a>
+        </header>
+        <div class="prose">
+          <p>
+            The latency and search figures are from release builds on a Ryzen&nbsp;9
+            9900X with an RTX&nbsp;5090 on Vulkan, under a headless Sway compositor at
+            1280×800. Redraw timing pools 1,280 focus changes across five fresh
+            processes. Keypress timing is 100 keys per scenario, measured to the
+            compositor's copy of the screen rather than to the display, so it is
+            an upper bound that includes the observer's own overhead.
+          </p>
+          <p>
+            The idle figures (spinner frames, wakeups, the 800-worktree project)
+            are from development builds with optimized dependencies on a Ryzen&nbsp;7
+            7840HS laptop that was running other work, so read them as
+            indications rather than benchmarks.
+          </p>
+          <p>
+            There are no comparisons with other apps on this page because we
+            haven't measured any fairly yet.
+          </p>
+        </div>
+      </section>
+
+      <!--site-closing-->
+    </main>
+
+    <!--site-footer-->
+    <script type="module" src="/src/main.js"></script>
+  </body>
+</html>
