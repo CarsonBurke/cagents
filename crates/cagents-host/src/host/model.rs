@@ -57,6 +57,7 @@ pub(super) mod floor;
 pub(super) use execution::{AuthorityError, ExecutionError, ResidentRelease, Retained};
 mod lineage;
 mod mailbox;
+mod main_channel_names;
 pub(super) use execution::{
     AgentRunUpdateRisk, EARLIER_MESSAGES, UNVERIFIED_BEHIND, UpdateSuspension,
 };
@@ -93,7 +94,7 @@ mod views;
 mod workspace_snapshot_tests;
 mod worktree_repair;
 
-const SCHEMA_VERSION: u32 = 60;
+const SCHEMA_VERSION: u32 = 61;
 #[cfg(test)]
 const COMMAND_RUNTIME_TABLES: &[&str] = &[
     "command_project_defaults",
@@ -114,6 +115,9 @@ const AGENT_NAMES_SCHEMA: u32 = 59;
 /// Automations start on a schedule or an event, and some are built-in
 /// defaults; those answering permission prompts keep what they decided.
 const AUTOMATION_TRIGGERS_SCHEMA: u32 = 60;
+/// The main checkout's channel is no longer named only after its branch or
+/// folder.
+const UNNAMED_MAIN_CHANNELS_SCHEMA: u32 = 61;
 pub(in crate::host) use execution::live_agent_source;
 
 /// Wait for another connection's writer rather than failing at admission.
@@ -691,6 +695,25 @@ impl Registry {
 
     pub(crate) fn channel(&self, id: ChannelId) -> Result<Option<ModelChannel>, String> {
         channel_row(&self.db, id)
+    }
+
+    /// The channels that show no name yet: none given by a person, an agent
+    /// or their conversation.
+    pub(crate) fn unnamed_channels(&self) -> Result<Vec<ChannelId>, String> {
+        self.db
+            .prepare_cached(
+                "SELECT id FROM channels
+                  WHERE title = '' AND agent_title IS NULL AND internal = 0",
+            )
+            .and_then(|mut statement| {
+                statement
+                    .query_map([], |row| row.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()
+            })
+            .map_err(|error| error.to_string())?
+            .iter()
+            .map(|id| parse_channel_id(id))
+            .collect()
     }
 
     /// Called by the workspace writer immediately after it creates a move's
@@ -2125,6 +2148,10 @@ fn migrate_through(
         automations::migrate_when(tx)?;
         automation_prompts::migrate(tx)?;
         schema::migration_checkpoint(AUTOMATION_TRIGGERS_SCHEMA)?;
+    }
+    if version < UNNAMED_MAIN_CHANNELS_SCHEMA && target >= UNNAMED_MAIN_CHANNELS_SCHEMA {
+        main_channel_names::migrate(tx)?;
+        schema::migration_checkpoint(UNNAMED_MAIN_CHANNELS_SCHEMA)?;
     }
     Ok(())
 }

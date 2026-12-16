@@ -17142,35 +17142,6 @@ fn a_channel_describes_the_members_its_badge_counts() {
         row("main", 1, agent).tooltip_for_test(),
         "main\nClaude Code, idle"
     );
-
-    // The main checkout's row names the checkout in place of the branch the
-    // row already shows; its name keeps the row's label first.
-    let checkout = row("main", 2, shells).with_main_checkout(true);
-    assert_eq!(
-        checkout.tooltip_for_test(),
-        "Main checkout\n2 Terminals; 2 other chats"
-    );
-    assert_eq!(
-        checkout.tooltip(true),
-        "main · Main checkout\n2 Terminals; 2 other chats"
-    );
-    assert_eq!(
-        checkout.accessible_name_for_test(),
-        "Open channel main, main checkout, 2 Terminals; 2 other chats"
-    );
-    assert_eq!(
-        row("main", 3, ChannelMembers::default())
-            .with_main_checkout(true)
-            .tooltip_for_test(),
-        "Main checkout · 3 chats"
-    );
-    let checkout = row("release/long-branch-name", 2, shells).with_main_checkout(true);
-    for compact in [false, true] {
-        assert_eq!(
-            checkout.tooltip(compact),
-            "release/long-branch-name · Main checkout\n2 Terminals; 2 other chats"
-        );
-    }
 }
 
 /// How many scrollables an element mounts, and the height it lays out at

@@ -248,6 +248,9 @@ pub(super) fn downgrade(path: &Path, target: u32) -> Result<Option<u32>, String>
     checkpoint("commands_preserved")?;
     for step in (target + 1..=version).rev() {
         match step {
+            // An older daemon reads an unnamed channel as it reads one New
+            // channel made, so the names schema 61 took away stay away.
+            61 => {}
             // An older daemon knows only scheduled automations, and keeps no
             // answers to permission prompts.
             60 => {
@@ -571,6 +574,7 @@ fn published_layouts(version: u32) -> Result<&'static (Layout, Layout), String> 
     static FIFTY_EIGHT: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
     static FIFTY_NINE: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
     static SIXTY: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
+    static SIXTY_ONE: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
     let published = match version {
         12 => &TWELVE,
         13 => &THIRTEEN,
@@ -621,6 +625,7 @@ fn published_layouts(version: u32) -> Result<&'static (Layout, Layout), String> 
         58 => &FIFTY_EIGHT,
         59 => &FIFTY_NINE,
         60 => &SIXTY,
+        61 => &SIXTY_ONE,
         _ => return Err(format!("unsupported published registry layout {version}")),
     };
     published
@@ -1590,7 +1595,8 @@ mod tests {
             // Schema 59 keeps agents' names for panes and channels.
             // Schema 60 records what an automation's event gave its firing,
             // which built-in default an automation is, and what automations
-            // answering permission prompts decided.
+            // answering permission prompts decided. Schema 61 changes only
+            // names.
             // Admit only those known objects here; every predecessor object
             // and the exact lifecycle outbox assertion stay intact.
             let retention_names = [
@@ -2414,7 +2420,7 @@ mod tests {
         for step in [
             1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
             26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
-            48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60,
+            48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61,
         ] {
             let dir = fixture_dir();
             let path = dir.path().join("rollback.sqlite3");

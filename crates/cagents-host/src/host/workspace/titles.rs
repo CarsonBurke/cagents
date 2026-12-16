@@ -35,12 +35,40 @@ impl Updates {
 }
 
 pub(in crate::host) fn install(host: &SharedHost) {
+    let Some(registry) = host
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .workspace_registry
+        .clone()
+    else {
+        return;
+    };
+    // A channel nobody has named takes its conversation's title when that
+    // title changes or its chat becomes resident. Check each once at start
+    // too, for one whose name was taken away while no title changed, as
+    // schema 61 did to the main checkout's channels named only after their
+    // branch. Only a chat already resident can name it here; any other waits
+    // for its chat to be revived, and a channel with no chat stays unnamed.
+    let unnamed = registry
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .unnamed_channels()
+        .unwrap_or_else(|error| {
+            tracing::warn!(%error, "cannot list the channels awaiting a title");
+            Vec::new()
+        });
     let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
     if state.workspace_registry.is_none() {
         return;
     }
     let owner = Arc::downgrade(host);
-    let pending = Arc::new(Mutex::new(BTreeSet::new()));
+    let pending = Arc::new(Mutex::new(
+        unnamed
+            .into_iter()
+            .map(Target::Channel)
+            .collect::<BTreeSet<_>>(),
+    ));
+    let waiting = !pending.lock().unwrap_or_else(|p| p.into_inner()).is_empty();
     let work = pending.clone();
     let (wake, receive) = crossbeam_channel::bounded(1);
     if let Err(error) = service::spawn(
@@ -80,6 +108,9 @@ pub(in crate::host) fn install(host: &SharedHost) {
     ) {
         tracing::error!(%error, "cannot start the channel title publisher");
         return;
+    }
+    if waiting {
+        let _ = wake.try_send(());
     }
     state.channel_titles = Some(Updates { pending, wake });
 }

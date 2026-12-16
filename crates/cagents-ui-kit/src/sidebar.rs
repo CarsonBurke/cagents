@@ -792,12 +792,6 @@ pub struct SidebarChannel {
     pub members: ChannelMembers,
     pub chats: usize,
     pub has_panes: bool,
-    /// Whether this is the main checkout's own channel: the one opening the
-    /// project's checkout enters, still under the name it was given, the
-    /// checkout's branch. That name alone read as an unlabelled channel
-    /// (#5542), so the row leads with the glyph the primary worktree is marked
-    /// with and says which checkout it is.
-    pub main_checkout: bool,
     /// The creation rank the shared registry assigned. Carried on the row
     /// because the row is what gets ordered, and the registry's rank is the
     /// only order two windows can agree on.
@@ -823,8 +817,8 @@ impl SidebarChannel {
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub fn tooltip_for_test(&self) -> Cow<'_, str> {
-        self.tooltip(false)
+    pub fn tooltip_for_test(&self) -> &str {
+        &self.tooltip
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -859,31 +853,6 @@ impl SidebarChannel {
         self
     }
 
-    pub fn with_main_checkout(mut self, main_checkout: bool) -> Self {
-        self.main_checkout = main_checkout;
-        self.describe();
-        self
-    }
-
-    /// The glyph the row leads with when no member stands in for it.
-    fn glyph(&self) -> WorkspaceGlyph<'static> {
-        if self.main_checkout {
-            WorkspaceGlyph::MainCheckout
-        } else {
-            WorkspaceGlyph::Channel
-        }
-    }
-
-    fn tooltip(&self, compact: bool) -> Cow<'_, str> {
-        // The rail has no text label, and a custom branch can be truncated
-        // even in the expanded sidebar.
-        if self.main_checkout && (compact || self.title != "main") {
-            Cow::Owned(format!("{} · {}", self.title, self.tooltip))
-        } else {
-            Cow::Borrowed(&self.tooltip)
-        }
-    }
-
     /// What the row's tooltip and accessible name say, rebuilt from the row's
     /// own fields whenever one of them is set, so no builder's text depends
     /// on which ran first.
@@ -896,15 +865,8 @@ impl SidebarChannel {
             1 => "1 chat".to_owned(),
             other => format!("{other} chats"),
         };
-        let mut tooltip = if self.main_checkout {
-            "Main checkout".to_owned()
-        } else {
-            self.title.clone()
-        };
+        let mut tooltip = self.title.clone();
         let mut name = format!("Open channel {}", self.title);
-        if self.main_checkout {
-            name.push_str(", main checkout");
-        }
         let members = if self.members.is_empty() {
             let contents = chats(self.chats);
             tooltip.push_str(" · ");
@@ -990,7 +952,6 @@ impl SidebarChannel {
             members: ChannelMembers::default(),
             chats,
             has_panes,
-            main_checkout: false,
             ordinal,
             deletion: None,
             navigation_binding: None,
@@ -10424,8 +10385,6 @@ fn channel_ink(channel: &SidebarChannel, listing: Listing) -> RowInk {
 #[derive(Debug, Clone, Copy)]
 enum WorkspaceGlyph<'a> {
     Channel,
-    /// The main checkout's own channel, marked as the primary worktree is.
-    MainCheckout,
     Worktree(&'a SidebarWorktree),
 }
 
@@ -10433,7 +10392,6 @@ impl WorkspaceGlyph<'_> {
     fn icon(self) -> widget::icon::Handle {
         match self {
             Self::Channel => Icon::Channel.handle(),
-            Self::MainCheckout => Icon::Home.handle(),
             Self::Worktree(worktree) => worktree
                 .chrome
                 .pull_request
@@ -10446,7 +10404,7 @@ impl WorkspaceGlyph<'_> {
     /// worktree's pull request keeps its state's tone.
     fn tone(self, ink: RowInk) -> GlyphTone {
         match self {
-            Self::Channel | Self::MainCheckout => GlyphTone::Ink(ink),
+            Self::Channel => GlyphTone::Ink(ink),
             Self::Worktree(worktree) => worktree_glyph_tone(
                 worktree.chrome.pull_request.as_ref().map(pull_request_tone),
                 ink,
@@ -10483,7 +10441,7 @@ pub enum WorkspaceMark<'a> {
 
 /// The glyph the expanded sidebar leads a workspace's row with, in its
 /// column: a folder project's avatar, a worktree's pull request or branch,
-/// and a channel's members or else its own glyph. The workspace switcher
+/// and a channel's members or else its chat glyph. The workspace switcher
 /// draws its rows with it, so a workspace is recognised by the same mark in
 /// both places.
 pub fn workspace_mark<Message: 'static>(
@@ -10499,14 +10457,7 @@ pub fn workspace_mark<Message: 'static>(
         }
         WorkspaceMark::Channel(channel) => channel
             .and_then(|channel| members::view(&channel.members, members::Ground::Row, ink))
-            .unwrap_or_else(|| {
-                row_glyph(
-                    channel.map_or(WorkspaceGlyph::Channel, SidebarChannel::glyph),
-                    ink,
-                    CHILD_ROW_ICON_SIZE,
-                )
-                .into()
-            }),
+            .unwrap_or_else(|| row_glyph(WorkspaceGlyph::Channel, ink, CHILD_ROW_ICON_SIZE).into()),
     };
     widget::container(glyph)
         .center_x(Length::Fixed(ROW_ICON_WIDTH))
@@ -10935,7 +10886,7 @@ fn channel_view(
     let has_members = mark.is_some();
     let glyph: Element<'static, SidebarAction> = mark.unwrap_or_else(|| {
         row_glyph(
-            channel.glyph(),
+            WorkspaceGlyph::Channel,
             ink,
             if compact {
                 rail::CHILD_GLYPH
@@ -11009,7 +10960,7 @@ fn channel_view(
         crate::interaction::tooltip(
             action,
             rail_tooltip(
-                &with_new_slot_hint(channel.tooltip(compact), new_slot),
+                &with_new_slot_hint(Cow::Borrowed(&channel.tooltip), new_slot),
                 deletion,
                 compact,
             ),

@@ -865,6 +865,11 @@ mod tests {
                 assert_eq!(channel.pop(), Some(rusqlite::types::Value::Integer(0)));
                 assert_eq!(channel.pop(), Some(rusqlite::types::Value::Null));
             }
+            // Schema 61 takes the folder's own name from the channel opening
+            // it made, which its conversation names instead.
+            for channel in before.get_mut("channels").unwrap() {
+                channel[2] = rusqlite::types::Value::Text(String::new());
+            }
             // Schema 43 adds a nullable courier claim to each message, and
             // schema 58 the computers a relayed or carried one came from.
             for message in after.get_mut("messages").unwrap() {
