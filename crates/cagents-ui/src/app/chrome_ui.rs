@@ -3922,7 +3922,12 @@ impl Cagents {
         let enabled = !self.modal_is_open();
         let control = command(
             Icon::Plus,
-            crate::interaction::RichTip::new("New tab").rows(
+            crate::interaction::RichTip::new(if self.slots_shown() {
+                "New pane in slot"
+            } else {
+                "New tab"
+            })
+            .rows(
                 [
                     ("Thread", workspace_widget::GlobalShortcut::NewThread),
                     ("Terminal", workspace_widget::GlobalShortcut::NewTerminal),
@@ -4725,8 +4730,32 @@ impl Cagents {
         } else {
             0.0
         };
-        let width =
-            controls + update + notice + worktrees + commands + candidates + inspectors + 16.0;
+        // Same controls `workflow_header` mounts for the workspace view.
+        let slots = if self.slots_enabled() {
+            let toggle = design::PRIMARY_CONTROL_SIZE + 2.0;
+            let add = if self.slots_installed {
+                if self.slots_add_compact() {
+                    design::PRIMARY_CONTROL_SIZE + 2.0
+                } else {
+                    76.0
+                }
+            } else {
+                0.0
+            };
+            // Plus the vertical separator between workspace and global tools.
+            toggle + add + 2.0 * space::XS + design::BORDER_WIDTH
+        } else {
+            0.0
+        };
+        let width = controls
+            + update
+            + notice
+            + worktrees
+            + commands
+            + candidates
+            + inspectors
+            + slots
+            + 16.0;
         if self.workspace.viewport_width() > 0.0 {
             width.min(self.workspace.viewport_width())
         } else {
@@ -4939,19 +4968,38 @@ impl Cagents {
             .into()
     }
 
-    /// The header's controls beside the window controls: the pane tools and
-    /// notices, then the update control right of them. The tab strip names
-    /// every pane and marks the focused one, so there is no separate pager,
-    /// and each pane carries its own inspector toggle.
+    /// The header's controls beside the window controls: the workspace
+    /// controls (separated from global tools by a crisp hairline), the pane
+    /// tools and notices, then the update control right of them. The tab strip
+    /// names every pane and marks the focused one, so there is no separate
+    /// pager, and each pane carries its own inspector toggle.
     pub(super) fn workflow_header(&self) -> Vec<Element<'_, Message>> {
-        self.slots_add_control()
+        let mut items: Vec<Element<'_, Message>> = self
+            .slots_add_control()
             .into_iter()
             .chain(self.slots_control())
-            .chain([
-                self.header_controls(),
-                widget::row::with_children(self.update_control()).into(),
-            ])
-            .collect()
+            .collect();
+        if !items.is_empty() {
+            items.push(
+                widget::container(
+                    widget::container(iced::widget::Space::new())
+                        .width(Length::Fixed(design::BORDER_WIDTH))
+                        .height(Length::Fixed(18.0))
+                        .class(cosmic::theme::Container::custom(|theme| {
+                            widget::container::Style {
+                                background: Some(iced::Background::Color(design::rule(theme))),
+                                ..Default::default()
+                            }
+                        })),
+                )
+                .padding([0.0, space::XS])
+                .center_y(Length::Shrink)
+                .into(),
+            );
+        }
+        items.push(self.header_controls());
+        items.push(widget::row::with_children(self.update_control()).into());
+        items
     }
 
     /// Whether channel `id` has a name someone gave it, which clearing can

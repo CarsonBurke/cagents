@@ -1811,7 +1811,7 @@ impl Cagents {
         )
     }
 
-    fn palette_pane_entries(&self) -> Vec<(String, Detail, Message)> {
+    fn palette_pane_rows(&self) -> Vec<(CardId, String, Cow<'static, str>, &'static str)> {
         // All lookups live for this immutable entry build. Preserve each
         // resolver's first match without scanning memberships for every pane.
         let mut cards = HashMap::new();
@@ -1911,7 +1911,7 @@ impl Cagents {
                     .flatten();
                 let place = pane_channels
                     .get(&card.id)
-                    .map(|(place, _)| Cow::Borrowed(*place))
+                    .map(|(place, _)| Cow::Owned((*place).to_owned()))
                     .or_else(|| {
                         checkout.map(|path| {
                             path_labels.get(path).copied().flatten().map_or_else(
@@ -1923,17 +1923,26 @@ impl Cagents {
                                             .into_owned(),
                                     )
                                 },
-                                Cow::Borrowed,
+                                |label| Cow::Owned(label.to_owned()),
                             )
                         })
                     });
                 // A checkout names where a shell is, so its title need not.
-                let title = self.titled_beside_place(card, title, checkout);
+                let title = self.titled_beside_place(card, title, checkout).to_owned();
                 let place = place.unwrap_or(Cow::Borrowed("Global"));
+                (card.id, title, place, self.palette_pane_status(card.id))
+            })
+            .collect()
+    }
+
+    fn palette_pane_entries(&self) -> Vec<(String, Detail, Message)> {
+        self.palette_pane_rows()
+            .into_iter()
+            .map(|(id, title, place, status)| {
                 (
                     format!("Focus pane: {title} · {place}"),
-                    self.palette_pane_status(card.id).into(),
-                    Message::Palette(Action::FocusPane(card.id)),
+                    status.into(),
+                    Message::Palette(Action::FocusPane(id)),
                 )
             })
             .collect()
@@ -2110,28 +2119,94 @@ impl Cagents {
         entries
     }
 
-    /// The slot picker's results: every open pane no slot shows, named as
-    /// the palette names panes.
+    /// The slot picker's results: every open pane no slot shows, with its
+    /// title leading and its channel/project origin deduplicated so a primary
+    /// chat never repeats its own channel name ("Title · Title · project").
     fn slot_pick_palette_entries(&self, pick: slots::Pick) -> Vec<(String, Detail, Message)> {
-        self.palette_pane_entries()
+        self.palette_pane_rows()
             .into_iter()
-            .filter_map(|(label, detail, message)| {
-                let Message::Palette(Action::FocusPane(card)) = message else {
-                    return None;
-                };
+            .filter_map(|(card, title, _place, status)| {
                 if self.slots.contains(card) || self.closes_out_of_sight(card) {
                     return None;
                 }
-                let label = label
-                    .strip_prefix("Focus pane: ")
-                    .map_or(label.clone(), str::to_owned);
+                let formatted = match self.slot_origin_summary(card, &title) {
+                    Some(origin) => format!("{title} \u{b7} {origin}"),
+                    None => title,
+                };
                 Some((
-                    label,
-                    detail,
+                    formatted,
+                    status.into(),
                     Message::Slots(slots::Action::Choose { pick, card }),
                 ))
             })
             .collect()
+    }
+
+    /// Context header above the search field while the palette is acting as
+    /// the workspace slot picker, so the target slot and capacity stay clear
+    /// even after typing into the filter box.
+    fn slot_picker_header(&self, pick: slots::Pick) -> Element<'_, Message> {
+        let mut cells: Vec<Element<'_, Message>> = Vec::with_capacity(3);
+        match pick {
+            slots::Pick::Add => {
+                cells.push(
+                    widget::container(crate::ui_controls::passive_icon(
+                        crate::ui_controls::Icon::Grid,
+                        design::LEADING_ICON_SIZE,
+                    ))
+                    .center_x(Length::Fixed(design::list::ICON))
+                    .into(),
+                );
+                cells.push(design::heading("Add workspace slot").into());
+                cells.push(iced::widget::Space::new().width(Length::Fill).into());
+                cells.push(
+                    design::caption(format!(
+                        "{} of {} slots",
+                        self.slots.cards().len(),
+                        self.panes_side_by_side()
+                    ))
+                    .into(),
+                );
+            }
+            slots::Pick::Replace(card) => match self.picked_slot(pick) {
+                Some(slot) => {
+                    cells.push(
+                        widget::container(super::slots::slot_number(slot, true))
+                            .center_x(Length::Fixed(design::list::ICON))
+                            .into(),
+                    );
+                    cells.push(design::heading(format!("Swap slot {}", slot + 1)).into());
+                    let current = self.slot_card_title(card);
+                    if !current.is_empty() {
+                        cells.push(
+                            crate::ui_controls::FadeText::caption(format!("Replacing {current}"))
+                                .width(Length::Fill)
+                                .into(),
+                        );
+                    }
+                }
+                None => {
+                    cells.push(
+                        widget::container(crate::ui_controls::passive_icon(
+                            crate::ui_controls::Icon::Warning,
+                            design::LEADING_ICON_SIZE,
+                        ))
+                        .center_x(Length::Fixed(design::list::ICON))
+                        .into(),
+                    );
+                    cells.push(design::heading("Slot unavailable").into());
+                }
+            },
+        }
+        widget::container(
+            widget::row::with_children(cells)
+                .spacing(design::list::GAP)
+                .align_y(Alignment::Center)
+                .width(Length::Fill),
+        )
+        .padding([0.0, design::list::icon_x()])
+        .width(Length::Fill)
+        .into()
     }
 
     fn pane_move_palette_entries(&self, card: CardId) -> Vec<(String, Detail, Message)> {
@@ -2239,9 +2314,9 @@ impl Cagents {
             },
         );
         let placeholder: Cow<'_, str> = match self.palette.slot_pick {
-            Some(slots::Pick::Add) => "Choose a pane for a new slot…".into(),
+            Some(slots::Pick::Add) => "Filter open panes for a new slot…".into(),
             Some(pick) => match self.picked_slot(pick) {
-                Some(slot) => format!("Choose a pane for slot {}…", slot + 1).into(),
+                Some(slot) => format!("Filter open panes for slot {}…", slot + 1).into(),
                 None => "That slot has left the workspace. Press Escape to close.".into(),
             },
             None if self.palette.move_pane.is_some() && self.palette.move_elsewhere => {
@@ -2303,11 +2378,15 @@ impl Cagents {
         // trailing gutter; see `design::list`.
         // The captions go with the field, so the results that follow keep
         // their place, and their scroll, as a caption comes and goes.
-        let mut head = vec![
+        let mut head = Vec::with_capacity(3 + captions.len());
+        if let Some(pick) = self.palette.slot_pick {
+            head.push(self.slot_picker_header(pick));
+        }
+        head.push(
             widget::container(input)
                 .padding(design::list::edge_padding(0.0, 0.0))
                 .into(),
-        ];
+        );
         head.extend(captions);
         let mut column: Vec<Element<'_, Message>> =
             vec![widget::column::with_children(head).spacing(space::S).into()];
