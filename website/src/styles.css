@@ -181,7 +181,7 @@ a {
 
 :where(p, dd, figcaption, td) > a:not([class]),
 .prose a:not([class]) {
-  color: var(--text);
+  color: inherit;
   text-decoration: underline;
   text-decoration-color: var(--link);
   text-decoration-thickness: 1px;
