@@ -342,9 +342,16 @@ test("the Android app's page links its APK only from a release that carries it",
   const lede = (html) => html.match(/<p class="section-lede">([\s\S]*?)<\/p>/g).find((p) => p.includes("APK")).replace(/\s+/g, " ");
   assert.match(lede(mobile(carrying)), /Version 0\.2\.5 of the app is in the latest cagents release/);
   const older = lede(mobile(carrying, release("v0.2.7", desktop)));
-  assert.match(older, /Version 0\.2\.5 of the app is in the cagents 0\.2\.5 release/);
-  assert.match(older, /the latest, 0\.2\.7, doesn't\./);
+  assert.match(older, /it's in the cagents 0\.2\.5 release, as an APK/);
+  assert.match(older, /Not every release includes it, and the latest, 0\.2\.7, doesn't\./);
   assert.doesNotMatch(older, /latest cagents release/);
+  // Without the latest release, or when GitHub marks an older one latest, the
+  // page names the APK's release and claims nothing about the latest.
+  for (const latest of [null, release("v0.2.3", desktop)]) {
+    const text = lede(mobile(carrying, latest));
+    assert.match(text, /it's in the cagents 0\.2\.5 release, as an APK/);
+    assert.doesNotMatch(text, /latest/);
+  }
 });
 
 test("every platform the page shows content for is one the visitor can have", () => {

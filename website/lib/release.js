@@ -19,12 +19,22 @@ export const PLATFORMS = {
 
 export const INSTALL_GUIDE = guide;
 
+// The stable vMAJOR.MINOR.PATCH tags the release publisher uses.
+export const STABLE_TAG = /^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/;
+
 function releaseTag(release) {
   const tag = release?.tag_name;
-  // The release publisher uses stable vMAJOR.MINOR.PATCH tags.
-  return typeof tag === "string" && /^v(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}$/.test(tag)
-    ? tag
-    : null;
+  return typeof tag === "string" && STABLE_TAG.test(tag) ? tag : null;
+}
+
+// Two stable tags, newest first: negative when `a` is the newer.
+export function compareTags(a, b) {
+  const [, ...left] = STABLE_TAG.exec(a).map(Number);
+  const [, ...right] = STABLE_TAG.exec(b).map(Number);
+  for (let index = 0; index < 3; index += 1) {
+    if (left[index] !== right[index]) return right[index] - left[index];
+  }
+  return 0;
 }
 
 // The release's version without the leading "v", or null without a stable tag.

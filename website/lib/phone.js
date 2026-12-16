@@ -19,7 +19,7 @@ import { readFileSync } from "node:fs";
 import { HERO } from "./app-scenes.js";
 import { code } from "./download.js";
 import { escapeHtml } from "./html.js";
-import { androidDownload, releaseVersion } from "./release.js";
+import { androidDownload, compareTags, releaseVersion } from "./release.js";
 
 const APP = new URL("../../mobile/androidApp/src/main/", import.meta.url);
 const UI = new URL("kotlin/dev/cagents/mobile/android/ui/", APP);
@@ -316,16 +316,17 @@ export function renderAndroidInstall(android, latest) {
   const download = androidDownload(android);
   if (download) {
     const apk = `cagents-android-${download.version}.apk`;
-    const newest = releaseVersion(latest);
     // Not every release carries the APK, so it can be older than the latest.
-    const source = newest && newest !== download.version
-      ? `Version ${escapeHtml(download.version)} of the app is in the cagents
-            ${escapeHtml(download.version)} release, as an APK for Android 10
-            or newer. Not every release includes the app, and the latest,
-            ${escapeHtml(newest)}, doesn't. The app isn't in an app store.`
-      : `Version ${escapeHtml(download.version)} of the app is in the latest
+    const newest = releaseVersion(latest);
+    const order = newest ? compareTags(latest.tag_name, android.tag_name) : 0;
+    const source = newest && order === 0
+      ? `Version ${escapeHtml(download.version)} of the app is in the latest
             cagents release, as an APK for Android 10 or newer. It isn't in an
-            app store.`;
+            app store.`
+      : `The app isn't in an app store: it's in the cagents
+            ${escapeHtml(download.version)} release, as an APK for Android 10
+            or newer.${order < 0 ? ` Not every release includes it, and the
+            latest, ${escapeHtml(newest)}, doesn't.` : ""}`;
     return `<header class="section-head">
           <h2 id="install-title">Get the app</h2>
           <p class="section-lede">
