@@ -92,3 +92,124 @@ impl X11HiddenState {
         atoms.contains(&hidden_atom)
     }
 }
+
+/// Outcome of evaluating one window's cached interface during a rebuild cycle.
+#[derive(Debug, PartialEq, Eq)]
+pub enum InterfaceDecision<I, C> {
+    /// Window is visible and its interface was rebuilt.
+    Built(I),
+    /// Window is occluded or hidden; keep its cache parked without rebuilding.
+    Deferred(C),
+    /// Window is gone; drop its cache.
+    Closed,
+}
+
+/// Rebuilds visible windows' interfaces while parking occluded or hidden
+/// windows' caches in `deferred`, preserving each window's cached widget tree
+/// across updates without invoking `build` while occluded or hidden.
+pub fn rebuild_visible_interfaces<K, I, C, S>(
+    cached: impl IntoIterator<Item = (K, C)>,
+    deferred: &mut std::collections::HashMap<K, C, S>,
+    mut decide: impl FnMut(K, C) -> InterfaceDecision<I, C>,
+) -> std::collections::HashMap<K, I, S>
+where
+    K: Eq + std::hash::Hash + Copy,
+    S: std::hash::BuildHasher + Default,
+{
+    let prior_deferred = std::mem::take(deferred);
+    let mut built = std::collections::HashMap::default();
+
+    for (id, cache) in cached.into_iter().chain(prior_deferred) {
+        if built.contains_key(&id) || deferred.contains_key(&id) {
+            continue;
+        }
+        match decide(id, cache) {
+            InterfaceDecision::Built(ui) => {
+                let _ = built.insert(id, ui);
+            }
+            InterfaceDecision::Deferred(cache) => {
+                let _ = deferred.insert(id, cache);
+            }
+            InterfaceDecision::Closed => {}
+        }
+    }
+
+    built
+}
+
+/// Materializes `id`'s deferred interface from `deferred` into `built` when it
+/// is not already built.
+///
+/// Returns `Some(true)` if a fresh interface was built from `deferred`,
+/// `Some(false)` if `id` was already built, or `None` if `id` exists in
+/// neither map.
+pub fn ensure_interface_built<K, I, C, S>(
+    id: K,
+    built: &mut std::collections::HashMap<K, I, S>,
+    deferred: &mut std::collections::HashMap<K, C, S>,
+    build: impl FnOnce(C) -> I,
+) -> Option<bool>
+where
+    K: Eq + std::hash::Hash + Copy,
+    S: std::hash::BuildHasher,
+{
+    if built.contains_key(&id) {
+        return Some(false);
+    }
+    let cache = deferred.remove(&id)?;
+    let _ = built.insert(id, build(cache));
+    Some(true)
+}
+
+/// Materializes every deferred interface in `deferred` into `built`.
+/// Entries for which `build` returns `None` (closed windows) are dropped.
+pub fn ensure_all_interfaces_built<K, I, C, S>(
+    built: &mut std::collections::HashMap<K, I, S>,
+    deferred: &mut std::collections::HashMap<K, C, S>,
+    mut build: impl FnMut(K, C) -> Option<I>,
+) where
+    K: Eq + std::hash::Hash + Copy,
+    S: std::hash::BuildHasher,
+{
+    for (id, cache) in deferred.drain() {
+        if built.contains_key(&id) {
+            continue;
+        }
+        if let Some(ui) = build(id, cache) {
+            let _ = built.insert(id, ui);
+        }
+    }
+}
+
+/// Reloads one window's interface: if `defer` is true, parks its cache in
+/// `deferred` without invoking `build`; otherwise rebuilds immediately from
+/// its active interface or deferred cache.
+///
+/// Returns `true` when a visible interface was rebuilt.
+pub fn reload_interface<K, I, C, S>(
+    id: K,
+    defer: bool,
+    built: &mut std::collections::HashMap<K, I, S>,
+    deferred: &mut std::collections::HashMap<K, C, S>,
+    into_cache: impl FnOnce(I) -> C,
+    build: impl FnOnce(C) -> I,
+) -> bool
+where
+    K: Eq + std::hash::Hash + Copy,
+    S: std::hash::BuildHasher,
+{
+    let Some(cache) = built
+        .remove(&id)
+        .map(into_cache)
+        .or_else(|| deferred.remove(&id))
+    else {
+        return false;
+    };
+    if defer {
+        let _ = deferred.insert(id, cache);
+        false
+    } else {
+        let _ = built.insert(id, build(cache));
+        true
+    }
+}
