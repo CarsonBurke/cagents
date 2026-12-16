@@ -46,6 +46,10 @@ required-features = ["engine"]
 [[test]]
 name = "pane_downloads"
 required-features = ["engine"]
+
+[[test]]
+name = "agent_pdfs"
+required-features = ["engine"]
 [dependencies]
 rustix = { version = "1.1.4", features = ["fs", "net"] }
 serde = { version = "1.0", features = ["derive"] }

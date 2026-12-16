@@ -450,6 +450,7 @@ wrap_life_span_handler! {
         fn on_before_close(&self, _browser: Option<&mut Browser>) {
             stop_saving(self.pane.0);
             crate::downloads::pane_closing(self.pane.0);
+            crate::pdf_fetch::pane_closing(self.pane.0);
             host::closed(self.pane.0);
         }
     }
@@ -593,9 +594,19 @@ wrap_resource_request_handler! {
             response: Option<&mut Response>,
         ) -> ::std::os::raw::c_int {
             let pdf = request.zip(response).and_then(|(request, response)| {
+                let header = CefString::from(
+                    &request.header_by_name(Some(&CefString::from("User-Agent"))),
+                )
+                .to_string();
+                let ua = if header.trim().is_empty() {
+                    user_agent()
+                } else {
+                    header
+                };
                 agent::PdfResponse::new(
                     &CefString::from(&request.url()).to_string(),
                     &CefString::from(&response.mime_type()).to_string(),
+                    ua,
                 )
             });
             *self.pdf.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = pdf;
@@ -643,16 +654,21 @@ wrap_request_handler! {
             // that names a page of the PDF.
             let pdf = parent.and_then(|(parent, parent_is_main)| {
                 let response = self.pdf.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                agent::refused_pdf(&url, &parent, parent_is_main, response.as_ref())
-                    .map(|pdf| (parent.clone(), pdf.content_type.clone()))
+                agent::refused_pdf(&url, &parent, parent_is_main, response.as_ref()).map(|pdf| {
+                    (
+                        parent.clone(),
+                        pdf.content_type.clone(),
+                        pdf.user_agent.clone(),
+                    )
+                })
             });
-            if let Some((url, content_type)) = pdf {
+            if let Some((url, content_type, ua)) = pdf {
                 host::send(
                     Event::Pdf {
                         pane: self.pane.0,
                         url,
                         content_type,
-                        user_agent: user_agent(),
+                        user_agent: ua,
                     },
                     Vec::new(),
                 );

@@ -48,7 +48,7 @@ use super::{
     AgentPane, BackendSelection, BrowserBackend, BrowserError, BrowserEvent, BrowserLifecycle,
     BrowserRestoreState, ContextMenuCommand, DelegateRequest, DelegateRequestId, DocumentArrival,
     DownloadDecision, DownloadId, DownloadUpdate, ImportOffer, ImportReport, ImportRequest,
-    InputMethodState, PhysicalViewport, SurfacePlacement, UnrenderableDocument,
+    InputMethodState, PdfFetchUpdate, PhysicalViewport, SurfacePlacement, UnrenderableDocument,
     engine::Registration,
     fallback::{SharedWayland, WaylandSubsurfaceFactory},
     handle::{CoalescedCommands, Command, CommandMailbox, EventBus, Waker},
@@ -370,6 +370,8 @@ struct Card {
     /// id for it. The pane doesn't hibernate while it has any, since its
     /// browser takes them with it.
     downloads: Vec<(DownloadId, PaneId, u32)>,
+    /// An active host-side PDF fetch for an agent pane, by job and pane.
+    pdf_fetch: Option<(u64, PaneId)>,
     /// Dropped with the card, after its surface: see `BrowserHandle::shutdown`.
     _teardown: Sender<()>,
     closed: bool,
@@ -426,6 +428,54 @@ impl Card {
                 },
             );
         }
+        if let Some((job, _)) = self.pdf_fetch.take() {
+            let pdf_reason = if reason == DOWNLOAD_HOST_GONE {
+                "The browser stopped unexpectedly before the PDF finished loading."
+            } else {
+                "The page stopped before the PDF finished loading."
+            };
+            self.pdf_fetch_update(
+                job,
+                PdfFetchUpdate::Failed {
+                    reason: pdf_reason.to_owned(),
+                },
+            );
+        }
+    }
+
+    fn pdf_fetch_update(&self, job: u64, update: PdfFetchUpdate) {
+        if !self.events.semantic(BrowserEvent::PdfFetch { job, update }) {
+            tracing::debug!(job, "a PDF fetch's progress waits for the next");
+        }
+    }
+
+    fn pdf_fetch_event(&mut self, pane: PaneId, job: u64, state: wire::PdfFetchState) -> bool {
+        if self.pdf_fetch != Some((job, pane)) {
+            return false;
+        }
+        let update = match state {
+            wire::PdfFetchState::Progress { received, total } => {
+                PdfFetchUpdate::Progress { received, total }
+            }
+            wire::PdfFetchState::Done { path, bytes } => {
+                self.pdf_fetch = None;
+                PdfFetchUpdate::Finished {
+                    path: path.into(),
+                    bytes,
+                }
+            }
+            wire::PdfFetchState::TooLarge => {
+                self.pdf_fetch = None;
+                PdfFetchUpdate::TooLarge
+            }
+            wire::PdfFetchState::Failed { reason } => {
+                self.pdf_fetch = None;
+                PdfFetchUpdate::Failed { reason }
+            }
+        };
+        let ended = update.is_edge();
+        self.pdf_fetch_update(job, update);
+        ended && self.downloads.is_empty() && self.pdf_fetch.is_none()
     }
 
     /// Passes on how download `host_id` of `pane` is getting on, returning
@@ -670,6 +720,7 @@ impl Client {
             driven,
             hibernation_deferred: false,
             downloads: Vec::new(),
+            pdf_fetch: None,
             pane: None,
             history: navigation::PaneHistory::default(),
             requests: HashMap::new(),
@@ -908,6 +959,14 @@ impl Client {
                     host.send(Request::StartDownload { pane, url });
                 }
             }
+            Command::FetchPdf {
+                job,
+                url,
+                user_agent,
+                path,
+                max_bytes,
+            } => self.fetch_pdf(index, job, url, user_agent, path, max_bytes),
+            Command::CancelPdfFetch { job } => self.cancel_pdf_fetch(index, job),
             Command::ContextMenu { id, command } => {
                 let command = match command {
                     ContextMenuCommand::Copy => wire::MenuCommand::Copy,
@@ -997,11 +1056,70 @@ impl Client {
         self.hibernate_when_idle(index);
     }
 
+    /// Starts a host-side fetch of an agent pane's PDF into `path`.
+    fn fetch_pdf(
+        &mut self,
+        index: usize,
+        job: u64,
+        url: String,
+        user_agent: String,
+        path: std::path::PathBuf,
+        max_bytes: Option<u64>,
+    ) {
+        let card = &mut self.cards[index];
+        let Some(path) = path.to_str().map(str::to_owned) else {
+            card.pdf_fetch_update(
+                job,
+                PdfFetchUpdate::Failed {
+                    reason: "The browser can't write to the app's cache folder.".to_owned(),
+                },
+            );
+            return;
+        };
+        let (Some(pane), Some(host)) = (card.pane, &mut self.host) else {
+            card.pdf_fetch_update(
+                job,
+                PdfFetchUpdate::Failed {
+                    reason: "The page stopped before the PDF finished loading.".to_owned(),
+                },
+            );
+            return;
+        };
+        card.pdf_fetch = Some((job, pane));
+        host.send(Request::FetchPdf {
+            pane,
+            job,
+            url,
+            user_agent,
+            path,
+            max_bytes,
+        });
+    }
+
+    /// Cancels an active host-side PDF fetch.
+    fn cancel_pdf_fetch(&mut self, index: usize, job: u64) {
+        let card = &mut self.cards[index];
+        let Some((active, pane)) = card.pdf_fetch else {
+            return;
+        };
+        if active != job {
+            return;
+        }
+        card.pdf_fetch = None;
+        if card.pane == Some(pane)
+            && let Some(host) = &mut self.host
+        {
+            host.send(Request::CancelPdfFetch { pane, job });
+        }
+        self.hibernate_when_idle(index);
+    }
+
     /// Hibernates card `index` once nothing holds it open, if the window let
     /// it hibernate meanwhile.
     fn hibernate_when_idle(&mut self, index: usize) {
         let card = &mut self.cards[index];
         if card.downloads.is_empty()
+            && card.pdf_fetch.is_none()
             && !card.driven
             && !card.visible
             && std::mem::take(&mut card.hibernation_deferred)
@@ -1165,7 +1283,10 @@ impl Client {
         if self.cards[index].pane.is_none() {
             return;
         }
-        if self.cards[index].driven || !self.cards[index].downloads.is_empty() {
+        if self.cards[index].driven
+            || !self.cards[index].downloads.is_empty()
+            || self.cards[index].pdf_fetch.is_some()
+        {
             self.cards[index].hibernation_deferred = true;
             return;
         }
@@ -1781,6 +1902,9 @@ impl Client {
             },
             Event::Download { pane, id, state } => {
                 rehibernate = card.download_event(pane, id, state);
+            }
+            Event::PdfFetch { pane, job, state } => {
+                rehibernate = card.pdf_fetch_event(pane, job, state);
             }
             Event::Ready { .. }
             | Event::FrameMode { .. }

@@ -221,13 +221,13 @@ Chromium's subprocesses.
     doesn't open the viewer, an extension page, because its pages load
     only web addresses. When the server sent an agent's main frame a
     PDF and Chromium opens its viewer for it, the host tells the UI,
-    which shows the PDF in the pane with the app's own viewer, if that is
-    the page the pane shows. That viewer fetches the PDF again, without
-    the agent profile's cookies, and takes it only if its bytes are a
-    PDF's: a PDF behind the agent's sign-in, which comes back as a page,
-    fails to load, and the pane offers Try again and Open in system
-    browser. A PDF inside a frame of an agent's page stays blank, and the
-    agent itself, through DevTools, sees the viewer's empty page.
+    which reserves a private cache path and asks the host to fetch the
+    PDF through `CefURLRequest` in that agent pane's own request context,
+    forwarding the navigation request's `User-Agent` header. That carries
+    the agent profile's cookies and redirects, enforces the preview size
+    limit, and checks that the bytes are a PDF before opening it in the
+    app's own viewer. A PDF inside a frame of an agent's page stays blank,
+    and the agent itself, through DevTools, sees the viewer's empty page.
   - Clipboard text longer than 8 KB travels in a memfd, up to 32 MB.
 - CEF can't be given a browser's session history, so a reopened pane's
   browser starts on its current page alone. The UI keeps the pane's

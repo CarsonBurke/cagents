@@ -172,17 +172,20 @@ pub struct PdfResponse {
     pub url: String,
     /// Its type, as the server sent it.
     pub content_type: String,
+    /// The `User-Agent` header the navigation request sent, when present.
+    pub user_agent: String,
 }
 
 impl PdfResponse {
     /// The response of `content_type` at `url`, when that is a web PDF.
-    pub fn new(url: &str, content_type: &str) -> Option<Self> {
+    pub fn new(url: &str, content_type: &str, user_agent: String) -> Option<Self> {
         let pdf = ["application/pdf", "application/x-pdf"]
             .iter()
             .any(|pdf| content_type.trim().eq_ignore_ascii_case(pdf));
         (pdf && web_origin(url).is_some()).then(|| Self {
             url: url.to_owned(),
             content_type: content_type.trim().to_owned(),
+            user_agent,
         })
     }
 }
@@ -222,7 +225,7 @@ pub fn page_origin(url: &str) -> Option<String> {
 /// The origin of http(s) URL `url`, as `scheme://host:port` in lower case
 /// without its credentials; `None` for any other URL, or one with no host.
 /// A backslash ends the host as a slash does, as browsers read web URLs.
-fn web_origin(url: &str) -> Option<String> {
+pub fn web_origin(url: &str) -> Option<String> {
     let (scheme, rest) = url.split_once("://")?;
     let scheme = scheme.to_ascii_lowercase();
     if scheme != "http" && scheme != "https" {
@@ -340,12 +343,13 @@ mod tests {
     fn only_the_viewer_of_the_main_frame_s_web_pdf_is_shown_by_the_ui() {
         let viewer = "chrome-extension://mhjfbmdgcfjbbpaeojofohoefgiehjai/index.html";
         let pdf = "https://example.com/doc.pdf";
-        let response = PdfResponse::new(pdf, "application/pdf");
+        let response = PdfResponse::new(pdf, "application/pdf", "CustomAgent/1.0".into());
         assert_eq!(
             response,
             Some(PdfResponse {
                 url: pdf.into(),
-                content_type: "application/pdf".into()
+                content_type: "application/pdf".into(),
+                user_agent: "CustomAgent/1.0".into(),
             })
         );
         let response = response.as_ref();
@@ -375,14 +379,18 @@ mod tests {
         );
         assert_eq!(refused_pdf("chrome://settings/", pdf, true, response), None);
         // Only a PDF, and only one from the web.
-        assert_eq!(PdfResponse::new(pdf, "text/html"), None);
-        assert!(PdfResponse::new(pdf, "Application/X-PDF").is_some());
+        assert_eq!(PdfResponse::new(pdf, "text/html", String::new()), None);
+        assert!(PdfResponse::new(pdf, "Application/X-PDF", String::new()).is_some());
         assert_eq!(
-            PdfResponse::new("data:application/pdf;base64,JVBERi0=", "application/pdf"),
+            PdfResponse::new(
+                "data:application/pdf;base64,JVBERi0=",
+                "application/pdf",
+                String::new(),
+            ),
             None
         );
         assert_eq!(
-            PdfResponse::new("file:///home/doc.pdf", "application/pdf"),
+            PdfResponse::new("file:///home/doc.pdf", "application/pdf", String::new()),
             None
         );
     }
