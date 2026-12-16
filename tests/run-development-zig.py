@@ -287,6 +287,10 @@ class LaunchFreshness(unittest.TestCase):
     def setUp(self):
         ZigDiscovery.setUp(self)
         checkout = self.runner.parents[1]
+        self.cef_dist_calls = self.root / "cef-dist-calls"
+        cef_dist = checkout / "scripts/cef-dist"
+        cef_dist.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> "$CEF_DIST_CALLS"\nexit 0\n')
+        cef_dist.chmod(0o755)
         self.source = checkout / "src/main.rs"
         self.source.parent.mkdir()
         self.source.write_text("fn main() {}\n")
@@ -356,6 +360,7 @@ exit 83
             FAKE_GIT_INDEX=str(self.git_index),
             FAKE_WATCHED_DIRECTORY=str(self.root / "shared/assets"),
             FAKE_BUILD_BOUND=str(2 * HANG_GUARD * 20),
+            CEF_DIST_CALLS=str(self.cef_dist_calls),
         )
         for name in ("FAKE_WATCHED", "FAKE_COMPILED", "FAKE_BUILD_SECONDS", "FAKE_BUILD_RELEASE",
                      "FAKE_CARGO_LAYOUT"):
@@ -376,8 +381,10 @@ exit 83
 
     def assert_built(self, *arguments, **changes):
         result, calls = self.launch(*arguments, **changes)
-        # The CLI, daemon and UI are always required.
-        self.assertEqual(len(calls), 3 + ("--dictation" in arguments), result.stderr)
+        # The CLI, daemon and UI are always required; integrated builds the CEF
+        # browser host too unless --servo opts back into Servo.
+        cef_host = "--browserless" not in arguments and "--servo" not in arguments
+        self.assertEqual(len(calls), 3 + ("--dictation" in arguments) + cef_host, result.stderr)
         self.assertNotIn("skipping the build", result.stderr)
 
     def assert_skipped(self, *arguments, **changes):
@@ -1296,9 +1303,15 @@ exit 1
                      if path.name.startswith((".run-development-started", ".run-development-record"))]
         self.assertEqual(leftovers, [])
 
-    def test_both_lanes_build_one_cli_and_daemon_and_differ_only_in_the_ui(self):
-        _, browserless = self.launch("--browserless")
-        _, integrated = self.launch()
+    def test_both_lanes_build_one_cli_and_daemon_and_integrated_defaults_to_cef(self):
+        self.fake_cargo_reports_its_guard()
+        app_env = self.root / "app-env"
+        _, browserless = self.launch("--browserless", APP_ENV=str(app_env), CAGENTS_BROWSER_ENGINE="servo")
+        self.assertNotIn("CAGENTS_BROWSER_ENGINE=", app_env.read_text())
+        self.assertFalse(self.cef_dist_calls.exists())
+        app_env.unlink()
+
+        _, integrated = self.launch(APP_ENV=str(app_env), CAGENTS_BROWSER_ENGINE="servo")
         # Through scripts/cargo-lane, which reads Cargo's messages as JSON.
         common = "build --message-format=json --locked --profile dev-runtime"
         self.assertEqual(browserless[:2], [
@@ -1311,17 +1324,52 @@ exit 1
         ])
         self.assertEqual(integrated[2:], [
             f"{common} -p cagents-ui --features development,integrated-browser --bin cagents-ui",
+            f"{common} --no-default-features -p cagents-browser --features engine --bin cagents-browser",
         ])
+        self.assertEqual(self.cef_dist_calls.read_text().splitlines(), ["ensure"])
+        self.assertNotIn("CAGENTS_BROWSER_ENGINE=", app_env.read_text())
+        # --cef matches the integrated default and reuses its build record.
+        self.assert_skipped("--cef")
+
+        # --servo opts back into Servo without building the CEF browser host.
+        self.cef_dist_calls.unlink()
+        app_env.unlink()
+        _, servo = self.launch("--servo", APP_ENV=str(app_env))
+        self.assertEqual(servo[2:], [
+            f"{common} -p cagents-ui --features development,integrated-browser --bin cagents-ui",
+        ])
+        self.assertFalse(self.cef_dist_calls.exists())
+        self.assertIn("CAGENTS_BROWSER_ENGINE=servo", app_env.read_text().splitlines())
+        self.assert_skipped("--servo")
+
+    def test_browser_engine_flags_reject_conflicting_or_incompatible_modes(self):
+        cases = [
+            (["--cef", "--servo"], "--cef and --servo cannot be combined"),
+            (["--servo", "--cef"], "--cef and --servo cannot be combined"),
+            (["--browserless", "--cef"], "--cef needs the integrated browser"),
+            (["--browserless", "--servo"], "--servo needs the integrated browser"),
+            (["--hot", "--cef"], "--cef needs the integrated browser"),
+            (["--hot-integrated", "--servo"], "--servo needs the integrated browser"),
+        ]
+        for flags, message in cases:
+            with self.subTest(flags=flags):
+                result = subprocess.run(
+                    [str(self.runner), *flags], cwd=self.root,
+                    env=self.env, capture_output=True, text=True, timeout=HANG_GUARD,
+                )
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn(message, result.stderr)
+                self.assertFalse(self.cargo_calls.exists())
 
     def test_both_lanes_build_the_dictation_engine_only_on_request(self):
-        for lane in (("--browserless",), ()):
+        for lane, expected_count in ((("--browserless",), 4), ((), 5)):
             with self.subTest(lane=lane):
                 _, calls = self.launch(*lane, "--dictation")
-                self.assertEqual(len(calls), 4)
-                self.assertEqual(
-                    calls[-1],
+                self.assertEqual(len(calls), expected_count)
+                self.assertIn(
                     "build --message-format=json --locked --profile dev-runtime "
                     "-p cagents-dictate --features engine --bin cagents-dictate",
+                    calls,
                 )
                 self.assert_skipped(*lane, "--dictation")
 

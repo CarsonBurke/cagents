@@ -9,7 +9,7 @@
 #
 #   export CAGENTS_EVIDENCE_TASK=~/.local/state/cev/agent-pages
 #   export CAGENTS_EVIDENCE_REMOTE=fw16          # from a cagents session
-#   scripts/native-evidence build after . --cef
+#   scripts/native-evidence build after . --integrated
 #   scripts/native-evidence start after --width 1600 --height 900
 #   tests/fixtures/agent-browser-scene.sh live          # or live /clipboard
 #   tests/fixtures/agent-browser-scene.sh agent cy /check 8

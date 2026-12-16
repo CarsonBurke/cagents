@@ -1584,20 +1584,23 @@ class Evidence(unittest.TestCase):
         self.assertIn("no CEF browser host", result.stderr)
         self.assertFalse((self.logs / "cargo").exists())
 
-    def test_a_cef_side_builds_the_browser_host_and_runs_the_runner_with_cef(self) -> None:
-        checkout = self.checkout_with_repository_runner()
-        # A distribution scripts/cef-dist accepts as prepared, so the runner
-        # downloads nothing.
+    def prepared_cef_root(self) -> Path:
         loader = importlib.machinery.SourceFileLoader("cef_dist", str(REPOSITORY / "scripts/cef-dist"))
         cef_dist = importlib.util.module_from_spec(importlib.util.spec_from_loader("cef_dist", loader))
         loader.exec_module(cef_dist)
         root = self.root / "cef"
         prepared = cef_dist.directory(root)
-        prepared.mkdir(parents=True)
+        prepared.mkdir(parents=True, exist_ok=True)
         (prepared / "archive.json").write_text(
             json.dumps({"sha256": cef_dist.SHA256[cef_dist.target()[1]], "files": {}})
         )
-        self.env["CEF_PATH"] = str(root)
+        return root
+
+    def test_a_cef_side_builds_the_browser_host_and_runs_the_runner_with_cef(self) -> None:
+        checkout = self.checkout_with_repository_runner()
+        # A distribution scripts/cef-dist accepts as prepared, so the runner
+        # downloads nothing.
+        self.env["CEF_PATH"] = str(self.prepared_cef_root())
         self.run_tool("build", "after", str(checkout), "--cef")
         built = (self.logs / "cargo").read_text()
         self.assertIn("-p cagents-ui --features development,integrated-browser --bin cagents-ui", built)
@@ -1611,11 +1614,13 @@ class Evidence(unittest.TestCase):
         self.assertEqual((self.logs / "cargo").read_text(), built)
         self.run_tool("stop")
 
-    def test_an_integrated_side_builds_and_runs_the_embedded_browser_lane(self) -> None:
+    def test_an_integrated_side_builds_and_runs_the_embedded_browser_lane_with_cef(self) -> None:
         checkout = self.checkout_with_repository_runner()
+        self.env["CEF_PATH"] = str(self.prepared_cef_root())
         self.run_tool("build", "after", str(checkout), "--integrated")
         built = (self.logs / "cargo").read_text()
         self.assertIn("-p cagents-ui --features development,integrated-browser --bin cagents-ui", built)
+        self.assertIn("-p cagents-browser --features engine --bin cagents-browser", built)
         self.assertNotIn("development,ui --bin cagents-ui", built)
         self.assertIn("lane integrated", (self.task / "target-after" / "evidence-source").read_text())
         started = self.run_tool("start", "after", "--instance", "native-review", check=False)
@@ -1624,6 +1629,18 @@ class Evidence(unittest.TestCase):
         # The real runner asked the session's cargo only for what was built.
         self.assertTrue((self.logs / "ui-ran").exists(), "the runner did not start the recorded UI")
         self.assertEqual((self.logs / "cargo").read_text(), built)
+        self.run_tool("stop")
+        # A servo build omits the CEF browser host and starts the runner with --servo.
+        self.run_tool("build", "after", str(checkout), "--servo")
+        servo_built = (self.logs / "cargo").read_text().removeprefix(built)
+        self.assertIn("-p cagents-ui --features development,integrated-browser --bin cagents-ui", servo_built)
+        self.assertNotIn("cagents-browser", servo_built)
+        self.assertIn("lane servo", (self.task / "target-after" / "evidence-source").read_text())
+        (self.logs / "ui-ran").unlink()
+        started = self.run_tool("start", "after", "--instance", "native-review", check=False)
+        self.assertEqual(started.returncode, 0, (self.logs / "app-output").read_text())
+        self.wait_for(lambda: (self.logs / "ui-ran").exists(), '(self.logs / "ui-ran").exists()')
+        self.assertEqual((self.logs / "cargo").read_text(), built + servo_built)
         self.run_tool("stop")
         # A browserless build of the same side goes back to that lane.
         self.run_tool("build", "after", str(checkout))

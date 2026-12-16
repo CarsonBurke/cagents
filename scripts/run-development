@@ -7,6 +7,7 @@ cd "$root"
 
 browserless=false
 dictation_product=
+browser_engine=
 browser_product=
 debug=false
 fresh_daemon=false
@@ -29,7 +30,20 @@ while [ "$#" -gt 0 ]; do
         __watch-instance) watch_instance=true; shift; break ;;
         --browserless) browserless=true ;;
         --dictation) dictation_product=cagents-dictate ;;
-        --cef) browser_product=cagents-browser ;;
+        --cef)
+            if [ "$browser_engine" = servo ]; then
+                printf '%s\n' "--cef and --servo cannot be combined" >&2
+                exit 2
+            fi
+            browser_engine=cef
+            ;;
+        --servo)
+            if [ "$browser_engine" = cef ]; then
+                printf '%s\n' "--cef and --servo cannot be combined" >&2
+                exit 2
+            fi
+            browser_engine=servo
+            ;;
         --debug) debug=true ;;
         --fresh-daemon) fresh_daemon=true ;;
         --hot) hot=true; browserless=true ;;
@@ -105,10 +119,12 @@ while [ "$#" -gt 0 ]; do
 Usage: scripts/run-development [OPTIONS] [-- UI_ARGUMENTS...]
 
 Options:
-  --browserless    Build without Servo and open saved browser URLs externally
+  --browserless    Build without the embedded browser and open saved browser URLs externally
   --dictation      Also build the speech recognition helper (without hot reload)
-  --cef            Render browser panes with the CEF browser host instead of
-                   Servo, building it too (without --browserless or hot reload)
+  --cef            Render browser panes with the CEF browser host (default for
+                   the integrated browser; without --browserless or hot reload)
+  --servo          Render browser panes with Servo instead of CEF, without
+                   building the CEF browser host (without --browserless or hot reload)
   --debug          Enable cagents debug logs and Rust backtraces
   --fresh-daemon   Stop development sessions and background subagents after building
   --hot            Experimental browserless Linux hot reload (pinned cargo-hot/bwrap)
@@ -172,9 +188,12 @@ if [ -n "$dictation_product" ] && [ "$hot" = true ]; then
     printf '%s\n' "--dictation is unavailable with hot reload" >&2
     exit 2
 fi
-if [ -n "$browser_product" ] && { [ "$hot" = true ] || [ "$browserless" = true ]; }; then
-    printf '%s\n' "--cef needs the integrated browser, without --browserless or hot reload" >&2
+if [ -n "$browser_engine" ] && { [ "$hot" = true ] || [ "$browserless" = true ]; }; then
+    printf '%s\n' "--$browser_engine needs the integrated browser, without --browserless or hot reload" >&2
     exit 2
+fi
+if [ "$browserless" = false ] && [ "$hot" = false ] && [ "$browser_engine" != servo ]; then
+    browser_product=cagents-browser
 fi
 
 if [ "$in_session" = true ]; then
@@ -924,9 +943,9 @@ else
     unset CAGENTS_DEVELOPMENT_DAEMON_LOG
 fi
 
-# The flag chooses the browser engine, never an inherited environment.
-if [ -n "$browser_product" ]; then
-    export CAGENTS_BROWSER_ENGINE=cef
+# The flags choose the browser engine, never an inherited environment.
+if [ "$browser_engine" = servo ]; then
+    export CAGENTS_BROWSER_ENGINE=servo
 else
     unset CAGENTS_BROWSER_ENGINE
 fi

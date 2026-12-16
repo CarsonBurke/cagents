@@ -1,8 +1,8 @@
 //! The engine that serves this process's browser cards.
 //!
 //! Every card registers with the selected engine's thread, which it shares
-//! with every other card: CEF's client thread when `CAGENTS_BROWSER_ENGINE=cef`
-//! selects it, and Servo's engine thread otherwise.
+//! with every other card: CEF's client thread by default, and Servo's engine
+//! thread when `CAGENTS_BROWSER_ENGINE=servo` selects it.
 
 use std::sync::Arc;
 
