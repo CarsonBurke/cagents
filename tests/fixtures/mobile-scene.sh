@@ -342,6 +342,21 @@ JSON
 {"_end":true}
 JSON
     chat glacier-ml "Tokenizer drift" "Measure how far the v4 tokenizer drifts from v3"
+
+    # At work: it read, searched and ran a test that failed, said why, and
+    # holds on a second run of the tests, which stays running.
+    cat >"$frames" <<'JSON'
+{"type":"assistant","uuid":"m-tlw-@TURN@-a","message":{"id":"m-tlw-@TURN@-a","role":"assistant","content":[{"type":"tool_use","id":"m-tlw-@TURN@-read","name":"Read","input":{"file_path":"src/webhooks/verify.rs"}}]}}
+{"type":"user","uuid":"m-tlw-@TURN@-a-r","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"m-tlw-@TURN@-read","is_error":false,"content":"     1\tpub fn verify(secret: &str, payload: &[u8], header: &str) -> bool {"}]}}
+{"type":"assistant","uuid":"m-tlw-@TURN@-b","message":{"id":"m-tlw-@TURN@-b","role":"assistant","content":[{"type":"tool_use","id":"m-tlw-@TURN@-grep","name":"Grep","input":{"pattern":"STRIPE_WEBHOOK_SECRET","path":"src"}}]}}
+{"type":"user","uuid":"m-tlw-@TURN@-b-r","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"m-tlw-@TURN@-grep","is_error":false,"content":"src/webhooks/mod.rs:12"}]}}
+{"type":"assistant","uuid":"m-tlw-@TURN@-c","message":{"id":"m-tlw-@TURN@-c","role":"assistant","content":[{"type":"tool_use","id":"m-tlw-@TURN@-t1","name":"Bash","input":{"command":"cargo test -p billing webhooks::verify","description":"Run the signature tests"}}]}}
+{"type":"user","uuid":"m-tlw-@TURN@-c-r","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"m-tlw-@TURN@-t1","is_error":true,"content":"test webhooks::verify::rotated_secret ... FAILED\n\ntest result: FAILED. 5 passed; 1 failed"}]}}
+{"type":"assistant","uuid":"m-tlw-@TURN@-d","message":{"id":"m-tlw-@TURN@-d","role":"assistant","content":[{"type":"text","text":"The verifier only tries the newest secret, so deliveries signed before the rotation fail. I'll accept the previous secret for a day and run the tests again."}]}}
+{"type":"assistant","uuid":"m-tlw-@TURN@-e","message":{"id":"m-tlw-@TURN@-e","role":"assistant","content":[{"type":"tool_use","id":"m-tlw-@TURN@-t2","name":"Bash","input":{"command":"cargo test -p billing webhooks","description":"Run the webhook tests"}}]}}
+{"_sleep":3600}
+JSON
+    chat billing-service "Stripe webhooks" "Find why Stripe webhook signatures fail after the key rotation" working
     rm -f -- "$frames"
 }
 
