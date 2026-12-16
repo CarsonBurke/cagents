@@ -772,18 +772,21 @@ impl State {
         })
     }
 
-    /// Where an account's login lives, under its name in the switcher. The
-    /// system login is named for its CLI, as the pane names it, rather than
-    /// a "default" that need not be the account new work starts on.
-    fn account_origin(&self, account: &AccountState) -> Cow<'static, str> {
+    /// Where an account's login lives, under its name in the switcher, when
+    /// it lives anywhere but cagents' own homes: an account cagents manages
+    /// is what the switcher lists, so saying so under each row adds nothing,
+    /// and the pane leaves it unsaid too. The system login is named for its
+    /// CLI, as the pane names it, rather than a "default" that need not be
+    /// the account new work starts on.
+    fn account_origin(&self, account: &AccountState) -> Option<Cow<'static, str>> {
         if account.account.registry_key().is_none() && !account.account.is_brokered() {
-            format!("{}'s own login", probe::cli_name(account.account.provider)).into()
+            Some(format!("{}'s own login", probe::cli_name(account.account.provider)).into())
         } else if account.account.is_linked() {
-            "Linked account".into()
+            Some("Linked account".into())
         } else if account.account.is_brokered() {
-            "Provider account".into()
+            Some("Provider account".into())
         } else {
-            "Managed account".into()
+            None
         }
     }
 
@@ -3150,7 +3153,6 @@ struct Choice {
 
 impl ProviderChoices {
     fn of(state: &State, provider: Provider, display: AccountUsageDisplay) -> Self {
-        let starts = state.starts_new_work(provider, state.now_ms);
         let mut choices = Self {
             provider,
             accounts: Vec::new(),
@@ -3205,9 +3207,6 @@ impl ProviderChoices {
                     detail.push("Signed out".into())
                 }
                 _ => {}
-            }
-            if let Some((label, _)) = starts.as_ref().and_then(|starts| starts.tag(&account.id)) {
-                detail.push(label.into());
             }
             choices.accounts.push(Choice {
                 id: account.id.clone(),
@@ -7772,10 +7771,15 @@ impl Cagents {
                         .into();
                 // Which account new work starts on, and which has the most
                 // to spare, each named the same as in the pane, so the two
-                // are not mistaken for one another.
+                // are not mistaken for one another. Choosing a row makes it
+                // the default, so the check already marks where new work
+                // starts; the tag says so only of a row the check is not on,
+                // as while a provider's or a conflicting login is inspected.
                 let mut tags = Vec::new();
-                if let Some((label, why)) =
-                    starts.as_ref().and_then(|starts| starts.tag(&account.id))
+                if let Some((label, why)) = starts
+                    .as_ref()
+                    .filter(|_| !selected)
+                    .and_then(|starts| starts.tag(&account.id))
                 {
                     tags.push(crate::interaction::tooltip(
                         design::caption(label).wrapping(cosmic::iced::widget::text::Wrapping::None),
@@ -7809,12 +7813,11 @@ impl Cagents {
                             crate::ui_controls::FadeText::caption({
                                 // An unnamed system login is already named
                                 // for where it lives.
-                                let origin = state.account_origin(account).into_owned();
-                                if origin == state.display_name(account) {
-                                    String::new()
-                                } else {
-                                    origin
-                                }
+                                state
+                                    .account_origin(account)
+                                    .filter(|origin| *origin != state.display_name(account))
+                                    .map(Cow::into_owned)
+                                    .unwrap_or_default()
                             })
                             .width(Length::Fill)
                             .into(),
@@ -12613,10 +12616,16 @@ mod app_tests {
         let reply = signed_in_as(&mut app, &id, "actual@example.com");
         let _ = app.update(reply);
         let state = app.account_ui.account(&id).unwrap();
-        assert_eq!(app.account_ui.account_origin(state), "Linked account");
+        assert_eq!(
+            app.account_ui.account_origin(state).as_deref(),
+            Some("Linked account")
+        );
         assert!(app.account_ui.shown_in_switcher(state));
         let system = AccountState::new(Account::system(Provider::Codex));
-        assert_eq!(app.account_ui.account_origin(&system), "Codex's own login");
+        assert_eq!(
+            app.account_ui.account_origin(&system).as_deref(),
+            Some("Codex's own login")
+        );
         assert_eq!(
             app.account_ui.display_name(state),
             "home-0 · expected@example.com"
@@ -14719,7 +14728,7 @@ mod app_tests {
                             assert!(app.account_ui.shown_in_switcher(state));
                             assert_eq!(
                                 app.account_ui.account_origin(state),
-                                format!("{}'s own login", probe::cli_name(provider))
+                                Some(format!("{}'s own login", probe::cli_name(provider)).into())
                             );
                             assert!(app.provider_chip(provider, finished, false).is_some());
                             assert!(
