@@ -4178,7 +4178,8 @@ pub(in crate::app) mod tests {
             "{shown:?}"
         );
         // The status bar's switcher checks the account new work starts on,
-        // which says it; the tag is left to a row the check is not on.
+        // which says it; the checked row says only that cagents chose it,
+        // and the full tag is left to a row the check is not on.
         let switcher = |app: &Cagents, shown: &AccountId| {
             rendered_texts(
                 app.account_switcher(Provider::Claude, shown, app.account_ui.now_ms),
@@ -4190,6 +4191,7 @@ pub(in crate::app) mod tests {
             !checked.contains(&"Used for new chats".to_owned()),
             "{checked:?}"
         );
+        assert!(checked.contains(&"Automatic".to_owned()), "{checked:?}");
         let inspected = switcher(&app, &first);
         assert!(
             inspected.contains(&"Used for new chats".to_owned()),
@@ -4219,6 +4221,24 @@ pub(in crate::app) mod tests {
         app.account_ui.set_registry(registry);
         let starts = app.starts_new_work(Provider::Claude).unwrap();
         assert_eq!(starts.tag(&first).map(|(label, _)| label), Some("Default"));
+        // A default the reader set is all the check says.
+        let checked = switcher(&app, &first);
+        assert!(
+            !checked
+                .iter()
+                .any(|text| text == "Default" || text == "Automatic"),
+            "{checked:?}"
+        );
+        let details: Vec<&str> = app.account_ui.choices(app.settings.account_usage_display).0
+            [&Provider::Claude]
+            .accounts
+            .iter()
+            .map(|choice| choice.detail.as_str())
+            .collect();
+        assert!(
+            details.iter().all(|detail| !detail.contains("Default")),
+            "{details:?}"
+        );
         let shown = texts(&app);
         assert_eq!(
             shown.iter().filter(|text| *text == "Default").count(),

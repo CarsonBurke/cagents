@@ -2610,6 +2610,16 @@ impl StartsNewWork {
             ("Default", "New conversations start on this account.")
         })
     }
+
+    /// `id`'s tag on a row whose check already marks it as where new work
+    /// starts: nothing for a default the reader set, which the check says,
+    /// but that cagents chooses, which it does not.
+    pub(super) fn checked_tag(&self, id: &AccountId) -> Option<(&'static str, &'static str)> {
+        self.automatic
+            .then(|| self.tag(id))
+            .flatten()
+            .map(|(_, why)| ("Automatic", why))
+    }
 }
 
 /// What a conversation's footer shows of the account it runs on: the
@@ -7771,16 +7781,19 @@ impl Cagents {
                         .into();
                 // Which account new work starts on, and which has the most
                 // to spare, each named the same as in the pane, so the two
-                // are not mistaken for one another. Choosing a row makes it
-                // the default, so the check already marks where new work
-                // starts; the tag says so only of a row the check is not on,
-                // as while a provider's or a conflicting login is inspected.
+                // are not mistaken for one another. The popover opens on the
+                // account new work starts on, and choosing a row makes it the
+                // default, so a checked row says only how it was chosen; the
+                // full tag is for a row the check is not on, as while a
+                // provider's or a conflicting login is inspected.
                 let mut tags = Vec::new();
-                if let Some((label, why)) = starts
-                    .as_ref()
-                    .filter(|_| !selected)
-                    .and_then(|starts| starts.tag(&account.id))
-                {
+                if let Some((label, why)) = starts.as_ref().and_then(|starts| {
+                    if selected {
+                        starts.checked_tag(&account.id)
+                    } else {
+                        starts.tag(&account.id)
+                    }
+                }) {
                     tags.push(crate::interaction::tooltip(
                         design::caption(label).wrapping(cosmic::iced::widget::text::Wrapping::None),
                         why,
