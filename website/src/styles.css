@@ -2450,12 +2450,7 @@ main:has(> .closing:last-child) + .footer {
 }
 
 .legal a {
-  color: var(--text);
   font-weight: 600;
-}
-
-.legal a:hover {
-  color: var(--link);
 }
 
 /*
