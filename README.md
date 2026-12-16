@@ -44,10 +44,11 @@ restart the UI while your agents keep working.
 - **Keyboard navigation.** Move through a horizontal strip of chats, terminals,
   editors, and browsers. Resize panes without leaving the keyboard.
 - **Built-in editor.** Edit files and working-tree diffs with syntax highlighting,
-  autosave, and optional language servers. The full Linux release includes the
+  autosave, and optional language servers. The Linux release includes the
   standalone `ceditor` app and updates it alongside Cagents.
-- **Browser panes.** Open pages in the embedded Chromium (CEF) browser. Browserless
-  builds open links in your system browser.
+- **Browser panes.** Open pages in the embedded Chromium (CEF) browser on Linux
+  Wayland. On macOS or when the embedded browser is unavailable, links open in
+  your system browser.
 - **Remote workspaces.** Connect to another machine's daemon over SSH for
   terminals, native chats, files, Git, and worktrees. See [device windows](docs/devices.md).
 - **CLI automation.** Control projects, terminals, and channels with text or JSON
@@ -74,8 +75,8 @@ The installers download releases with `curl` and work without a GitHub account.
 Follow the installation guide for the checksum-verified installer
 [on Linux](docs/installation.md#install-with-the-verified-installer) or
 [on a Mac](docs/installation.md#install-on-apple-silicon-macos). Both install
-as your user without root. On Linux you can also download full or browserless
-Debian packages and portable archives from
+as your user without root. On Linux you can also download the AppImage, Debian
+package, or portable archive from
 [Releases](https://github.com/CarsonBurke/cagents/releases).
 
 Install the agent CLIs you want to use and sign in with your own accounts.
@@ -126,12 +127,12 @@ git clone https://github.com/CarsonBurke/cagents.git
 cd cagents
 mise trust
 mise run setup    # install the toolchains and report anything missing
-mise run dev      # build and run the browserless development UI
+mise run dev      # build and run the development UI
 ```
 
 `mise run dev` builds the matched CLI, UI, and daemon separately and uses an
 isolated development instance that can run beside an installed copy.
-`mise run dev:browser` includes the embedded CEF browser.
+`mise run dev:browser` also builds the embedded CEF browser host beside the UI.
 
 `mise tasks` lists the checks, tests, formatting, and packaging tasks. See
 [development](docs/development.md#tasks) for what each does, and for runner

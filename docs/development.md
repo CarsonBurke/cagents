@@ -48,9 +48,9 @@ dependencies and compiles. Run tasks from anywhere in the checkout.
 | --- | --- |
 | `setup` | Install the pinned Zig (`mise install`) and Rust (`rust-toolchain.toml`), then run `doctor` |
 | `doctor` | Report each missing prerequisite with its fix, and whether the build host answers |
-| `dev` | Run the browserless [development UI](#development-runner) |
-| `dev:browser` | Run the development UI with the embedded browser |
-| `check:cli`, `check:host`, `check:ui`, `check:accounts`, `check:composer`, `check:settings`, `check:browser` | Type-check and lint one [lane](#feature-boundaries), all targets by default |
+| `dev` | Run the [development UI](#development-runner) (without building `cagents-browser`) |
+| `dev:browser` | Run the development UI and build the embedded CEF browser host beside it |
+| `check:cli`, `check:host`, `check:ui`, `check:accounts`, `check:composer`, `check:settings` | Type-check and lint one [lane](#feature-boundaries), all targets by default |
 | `check:editor`, `test:editor` | Type-check and lint ceditor's binary, or test all of its targets |
 | `check:macos:cli`, `check:macos:host`, `check:macos:ui` | Type-check and lint one lane for Apple Silicon macOS on the build host, without a Mac; see [macOS](#macos) |
 | `check:browser-import`, `test:browser-import` | Type-check and lint, or test, the browser's profile import with its desktop keyring, without the browser |
@@ -96,7 +96,7 @@ and its admission apply exactly as they do to the commands below. No task
 combines the `host` and `ui` features, and none is cached by mise: Cargo decides
 what is stale, and a native run is never a build artifact.
 
-The lane tasks (`check:cli`, `check:host`, `check:ui`, `check:browser`,
+The lane tasks (`check:cli`, `check:host`, `check:ui`,
 `check:editor`, `check:dictate`, `check:cef`, the three `test:*` lanes, `test:dictate` and `test:cef`) run the gate through
 `scripts/cargo-lane`, which holds the workspace's crates to the rule [main's
 build check](#watching-main-after-merges) applies: a warning from one fails the
@@ -277,13 +277,10 @@ mise run check:cli -- --bin cagents
 # Terminal daemon: Ghostty/PTY host, no UI or CEF graph.
 mise run check:host -- --bin cagentsd
 
-# Browserless UI client: libcosmic, no Ghostty or CEF graph.
+# UI client: libcosmic and embedded browser client, no Ghostty or CEF graph.
 mise run check:ui -- --bin cagents-ui
 
-# Integrated UI client: libcosmic and browser host client, no Ghostty or CEF graph.
-mise run check:browser
-
-# Standalone editor: separate package using the browserless UI graph.
+# Standalone editor: separate package using the UI kit graph.
 mise run check:editor
 
 # Dictation helper: speech recognition and microphone capture, no UI graph.
@@ -314,11 +311,10 @@ member belongs to a `check:*` task, a `test:*` task, and a check and a test
 lane of the main build sentinel; `tests/mise_tasks.py` fails when a member is
 missing from any of them. A leaf package goes in the lane whose graph links it,
 with the features it ships with: `cagents-mobile-api` in the CLI lane and
-`ghostty-vt-sys` in the host lane. The browser's profile import, which only the
-integrated browser links, is in the browser lane and has its own
-`check:browser-import` and `test:browser-import`, so the browserless lane keeps
-the browserless product's SQLite features. The vendored-crate contracts, which
-test the UI's iced and cosmic-text, are in the browserless UI lane.
+`ghostty-vt-sys` in the host lane. The browser's profile import is in the UI
+lane and also has its own `check:browser-import` and `test:browser-import`.
+The vendored-crate contracts, which test the UI's iced and cosmic-text, are in
+the UI lane.
 
 The dictation helper, `crates/cagents-dictate`, is a separate executable the UI
 starts when someone dictates and stops when they have finished. Its `engine`
@@ -338,9 +334,8 @@ keeps models in its fixture's `data/cagents-speech-models`, empty until one is
 downloaded or copied there with `env`, and dictates from
 `$CAGENTS_EVIDENCE_FIXTURE/dictation-input.wav` when that file exists.
 
-Without arguments, `check:cli`, `check:host`, `check:ui` and `check:browser`
-check all targets, tests included, and `check` runs the first three: what a
-change needs before review. A lane's test task, without arguments, does the
+Without arguments, `check:cli`, `check:host` and `check:ui` check all targets,
+tests included, and `check` runs all three: what a change needs before review. A lane's test task, without arguments, does the
 same and runs the tests: the gate compiles `test` builds through Clippy's
 driver, so one build lints every target and makes the tests, and its warnings
 fail the task as the check's do. `test:host` and `test:ui` add the opt-in
@@ -357,12 +352,10 @@ lease. Benchmarks, `test:lib` and the main build sentinel's tests build with
 rustc alone, and `CAGENTS_LINT_TESTS=0` does the same for any test build. A change to code the shared library compiles only
 for tests (`cfg(test)` or its `test-support` feature) should also run
 `mise run check:host -- --lib --bins`, main's `daemon` lane, which lints the
-library as the daemon ships it. The integrated-browser lane compiles the
-application's tests too, so a test that uses a browserless-only fixture must be
-gated like that fixture.
+library as the daemon ships it.
 Each task runs one `scripts/cargo-gate clippy --locked` command with its lane's
-features. `mise.toml` defines the package lists. The host, UI and integrated
-browser lanes include `cagents-git-watch`. The daemon's Work board and ADE
+features. `mise.toml` defines the package lists. The host and UI lanes include
+`cagents-git-watch`. The daemon's Work board and ADE
 Git view link that package, while native chat uses only the shared filesystem
 revision probe. Run the watcher's unit tests on their own with the shared
 repository API from the host lane.
@@ -371,7 +364,7 @@ repository API from the host lane.
 scripts/cargo-lane test --locked --no-default-features -p cagents-git-watch --features cagents/host --lib
 ```
 
-The browser lane selects the integrated browser with the Wayland registry test
+The UI lane includes the embedded browser client and the Wayland registry test
 server its tests use, as main's build check selects it. Clippy type-checks exactly as `cargo check` does and
 adds its lints; `[workspace.lints]` in the root `Cargo.toml` configures them for
 every workspace crate, and a lint warning fails the task like a compiler
@@ -417,7 +410,7 @@ tests and lint on a build host, with separate memory admission for each compile.
 The regular all-target check still covers test targets outside that focused
 run. The default `check:host` checks the opt-in `qualification` targets, and
 `check:ui` checks `measurements`. Ordinary test builds leave those targets out.
-The integrated browser has its own `check:browser` and sentinel test selection.
+The CEF browser host has its own `check:cef` and `test:cef` lane.
 
 `scripts/cargo-gate check -p cagents --features ui` checks only the shared
 library. `mise run check:ui` checks the shared library, the kit and the
@@ -431,15 +424,14 @@ makes. The workspace defaults select the shared library and CLI. Select the
 application with `-p cagents-ui`, and run the ceditor check separately from the
 CLI, host, and UI checks.
 
-The default `full` feature selects production identity only; `ui`, `host`, and
-`integrated-browser` select implementation graphs. Cargo features are
-package-wide, so combining `ui` and `host` in one `--bins` invocation would undo
-that isolation. Build a matched browserless release as three feature-disjoint
-targets:
+The default `full` feature selects production identity only; `ui` and `host`
+select implementation graphs. Cargo features are package-wide, so combining
+`ui` and `host` in one `--bins` invocation would undo that isolation. Build a
+matched release as separate feature-disjoint targets:
 
 ```sh
-scripts/cargo-gate build --locked --release --no-default-features -p cagents-cli --bin cagents
-scripts/cargo-gate build --locked --release --no-default-features -p cagents-host --bin cagentsd
+scripts/cargo-gate build --locked --release -p cagents-cli --bin cagents
+scripts/cargo-gate build --locked --release -p cagents-host --bin cagentsd
 scripts/cargo-gate build --locked --release -p cagents-ui --bin cagents-ui
 ```
 
@@ -462,8 +454,10 @@ For an isolated X11 launch, provide that session's `DISPLAY` and `XAUTHORITY`
 and unset `WAYLAND_DISPLAY` and `WAYLAND_SOCKET` in the child environment.
 Continue to use the development runner so the CLI and daemon match the UI.
 
-Embedded browser surfaces currently require a Wayland parent. Browserless
-builds preserve saved browser descriptors and offer **Open in system browser**.
+Embedded browser surfaces currently require a Wayland parent and a `cagents-browser`
+host executable beside `cagents-ui`. When unavailable (macOS, non-Wayland, missing
+required protocols, or no browser host beside the UI), cagents preserves saved
+browser descriptors and offers **Open in system browser**.
 Enabling the X11 shell does not add an X11 browser renderer. Integrated X11
 capability handling is tracked in [#9](https://github.com/CarsonBurke/cagents/issues/9).
 
@@ -496,8 +490,8 @@ Launch the native UI with `mise run dev`, which runs `scripts/run-development`,
 not a direct `cargo run`:
 
 ```sh
-mise run dev                            # browserless; saved browser URLs open externally
-mise run dev:browser                    # with the embedded browser
+mise run dev                            # skips building cagents-browser
+mise run dev:browser                    # also builds the embedded CEF browser host
 mise run dev -- --debug --fresh-daemon  # runner options after --
 ```
 
@@ -506,11 +500,9 @@ directly.
 
 | Option | Effect |
 | --- | --- |
-| `--browserless` | Build without the embedded browser and open saved browser URLs in the system browser |
+| `--browser`, `--cef` | Build the [CEF browser host](browser.md) beside the UI and render browser panes with CEF. This is what `mise run dev:browser` passes; it prepares the pinned CEF distribution on this computer, where the host loads it from. Not with hot reload. |
 | `--dictation` | Build the speech recognition helper beside the UI. A launch without this option can still use a helper already built there. Hot reload does not support this option. |
-| `--cef` | Build the [CEF browser host](browser.md) beside the UI and render browser panes with CEF. This is the default for the integrated browser (`mise run dev:browser`); prepares the pinned CEF distribution on this computer, where the host loads it from. Not with `--browserless` or hot reload. |
-| `--hot` | Experimental browserless Linux body-only UI hot reload; requires the exact recorded cargo-hot installation and bubblewrap |
-| `--hot-integrated` | Explicitly select embedded-browser hot reload instead |
+| `--hot` | Experimental Linux body-only UI hot reload; requires the exact recorded cargo-hot installation and bubblewrap |
 | `--debug` | Opt into local raw stderr tracing/panic output and Rust backtraces (`CAGENTS_LOCAL_DEBUG=1`, `cagents=debug,cagentsd=debug,warn`); an explicit `RUST_LOG` or `RUST_BACKTRACE` takes precedence |
 | `--fresh-daemon` | Stop the existing development daemon, its sessions and background subagents after all three builds succeed, before launching |
 | `--log-file PATH` | Append UI tracing and panic output to `PATH` (relative to the calling directory), including windows opened by the app. Build diagnostics stay in the terminal |
@@ -551,10 +543,11 @@ How the runner works:
 - A launch with nothing to build skips the gate and starts at once, printing
   `The matched set is already built for this checkout; skipping the build.`
   See [Up-to-date launches](#up-to-date-launches).
-- The normal runner enables `integrated-browser` only for the UI. Both lanes
-  build the same CLI and daemon, without `full`: that feature selects the
-  shipped product's application ID, peer package and self-update, none of which
-  a development build uses, so switching lanes rebuilds only the UI.
+- All development launches build the same unified `cagents-ui`, CLI, and
+  daemon without `full` (that feature selects the shipped product's application
+  ID, peer package and self-update, none of which a development build uses).
+  Passing `--browser` / `--cef` (`mise run dev:browser`) also builds
+  `cagents-browser` beside `cagents-ui`.
 - It uses the `dev-runtime` profile, which keeps UI dependencies optimized for
   usable performance while the ordinary `dev` profile stays cheap for checks.
 - The development instance has its own application ID, configuration, session
@@ -566,18 +559,17 @@ How the runner works:
   or agent work, no scheduled automation and no terminal holders or cleanup
   left. `CAGENTS_DEVELOPMENT_IDLE_TIMEOUT_SECS` changes the 30 minutes. A
   production daemon never stops this way.
-- Browserless and integrated development sessions share that state; do not run
-  them at the same time. Use [parallel instances](#parallel-instances) instead.
+- Development sessions without `--instance` share that state; do not run two at
+  the same time. Use [parallel instances](#parallel-instances) instead.
 
 ### Up-to-date launches
 
 Waiting for a build slot only to learn that nothing needs building can take
 minutes on a busy host, so the runner decides first whether the matched set is
 already current. After each successful build it writes a record,
-`.run-development-ui` or `.run-development-integrated-browser` (with a
-`-dictation` and `-cef` suffixes when requested), beside the executables in
-`target/dev-runtime/`. The next launch skips the gate only if
-all of these still hold:
+`.run-development-ui` (with `-dictation` and `-cef` suffixes when requested),
+beside the executables in `target/dev-runtime/`. The next launch skips the gate
+only if all of these still hold:
 
 - The lane, `rustc -vV`, the checked-out commit and the Zig toolchain match the
   record.
@@ -602,7 +594,7 @@ Several people or agents can each validate a change in the native app at once
 by giving every run its own instance:
 
 ```sh
-scripts/run-development --browserless --instance pr2064
+scripts/run-development --instance pr2064
 niri-harness --session cagents-pr2064 observe
 scripts/run-development --instance pr2064 --fresh-daemon   # rebuild and replace it
 scripts/run-development --stop-instance pr2064
@@ -773,10 +765,9 @@ transcripts, lock files, and other files. An instance counts as active while
 its harness session is listed or a process for the instance is still alive.
 A sweep skips storage cleanup while a launch is starting a new session.
 
-Instances started from one checkout run that checkout's executables, so start
-them all in the same lane: all `--browserless` or all integrated. The two lanes
-write their UI to the same path, and launching the other lane rebuilds it under
-the running instances. Run the other lane from a second checkout.
+Instances started from one checkout run that checkout's executables, so keep
+them on the same build (don't rebuild under running instances). Run another
+build from a second checkout.
 
 An idle instance takes about 0.4 GiB: the UI, its daemon, a headless niri
 compositor and the session's portals. Memory rarely limits how many run at
@@ -784,8 +775,9 @@ once; building them does. Each checkout compiles its own matched set through
 `scripts/cargo-gate`. Once a checkout is built, its later launches skip the
 gate and start in seconds; see [Up-to-date launches](#up-to-date-launches).
 
-The browserless UI keeps saved browser descriptors and opens their URLs through
-the system browser without building the CEF browser host.
+Without `cagents-browser` beside `cagents-ui`, the UI keeps saved browser
+descriptors and opens their URLs through the system browser without building
+the CEF browser host.
 
 ### Experimental hot reload
 
@@ -815,8 +807,6 @@ or stopping the development daemon. Cargo-hot does not provide a version flag.
 cargo install --locked --git https://github.com/hecrj/cargo-hot.git \
   --rev 0d57d0664bf2e1c16ba30c34bcfe78cd3eed665f cargo-hot
 scripts/run-development --hot
-# Explicitly opt into the more expensive embedded-browser hot build:
-scripts/run-development --hot-integrated
 ```
 
 The helper builds the native Linux CLI and daemon separately using locked
@@ -853,7 +843,7 @@ failure leaves the existing daemon running. Help/invalid arguments/internal help
 consume restart intent. Valid named/device/new-window arguments remain supported.
 
 Qualification for this lane includes an actual view-only edit, unchanged UI PID
-and retained in-memory draft, plus ordinary browserless/integrated builds and
+and retained in-memory draft, plus ordinary builds and
 the real lock mount regression (`python3 tests/hot-development.py`). Source
 implementation alone does not establish native hotpatch acceptance.
 
@@ -1132,9 +1122,8 @@ not passed on. These are the test targets a release once ran itself, now in
 the test profile, with debug assertions on and workspace crates unoptimized
 (Cargo.toml optimizes the few dependencies tests spend their time in); the
 release smoke checks the packaged
-artifacts' production identity. The integrated application exercises the
-browser engine's thread guard through its integration contracts. The shared
-library, transcript and Git watcher test targets run in the browserless lane.
+artifacts' production identity. The UI lane runs the application, shared library, transcript, and Git watcher
+test targets.
 `verdicts/SHA.json` in the state directory records each lane's exit status and
 time, and `logs/SHA-test-LANE.log` its output. Automatic passes start on the
 newest checked commit when it compiles and keep testing that revision across
@@ -2706,7 +2695,7 @@ built only with the host's `qualification` feature ([qualifying a Codex
 version](daemon.md#native-provider-continuity)); `check:host` enables it so
 the target keeps compiling.
 
-The browserless UI lane runs `repository_scale_contract` on Linux. It stages,
+The UI lane runs `repository_scale_contract` on Linux. It stages,
 unstages and discards a literal pathspec payload above 2 MiB through the local
 Git implementation shared with the host lane. When changing repository
 mutations or pathspec handling, run the contract directly.
@@ -2736,7 +2725,8 @@ inputs run the ordinary formatter instead.
 
 For UI changes, launch the real UI with
 the runner and exercise the changed path. For browser or feature-boundary
-changes, verify both the browserless and integrated lanes. Performance
+changes, verify `check:isolation`, `test:ui`, `test:cef`, and the
+unavailable-browser fallback path. Performance
 workloads are described in [Performance](performance.md).
 
 ## Output agents read
@@ -3112,11 +3102,12 @@ cropped image. This changes the capture viewport, not application layouts.
 `scripts/native-evidence` captures before/after screenshots of the actual native
 app, from a shell where the desktop session or `DISPLAY` is unavailable, such as
 plain SSH. It runs headless: KWin's virtual backend hosts a nested niri session,
-driven by `niri-harness`, running `scripts/run-development --browserless`.
+driven by `niri-harness`, running `scripts/run-development` (without
+`cagents-browser` by default; for older checkouts that still take `--browserless`,
+it passes that flag automatically).
 `build SIDE CHECKOUT --integrated` (or `pair --integrated`) builds that side's UI
-with the embedded browser and the CEF browser host (when present in the
-checkout), and its sessions run the runner without `--browserless` (`--cef`
-passes `--cef` explicitly). The fixture records web
+with the CEF browser host (when present in the checkout), and its sessions run
+the runner with `--browser` / `--cef` (`--cef` passes `--cef` explicitly). The fixture records web
 links handed to the desktop portal or `xdg-open` in `state/opened-urls`.
 Add `start SIDE --instance NAME` to opt a new task into a named instance.
 It stays in the existing private compositor through the runner's `--in-session`
@@ -4122,9 +4113,9 @@ and the startup bind fixture's check skips without a C compiler.
 | The UI talks to an old daemon after you changed daemon, host, or IPC code | Relaunch with `--fresh-daemon`. |
 | `the daemon (process PID) did not exit within 30 seconds of SIGTERM` | `--fresh-daemon` stopped the instance's daemon and waited for that process to exit; it is still stopping its sessions. Let it exit (`ps -p PID`), then retry `--fresh-daemon`. |
 | `instance NAME daemon did not stop within 5 seconds` | `--stop-instance` stopped the daemon with a CLI that may predate waiting for exit, and its socket remained. Look for the lingering daemon with `pgrep -a cagentsd`, let it exit (or stop that process), then retry. |
-| Compilation exhausts RAM or swap | Lower `CARGO_BUILD_JOBS`, use `--browserless`, and build through `scripts/cargo-gate` rather than starting builds side by side; see [resource usage](#build-and-test-resource-usage). |
+| Compilation exhausts RAM or swap | Lower `CARGO_BUILD_JOBS`, omit `--browser` when not needed, and build through `scripts/cargo-gate` rather than starting builds side by side; see [resource usage](#build-and-test-resource-usage). |
 | A UI problem needs logs | Add `--debug --log-file /tmp/cagents-ui.log` and read the file after reproducing. |
-| New links do not open in browserless mode | Install `xdg-utils`, or use a desktop with a working portal. |
+| New links do not open when the embedded browser is unavailable | Install `xdg-utils`, or use a desktop with a working portal. |
 
 ## Scripts and mise shims
 

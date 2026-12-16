@@ -124,7 +124,7 @@ class ReleaseWorkflow(unittest.TestCase):
         self.assertIn("needs.admit.result == 'success'", linux_shard)
         self.assertIn("needs.admit.outputs.prepared_linux == ''", linux_shard)
         self.assertNotIn("RELEASE_SIGNING_KEY", linux_shard)
-        for shard in ("full-ui", "core", "browserless-ui"):
+        for shard in ("full-ui", "core", "editor"):
             self.assertIn(f"shard: {shard}", linux_shard)
         self.assertIn("needs: [admit, build-linux-shard]", build)
         self.assertIn("needs.admit.result == 'success'", build)
@@ -263,7 +263,7 @@ class ReleaseWorkflow(unittest.TestCase):
         self.assertIn("name: linux-cargo-timings-${{ matrix.shard }}\n", jobs()["build-linux-shard"])
         self.assertIn("overwrite: true", jobs()["build-linux-shard"])
         self.assertIn("--assemble-shards \"$SHARDS_DIR\"", jobs()["build"])
-        for shard in ("full-ui", "core", "browserless-ui"):
+        for shard in ("full-ui", "core", "editor"):
             self.assertIn(f"name: linux-shard-{shard}\n", jobs()["build"])
         self.assertIn(
             "CAGENTS_RELEASE_SCCACHE_BIN: ${{ needs.build-linux-shard.result != 'success' && format('{0}/sccache-bin/sccache', env.CAGENTS_WORK_ROOT) || '' }}",
@@ -1162,14 +1162,11 @@ class ReleaseActions(unittest.TestCase):
     def write_linux_fixture(self, dist, sha, *, appimage=True, notes=None):
         shutil.copy2(ROOT / "scripts/release-metadata", self.repo / "scripts/release-metadata")
         dist.mkdir()
-        browserless = (f"cagents-browserless-{VERSION}-{TARGET}.tar.gz", f"cagents-browserless_{VERSION}_amd64.deb",
-                       f"cagents-browserless-{VERSION}-sizes.txt")
         editor = f"ceditor-{VERSION}-{TARGET}.tar.gz"
         for name in (f"cagents-{VERSION}-{TARGET}.tar.gz", f"cagents_{VERSION}_amd64.deb",
-                     f"cagents-{VERSION}-sizes.txt", f"cagents-{VERSION}-artifact-comparison.txt", "install.sh",
-                     *browserless, editor, *(APPIMAGES if appimage else ())):
+                     f"cagents-{VERSION}-sizes.txt", "install.sh",
+                     editor, *(APPIMAGES if appimage else ())):
             (dist / name).write_bytes(b"qualified artifact\n")
-        checksum_file(dist, "SHA256SUMS-browserless", browserless)
         checksum_file(dist, "SHA256SUMS-ceditor", (editor,))
         checksum_file(dist, "SHA256SUMS", (path.name for path in dist.iterdir()))
         self.run_metadata("write", "--dir", str(dist), "--version", VERSION, "--source-commit", sha,

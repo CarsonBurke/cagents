@@ -123,7 +123,7 @@ if [[ -n $BUILD_SHARD && -n $ASSEMBLE_SHARDS ]]; then
     fail '--build-shard and --assemble-shards are mutually exclusive'
 fi
 if [[ -n $BUILD_SHARD ]]; then
-    case $BUILD_SHARD in full-ui|core|browserless-ui) ;; *) fail "unknown --build-shard: $BUILD_SHARD" ;; esac
+    case $BUILD_SHARD in full-ui|core|editor) ;; *) fail "unknown --build-shard: $BUILD_SHARD" ;; esac
     [[ -z $NOTES ]] || fail '--notes cannot be used with --build-shard'
 fi
 if [[ -n $ASSEMBLE_SHARDS ]]; then

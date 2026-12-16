@@ -63,17 +63,13 @@ trap 'exit 1' HUP INT TERM
 cp -- "$ROOT_DIR/packaging/smoke-release-artifact" "$WORK/smoke"
 
 full_deb="cagents_${VERSION}_amd64.deb"
-browserless_deb="cagents-browserless_${VERSION}_amd64.deb"
 full_archive="cagents-${VERSION}-x86_64-unknown-linux-gnu.tar.gz"
-browserless_archive="cagents-browserless-${VERSION}-x86_64-unknown-linux-gnu.tar.gz"
 editor_archive="ceditor-${VERSION}-x86_64-unknown-linux-gnu.tar.gz"
 appimage="cagents-${VERSION}-x86_64.AppImage"
 appimage_alias=cagents-x86_64.AppImage
 artifacts=(
     "$full_deb"
-    "$browserless_deb"
     "$full_archive"
-    "$browserless_archive"
     "$editor_archive"
 )
 if ((REQUIRE_APPIMAGE)) || [[ -e $DIST_DIR/$appimage || -L $DIST_DIR/$appimage ||
@@ -87,7 +83,6 @@ if ((REQUIRE_APPIMAGE)) || [[ -e $DIST_DIR/$appimage || -L $DIST_DIR/$appimage |
 fi
 declare -A debian_for=(
     ["$full_archive"]=$full_deb
-    ["$browserless_archive"]=$browserless_deb
     ["$appimage"]=$full_deb
 )
 for artifact in "${artifacts[@]}"; do

@@ -128,7 +128,7 @@ def describe_files(files: list[Path]) -> dict:
 
 def products(version: str, names: set[str]) -> dict:
     """The products whose archives DIR holds. A rehearsal feed may hold only
-    the full archive; a published release holds all three."""
+    the cagents archive; a published release holds cagents and ceditor."""
     archive = f"cagents-{version}-{TARGET}.tar.gz"
     if archive not in names or "install.sh" not in names or "SHA256SUMS" not in names:
         raise Refused(f"a release needs {archive}, install.sh and SHA256SUMS")
@@ -204,13 +204,11 @@ def check_manifest(directory: Path, name: str, members: set[str], assets: dict) 
 
 def check_actions_assets(directory: Path, metadata: dict, profile: str) -> None:
     version, assets = metadata["version"], metadata["assets"]
-    browserless = {f"cagents-browserless-{version}-{TARGET}.tar.gz",
-                   f"cagents-browserless_{version}_amd64.deb", f"cagents-browserless-{version}-sizes.txt"}
     editor = {f"ceditor-{version}-{TARGET}.tar.gz"}
     linux = {f"cagents-{version}-{TARGET}.tar.gz", f"cagents_{version}_amd64.deb",
-             f"cagents-{version}-sizes.txt", f"cagents-{version}-artifact-comparison.txt", "install.sh",
-             *browserless, *editor, "SHA256SUMS-browserless", "SHA256SUMS-ceditor", *appimage_names(version)}
-    manifests = {"SHA256SUMS": linux, "SHA256SUMS-browserless": browserless, "SHA256SUMS-ceditor": editor}
+             f"cagents-{version}-sizes.txt", "install.sh",
+             *editor, "SHA256SUMS-ceditor", *appimage_names(version)}
+    manifests = {"SHA256SUMS": linux, "SHA256SUMS-ceditor": editor}
     expected = linux | {"SHA256SUMS"}
     if profile == "desktop":
         macos = macos_checksum_members(version)
