@@ -231,7 +231,8 @@ pub(super) fn checkout_channel(
         ),
         None => transaction.query_row(
             "SELECT id FROM channels
-              WHERE repository = ?1 AND checkout IS NULL AND title = '' AND internal = 0
+              WHERE repository = ?1 AND checkout IS NULL AND internal = 0
+                AND title = '' AND agent_title IS NULL
              ORDER BY ordinal, id LIMIT 1",
             params![key],
             |row| row.get(0),
@@ -530,19 +531,37 @@ mod tests {
 
     /// The main checkout's strip becomes a channel of its own, unnamed until
     /// its conversation names it, rather than joining an unrelated
-    /// conversation or a channel named only after the branch.
+    /// conversation, a channel an agent named, or a channel named only after
+    /// the branch.
     #[test]
     fn the_main_checkouts_strip_becomes_its_own_channel() {
         let mut store = Store::new();
         let existing = ChannelId::new();
+        let agent_named = ChannelId::new();
+        for (id, title_source) in [
+            (existing, ChannelTitleSource::Prompt),
+            (agent_named, ChannelTitleSource::Prompt),
+        ] {
+            store
+                .registry
+                .apply(&ModelEdit::CreateChannel {
+                    id,
+                    repository: store.checkout.repository.clone(),
+                    title: if id == existing {
+                        "conversation".into()
+                    } else {
+                        String::new()
+                    },
+                    title_source,
+                    checkout: None,
+                })
+                .unwrap();
+        }
         store
             .registry
-            .apply(&ModelEdit::CreateChannel {
-                id: existing,
-                repository: store.checkout.repository.clone(),
-                title: "conversation".into(),
-                title_source: ChannelTitleSource::Prompt,
-                checkout: None,
+            .apply(&ModelEdit::AgentRetitleChannel {
+                id: agent_named,
+                title: "Reviewer".into(),
             })
             .unwrap();
         let main = store.checkout.main.clone();
@@ -554,12 +573,13 @@ mod tests {
         let channel = store
             .channels()
             .into_iter()
-            .find(|channel| channel.id != existing)
+            .find(|channel| channel.id != existing && channel.id != agent_named)
             .expect("the main checkout's channel");
         assert_eq!(channel.checkout, None);
         assert_eq!(channel.title, "");
         assert_eq!(store.view(&Scope::Channel(channel.id)), panes);
         assert!(store.view(&Scope::Channel(existing)).is_empty());
+        assert!(store.view(&Scope::Channel(agent_named)).is_empty());
 
         // Panes found in the strip later join that channel while it is still
         // unnamed, not a second one, as a window's adoption of its own panes
@@ -568,7 +588,7 @@ mod tests {
         store.seed(&strip, vec![later.clone()]);
         let adopted = store.registry.adopt_worktree_views().unwrap();
         assert_eq!((adopted.strips, adopted.created_channels), (1, 0));
-        assert_eq!(store.channels().len(), 2);
+        assert_eq!(store.channels().len(), 3);
         assert_eq!(
             store.view(&Scope::Channel(channel.id)),
             [panes, vec![later]].concat()

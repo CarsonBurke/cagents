@@ -46,9 +46,11 @@ pub(super) fn migrate(tx: &Transaction<'_>) -> Result<(), String> {
 }
 
 /// The name opening the main checkout of the project at `repository` gave
-/// its channel: a Git checkout's branch, or else, detached, its directory's
-/// name, and a folder's own name. Read from the files, as the window read
-/// them when it named the channel; `None` when nothing can be read.
+/// its channel: a Git checkout's branch, or, with HEAD detached, its
+/// directory's name, and a folder's own name. Read from the files, as the
+/// window read them when it named the channel; `None` when HEAD cannot be
+/// read, so an unreadable repository never clears a channel someone named
+/// after its directory.
 fn checkout_name(repository: &Path, kind: &str) -> Option<String> {
     let checkout = crate::workspace_model::primary_checkout(repository);
     let directory = || {
@@ -58,15 +60,18 @@ fn checkout_name(repository: &Path, kind: &str) -> Option<String> {
     };
     let name = match kind {
         // The main checkout's HEAD is the common directory's own.
-        "git" => std::fs::read_to_string(repository.join("HEAD"))
-            .ok()
-            .and_then(|head| {
-                head.trim_end()
-                    .strip_prefix("ref: refs/heads/")
-                    .filter(|branch| !branch.is_empty())
-                    .map(str::to_owned)
-            })
-            .or_else(directory)?,
+        "git" => {
+            let head = std::fs::read_to_string(repository.join("HEAD")).ok()?;
+            let head = head.trim_end();
+            match head.strip_prefix("ref: ") {
+                Some(reference) => reference
+                    .strip_prefix("refs/heads/")
+                    .filter(|branch| !branch.is_empty())?
+                    .to_owned(),
+                None if !head.is_empty() => directory()?,
+                None => return None,
+            }
+        }
         "folder" => directory()?,
         _ => return None,
     };
@@ -168,6 +173,29 @@ mod tests {
         for id in [&namesake, &conversation, &linked] {
             assert_eq!(store.title(id), branch);
         }
+    }
+
+    /// A Git project names its main checkout's channel after the branch, or
+    /// the directory when detached; an unreadable HEAD names nothing, so a
+    /// channel someone named after the directory keeps its name.
+    #[test]
+    fn the_checkout_name_comes_from_head_and_never_guesses() {
+        let root = tempfile::tempdir().unwrap();
+        let checkout = root.path().join("cagents");
+        let repository = checkout.join(".git");
+        std::fs::create_dir_all(&repository).unwrap();
+        let name = || checkout_name(&repository, "git");
+        assert_eq!(name(), None, "no HEAD");
+        std::fs::write(repository.join("HEAD"), "ref: refs/heads/trunk\n").unwrap();
+        assert_eq!(name().as_deref(), Some("trunk"));
+        std::fs::write(repository.join("HEAD"), "0123456789abcdef\n").unwrap();
+        assert_eq!(name().as_deref(), Some("cagents"), "detached");
+
+        std::fs::remove_file(repository.join("HEAD")).unwrap();
+        let store = Store::new(&repository, "git");
+        let named = store.channel(0, "cagents", ChannelTitleSource::Manual, None);
+        store.migrate();
+        assert_eq!(store.title(&named), "cagents");
     }
 
     /// A folder's channel was named after the folder, which its project row

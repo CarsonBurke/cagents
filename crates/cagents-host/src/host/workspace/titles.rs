@@ -44,9 +44,11 @@ pub(in crate::host) fn install(host: &SharedHost) {
         return;
     };
     // A channel nobody has named takes its conversation's title when that
-    // title changes. Check each once at start too, for one whose name was
-    // taken away while no title changed, as schema 61 did to the main
-    // checkout's channels named only after their branch.
+    // title changes or its chat becomes resident. Check each once at start
+    // too, for one whose name was taken away while no title changed, as
+    // schema 61 did to the main checkout's channels named only after their
+    // branch. Only a chat already resident can name it here; any other waits
+    // for its chat to be revived, and a channel with no chat stays unnamed.
     let unnamed = registry
         .lock()
         .unwrap_or_else(|p| p.into_inner())

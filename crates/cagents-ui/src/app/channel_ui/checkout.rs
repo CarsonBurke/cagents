@@ -403,6 +403,8 @@ impl Cagents {
     /// yet, as the daemon chooses (`checkout_channel` in the registry). Panes
     /// this window alone kept join it rather than a second new channel.
     fn unnamed_main_checkout_channel(&self, project_id: ProjectId) -> Option<ChannelId> {
+        // An automation's own channel is no place for the person's panes.
+        let internal = self.internal_channels();
         self.durable
             .channels
             .iter()
@@ -410,6 +412,7 @@ impl Cagents {
                 channel.project_id == project_id
                     && channel.checkout.is_none()
                     && channel.title.is_empty()
+                    && !internal.contains(&channel.id)
                     && !self.channel_ui.is_deleting(channel.id)
                     && !self.channel_retiring(channel.id)
             })
@@ -1129,7 +1132,7 @@ mod tests {
     /// checkout's is an ordinary new channel, unnamed until its first
     /// conversation names it, never a row named only after the branch (#5542).
     #[test]
-    fn a_checkout_without_a_channel_gets_one_named_for_its_branch() {
+    fn a_worktree_gets_a_branch_named_channel_and_the_main_checkout_an_unnamed_one() {
         let mut fixture = fixture();
         let linked = fixture.linked.path().to_path_buf();
 
@@ -1536,6 +1539,53 @@ mod tests {
             assert_eq!((joined.title.as_str(), &joined.checkout), ("", &None));
             assert_eq!(joined.cards, vec![pane.id]);
         }
+    }
+
+    /// An automation's unnamed channel in the main checkout, such as the
+    /// Permission reviewer's, is never where the person's panes go, as the
+    /// daemon's repair never puts them there either.
+    #[test]
+    fn a_main_checkout_strip_pane_skips_an_automations_channel() {
+        let mut fixture = fixture();
+        let main = fixture.main.path().to_path_buf();
+        let pane = strip_pane(&main);
+        Arc::make_mut(&mut fixture.app.durable).cards = vec![pane.clone()].into();
+        let reviewer = fixture.channel(1, None);
+        Arc::make_mut(&mut fixture.app.durable)
+            .channels
+            .iter_mut()
+            .find(|channel| channel.id == reviewer)
+            .unwrap()
+            .title
+            .clear();
+        fixture
+            .app
+            .workspace_model
+            .channels
+            .push(crate::workspace_model::ModelChannel {
+                id: reviewer,
+                repository: fixture.main.path().join(".git"),
+                title: String::new(),
+                title_source: Default::default(),
+                ordinal: 1,
+                checkout: None,
+                internal: true,
+                agent_title: None,
+            });
+        fixture.connect();
+
+        fixture.app.adopt_strip_cards();
+
+        assert!(fixture.cards(reviewer).is_empty());
+        let joined = fixture
+            .app
+            .durable
+            .channels
+            .iter()
+            .find(|channel| channel.id != reviewer)
+            .expect("a channel of the person's own");
+        assert_eq!((joined.title.as_str(), &joined.checkout), ("", &None));
+        assert_eq!(joined.cards, vec![pane.id]);
     }
 
     /// Before the window holds the daemon's model it cannot tell its own
