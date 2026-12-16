@@ -879,8 +879,10 @@ fixture_env() {
     # OpenGL fallback a machine without a working Vulkan driver renders with.
     # CEF_PATH is where the CEF browser host's runtime was prepared,
     # CAGENTS_BROWSER_FRAMES=software has its panes drawn in software, and
-    # CAGENTS_BROWSER_FRAME_STATS has it report how fast it copies frames.
-    for name in LANG LC_ALL LC_CTYPE TERM WGPU_BACKEND CEF_PATH CAGENTS_BROWSER_FRAMES CAGENTS_BROWSER_FRAME_STATS $session_variables; do
+    # CAGENTS_BROWSER_FRAME_STATS has it report how fast it copies frames, and
+    # CAGENTS_BROWSER_SANDBOX=off runs its pages outside Chromium's sandbox,
+    # as where the sandbox can't run.
+    for name in LANG LC_ALL LC_CTYPE TERM WGPU_BACKEND CEF_PATH CAGENTS_BROWSER_FRAMES CAGENTS_BROWSER_FRAME_STATS CAGENTS_BROWSER_SANDBOX $session_variables; do
         if [ "${!name+x}" ]; then
             passed+=("$name=${!name}")
         fi

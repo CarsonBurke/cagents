@@ -351,6 +351,36 @@ impl Cagents {
     }
 }
 
+/// The one-time notice that browser pages run outside Chromium's sandbox,
+/// for `why`. `host` is the browser host's executable, which an AppArmor
+/// profile names.
+#[cfg(feature = "integrated-browser")]
+pub(super) fn unsandboxed_notice(
+    why: cagents_browser::protocol::Unsandboxed,
+    host: Option<&std::path::Path>,
+) -> TransientNotice {
+    use cagents_browser::protocol::Unsandboxed;
+    let fix = match why {
+        Unsandboxed::AppArmor => format!(
+            "This system lets only programs with an AppArmor profile use the user namespaces the sandbox needs. Install cagents from its .deb package, which includes that profile, or add a profile that allows userns for {}, then restart cagents.",
+            host.map_or_else(
+                || "the browser host, cagents-browser".to_owned(),
+                |host| host.display().to_string()
+            )
+        ),
+        Unsandboxed::UsernsCloneOff => "The kernel setting kernel.unprivileged_userns_clone is 0, which turns off the user namespaces the sandbox needs. Set it to 1, then restart cagents.".to_owned(),
+        Unsandboxed::NoUserNamespaces => "The kernel setting user.max_user_namespaces is 0, which turns off the user namespaces the sandbox needs. Raise it, then restart cagents.".to_owned(),
+        Unsandboxed::Refused => "The system refused the user namespaces the sandbox needs, as containers and Flatpak do. Run cagents outside them to use the sandbox.".to_owned(),
+        Unsandboxed::Root => "cagents is running as root, where Chromium can't sandbox pages. Run it as your own user.".to_owned(),
+        Unsandboxed::TurnedOff => "CAGENTS_BROWSER_SANDBOX=off turned it off. Unset it, then restart cagents.".to_owned(),
+    };
+    TransientNotice::warning("Browser pages are running without Chromium's sandbox")
+        .with_details(format!(
+            "{fix} Until then, a page that exploits a flaw in Chromium could reach your files."
+        ))
+        .with_key(NoticeKey::BrowserSandbox)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -844,5 +874,29 @@ mod tests {
         assert!(description.contains("Open in system browser"));
         assert!(!format!("{accessible:?}").contains("secret"));
         assert!(!format!("{accessible:?}").contains("private"));
+    }
+
+    #[cfg(feature = "integrated-browser")]
+    #[test]
+    fn the_unsandboxed_notice_says_how_to_turn_the_sandbox_on() {
+        use cagents_browser::protocol::Unsandboxed;
+        let host = std::path::Path::new("/opt/cagents/bin/browser/cagents-browser");
+        let notice = unsandboxed_notice(Unsandboxed::AppArmor, Some(host));
+        assert_eq!(notice.severity, NoticeSeverity::Warning);
+        assert_eq!(notice.key, Some(NoticeKey::BrowserSandbox));
+        let details = notice.details.unwrap();
+        assert!(details.contains(".deb"), "{details}");
+        assert!(
+            details.contains("/opt/cagents/bin/browser/cagents-browser"),
+            "{details}"
+        );
+        assert!(details.ends_with("could reach your files."), "{details}");
+        let details = unsandboxed_notice(Unsandboxed::UsernsCloneOff, None)
+            .details
+            .unwrap();
+        assert!(
+            details.contains("kernel.unprivileged_userns_clone"),
+            "{details}"
+        );
     }
 }

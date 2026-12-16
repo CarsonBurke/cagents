@@ -439,6 +439,9 @@ struct Client {
     /// The import the host asks the person to be offered, until one of the
     /// person's cards takes it to the application.
     offer: Option<ImportOffer>,
+    /// Why the host's pages run outside Chromium's sandbox, until an open
+    /// card takes it to the application.
+    unsandboxed: Option<wire::Unsandboxed>,
 }
 
 impl Client {
@@ -459,6 +462,7 @@ impl Client {
             import: None,
             imports: 0,
             offer: None,
+            unsandboxed: None,
         };
         loop {
             client.wake.clear();
@@ -468,6 +472,7 @@ impl Client {
             client.read_host();
             client.watch_import();
             client.pass_on_offer();
+            client.pass_on_unsandboxed();
             client.read_compositor();
             client.reap();
             if client.registrations.is_none() && client.cards.is_empty() {
@@ -1077,6 +1082,21 @@ impl Client {
         }
     }
 
+    /// Takes the host's one-time unsandboxed notice to the first open card
+    /// with a browser, even if the host started while every pane was
+    /// hibernated.
+    fn pass_on_unsandboxed(&mut self) {
+        let Some(why) = self.unsandboxed else { return };
+        if let Some(card) = self
+            .cards
+            .iter()
+            .find(|card| card.pane.is_some() && !card.closed)
+            && card.events.semantic(BrowserEvent::Unsandboxed(why))
+        {
+            self.unsandboxed = None;
+        }
+    }
+
     fn card_for(&self, pane: PaneId) -> Option<usize> {
         self.cards.iter().position(|card| card.pane == Some(pane))
     }
@@ -1162,7 +1182,11 @@ impl Client {
 
     fn host_event(&mut self, event: Event, fds: Vec<OwnedFd>) {
         let pane = match &event {
-            Event::Ready { protocol, engine } => {
+            Event::Ready {
+                protocol,
+                engine,
+                sandbox,
+            } => {
                 if let Some(host) = &mut self.host {
                     host.ready = true;
                 }
@@ -1171,8 +1195,11 @@ impl Client {
                         "The browser host is from a different version of cagents. Restart cagents to use it."
                             .to_owned(),
                     );
-                } else {
-                    tracing::info!(engine, "the browser host is ready");
+                    return;
+                }
+                tracing::info!(engine, ?sandbox, "the browser host is ready");
+                if let wire::Sandbox::Off { why, notify: true } = *sandbox {
+                    self.unsandboxed = Some(why);
                 }
                 return;
             }
@@ -2065,6 +2092,7 @@ mod tests {
             import: None,
             imports: 7,
             offer: None,
+            unsandboxed: None,
         };
         let (import, answer) = pending_import();
         client.import = Some(import);

@@ -516,6 +516,9 @@ enum NoticeKey {
     /// Finding the integrated browser, which the last check could not.
     #[cfg(feature = "integrated-browser")]
     BrowserUnavailable,
+    /// Browser pages running outside Chromium's sandbox, said once.
+    #[cfg(feature = "integrated-browser")]
+    BrowserSandbox,
     /// Saving the reservation for this already running terminal.
     TerminalSave(CardId, TerminalId),
     /// Starting or restoring the terminal in this card.
@@ -13293,6 +13296,10 @@ impl Cagents {
             }
             BrowserEvent::Refused { scheme, popup } => {
                 tasks.push(self.browser_navigation_refused(id, &scheme, popup));
+            }
+            BrowserEvent::Unsandboxed(why) => {
+                let host = cagents::companion::Product::Browser.beside_current().ok();
+                self.report_notice(browser_host::unsandboxed_notice(why, host.as_deref()));
             }
             BrowserEvent::AgentConnected(connected) => {
                 if let Some(CardRuntime::Browser(browser)) = self.cards.get_mut(&id) {

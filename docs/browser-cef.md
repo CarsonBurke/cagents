@@ -85,6 +85,24 @@ Chromium's subprocesses.
 - Chromium's own fractional-scale handling is off: the host takes each
   pane's scale from the UI, and the viewport maps physical pixels to the
   pane.
+- Pages run in Chromium's sandbox: renderers in user, PID and network
+  namespaces of their own under seccomp-bpf, so a page that exploits a
+  flaw in Chromium is held in its renderer. cagents ships no setuid
+  `chrome-sandbox`, so the sandbox needs unprivileged user namespaces.
+  Before CEF starts, the host forks a child that tries what Chromium's
+  sandbox will: a user namespace it maps itself into, PID and network
+  namespaces inside it, and a nested user namespace without capabilities.
+  An AppArmor profile applies to the host's executable, so the child is
+  held to the same policy as Chromium's zygote. Where that fails, as under
+  Ubuntu 24.04's `kernel.apparmor_restrict_unprivileged_userns` without the
+  .deb's AppArmor profile, with `kernel.unprivileged_userns_clone` or
+  `user.max_user_namespaces` at 0, in a container or Flatpak, or as root,
+  the host runs its pages unsandboxed rather than refuse them, and says why
+  in its greeting. The UI then shows a warning, once per reason and again
+  if the sandbox ran in between, saying how to turn it on; the profile's
+  `cagents-profile.json` remembers it. Setting
+  `CAGENTS_BROWSER_SANDBOX=off` turns the pane host's sandbox off, for tests
+  and native evidence of that notice.
 - Each cagents instance has its own CEF profile, `browser-cef` in its data
   directory, apart from Servo's.
 - Chromium encrypts the profile's cookies with a key it keeps in the
@@ -236,7 +254,8 @@ nothing to draw. It draws one page at a time and hosts no panes.
 
 The page is an agent's, so the host holds it in on every side it can:
 
-- Chromium's sandbox is on, unlike in the pane host, and the GPU is off.
+- Chromium's sandbox is on, and the GPU is off. Where the sandbox can't
+  run, the snapshot host doesn't start, and nothing can turn it off.
 - The profile is in memory under a fresh directory, with no DevTools pipe.
   Network requests go to a proxy that isn't there, and WebRTC may use no
   other route.

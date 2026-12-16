@@ -418,6 +418,7 @@ fn is_critical(event: &BrowserEvent) -> bool {
     matches!(
         event,
         BrowserEvent::Ready { .. }
+            | BrowserEvent::Unsandboxed(_)
             | BrowserEvent::Crashed { .. }
             | BrowserEvent::ClosedByContent
             | BrowserEvent::ActiveDocumentChanged

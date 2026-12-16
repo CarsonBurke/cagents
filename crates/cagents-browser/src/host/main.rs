@@ -27,6 +27,7 @@ use cagents_browser::{
     keyring::{self, PasswordStore},
     profile_state::ProfileState,
     protocol::{self as wire, Request},
+    sandbox,
     transport::{self, Channel, Received},
 };
 use cef::{args::Args, *};
@@ -107,16 +108,34 @@ fn run(args: &Args, app: &mut App, channel: &Arc<Channel>) -> Result<(), String>
     let path = |path: &Path| CefString::from(path.to_string_lossy().as_ref());
     // The snapshot host draws untrusted pages unasked, so it runs them in
     // Chromium's sandbox and keeps no profile on disk; without a sandbox
-    // it doesn't start.
+    // it doesn't start. Panes run theirs in it wherever it can run, and
+    // tell the person when it can't.
     let snapshots = snapshot::role();
+    let unsandboxed = if snapshots {
+        if let Some(why) = sandbox::refused() {
+            return Err(format!(
+                "page previews need Chromium's sandbox, which can't run here: {}",
+                why.describe()
+            ));
+        }
+        None
+    } else {
+        sandbox::unavailable()
+    };
     // The snapshot host keeps nothing on disk, so the built-in key does.
     if !snapshots {
         let (store, offer) = password_store(&profile);
         client::set_password_store(store);
         import::set_profile(profile.clone(), store, offer);
     }
+    if let Some(why) = unsandboxed {
+        eprintln!(
+            "cagents-browser: running pages outside Chromium's sandbox: {}",
+            why.describe()
+        );
+    }
     let settings = Settings {
-        no_sandbox: i32::from(!snapshots),
+        no_sandbox: i32::from(unsandboxed.is_some()),
         windowless_rendering_enabled: 1,
         browser_subprocess_path: path(&executable),
         resources_dir_path: path(&runtime),
@@ -147,6 +166,12 @@ fn run(args: &Args, app: &mut App, channel: &Arc<Channel>) -> Result<(), String>
     }
     if snapshots {
         snapshot::start()?;
+    } else {
+        let notify = remember_sandbox(&profile, unsandboxed);
+        host::set_sandbox(match unsandboxed {
+            None => wire::Sandbox::On,
+            Some(why) => wire::Sandbox::Off { why, notify },
+        });
     }
     let writer = host::start(channel.clone());
     let requests = channel.clone();
@@ -193,6 +218,20 @@ fn password_store(profile: &Path) -> (PasswordStore, Option<wire::ImportOffer>) 
         eprintln!("cagents-browser: could not save the profile's state: {error}");
     }
     (choice.store, offer)
+}
+
+/// Records in the profile whether its pages run sandboxed this launch,
+/// returning whether the person should be told that they don't.
+fn remember_sandbox(profile: &Path, unsandboxed: Option<wire::Unsandboxed>) -> bool {
+    let mut state = ProfileState::load(profile);
+    let before = state.clone();
+    let notify = state.unsandboxed(unsandboxed);
+    if state != before
+        && let Err(error) = state.save(profile)
+    {
+        eprintln!("cagents-browser: could not record the sandbox's state in the profile: {error}");
+    }
+    notify
 }
 
 /// The host's end of the socket pair, set to close on exec at once so no

@@ -42,6 +42,16 @@ pub const FRAMES_ENV: &str = "CAGENTS_BROWSER_FRAMES";
 /// [`FRAMES_ENV`]'s value that forces software frames.
 pub const SOFTWARE_FRAMES: &str = "software";
 
+/// Set to [`SANDBOX_OFF`] to have the pane host run its pages outside
+/// Chromium's sandbox even where it could run them inside, as it does on its
+/// own where the sandbox can't run: for tests and native evidence of that
+/// state. The snapshot host never runs without it. The host inherits it
+/// from the UI.
+pub const SANDBOX_ENV: &str = "CAGENTS_BROWSER_SANDBOX";
+
+/// [`SANDBOX_ENV`]'s value that turns the pane host's sandbox off.
+pub const SANDBOX_OFF: &str = "off";
+
 /// Set to `pipe` when the UI started the host with a DevTools pipe on file
 /// descriptors 3 (the host reads) and 4 (the host writes), for agents to
 /// drive their panes through. See `cagents::browser_agent::devtools`.
@@ -622,6 +632,61 @@ pub enum Arrival {
     Other,
 }
 
+/// Whether the host's pages run inside Chromium's sandbox, where a page
+/// that exploits a flaw in Chromium is held in its renderer process.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum Sandbox {
+    #[default]
+    On,
+    /// The pages run as the person does, with their files in reach.
+    Off {
+        why: Unsandboxed,
+        /// The person hasn't been told yet: the profile has never run
+        /// without the sandbox for this reason, or it ran inside it since.
+        notify: bool,
+    },
+}
+
+/// Why the pane host runs its pages outside Chromium's sandbox. The sandbox
+/// needs to make unprivileged user namespaces, without a setuid helper.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Unsandboxed {
+    /// AppArmor lets only the programs its profiles allow make user
+    /// namespaces (`kernel.apparmor_restrict_unprivileged_userns`), as
+    /// Ubuntu 24.04 and later do, and none allows the host.
+    AppArmor,
+    /// `kernel.unprivileged_userns_clone` is 0.
+    UsernsCloneOff,
+    /// `user.max_user_namespaces` is 0.
+    NoUserNamespaces,
+    /// The system refused user namespaces for another reason, as a
+    /// container's or Flatpak's seccomp filter does.
+    Refused,
+    /// The host runs as root, where Chromium can't sandbox pages.
+    Root,
+    /// [`SANDBOX_ENV`] turned it off.
+    TurnedOff,
+}
+
+impl Unsandboxed {
+    /// What it is, for the host's log and its errors. The UI words its
+    /// own notice.
+    pub fn describe(self) -> &'static str {
+        match self {
+            Self::AppArmor => {
+                "AppArmor restricts unprivileged user namespaces (kernel.apparmor_restrict_unprivileged_userns)"
+            }
+            Self::UsernsCloneOff => "kernel.unprivileged_userns_clone is 0",
+            Self::NoUserNamespaces => "user.max_user_namespaces is 0",
+            Self::Refused => "the system refused unprivileged user namespaces",
+            Self::Root => "it runs as root",
+            Self::TurnedOff => "CAGENTS_BROWSER_SANDBOX=off turned it off",
+        }
+    }
+}
+
 /// What the host tells the UI.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -631,6 +696,10 @@ pub enum Event {
         protocol: u32,
         /// The CEF and Chromium versions, for diagnostics.
         engine: String,
+        /// Whether the host's pages run inside Chromium's sandbox. Absent
+        /// from a host of another version, which the UI refuses anyway.
+        #[serde(default)]
+        sandbox: Sandbox,
     },
     /// One buffer of a pane's pool, with its descriptors attached. The
     /// pool's buffers all precede its first [`Event::Frame`].
@@ -1014,6 +1083,35 @@ impl Event {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ready_says_whether_pages_run_sandboxed() {
+        let ready = Event::Ready {
+            protocol: PROTOCOL_VERSION,
+            engine: "CEF".into(),
+            sandbox: Sandbox::Off {
+                why: Unsandboxed::AppArmor,
+                notify: true,
+            },
+        };
+        let text = serde_json::to_string(&ready).unwrap();
+        assert!(
+            text.contains(r#""sandbox":{"state":"off","why":"app_armor","notify":true}"#),
+            "{text}"
+        );
+        assert_eq!(serde_json::from_str::<Event>(&text).unwrap(), ready);
+        // A host of another version may not say, and is still read, so the
+        // UI can say which version it is.
+        let older = r#"{"type":"ready","protocol":3,"engine":"CEF"}"#;
+        assert_eq!(
+            serde_json::from_str::<Event>(older).unwrap(),
+            Event::Ready {
+                protocol: 3,
+                engine: "CEF".into(),
+                sandbox: Sandbox::On,
+            }
+        );
+    }
 
     #[test]
     fn messages_round_trip_through_json() {
