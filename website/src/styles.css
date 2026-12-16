@@ -92,6 +92,7 @@
     --stage-line: transparent;
     --band: #1c1d20;
     --glow: 0%;
+    --well: 0.065;
     --shadow: 0 1px 2px rgb(23 27 36 / 0.08), 0 24px 50px -24px rgb(23 27 36 / 0.4);
   }
 
@@ -860,7 +861,8 @@ html:has(.nav-sheet[open]) {
   padding: 3px;
   border: 1px solid var(--line);
   border-radius: 9px;
-  background: color-mix(in srgb, black 30%, var(--surface));
+  /* The app's recessed well: black at 30% in dark, 6.5% in light. */
+  background: rgb(0 0 0 / var(--well, 0.3));
 }
 
 .compare-switch[hidden] {
@@ -889,6 +891,7 @@ html:has(.nav-sheet[open]) {
 }
 
 .compare-switch button:hover {
+  background: color-mix(in srgb, var(--text) 6%, transparent);
   color: var(--text);
 }
 
@@ -1146,7 +1149,7 @@ html:has(.screenshot-viewer[open]) {
   padding: 0.0625rem 0.375rem;
   border-radius: 4px;
   background: color-mix(in srgb, var(--muted) 18%, transparent);
-  color: var(--text);
+  color: var(--muted);
   font-size: 0.75rem;
   font-weight: 400;
   line-height: 1.45;
@@ -1887,10 +1890,33 @@ pre {
   font-size: 0.975rem;
 }
 
+/* Columns that divide the list evenly: three across, four as two then
+   four, six as two then three. The tests keep every list to one of these. */
 .section > .points {
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr));
   gap: 1.75rem clamp(1.5rem, 3vw, 2.5rem);
   margin-top: 0;
+}
+
+@media (min-width: 40rem) {
+  .section > .points:has(> li:nth-child(4)) {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (min-width: 48rem) {
+  .section > .points:has(> li:nth-child(3):last-child) {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+@media (min-width: 64rem) {
+  .section > .points:has(> li:nth-child(4):last-child) {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+
+  .section > .points:has(> li:nth-child(6):last-child) {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
 }
 
 .section > .points li {
