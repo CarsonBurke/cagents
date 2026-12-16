@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 
 /// Bumped with every incompatible change. The UI and host are built together,
 /// so a mismatch means a stale executable, which the UI refuses.
-pub const PROTOCOL_VERSION: u32 = 17;
+pub const PROTOCOL_VERSION: u32 = 18;
 
 /// The environment variable naming the host's end of the socket pair, as a
 /// file descriptor number the host inherits.
@@ -554,6 +554,42 @@ pub enum Request {
         pane: PaneId,
         url: String,
     },
+    /// Fetches an agent pane's PDF at `url` inside the host, in that pane's
+    /// own request context so its cookies and redirects apply, writing it to
+    /// `path` (in a private directory the UI made for it). Answers with
+    /// [`Event::PdfFetch`] for `job`. Starting another for `pane` cancels
+    /// any previous one.
+    FetchPdf {
+        pane: PaneId,
+        job: u64,
+        url: String,
+        /// The navigation request's `User-Agent` header, when set.
+        user_agent: String,
+        /// Absolute path inside the UI's reserved private cache directory.
+        path: String,
+        /// Maximum bytes to write for preview; `None` when saving or opening.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_bytes: Option<u64>,
+    },
+    /// Cancels an active [`Request::FetchPdf`] `job` for `pane`.
+    CancelPdfFetch {
+        pane: PaneId,
+        job: u64,
+    },
+}
+
+/// How an agent pane's host-side PDF fetch is getting on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum PdfFetchState {
+    /// `received` bytes written so far, of `total` when the server said.
+    Progress { received: u64, total: Option<u64> },
+    /// The whole PDF is at `path`, `bytes` long.
+    Done { path: String, bytes: u64 },
+    /// Exceeded `max_bytes` for an in-pane preview.
+    TooLarge,
+    /// Stopped without a valid PDF. `reason` is for the person.
+    Failed { reason: String },
 }
 
 /// How an import went.
@@ -1032,6 +1068,12 @@ pub enum Event {
         id: u32,
         state: DownloadState,
     },
+    /// Progress or outcome of [`Request::FetchPdf`] `job` for an agent pane.
+    PdfFetch {
+        pane: PaneId,
+        job: u64,
+        state: PdfFetchState,
+    },
 }
 
 /// The longest scheme [`Event::Refused`] carries.
@@ -1115,6 +1157,12 @@ impl Request {
                 *scroll = scroll.map(Scroll::bounded);
             }
             Self::Navigate { url, .. } | Self::StartDownload { url, .. } => clip(url, MAX_URL),
+            Self::FetchPdf {
+                url, user_agent, ..
+            } => {
+                clip(url, MAX_URL);
+                clip(user_agent, MAX_TEXT);
+            }
             Self::Key { key, code, .. } => {
                 // DOM key and code names are short; anything longer is no
                 // key the host knows.
@@ -1159,6 +1207,10 @@ impl Event {
             }
             | Self::CookiesImported {
                 outcome: ImportOutcome::Failed { reason: text },
+                ..
+            }
+            | Self::PdfFetch {
+                state: PdfFetchState::Failed { reason: text },
                 ..
             } => clip(text, MAX_TEXT),
             Self::Address { url, .. } | Self::Popup { url: Some(url), .. } => clip(url, MAX_URL),
@@ -1239,6 +1291,7 @@ impl Event {
             | Self::Terminated { pane, .. }
             | Self::SoftwareNeeded { pane, .. }
             | Self::Download { pane, .. }
+            | Self::PdfFetch { pane, .. }
             | Self::Closed { pane } => Some(*pane),
             Self::Failed { pane, .. } => *pane,
             Self::Ready { .. }
@@ -2047,7 +2100,6 @@ mod tests {
             assert_eq!(serde_json::from_str::<Request>(&text).unwrap(), reply);
         }
     }
-
     #[test]
     fn frame_mode_round_trips_and_is_bounded() {
         let gpu = Event::FrameMode {
@@ -2093,5 +2145,60 @@ mod tests {
             unreachable!()
         };
         assert!(device.len() <= MAX_TEXT);
+    }
+
+    #[test]
+    fn pdf_fetches_round_trip_and_stay_bounded() {
+        let fetch = Request::FetchPdf {
+            pane: PaneId(4),
+            job: 9,
+            url: "https://example.test/doc.pdf".into(),
+            user_agent: "Custom/1.0".into(),
+            path: "/cache/x/doc.pdf".into(),
+            max_bytes: Some(32 * 1024 * 1024),
+        };
+        let text = serde_json::to_string(&fetch).unwrap();
+        assert!(text.starts_with(r#"{"type":"fetch_pdf""#), "{text}");
+        assert_eq!(serde_json::from_str::<Request>(&text).unwrap(), fetch);
+
+        let cancel = Request::CancelPdfFetch {
+            pane: PaneId(4),
+            job: 9,
+        };
+        let text = serde_json::to_string(&cancel).unwrap();
+        assert_eq!(serde_json::from_str::<Request>(&text).unwrap(), cancel);
+
+        for state in [
+            PdfFetchState::Progress {
+                received: 512,
+                total: Some(1024),
+            },
+            PdfFetchState::Done {
+                path: "/cache/x/doc.pdf".into(),
+                bytes: 1024,
+            },
+            PdfFetchState::TooLarge,
+            PdfFetchState::Failed {
+                reason: "The site didn't send a PDF.".into(),
+            },
+        ] {
+            let event = Event::PdfFetch {
+                pane: PaneId(4),
+                job: 9,
+                state,
+            };
+            let text = serde_json::to_string(&event).unwrap();
+            assert_eq!(serde_json::from_str::<Event>(&text).unwrap(), event);
+            assert_eq!(event.pane(), Some(PaneId(4)));
+        }
+
+        let huge = "x".repeat(MAX_MESSAGE);
+        let bounded = Event::PdfFetch {
+            pane: PaneId(4),
+            job: 9,
+            state: PdfFetchState::Failed { reason: huge },
+        }
+        .bounded();
+        assert!(serde_json::to_vec(&bounded).unwrap().len() <= MAX_MESSAGE);
     }
 }

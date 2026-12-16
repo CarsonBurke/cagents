@@ -12,6 +12,7 @@ mod devtools;
 mod downloads;
 mod host;
 mod import;
+mod pdf_fetch;
 mod profiles;
 mod render;
 mod shm;

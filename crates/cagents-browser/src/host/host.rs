@@ -428,6 +428,7 @@ pub fn stop() {
     });
     drop(dialogs);
     crate::downloads::stop();
+    crate::pdf_fetch::stop();
     HOST.with(|host| {
         let mut host = host.borrow_mut();
         let panes: Vec<_> = host.panes.drain().collect();
@@ -453,6 +454,15 @@ fn with_host<R>(f: impl FnOnce(&mut Host) -> R) -> R {
 
 pub fn browser_host(pane: PaneId) -> Option<BrowserHost> {
     with_host(|host| host.panes.get(&pane)?.browser.as_ref()?.host())
+}
+
+/// The [`RequestContext`] of an agent pane, or `None` for the person's panes
+/// or a closed pane.
+pub fn agent_request_context(pane: PaneId) -> Option<RequestContext> {
+    with_host(|host| {
+        let profile = host.panes.get(&pane)?.profile.as_ref()?;
+        host.contexts.get(profile).cloned()
+    })
 }
 
 pub fn browser(pane: PaneId) -> Option<Browser> {
@@ -833,6 +843,19 @@ pub fn handle(request: Option<Request>) {
                 }
             });
             browser.start_download(Some(&CefString::from(url.as_str())));
+        }
+        Request::FetchPdf {
+            pane,
+            job,
+            url,
+            user_agent,
+            path,
+            max_bytes,
+        } => {
+            crate::pdf_fetch::start(pane, job, url, user_agent, path, max_bytes);
+        }
+        Request::CancelPdfFetch { pane, job } => {
+            crate::pdf_fetch::cancel(pane, job);
         }
         // Only the snapshot host draws pages offscreen; see `snapshot`.
         Request::Snapshot { job, .. } => send(

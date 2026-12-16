@@ -13320,6 +13320,9 @@ impl Cagents {
             } => {
                 tasks.push(self.browser_download_updated(id, download, update));
             }
+            BrowserEvent::PdfFetch { job, update } => {
+                tasks.push(self.browser_document_pdf_fetch(id, job, update));
+            }
             BrowserEvent::Refused { scheme, popup } => {
                 tasks.push(self.browser_navigation_refused(id, &scheme, popup));
             }

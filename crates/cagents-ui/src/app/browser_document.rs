@@ -10,8 +10,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::*;
 use crate::browser::{
-    FetchFailure, FetchMode, FetchProgress, Placement, ReceivedFile, UnrenderableDocument,
-    fetch_document, save_into,
+    FetchFailure, FetchMode, FetchProgress, PdfFetchUpdate, Placement, ReceivedFile, Reserved,
+    UnrenderableDocument, fetch_document, save_into,
 };
 use crate::pdf_viewer::{PdfAction, PdfDocument};
 
@@ -28,7 +28,9 @@ pub(super) struct BrowserDocument {
     /// Where the reader saved the file, once they have.
     saved: Option<PathBuf>,
     saving: bool,
-    /// Dropping the document stops its fetch.
+    /// Private cache directory reserved for a host-side CEF agent PDF fetch.
+    reserved: Option<Reserved>,
+    /// Dropping the document stops its Servo fetch.
     _fetching: Option<iced::task::Handle>,
 }
 
@@ -53,6 +55,7 @@ enum Intent {
 
 #[derive(Debug, Clone)]
 pub enum Action {
+    Reserved(u64, Result<Reserved, String>),
     Progress(u64, FetchProgress),
     Viewer(u64, PdfAction),
     Saved(u64, Result<PathBuf, String>),
@@ -127,7 +130,26 @@ fn display_name(document: &UnrenderableDocument, fetch: &Fetch) -> String {
         .unwrap_or_else(|| "this file".to_owned())
 }
 
+fn suggested_pdf_name(url: &Url) -> String {
+    let segment = url
+        .path_segments()
+        .and_then(|mut segments| segments.rfind(|segment| !segment.is_empty()))
+        .unwrap_or("document.pdf");
+    if segment.to_ascii_lowercase().ends_with(".pdf") {
+        segment.to_owned()
+    } else {
+        format!("{segment}.pdf")
+    }
+}
+
 impl Cagents {
+    /// Cancels an active host-side PDF fetch on `card`, if any.
+    fn cancel_host_pdf_fetch(&self, card: CardId, job: u64) {
+        if let Some(CardRuntime::Browser(browser)) = self.cards.get(&card) {
+            let _ = browser.handle.cancel_pdf_fetch(job);
+        }
+    }
+
     /// The browser loaded a page it could not show.
     pub(super) fn browser_document_found(
         &mut self,
@@ -144,6 +166,10 @@ impl Cagents {
         {
             return Task::none();
         }
+        let prior_job = browser.document.as_ref().and_then(|current| {
+            (current.document.fetched_by_host() && matches!(current.fetch, Fetch::Running { .. }))
+                .then_some(current.generation)
+        });
         let pdf = document.is_pdf();
         browser.document = Some(Box::new(BrowserDocument {
             document,
@@ -153,8 +179,12 @@ impl Cagents {
             viewer: None,
             saved: None,
             saving: false,
+            reserved: None,
             _fetching: None,
         }));
+        if let Some(job) = prior_job {
+            self.cancel_host_pdf_fetch(card, job);
+        }
         if pdf {
             self.start_browser_document_fetch(card, Intent::View)
         } else {
@@ -170,13 +200,76 @@ impl Cagents {
             url.set_fragment(None);
             url
         };
-        if let Some(CardRuntime::Browser(browser)) = self.cards.get_mut(&card)
+        let cancel_job = if let Some(CardRuntime::Browser(browser)) = self.cards.get_mut(&card)
             && browser
                 .document
                 .as_ref()
                 .is_some_and(|document| without_fragment(document.url()) != without_fragment(url))
         {
-            browser.document = None;
+            browser.document.take().and_then(|document| {
+                (document.document.fetched_by_host()
+                    && matches!(document.fetch, Fetch::Running { .. }))
+                .then_some(document.generation)
+            })
+        } else {
+            None
+        };
+        if let Some(job) = cancel_job {
+            self.cancel_host_pdf_fetch(card, job);
+        }
+    }
+
+    /// Progress or outcome of an agent pane's host-side PDF fetch.
+    pub(super) fn browser_document_pdf_fetch(
+        &mut self,
+        card: CardId,
+        job: u64,
+        update: PdfFetchUpdate,
+    ) -> Task<Message> {
+        let Some(document) = self
+            .browser_document_mut(card, Some(job))
+            .filter(|document| matches!(document.fetch, Fetch::Running { .. }))
+        else {
+            return Task::none();
+        };
+        match update {
+            PdfFetchUpdate::Progress { received, total } => {
+                document.fetch = Fetch::Running { received, total };
+                Task::none()
+            }
+            PdfFetchUpdate::TooLarge => {
+                document.reserved = None;
+                document.fetch = Fetch::Failed(FetchFailure::PreviewTooLarge);
+                Task::none()
+            }
+            PdfFetchUpdate::Failed { reason } => {
+                document.reserved = None;
+                document.fetch = Fetch::Failed(FetchFailure::Other(reason));
+                Task::none()
+            }
+            PdfFetchUpdate::Finished { path, bytes } => {
+                let Some(reserved) = document.reserved.take() else {
+                    return Task::none();
+                };
+                cosmic::task::future(async move {
+                    let result = tokio::task::spawn_blocking(move || {
+                        reserved.received(&path, bytes).and_then(|file| {
+                            if file.is_pdf {
+                                Ok(file)
+                            } else {
+                                Err("The site didn't send a PDF.".to_owned())
+                            }
+                        })
+                    })
+                    .await
+                    .unwrap_or_else(|_| Err("The file couldn't be checked.".to_owned()))
+                    .map_err(FetchFailure::Other);
+                    Message::BrowserDocument(
+                        card,
+                        Action::Progress(job, FetchProgress::Finished(result)),
+                    )
+                })
+            }
         }
     }
 
@@ -205,16 +298,36 @@ impl Cagents {
         let Some(document) = self.browser_document_mut(card, None) else {
             return Task::none();
         };
+        let prior_job = (document.document.fetched_by_host()
+            && matches!(document.fetch, Fetch::Running { .. }))
+        .then_some(document.generation);
         let generation = GENERATIONS.fetch_add(1, Ordering::Relaxed);
         document.generation = generation;
-        let mode = match intent {
-            Intent::View => FetchMode::Preview,
-            Intent::Save | Intent::Open => FetchMode::Download,
-        };
         document.intent = intent;
+        document.reserved = None;
+        document._fetching = None;
         document.fetch = Fetch::Running {
             received: 0,
             total: None,
+        };
+        if document.document.fetched_by_host() {
+            let suggested = suggested_pdf_name(&document.document.url);
+            if let Some(job) = prior_job {
+                self.cancel_host_pdf_fetch(card, job);
+            }
+            return cosmic::task::future(async move {
+                let result = tokio::task::spawn_blocking(move || {
+                    crate::browser_cache::prune(&cache, std::time::SystemTime::now());
+                    Reserved::create(&cache, &suggested).map_err(|error| error.to_string())
+                })
+                .await
+                .unwrap_or_else(|_| Err("The download was interrupted.".to_owned()));
+                Message::BrowserDocument(card, Action::Reserved(generation, result))
+            });
+        }
+        let mode = match intent {
+            Intent::View => FetchMode::Preview,
+            Intent::Save | Intent::Open => FetchMode::Download,
         };
         let (task, handle) = Task::run(
             fetch_document(document.document.clone(), cache, mode),
@@ -236,6 +349,44 @@ impl Cagents {
         action: Action,
     ) -> Task<Message> {
         match action {
+            Action::Reserved(generation, result) => {
+                let Some(document) = self
+                    .browser_document_mut(card, Some(generation))
+                    .filter(|document| matches!(document.fetch, Fetch::Running { .. }))
+                else {
+                    // Cancelled or navigated away meanwhile; dropping Reserved
+                    // removes its cache directory off the UI thread.
+                    return Task::none();
+                };
+                match result {
+                    Ok(reserved) => {
+                        let path = reserved.path().to_owned();
+                        let url = document.document.url.as_str().to_owned();
+                        let user_agent = document.document.user_agent().to_owned();
+                        let max_bytes = (document.intent == Intent::View)
+                            .then_some(cagents_ui_kit::editor::MAX_DOCUMENT_BYTES);
+                        document.reserved = Some(reserved);
+                        if let Some(CardRuntime::Browser(browser)) = self.cards.get(&card)
+                            && let Err(error) = browser
+                                .handle
+                                .fetch_pdf(generation, url, user_agent, path, max_bytes)
+                            && let Some(document) =
+                                self.browser_document_mut(card, Some(generation))
+                        {
+                            document.reserved = None;
+                            document.fetch = Fetch::Failed(FetchFailure::Other(format!(
+                                "The browser couldn't fetch the PDF: {error}"
+                            )));
+                        }
+                    }
+                    Err(error) => {
+                        document.fetch = Fetch::Failed(FetchFailure::Other(format!(
+                            "The file couldn't be written: {error}"
+                        )));
+                    }
+                }
+                Task::none()
+            }
             Action::Progress(generation, progress) => {
                 let tone = crate::pdf_viewer::theme_tone(&cosmic::theme::active());
                 let scale =
@@ -325,14 +476,24 @@ impl Cagents {
                 self.start_browser_document_fetch(card, intent)
             }
             Action::Cancel => {
-                if let Some(document) = self.browser_document_mut(card, None)
+                let cancel_job = if let Some(document) = self.browser_document_mut(card, None)
                     && matches!(document.fetch, Fetch::Running { .. })
                 {
                     document._fetching = None;
+                    document.reserved = None;
                     document.fetch = match document.intent {
                         Intent::View => Fetch::Stopped,
                         Intent::Save | Intent::Open => Fetch::Idle,
                     };
+                    document
+                        .document
+                        .fetched_by_host()
+                        .then_some(document.generation)
+                } else {
+                    None
+                };
+                if let Some(job) = cancel_job {
+                    self.cancel_host_pdf_fetch(card, job);
                 }
                 Task::none()
             }
@@ -756,5 +917,88 @@ mod tests {
         );
         assert_eq!(std::fs::read(path).unwrap(), b"%PDF-");
         assert_eq!(std::fs::read(saved).unwrap(), b"%PDF-");
+    }
+
+    #[tokio::test]
+    async fn agent_pdf_fetches_go_through_the_host_and_cancel_on_leave() {
+        let root = tempfile::tempdir().unwrap();
+        let page = Url::parse("https://example.test/private.pdf").unwrap();
+        let document = UnrenderableDocument::agent_pdf(
+            page.clone(),
+            "application/pdf".into(),
+            "CustomAgent/1.0".into(),
+        );
+        let mut app = super::super::tests::context_inspector_test_app(true);
+        let card = app.workspace.focused().unwrap();
+        app.cards.insert(
+            card,
+            CardRuntime::Browser(Box::new(BrowserRuntime {
+                handle: BrowserHandle::fixture(),
+                ime: None,
+                lifecycle: BrowserLifecycle::Visible,
+                address: BrowserAddress::location(&page),
+                address_focused: false,
+                address_error: false,
+                cursor: None,
+                load_state: None,
+                document: None,
+                downloads: Default::default(),
+                profile: None,
+                driven: false,
+                agent_connected: false,
+            })),
+        );
+
+        drop(app.browser_document_found(card, document));
+        let generation = app.browser_document_mut(card, None).unwrap().generation;
+        assert!(matches!(
+            app.browser_document_mut(card, None).unwrap().fetch,
+            Fetch::Running { .. }
+        ));
+
+        // Reserve a cache path and dispatch FetchPdf to the host.
+        let reserved = Reserved::create(&root.path().join("cache"), "private.pdf").unwrap();
+        let path = reserved.path().to_owned();
+        drop(app.update_browser_document(card, Action::Reserved(generation, Ok(reserved))));
+        let sent = match app.cards.get(&card) {
+            Some(CardRuntime::Browser(browser)) => browser.handle.sent_pdf_fetches(),
+            _ => panic!("a browser"),
+        };
+        assert_eq!(sent, [(generation, Some(path.clone()))]);
+
+        // Progress updates while running.
+        drop(app.browser_document_pdf_fetch(
+            card,
+            generation,
+            PdfFetchUpdate::Progress {
+                received: 4,
+                total: Some(8),
+            },
+        ));
+        assert!(matches!(
+            app.browser_document_mut(card, None).unwrap().fetch,
+            Fetch::Running {
+                received: 4,
+                total: Some(8)
+            }
+        ));
+
+        // TooLarge switches to PreviewTooLarge.
+        drop(app.browser_document_pdf_fetch(card, generation, PdfFetchUpdate::TooLarge));
+        assert!(matches!(
+            app.browser_document_mut(card, None).unwrap().fetch,
+            Fetch::Failed(FetchFailure::PreviewTooLarge)
+        ));
+
+        // Retrying starts a new generation and leaving cancels it in the host.
+        drop(app.update_browser_document(card, Action::Retry));
+        let next_gen = app.browser_document_mut(card, None).unwrap().generation;
+        assert_ne!(next_gen, generation);
+        app.browser_document_left(card, &Url::parse("https://example.test/other").unwrap());
+        let sent = match app.cards.get(&card) {
+            Some(CardRuntime::Browser(browser)) => browser.handle.sent_pdf_fetches(),
+            _ => panic!("a browser"),
+        };
+        assert_eq!(sent, [(next_gen, None)]);
     }
 }

@@ -68,6 +68,19 @@ pub(crate) enum Command {
     RetryDownload {
         url: String,
     },
+    /// Fetches an agent pane's PDF inside the CEF host using the pane's own
+    /// request context.
+    FetchPdf {
+        job: u64,
+        url: String,
+        user_agent: String,
+        path: PathBuf,
+        max_bytes: Option<u64>,
+    },
+    /// Cancels an active host-side PDF fetch.
+    CancelPdfFetch {
+        job: u64,
+    },
     WakeCoalesced,
 }
 
@@ -400,6 +413,8 @@ enum EventKind {
     Download(super::DownloadId),
     /// A download refused at the concurrent cap.
     DownloadRefused,
+    /// Progress of one agent PDF fetch.
+    PdfFetch(u64),
 }
 
 fn supersedable_kind(event: &BrowserEvent) -> Option<EventKind> {
@@ -421,6 +436,9 @@ fn supersedable_kind(event: &BrowserEvent) -> Option<EventKind> {
         } => Some(EventKind::DownloadRefused),
         BrowserEvent::Download { id, update } if !update.is_edge() => {
             Some(EventKind::Download(*id))
+        }
+        BrowserEvent::PdfFetch { job, update } if !update.is_edge() => {
+            Some(EventKind::PdfFetch(*job))
         }
         BrowserEvent::Delegate(
             DelegateRequest::ClipboardClear | DelegateRequest::ClipboardWrite { .. },
@@ -488,7 +506,9 @@ impl EventBus {
         // for them forever. There are at most two for each download, and a
         // pane has only so many under way, and the person agrees to any
         // more the page starts by itself.
-        if matches!(&event, BrowserEvent::Download { update, .. } if update.is_edge()) {
+        if matches!(&event, BrowserEvent::Download { update, .. } if update.is_edge())
+            || matches!(&event, BrowserEvent::PdfFetch { update, .. } if update.is_edge())
+        {
             queue.push_back(event);
             drop(queue);
             let _ = self.wake_tx.try_send(());
@@ -765,6 +785,41 @@ impl BrowserHandle {
     /// Downloads `url` again in the page, as the person asked.
     pub fn retry_download(&self, url: String) -> Result<(), BrowserError> {
         self.mailbox.send(Command::RetryDownload { url })
+    }
+
+    /// Fetches an agent pane's PDF inside the CEF host into `path`.
+    pub fn fetch_pdf(
+        &self,
+        job: u64,
+        url: String,
+        user_agent: String,
+        path: PathBuf,
+        max_bytes: Option<u64>,
+    ) -> Result<(), BrowserError> {
+        self.mailbox.send(Command::FetchPdf {
+            job,
+            url,
+            user_agent,
+            path,
+            max_bytes,
+        })
+    }
+
+    /// Cancels an active host-side PDF fetch.
+    pub fn cancel_pdf_fetch(&self, job: u64) -> Result<(), BrowserError> {
+        self.mailbox.send(Command::CancelPdfFetch { job })
+    }
+
+    /// The PDF fetch requests and cancellations sent to the page so far, in order.
+    #[cfg(test)]
+    pub(crate) fn sent_pdf_fetches(&self) -> Vec<(u64, Option<PathBuf>)> {
+        std::iter::from_fn(|| self.mailbox.try_recv())
+            .filter_map(|command| match command {
+                Command::FetchPdf { job, path, .. } => Some((job, Some(path))),
+                Command::CancelPdfFetch { job } => Some((job, None)),
+                _ => None,
+            })
+            .collect()
     }
 
     /// The download decisions sent to the page so far, in order.
@@ -1642,6 +1697,69 @@ mod tests {
             })
             .collect::<Vec<_>>();
         assert_eq!(refused, ["c.zip"]);
+    }
+
+    #[test]
+    fn pdf_fetch_progress_coalesces_and_completion_edges_survive_a_full_queue() {
+        use super::super::PdfFetchUpdate;
+        let events = EventBus::new();
+        for sequence in 0..EVENT_CAPACITY {
+            events.semantic(BrowserEvent::Delegate(
+                super::super::DelegateRequest::ClipboardRead {
+                    id: DelegateRequestId(sequence as u64),
+                },
+            ));
+        }
+        assert!(events.semantic(BrowserEvent::PdfFetch {
+            job: 7,
+            update: PdfFetchUpdate::Finished {
+                path: "/cache/doc.pdf".into(),
+                bytes: 42,
+            },
+        }));
+        assert!(events.semantic(BrowserEvent::PdfFetch {
+            job: 8,
+            update: PdfFetchUpdate::TooLarge,
+        }));
+        let edges: Vec<_> = std::iter::from_fn(|| events.try_recv().ok())
+            .filter_map(|event| match event {
+                BrowserEvent::PdfFetch { job, update } => Some((job, update)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            edges,
+            [
+                (
+                    7,
+                    PdfFetchUpdate::Finished {
+                        path: "/cache/doc.pdf".into(),
+                        bytes: 42,
+                    }
+                ),
+                (8, PdfFetchUpdate::TooLarge),
+            ]
+        );
+
+        for received in [10, 20, 30] {
+            assert!(events.semantic(BrowserEvent::PdfFetch {
+                job: 9,
+                update: PdfFetchUpdate::Progress {
+                    received,
+                    total: Some(100),
+                },
+            }));
+        }
+        let progress: Vec<_> = std::iter::from_fn(|| events.try_recv().ok())
+            .map(|event| match event {
+                BrowserEvent::PdfFetch {
+                    update: PdfFetchUpdate::Progress { received, .. },
+                    ..
+                } => received,
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(progress, [30]);
     }
 
     #[test]

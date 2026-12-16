@@ -469,6 +469,23 @@ pub enum DownloadDecision {
     Cancel,
 }
 
+/// How an agent pane's host-side PDF fetch is getting on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PdfFetchUpdate {
+    Progress { received: u64, total: Option<u64> },
+    Finished { path: PathBuf, bytes: u64 },
+    TooLarge,
+    Failed { reason: String },
+}
+
+impl PdfFetchUpdate {
+    /// Whether this ends the fetch, which the UI must hear of so the viewer
+    /// doesn't stay loading forever.
+    pub(crate) fn is_edge(&self) -> bool {
+        !matches!(self, Self::Progress { .. })
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum BrowserEvent {
     Ready {
@@ -525,6 +542,12 @@ pub enum BrowserEvent {
     Download {
         id: DownloadId,
         update: DownloadUpdate,
+    },
+    /// Progress or outcome of an agent pane's host-side PDF fetch. Only CEF
+    /// has them.
+    PdfFetch {
+        job: u64,
+        update: PdfFetchUpdate,
     },
     Error(BrowserError),
     Crashed {

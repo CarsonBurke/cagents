@@ -69,10 +69,9 @@
 # `agent-pdf [X,Y X,Y X,Y X,Y]`, after `live` in a 1600x1000 window, takes bea's
 # page over and opens the PDF by its link, at X,Y if given, shooting
 # agent-pdf, then goes back and opens the PDF only a signed-in browser is
-# sent, shooting agent-pdf-signed-in: the app's own viewer should show the
-# first, and say the second couldn't be loaded, as the app fetches it
-# without bea's cookie, offering to open it in the system browser. Last it
-# opens the PDF by a redirect, and on the server's other name, shooting
+# sent, shooting agent-pdf-signed-in: the app's own viewer should show both,
+# fetching the signed-in PDF inside the host with bea's profile cookies. Last
+# it opens the PDF by a redirect, and on the server's other name, shooting
 # agent-pdf-redirected and agent-pdf-elsewhere: the viewer should show both.
 # `person-pdf`, after `serve` in a fresh 1600x1000 window with no project
 # open, opens a browser pane of the person's at /doc.pdf, selects the PDF's

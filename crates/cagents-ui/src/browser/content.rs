@@ -37,7 +37,7 @@ impl UnrenderableDocument {
         }
     }
 
-    pub(super) fn agent_pdf(url: Url, content_type: String, user_agent: String) -> Self {
+    pub(crate) fn agent_pdf(url: Url, content_type: String, user_agent: String) -> Self {
         Self {
             url,
             content_type,
@@ -51,6 +51,17 @@ impl UnrenderableDocument {
     /// PDF bytes are checked again after the download.
     pub fn is_pdf(&self) -> bool {
         is_pdf_type(&self.content_type)
+    }
+
+    /// Whether the CEF host fetches this document itself (in the agent
+    /// pane's own request context) rather than the UI re-fetching it.
+    pub fn fetched_by_host(&self) -> bool {
+        self.only_pdf
+    }
+
+    /// The `User-Agent` header the navigation request sent, when known.
+    pub fn user_agent(&self) -> &str {
+        &self.user_agent
     }
 }
 
