@@ -10,8 +10,8 @@ export const PERFORMANCE = {
   path: PERFORMANCE_PATH,
   name: "Performance",
   title: "Performance: native Rust, drawn on the GPU · cagents",
-  description: "cagents is written in Rust and draws its interface with iced on the GPU, not in a web view. Measured redraw and input latency, idle cost, and how we measure them.",
-  summary: "Native Rust and iced, drawn on the GPU, with the numbers we measure.",
+  description: "cagents is written in Rust, with an iced interface drawn on the GPU instead of in a web view. Keypress latency, terminal search time and idle cost, and how each was measured.",
+  summary: "What cagents is built with, and its measured latency and idle cost.",
 };
 
 export function renderPerformancePage(html) {

@@ -166,14 +166,14 @@
         <header class="section-head">
           <h2 id="performance-title">Native Rust, not a web page</h2>
           <p class="lede">
-            cagents is written in Rust and draws its interface with iced on
-            your graphics card. There's no Electron underneath, and a window
-            with nothing changing doesn't redraw.
+            cagents is written in Rust, with an iced interface drawn on your
+            GPU. There's no Electron, and a window where nothing changes
+            doesn't redraw.
           </p>
         </header>
         <dl class="stats">
           <div>
-            <dt>From a keypress to its character on screen in a terminal, for 95% of keys, with three busy terminals beside it.</dt>
+            <dt>From a keypress to its character on screen in a terminal, at the 95th percentile, with three busy terminals beside it.</dt>
             <dd>39<span>&nbsp;ms</span></dd>
           </div>
           <div>
@@ -181,11 +181,11 @@
             <dd>6</dd>
           </div>
           <div>
-            <dt><code>git status</code> runs while a project with 800 worktrees sits idle.</dt>
+            <dt><code>git status</code> runs a second while a project with 800 worktrees sits idle.</dt>
             <dd>0</dd>
           </div>
         </dl>
-        <p class="stats-note">Measured on one reference machine; keypress latency is an upper bound taken at the compositor. <a class="arrow-link" href="/performance/">How cagents stays fast, and how we measure</a></p>
+        <p class="stats-note">Keypress latency is from a release build, timed at the compositor, so it's an upper bound. <a class="arrow-link" href="/performance/">How it's built and measured</a></p>
       </section>
 
       <section class="section" id="long-running" aria-labelledby="long-running-title">

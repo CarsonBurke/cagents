@@ -173,7 +173,7 @@ function questions(links) {
     ["How do updates work?", `On Linux, ${links.linux.direct ? "installations from the AppImage or the verified installer" : "installations from the verified installer"} check for signed updates in the app. cagents verifies the release signature and the downloaded files before asking you to approve the update. To update a Debian package, install the newer .deb with apt. On a Mac, cagents tells you when a release is out and gives you the installer command to run in Terminal.`],
     ["Do agents keep running when I close the window?", "Yes. A background process hosts your agents and terminals, so closing the cagents window leaves them running. Reopen cagents to return to them."],
     ["Can I run agents on another computer over SSH?", "Yes. Connect a cagents window to another computer over SSH to run agents and terminals and work with that computer's files. Both computers run the same cagents version, and cagents offers to install it on the other computer when you connect."],
-    ["What is cagents built with?", "cagents is written in Rust. Its interface is built with the iced toolkit, through System76's libcosmic, and drawn on the GPU with wgpu rather than in a web view. Terminals use Ghostty's terminal engine, and a background process written in Rust hosts the agents and terminals."],
+    ["What is cagents built with?", "Rust. The interface uses the iced toolkit through System76's libcosmic and is drawn on the GPU with wgpu, not in a web view, and a Rust background process hosts your agents and terminals. Two parts aren't Rust: terminals use Ghostty's engine, written in Zig, and the optional browser pane on Linux is Chromium."],
   ];
 }
 

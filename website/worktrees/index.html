@@ -37,7 +37,7 @@
           </p>
         </header>
         <ul class="points">
-          <li><h3>Kept out of your way</h3><p>Worktrees go under <code>.worktrees/</code> in the repository by default, hidden from Git without touching your <code>.gitignore</code>.</p></li>
+          <li><h3>Stored in <code>.worktrees/</code></h3><p>New worktrees go in the repository's <code>.worktrees/</code> folder by default, hidden from Git without editing your <code>.gitignore</code>.</p></li>
           <li><h3>One checkout per agent</h3><p>Each worktree has its own chats and terminals, so parallel agents don't share a checkout.</p></li>
           <li><h3>Safe after a crash</h3><p>An interrupted creation is checked when cagents restarts, never blindly repeated.</p></li>
         </ul>
@@ -56,7 +56,7 @@
           <li><h3>Pull request on every card</h3><p>Each card shows its pull request's number, title, checks and review.</p></li>
           <li><h3>Jump to the session</h3><p>A card's chats and terminals are buttons that focus them, in whichever window shows them.</p></li>
           <li><h3>Landed work set aside</h3><p>Merged work with nothing left locally moves to Landed, ready to clean up.</p></li>
-          <li><h3>In the terminal too</h3><p><code>cagents work</code> prints the same board, or JSON with <code>--json</code>.</p></li>
+          <li><h3>Also in the CLI</h3><p><code>cagents work</code> prints the same board, or JSON with <code>--json</code>.</p></li>
         </ul>
       </section>
 

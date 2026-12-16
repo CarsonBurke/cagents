@@ -54,13 +54,13 @@ export const DOC_GROUPS = [
         title: "Native chat",
         file: "user-guide.md",
         sections: ["Native agent chat"],
-        summary: "Readable conversations with Claude Code, Codex and more: resuming, history, images, branches and switching to a terminal.",
+        summary: "Chat with Claude Code, Codex and other agents: resuming, history, images, branches and switching to a terminal.",
       },
       terminals: {
         title: "Terminals and agent status",
         file: "user-guide.md",
         sections: ["Terminals and agent status"],
-        summary: "Terminals that outlive the window, and which agents are working or waiting for you.",
+        summary: "Terminals that keep running when you close the window, and which agents are working or waiting for you.",
       },
       accounts: {
         title: "Accounts",
@@ -157,7 +157,7 @@ export const DOC_GROUPS = [
       diagnostics: {
         title: "Diagnostics",
         file: "diagnostics.md",
-        summary: "Read the local evidence cagents keeps when something goes wrong.",
+        summary: "Read the failure records cagents keeps on your machine with the cagents diagnostics command.",
       },
     },
   },
