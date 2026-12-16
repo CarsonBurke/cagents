@@ -139,6 +139,33 @@ static CLIENT: Mutex<Registry> = Mutex::new(Registry {
     shutting_down: false,
 });
 
+/// How the running CEF host draws browser frames, for Settings → About (#8090).
+static FRAME_MODE: Mutex<Option<wire::FrameMode>> = Mutex::new(None);
+
+fn set_frame_mode(mode: Option<wire::FrameMode>) {
+    *FRAME_MODE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = mode;
+}
+
+/// Formats how the running CEF host draws frames, if it has reported it.
+pub(super) fn frame_mode_diagnostic() -> Option<String> {
+    let mode = FRAME_MODE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()?;
+    Some(format_frame_mode(&mode))
+}
+
+fn format_frame_mode(mode: &wire::FrameMode) -> String {
+    match mode {
+        wire::FrameMode::Gpu { device } if device.is_empty() => "GPU".to_owned(),
+        wire::FrameMode::Gpu { device } => format!("GPU ({device})"),
+        wire::FrameMode::Software { reason } if reason.is_empty() => "software".to_owned(),
+        wire::FrameMode::Software { reason } => format!("software ({reason})"),
+    }
+}
+
 fn lock_registry() -> std::sync::MutexGuard<'static, Registry> {
     CLIENT
         .lock()
@@ -203,6 +230,7 @@ pub(crate) fn shutdown() {
             tracing::error!("the CEF browser thread panicked during shutdown");
         }
     }
+    set_frame_mode(None);
 }
 
 /// An eventfd the panes' mailboxes and the registry signal.
@@ -1328,6 +1356,7 @@ impl Client {
         // The next host chooses its frames afresh.
         self.software = false;
         self.checking_frames = false;
+        set_frame_mode(None);
         // The daemon sees the relay end, and every target with it.
         self.relay = None;
         self.reported = Arc::default();
@@ -1353,6 +1382,7 @@ impl Client {
                 protocol,
                 engine,
                 sandbox,
+                frames,
             } => {
                 if let Some(host) = &mut self.host {
                     host.ready = true;
@@ -1365,9 +1395,16 @@ impl Client {
                     return;
                 }
                 tracing::info!(engine, ?sandbox, "the browser host is ready");
+                if let Some(mode) = frames {
+                    set_frame_mode(Some(mode.clone()));
+                }
                 if let wire::Sandbox::Off { why, notify: true } = *sandbox {
                     self.unsandboxed = Some(why);
                 }
+                return;
+            }
+            Event::FrameMode { mode } => {
+                set_frame_mode(Some(mode.clone()));
                 return;
             }
             Event::Pong { .. } => return,
@@ -1746,6 +1783,7 @@ impl Client {
                 rehibernate = card.download_event(pane, id, state);
             }
             Event::Ready { .. }
+            | Event::FrameMode { .. }
             | Event::FrameCheck { .. }
             | Event::Pong { .. }
             | Event::Snapshot { .. }
@@ -1784,6 +1822,9 @@ impl Client {
             "a browser pane's GPU frames failed; drawing its frames in software"
         );
         self.software = true;
+        set_frame_mode(Some(wire::FrameMode::Software {
+            reason: reason.to_owned(),
+        }));
         self.close_browser_inner(index, false, DOWNLOAD_REOPENED);
         if self.cards[index].wants_browser() {
             self.open(index);
@@ -2373,5 +2414,33 @@ mod tests {
         // Hiding and showing an already-painted pane does not flash loading.
         assert_eq!(indicator.set_visible(false), None);
         assert_eq!(indicator.set_visible(true), None);
+    }
+
+    #[test]
+    fn frame_mode_diagnostic_formats_gpu_and_software_reasons() {
+        assert_eq!(
+            format_frame_mode(&wire::FrameMode::Gpu {
+                device: "AMD Radeon RX 7700S".into(),
+            }),
+            "GPU (AMD Radeon RX 7700S)"
+        );
+        assert_eq!(
+            format_frame_mode(&wire::FrameMode::Gpu {
+                device: String::new(),
+            }),
+            "GPU"
+        );
+        assert_eq!(
+            format_frame_mode(&wire::FrameMode::Software {
+                reason: "Chromium drew no frame on the GPU".into(),
+            }),
+            "software (Chromium drew no frame on the GPU)"
+        );
+        assert_eq!(
+            format_frame_mode(&wire::FrameMode::Software {
+                reason: String::new(),
+            }),
+            "software"
+        );
     }
 }

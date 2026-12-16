@@ -578,6 +578,10 @@ mod tests {
 
 impl Cagents {
     pub(super) fn settings_pane(&self) -> Element<'_, Message> {
+        #[cfg(feature = "integrated-browser")]
+        let browser_frames = crate::browser::frame_mode_diagnostic().map(std::borrow::Cow::Owned);
+        #[cfg(not(feature = "integrated-browser"))]
+        let browser_frames = None;
         cagents_ui_settings::settings_pane(
             self.settings_category,
             &self.settings_draft,
@@ -595,6 +599,7 @@ impl Cagents {
                     .map(|provider| (provider, self.account_ui.provider_settings_status(provider)))
                     .collect(),
                 updates: self.update_summary(),
+                browser_frames,
                 testing_notification: self.notification_ui.testing,
                 dictation: self.dictation_settings(),
                 workspace_width: self.workspace.viewport_width(),

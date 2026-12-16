@@ -506,6 +506,7 @@ pub fn handle(request: Option<Request>) {
                         protocol: wire::PROTOCOL_VERSION,
                         engine: engine_version(),
                         sandbox: sandbox(),
+                        frames: None,
                     },
                     Vec::new(),
                 );
@@ -517,12 +518,16 @@ pub fn handle(request: Option<Request>) {
                 eprintln!("cagents-browser: drawing frames in software: {reason}");
             }
             let check = software.is_none();
+            let frames = software
+                .clone()
+                .map(|reason| wire::FrameMode::Software { reason });
             with_host(|host| host.software = software);
             send(
                 Event::Ready {
                     protocol: wire::PROTOCOL_VERSION,
                     engine: engine_version(),
                     sandbox: sandbox(),
+                    frames,
                 },
                 Vec::new(),
             );
@@ -3152,6 +3157,11 @@ fn end_check(software: Option<String>) {
         if let (Some(target), Some(blitter)) = (check.target, host.blitter.as_mut()) {
             blitter.destroy_target(target);
         }
+        let device = host
+            .blitter
+            .as_ref()
+            .map(|blitter| blitter.name.clone())
+            .unwrap_or_default();
         if software.is_some() {
             host.software.clone_from(&software);
             // Nothing will be copied on the GPU.
@@ -3162,15 +3172,24 @@ fn end_check(software: Option<String>) {
             Some(Checker::Created(browser)) => browser.host(),
             _ => None,
         };
-        Some((check.held, checker))
+        Some((check.held, checker, device))
     });
-    let Some((held, checker)) = ended else {
+    let Some((held, checker, device)) = ended else {
         return;
     };
-    match &software {
-        Some(reason) => eprintln!("cagents-browser: drawing frames in software: {reason}"),
-        None => eprintln!("cagents-browser: the desktop shows Chromium's GPU frames"),
-    }
+    let mode = match &software {
+        Some(reason) => {
+            eprintln!("cagents-browser: drawing frames in software: {reason}");
+            wire::FrameMode::Software {
+                reason: reason.clone(),
+            }
+        }
+        None => {
+            eprintln!("cagents-browser: the desktop shows Chromium's GPU frames");
+            wire::FrameMode::Gpu { device }
+        }
+    };
+    send(Event::FrameMode { mode }, Vec::new());
     if let Some(checker) = checker {
         checker.close_browser(1);
     }
@@ -3280,6 +3299,16 @@ pub fn painted_in_memory(pane: PaneId, popup: bool, dirty: &[Rect], frame: &Pixe
                     Event::PoolRetired {
                         pane,
                         pool: retired,
+                    },
+                    Vec::new(),
+                ));
+            }
+            if host.software.is_none() {
+                let reason = "Chromium composites without the GPU here".to_owned();
+                host.software = Some(reason.clone());
+                outgoing.push((
+                    Event::FrameMode {
+                        mode: wire::FrameMode::Software { reason },
                     },
                     Vec::new(),
                 ));
