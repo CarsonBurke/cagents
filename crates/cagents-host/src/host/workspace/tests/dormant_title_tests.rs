@@ -373,8 +373,9 @@ fn an_opening_read_names_the_channel_across_an_unrelated_view_edit() {
     );
 }
 
-/// The window's fallback titles for an agent's pane, and a provider's
-/// placeholder, are not a conversation's name.
+/// The window's fallback titles for an agent's pane, and any provider's
+/// placeholder, including the earlier "Native chat", are not a conversation's
+/// name.
 #[test]
 fn an_agent_pane_title_or_placeholder_names_no_channel() {
     let workspace = Workspace::new();
@@ -384,6 +385,8 @@ fn an_agent_pane_title_or_placeholder_names_no_channel() {
         "Automation",
         provider.chat_title(),
         provider.label(),
+        "Native chat",
+        "Codex chat",
     ]
     .map(|title| workspace.channel("", Manual, vec![workspace.chat(title)]));
     workspace.start_titler();

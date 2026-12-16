@@ -314,6 +314,7 @@ fn stored_title(title: &str, provider: crate::agent::Provider) -> Option<String>
             "Automation",
         ]
         .contains(&title.as_str())
+            && !crate::update::source_inspection::is_untitled(title, true)
             && !crate::workspace_model::image_placeholder_prompt(title)
     })
 }
