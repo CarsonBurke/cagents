@@ -105,8 +105,11 @@
   const watch = () => {
     if (!Observer) return;
     const document = currentDocument();
-    for (const read of [rootOf, bodyOf]) {
-      const element = get(document, read);
+    // Indexed rather than iterated: the page may have replaced the
+    // iterator.
+    const reads = [rootOf, bodyOf];
+    for (let index = 0; index < 2; index++) {
+      const element = get(document, reads[index]);
       if (!element || element === restoring.watched[0] || element === restoring.watched[1]) {
         continue;
       }
@@ -119,7 +122,9 @@
   const attempt = () => {
     if (!restoring) return;
     watch();
-    apply(scrollTo, view, [restoring.x, restoring.y]);
+    // Instant even where the page asks for smooth scrolling, which would
+    // leave it short of the offset when it is checked.
+    apply(scrollTo, view, [{ left: restoring.x, top: restoring.y, behavior: 'instant' }]);
     const { x, y } = position();
     if (abs(x - restoring.x) < 1 && abs(y - restoring.y) < 1) finishRestore();
   };

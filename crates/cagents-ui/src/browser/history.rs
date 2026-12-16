@@ -79,6 +79,9 @@ pub(super) struct NavigationState {
     /// from the first.
     engine: Vec<Url>,
     engine_index: usize,
+    /// The engine's current entry as last reported, which `engine_index`
+    /// leaves while a traversal this card asked for is under way.
+    reported_index: usize,
     /// Where the card's history begins within `engine`.
     window_start: usize,
     /// A page this card asked the engine to load, shown at its place in the
@@ -126,6 +129,7 @@ impl NavigationState {
             forward: history[index + 1..].to_vec(),
             engine: Vec::new(),
             engine_index: 0,
+            reported_index: 0,
             window_start: 0,
             pending: Some(PendingLoad {
                 url: url.clone(),
@@ -238,11 +242,22 @@ impl NavigationState {
             url: self.url.clone(),
             reason: LoadReason::Revisit,
             window_start: None,
-            from: self.engine_index,
+            from: self.load_origin(),
             waiting: false,
             replaced: Vec::new(),
         });
         Some(HistoryStep::Load(self.url.clone()))
+    }
+
+    /// The entry of the engine's list a load issued now leaves from. Chromium
+    /// drops a traversal it has not committed for the load, which it adds
+    /// after the entry it last committed; Servo carries the load out after
+    /// the traversal.
+    fn load_origin(&self) -> usize {
+        match self.order {
+            LoadOrder::OneAtATime => self.engine_index,
+            LoadOrder::Replaces => self.reported_index,
+        }
     }
 
     /// Where the engine's window starts when the pending load continues it
@@ -282,7 +297,7 @@ impl NavigationState {
             url,
             reason: LoadReason::Navigate,
             window_start: Some(self.window_start),
-            from: self.engine_index,
+            from: self.load_origin(),
             waiting: false,
             replaced: Vec::new(),
         });
@@ -335,6 +350,7 @@ impl NavigationState {
                     self.pending = Some(pending);
                     self.engine = entries;
                     self.engine_index = current;
+                    self.reported_index = current;
                     self.window_start = current;
                     return None;
                 }
@@ -352,6 +368,7 @@ impl NavigationState {
                 // waited is next.
                 self.engine = entries;
                 self.engine_index = current;
+                self.reported_index = current;
                 self.window_start = current;
                 self.pending = Some(PendingLoad {
                     url: pending.url.clone(),
@@ -396,6 +413,14 @@ impl NavigationState {
                 {
                     departed.clone_from(&entries[current]);
                 }
+                // A traversal the engine committed before the load reached
+                // it moved the entry the load leaves from.
+                if same_list
+                    && self.order == LoadOrder::Replaces
+                    && let Some(pending) = &mut self.pending
+                {
+                    pending.from = current;
+                }
                 // Page script can traverse into the entries this card
                 // replaced. They are part of its history again.
                 self.window_start = self.window_start.min(current);
@@ -406,7 +431,13 @@ impl NavigationState {
         }
         self.engine = entries;
         self.engine_index = current;
+        self.reported_index = current;
         None
+    }
+
+    /// The engine's entry `index` as last reported.
+    pub(super) fn engine_entry(&self, index: usize) -> Option<&Url> {
+        self.engine.get(index)
     }
 
     /// The engine's history as last reported.
@@ -738,6 +769,35 @@ mod tests {
         report(&mut state, &["c", "b"], 1);
         assert_eq!(shown(&state), (urls(&["a", "b", "c"]), 1));
         assert_eq!(state.traverse(1), Some(HistoryStep::Load(url("c"))));
+    }
+
+    #[test]
+    fn a_load_replacing_a_traversal_under_way_commits_after_the_entry_the_engine_had() {
+        for back_committed_first in [false, true] {
+            let mut state = replacing(&urls(&["a", "b", "c"]), 2);
+            report(&mut state, &["c"], 0);
+            report(&mut state, &["c", "d"], 1);
+            report(&mut state, &["c", "d", "e"], 2);
+            assert_eq!(shown(&state), (urls(&["a", "b", "c", "d", "e"]), 4));
+            // Three quick Backs: two in the engine, then one out of it.
+            assert_eq!(state.traverse(-1), Some(HistoryStep::Back));
+            assert_eq!(state.traverse(-1), Some(HistoryStep::Back));
+            assert_eq!(state.traverse(-1), Some(HistoryStep::Load(url("b"))));
+            if back_committed_first {
+                report(&mut state, &["c", "d", "e"], 1);
+                report(&mut state, &["c", "d", "b"], 2);
+            } else {
+                report(&mut state, &["c", "d", "e", "b"], 3);
+            }
+            assert_eq!(shown(&state), (urls(&["a", "b", "c", "d", "e"]), 1));
+            assert_eq!(state.url(), &url("b"));
+            // The page then navigates by itself, which the card records.
+            let mut engine = state.engine_entries().to_vec();
+            engine.push(url("f"));
+            let last = engine.len() - 1;
+            assert_eq!(state.engine_history_changed(engine, last), None);
+            assert_eq!(shown(&state), (urls(&["a", "b", "f"]), 2));
+        }
     }
 
     #[test]

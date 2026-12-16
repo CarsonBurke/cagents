@@ -42,6 +42,9 @@ pub(super) struct PaneHistory {
     /// The browser opened on a page with a saved offset, which its script
     /// is restoring: the first document keeps that offset.
     keep_scroll: bool,
+    /// Where the page still shown was scrolled when the pane asked for
+    /// another, until a new document replaces it.
+    departed: Option<Scroll>,
 }
 
 impl PaneHistory {
@@ -65,6 +68,7 @@ impl PaneHistory {
     pub(super) fn close(&mut self, restore: &mut BrowserRestoreState) {
         store(self.live.take().as_ref(), restore);
         self.keep_scroll = false;
+        self.departed = None;
     }
 
     /// Records `url` as a new entry after the current one, returning
@@ -107,7 +111,14 @@ impl PaneHistory {
                     HistoryStep::Back => Some(Step::Back),
                     HistoryStep::Forward => Some(Step::Forward),
                     HistoryStep::Load(url) => Some(Step::Load(url)),
-                    HistoryStep::Stop => Some(Step::Stop),
+                    HistoryStep::Stop => {
+                        // The page the stopped load was leaving stays, where
+                        // it was scrolled.
+                        if let Some(scroll) = self.departed.take() {
+                            set_scroll(restore, scroll);
+                        }
+                        return Some(Some(Step::Stop));
+                    }
                     HistoryStep::Wait => None,
                 }
             }
@@ -137,14 +148,28 @@ impl PaneHistory {
         first: usize,
     ) -> Option<Url> {
         let live = self.live.as_mut()?;
-        let mut list = vec![unavailable(); first];
-        list.extend(entries.iter().map(|entry| {
-            if wire::clipped(entry, wire::MAX_URL) {
-                return unavailable();
-            }
-            Url::parse(entry).unwrap_or_else(|_| unavailable())
-        }));
-        let waiting = live.engine_history_changed(list, first + current);
+        let current = first + current;
+        // An entry the host couldn't pass is the one the browser reported
+        // there before, or, for the current one, the page's own address,
+        // which reaches the pane whole.
+        let known = |live: &NavigationState, index: usize| {
+            live.engine_entry(index)
+                .filter(|url| **url != unavailable())
+                .or_else(|| (index == current).then(|| live.url()))
+                .cloned()
+                .unwrap_or_else(unavailable)
+        };
+        let list = (0..first)
+            .map(|index| known(live, index))
+            .chain(entries.iter().enumerate().map(|(offset, entry)| {
+                let index = first + offset;
+                if wire::clipped(entry, wire::MAX_URL) {
+                    return known(live, index);
+                }
+                Url::parse(entry).unwrap_or_else(|_| known(live, index))
+            }))
+            .collect();
+        let waiting = live.engine_history_changed(list, current);
         store(Some(&*live), restore);
         waiting.map(|(url, _)| url)
     }
@@ -161,6 +186,7 @@ impl PaneHistory {
     /// A new document began in the main frame. It starts at its top unless
     /// it is the page the pane reopened on, which the browser scrolls back.
     pub(super) fn document_started(&mut self, restore: &mut BrowserRestoreState) {
+        self.departed = None;
         if !std::mem::take(&mut self.keep_scroll) {
             set_scroll(restore, Scroll::default());
         }
@@ -169,12 +195,15 @@ impl PaneHistory {
     /// The page says where it is scrolled to.
     pub(super) fn scrolled(&mut self, restore: &mut BrowserRestoreState, scroll: Scroll) {
         self.keep_scroll = false;
+        self.departed = None;
         set_scroll(restore, scroll.bounded());
     }
 
     /// The pane moves to another page, which opens at its top.
     fn left_page(&mut self, restore: &mut BrowserRestoreState) {
         self.keep_scroll = false;
+        let scroll = scroll_of(restore);
+        self.departed.get_or_insert(scroll);
         set_scroll(restore, Scroll::default());
     }
 }
@@ -337,6 +366,40 @@ mod tests {
     }
 
     #[test]
+    fn a_current_page_whose_address_was_cut_short_keeps_its_address() {
+        let mut restore = fresh("a");
+        let mut history = PaneHistory::default();
+        history.open(&mut restore);
+        report(&mut history, &mut restore, &["a"], 0);
+        let long = Url::parse(&format!(
+            "https://example.test/{}",
+            "x".repeat(wire::MAX_URL)
+        ))
+        .unwrap();
+        history.address(&mut restore, long.clone());
+        let entries = vec![
+            url("a").to_string(),
+            format!("{}…", "x".repeat(wire::MAX_URL)),
+        ];
+        assert_eq!(history.engine_history(&mut restore, entries, 1, 0), None);
+        assert_eq!(shown(&restore), (vec![url("a"), long.clone()], 1, long));
+    }
+
+    #[test]
+    fn back_during_a_typed_load_keeps_the_page_s_scroll() {
+        let mut restore = fresh("a");
+        let mut history = PaneHistory::default();
+        history.open(&mut restore);
+        report(&mut history, &mut restore, &["a"], 0);
+        history.scrolled(&mut restore, Scroll { x: 0.0, y: 900.0 });
+        assert!(history.navigate(&mut restore, url("x")));
+        assert_eq!(scroll_of(&restore), Scroll::default());
+        assert_eq!(history.traverse(&mut restore, -1), Some(Some(Step::Stop)));
+        assert_eq!(shown(&restore), (urls(&["a"]), 0, url("a")));
+        assert_eq!(scroll_of(&restore), Scroll { x: 0.0, y: 900.0 });
+    }
+
+    #[test]
     fn entries_the_host_could_not_pass_keep_their_places() {
         let mut restore = fresh("a");
         let mut history = PaneHistory::default();
@@ -347,8 +410,13 @@ mod tests {
         let long = format!("{}…", "x".repeat(wire::MAX_URL));
         let entries = vec![long, url("c").to_string()];
         assert_eq!(history.engine_history(&mut restore, entries, 1, 1), None);
-        assert_eq!(restore.url, url("c"));
-        assert_eq!(restore.history_index, 2);
+        // `a` is still the entry the browser reported there before; the
+        // entry cut short, which it never reported whole, stands empty.
+        let blank = Url::parse("about:blank").unwrap();
+        assert_eq!(
+            shown(&restore),
+            (vec![url("a"), blank, url("c")], 2, url("c"))
+        );
         // Back is the browser's own, onto the entry it holds before `c`.
         assert_eq!(history.traverse(&mut restore, -1), Some(Some(Step::Back)));
     }

@@ -13119,7 +13119,9 @@ impl Cagents {
                 if let Some(CardRuntime::Browser(browser)) = self.cards.get_mut(&id) {
                     browser.address.report_location(&url);
                 }
-                if let Some(session) = self.browser_session_mut(id) {
+                if let Some(session) = self.browser_session_mut(id)
+                    && session.current_url != url
+                {
                     session.current_url = url;
                     durable_changed = true;
                 }
@@ -13127,7 +13129,11 @@ impl Cagents {
             BrowserEvent::HistoryChanged { entries, current } => {
                 #[cfg(feature = "integrated-browser")]
                 self.browser_history_moved(id, &entries, current);
-                if let Some(session) = self.browser_session_mut(id) {
+                // The engine reports its history again with each address
+                // and load; only a change is saved.
+                if let Some(session) = self.browser_session_mut(id)
+                    && (session.history != entries || session.history_index != current)
+                {
                     session.history = entries;
                     session.history_index = current;
                     durable_changed = true;
