@@ -983,11 +983,19 @@ pub struct Inlines {
 impl Inlines {
     /// What hovering the link drawn by span `index` opens.
     pub fn tip(&self, index: usize) -> Option<&Arc<pull_request_links::LinkTip>> {
+        self.tip_span_range(index).map(|(_, tip)| tip)
+    }
+
+    /// The full span range and tip of the link drawn by span `index`.
+    pub fn tip_span_range(
+        &self,
+        index: usize,
+    ) -> Option<(Range<usize>, &Arc<pull_request_links::LinkTip>)> {
         let at = self.tips.partition_point(|(spans, _)| spans.end <= index);
         self.tips
             .get(at)
             .filter(|(spans, _)| spans.contains(&index))
-            .map(|(_, tip)| tip)
+            .map(|(spans, tip)| (spans.clone(), tip))
     }
     /// `plain[range]` as Copy gives it. A label any part of which is
     /// selected copies whole, as its address, since a part of it names no

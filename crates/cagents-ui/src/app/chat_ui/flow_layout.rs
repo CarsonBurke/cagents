@@ -1604,6 +1604,47 @@ impl Prepared {
         }
         None
     }
+
+    /// Exact visual-line bounds covering all glyphs of `spans` on the line
+    /// under `position`, so a hover card anchors cleanly outside that line.
+    pub(super) fn link_bounds(
+        &self,
+        spans: std::ops::Range<usize>,
+        position: iced::Point,
+    ) -> Option<iced::Rectangle> {
+        let visual = self.snapshot.visible_lines(position.y, position.y + 0.1);
+        for row in visual {
+            let line_top = self.snapshot.line_top(row)?;
+            let line_height = self.snapshot.line_height(row)?;
+            if position.y < line_top || position.y >= line_top + line_height {
+                continue;
+            }
+            let mut left = f32::INFINITY;
+            let mut right = f32::NEG_INFINITY;
+            if let Some(glyphs) = self
+                .snapshot
+                .glyphs_in_x(row, f32::NEG_INFINITY, f32::INFINITY)
+            {
+                for (_, glyph) in glyphs {
+                    if spans.contains(&glyph.metadata) {
+                        left = left.min(glyph.x.min(glyph.x + glyph.w));
+                        right = right.max(glyph.x.max(glyph.x + glyph.w));
+                    }
+                }
+            }
+            if left.is_finite() && right.is_finite() {
+                return Some(iced::Rectangle::new(
+                    iced::Point::new(left, line_top),
+                    iced::Size::new((right - left).max(1.0), line_height),
+                ));
+            }
+            return Some(iced::Rectangle::new(
+                iced::Point::new(position.x, line_top),
+                iced::Size::new(1.0, line_height),
+            ));
+        }
+        None
+    }
     pub(super) fn byte_bounds(&self, byte: usize, length: usize) -> Option<iced::Rectangle> {
         let query = if byte == length {
             // Physical code rows retain their original source ending. Native
