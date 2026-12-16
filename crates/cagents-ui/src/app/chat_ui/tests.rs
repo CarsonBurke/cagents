@@ -18793,10 +18793,11 @@ fn parked_chat_composer_and_pane_actions_wake_and_run_cleanly() {
         assert!(!chat_runtime(&app, card).commands.is_idle());
     }
 
-    // 4. Fast mode, Compact, Fork, and slash command each wake and execute cleanly.
+    // 4. Fast mode, Compact, Fork, RefreshPermissions, and slash command each wake and execute cleanly.
     for command in [
         Command::SetFastMode { enabled: true },
         Command::Compact,
+        Command::RefreshPermissions,
         Command::Branch {
             id: Some("turn-1".into()),
         },
@@ -18814,6 +18815,45 @@ fn parked_chat_composer_and_pane_actions_wake_and_run_cleanly() {
         if is_branch {
             assert!(runtime.fork_requested);
         }
+    }
+
+    // 4b. Opening the Permissions popover stays zero-wake, while a second action during an
+    // in-flight wake (including /btw or Command) never clobbers the first pending idle_resume.
+    {
+        let (mut app, card, target) = parked_claude_chat();
+        drop(app.handle_chat_ui(Action::PermissionPicker(target, true)));
+        assert!(
+            app.chat_ui.attempt(card).is_none(),
+            "opening permissions popover must not eagerly wake a parked chat"
+        );
+        assert_eq!(
+            chat_runtime(&app, card)
+                .observed_activity(crate::agent::ActivityState::Unknown)
+                .state,
+            crate::agent::ActivityState::Idle,
+            "parked chat reports Idle rather than Unknown to the sidebar"
+        );
+
+        write(&mut app, card, "/btw are you awake?");
+        drop(app.handle_chat_ui(Action::Command(target, Command::Compact)));
+        let first_pending = chat_runtime(&app, card).idle_resume.clone();
+        assert!(matches!(
+            first_pending,
+            Some((_, IdleResumeAction::Command(Command::Compact)))
+        ));
+        // A second command or /btw while Phase::Starting(Resume) is in flight must not overwrite it.
+        drop(app.handle_chat_ui(Action::Command(
+            target,
+            Command::SetFastMode { enabled: true },
+        )));
+        assert_eq!(chat_runtime(&app, card).idle_resume, first_pending);
+        drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
+        assert_eq!(chat_runtime(&app, card).idle_resume, first_pending);
+        assert!(
+            chat_runtime(&app, card)
+                .composer_note()
+                .is_some_and(|note| note.contains("starting again"))
+        );
     }
 
     // 5. Opening Fork picker wakes with ListBranches.

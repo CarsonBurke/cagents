@@ -1349,6 +1349,9 @@ impl Cagents {
                     return settled;
                 };
                 let latest = runtime.latest_snapshot();
+                if latest.exited && latest.provider_parked && !runtime.snapshot.exited {
+                    runtime.refresh();
+                }
                 let stopped =
                     latest.exited && !(latest.provider_parked && runtime.silently_parked());
                 if !runtime.composer_submit_available()

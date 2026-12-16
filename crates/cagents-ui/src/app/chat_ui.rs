@@ -4830,6 +4830,7 @@ fn command_wakes_parked_chat(command: &Command) -> bool {
             | Command::SetModel { .. }
             | Command::SetFastMode { .. }
             | Command::SetPermissionMode { .. }
+            | Command::RefreshPermissions
             | Command::UpdatePermissionSettings { .. }
             | Command::DismissPermissionDenial { .. }
             | Command::SetInterruptMode { .. }
@@ -7243,6 +7244,15 @@ impl Runtime {
 
     pub(super) fn can_send_after_idle_resume(&self) -> bool {
         self.silently_parked()
+    }
+
+    fn observed_activity(&self, state: crate::agent::ActivityState) -> Activity {
+        let state = if state == crate::agent::ActivityState::Unknown && self.silently_parked() {
+            crate::agent::ActivityState::Idle
+        } else {
+            state
+        };
+        Activity::new(self.session.launch.provider, state)
     }
 
     /// A conversation attached to here whose first start has yet to finish. Its
@@ -20085,6 +20095,9 @@ impl Cagents {
         target: Target,
         pending: IdleResumeAction,
     ) -> Task<Message> {
+        if self.chat_start_pending(target.card) {
+            return Task::none();
+        }
         let reconnect = self.handle_chat_ui(Action::Reconnect(target));
         if let Some(Phase::Starting(attempt)) = self.chat_ui.phases.get(&target.card)
             && attempt.intent == chat::Intent::Resume
@@ -22340,6 +22353,12 @@ impl Cagents {
                         }
                         let opening_name =
                             self.request_opening_name(target).unwrap_or_else(Task::none);
+                        let activity = match self.cards.get(&target.card) {
+                            Some(CardRuntime::Chat(runtime)) => {
+                                runtime.observed_activity(activity.state)
+                            }
+                            _ => activity,
+                        };
                         self.observe_agent_activity_for_card(target.card, Some(activity));
                         // The client may have cached a limit or agent addresses
                         // before it attached, or their wakes were discarded while
@@ -23306,8 +23325,7 @@ impl Cagents {
                         } else {
                             None
                         };
-                        let activity =
-                            Activity::new(runtime.session.launch.provider, handle.take_activity());
+                        let activity = runtime.observed_activity(handle.take_activity());
                         let previous = std::mem::replace(&mut runtime.usage_limit, handle.limit());
                         let reported_limit =
                             previous != runtime.usage_limit && runtime.usage_limit.is_some();
@@ -23399,8 +23417,7 @@ impl Cagents {
                         return Task::none();
                     }
                     Wake::Activity => {
-                        let activity =
-                            Activity::new(runtime.session.launch.provider, handle.take_activity());
+                        let activity = runtime.observed_activity(handle.take_activity());
                         let session = runtime.session.clone();
                         self.commit_chat_session(target.card, session);
                         self.observe_agent_activity_for_card(target.card, Some(activity));

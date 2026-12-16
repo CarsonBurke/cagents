@@ -225,6 +225,7 @@ impl Cagents {
     /// doing. Nothing is queued: the answer does not wait for a turn.
     pub(super) fn ask_side_question(&mut self, target: Target) -> Task<Message> {
         let fresh_available = self.chat_offers_fresh_conversation(target.card);
+        let starting = self.chat_start_pending(target.card);
         let Some(runtime) = self.chat_runtime_mut(target) else {
             return Task::none();
         };
@@ -232,6 +233,11 @@ impl Cagents {
         let Some(question) = invocation(&draft) else {
             return Task::none();
         };
+        if starting {
+            let label = runtime.session.launch.provider.label();
+            runtime.note_attempt(format!("{label} is still starting. Ask again in a moment."));
+            return Task::none();
+        }
         if let Some(refusal) = runtime.side_question_refusal(question, fresh_available) {
             runtime.note_attempt(refusal);
             return Task::none();
