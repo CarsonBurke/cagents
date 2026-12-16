@@ -3323,6 +3323,9 @@ impl Cagents {
                             |(_, _, _, choice)| Cow::Owned(notice_device_copy_id(entry.id, choice)),
                         ));
                     }
+                    if let Some(NoticeKey::UpdateVerification(job_id)) = &entry.notice.key {
+                        ring.extend(self.update_notice_focus_ids(entry.id, job_id));
+                    }
                     if super::command_text::trailing_command(&entry.notice.message).is_some() {
                         ring.push(Cow::Owned(notice_copy_id(entry.id)));
                     }
@@ -4508,6 +4511,12 @@ impl Cagents {
                     );
                 }
             }
+            let mut has_update_disclosure = false;
+            if let Some(NoticeKey::UpdateVerification(job_id)) = &entry.notice.key {
+                let disclosure = self.update_notice_disclosure_views(entry.id, severity, job_id);
+                has_update_disclosure = !disclosure.is_empty();
+                extra.extend(disclosure);
+            }
             if let Some(trailing) = &trailing {
                 extra.push(super::notice_command(
                     severity,
@@ -4524,7 +4533,7 @@ impl Cagents {
                     format!("Repeated {} times", entry.repeats),
                 ));
             }
-            let footer = if trailing.is_some() {
+            let footer = if trailing.is_some() || has_update_disclosure {
                 Some(
                     widget::column::with_children(std::mem::take(&mut extra))
                         .spacing(space::XS)
