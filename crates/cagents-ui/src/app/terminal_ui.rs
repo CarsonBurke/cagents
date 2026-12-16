@@ -910,6 +910,8 @@ pub(super) struct TerminalFindProps {
     pub(super) truncated: bool,
     pub(super) request: u64,
     pub(super) matches: FindMatchesProp,
+    /// A foreground surface owns Enter even if a click refocuses find.
+    pub(super) can_step: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -932,9 +934,9 @@ impl TerminalContextMenuProps {
 pub(super) fn terminal_find_strip_view(
     card: CardId,
     find: &TerminalFindProps,
-    can_step: bool,
 ) -> Element<'static, Message> {
     let message = |action| Message::TerminalFind(action);
+    let can_step = find.can_step;
     let input = crate::interaction::focused_key(
         crate::ui_controls::field::search("Find in terminal scrollback", find.query.clone())
             .id(input_id(card))
@@ -1428,6 +1430,7 @@ impl Cagents {
             truncated: find.truncated,
             request: find.request,
             matches: FindMatchesProp(find.matches.clone()),
+            can_step: !self.workspace_inputs_blocked(),
         })
     }
 
@@ -1450,12 +1453,7 @@ impl Cagents {
     #[cfg(test)]
     pub(super) fn terminal_find_view(&self, card: CardId) -> Option<Element<'static, Message>> {
         let props = self.terminal_find_props(card)?;
-        // A foreground surface owns Enter even if a click refocuses find.
-        Some(terminal_find_strip_view(
-            card,
-            &props,
-            !self.workspace_inputs_blocked(),
-        ))
+        Some(terminal_find_strip_view(card, &props))
     }
 
     /// Closes `card`'s context menu, when the open one is its own.

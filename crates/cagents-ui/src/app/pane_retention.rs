@@ -74,12 +74,9 @@ pub(super) struct GlobalPaneEnv {
     terminal_theme: crate::terminal::TerminalTheme,
     // Shared props read directly by the pure terminal pane builder.
     surface_scale: FloatBits,
-    window_focused: bool,
     modal_open: bool,
-    workspace_inputs_blocked: bool,
     pub(super) slots_shown: bool,
     pub(super) has_multiple_panes: bool,
-    default_splitter_width: FloatBits,
     toggle_inspector_shortcut: Option<String>,
     review_input: ReviewBarrierProp,
     any_terminal_in_review: bool,
@@ -100,7 +97,9 @@ pub(super) struct TerminalContentProps {
     pub(super) surface: TerminalSurfaceProp,
     pub(super) accessible_title: String,
     pub(super) focus_id: widget::Id,
-    pub(super) keyboard_focus_id: widget::Id,
+    /// Present only when the popover close target differs from `focus_id`
+    /// (for example while an overlay inspector is open in live `card_view`).
+    pub(super) keyboard_focus_override: Option<widget::Id>,
     pub(super) card_focused: bool,
     pub(super) in_review: bool,
     pub(super) width_settled: bool,
@@ -120,7 +119,9 @@ pub(super) struct TerminalContentProps {
 #[derive(Clone, PartialEq, Eq)]
 pub(super) enum TerminalFooterProps {
     Ended(Box<terminal_end_ui::EndedTerminalFooterProps>),
-    LastScheduled(u64),
+    /// Preformatted local timestamp caption (`"Last scheduled run at …"`) so
+    /// the pure builder never reads `TimeZone::system()`.
+    LastScheduled(String),
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -274,7 +275,11 @@ pub(super) fn build_terminal_content(
         // keyboard after Escape.
         crate::ui_controls::Close::new(
             Message::TerminalFind(terminal_ui::Action::CloseContext(id)),
-            props.keyboard_focus_id.clone(),
+            props
+                .keyboard_focus_override
+                .as_ref()
+                .unwrap_or(&props.focus_id)
+                .clone(),
             move |opener| Message::TerminalFind(terminal_ui::Action::DismissContext(id, opener)),
         ),
     );
@@ -283,11 +288,7 @@ pub(super) fn build_terminal_content(
         heads.push(terminal_save::terminal_save_notice_view(id, notice, None));
     }
     if let Some(find) = &props.find {
-        heads.push(terminal_ui::terminal_find_strip_view(
-            id,
-            find,
-            !env.workspace_inputs_blocked,
-        ));
+        heads.push(terminal_ui::terminal_find_strip_view(id, find));
     }
     // What the agent in this terminal asked the person for
     // outside the terminal, such as scheduled work, heads it.
@@ -327,13 +328,8 @@ pub(super) fn build_terminal_footer(
 ) -> Element<'static, Message> {
     match props {
         TerminalFooterProps::Ended(ended) => terminal_end_ui::ended_terminal_footer_view(id, ended),
-        TerminalFooterProps::LastScheduled(at) => {
-            let at = *at;
-            let when = jiff::Timestamp::from_millisecond(at as i64)
-                .map(|when| when.to_zoned(jiff::tz::TimeZone::system()))
-                .map(|when| when.strftime("%b %-d, %H:%M").to_string())
-                .unwrap_or_else(|_| crate::chat::clock_label(at));
-            widget::container(design::caption(format!("Last scheduled run at {when}")))
+        TerminalFooterProps::LastScheduled(caption) => {
+            widget::container(design::caption(caption.clone()))
                 .padding([space::XXS, space::S])
                 .into()
         }
@@ -456,14 +452,9 @@ impl Cagents {
                 self.window_scale_factor,
                 self.settings.ui_scale,
             )),
-            window_focused: self.refresh_ui.focused,
             modal_open: self.modal_is_open(),
-            workspace_inputs_blocked: self.workspace_inputs_blocked(),
             slots_shown: self.slots_shown(),
             has_multiple_panes,
-            default_splitter_width: FloatBits(
-                self.settings.default_column_fraction * self.workspace.viewport_width(),
-            ),
             toggle_inspector_shortcut: workspace_widget::primary_shortcut(
                 workspace_widget::GlobalShortcut::ToggleInspector,
                 &self.settings.keyboard_shortcuts,
@@ -563,12 +554,16 @@ impl Cagents {
             || "Terminal".to_owned(),
             |card| card.title.chars().take(80).collect::<String>(),
         );
+        let keyboard_focus_override = {
+            let keyboard_focus = self.card_keyboard_focus(id);
+            (keyboard_focus != focus_id).then_some(keyboard_focus)
+        };
         TerminalContentProps {
             id,
             surface: TerminalSurfaceProp(handle.clone()),
             accessible_title,
             focus_id,
-            keyboard_focus_id: self.card_keyboard_focus(id),
+            keyboard_focus_override,
             card_focused,
             in_review: self.terminal_review_card == Some(id),
             width_settled: self.workspace.width_is_settled(id),
@@ -604,7 +599,13 @@ impl Cagents {
                 .agent_activity()
                 .and_then(|activity| activity.last_scheduled_at)
         {
-            Some(TerminalFooterProps::LastScheduled(at))
+            let when = jiff::Timestamp::from_millisecond(at as i64)
+                .map(|when| when.to_zoned(jiff::tz::TimeZone::system()))
+                .map(|when| when.strftime("%b %-d, %H:%M").to_string())
+                .unwrap_or_else(|_| crate::chat::clock_label(at));
+            Some(TerminalFooterProps::LastScheduled(format!(
+                "Last scheduled run at {when}"
+            )))
         } else {
             None
         }
@@ -621,7 +622,8 @@ impl Cagents {
         let chrome = self.card_chrome.get(&id);
         let attention =
             self.sidebar_state.has_card_update(id) && (!focused || self.hover_focused(id));
-        let card_focused = focused && env.window_focused && !self.pane_content_inputs_blocked(id);
+        let card_focused =
+            focused && self.refresh_ui.focused && !self.pane_content_inputs_blocked(id);
         let closing_terminal =
             self.closed_terminal_cards.contains(&id) || self.terminal_close_pending(id);
         let pane_offers_actions = self.terminal_retry_pending(id);
@@ -630,13 +632,15 @@ impl Cagents {
         let footer = self.terminal_footer_props(id, closing_terminal, pane_offers_actions);
         let closed_inspector = (card.is_some() && self.pane_has_inspector(id))
             .then(|| self.closed_inspector_props(id));
+        let default_splitter_width =
+            FloatBits(self.settings.default_column_fraction * self.workspace.viewport_width());
         let chrome_props = self.card_chrome_props(
             id,
             card,
             chrome,
             attention,
             env.has_multiple_panes,
-            env.default_splitter_width,
+            default_splitter_width,
         );
         let slot_frame = env.slots_shown.then(|| self.slot_frame_props(id));
 
@@ -884,27 +888,43 @@ mod tests {
         step(&app, &mut tree);
         assert_eq!(terminal_pane_builds() - before, 1);
 
+        // Blurring the window invalidates ONLY the focused pane (`second`),
+        // not the unfocused pane (`first`).
+        let before = terminal_pane_builds();
+        app.refresh_ui.focused = false;
+        step(&app, &mut tree);
+        assert_eq!(terminal_pane_builds() - before, 1);
+        app.refresh_ui.focused = true;
+        step(&app, &mut tree);
+
         // Opening and closing the inspector on `second` transitions cleanly
         // through `RetainedPure -> Live -> RetainedPure` WITHOUT remounting the
-        // terminal's widget tree (its native numeric ID stays identical), and
-        // returns to 0 rebuilds once closed and settled.
+        // terminal's widget tree (its boxed `Tree::state` allocation and focus
+        // state stay identical), and returns to 0 rebuilds once closed and
+        // settled.
         let second_focus_id = app.card_chrome.get(&second).unwrap().focus_id.clone();
-        let native_id_of = |tree: &Tree| -> String {
-            format!(
-                "{:?}",
-                tree.find(&second_focus_id)
-                    .expect("terminal widget mounted in state tree")
-                    .id
-            )
+        let state_addr_of = |tree: &Tree| -> usize {
+            match &tree
+                .find(&second_focus_id)
+                .expect("terminal widget mounted in state tree")
+                .state
+            {
+                cosmic::iced::advanced::widget::tree::State::Some(boxed) => {
+                    std::ptr::from_ref(boxed.as_ref()) as *const () as usize
+                }
+                cosmic::iced::advanced::widget::tree::State::None => {
+                    panic!("terminal widget must hold mounted state")
+                }
+            }
         };
-        let id_before_open = native_id_of(&tree);
+        let state_addr_before_open = state_addr_of(&tree);
 
         app.open_pane_inspector_now(second);
         step(&app, &mut tree);
         assert_eq!(
-            native_id_of(&tree),
-            id_before_open,
-            "opening inspector must keep the terminal tree mounted without replacing Holder"
+            state_addr_of(&tree),
+            state_addr_before_open,
+            "opening inspector must keep the terminal's mounted state without replacing Holder"
         );
 
         let _ = app.set_pane_inspector_open(second, false);
@@ -912,9 +932,9 @@ mod tests {
         let before = terminal_pane_builds();
         step(&app, &mut tree);
         assert_eq!(
-            native_id_of(&tree),
-            id_before_open,
-            "closing inspector must keep the terminal tree mounted without replacing Holder"
+            state_addr_of(&tree),
+            state_addr_before_open,
+            "closing inspector must keep the terminal's mounted state without replacing Holder"
         );
         assert_eq!(
             terminal_pane_builds() - before,

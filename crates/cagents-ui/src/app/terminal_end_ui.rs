@@ -322,12 +322,18 @@ pub(super) struct EndedTerminalActionsProps {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct EndedTimeCaption {
+    pub(super) label: String,
+    pub(super) tooltip: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct EndedTerminalFooterProps {
     pub(super) report: TerminalEndReport,
-    /// Local calendar date when `report.at_unix_ms > 0`, so relative labels
-    /// ("Today at …", "Yesterday at …") invalidate at midnight without storing
-    /// a nanosecond `Calendar`.
-    pub(super) today: Option<jiff::civil::Date>,
+    /// Preformatted relative time caption and full-timestamp tooltip computed
+    /// outside the pure builder so minute/hour/midnight/timezone transitions
+    /// invalidate automatically and the pure builder never reads wall clock.
+    pub(super) ended_time: Option<EndedTimeCaption>,
     pub(super) output_intent: Option<OutputIntent>,
     pub(super) actions: Option<EndedTerminalActionsProps>,
 }
@@ -342,16 +348,11 @@ pub(super) fn ended_terminal_footer_view<'a>(
             .wrapping(cosmic::iced::widget::text::Wrapping::None)
             .into(),
     ];
-    if let Some(at) = props
-        .report
-        .at_unix_ms
-        .filter(|at| *at > 0)
-        .and_then(|at| u64::try_from(at).ok())
-        .and_then(crate::ui_controls::timestamp_ms)
-    {
-        summary.push(crate::ui_controls::time_caption(
-            &crate::ui_controls::Calendar::now(),
-            at,
+    if let Some(ended_time) = &props.ended_time {
+        summary.push(crate::interaction::tooltip(
+            design::caption(ended_time.label.clone())
+                .wrapping(cosmic::iced::widget::text::Wrapping::None),
+            ended_time.tooltip.clone(),
         ));
     }
     let summary = widget::row::with_children(summary)
@@ -597,10 +598,18 @@ impl Cagents {
         pane_offers_actions: bool,
     ) -> EndedTerminalFooterProps {
         let report = terminal_end_report(session);
-        let today = report
+        let ended_time = report
             .at_unix_ms
             .filter(|at| *at > 0)
-            .map(|_| jiff::Zoned::now().date());
+            .and_then(|at| u64::try_from(at).ok())
+            .and_then(crate::ui_controls::timestamp_ms)
+            .map(|at| {
+                let calendar = crate::ui_controls::Calendar::now();
+                EndedTimeCaption {
+                    label: calendar.recent(at).text,
+                    tooltip: calendar.full(at),
+                }
+            });
         let output_intent = OutputIntent::new(card, session);
         let actions = (!pane_offers_actions).then(|| {
             let relaunch = self.terminal_relaunch(card, session);
@@ -614,7 +623,7 @@ impl Cagents {
         });
         EndedTerminalFooterProps {
             report,
-            today,
+            ended_time,
             output_intent,
             actions,
         }
