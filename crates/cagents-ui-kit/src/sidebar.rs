@@ -64,7 +64,7 @@ pub mod navigation;
 
 mod rail;
 
-pub use crate::revision::Revisioned;
+pub use crate::revision::{Revisioned, SharedRevisioned};
 
 mod selection;
 pub use selection::{Intent as SelectionIntent, Row as SelectionRow};
@@ -217,25 +217,25 @@ pub enum SidebarDataState {
 pub struct SidebarModel {
     pub mode: SidebarMode,
     pub data_state: SidebarDataState,
-    pub external_editors: Vec<SidebarEditor>,
+    pub external_editors: SharedRevisioned<Vec<SidebarEditor>>,
     /// Enables standalone editor file actions; other hosts keep editor-only menus.
     pub file_management: bool,
     /// The device whose projects this window shows, or `None` for this
     /// computer. Its menus offer only what runs there.
     pub device: Option<String>,
-    /// Revisioned so the navigation list can see in one comparison, on every
-    /// frame, that no project changed; see [`NavigationCache`].
-    pub projects: Revisioned<Vec<SidebarProject>>,
+    /// Revisioned and `Arc`-backed so the navigation list can snapshot and
+    /// recognize an unchanged project list in O(1) on every frame.
+    pub projects: SharedRevisioned<Vec<SidebarProject>>,
     /// Model projects waiting for their first successful local checkout read.
     /// Each is drawn where its project will sort once it loads; see
     /// [`Self::project_ranks`].
-    pub unavailable_projects: Revisioned<Vec<UnavailableProject>>,
+    pub unavailable_projects: SharedRevisioned<Vec<UnavailableProject>>,
     /// Each arranged project's place in the order the sidebar was last sorted
     /// by, by repository. Projects without one follow, by path. It is kept
     /// apart from `projects` because an unavailable project has no row there
     /// yet, but must still be drawn where it will land once it loads, rather
     /// than jump when it does.
-    project_ranks: Revisioned<HashMap<PathBuf, usize>>,
+    project_ranks: SharedRevisioned<HashMap<PathBuf, usize>>,
     /// Source-control data for the active worktree, and only for it. The panel
     /// shows exactly one worktree, so loading a snapshot per project would read
     /// Git for surfaces nobody is looking at.
@@ -302,10 +302,13 @@ impl SidebarModel {
                 .iter()
                 .any(|(repository, rank)| self.project_ranks.get(*repository) != Some(rank))
         {
-            *self.project_ranks = ranks
-                .iter()
-                .map(|(repository, rank)| (repository.to_path_buf(), *rank))
-                .collect();
+            SharedRevisioned::set(
+                &mut self.project_ranks,
+                ranks
+                    .iter()
+                    .map(|(repository, rank)| (repository.to_path_buf(), *rank))
+                    .collect(),
+            );
         }
         fn key<'a>(
             ranks: &HashMap<&Path, usize>,
@@ -337,20 +340,8 @@ impl SidebarModel {
     /// in place leaves the navigation cache valid.
     fn set_project_ranks(&mut self, ranks: HashMap<PathBuf, usize>) {
         if *self.project_ranks != ranks {
-            *self.project_ranks = ranks;
+            SharedRevisioned::set(&mut self.project_ranks, ranks);
         }
-    }
-
-    /// Where a project of this repository sorts: by its rank, if it has one,
-    /// then by path, as both orders list the projects they do not rank.
-    fn sort_key<'a>(&self, repository: &'a Path) -> (usize, &'a Path) {
-        (
-            self.project_ranks
-                .get(repository)
-                .copied()
-                .unwrap_or(usize::MAX),
-            repository,
-        )
     }
 
     /// Places each unavailable row among `projects`, already in list order,
@@ -361,23 +352,9 @@ impl SidebarModel {
         &self,
         projects: impl IntoIterator<Item = P>,
         repository: impl Fn(&P) -> &Path,
-        mut unavailable: Vec<&'a UnavailableProject>,
+        unavailable: Vec<&'a UnavailableProject>,
     ) -> Vec<ListedRow<'a, P>> {
-        unavailable.sort_by(|left, right| {
-            self.sort_key(&left.repository)
-                .cmp(&self.sort_key(&right.repository))
-        });
-        let mut unavailable = unavailable.into_iter().peekable();
-        let mut rows = Vec::new();
-        for project in projects {
-            let key = self.sort_key(repository(&project));
-            while let Some(row) = unavailable.next_if(|row| self.sort_key(&row.repository) < key) {
-                rows.push(ListedRow::Unavailable(row));
-            }
-            rows.push(ListedRow::Project(project));
-        }
-        rows.extend(unavailable.map(ListedRow::Unavailable));
-        rows
+        interleave_unavailable(&self.project_ranks, projects, repository, unavailable)
     }
 
     /// Every project's repository in the order the list draws them,
@@ -422,10 +399,10 @@ impl SidebarModel {
             mode,
             data_state: SidebarDataState::Ready,
             projects: projects.into(),
-            unavailable_projects: Revisioned::default(),
-            project_ranks: Revisioned::default(),
+            unavailable_projects: SharedRevisioned::default(),
+            project_ranks: SharedRevisioned::default(),
             source_control: None,
-            external_editors: Vec::new(),
+            external_editors: SharedRevisioned::default(),
             file_management: false,
             device: None,
         }
@@ -448,11 +425,11 @@ impl SidebarModel {
         Self {
             mode,
             data_state: SidebarDataState::Error(message.into()),
-            projects: Revisioned::default(),
-            unavailable_projects: Revisioned::default(),
-            project_ranks: Revisioned::default(),
+            projects: SharedRevisioned::default(),
+            unavailable_projects: SharedRevisioned::default(),
+            project_ranks: SharedRevisioned::default(),
             source_control: None,
-            external_editors: Vec::new(),
+            external_editors: SharedRevisioned::default(),
             file_management: false,
             device: None,
         }
@@ -616,6 +593,46 @@ impl SidebarModel {
             .map(|panel| &panel.key)
             .filter(|key| key.canonical_path == worktree)
     }
+}
+
+/// Where a project of this repository sorts: by its rank, if it has one,
+/// then by path, as both orders list the projects they do not rank.
+fn project_sort_key<'a>(
+    ranks: &HashMap<PathBuf, usize>,
+    repository: &'a Path,
+) -> (usize, &'a Path) {
+    (
+        ranks.get(repository).copied().unwrap_or(usize::MAX),
+        repository,
+    )
+}
+
+/// Places each unavailable row among `projects`, already in list order,
+/// where its project will sort once it loads, so that it does not jump
+/// when it does. Rows of equal key go before the project, as an
+/// unranked one sorts by path.
+fn interleave_unavailable<'a, P>(
+    ranks: &HashMap<PathBuf, usize>,
+    projects: impl IntoIterator<Item = P>,
+    repository: impl Fn(&P) -> &Path,
+    mut unavailable: Vec<&'a UnavailableProject>,
+) -> Vec<ListedRow<'a, P>> {
+    unavailable.sort_by(|left, right| {
+        project_sort_key(ranks, &left.repository).cmp(&project_sort_key(ranks, &right.repository))
+    });
+    let mut unavailable = unavailable.into_iter().peekable();
+    let mut rows = Vec::new();
+    for project in projects {
+        let key = project_sort_key(ranks, repository(&project));
+        while let Some(row) =
+            unavailable.next_if(|row| project_sort_key(ranks, &row.repository) < key)
+        {
+            rows.push(ListedRow::Unavailable(row));
+        }
+        rows.push(ListedRow::Project(project));
+    }
+    rows.extend(unavailable.map(ListedRow::Unavailable));
+    rows
 }
 
 /// A row of the project list: a listed project, or an unavailable one
@@ -4296,6 +4313,20 @@ struct ProjectedCard {
     summary: AttentionSummary,
 }
 
+/// The display-only maps produced by [`AttentionProjection`] and read while
+/// drawing the navigation list.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct ProjectedAttention {
+    projects: BTreeMap<ProjectId, AttentionSummary>,
+    worktrees: BTreeMap<(ProjectId, WorktreeId), AttentionSummary>,
+    /// Each channel's part of its project's attention: the conversations in
+    /// it that [`Self::projects`] counts for that project, with what each
+    /// counts. A conversation whose cards are also open in another project
+    /// counts for neither, yet still shows on the channel's row; one open in
+    /// two of the project's channels shows on both, yet counts once.
+    channels: BTreeMap<ChannelId, Vec<(attention_inputs::Conversation, AttentionSummary)>>,
+}
+
 #[derive(Debug, Clone)]
 struct AttentionProjection {
     dirty: bool,
@@ -4316,14 +4347,6 @@ struct AttentionProjection {
     retained_cards: Vec<CardId>,
     inventory: Vec<(ProjectId, Vec<(WorktreeId, PathBuf)>)>,
     folders: BTreeSet<ProjectId>,
-    projects: BTreeMap<ProjectId, AttentionSummary>,
-    worktrees: BTreeMap<(ProjectId, WorktreeId), AttentionSummary>,
-    /// Each channel's part of its project's attention: the conversations in
-    /// it that [`Self::projects`] counts for that project, with what each
-    /// counts. A conversation whose cards are also open in another project
-    /// counts for neither, yet still shows on the channel's row; one open in
-    /// two of the project's channels shows on both, yet counts once.
-    channels: BTreeMap<ChannelId, Vec<(attention_inputs::Conversation, AttentionSummary)>>,
 }
 impl PartialEq for AttentionProjection {
     fn eq(&self, other: &Self) -> bool {
@@ -4333,9 +4356,6 @@ impl PartialEq for AttentionProjection {
             && self.card_rows == other.card_rows
             && self.inventory == other.inventory
             && self.folders == other.folders
-            && self.projects == other.projects
-            && self.worktrees == other.worktrees
-            && self.channels == other.channels
     }
 }
 impl Eq for AttentionProjection {}
@@ -4371,8 +4391,13 @@ impl AttentionProjection {
     }
 }
 
+/// Display-only state read by the retained project navigation list.
+///
+/// Stored inside [`SidebarState::nav`] behind [`SharedRevisioned`] so the
+/// retained navigation subtree snapshots it in O(1) without touching
+/// source-control panel state or incremental projection bookkeeping.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct SidebarState {
+struct NavigationListState {
     rows: selection::Selection,
     query: String,
     filter: SidebarFilter,
@@ -4385,70 +4410,25 @@ pub struct SidebarState {
     /// settings hold, and nothing offers to show checkouts.
     checkouts_withheld: bool,
     expanded_worktree_groups: BTreeSet<ProjectId>,
-    /// How many automations the system paused until the user acts on them,
-    /// such as when their project closed or a precheck stopped them.
-    /// Automations counts them, since no channel row can, and its list says
-    /// which: each reads Paused.
-    automation_attention: usize,
     /// Whether the Attention list's "In progress" section is folded. It
     /// starts open.
     in_progress_collapsed: bool,
-    /// A press asked to fold In progress, and the fold waits on a probe of
-    /// where keyboard focus is; see [`Self::toggle_in_progress`].
-    in_progress_fold_pending: bool,
-    /// The pane workspace focus names, as the application last reported it.
-    focused_card: Option<CardId>,
     /// Whether the window shows its workspace of slots, so a row can be
     /// opened in a new one.
     workspace_slots: bool,
-    /// The pane row the Attention list draws as current: the row of the
-    /// focused pane's conversation, when the last projection gave it one.
-    followed_card: Option<CardId>,
     selection: Option<SidebarSelection>,
-    active_worktree: Option<ActiveWorktreeKey>,
     /// The worktree focus names, which the list draws as current. It is the
-    /// panel's worktree unless [`Self::pin_panel_worktree`] binds the panel
-    /// to another one.
+    /// panel's worktree unless [`SidebarState::pin_panel_worktree`] binds the
+    /// panel to another one.
     followed_worktree: Option<ActiveWorktreeKey>,
-    /// A worktree the panel shows in place of the one focus names, such as
-    /// the one chosen in the context inspector.
-    panel_pin: Option<PathBuf>,
     channel_selected: bool,
-    /// Sections toggled away from their default. Storing the toggles rather
-    /// than the open set keeps `default()` meaningful: `Changes` starts open
-    /// and the rest start closed.
-    toggled_sections: BTreeSet<PanelSection>,
-    /// Compact mode only: whether the source-control popover is showing.
-    panel_open: bool,
-    files_query: String,
-    files_filter_open: bool,
-    /// The tree/flat arrangement the user chose for changed files; read
-    /// through [`Self::change_list_mode`], which is flat until they choose.
-    change_list_mode: FileListMode,
-    change_list_mode_chosen: bool,
-    /// Which view of the Git panel is showing. Local to the surface, like
-    /// every other draft here, so a worktree switch resets it.
-    changes_tab: ChangesTab,
-    /// Whether `changes_tab` is settled for the bound worktree: chosen by
-    /// the user, or picked once from its first read. Until then the first
-    /// read picks it; see [`Self::settle_changes_tab`].
-    changes_tab_settled: bool,
-    /// Whether the user chose `changes_tab`, which is the only pick a saved
-    /// view keeps.
-    changes_tab_chosen: bool,
     worktree_sort: crate::settings::WorktreeSort,
     hide_worktree_changes_icons: bool,
-    agent_updates: BTreeMap<CardId, Option<(ProjectId, WorktreeId)>>,
-    /// What each card's unread updates say about how its runs ended, where
-    /// they say more than that there is news.
-    update_concerns: BTreeMap<CardId, UpdateConcern>,
-    /// Cards whose agent asked for scheduled work the user has not decided.
-    approval_requests: BTreeSet<CardId>,
     worktree_attention: BTreeMap<(ProjectId, WorktreeId), AttentionSummary>,
     raw_project_attention: BTreeMap<ProjectId, AttentionSummary>,
-    attention_projection: Option<AttentionProjection>,
-    #[cfg(any(test, feature = "test-support"))]
-    attention_projection_rebuilds: usize,
+    /// Clean display maps from the latest [`AttentionProjection`]; `None`
+    /// while no clean projection is available.
+    projected_attention: Option<ProjectedAttention>,
     /// Rows read, or whose waiting agent carried on, while the Attention
     /// filter listed them, with how each was dealt with. They stay listed,
     /// dimmed, until the user hides them or changes the filter, so dealing
@@ -4458,101 +4438,17 @@ pub struct SidebarState {
     /// What the list showed when the pointer came over it, kept while the
     /// pointer stays; see [`ListHold`].
     list_hold: crate::interaction::hover_hold::Hold<ListHold>,
-    agent_activity: BTreeMap<CardId, PaneActivity>,
-    /// What each pane's provider will run by itself, as its outline; see
-    /// [`Self::set_card_schedule`]. Never holds an empty schedule.
-    card_schedules: BTreeMap<CardId, crate::chat::Schedule>,
-    /// Counts changes to [`Self::card_schedules`], so a caller can tell
-    /// whether any changed without comparing them.
-    schedules_revision: u64,
     /// What each row outside the channels says its idle chats will run by
     /// themselves, as the application words it from
-    /// [`Self::scheduled_rows`]. A row reads it with one lookup.
+    /// [`SidebarState::scheduled_rows`]. A row reads it with one lookup.
     row_schedules: BTreeMap<ScheduledRow, Arc<str>>,
-    /// Counts changes to [`Self::row_schedules`], which the navigation list
-    /// compares instead of the map.
-    row_schedules_revision: u64,
     /// Worktrees holding at least one open pane. Derived by the application
     /// after its updates, never while drawing, so each row's read is one
     /// lookup however many cards are open.
     worktrees_with_panes: BTreeSet<(ProjectId, WorktreeId)>,
-    /// The checkout row the workspace files each open pane outside every
-    /// channel under: its recorded scope, or else the checkout holding its
-    /// launch directory. Derived by the application after its updates, it
-    /// places a pane with nothing to show and no recorded scope, such as a
-    /// plain terminal, while checkouts are hidden.
-    pane_checkouts: BTreeMap<CardId, (ProjectId, WorktreeId)>,
-    commit_draft: CommitDraft,
-    /// Immutable empty draft returned for secondary worktrees without a parked draft.
-    empty_commit_draft: CommitDraft,
-    parked_commit_drafts: BTreeMap<PathBuf, CommitDraft>,
-    commit_generation: u64,
-    /// Worktrees currently displayed in secondary open inspectors so git
-    /// confirmations (conflict markers, abort) are accepted for them too.
-    secondary_worktrees: HashSet<ActiveWorktreeKey>,
-    /// File-tree folders the user opened. Everything else renders collapsed,
-    /// so a fresh worktree shows its top level and loading a whole project
-    /// tree stays cheap.
-    expanded_directories: BTreeSet<RepoPath>,
-    /// Change review starts open; only folders the user folded are stored.
-    collapsed_change_directories: BTreeMap<ChangeTreeScope, BTreeSet<RepoPath>>,
-    change_pages: BTreeMap<ChangeTreeScope, usize>,
-    files_page: usize,
-    publish: Option<PublishDraft>,
-    discard: Option<DiscardConfirmation>,
-    git_confirmation: Option<GitConfirmation>,
-    panel_selection: Option<PanelSelection>,
 }
 
-impl SidebarState {
-    /// Clears the count of attention rebuilds, so two states compare by
-    /// what they hold rather than by how often they were rebuilt.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn forget_attention_rebuilds(&mut self) {
-        self.attention_projection_rebuilds = 0;
-    }
-
-    /// The pane the Attention list draws as current.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn focused_card(&self) -> Option<CardId> {
-        self.focused_card
-    }
-
-    pub fn reveal_worktree(
-        &mut self,
-        project: &SidebarProject,
-        worktree: WorktreeId,
-        navigation: bool,
-    ) {
-        let selection = Some(SidebarSelection::Worktree {
-            project_id: project.id,
-            worktree_id: worktree,
-        });
-        if navigation || self.channel_selected || self.selection != selection {
-            self.collapsed_projects.remove(&project.id);
-            if project
-                .worktrees
-                .iter()
-                .any(|row| row.id == worktree && !project.is_primary_worktree(&row.path))
-            {
-                self.expanded_worktree_groups.insert(project.id);
-            }
-        }
-    }
-
-    pub fn set_channel_selected(&mut self, selected: bool) {
-        self.channel_selected = selected;
-    }
-    pub fn set_sidebar_worktrees(&mut self, mode: crate::settings::SidebarWorktrees) {
-        self.sidebar_worktrees = mode;
-    }
-
-    /// Withholds the sidebar's checkouts, or offers them again. The modes
-    /// the settings hold are kept, and apply again once they are offered.
-    pub fn withhold_checkouts(&mut self, withheld: bool) {
-        self.checkouts_withheld = withheld;
-    }
-
+impl NavigationListState {
     /// How checkouts show by default: Hidden while they are withheld.
     fn default_worktree_display(&self) -> crate::settings::SidebarWorktrees {
         if self.checkouts_withheld {
@@ -4580,17 +4476,10 @@ impl SidebarState {
         })
     }
 
-    pub fn set_worktree_overrides(
-        &mut self,
-        overrides: BTreeMap<ProjectId, crate::settings::SidebarWorktrees>,
-    ) {
-        self.worktree_display_overrides = overrides;
-    }
-
     /// How `project` shows its checkouts. Hiding them by default hides them
     /// in every project: the default is what the header's checkouts toggle
     /// flips, and a project's own mode applies again once they show.
-    pub fn worktree_display(&self, project: ProjectId) -> crate::settings::SidebarWorktrees {
+    fn worktree_display(&self, project: ProjectId) -> crate::settings::SidebarWorktrees {
         let default = self.default_worktree_display();
         if !default.shows_checkouts() {
             return default;
@@ -4616,7 +4505,7 @@ impl SidebarState {
     /// place of its checkouts: the unfiltered list, with its checkouts hidden.
     /// The Attention list names its panes in any case. A folder has no
     /// checkouts to hide: its header is its root.
-    pub fn lists_panes(&self, project: &SidebarProject) -> bool {
+    fn lists_panes(&self, project: &SidebarProject) -> bool {
         self.filter == SidebarFilter::All
             && project.kind == ProjectKind::Git
             && !self.worktree_display(project.id).shows_checkouts()
@@ -4676,12 +4565,12 @@ impl SidebarState {
 
     /// Whether the list draws `worktree`'s row, scrolled into view or not:
     /// its project is expanded and the project's checkout display shows it.
-    pub fn draws_worktree_row(&self, project: &SidebarProject, worktree: &SidebarWorktree) -> bool {
+    fn draws_worktree_row(&self, project: &SidebarProject, worktree: &SidebarWorktree) -> bool {
         self.project_expanded(project.id) && self.shows_worktree(project, worktree)
     }
 
     /// The checkout row marked as the one in use, if any.
-    pub fn selected_checkout(&self) -> Option<(ProjectId, WorktreeId)> {
+    fn selected_checkout(&self) -> Option<(ProjectId, WorktreeId)> {
         match self.drawn_selection() {
             Some(SidebarSelection::Worktree {
                 project_id,
@@ -4701,94 +4590,15 @@ impl SidebarState {
         summary
     }
 
-    pub fn set_show_worktree_changes_icons(&mut self, show: bool) {
-        self.hide_worktree_changes_icons = !show;
-    }
-
-    pub fn select_rows(
-        &mut self,
-        row: SelectionRow,
-        intent: SelectionIntent,
-        visible: &[SelectionRow],
-    ) {
-        self.rows.select(row, intent, visible);
-    }
-
-    pub fn selected_rows(&self, visible: &[SelectionRow]) -> Vec<SelectionRow> {
-        self.rows.ordered(visible)
-    }
-
-    pub fn prune_row_selection(&mut self, visible: &[SelectionRow]) {
-        self.rows.retain_visible(visible);
-    }
-
-    pub fn clear_row_selection(&mut self) {
-        self.rows.clear();
-    }
-    pub fn has_row_selection(&self) -> bool {
-        !self.rows.is_empty()
-    }
     /// Whether a search query narrows the list. Attention is not counted;
     /// its toggle stays in the header whether or not the search shows.
-    pub fn has_search_query(&self) -> bool {
+    fn has_search_query(&self) -> bool {
         !self.query.trim().is_empty()
     }
 
-    /// Choosing a filter starts a fresh list, so rows kept only because they
-    /// were dealt with under Attention go.
-    fn set_filter(&mut self, filter: SidebarFilter) {
-        self.retained_attention.clear();
-        self.list_hold.release();
-        self.filter = filter;
-    }
-
-    /// Answers the list's [`crate::interaction::hover_region`]: the pointer
-    /// coming over the list holds which rows it shows, and where, and its
-    /// leaving lets the list settle.
-    pub fn hover_list(&mut self, model: &SidebarModel, compact: bool, over: bool) {
-        if !over {
-            self.list_hold.release();
-        } else if !self.list_hold.is_held() && !model.projects.is_empty() {
-            // A list still loading holds nothing worth keeping; the pointer's
-            // next move over the loaded list takes the hold.
-            let hold = ListHold::capture(model, self, compact);
-            self.list_hold.take(hold);
-        }
-    }
-
-    /// Grows the hold with the In progress rows that arrived since it was
-    /// taken, in the order they arrived, so each keeps its slot as later
-    /// ones come and go. The application runs this at the tail of every
-    /// update.
-    pub fn follow_list(&mut self, model: &SidebarModel, compact: bool) {
-        if !self.list_hold.is_held() {
-            return;
-        }
-        let rows: Vec<_> = self
-            .held_progress_rows(model, compact)
-            .map(InProgressRow::row)
-            .collect();
-        // What the rail drew since stays drawn as well.
-        let rail: Vec<_> = if compact {
-            ListHold::rail_rows(model, self).collect()
-        } else {
-            Vec::new()
-        };
-        if let Some(hold) = self.list_hold.get_mut() {
-            hold.in_progress.extend(rows);
-            hold.rail.extend(rail);
-        }
-    }
-
     /// Whether the pointer holds the list still.
-    pub fn list_held(&self) -> bool {
+    fn list_held(&self) -> bool {
         self.list_hold.is_held()
-    }
-
-    /// Lets the list settle without the pointer leaving it, as when it is
-    /// hidden or replaced: a list no longer drawn hears no pointer leave.
-    pub fn release_list_hold(&mut self) {
-        self.list_hold.release();
     }
 
     /// Whether the held list kept `row` in its In progress section.
@@ -4796,241 +4606,6 @@ impl SidebarState {
         self.list_hold
             .get()
             .is_some_and(|hold| hold.in_progress.contains(&row))
-    }
-
-    /// Only the expanded section has visible child positions to hold.
-    fn held_progress_rows<'a>(
-        &self,
-        model: &'a SidebarModel,
-        compact: bool,
-    ) -> impl Iterator<Item = InProgressRow<'a>> {
-        (!self.in_progress_collapsed)
-            .then(|| in_progress_rows(model, self, compact))
-            .into_iter()
-            .flatten()
-    }
-
-    pub fn saved_view(&self) -> SidebarView {
-        SidebarView {
-            // A hidden query is not applied, so there is nothing to restore.
-            query: if self.controls_expanded {
-                self.query.clone()
-            } else {
-                String::new()
-            },
-            controls_expanded: self.controls_expanded,
-            collapsed_projects: self.collapsed_projects.clone(),
-            expanded_worktree_groups: self.expanded_worktree_groups.clone(),
-            selection: self.selection,
-            expanded_directories: self.expanded_directories.clone(),
-            collapsed_change_directories: self
-                .collapsed_change_directories
-                .iter()
-                .map(|(scope, paths)| (*scope, paths.iter().cloned().collect()))
-                .collect(),
-            in_progress_collapsed: self.in_progress_collapsed,
-            filter: self.filter,
-            toggled_sections: self.toggled_sections.clone(),
-            panel_open: self.panel_open,
-            files_query: self.files_query.clone(),
-            files_filter_open: self.files_filter_open,
-            change_list_mode: self.change_list_mode,
-            change_list_mode_chosen: Some(self.change_list_mode_chosen),
-            changes_tab: if self.changes_tab_chosen {
-                self.changes_tab
-            } else {
-                ChangesTab::default()
-            },
-            changes_tab_chosen: self.changes_tab_chosen,
-        }
-    }
-
-    /// How changed files are arranged: the user's choice, or flat until they
-    /// make one. A flat list reads each file as its name with its folder
-    /// beside it, which a short list of changes needs more than a tree.
-    pub fn change_list_mode(&self) -> FileListMode {
-        if self.change_list_mode_chosen {
-            self.change_list_mode
-        } else {
-            FileListMode::Flat
-        }
-    }
-
-    pub fn restore_view(&mut self, view: SidebarView) {
-        // Views saved before hidden queries were dropped may still hold one.
-        self.query = if view.controls_expanded {
-            view.query
-        } else {
-            String::new()
-        };
-        self.controls_expanded = view.controls_expanded;
-        self.filter = view.filter;
-        self.toggled_sections = view.toggled_sections;
-        self.panel_open = view.panel_open;
-        self.files_query = view.files_query;
-        self.files_filter_open = view.files_filter_open;
-        self.change_list_mode = view.change_list_mode;
-        // A view saved before the choice was recorded wrote tree, the old
-        // default, whether or not anyone chose it; flat was always chosen.
-        self.change_list_mode_chosen = view
-            .change_list_mode_chosen
-            .unwrap_or(view.change_list_mode == FileListMode::Flat);
-        self.changes_tab = view.changes_tab;
-        // A view saved before this was recorded kept any tab but Changes
-        // only because someone chose it.
-        self.changes_tab_chosen =
-            view.changes_tab_chosen || view.changes_tab != ChangesTab::default();
-        self.changes_tab_settled = self.changes_tab_chosen;
-        self.collapsed_projects = view.collapsed_projects;
-        self.expanded_worktree_groups = view.expanded_worktree_groups;
-        self.selection = view.selection;
-        self.expanded_directories = view.expanded_directories;
-        self.collapsed_change_directories = view
-            .collapsed_change_directories
-            .into_iter()
-            .map(|(scope, paths)| (scope, paths.into_iter().collect()))
-            .collect();
-        self.in_progress_collapsed = view.in_progress_collapsed;
-        self.in_progress_fold_pending = false;
-    }
-
-    /// Folders the user opened, as display paths, for session persistence.
-    pub fn expanded_display_paths(&self) -> Vec<String> {
-        self.expanded_directories
-            .iter()
-            .map(|path| path.display().into_owned())
-            .collect()
-    }
-
-    /// Restores folders opened in a previous session. Unknown or invalid
-    /// paths are skipped: the tree still renders, just collapsed.
-    pub fn restore_expanded_display_paths(&mut self, paths: &[String]) {
-        use std::ffi::OsStr;
-        self.expanded_directories = paths
-            .iter()
-            .filter_map(|path| crate::repository::RepoPath::parse(OsStr::new(path)).ok())
-            .collect();
-    }
-    pub fn set_worktree_sort(&mut self, order: crate::settings::WorktreeSort) {
-        self.worktree_sort = order;
-    }
-
-    pub fn files_filter_open(&self) -> bool {
-        self.files_filter_open
-    }
-
-    /// Unfolds `project`, leaving the search and filter as they are.
-    pub fn expand_project(&mut self, project: ProjectId) {
-        self.collapsed_projects.remove(&project);
-    }
-
-    pub fn reveal_project(&mut self, project: ProjectId) {
-        self.collapsed_projects.remove(&project);
-        self.query.clear();
-        self.set_filter(SidebarFilter::All);
-    }
-
-    /// Records unread attention without requiring a repository-owned pane.
-    /// Ordinary terminal output and activity alone never call this.
-    pub fn observe_card_update(&mut self, card: CardId) {
-        self.change_attention(card, |state| {
-            state.agent_updates.entry(card).or_insert(None);
-        });
-    }
-
-    pub fn observe_agent_update(&mut self, card: CardId, project: ProjectId, worktree: WorktreeId) {
-        self.change_attention(card, |state| {
-            state.agent_updates.insert(card, Some((project, worktree)));
-        });
-    }
-
-    /// The user has read `card`'s update. While the Attention filter is
-    /// showing, the rows that update kept listed stay listed, dimmed, until
-    /// the user hides read rows or changes the filter. Closing or removing a
-    /// surface is not reading it; use [`Self::forget_card_attention`].
-    pub fn acknowledge_agent_update(&mut self, card: CardId, placement: &AttentionPlacement<'_>) {
-        let row = self.listed_attention_card(card);
-        self.change_attention(card, |state| {
-            if state.agent_updates.remove(&card).is_some() {
-                state.retain_attention_rows(row, placement, Listing::Read);
-            }
-            state.update_concerns.remove(&card);
-        });
-    }
-
-    /// Call before recording that `card`'s agent, waiting for input, carries
-    /// on. Its rows were listed for that wait, so, as with a read, the
-    /// Attention filter keeps them listed, dimmed. The wait may have been
-    /// answered here, elsewhere, or by a policy, so they are kept as handled
-    /// rather than read. An agent that stops, disconnects or closes while
-    /// waiting did not carry on and must not be settled.
-    pub fn settle_waiting_agent(&mut self, card: CardId, placement: &AttentionPlacement<'_>) {
-        if self
-            .agent_activity
-            .get(&card)
-            .is_some_and(|entry| entry.activity.state.waits_on_user())
-        {
-            let row = self.listed_attention_card(card);
-            self.retain_attention_rows(row, placement, Listing::Handled);
-        }
-    }
-
-    /// Keeps the rows a card's attention showed in: its own pane row and the
-    /// channels holding it, of those the list draws now. A read outranks a
-    /// handled wait: the user has seen the row.
-    fn retain_attention_rows(
-        &mut self,
-        card_row: Option<CardId>,
-        placement: &AttentionPlacement<'_>,
-        listing: Listing,
-    ) {
-        if self.filter != SidebarFilter::Attention {
-            return;
-        }
-        let rows = card_row
-            .map(SelectionRow::Card)
-            .into_iter()
-            .chain(
-                placement
-                    .channels
-                    .iter()
-                    .copied()
-                    .map(SelectionRow::Channel),
-            )
-            .filter(|row| placement.listed.contains(row));
-        for row in rows {
-            self.retained_attention
-                .entry(row)
-                .and_modify(|kept| {
-                    if listing == Listing::Read {
-                        *kept = listing;
-                    }
-                })
-                .or_insert(listing);
-        }
-    }
-
-    /// Drops kept rows whose channel or pane no longer has one. A pane that
-    /// closed, or joined a channel, is not listed again as though it had
-    /// been read.
-    pub fn prune_retained_attention(&mut self, model: &SidebarModel) {
-        if self.retained_attention.is_empty() {
-            return;
-        }
-        // Projection can run on every terminal wake. Index live identities
-        // once, rather than searching the entire model for every kept row.
-        let live: HashSet<SelectionRow> = model
-            .projects
-            .iter()
-            .flat_map(|project| {
-                project
-                    .channels
-                    .iter()
-                    .map(|channel| SelectionRow::Channel(channel.id))
-                    .chain(project.panes.iter().map(|card| SelectionRow::Card(card.id)))
-            })
-            .collect();
-        self.retained_attention.retain(|row, _| live.contains(row));
     }
 
     /// How the Attention filter keeps `row` listed because it was dealt with
@@ -5142,6 +4717,706 @@ impl SidebarState {
         }
     }
 
+    fn has_agent_update(&self, project: ProjectId, worktree: WorktreeId) -> bool {
+        self.worktree_attention(project, worktree).unread != 0
+    }
+
+    fn worktree_has_panes(&self, project: ProjectId, worktree: WorktreeId) -> bool {
+        self.worktrees_with_panes.contains(&(project, worktree))
+    }
+
+    fn agent_activity(
+        &self,
+        project: ProjectId,
+        worktree: WorktreeId,
+    ) -> Option<crate::agent::ActivityState> {
+        self.worktree_attention(project, worktree).activity()
+    }
+
+    fn row_schedule(&self, row: ScheduledRow) -> Option<&str> {
+        self.row_schedules.get(&row).map(AsRef::as_ref)
+    }
+
+    /// Whether `row` can be opened in a new slot now: a channel or pane,
+    /// each of which names the pane the slot would show, while the
+    /// workspace shows.
+    fn opens_in_new_slot(&self, row: SelectionRow) -> bool {
+        self.workspace_slots && matches!(row, SelectionRow::Channel(_) | SelectionRow::Card(_))
+    }
+
+    fn worktree_attention_map(&self) -> &BTreeMap<(ProjectId, WorktreeId), AttentionSummary> {
+        self.projected_attention
+            .as_ref()
+            .map(|projection| &projection.worktrees)
+            .unwrap_or(&self.worktree_attention)
+    }
+
+    fn worktree_attention(&self, project: ProjectId, worktree: WorktreeId) -> AttentionSummary {
+        self.worktree_attention_map()
+            .get(&(project, worktree))
+            .copied()
+            .unwrap_or_default()
+    }
+
+    fn project_attention_map(&self) -> &BTreeMap<ProjectId, AttentionSummary> {
+        self.projected_attention
+            .as_ref()
+            .map(|projection| &projection.projects)
+            .unwrap_or(&self.raw_project_attention)
+    }
+
+    fn project_attention(&self, project: ProjectId) -> AttentionSummary {
+        self.project_attention_map()
+            .get(&project)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    /// How much of their project's attention the rows of `channels` speak
+    /// for: what [`Self::project_attention`] counts of the conversations in
+    /// them, each once however many of them show it. Before attention has
+    /// been folded, all of the channels' own.
+    fn channels_share_of_project<'a>(
+        &self,
+        channels: impl Iterator<Item = &'a SidebarChannel>,
+    ) -> AttentionSummary {
+        let mut share = AttentionSummary::default();
+        match self.projected_attention.as_ref() {
+            Some(projection) => {
+                let mut counted = BTreeSet::new();
+                for (conversation, summary) in channels
+                    .filter_map(|channel| projection.channels.get(&channel.id))
+                    .flatten()
+                {
+                    if counted.insert(*conversation) {
+                        share.add(*summary);
+                    }
+                }
+            }
+            None => channels.for_each(|channel| share.add(channel.attention)),
+        }
+        share
+    }
+
+    /// The row the list draws as current: the worktree focus names,
+    /// otherwise the user's selection.
+    fn drawn_selection(&self) -> Option<SidebarSelection> {
+        self.followed_worktree
+            .as_ref()
+            .map(|key| SidebarSelection::Worktree {
+                project_id: key.project_id,
+                worktree_id: key.worktree_id,
+            })
+            .or(self.selection)
+    }
+
+    fn project_expanded(&self, project: ProjectId) -> bool {
+        !self.collapsed_projects.contains(&project)
+    }
+
+    /// Keeps the rows a card's attention showed in: its own pane row and the
+    /// channels holding it, of those the list draws now. A read outranks a
+    /// handled wait: the user has seen the row.
+    fn retain_attention_rows(
+        &mut self,
+        card_row: Option<CardId>,
+        placement: &AttentionPlacement<'_>,
+        listing: Listing,
+    ) {
+        if self.filter != SidebarFilter::Attention {
+            return;
+        }
+        let rows = card_row
+            .map(SelectionRow::Card)
+            .into_iter()
+            .chain(
+                placement
+                    .channels
+                    .iter()
+                    .copied()
+                    .map(SelectionRow::Channel),
+            )
+            .filter(|row| placement.listed.contains(row));
+        for row in rows {
+            self.retained_attention
+                .entry(row)
+                .and_modify(|kept| {
+                    if listing == Listing::Read {
+                        *kept = listing;
+                    }
+                })
+                .or_insert(listing);
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SidebarState {
+    nav: SharedRevisioned<NavigationListState>,
+    /// Card-level attention inputs folded into `nav.worktree_attention`,
+    /// `nav.raw_project_attention`, and `nav.projected_attention`. Kept outside
+    /// `nav` because [`build_project_list`] never reads them directly, so
+    /// no-op or unprojected card updates avoid copy-on-write clones of `nav`.
+    agent_updates: BTreeMap<CardId, Option<(ProjectId, WorktreeId)>>,
+    /// What each card's unread updates say about how its runs ended, where
+    /// they say more than that there is news.
+    update_concerns: BTreeMap<CardId, UpdateConcern>,
+    /// Cards whose agent asked for scheduled work the user has not decided.
+    approval_requests: BTreeSet<CardId>,
+    agent_activity: BTreeMap<CardId, PaneActivity>,
+    /// How many automations the system paused until the user acts on them,
+    /// such as when their project closed or a precheck stopped them.
+    /// Automations counts them, since no channel row can, and its list says
+    /// which: each reads Paused.
+    automation_attention: usize,
+    /// A press asked to fold In progress, and the fold waits on a probe of
+    /// where keyboard focus is; see [`Self::toggle_in_progress`].
+    in_progress_fold_pending: bool,
+    /// The pane workspace focus names, as the application last reported it.
+    focused_card: Option<CardId>,
+    /// The pane row the Attention list draws as current: the row of the
+    /// focused pane's conversation, when the last projection gave it one.
+    followed_card: Option<CardId>,
+    active_worktree: Option<ActiveWorktreeKey>,
+    /// A worktree the panel shows in place of the one focus names, such as
+    /// the one chosen in the context inspector.
+    panel_pin: Option<PathBuf>,
+    /// Sections toggled away from their default. Storing the toggles rather
+    /// than the open set keeps `default()` meaningful: `Changes` starts open
+    /// and the rest start closed.
+    toggled_sections: BTreeSet<PanelSection>,
+    /// Compact mode only: whether the source-control popover is showing.
+    panel_open: bool,
+    files_query: String,
+    files_filter_open: bool,
+    /// The tree/flat arrangement the user chose for changed files; read
+    /// through [`Self::change_list_mode`], which is flat until they choose.
+    change_list_mode: FileListMode,
+    change_list_mode_chosen: bool,
+    /// Which view of the Git panel is showing. Local to the surface, like
+    /// every other draft here, so a worktree switch resets it.
+    changes_tab: ChangesTab,
+    /// Whether `changes_tab` is settled for the bound worktree: chosen by
+    /// the user, or picked once from its first read. Until then the first
+    /// read picks it; see [`Self::settle_changes_tab`].
+    changes_tab_settled: bool,
+    /// Whether the user chose `changes_tab`, which is the only pick a saved
+    /// view keeps.
+    changes_tab_chosen: bool,
+    attention_projection: Option<AttentionProjection>,
+    #[cfg(any(test, feature = "test-support"))]
+    attention_projection_rebuilds: usize,
+    /// What each pane's provider will run by itself, as its outline; see
+    /// [`Self::set_card_schedule`]. Never holds an empty schedule.
+    card_schedules: BTreeMap<CardId, crate::chat::Schedule>,
+    /// Counts changes to [`Self::card_schedules`], so a caller can tell
+    /// whether any changed without comparing them.
+    schedules_revision: u64,
+    /// The checkout row the workspace files each open pane outside every
+    /// channel under: its recorded scope, or else the checkout holding its
+    /// launch directory. Derived by the application after its updates, it
+    /// places a pane with nothing to show and no recorded scope, such as a
+    /// plain terminal, while checkouts are hidden.
+    pane_checkouts: BTreeMap<CardId, (ProjectId, WorktreeId)>,
+    commit_draft: CommitDraft,
+    /// Immutable empty draft returned for secondary worktrees without a parked draft.
+    empty_commit_draft: CommitDraft,
+    parked_commit_drafts: BTreeMap<PathBuf, CommitDraft>,
+    commit_generation: u64,
+    /// Worktrees currently displayed in secondary open inspectors so git
+    /// confirmations (conflict markers, abort) are accepted for them too.
+    secondary_worktrees: HashSet<ActiveWorktreeKey>,
+    /// File-tree folders the user opened. Everything else renders collapsed,
+    /// so a fresh worktree shows its top level and loading a whole project
+    /// tree stays cheap.
+    expanded_directories: BTreeSet<RepoPath>,
+    /// Change review starts open; only folders the user folded are stored.
+    collapsed_change_directories: BTreeMap<ChangeTreeScope, BTreeSet<RepoPath>>,
+    change_pages: BTreeMap<ChangeTreeScope, usize>,
+    files_page: usize,
+    publish: Option<PublishDraft>,
+    discard: Option<DiscardConfirmation>,
+    git_confirmation: Option<GitConfirmation>,
+    panel_selection: Option<PanelSelection>,
+}
+
+impl SidebarState {
+    /// Clears the count of attention rebuilds, so two states compare by
+    /// what they hold rather than by how often they were rebuilt.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn forget_attention_rebuilds(&mut self) {
+        self.attention_projection_rebuilds = 0;
+    }
+
+    /// The pane the Attention list draws as current.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn focused_card(&self) -> Option<CardId> {
+        self.focused_card
+    }
+
+    pub fn reveal_worktree(
+        &mut self,
+        project: &SidebarProject,
+        worktree: WorktreeId,
+        navigation: bool,
+    ) {
+        let selection = Some(SidebarSelection::Worktree {
+            project_id: project.id,
+            worktree_id: worktree,
+        });
+        if navigation || self.nav.channel_selected || self.nav.selection != selection {
+            let expand_group = project
+                .worktrees
+                .iter()
+                .any(|row| row.id == worktree && !project.is_primary_worktree(&row.path))
+                && !self.nav.expanded_worktree_groups.contains(&project.id);
+            let uncollapse = self.nav.collapsed_projects.contains(&project.id);
+            if uncollapse || expand_group {
+                let nav = &mut *self.nav;
+                if uncollapse {
+                    nav.collapsed_projects.remove(&project.id);
+                }
+                if expand_group {
+                    nav.expanded_worktree_groups.insert(project.id);
+                }
+            }
+        }
+    }
+
+    pub fn set_channel_selected(&mut self, selected: bool) {
+        if self.nav.channel_selected != selected {
+            self.nav.channel_selected = selected;
+        }
+    }
+    pub fn set_sidebar_worktrees(&mut self, mode: crate::settings::SidebarWorktrees) {
+        if self.nav.sidebar_worktrees != mode {
+            self.nav.sidebar_worktrees = mode;
+        }
+    }
+
+    /// Withholds the sidebar's checkouts, or offers them again. The modes
+    /// the settings hold are kept, and apply again once they are offered.
+    pub fn withhold_checkouts(&mut self, withheld: bool) {
+        if self.nav.checkouts_withheld != withheld {
+            self.nav.checkouts_withheld = withheld;
+        }
+    }
+
+    /// The default display and `project`'s own mode, for the project menu
+    /// to offer the checkout choices from; none while checkouts are
+    /// withheld.
+    #[cfg(test)]
+    fn checkout_choices(
+        &self,
+        project: ProjectId,
+    ) -> Option<(
+        crate::settings::SidebarWorktrees,
+        Option<crate::settings::SidebarWorktrees>,
+    )> {
+        self.nav.checkout_choices(project)
+    }
+
+    pub fn set_worktree_overrides(
+        &mut self,
+        overrides: BTreeMap<ProjectId, crate::settings::SidebarWorktrees>,
+    ) {
+        if self.nav.worktree_display_overrides != overrides {
+            self.nav.worktree_display_overrides = overrides;
+        }
+    }
+
+    /// How `project` shows its checkouts. Hiding them by default hides them
+    /// in every project: the default is what the header's checkouts toggle
+    /// flips, and a project's own mode applies again once they show.
+    pub fn worktree_display(&self, project: ProjectId) -> crate::settings::SidebarWorktrees {
+        self.nav.worktree_display(project)
+    }
+
+    /// Whether the list gives `project`'s open panes rows of their own in
+    /// place of its checkouts: the unfiltered list, with its checkouts hidden.
+    /// The Attention list names its panes in any case. A folder has no
+    /// checkouts to hide: its header is its root.
+    pub fn lists_panes(&self, project: &SidebarProject) -> bool {
+        self.nav.lists_panes(project)
+    }
+
+    /// Whether any project's pane rows may be drawn, and so which of them
+    /// is current matters to the list.
+    fn draws_pane_rows(&self) -> bool {
+        self.nav.draws_pane_rows()
+    }
+
+    /// Whether the list draws `worktree`'s row, scrolled into view or not:
+    /// its project is expanded and the project's checkout display shows it.
+    pub fn draws_worktree_row(&self, project: &SidebarProject, worktree: &SidebarWorktree) -> bool {
+        self.nav.draws_worktree_row(project, worktree)
+    }
+
+    /// The checkout row marked as the one in use, if any.
+    pub fn selected_checkout(&self) -> Option<(ProjectId, WorktreeId)> {
+        self.nav.selected_checkout()
+    }
+
+    pub fn set_show_worktree_changes_icons(&mut self, show: bool) {
+        if self.nav.hide_worktree_changes_icons != !show {
+            self.nav.hide_worktree_changes_icons = !show;
+        }
+    }
+
+    pub fn select_rows(
+        &mut self,
+        row: SelectionRow,
+        intent: SelectionIntent,
+        visible: &[SelectionRow],
+    ) {
+        self.nav.rows.select(row, intent, visible);
+    }
+
+    pub fn selected_rows(&self, visible: &[SelectionRow]) -> Vec<SelectionRow> {
+        self.nav.rows.ordered(visible)
+    }
+
+    pub fn prune_row_selection(&mut self, visible: &[SelectionRow]) {
+        if self.nav.rows.has_hidden(visible) {
+            self.nav.rows.retain_visible(visible);
+        }
+    }
+
+    pub fn clear_row_selection(&mut self) {
+        if self.nav.rows != selection::Selection::default() {
+            self.nav.rows.clear();
+        }
+    }
+    pub fn has_row_selection(&self) -> bool {
+        !self.nav.rows.is_empty()
+    }
+    /// Whether a search query narrows the list. Attention is not counted;
+    /// its toggle stays in the header whether or not the search shows.
+    pub fn has_search_query(&self) -> bool {
+        self.nav.has_search_query()
+    }
+
+    /// Choosing a filter starts a fresh list, so rows kept only because they
+    /// were dealt with under Attention go.
+    fn set_filter(&mut self, filter: SidebarFilter) {
+        if self.nav.filter == filter
+            && self.nav.retained_attention.is_empty()
+            && !self.nav.list_hold.is_held()
+        {
+            return;
+        }
+        let nav = &mut *self.nav;
+        nav.retained_attention.clear();
+        nav.list_hold.release();
+        nav.filter = filter;
+    }
+
+    /// Answers the list's [`crate::interaction::hover_region`]: the pointer
+    /// coming over the list holds which rows it shows, and where, and its
+    /// leaving lets the list settle.
+    pub fn hover_list(&mut self, model: &SidebarModel, compact: bool, over: bool) {
+        if !over {
+            if self.nav.list_hold.is_held() {
+                self.nav.list_hold.release();
+            }
+        } else if !self.nav.list_hold.is_held() && !model.projects.is_empty() {
+            // A list still loading holds nothing worth keeping; the pointer's
+            // next move over the loaded list takes the hold.
+            let hold = ListHold::capture(model, self, compact);
+            self.nav.list_hold.take(hold);
+        }
+    }
+
+    /// Grows the hold with the In progress rows that arrived since it was
+    /// taken, in the order they arrived, so each keeps its slot as later
+    /// ones come and go. The application runs this at the tail of every
+    /// update.
+    pub fn follow_list(&mut self, model: &SidebarModel, compact: bool) {
+        if !self.nav.list_hold.is_held() {
+            return;
+        }
+        let rows: Vec<_> = self
+            .held_progress_rows(model, compact)
+            .map(InProgressRow::row)
+            .collect();
+        // What the rail drew since stays drawn as well.
+        let rail: Vec<_> = if compact {
+            ListHold::rail_rows(&model.projects, &self.nav).collect()
+        } else {
+            Vec::new()
+        };
+        if let Some(hold) = self.nav.list_hold.get()
+            && rows.iter().all(|row| hold.in_progress.contains(row))
+            && rail.iter().all(|row| hold.rail.contains(row))
+        {
+            return;
+        }
+        if let Some(hold) = self.nav.list_hold.get_mut() {
+            hold.in_progress.extend(rows);
+            hold.rail.extend(rail);
+        }
+    }
+
+    /// Whether the pointer holds the list still.
+    pub fn list_held(&self) -> bool {
+        self.nav.list_held()
+    }
+
+    /// Lets the list settle without the pointer leaving it, as when it is
+    /// hidden or replaced: a list no longer drawn hears no pointer leave.
+    pub fn release_list_hold(&mut self) {
+        if self.nav.list_hold.is_held() {
+            self.nav.list_hold.release();
+        }
+    }
+
+    /// Only the expanded section has visible child positions to hold.
+    fn held_progress_rows<'a>(
+        &self,
+        model: &'a SidebarModel,
+        compact: bool,
+    ) -> impl Iterator<Item = InProgressRow<'a>> {
+        (!self.nav.in_progress_collapsed)
+            .then(|| in_progress_rows(&model.projects, &self.nav, compact))
+            .into_iter()
+            .flatten()
+    }
+
+    pub fn saved_view(&self) -> SidebarView {
+        SidebarView {
+            // A hidden query is not applied, so there is nothing to restore.
+            query: if self.nav.controls_expanded {
+                self.nav.query.clone()
+            } else {
+                String::new()
+            },
+            controls_expanded: self.nav.controls_expanded,
+            collapsed_projects: self.nav.collapsed_projects.clone(),
+            expanded_worktree_groups: self.nav.expanded_worktree_groups.clone(),
+            selection: self.nav.selection,
+            expanded_directories: self.expanded_directories.clone(),
+            collapsed_change_directories: self
+                .collapsed_change_directories
+                .iter()
+                .map(|(scope, paths)| (*scope, paths.iter().cloned().collect()))
+                .collect(),
+            in_progress_collapsed: self.nav.in_progress_collapsed,
+            filter: self.nav.filter,
+            toggled_sections: self.toggled_sections.clone(),
+            panel_open: self.panel_open,
+            files_query: self.files_query.clone(),
+            files_filter_open: self.files_filter_open,
+            change_list_mode: self.change_list_mode,
+            change_list_mode_chosen: Some(self.change_list_mode_chosen),
+            changes_tab: if self.changes_tab_chosen {
+                self.changes_tab
+            } else {
+                ChangesTab::default()
+            },
+            changes_tab_chosen: self.changes_tab_chosen,
+        }
+    }
+
+    /// How changed files are arranged: the user's choice, or flat until they
+    /// make one. A flat list reads each file as its name with its folder
+    /// beside it, which a short list of changes needs more than a tree.
+    pub fn change_list_mode(&self) -> FileListMode {
+        if self.change_list_mode_chosen {
+            self.change_list_mode
+        } else {
+            FileListMode::Flat
+        }
+    }
+
+    pub fn restore_view(&mut self, view: SidebarView) {
+        {
+            let nav = &mut *self.nav;
+            // Views saved before hidden queries were dropped may still hold one.
+            nav.query = if view.controls_expanded {
+                view.query
+            } else {
+                String::new()
+            };
+            nav.controls_expanded = view.controls_expanded;
+            nav.filter = view.filter;
+            nav.collapsed_projects = view.collapsed_projects;
+            nav.expanded_worktree_groups = view.expanded_worktree_groups;
+            nav.selection = view.selection;
+            nav.in_progress_collapsed = view.in_progress_collapsed;
+        }
+        self.toggled_sections = view.toggled_sections;
+        self.panel_open = view.panel_open;
+        self.files_query = view.files_query;
+        self.files_filter_open = view.files_filter_open;
+        self.change_list_mode = view.change_list_mode;
+        // A view saved before the choice was recorded wrote tree, the old
+        // default, whether or not anyone chose it; flat was always chosen.
+        self.change_list_mode_chosen = view
+            .change_list_mode_chosen
+            .unwrap_or(view.change_list_mode == FileListMode::Flat);
+        self.changes_tab = view.changes_tab;
+        // A view saved before this was recorded kept any tab but Changes
+        // only because someone chose it.
+        self.changes_tab_chosen =
+            view.changes_tab_chosen || view.changes_tab != ChangesTab::default();
+        self.changes_tab_settled = self.changes_tab_chosen;
+        self.expanded_directories = view.expanded_directories;
+        self.collapsed_change_directories = view
+            .collapsed_change_directories
+            .into_iter()
+            .map(|(scope, paths)| (scope, paths.into_iter().collect()))
+            .collect();
+        self.in_progress_fold_pending = false;
+    }
+
+    /// Folders the user opened, as display paths, for session persistence.
+    pub fn expanded_display_paths(&self) -> Vec<String> {
+        self.expanded_directories
+            .iter()
+            .map(|path| path.display().into_owned())
+            .collect()
+    }
+
+    /// Restores folders opened in a previous session. Unknown or invalid
+    /// paths are skipped: the tree still renders, just collapsed.
+    pub fn restore_expanded_display_paths(&mut self, paths: &[String]) {
+        use std::ffi::OsStr;
+        self.expanded_directories = paths
+            .iter()
+            .filter_map(|path| crate::repository::RepoPath::parse(OsStr::new(path)).ok())
+            .collect();
+    }
+    pub fn set_worktree_sort(&mut self, order: crate::settings::WorktreeSort) {
+        if self.nav.worktree_sort != order {
+            self.nav.worktree_sort = order;
+        }
+    }
+
+    pub fn files_filter_open(&self) -> bool {
+        self.files_filter_open
+    }
+
+    /// Unfolds `project`, leaving the search and filter as they are.
+    pub fn expand_project(&mut self, project: ProjectId) {
+        if self.nav.collapsed_projects.contains(&project) {
+            self.nav.collapsed_projects.remove(&project);
+        }
+    }
+
+    pub fn reveal_project(&mut self, project: ProjectId) {
+        if self.nav.collapsed_projects.contains(&project) {
+            self.nav.collapsed_projects.remove(&project);
+        }
+        if !self.nav.query.is_empty() {
+            self.nav.query.clear();
+        }
+        self.set_filter(SidebarFilter::All);
+    }
+
+    /// Records unread attention without requiring a repository-owned pane.
+    /// Ordinary terminal output and activity alone never call this.
+    pub fn observe_card_update(&mut self, card: CardId) {
+        if self.agent_updates.contains_key(&card) {
+            return;
+        }
+        self.change_attention(card, |state| {
+            state.agent_updates.entry(card).or_insert(None);
+        });
+    }
+
+    pub fn observe_agent_update(&mut self, card: CardId, project: ProjectId, worktree: WorktreeId) {
+        if self.agent_updates.get(&card) == Some(&Some((project, worktree))) {
+            return;
+        }
+        self.change_attention(card, |state| {
+            state.agent_updates.insert(card, Some((project, worktree)));
+        });
+    }
+
+    /// The user has read `card`'s update. While the Attention filter is
+    /// showing, the rows that update kept listed stay listed, dimmed, until
+    /// the user hides read rows or changes the filter. Closing or removing a
+    /// surface is not reading it; use [`Self::forget_card_attention`].
+    pub fn acknowledge_agent_update(&mut self, card: CardId, placement: &AttentionPlacement<'_>) {
+        if !self.agent_updates.contains_key(&card) && !self.update_concerns.contains_key(&card) {
+            return;
+        }
+        let row = self.listed_attention_card(card);
+        let mut removed_unread = false;
+        self.change_attention(card, |state| {
+            removed_unread = state.agent_updates.remove(&card).is_some();
+            state.update_concerns.remove(&card);
+        });
+        if removed_unread && self.nav.filter == SidebarFilter::Attention {
+            self.nav
+                .retain_attention_rows(row, placement, Listing::Read);
+        }
+    }
+
+    /// Call before recording that `card`'s agent, waiting for input, carries
+    /// on. Its rows were listed for that wait, so, as with a read, the
+    /// Attention filter keeps them listed, dimmed. The wait may have been
+    /// answered here, elsewhere, or by a policy, so they are kept as handled
+    /// rather than read. An agent that stops, disconnects or closes while
+    /// waiting did not carry on and must not be settled.
+    pub fn settle_waiting_agent(&mut self, card: CardId, placement: &AttentionPlacement<'_>) {
+        if self
+            .agent_activity
+            .get(&card)
+            .is_some_and(|entry| entry.activity.state.waits_on_user())
+        {
+            let row = self.listed_attention_card(card);
+            if self.nav.filter == SidebarFilter::Attention {
+                self.nav
+                    .retain_attention_rows(row, placement, Listing::Handled);
+            }
+        }
+    }
+
+    /// Drops kept rows whose channel or pane no longer has one. A pane that
+    /// closed, or joined a channel, is not listed again as though it had
+    /// been read.
+    pub fn prune_retained_attention(&mut self, model: &SidebarModel) {
+        if self.nav.retained_attention.is_empty() {
+            return;
+        }
+        // Projection can run on every terminal wake. Index live identities
+        // once, rather than searching the entire model for every kept row.
+        let live: HashSet<SelectionRow> = model
+            .projects
+            .iter()
+            .flat_map(|project| {
+                project
+                    .channels
+                    .iter()
+                    .map(|channel| SelectionRow::Channel(channel.id))
+                    .chain(project.panes.iter().map(|card| SelectionRow::Card(card.id)))
+            })
+            .collect();
+        if self
+            .nav
+            .retained_attention
+            .keys()
+            .any(|row| !live.contains(row))
+        {
+            self.nav
+                .retained_attention
+                .retain(|row, _| live.contains(row));
+        }
+    }
+
+    /// How the Attention filter lists a channel row.
+    #[cfg(test)]
+    fn channel_listing(&self, channel: &SidebarChannel) -> Listing {
+        self.nav.channel_listing(channel)
+    }
+
+    /// How the Attention filter lists a pane row.
+    #[cfg(test)]
+    fn card_listing(&self, card: &SidebarCard) -> Listing {
+        self.nav.card_listing(card)
+    }
+
     pub fn unread_updates(&self) -> &BTreeMap<CardId, Option<(ProjectId, WorktreeId)>> {
         &self.agent_updates
     }
@@ -5172,12 +5447,18 @@ impl SidebarState {
     /// read acknowledgement: the Attention filter does not keep its rows
     /// listed, and no journal notice is acknowledged.
     pub fn forget_card_attention(&mut self, card: CardId) {
-        self.change_attention(card, |state| {
-            state.agent_updates.remove(&card);
-            state.update_concerns.remove(&card);
-            state.approval_requests.remove(&card);
-            state.agent_activity.remove(&card);
-        });
+        if self.agent_updates.contains_key(&card)
+            || self.update_concerns.contains_key(&card)
+            || self.approval_requests.contains(&card)
+            || self.agent_activity.contains_key(&card)
+        {
+            self.change_attention(card, |state| {
+                state.agent_updates.remove(&card);
+                state.update_concerns.remove(&card);
+                state.approval_requests.remove(&card);
+                state.agent_activity.remove(&card);
+            });
+        }
         if self.card_schedules.remove(&card).is_some() {
             self.schedules_revision += 1;
         }
@@ -5208,12 +5489,14 @@ impl SidebarState {
     }
 
     pub fn has_agent_update(&self, project: ProjectId, worktree: WorktreeId) -> bool {
-        self.worktree_attention(project, worktree).unread != 0
+        self.nav.has_agent_update(project, worktree)
     }
 
     /// Replaces the worktrees that hold an open pane.
     pub fn set_worktrees_with_panes(&mut self, worktrees: BTreeSet<(ProjectId, WorktreeId)>) {
-        self.worktrees_with_panes = worktrees;
+        if self.nav.worktrees_with_panes != worktrees {
+            self.nav.worktrees_with_panes = worktrees;
+        }
     }
 
     /// Replace where open panes are filed. A change rebuilds the pane rows
@@ -5223,13 +5506,11 @@ impl SidebarState {
             return;
         }
         self.pane_checkouts = checkouts;
-        if let Some(projection) = &mut self.attention_projection {
-            projection.dirty = true;
-        }
+        self.mark_attention_projection_dirty();
     }
 
     pub fn worktree_has_panes(&self, project: ProjectId, worktree: WorktreeId) -> bool {
-        self.worktrees_with_panes.contains(&(project, worktree))
+        self.nav.worktree_has_panes(project, worktree)
     }
 
     /// Existing attention owners, for rebinding after workspace topology changes.
@@ -5247,6 +5528,17 @@ impl SidebarState {
         card: CardId,
         owner: Option<(ProjectId, WorktreeId)>,
     ) {
+        let activity_changes = self
+            .agent_activity
+            .get(&card)
+            .is_some_and(|entry| entry.owner != owner);
+        let update_changes = self
+            .agent_updates
+            .get(&card)
+            .is_some_and(|unread| *unread != owner);
+        if !activity_changes && !update_changes {
+            return;
+        }
         self.change_attention(card, |state| {
             if let Some(activity) = state.agent_activity.get_mut(&card) {
                 activity.owner = owner;
@@ -5262,25 +5554,34 @@ impl SidebarState {
     }
 
     pub fn clear_agent_activity(&mut self, card: CardId) {
+        if !self.agent_activity.contains_key(&card) {
+            return;
+        }
         self.change_attention(card, |state| {
             state.agent_activity.remove(&card);
         });
     }
 
     pub fn set_card_activity(&mut self, card: CardId, activity: crate::agent::Activity) {
-        self.change_attention(card, |state| {
-            let limited = state
-                .agent_activity
+        let limited = self
+            .agent_activity
+            .get(&card)
+            .is_some_and(|entry| entry.limited);
+        let next = PaneActivity {
+            owner: None,
+            activity,
+            limited,
+        };
+        if self.agent_activity.get(&card) == Some(&next)
+            && self
+                .agent_updates
                 .get(&card)
-                .is_some_and(|entry| entry.limited);
-            state.agent_activity.insert(
-                card,
-                PaneActivity {
-                    owner: None,
-                    activity,
-                    limited,
-                },
-            );
+                .is_none_or(|owner| owner.is_none())
+        {
+            return;
+        }
+        self.change_attention(card, |state| {
+            state.agent_activity.insert(card, next);
             if let Some(owner) = state.agent_updates.get_mut(&card) {
                 *owner = None;
             }
@@ -5294,20 +5595,26 @@ impl SidebarState {
         worktree: WorktreeId,
         activity: crate::agent::Activity,
     ) {
-        self.change_attention(card, |state| {
-            let owner = Some((project, worktree));
-            let limited = state
-                .agent_activity
+        let owner = Some((project, worktree));
+        let limited = self
+            .agent_activity
+            .get(&card)
+            .is_some_and(|entry| entry.limited);
+        let next = PaneActivity {
+            owner,
+            activity,
+            limited,
+        };
+        if self.agent_activity.get(&card) == Some(&next)
+            && self
+                .agent_updates
                 .get(&card)
-                .is_some_and(|entry| entry.limited);
-            state.agent_activity.insert(
-                card,
-                PaneActivity {
-                    owner,
-                    activity,
-                    limited,
-                },
-            );
+                .is_none_or(|attribution| *attribution == owner)
+        {
+            return;
+        }
+        self.change_attention(card, |state| {
+            state.agent_activity.insert(card, next);
             if let Some(attribution) = state.agent_updates.get_mut(&card) {
                 *attribution = owner;
             }
@@ -5319,7 +5626,7 @@ impl SidebarState {
         project: ProjectId,
         worktree: WorktreeId,
     ) -> Option<crate::agent::ActivityState> {
-        self.worktree_attention(project, worktree).activity()
+        self.nav.agent_activity(project, worktree)
     }
 
     pub fn card_attention(&self, card: CardId) -> AttentionSummary {
@@ -5331,6 +5638,13 @@ impl SidebarState {
         )
         .limited(activity.is_some_and(|entry| entry.limited))
         .requesting(self.approval_requests.contains(&card))
+    }
+
+    fn attention_owner(&self, card: CardId) -> Option<(ProjectId, WorktreeId)> {
+        self.agent_activity
+            .get(&card)
+            .and_then(|entry| entry.owner)
+            .or_else(|| self.agent_updates.get(&card).copied().flatten())
     }
 
     /// Replaces the cards whose agent waits on the user to review a request
@@ -5526,18 +5840,17 @@ impl SidebarState {
     /// Replaces what each row says of its scheduled chats, worded from
     /// [`Self::scheduled_rows`]. Returns whether any row's changed.
     pub fn set_row_schedules(&mut self, schedules: BTreeMap<ScheduledRow, Arc<str>>) -> bool {
-        if self.row_schedules == schedules {
+        if self.nav.row_schedules == schedules {
             return false;
         }
-        self.row_schedules = schedules;
-        self.row_schedules_revision += 1;
+        self.nav.row_schedules = schedules;
         true
     }
 
     /// What `row`'s idle chats will run by themselves, if anything, as its
     /// tooltip names it after "Scheduled: ".
     pub fn row_schedule(&self, row: ScheduledRow) -> Option<&str> {
-        self.row_schedules.get(&row).map(AsRef::as_ref)
+        self.nav.row_schedule(row)
     }
 
     /// Replaces what explicit unacknowledged journal news says about how
@@ -5607,14 +5920,16 @@ impl SidebarState {
     /// Notes whether the window shows its workspace of slots. Cheap and
     /// idempotent, as [`Self::follow_card`] is.
     pub fn show_workspace_slots(&mut self, shown: bool) {
-        self.workspace_slots = shown;
+        if self.nav.workspace_slots != shown {
+            self.nav.workspace_slots = shown;
+        }
     }
 
     /// Whether `row` can be opened in a new slot now: a channel or pane,
     /// each of which names the pane the slot would show, while the
     /// workspace shows.
     pub fn opens_in_new_slot(&self, row: SelectionRow) -> bool {
-        self.workspace_slots && matches!(row, SelectionRow::Channel(_) | SelectionRow::Card(_))
+        self.nav.opens_in_new_slot(row)
     }
 
     /// Follows workspace focus to the pane `card`, so the Attention list
@@ -5641,6 +5956,7 @@ impl SidebarState {
     }
 
     /// Whether the list draws `card`'s row as the current one.
+    #[cfg(test)]
     fn follows_card(&self, card: &SidebarCard) -> bool {
         self.followed_card == Some(card.id)
     }
@@ -5666,11 +5982,13 @@ impl SidebarState {
         self.projected_cards().iter().map(|card| card.card)
     }
 
-    fn attention_owner(&self, card: CardId) -> Option<(ProjectId, WorktreeId)> {
-        self.agent_activity
-            .get(&card)
-            .and_then(|entry| entry.owner)
-            .or_else(|| self.agent_updates.get(&card).copied().flatten())
+    fn mark_attention_projection_dirty(&mut self) {
+        if let Some(projection) = &mut self.attention_projection {
+            projection.dirty = true;
+        }
+        if self.nav.projected_attention.is_some() {
+            self.nav.projected_attention = None;
+        }
     }
 
     fn change_attention(&mut self, card: CardId, change: impl FnOnce(&mut Self)) {
@@ -5680,35 +5998,37 @@ impl SidebarState {
         if before == after {
             return;
         }
-        if let Some(owner) = before.0 {
-            self.worktree_attention
-                .entry(owner)
-                .or_default()
-                .remove(before.1);
-            self.raw_project_attention
-                .entry(owner.0)
-                .or_default()
-                .remove(before.1);
-            if self.worktree_attention.get(&owner) == Some(&AttentionSummary::default()) {
-                self.worktree_attention.remove(&owner);
+        let next_owner = after.0.filter(|_| after.1 != AttentionSummary::default());
+        if before.0.is_some() || next_owner.is_some() {
+            let nav = &mut *self.nav;
+            if let Some(owner) = before.0 {
+                nav.worktree_attention
+                    .entry(owner)
+                    .or_default()
+                    .remove(before.1);
+                nav.raw_project_attention
+                    .entry(owner.0)
+                    .or_default()
+                    .remove(before.1);
+                if nav.worktree_attention.get(&owner) == Some(&AttentionSummary::default()) {
+                    nav.worktree_attention.remove(&owner);
+                }
+                if nav.raw_project_attention.get(&owner.0) == Some(&AttentionSummary::default()) {
+                    nav.raw_project_attention.remove(&owner.0);
+                }
             }
-            if self.raw_project_attention.get(&owner.0) == Some(&AttentionSummary::default()) {
-                self.raw_project_attention.remove(&owner.0);
+            if let Some(owner) = next_owner {
+                nav.worktree_attention
+                    .entry(owner)
+                    .or_default()
+                    .add(after.1);
+                nav.raw_project_attention
+                    .entry(owner.0)
+                    .or_default()
+                    .add(after.1);
             }
         }
-        if let Some(owner) = after.0.filter(|_| after.1 != AttentionSummary::default()) {
-            self.worktree_attention
-                .entry(owner)
-                .or_default()
-                .add(after.1);
-            self.raw_project_attention
-                .entry(owner.0)
-                .or_default()
-                .add(after.1);
-        }
-        if let Some(projection) = &mut self.attention_projection {
-            projection.dirty = true;
-        }
+        self.mark_attention_projection_dirty();
     }
 
     /// Whether an attention change since the last projection moved a count
@@ -5719,64 +6039,12 @@ impl SidebarState {
             .is_some_and(|projection| projection.dirty)
     }
 
-    fn worktree_attention_map(&self) -> &BTreeMap<(ProjectId, WorktreeId), AttentionSummary> {
-        self.attention_projection
-            .as_ref()
-            .filter(|projection| !projection.dirty)
-            .map(|projection| &projection.worktrees)
-            .unwrap_or(&self.worktree_attention)
-    }
-
     pub fn worktree_attention(&self, project: ProjectId, worktree: WorktreeId) -> AttentionSummary {
-        self.worktree_attention_map()
-            .get(&(project, worktree))
-            .copied()
-            .unwrap_or_default()
-    }
-
-    fn project_attention_map(&self) -> &BTreeMap<ProjectId, AttentionSummary> {
-        self.attention_projection
-            .as_ref()
-            .filter(|projection| !projection.dirty)
-            .map(|projection| &projection.projects)
-            .unwrap_or(&self.raw_project_attention)
+        self.nav.worktree_attention(project, worktree)
     }
 
     pub fn project_attention(&self, project: ProjectId) -> AttentionSummary {
-        self.project_attention_map()
-            .get(&project)
-            .copied()
-            .unwrap_or_default()
-    }
-
-    /// How much of their project's attention the rows of `channels` speak
-    /// for: what [`Self::project_attention`] counts of the conversations in
-    /// them, each once however many of them show it. Before attention has
-    /// been folded, all of the channels' own.
-    fn channels_share_of_project<'a>(
-        &self,
-        channels: impl Iterator<Item = &'a SidebarChannel>,
-    ) -> AttentionSummary {
-        let mut share = AttentionSummary::default();
-        match self
-            .attention_projection
-            .as_ref()
-            .filter(|projection| !projection.dirty)
-        {
-            Some(projection) => {
-                let mut counted = BTreeSet::new();
-                for (conversation, summary) in channels
-                    .filter_map(|channel| projection.channels.get(&channel.id))
-                    .flatten()
-                {
-                    if counted.insert(*conversation) {
-                        share.add(*summary);
-                    }
-                }
-            }
-            None => channels.for_each(|channel| share.add(channel.attention)),
-        }
-        share
+        self.nav.project_attention(project)
     }
 
     /// Fold open conversation metadata when attention or filing changes.
@@ -5799,7 +6067,7 @@ impl SidebarState {
                 .retained_cards
                 .iter()
                 .copied()
-                .eq(retained_cards(&self.retained_attention))
+                .eq(retained_cards(&self.nav.retained_attention))
             && cache.reuse_workspace_inputs(durable)
         {
             #[cfg(all(test, debug_assertions))]
@@ -5822,6 +6090,10 @@ impl SidebarState {
         assert_eq!(
             fresh.attention_projection, self.attention_projection,
             "the attention cache kept a fold its inputs no longer give"
+        );
+        assert_eq!(
+            fresh.nav.projected_attention, self.nav.projected_attention,
+            "the navigation projected attention diverged from the fold"
         );
     }
 
@@ -5872,7 +6144,8 @@ impl SidebarState {
             .projected_cards()
             .iter()
             .filter(|card| {
-                self.retained_attention
+                self.nav
+                    .retained_attention
                     .contains_key(&SelectionRow::Card(card.card))
             })
             .map(|card| (card.card, (card.project, card.worktree)))
@@ -5919,6 +6192,7 @@ impl SidebarState {
             // A pane row kept after its read has none either, and stays.
             if summary == AttentionSummary::default()
                 && !self
+                    .nav
                     .retained_attention
                     .contains_key(&SelectionRow::Card(card.id))
             {
@@ -6089,16 +6363,21 @@ impl SidebarState {
             card_rows,
             source: Arc::downgrade(durable),
             inputs,
-            retained_cards: retained_cards(&self.retained_attention).collect(),
+            retained_cards: retained_cards(&self.nav.retained_attention).collect(),
             inventory,
             folders: projects
                 .iter()
                 .filter_map(|project| (project.kind == ProjectKind::Folder).then_some(project.id))
                 .collect(),
+        });
+        let projected = ProjectedAttention {
             projects: summaries,
             worktrees,
             channels: channel_shares,
-        });
+        };
+        if self.nav.projected_attention.as_ref() != Some(&projected) {
+            self.nav.projected_attention = Some(projected);
+        }
         self.follow_projected_card();
     }
 
@@ -6134,19 +6413,19 @@ impl SidebarState {
     }
 
     pub fn query(&self) -> &str {
-        &self.query
+        &self.nav.query
     }
 
     pub fn filter(&self) -> SidebarFilter {
-        self.filter
+        self.nav.filter
     }
 
     pub fn controls_expanded(&self) -> bool {
-        self.controls_expanded
+        self.nav.controls_expanded
     }
 
     pub fn in_progress_collapsed(&self) -> bool {
-        self.in_progress_collapsed
+        self.nav.in_progress_collapsed
     }
 
     /// Toggles In progress for a press the application handles, and says
@@ -6159,7 +6438,7 @@ impl SidebarState {
     /// waiting included, so two quick presses leave it as it was however
     /// their probes interleave.
     pub fn toggle_in_progress(&mut self) -> bool {
-        if self.in_progress_collapsed {
+        if self.nav.in_progress_collapsed {
             self.unfold_in_progress();
         } else {
             self.in_progress_fold_pending = !self.in_progress_fold_pending;
@@ -6172,8 +6451,9 @@ impl SidebarState {
     pub fn fold_in_progress(&mut self) -> bool {
         let pending = std::mem::take(&mut self.in_progress_fold_pending);
         if pending {
-            self.in_progress_collapsed = true;
-            if let Some(hold) = self.list_hold.get_mut() {
+            let nav = &mut *self.nav;
+            nav.in_progress_collapsed = true;
+            if let Some(hold) = nav.list_hold.get_mut() {
                 hold.in_progress = Default::default();
             }
         }
@@ -6183,7 +6463,9 @@ impl SidebarState {
     /// Unfolds In progress, so a row in it can be shown, and drops any fold
     /// still waiting on its probe.
     pub fn unfold_in_progress(&mut self) {
-        self.in_progress_collapsed = false;
+        if self.nav.in_progress_collapsed {
+            self.nav.in_progress_collapsed = false;
+        }
         self.in_progress_fold_pending = false;
     }
 
@@ -6202,14 +6484,9 @@ impl SidebarState {
 
     /// The row the list draws as current: the worktree focus names,
     /// otherwise the user's selection.
+    #[cfg(test)]
     fn drawn_selection(&self) -> Option<SidebarSelection> {
-        self.followed_worktree
-            .as_ref()
-            .map(|key| SidebarSelection::Worktree {
-                project_id: key.project_id,
-                worktree_id: key.worktree_id,
-            })
-            .or(self.selection)
+        self.nav.drawn_selection()
     }
 
     pub fn files_query(&self) -> &str {
@@ -6397,11 +6674,12 @@ impl SidebarState {
             Some(key) => Some(key),
             None if *focus == SidebarFocus::Removed => None,
             None => self
+                .nav
                 .followed_worktree
                 .clone()
                 .filter(|key| model.contains_worktree(key)),
         };
-        self.selection = followed.as_ref().map(|key| {
+        let next_selection = followed.as_ref().map(|key| {
             if model
                 .project(key.project_id)
                 .is_some_and(|project| project.kind == ProjectKind::Folder)
@@ -6414,24 +6692,33 @@ impl SidebarState {
                 }
             }
         });
-        if !self.channel_selected
-            && self.followed_worktree != followed
-            && let Some(key) = &followed
-            && model.project(key.project_id).is_some_and(|project| {
-                project.worktrees.iter().any(|worktree| {
-                    worktree.id == key.worktree_id && !project.is_primary_worktree(&worktree.path)
+        let reveal_non_primary = !self.nav.channel_selected
+            && self.nav.followed_worktree != followed
+            && followed.as_ref().is_some_and(|key| {
+                model.project(key.project_id).is_some_and(|project| {
+                    project.worktrees.iter().any(|worktree| {
+                        worktree.id == key.worktree_id
+                            && !project.is_primary_worktree(&worktree.path)
+                    })
                 })
-            })
-        {
-            self.expanded_worktree_groups.insert(key.project_id);
-            self.collapsed_projects.remove(&key.project_id);
-        }
+            });
         let pinned = self
             .panel_pin
             .as_deref()
             .and_then(|path| model.worktree_at(path));
         let next = pinned.or_else(|| followed.clone());
-        self.followed_worktree = followed;
+        if self.nav.selection != next_selection
+            || self.nav.followed_worktree != followed
+            || reveal_non_primary
+        {
+            let nav = &mut *self.nav;
+            nav.selection = next_selection;
+            if reveal_non_primary && let Some(key) = &followed {
+                nav.expanded_worktree_groups.insert(key.project_id);
+                nav.collapsed_projects.remove(&key.project_id);
+            }
+            nav.followed_worktree = followed;
+        }
         if self.active_worktree == next {
             return false;
         }
@@ -6510,7 +6797,7 @@ impl SidebarState {
     }
 
     pub fn select_checkout_row(&mut self, row: SelectionRow) {
-        self.selection = match row {
+        let selection = match row {
             SelectionRow::Project(id) => Some(SidebarSelection::Project(id)),
             SelectionRow::Worktree(project_id, worktree_id) => Some(SidebarSelection::Worktree {
                 project_id,
@@ -6518,10 +6805,13 @@ impl SidebarState {
             }),
             _ => return,
         };
+        if self.nav.selection != selection {
+            self.nav.selection = selection;
+        }
     }
 
     pub fn project_expanded(&self, project: ProjectId) -> bool {
-        !self.collapsed_projects.contains(&project)
+        self.nav.project_expanded(project)
     }
 
     /// Applies only local, pure presentation transitions. Commands such as
@@ -6530,24 +6820,30 @@ impl SidebarState {
         match action {
             SidebarAction::SearchChanged(query) => {
                 // A search lists its matches as they are, not as they were.
-                self.list_hold.release();
-                self.query.clone_from(query);
+                if self.nav.list_hold.is_held() || self.nav.query != *query {
+                    let nav = &mut *self.nav;
+                    nav.list_hold.release();
+                    nav.query.clone_from(query);
+                }
             }
             SidebarAction::SetFilter(filter) => self.set_filter(*filter),
             SidebarAction::HideReadAttention => {
                 // Asked for by the pointer resting on the list: the rows
                 // it hides go now.
-                self.list_hold.release();
-                self.retained_attention.clear();
+                if self.nav.list_hold.is_held() || !self.nav.retained_attention.is_empty() {
+                    let nav = &mut *self.nav;
+                    nav.list_hold.release();
+                    nav.retained_attention.clear();
+                }
             }
             // Taking a hold needs the model; see `hover_list`.
             SidebarAction::ListHover(over) => {
-                if !over {
-                    self.list_hold.release();
+                if !over && self.nav.list_hold.is_held() {
+                    self.nav.list_hold.release();
                 }
             }
             SidebarAction::ToggleInProgress => {
-                if self.in_progress_collapsed {
+                if self.nav.in_progress_collapsed {
                     self.unfold_in_progress();
                 } else {
                     self.in_progress_fold_pending = true;
@@ -6555,31 +6851,42 @@ impl SidebarState {
                 }
             }
             SidebarAction::ToggleControls => {
-                self.list_hold.release();
-                self.controls_expanded = !self.controls_expanded;
+                let nav = &mut *self.nav;
+                nav.list_hold.release();
+                nav.controls_expanded = !nav.controls_expanded;
                 // Hiding the search controls ends the search: a query nobody
                 // can see would keep hiding rows.
-                if !self.controls_expanded {
-                    self.query.clear();
+                if !nav.controls_expanded {
+                    nav.query.clear();
                 }
             }
             SidebarAction::CloseControls => {
-                self.release_list_hold();
-                self.controls_expanded = false;
-                self.query.clear();
+                if self.nav.list_hold.is_held()
+                    || self.nav.controls_expanded
+                    || !self.nav.query.is_empty()
+                {
+                    let nav = &mut *self.nav;
+                    nav.list_hold.release();
+                    nav.controls_expanded = false;
+                    nav.query.clear();
+                }
             }
             SidebarAction::ToggleWorktrees(project_id) => {
-                toggle_membership(&mut self.expanded_worktree_groups, *project_id);
+                toggle_membership(&mut self.nav.expanded_worktree_groups, *project_id);
             }
             SidebarAction::SetWorktreeDisplay { project_id, mode } => {
                 if let Some(mode) = mode {
-                    self.worktree_display_overrides.insert(*project_id, *mode);
-                } else {
-                    self.worktree_display_overrides.remove(project_id);
+                    if self.nav.worktree_display_overrides.get(project_id) != Some(mode) {
+                        self.nav
+                            .worktree_display_overrides
+                            .insert(*project_id, *mode);
+                    }
+                } else if self.nav.worktree_display_overrides.contains_key(project_id) {
+                    self.nav.worktree_display_overrides.remove(project_id);
                 }
             }
             SidebarAction::ToggleProject(project_id) => {
-                toggle_membership(&mut self.collapsed_projects, *project_id);
+                toggle_membership(&mut self.nav.collapsed_projects, *project_id);
             }
             SidebarAction::OpenRepository { project_id, .. }
             | SidebarAction::BrowsePullRequests { project_id } => {
@@ -6595,10 +6902,13 @@ impl SidebarState {
             SidebarAction::OpenPullRequest {
                 project_id, number, ..
             } => {
-                self.selection = Some(SidebarSelection::PullRequest {
+                let selection = Some(SidebarSelection::PullRequest {
                     project_id: *project_id,
                     number: *number,
                 });
+                if self.nav.selection != selection {
+                    self.nav.selection = selection;
+                }
             }
             SidebarAction::ToggleSection { section, .. } => {
                 toggle_membership(&mut self.toggled_sections, *section);
@@ -7341,7 +7651,6 @@ pub fn view<'a>(
         mode,
         persisted_width,
         modal_open,
-        None,
         &crate::settings::KeyboardShortcuts::default(),
         WindowCorner::default(),
     )
@@ -7349,205 +7658,119 @@ pub fn view<'a>(
 
 #[cfg(test)]
 thread_local! {
-    /// How many times the navigation cache compared every project.
+    /// How many times the navigation list props compared every project.
     static PROJECT_COMPARISONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-#[derive(Default)]
-pub struct NavigationCache(std::cell::RefCell<(Option<NavigationSnapshot>, u64)>);
+/// Wrapper around `SharedRevisioned<Vec<SidebarProject>>` that checks revision
+/// or pointer identity in O(1) and counts fallback content comparisons in
+/// tests.
+#[derive(Debug, Clone)]
+struct ProjectsProp(SharedRevisioned<Vec<SidebarProject>>);
 
-/// Exactly the inputs to `project_list`. File trees, history and commit
-/// composers belong to the source-control panel, which is rendered separately.
-/// Keeping them out of this snapshot bounds comparisons and copies by the
-/// number of navigation entities, even in a very large repository.
-struct NavigationSnapshot {
-    projects: Vec<SidebarProject>,
-    /// The revision `projects` was last seen equal at. Comparing every
-    /// project is most of what a frame that changes nothing costs in a large
-    /// workspace, so an unchanged revision stands in for it.
-    projects_revision: u64,
-    unavailable_projects_revision: u64,
-    project_ranks_revision: u64,
-    editors: Vec<SidebarEditor>,
-    device: Option<String>,
-    rows: selection::Selection,
-    query: String,
-    filter: SidebarFilter,
-    controls_expanded: bool,
-    collapsed_projects: BTreeSet<ProjectId>,
-    sidebar_worktrees: crate::settings::SidebarWorktrees,
-    worktree_display_overrides: BTreeMap<ProjectId, crate::settings::SidebarWorktrees>,
-    checkouts_withheld: bool,
-    expanded_worktree_groups: BTreeSet<ProjectId>,
-    in_progress_collapsed: bool,
-    followed_card: Option<CardId>,
-    workspace_slots: bool,
-    selection: Option<SidebarSelection>,
-    followed_worktree: Option<ActiveWorktreeKey>,
-    channel_selected: bool,
-    worktree_sort: crate::settings::WorktreeSort,
-    hide_worktree_changes_icons: bool,
-    agent_updates: BTreeMap<CardId, Option<(ProjectId, WorktreeId)>>,
-    retained_attention: BTreeMap<SelectionRow, Listing>,
-    list_hold: crate::interaction::hover_hold::Hold<ListHold>,
-    update_concerns: BTreeMap<CardId, UpdateConcern>,
-    project_attention: BTreeMap<ProjectId, AttentionSummary>,
-    worktree_attention: BTreeMap<(ProjectId, WorktreeId), AttentionSummary>,
-    agent_activity: BTreeMap<CardId, PaneActivity>,
-    worktrees_with_panes: BTreeSet<(ProjectId, WorktreeId)>,
-    row_schedules_revision: u64,
-}
-
-impl NavigationSnapshot {
-    fn matches(&self, model: &SidebarModel, state: &SidebarState) -> bool {
-        (self.projects_revision == Revisioned::revision(&model.projects) || {
+impl PartialEq for ProjectsProp {
+    fn eq(&self, other: &Self) -> bool {
+        SharedRevisioned::same_revision_or_ptr(&self.0, &other.0) || {
             #[cfg(test)]
             PROJECT_COMPARISONS.with(|count| count.set(count.get() + 1));
-            self.projects == *model.projects
-        }) && self.unavailable_projects_revision
-            == Revisioned::revision(&model.unavailable_projects)
-            && self.project_ranks_revision == Revisioned::revision(&model.project_ranks)
-            && self.editors == model.external_editors
-            && self.device == model.device
-            && self.rows == state.rows
-            && self.query == state.query
-            && self.filter == state.filter
-            && self.controls_expanded == state.controls_expanded
-            && self.collapsed_projects == state.collapsed_projects
-            && self.sidebar_worktrees == state.sidebar_worktrees
-            && self.worktree_display_overrides == state.worktree_display_overrides
-            && self.checkouts_withheld == state.checkouts_withheld
-            && self.expanded_worktree_groups == state.expanded_worktree_groups
-            && self.in_progress_collapsed == state.in_progress_collapsed
-            && self.followed_card == state.drawn_followed_card()
-            && self.workspace_slots == state.workspace_slots
-            && self.selection == state.selection
-            && self.followed_worktree == state.followed_worktree
-            && self.channel_selected == state.channel_selected
-            && self.worktree_sort == state.worktree_sort
-            && self.hide_worktree_changes_icons == state.hide_worktree_changes_icons
-            && self.agent_updates == state.agent_updates
-            && self.retained_attention == state.retained_attention
-            && self.list_hold == state.list_hold
-            && self.update_concerns == state.update_concerns
-            && self.project_attention == *state.project_attention_map()
-            && self.worktree_attention == *state.worktree_attention_map()
-            && self.agent_activity == state.agent_activity
-            && self.worktrees_with_panes == state.worktrees_with_panes
-            && self.row_schedules_revision == state.row_schedules_revision
+            *self.0 == *other.0
+        }
     }
+}
 
-    fn capture(model: &SidebarModel, state: &SidebarState) -> Self {
+impl Eq for ProjectsProp {}
+
+/// Wrapper around [`SharedRevisioned<T>`] whose [`PartialEq`] checks revision
+/// or pointer identity in O(1) before falling back to content equality.
+/// Enables `#[derive(PartialEq, Eq)]` on [`SidebarProjectsProps`] so any future
+/// field is automatically included in cache invalidation by the compiler.
+#[derive(Debug, Clone)]
+struct FastEq<T>(SharedRevisioned<T>);
+
+impl<T: Eq> PartialEq for FastEq<T> {
+    fn eq(&self, other: &Self) -> bool {
+        SharedRevisioned::same_revision_or_eq(&self.0, &other.0)
+    }
+}
+
+impl<T: Eq> Eq for FastEq<T> {}
+
+impl<T> std::ops::Deref for FastEq<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
+/// Every input read by [`build_project_list`].
+///
+/// File trees, history and commit composers belong to the source-control panel,
+/// which is rendered separately. Passing only this owned value to
+/// [`crate::retained_subtree::view_pure`] ensures the compiler enforces that
+/// [`build_project_list`] cannot read any field of [`SidebarModel`] or
+/// [`SidebarState`] outside what participates in invalidation.
+///
+/// Fields are ordered cheapest-first so derived [`PartialEq`] short-circuits
+/// before inspecting `projects`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SidebarProjectsProps {
+    compact: bool,
+    modal_open: bool,
+    drawn_followed_card: Option<CardId>,
+    device: Option<String>,
+    nav: FastEq<NavigationListState>,
+    unavailable_projects: FastEq<Vec<UnavailableProject>>,
+    project_ranks: FastEq<HashMap<PathBuf, usize>>,
+    external_editors: FastEq<Vec<SidebarEditor>>,
+    projects: ProjectsProp,
+}
+
+impl SidebarProjectsProps {
+    fn capture(
+        model: &SidebarModel,
+        state: &SidebarState,
+        compact: bool,
+        modal_open: bool,
+    ) -> Self {
         Self {
-            projects: (*model.projects).clone(),
-            projects_revision: Revisioned::revision(&model.projects),
-            unavailable_projects_revision: Revisioned::revision(&model.unavailable_projects),
-            project_ranks_revision: Revisioned::revision(&model.project_ranks),
-            editors: model.external_editors.clone(),
+            compact,
+            modal_open,
+            drawn_followed_card: state.drawn_followed_card(),
             device: model.device.clone(),
-            rows: state.rows.clone(),
-            query: state.query.clone(),
-            filter: state.filter,
-            controls_expanded: state.controls_expanded,
-            collapsed_projects: state.collapsed_projects.clone(),
-            sidebar_worktrees: state.sidebar_worktrees,
-            worktree_display_overrides: state.worktree_display_overrides.clone(),
-            checkouts_withheld: state.checkouts_withheld,
-            expanded_worktree_groups: state.expanded_worktree_groups.clone(),
-            in_progress_collapsed: state.in_progress_collapsed,
-            followed_card: state.drawn_followed_card(),
-            workspace_slots: state.workspace_slots,
-            selection: state.selection,
-            followed_worktree: state.followed_worktree.clone(),
-            channel_selected: state.channel_selected,
-            worktree_sort: state.worktree_sort,
-            hide_worktree_changes_icons: state.hide_worktree_changes_icons,
-            agent_updates: state.agent_updates.clone(),
-            retained_attention: state.retained_attention.clone(),
-            list_hold: state.list_hold.clone(),
-            update_concerns: state.update_concerns.clone(),
-            project_attention: state.project_attention_map().clone(),
-            worktree_attention: state.worktree_attention_map().clone(),
-            agent_activity: state.agent_activity.clone(),
-            worktrees_with_panes: state.worktrees_with_panes.clone(),
-            row_schedules_revision: state.row_schedules_revision,
+            nav: FastEq(state.nav.clone()),
+            unavailable_projects: FastEq(model.unavailable_projects.clone()),
+            project_ranks: FastEq(model.project_ranks.clone()),
+            external_editors: FastEq(model.external_editors.clone()),
+            projects: ProjectsProp(model.projects.clone()),
         }
     }
-}
 
-impl NavigationCache {
-    fn generation(&self, model: &SidebarModel, state: &SidebarState) -> u64 {
-        let mut snapshot = self.0.borrow_mut();
-        match &mut snapshot.0 {
-            // A borrow for writing that changed nothing still took a new
-            // revision; once the contents prove equal, adopt it, so later
-            // frames are spared the comparison again.
-            Some(previous) if previous.matches(model, state) => {
-                previous.projects_revision = Revisioned::revision(&model.projects);
-            }
-            _ => {
-                snapshot.0 = Some(NavigationSnapshot::capture(model, state));
-                snapshot.1 = snapshot.1.wrapping_add(1);
-            }
+    fn project_menus(&self) -> ProjectMenus<'_> {
+        ProjectMenus {
+            editors: &self.external_editors,
+            device: self.device.as_deref(),
         }
-        snapshot.1
-    }
-}
-
-/// The pinned generic Lazy widget does not forward accessibility nodes. Keep
-/// this list's actual element and child Tree together, including named native
-/// state, and use that same child for every widget operation.
-///
-/// An unchanged list costs a frame almost nothing, though it holds every
-/// project, channel and worktree row:
-///
-/// - Its child Tree lives in this widget's own state rather than among its
-///   tree children. The runtime's per-frame sweep of named widget states walks
-///   every tree child, so it never enters the list; the list reconciles its own
-///   named states, among its own widgets, only when it is rebuilt.
-/// - Its layout is kept while the dependency and the limits are unchanged and
-///   nothing inside has asked for a new one. The window's layout holds only the
-///   list's size; every call reaches the rows through the kept layout, placed
-///   where the window put the list.
-///
-/// A named state therefore cannot move between the list and the rest of the
-/// window. None needs to: only the list's scrollable is named on both sides,
-/// when the last project goes, and an empty list has nothing to scroll.
-mod cached_projects {
-    use super::SidebarAction;
-    use cosmic::Element;
-    #[cfg(test)]
-    use cosmic::iced::advanced::{layout, widget::Tree};
-
-    type Dependency = (u64, bool, bool);
-
-    #[cfg(test)]
-    pub(super) use crate::retained_subtree::LAYOUTS;
-
-    pub(super) fn view<'a>(
-        dependency: Dependency,
-        build: impl FnOnce() -> Element<'static, SidebarAction> + 'a,
-    ) -> Element<'a, SidebarAction> {
-        crate::retained_subtree::view(dependency, build)
     }
 
-    /// The rows' own layout, which the window's layout leaves out.
-    #[cfg(test)]
-    pub(super) fn content_layout(tree: &Tree) -> &layout::Node {
-        crate::retained_subtree::content_layout(tree)
+    fn interleave_unavailable<'a, P>(
+        &self,
+        projects: impl IntoIterator<Item = P>,
+        repository: impl Fn(&P) -> &Path,
+        unavailable: Vec<&'a UnavailableProject>,
+    ) -> Vec<ListedRow<'a, P>> {
+        interleave_unavailable(&self.project_ranks, projects, repository, unavailable)
     }
 }
 
 /// The pane's top-left corner is the window's, so the pane draws it as the
 /// window does and leaves room for anything the system draws over it.
-#[allow(clippy::too_many_arguments)]
-pub fn view_cached<'a>(
+pub fn view_in_window<'a>(
     model: &'a SidebarModel,
     state: &'a SidebarState,
     mode: SidebarMode,
     persisted_width: f32,
     modal_open: bool,
-    cache: &'a NavigationCache,
     shortcuts: &crate::settings::KeyboardShortcuts,
     corner: WindowCorner,
 ) -> Element<'a, SidebarAction> {
@@ -7557,7 +7780,6 @@ pub fn view_cached<'a>(
         mode,
         persisted_width,
         modal_open,
-        Some(cache),
         shortcuts,
         corner,
     )
@@ -7598,7 +7820,6 @@ fn view_inner<'a>(
     mode: SidebarMode,
     persisted_width: f32,
     modal_open: bool,
-    cache: Option<&'a NavigationCache>,
     shortcuts: &crate::settings::KeyboardShortcuts,
     corner: WindowCorner,
 ) -> Element<'a, SidebarAction> {
@@ -7634,7 +7855,7 @@ fn view_inner<'a>(
             .padding([0.0, space::XS]),
         );
 
-    if !compact && state.controls_expanded && search_is_reachable(model, mode) {
+    if !compact && state.nav.controls_expanded && search_is_reachable(model, mode) {
         content = content.push(
             widget::container(search(state, modal_open))
                 .class(theme::Container::Primary)
@@ -7650,13 +7871,10 @@ fn view_inner<'a>(
     // Rows hold still while the pointer rests on the list; see `ListHold`.
     content = content.push(crate::interaction::hover_region(
         widget::container(
-            if let Some(cache) = cache
-                && model.has_project_rows()
-                && !matches!(model.data_state, SidebarDataState::Error(_))
-            {
-                cached_projects::view(
-                    (cache.generation(model, state), compact, modal_open),
-                    move || project_list(model, state, compact, modal_open),
+            if model.has_project_rows() && !matches!(model.data_state, SidebarDataState::Error(_)) {
+                crate::retained_subtree::view_pure(
+                    SidebarProjectsProps::capture(model, state, compact, modal_open),
+                    build_project_list,
                 )
             } else {
                 body(model, state, compact, modal_open)
@@ -7706,7 +7924,7 @@ fn header<'a>(
 ) -> Element<'a, SidebarAction> {
     let mut actions: Vec<Element<'a, SidebarAction>> = Vec::with_capacity(5);
     if !model.projects.is_empty() {
-        let attention = state.filter == SidebarFilter::Attention;
+        let attention = state.nav.filter == SidebarFilter::Attention;
         actions.push(
             crate::ui_controls::icon_button(
                 Icon::Attention,
@@ -7735,7 +7953,7 @@ fn header<'a>(
             ))
             .into(),
         );
-        if !state.checkouts_withheld {
+        if !state.nav.checkouts_withheld {
             actions.push(checkouts_toggle(state, modal_open, shortcuts));
         }
     }
@@ -7744,7 +7962,7 @@ fn header<'a>(
         let search_button: Element<'a, SidebarAction> = crate::ui_controls::icon_button(
             Icon::Search,
             // Closing the controls also ends the search, so say so.
-            if state.controls_expanded && state.has_search_query() {
+            if state.nav.controls_expanded && state.has_search_query() {
                 crate::interaction::TipBody::from("Close and clear search")
             } else {
                 crate::workspace_widget::shortcut_tooltip(
@@ -7762,7 +7980,7 @@ fn header<'a>(
         if compact {
             actions.push(crate::ui_controls::popover(
                 search_button,
-                (state.controls_expanded && !modal_open).then(|| {
+                (state.nav.controls_expanded && !modal_open).then(|| {
                     widget::container(search(state, false))
                         .width(DEFAULT_EXPANDED_WIDTH)
                         .into()
@@ -7843,7 +8061,7 @@ fn checkouts_toggle(
     modal_open: bool,
     shortcuts: &crate::settings::KeyboardShortcuts,
 ) -> Element<'static, SidebarAction> {
-    let shown = state.sidebar_worktrees.shows_checkouts();
+    let shown = state.nav.sidebar_worktrees.shows_checkouts();
     crate::ui_controls::icon_button(
         worktree_icon(),
         crate::workspace_widget::shortcut_tooltip_named(
@@ -7861,8 +8079,8 @@ fn checkouts_toggle(
 
 /// What pressing the checkouts toggle does, in the view it changes.
 fn checkouts_toggle_tooltip(state: &SidebarState) -> &'static str {
-    let shown = state.sidebar_worktrees.shows_checkouts();
-    match (shown, state.filter == SidebarFilter::All) {
+    let shown = state.nav.sidebar_worktrees.shows_checkouts();
+    match (shown, state.nav.filter == SidebarFilter::All) {
         (false, true) => "Show checkouts in every project",
         (true, true) => "Hide checkouts",
         (false, false) => "Show checkouts in the All view",
@@ -7873,7 +8091,7 @@ fn checkouts_toggle_tooltip(state: &SidebarState) -> &'static str {
 /// The search toggle is lit whenever the controls narrow the list, not only
 /// while they show, so an active search can never pass for the full list.
 fn search_toggle_lit(state: &SidebarState) -> bool {
-    state.controls_expanded || state.has_search_query()
+    state.nav.controls_expanded || state.has_search_query()
 }
 
 /// The pane's top strip is part of the titlebar.
@@ -7900,11 +8118,12 @@ pub fn selected_project<'a>(
     state: &SidebarState,
 ) -> Option<&'a SidebarProject> {
     let project_id = state
+        .nav
         .followed_worktree
         .as_ref()
         .map(|key| key.project_id)
         .or_else(|| {
-            state.selection.map(|selection| match selection {
+            state.nav.selection.map(|selection| match selection {
                 SidebarSelection::Project(project_id)
                 | SidebarSelection::Worktree { project_id, .. }
                 | SidebarSelection::PullRequest { project_id, .. } => project_id,
@@ -8121,7 +8340,7 @@ fn footer<'a>(compact: bool, modal_open: bool) -> Element<'a, SidebarAction> {
 fn search<'a>(state: &'a SidebarState, modal_open: bool) -> Element<'a, SidebarAction> {
     let width = Length::Fill;
     let mut input =
-        crate::ui_controls::field::search("Search projects, branches, channels", &state.query)
+        crate::ui_controls::field::search("Search projects, branches, channels", &state.nav.query)
             // The rows' inset rather than the list grid's, so the field's
             // placeholder starts on the rows' label column. COSMIC keeps 8px
             // between a field's glyph and its text, where the rows keep 4px
@@ -8133,7 +8352,7 @@ fn search<'a>(state: &'a SidebarState, modal_open: bool) -> Element<'a, SidebarA
         input = input
             .on_input(SidebarAction::SearchChanged)
             .on_submit(|_| SidebarAction::OpenFirstSearchResult);
-        if !state.query.is_empty() {
+        if !state.nav.query.is_empty() {
             input = input.trailing_icon(crate::ui_controls::field::clear(
                 SidebarAction::SearchChanged(String::new()),
             ));
@@ -8149,27 +8368,34 @@ fn body<'a>(
     modal_open: bool,
 ) -> Element<'a, SidebarAction> {
     match &model.data_state {
-        SidebarDataState::Loading if model.has_project_rows() => {
-            project_list(model, state, compact, modal_open)
-        }
         SidebarDataState::Loading => loading(),
         SidebarDataState::Error(message) => error(message, compact, modal_open),
-        SidebarDataState::Ready => project_list(model, state, compact, modal_open),
+        SidebarDataState::Ready => build_project_list(&SidebarProjectsProps::capture(
+            model, state, compact, modal_open,
+        )),
     }
 }
 
 /// The scrollable project list. `responsive` is avoided here because it does
 /// not forward child accessibility nodes, and every row in this list is a
 /// named a11y target.
-fn project_list<'a>(
-    model: &'a SidebarModel,
-    state: &'a SidebarState,
-    compact: bool,
-    modal_open: bool,
-) -> Element<'static, SidebarAction> {
-    let projects = filtered_projects(model, state, compact);
-    let query = project_filter_query(state, compact);
-    let unavailable = model
+///
+/// Pure function taking only [`SidebarProjectsProps`] so
+/// [`crate::retained_subtree::view_pure`] enforces at compile time that every
+/// state read here participates in cache invalidation.
+fn build_project_list(props: &SidebarProjectsProps) -> Element<'static, SidebarAction> {
+    let nav = &props.nav;
+    let compact = props.compact;
+    let modal_open = props.modal_open;
+    let projects = filtered_projects(
+        &props.projects.0,
+        props.project_menus(),
+        nav,
+        props.drawn_followed_card,
+        compact,
+    );
+    let query = project_filter_query(nav, compact);
+    let unavailable = props
         .unavailable_projects
         .iter()
         .filter(|project| {
@@ -8179,12 +8405,19 @@ fn project_list<'a>(
                     .is_some()
         })
         .collect::<Vec<_>>();
-    let in_progress = in_progress_rows(model, state, compact);
-    let in_progress = (!in_progress.is_empty())
-        .then(|| in_progress_section(&in_progress, state, compact, modal_open));
+    let in_progress = in_progress_rows(&props.projects.0, nav, compact);
+    let in_progress = (!in_progress.is_empty()).then(|| {
+        in_progress_section(
+            &in_progress,
+            nav,
+            props.drawn_followed_card,
+            compact,
+            modal_open,
+        )
+    });
     let sticky_viewport = row_interaction::StickyViewport::default();
     if projects.is_empty() && unavailable.is_empty() {
-        let searching = (!compact || state.controls_expanded) && !state.query.trim().is_empty();
+        let searching = (!compact || nav.controls_expanded) && !nav.query.trim().is_empty();
         return project_scroll(
             match in_progress {
                 Some(in_progress) => {
@@ -8199,29 +8432,29 @@ fn project_list<'a>(
                     } else {
                         // Nothing needs the user, though agents are still at work.
                         widget::column::with_children(vec![
-                            empty(state, compact, modal_open),
+                            empty(nav, compact, modal_open),
                             in_progress,
                         ])
                         .into()
                     }
                 }
-                None => empty(state, compact, modal_open),
+                None => empty(nav, compact, modal_open),
             },
-            state.filter,
+            nav.filter,
             sticky_viewport,
         );
     }
 
     // Search results are revealed while their input is available, including
     // the compact popover. Otherwise preserve explicit project collapses.
-    let searching = (!compact || state.controls_expanded) && !state.query.trim().is_empty();
-    let selection = state.drawn_selection();
+    let searching = (!compact || nav.controls_expanded) && !nav.query.trim().is_empty();
+    let selection = nav.drawn_selection();
     let rows = projects.len() + unavailable.len();
     let mut column =
         widget::column::with_capacity(rows).spacing(if compact { space::XS } else { space::S });
     let mut ids = Vec::with_capacity(rows);
     let rows = if query.is_empty() {
-        model.interleave_unavailable(
+        props.interleave_unavailable(
             &projects,
             |project| &project.project.repository,
             unavailable,
@@ -8241,7 +8474,7 @@ fn project_list<'a>(
                 let project_id = project.project.id;
                 column = column.push(project_view(
                     project,
-                    searching || !state.collapsed_projects.contains(&project_id),
+                    searching || !nav.collapsed_projects.contains(&project_id),
                     compact,
                     selection,
                     modal_open,
@@ -8252,7 +8485,7 @@ fn project_list<'a>(
             ListedRow::Unavailable(row) => {
                 column = column.push(unavailable_project(
                     row,
-                    state,
+                    nav,
                     compact,
                     modal_open,
                     sticky_viewport.clone(),
@@ -8270,7 +8503,7 @@ fn project_list<'a>(
     );
     // Under the pointer, the control neither comes nor goes: it would move
     // the In progress rows below it.
-    if state
+    if nav
         .list_hold
         .get()
         .map_or(lists_kept_attention_rows(&projects), |hold| hold.hide_read)
@@ -8290,7 +8523,7 @@ fn project_list<'a>(
             .padding(RowGrid::list_padding(compact))
             .width(Length::Fill)
             .into(),
-        state.filter,
+        nav.filter,
         sticky_viewport,
     )
 }
@@ -8302,11 +8535,11 @@ fn lists_kept_attention_rows(projects: &[FilteredProject<'_>]) -> bool {
         project
             .channels
             .iter()
-            .any(|channel| project.state.channel_listing(channel) != Listing::Live)
+            .any(|channel| project.nav.channel_listing(channel) != Listing::Live)
             || project
                 .cards
                 .iter()
-                .any(|card| project.state.card_listing(card) != Listing::Live)
+                .any(|card| project.nav.card_listing(card) != Listing::Live)
     })
 }
 
@@ -8427,8 +8660,12 @@ fn error<'a>(message: &'a str, compact: bool, modal_open: bool) -> Element<'a, S
     .into()
 }
 
-fn empty(state: &SidebarState, compact: bool, modal_open: bool) -> Element<'static, SidebarAction> {
-    let searching = (!compact || state.controls_expanded) && !state.query.trim().is_empty();
+fn empty(
+    nav: &NavigationListState,
+    compact: bool,
+    modal_open: bool,
+) -> Element<'static, SidebarAction> {
+    let searching = (!compact || nav.controls_expanded) && !nav.query.trim().is_empty();
     let (icon_name, title, detail, action_label, action) = if searching {
         (
             Icon::Search,
@@ -8438,7 +8675,7 @@ fn empty(state: &SidebarState, compact: bool, modal_open: bool) -> Element<'stat
             SidebarAction::SearchChanged(String::new()),
         )
     } else {
-        match state.filter {
+        match nav.filter {
             SidebarFilter::All => (
                 Icon::OpenFolder,
                 "No projects",
@@ -8465,7 +8702,7 @@ fn empty(state: &SidebarState, compact: bool, modal_open: bool) -> Element<'stat
     }
     let action_icon = if searching {
         Icon::Clear
-    } else if state.filter == SidebarFilter::All {
+    } else if nav.filter == SidebarFilter::All {
         Icon::OpenFolder
     } else {
         Icon::Tree
@@ -8994,7 +9231,7 @@ fn operation_accessible_name(operation: &WorktreeOperationRow) -> String {
 /// already names the outage, and a read now could only fail the same way.
 fn unreachable_project<'a>(
     project: &'a SidebarProject,
-    state: &SidebarState,
+    nav: &NavigationListState,
     stand_in: StandIn<'a>,
     compact: bool,
     modal_open: bool,
@@ -9028,7 +9265,7 @@ fn unreachable_project<'a>(
                 operation_rows(project, modal_open).collect()
             },
         },
-        state,
+        nav,
         compact,
         modal_open,
         sticky_viewport,
@@ -9041,7 +9278,7 @@ fn unreachable_project<'a>(
 /// Remove, in the place it will take once it loads.
 fn unavailable_project(
     project: &UnavailableProject,
-    state: &SidebarState,
+    nav: &NavigationListState,
     compact: bool,
     modal_open: bool,
     sticky_viewport: row_interaction::StickyViewport,
@@ -9063,7 +9300,7 @@ fn unavailable_project(
             selection: None,
             operations: Vec::new(),
         },
-        state,
+        nav,
         compact,
         modal_open,
         sticky_viewport,
@@ -9097,7 +9334,7 @@ struct StandInRow<'a> {
 /// room for buttons, reaches Remove.
 fn stand_in_row(
     row: StandInRow<'_>,
-    state: &SidebarState,
+    nav: &NavigationListState,
     compact: bool,
     modal_open: bool,
     sticky_viewport: row_interaction::StickyViewport,
@@ -9143,7 +9380,7 @@ fn stand_in_row(
             },
         )
     } else {
-        grid.content(row.icon, Some(name_label(row.name, &state.query)), None)
+        grid.content(row.icon, Some(name_label(row.name, &nav.query)), None)
     };
     let mut control = grid
         .control(content, false)
@@ -9155,7 +9392,7 @@ fn stand_in_row(
     let control = grid.mount(crate::interaction::tooltip(control, description.clone()));
     let control = stand_in_menu(control, retry.clone(), remove.clone());
     let header = match row.selection {
-        Some(selection) => RowInteraction::selectable(control, selection, state, !modal_open),
+        Some(selection) => RowInteraction::selectable(control, selection, nav, !modal_open),
         None => control,
     };
     if compact {
@@ -9276,11 +9513,11 @@ fn worktree_group_focus_id(project: ProjectId) -> widget::Id {
 
 fn worktree_group_row(
     project: &SidebarProject,
-    state: &SidebarState,
+    nav: &NavigationListState,
     compact: bool,
     modal_open: bool,
 ) -> Element<'static, SidebarAction> {
-    let expanded = state.worktree_group_expanded(project);
+    let expanded = nav.worktree_group_expanded(project);
     let count = project
         .worktrees
         .iter()
@@ -9289,11 +9526,11 @@ fn worktree_group_row(
     let attention = if expanded {
         AttentionSummary::default()
     } else {
-        state.grouped_attention(project)
+        nav.grouped_attention(project)
     };
     // Folded, the row speaks for the linked worktrees' rows, loop marks too.
     let scheduled = (!expanded)
-        .then(|| state.row_schedule(ScheduledRow::Worktrees(project.id)))
+        .then(|| nav.row_schedule(ScheduledRow::Worktrees(project.id)))
         .flatten();
     let mut name = format!(
         "{} Worktrees ({count}){}",
@@ -9371,9 +9608,9 @@ fn worktree_group_row(
 
 /// Whether the project's checkouts sit behind a "Worktrees" disclosure. The
 /// Attention list lists no checkout rows, so it has none to fold away.
-fn has_worktree_group(project: &SidebarProject, state: &SidebarState) -> bool {
-    state.filter != SidebarFilter::Attention
-        && state.worktree_display(project.id) == crate::settings::SidebarWorktrees::Grouped
+fn has_worktree_group(project: &SidebarProject, nav: &NavigationListState) -> bool {
+    nav.filter != SidebarFilter::Attention
+        && nav.worktree_display(project.id) == crate::settings::SidebarWorktrees::Grouped
         && project
             .worktrees
             .iter()
@@ -9395,18 +9632,18 @@ fn member_is_grouped(primary: Option<WorktreeId>, row: SelectionRow) -> bool {
 fn ordered_members<T>(
     members: &mut [T],
     project: &SidebarProject,
-    state: &SidebarState,
+    nav: &NavigationListState,
     row: impl Fn(&T) -> SelectionRow,
 ) {
-    if state.query.trim().is_empty() {
+    if nav.query.trim().is_empty() {
         apply_partial_navigation_order(members, &project.navigation_order, |entry| {
             navigation_item(project, row(entry))
         });
     } else {
-        let ranks = navigation_search_ranks(project, &fold(state.query.trim()));
+        let ranks = navigation_search_ranks(project, &fold(nav.query.trim()));
         members.sort_by_cached_key(|entry| ranks.get(&row(entry)).copied().unwrap_or(usize::MAX));
     }
-    if state.worktree_display(project.id) != crate::settings::SidebarWorktrees::Expanded {
+    if nav.worktree_display(project.id) != crate::settings::SidebarWorktrees::Expanded {
         // Stable partition preserves the relative channel and worktree orders.
         let primary = primary_worktree_id(project);
         members.sort_by_key(|entry| member_is_grouped(primary, row(entry)));
@@ -9416,7 +9653,7 @@ fn ordered_members<T>(
 fn member_rows(
     members: Vec<(SelectionRow, Element<'static, SidebarAction>)>,
     project: &SidebarProject,
-    state: &SidebarState,
+    nav: &NavigationListState,
     modal_open: bool,
 ) -> Element<'static, SidebarAction> {
     let ids = members.iter().map(|(row, _)| *row).collect();
@@ -9443,7 +9680,7 @@ fn member_rows(
         project.id,
         ids,
         disabled,
-        !modal_open && state.query.trim().is_empty(),
+        !modal_open && nav.query.trim().is_empty(),
     )
 }
 
@@ -9454,15 +9691,16 @@ fn member_rows(
 /// place the list draws, so the project stands in for it.
 fn header_selection(
     project: &SidebarProject,
-    state: &SidebarState,
+    nav: &NavigationListState,
+    drawn_followed_card: Option<CardId>,
     selection: Option<SidebarSelection>,
 ) -> Option<SidebarSelection> {
-    let lists_panes = state.lists_panes(project);
+    let lists_panes = nav.lists_panes(project);
     let named_by_row = project.channels.iter().any(|channel| channel.selected)
         || project
             .panes
             .iter()
-            .any(|card| state.follows_card(card) && state.draws_pane(project, card));
+            .any(|card| drawn_followed_card == Some(card.id) && nav.draws_pane(project, card));
     match selection.filter(|_| !named_by_row)? {
         SidebarSelection::Worktree { project_id, .. } if lists_panes => {
             Some(SidebarSelection::Project(project_id))
@@ -9475,7 +9713,7 @@ fn header_selection(
 /// shows: news of a pane a search leaves out, or of no pane at all. Folder
 /// roots and hidden checkouts need this on their header, or nobody shows it.
 fn undrawn_attention<'a>(
-    state: &SidebarState,
+    nav: &NavigationListState,
     project: ProjectId,
     channels: impl Iterator<Item = &'a SidebarChannel>,
     cards: impl Iterator<Item = &'a SidebarCard>,
@@ -9484,11 +9722,11 @@ fn undrawn_attention<'a>(
     // once: a channel can show a conversation the project does not count,
     // and two channels the same one, and taking that off again would hide
     // news of the project's own (#3558).
-    let mut drawn = state.channels_share_of_project(channels);
+    let mut drawn = nav.channels_share_of_project(channels);
     for card in cards {
         drawn.add(card.attention);
     }
-    state.project_attention(project).without(drawn)
+    nav.project_attention(project).without(drawn)
 }
 
 fn project_view<'a>(
@@ -9500,19 +9738,13 @@ fn project_view<'a>(
     sticky_viewport: row_interaction::StickyViewport,
 ) -> Element<'static, SidebarAction> {
     let entity = project.project;
+    let nav = project.nav;
     let chrome = &entity.chrome;
     let project_id = entity.id;
     if let Some(stand_in) = entity.stand_in() {
-        return unreachable_project(
-            entity,
-            project.state,
-            stand_in,
-            compact,
-            modal_open,
-            sticky_viewport,
-        );
+        return unreachable_project(entity, nav, stand_in, compact, modal_open, sticky_viewport);
     }
-    let selection = header_selection(entity, project.state, selection);
+    let selection = header_selection(entity, nav, project.drawn_followed_card, selection);
     if compact {
         return compact_project(project, expanded, selection, modal_open, sticky_viewport);
     }
@@ -9520,7 +9752,7 @@ fn project_view<'a>(
     let worktree_count = project.worktrees.len();
     let has_children =
         worktree_count > 0 || !project.channels.is_empty() || !project.cards.is_empty();
-    let attention_list = project.state.filter == SidebarFilter::Attention;
+    let attention_list = nav.filter == SidebarFilter::Attention;
     // Collapsed headers keep the aggregate over all children. The Attention
     // list gives every pane and channel it counts a row of its own, so an
     // expanded header there repeats none of it. Otherwise an expanded header
@@ -9529,33 +9761,27 @@ fn project_view<'a>(
     // display, and for hidden checkouts news of a pane a search leaves out
     // or of no pane at all.
     let header_attention = if !expanded {
-        project
-            .state
-            .shown_attention(project.state.project_attention(project_id))
+        nav.shown_attention(nav.project_attention(project_id))
     } else if attention_list {
         AttentionSummary::default()
-    } else if project.state.lists_panes(entity) || entity.kind == ProjectKind::Folder {
+    } else if nav.lists_panes(entity) || entity.kind == ProjectKind::Folder {
         undrawn_attention(
-            project.state,
+            nav,
             project_id,
             project.channels.iter().copied(),
             project.cards.iter().copied(),
         )
-    } else if !project.state.shows_checkouts(project_id) {
-        project.state.project_attention(project_id)
+    } else if !nav.shows_checkouts(project_id) {
+        nav.project_attention(project_id)
     } else {
         AttentionSummary::default()
     };
     // A folded header speaks for every row under it, loop marks too, and a
     // Folder's for its root, which has no row of its own.
     let scheduled = if !expanded {
-        project
-            .state
-            .row_schedule(ScheduledRow::Project(project_id))
+        nav.row_schedule(ScheduledRow::Project(project_id))
     } else if entity.kind == ProjectKind::Folder && !attention_list {
-        project
-            .state
-            .row_schedule(ScheduledRow::Worktree(project_id, folder_root(entity)))
+        nav.row_schedule(ScheduledRow::Worktree(project_id, folder_root(entity)))
     } else {
         None
     }
@@ -9563,7 +9789,7 @@ fn project_view<'a>(
     // A folded project says what it holds in words, so the count can't be
     // read as a count of the status mark beside it.
     let contents = (!expanded).then(|| {
-        let (others, noun) = if project.state.lists_panes(entity) {
+        let (others, noun) = if nav.lists_panes(entity) {
             (entity.panes.len(), "pane")
         } else {
             (entity.worktrees.len(), "worktree")
@@ -9575,7 +9801,7 @@ fn project_view<'a>(
         selection == Some(SidebarSelection::Project(project_id)),
         modal_open,
         false,
-        &project.state.query,
+        &nav.query,
         ProjectIdentityDetails {
             contents: contents
                 .as_ref()
@@ -9669,18 +9895,11 @@ fn project_view<'a>(
         true,
         entity.github_ready,
         project.menus,
-        project
-            .state
-            .rows
-            .group_size(SelectionRow::Project(project_id)),
-        project.state.checkout_choices(entity.id),
+        nav.rows.group_size(SelectionRow::Project(project_id)),
+        nav.checkout_choices(entity.id),
     );
-    let header = RowInteraction::selectable(
-        header,
-        SelectionRow::Project(project_id),
-        project.state,
-        !modal_open,
-    );
+    let header =
+        RowInteraction::selectable(header, SelectionRow::Project(project_id), nav, !modal_open);
     let mut column = widget::column::with_capacity(worktree_count + 2);
     for row in operation_rows(entity, modal_open) {
         column = column.push(row);
@@ -9695,21 +9914,16 @@ fn project_view<'a>(
                     channel_view(
                         entity,
                         channel,
-                        project.state.channel_listing(channel),
-                        project.state.shown_attention(channel.attention),
+                        nav.channel_listing(channel),
+                        nav.shown_attention(channel.attention),
                         modal_open,
                         false,
-                        project
-                            .state
-                            .rows
-                            .group_size(SelectionRow::Channel(channel.id)),
-                        &project.state.query,
-                        project
-                            .state
-                            .opens_in_new_slot(SelectionRow::Channel(channel.id)),
+                        nav.rows.group_size(SelectionRow::Channel(channel.id)),
+                        &nav.query,
+                        nav.opens_in_new_slot(SelectionRow::Channel(channel.id)),
                     ),
                     SelectionRow::Channel(channel.id),
-                    project.state,
+                    nav,
                     !modal_open && channel.deletion != Some(RowDeletion::Deleting),
                 ),
             ));
@@ -9717,7 +9931,7 @@ fn project_view<'a>(
         for &worktree in project
             .worktrees
             .iter()
-            .filter(|worktree| project.state.shows_worktree(entity, worktree))
+            .filter(|worktree| nav.shows_worktree(entity, worktree))
         {
             members.push((
                 SelectionRow::Worktree(project_id, worktree.id),
@@ -9730,17 +9944,15 @@ fn project_view<'a>(
                         modal_open,
                         entity.github_ready,
                         project.menus,
-                        project.state.worktree_row_state(project_id, worktree.id),
+                        nav.worktree_row_state(project_id, worktree.id),
                         false,
-                        project
-                            .state
-                            .rows
+                        nav.rows
                             .group_size(SelectionRow::Worktree(project_id, worktree.id)),
-                        &project.state.query,
-                        !project.state.hide_worktree_changes_icons,
+                        &nav.query,
+                        !nav.hide_worktree_changes_icons,
                     ),
                     SelectionRow::Worktree(project_id, worktree.id),
-                    project.state,
+                    nav,
                     !modal_open && worktree.deletion != Some(RowDeletion::Deleting),
                 ),
             ));
@@ -9748,20 +9960,27 @@ fn project_view<'a>(
         for card in &project.cards {
             members.push((
                 SelectionRow::Card(card.id),
-                card_view(entity, card, project.state, modal_open, false),
+                card_view(
+                    entity,
+                    card,
+                    nav,
+                    project.drawn_followed_card,
+                    modal_open,
+                    false,
+                ),
             ));
         }
-        ordered_members(&mut members, entity, project.state, |(row, _)| *row);
-        if has_worktree_group(entity, project.state) {
+        ordered_members(&mut members, entity, nav, |(row, _)| *row);
+        if has_worktree_group(entity, nav) {
             let primary = primary_worktree_id(entity);
             let (grouped, top): (Vec<_>, Vec<_>) = members
                 .into_iter()
                 .partition(|(row, _)| member_is_grouped(primary, *row));
-            column = column.push(member_rows(top, entity, project.state, modal_open));
-            column = column.push(worktree_group_row(entity, project.state, false, modal_open));
-            column = column.push(member_rows(grouped, entity, project.state, modal_open));
+            column = column.push(member_rows(top, entity, nav, modal_open));
+            column = column.push(worktree_group_row(entity, nav, false, modal_open));
+            column = column.push(member_rows(grouped, entity, nav, modal_open));
         } else {
-            column = column.push(member_rows(members, entity, project.state, modal_open));
+            column = column.push(member_rows(members, entity, nav, modal_open));
         }
     }
 
@@ -9810,17 +10029,17 @@ fn compact_project_identity(
     project: &SidebarProject,
     selected: bool,
     modal_open: bool,
-    state: &SidebarState,
+    nav: &NavigationListState,
     badge: Option<AttentionSummary>,
     scheduled: Option<&str>,
 ) -> Element<'static, SidebarAction> {
     let (initials, color) = project_identity(&project.name);
     let chip = rail::project_chip(project.avatar.as_ref(), initials, color, false);
-    let news = state.project_attention(project.id).description();
+    let news = nav.project_attention(project.id).description();
     let mut description = project.name.clone();
     for worktree in &project.worktrees {
         use std::fmt::Write as _;
-        let selected = state.selection
+        let selected = nav.selection
             == Some(SidebarSelection::Worktree {
                 project_id: project.id,
                 worktree_id: worktree.id,
@@ -9839,7 +10058,7 @@ fn compact_project_identity(
                 worktree.behind
             )
         );
-        let worktree_news = state
+        let worktree_news = nav
             .worktree_attention(project.id, worktree.id)
             .description();
         if !worktree_news.is_empty() {
@@ -9873,7 +10092,7 @@ fn compact_project_identity(
                 chip,
                 badge
                     .map_or_else(rail::Badges::default, |summary| {
-                        rail::Badges::attention(state.shown_attention(summary))
+                        rail::Badges::attention(nav.shown_attention(summary))
                     })
                     .scheduled(scheduled.is_some()),
             ),
@@ -9895,6 +10114,7 @@ fn compact_project<'a>(
     sticky_viewport: row_interaction::StickyViewport,
 ) -> Element<'static, SidebarAction> {
     let entity = project.project;
+    let nav = project.nav;
     let selected = matches!(
         selection,
         Some(SidebarSelection::Project(project_id))
@@ -9916,7 +10136,7 @@ fn compact_project<'a>(
         .channels
         .iter()
         .copied()
-        .filter(|channel| expanded && compact_rail_shows_channel(project.state, channel))
+        .filter(|channel| expanded && compact_rail_shows_channel(nav, channel))
         .collect();
     for channel in &drawn_channels {
         members.push((
@@ -9925,29 +10145,24 @@ fn compact_project<'a>(
                 channel_view(
                     entity,
                     channel,
-                    project.state.channel_listing(channel),
-                    project.state.shown_attention(channel.attention),
+                    nav.channel_listing(channel),
+                    nav.shown_attention(channel.attention),
                     modal_open,
                     true,
-                    project
-                        .state
-                        .rows
-                        .group_size(SelectionRow::Channel(channel.id)),
-                    &project.state.query,
-                    project
-                        .state
-                        .opens_in_new_slot(SelectionRow::Channel(channel.id)),
+                    nav.rows.group_size(SelectionRow::Channel(channel.id)),
+                    &nav.query,
+                    nav.opens_in_new_slot(SelectionRow::Channel(channel.id)),
                 ),
                 SelectionRow::Channel(channel.id),
-                project.state,
+                nav,
                 !modal_open && channel.deletion != Some(RowDeletion::Deleting),
             ),
         ));
     }
     for &worktree in project.worktrees.iter().filter(|worktree| {
         expanded
-            && project.state.shows_worktree(entity, worktree)
-            && compact_rail_shows_worktree(project.state, entity.id, worktree)
+            && nav.shows_worktree(entity, worktree)
+            && compact_rail_shows_worktree(nav, entity.id, worktree)
     }) {
         members.push((
             SelectionRow::Worktree(entity.id, worktree.id),
@@ -9960,17 +10175,15 @@ fn compact_project<'a>(
                     modal_open,
                     entity.github_ready,
                     project.menus,
-                    project.state.worktree_row_state(entity.id, worktree.id),
+                    nav.worktree_row_state(entity.id, worktree.id),
                     true,
-                    project
-                        .state
-                        .rows
+                    nav.rows
                         .group_size(SelectionRow::Worktree(entity.id, worktree.id)),
-                    &project.state.query,
-                    !project.state.hide_worktree_changes_icons,
+                    &nav.query,
+                    !nav.hide_worktree_changes_icons,
                 ),
                 SelectionRow::Worktree(entity.id, worktree.id),
-                project.state,
+                nav,
                 !modal_open && worktree.deletion != Some(RowDeletion::Deleting),
             ),
         ));
@@ -9978,11 +10191,18 @@ fn compact_project<'a>(
     for card in project.cards.iter().filter(|_| expanded) {
         members.push((
             SelectionRow::Card(card.id),
-            card_view(entity, card, project.state, modal_open, true),
+            card_view(
+                entity,
+                card,
+                nav,
+                project.drawn_followed_card,
+                modal_open,
+                true,
+            ),
         ));
     }
-    if !project.state.query.trim().is_empty() {
-        let ranks = navigation_search_ranks(entity, &fold(project.state.query.trim()));
+    if !nav.query.trim().is_empty() {
+        let ranks = navigation_search_ranks(entity, &fold(nav.query.trim()));
         members.sort_by_cached_key(|(row, _)| ranks.get(row).copied().unwrap_or(usize::MAX));
     }
     let has_children = !members.is_empty() || !entity.operations.is_empty();
@@ -9993,12 +10213,12 @@ fn compact_project<'a>(
     // row it counts, in its main section or In progress, so its chip
     // repeats none of them, as the expanded header does not.
     let badge = if members.is_empty() {
-        Some(project.state.project_attention(entity.id))
-    } else if project.state.lists_panes(entity)
-        || (entity.kind == ProjectKind::Folder && project.state.filter == SidebarFilter::All)
+        Some(nav.project_attention(entity.id))
+    } else if nav.lists_panes(entity)
+        || (entity.kind == ProjectKind::Folder && nav.filter == SidebarFilter::All)
     {
         Some(undrawn_attention(
-            project.state,
+            nav,
             entity.id,
             drawn_channels.iter().copied(),
             project.cards.iter().copied(),
@@ -10011,18 +10231,14 @@ fn compact_project<'a>(
             entity,
             selected,
             modal_open,
-            project.state,
+            nav,
             badge,
             // A chip with nothing under it speaks for every row it folds,
             // and a Folder's in All for its root.
             if members.is_empty() {
-                project.state.row_schedule(ScheduledRow::Project(entity.id))
-            } else if entity.kind == ProjectKind::Folder
-                && project.state.filter == SidebarFilter::All
-            {
-                project
-                    .state
-                    .row_schedule(ScheduledRow::Worktree(entity.id, folder_root(entity)))
+                nav.row_schedule(ScheduledRow::Project(entity.id))
+            } else if entity.kind == ProjectKind::Folder && nav.filter == SidebarFilter::All {
+                nav.row_schedule(ScheduledRow::Worktree(entity.id, folder_root(entity)))
             } else {
                 None
             },
@@ -10034,32 +10250,25 @@ fn compact_project<'a>(
         true,
         entity.github_ready,
         project.menus,
-        project
-            .state
-            .rows
-            .group_size(SelectionRow::Project(entity.id)),
-        project.state.checkout_choices(entity.id),
+        nav.rows.group_size(SelectionRow::Project(entity.id)),
+        nav.checkout_choices(entity.id),
     );
-    let header = RowInteraction::selectable(
-        header,
-        SelectionRow::Project(entity.id),
-        project.state,
-        !modal_open,
-    );
+    let header =
+        RowInteraction::selectable(header, SelectionRow::Project(entity.id), nav, !modal_open);
     let primary = primary_worktree_id(entity);
-    if project.state.worktree_display(entity.id) != crate::settings::SidebarWorktrees::Expanded {
+    if nav.worktree_display(entity.id) != crate::settings::SidebarWorktrees::Expanded {
         members.sort_by_key(|(row, _)| member_is_grouped(primary, *row));
     }
-    let mut group_pending = expanded && has_worktree_group(entity, project.state);
+    let mut group_pending = expanded && has_worktree_group(entity, nav);
     for (row, member) in members {
         if group_pending && member_is_grouped(primary, row) {
-            column = column.push(worktree_group_row(entity, project.state, true, modal_open));
+            column = column.push(worktree_group_row(entity, nav, true, modal_open));
             group_pending = false;
         }
         column = column.push(member);
     }
     if group_pending {
-        column = column.push(worktree_group_row(entity, project.state, true, modal_open));
+        column = column.push(worktree_group_row(entity, nav, true, modal_open));
     }
     rail::group(
         RowInteraction::group(header, column.into(), sticky_viewport),
@@ -10898,17 +11107,18 @@ fn titled_label(
 fn card_view(
     project: &SidebarProject,
     card: &SidebarCard,
-    state: &SidebarState,
+    nav: &NavigationListState,
+    drawn_followed_card: Option<CardId>,
     modal_open: bool,
     compact: bool,
 ) -> Element<'static, SidebarAction> {
     let grid = RowGrid::child(compact);
-    let listing = state.card_listing(card);
+    let listing = nav.card_listing(card);
     let ink = RowInk::Full.listed(listing);
     let checkout = card.checkout(project);
     let glyph = child_glyph(card.icon(), GlyphTone::Ink(ink), compact);
-    let shown = state.shown_attention(card.attention);
-    let scheduled = state.row_schedule(ScheduledRow::Card(card.id));
+    let shown = nav.shown_attention(card.attention);
+    let scheduled = nav.row_schedule(ScheduledRow::Card(card.id));
     let content = if compact {
         grid.rail(
             glyph,
@@ -10917,7 +11127,7 @@ fn card_view(
     } else {
         grid.content(
             glyph,
-            Some(titled_label(&card.title, checkout, &state.query, ink)),
+            Some(titled_label(&card.title, checkout, &nav.query, ink)),
             attention_status(shown, StatusTooltip::Row)
                 .or_else(|| scheduled.map(|_| scheduled_status()))
                 .map(|status| status.element),
@@ -10951,10 +11161,10 @@ fn card_view(
         tip.push('\n');
         tip.push_str(&scheduled_line(scheduled));
     }
-    let new_slot = state.opens_in_new_slot(SelectionRow::Card(card.id));
+    let new_slot = nav.opens_in_new_slot(SelectionRow::Card(card.id));
     let tip = with_new_slot_hint(Cow::Owned(tip), new_slot).into_owned();
     let control = grid
-        .control(content, state.follows_card(card))
+        .control(content, drawn_followed_card == Some(card.id))
         .id(card.open_id.clone())
         .name(name)
         .on_press_maybe(gated(
@@ -10969,7 +11179,7 @@ fn card_view(
             new_slot,
         )),
         SelectionRow::Card(card.id),
-        state,
+        nav,
         !modal_open,
     )
 }
@@ -11012,7 +11222,7 @@ pub fn in_progress_holds_focus(
             operation::Outcome::Some(self.inside)
         }
     }
-    let rows = in_progress_rows(model, state, compact)
+    let rows = in_progress_rows(&model.projects, &state.nav, compact)
         .into_iter()
         .map(|row| selection_row_focus_id(row.row()))
         .collect();
@@ -11073,11 +11283,12 @@ fn focused_row_probe(
 /// the user can fold; folded, the header's spinner still says work goes on.
 fn in_progress_section(
     rows: &[InProgressRow<'_>],
-    state: &SidebarState,
+    nav: &NavigationListState,
+    drawn_followed_card: Option<CardId>,
     compact: bool,
     modal_open: bool,
 ) -> Element<'static, SidebarAction> {
-    let collapsed = state.in_progress_collapsed;
+    let collapsed = nav.in_progress_collapsed;
     let count = rows.len();
     // A channel can have more than one agent at work, so the header counts
     // agents, as its accessible name does, rather than the rows below it.
@@ -11135,7 +11346,13 @@ fn in_progress_section(
         .push(grid.mount(crate::interaction::tooltip(header, name)));
     if !collapsed {
         for row in rows {
-            column = column.push(in_progress_row(*row, state, compact, modal_open));
+            column = column.push(in_progress_row(
+                *row,
+                nav,
+                drawn_followed_card,
+                compact,
+                modal_open,
+            ));
         }
     }
     if compact {
@@ -11151,7 +11368,8 @@ fn in_progress_section(
 /// a pane also its checkout: "Claude Code · cagents › fix-sidebar".
 fn in_progress_row(
     row: InProgressRow<'_>,
-    state: &SidebarState,
+    nav: &NavigationListState,
+    drawn_followed_card: Option<CardId>,
     compact: bool,
     modal_open: bool,
 ) -> Element<'static, SidebarAction> {
@@ -11172,7 +11390,7 @@ fn in_progress_row(
             &card.title,
             card.icon(),
             card.attention,
-            state.follows_card(card),
+            drawn_followed_card == Some(card.id),
             card.open_id.clone(),
             row_open(navigation::Current::Card(row.project, card)),
         ),
@@ -11183,12 +11401,7 @@ fn in_progress_row(
     } else {
         grid.content(
             glyph,
-            Some(titled_label(
-                title,
-                Some(&place),
-                &state.query,
-                RowInk::Full,
-            )),
+            Some(titled_label(title, Some(&place), &nav.query, RowInk::Full)),
             attention_status(attention, StatusTooltip::Row).map(|status| status.element),
         )
     };
@@ -11199,24 +11412,24 @@ fn in_progress_row(
         .name(format!("Open {kind} {title} in {place}, {news}"))
         .on_press_maybe(gated(action, modal_open));
     let tip = format!("{title} · {place}\n{news}");
-    let tip = with_new_slot_hint(Cow::Owned(tip), state.opens_in_new_slot(row.row())).into_owned();
+    let tip = with_new_slot_hint(Cow::Owned(tip), nav.opens_in_new_slot(row.row())).into_owned();
     let control = grid.mount(crate::interaction::tooltip(control, tip));
     let control = match row.item {
         InProgressItem::Channel(channel) => channel_context_controls(
             control,
             channel.id,
             modal_open,
-            state.rows.group_size(SelectionRow::Channel(channel.id)),
-            state.opens_in_new_slot(SelectionRow::Channel(channel.id)),
+            nav.rows.group_size(SelectionRow::Channel(channel.id)),
+            nav.opens_in_new_slot(SelectionRow::Channel(channel.id)),
         ),
         InProgressItem::Card(card) => card_context_controls(
             control,
             card.id,
             modal_open,
-            state.opens_in_new_slot(SelectionRow::Card(card.id)),
+            nav.opens_in_new_slot(SelectionRow::Card(card.id)),
         ),
     };
-    RowInteraction::selectable(control, row.row(), state, !modal_open)
+    RowInteraction::selectable(control, row.row(), nav, !modal_open)
 }
 
 /// Keep the row's primary button and its destructive quick action separate.
@@ -16648,7 +16861,8 @@ struct FilteredProject<'a> {
     /// project's checkouts are hidden.
     cards: Vec<&'a SidebarCard>,
     menus: ProjectMenus<'a>,
-    state: &'a SidebarState,
+    nav: &'a NavigationListState,
+    drawn_followed_card: Option<CardId>,
 }
 
 /// Cache each visible row's rank once. Newly created channels precede the
@@ -16750,19 +16964,19 @@ fn navigation_search_ranks(
 /// limit still stops after its news is read), live agents, deletions, and
 /// rows the Attention list keeps in place. Drawing and keyboard order both
 /// ask this, so the two cannot disagree about which rows exist.
-fn compact_rail_shows_channel(state: &SidebarState, channel: &SidebarChannel) -> bool {
+fn compact_rail_shows_channel(nav: &NavigationListState, channel: &SidebarChannel) -> bool {
     let row = SelectionRow::Channel(channel.id);
     // The Attention list holds only channels worth a glance.
-    state.filter == SidebarFilter::Attention
-        || compact_rail_searching(state)
+    nav.filter == SidebarFilter::Attention
+        || compact_rail_searching(nav)
         || channel.selected
         || channel.deletion.is_some()
         || rail_holds(
-            state,
+            nav,
             row,
             channel.needs_attention()
                 || channel.activity.is_some()
-                || state.retained_in_attention(row),
+                || nav.retained_in_attention(row),
             channel.attention.waits_on_user()
                 || channel
                     .activity
@@ -16776,9 +16990,9 @@ fn compact_rail_shows_channel(state: &SidebarState, channel: &SidebarChannel) ->
 /// joins at once. Other news waits for the pointer to leave: the rail keeps
 /// its rows in list order, so a row joining above the one under the pointer
 /// would push that one down (#4770).
-fn rail_holds(state: &SidebarState, row: SelectionRow, news: bool, asks: bool) -> bool {
-    match state.list_hold.get() {
-        Some(hold) if !compact_rail_searching(state) => hold.rail.contains(&row) || (news && asks),
+fn rail_holds(nav: &NavigationListState, row: SelectionRow, news: bool, asks: bool) -> bool {
+    match nav.list_hold.get() {
+        Some(hold) if !compact_rail_searching(nav) => hold.rail.contains(&row) || (news && asks),
         _ => news,
     }
 }
@@ -16786,30 +17000,30 @@ fn rail_holds(state: &SidebarState, row: SelectionRow, news: bool, asks: bool) -
 /// [`compact_rail_shows_channel`], for a worktree. A worktree with open panes
 /// counts as where the user is: the rail is how they switch back to it.
 fn compact_rail_shows_worktree(
-    state: &SidebarState,
+    nav: &NavigationListState,
     project: ProjectId,
     worktree: &SidebarWorktree,
 ) -> bool {
-    let activity = state.agent_activity(project, worktree.id);
-    compact_rail_searching(state)
-        || state.drawn_selection()
+    let activity = nav.agent_activity(project, worktree.id);
+    compact_rail_searching(nav)
+        || nav.drawn_selection()
             == Some(SidebarSelection::Worktree {
                 project_id: project,
                 worktree_id: worktree.id,
             })
-        || state.worktree_has_panes(project, worktree.id)
+        || nav.worktree_has_panes(project, worktree.id)
         || worktree.deletion.is_some()
         || rail_holds(
-            state,
+            nav,
             SelectionRow::Worktree(project, worktree.id),
-            state.has_agent_update(project, worktree.id) || activity.is_some(),
+            nav.has_agent_update(project, worktree.id) || activity.is_some(),
             activity.is_some_and(crate::agent::ActivityState::waits_on_user),
         )
 }
 
 /// The rail searches only while its popover holds the query.
-fn compact_rail_searching(state: &SidebarState) -> bool {
-    state.controls_expanded && !state.query.trim().is_empty()
+fn compact_rail_searching(nav: &NavigationListState) -> bool {
+    nav.controls_expanded && !nav.query.trim().is_empty()
 }
 
 /// The selectable rows actually drawn, including disclosure and filter state.
@@ -16818,18 +17032,25 @@ pub fn visible_selection_rows(
     state: &SidebarState,
     compact: bool,
 ) -> Vec<SelectionRow> {
-    let searching = (!compact || state.controls_expanded) && !state.query.trim().is_empty();
+    let nav = &state.nav;
+    let searching = (!compact || nav.controls_expanded) && !nav.query.trim().is_empty();
     let mut rows = Vec::new();
-    for project in filtered_projects(model, state, compact) {
+    for project in filtered_projects(
+        &model.projects,
+        model.project_menus(),
+        nav,
+        state.drawn_followed_card(),
+        compact,
+    ) {
         rows.push(SelectionRow::Project(project.project.id));
-        if searching || !state.collapsed_projects.contains(&project.project.id) {
+        if searching || !nav.collapsed_projects.contains(&project.project.id) {
             let first = rows.len();
             rows.extend(
                 project
                     .channels
                     .iter()
                     .filter(|channel| channel.deletion != Some(RowDeletion::Deleting))
-                    .filter(|channel| !compact || compact_rail_shows_channel(state, channel))
+                    .filter(|channel| !compact || compact_rail_shows_channel(nav, channel))
                     .map(|channel| SelectionRow::Channel(channel.id)),
             );
             rows.extend(
@@ -16837,33 +17058,33 @@ pub fn visible_selection_rows(
                     .worktrees
                     .iter()
                     .filter(|worktree| worktree.deletion != Some(RowDeletion::Deleting))
-                    .filter(|worktree| state.shows_worktree(project.project, worktree))
+                    .filter(|worktree| nav.shows_worktree(project.project, worktree))
                     .filter(|worktree| {
-                        !compact || compact_rail_shows_worktree(state, project.project.id, worktree)
+                        !compact || compact_rail_shows_worktree(nav, project.project.id, worktree)
                     })
                     .map(|worktree| SelectionRow::Worktree(project.project.id, worktree.id)),
             );
             rows.extend(project.cards.iter().map(|card| SelectionRow::Card(card.id)));
             if compact {
                 if searching {
-                    let ranks = navigation_search_ranks(project.project, &fold(state.query.trim()));
+                    let ranks = navigation_search_ranks(project.project, &fold(nav.query.trim()));
                     rows[first..]
                         .sort_by_cached_key(|row| ranks.get(row).copied().unwrap_or(usize::MAX));
                 }
-                if state.worktree_display(project.project.id)
+                if nav.worktree_display(project.project.id)
                     != crate::settings::SidebarWorktrees::Expanded
                 {
                     let primary = primary_worktree_id(project.project);
                     rows[first..].sort_by_key(|row| member_is_grouped(primary, *row));
                 }
             } else {
-                ordered_members(&mut rows[first..], project.project, state, |row| *row);
+                ordered_members(&mut rows[first..], project.project, nav, |row| *row);
             }
         }
     }
-    if !state.in_progress_collapsed {
+    if !nav.in_progress_collapsed {
         rows.extend(
-            in_progress_rows(model, state, compact)
+            in_progress_rows(&model.projects, nav, compact)
                 .into_iter()
                 .map(InProgressRow::row),
         );
@@ -16874,22 +17095,23 @@ pub fn visible_selection_rows(
 /// A compact query applies only while its search popover is available.
 /// Closing the controls clears the query anyway; this keeps a query restored
 /// from an older saved view from filtering the rail invisibly.
-fn project_filter_query(state: &SidebarState, compact: bool) -> Box<str> {
-    if compact && !state.controls_expanded {
+fn project_filter_query(nav: &NavigationListState, compact: bool) -> Box<str> {
+    if compact && !nav.controls_expanded {
         fold("")
     } else {
-        fold(state.query.trim())
+        fold(nav.query.trim())
     }
 }
 
 fn filtered_projects<'a>(
-    model: &'a SidebarModel,
-    state: &'a SidebarState,
+    projects: &'a [SidebarProject],
+    menus: ProjectMenus<'a>,
+    nav: &'a NavigationListState,
+    drawn_followed_card: Option<CardId>,
     compact: bool,
 ) -> Vec<FilteredProject<'a>> {
-    let query = project_filter_query(state, compact);
-    let mut filtered: Vec<_> = model
-        .projects
+    let query = project_filter_query(nav, compact);
+    let mut filtered: Vec<_> = projects
         .iter()
         .filter_map(|project| {
             let project_matches = query.is_empty() || project.matches(query.as_ref());
@@ -16908,8 +17130,9 @@ fn filtered_projects<'a>(
                         worktrees: Vec::new(),
                         channels: Vec::new(),
                         cards: Vec::new(),
-                        menus: model.project_menus(),
-                        state,
+                        menus,
+                        nav,
+                        drawn_followed_card,
                     },
                 );
             }
@@ -16917,20 +17140,20 @@ fn filtered_projects<'a>(
                 channels_in_display_order(project.channels.iter().filter(|channel| {
                     (project_matches
                         || search_score(&channel.folded_title, query.as_ref()).is_some())
-                        && match state.filter {
+                        && match nav.filter {
                             SidebarFilter::All => true,
-                            SidebarFilter::Attention => state.lists_channel(channel),
+                            SidebarFilter::Attention => nav.lists_channel(channel),
                         }
                 }));
             // The Attention list names the panes needing the user instead of
             // their checkouts; hidden checkouts give way to every open pane.
-            let lists_panes = state.lists_panes(project);
-            let mut cards = if state.filter == SidebarFilter::Attention || lists_panes {
+            let lists_panes = nav.lists_panes(project);
+            let mut cards = if nav.filter == SidebarFilter::Attention || lists_panes {
                 cards_in_display_order(
                     project,
-                    state.worktree_sort,
+                    nav.worktree_sort,
                     project.panes.iter().filter(|card| {
-                        (lists_panes || state.lists_card(card))
+                        (lists_panes || nav.lists_card(card))
                             && (project_matches
                                 || card.search_rank(project, query.as_ref()).is_some())
                     }),
@@ -16938,16 +17161,16 @@ fn filtered_projects<'a>(
             } else {
                 Vec::new()
             };
-            let shows_checkouts = state.shows_checkouts(project.id);
+            let shows_checkouts = nav.shows_checkouts(project.id);
             let mut worktrees = worktrees_in_display_order(
                 project,
-                state.worktree_sort,
+                nav.worktree_sort,
                 project
                     .worktrees
                     .iter()
-                    .filter(|_| shows_checkouts && state.filter == SidebarFilter::All)
+                    .filter(|_| shows_checkouts && nav.filter == SidebarFilter::All)
                     .filter(|worktree| {
-                        state.selected_worktree(project) == Some(worktree.id)
+                        nav.selected_worktree(project) == Some(worktree.id)
                             || project_matches
                             || worktree.matches(query.as_ref())
                     }),
@@ -16960,7 +17183,7 @@ fn filtered_projects<'a>(
                     .sort_by_key(|worktree| worktree.search_rank(&query).unwrap_or(usize::MAX));
                 cards.sort_by_key(|card| card.search_rank(project, &query).unwrap_or(usize::MAX));
             }
-            let visible = match state.filter {
+            let visible = match nav.filter {
                 SidebarFilter::All => {
                     project_matches
                         || !worktrees.is_empty()
@@ -16974,8 +17197,9 @@ fn filtered_projects<'a>(
                 worktrees,
                 channels,
                 cards,
-                menus: model.project_menus(),
-                state,
+                menus,
+                nav,
+                drawn_followed_card,
             })
         })
         .collect();
@@ -17146,7 +17370,14 @@ struct ListHold {
 impl ListHold {
     /// What `state`, holding nothing, shows of `model` now.
     fn capture(model: &SidebarModel, state: &SidebarState, compact: bool) -> Self {
-        let projects = filtered_projects(model, state, compact);
+        let nav = &state.nav;
+        let projects = filtered_projects(
+            &model.projects,
+            model.project_menus(),
+            nav,
+            state.drawn_followed_card(),
+            compact,
+        );
         let mut hold = Self {
             in_progress: crate::interaction::hover_hold::Held::new(
                 state
@@ -17157,21 +17388,21 @@ impl ListHold {
             ..Self::default()
         };
         if compact {
-            hold.rail = Self::rail_rows(model, state).collect();
+            hold.rail = Self::rail_rows(&model.projects, nav).collect();
         }
         for project in projects {
             hold.listed.extend(
                 project
                     .channels
                     .iter()
-                    .filter(|channel| state.lists_channel(channel))
+                    .filter(|channel| nav.lists_channel(channel))
                     .map(|channel| SelectionRow::Channel(channel.id)),
             );
             hold.listed.extend(
                 project
                     .cards
                     .iter()
-                    .filter(|card| state.lists_card(card))
+                    .filter(|card| nav.lists_card(card))
                     .map(|card| SelectionRow::Card(card.id)),
             );
         }
@@ -17180,25 +17411,22 @@ impl ListHold {
 
     /// The channel and worktree rows the compact rail draws now.
     fn rail_rows<'a>(
-        model: &'a SidebarModel,
-        state: &'a SidebarState,
+        projects: &'a [SidebarProject],
+        nav: &'a NavigationListState,
     ) -> impl Iterator<Item = SelectionRow> + 'a {
-        model
-            .projects
+        projects
             .iter()
             .filter(|project| project.stand_in().is_none())
             .flat_map(move |project| {
                 let channels = project
                     .channels
                     .iter()
-                    .filter(move |channel| compact_rail_shows_channel(state, channel))
+                    .filter(move |channel| compact_rail_shows_channel(nav, channel))
                     .map(|channel| SelectionRow::Channel(channel.id));
                 let worktrees = project
                     .worktrees
                     .iter()
-                    .filter(move |worktree| {
-                        compact_rail_shows_worktree(state, project.id, worktree)
-                    })
+                    .filter(move |worktree| compact_rail_shows_worktree(nav, project.id, worktree))
                     .map(move |worktree| SelectionRow::Worktree(project.id, worktree.id));
                 channels.chain(worktrees)
             })
@@ -17267,41 +17495,46 @@ pub fn pane_row_place(
     compact: bool,
     row: SelectionRow,
 ) -> Option<PaneRowPlace> {
-    filtered_projects(model, state, compact)
-        .iter()
-        .find(|project| match row {
-            SelectionRow::Card(card) => project.cards.iter().any(|row| row.id == card),
-            SelectionRow::Channel(channel) => project.channels.iter().any(|row| row.id == channel),
-            SelectionRow::Project(_) | SelectionRow::Worktree(..) => false,
-        })
-        .map(|project| PaneRowPlace::Project(project.project.id))
-        .or_else(|| {
-            in_progress_rows(model, state, compact)
-                .into_iter()
-                .any(|candidate| candidate.row() == row)
-                .then_some(PaneRowPlace::InProgress)
-        })
+    filtered_projects(
+        &model.projects,
+        model.project_menus(),
+        &state.nav,
+        state.drawn_followed_card(),
+        compact,
+    )
+    .iter()
+    .find(|project| match row {
+        SelectionRow::Card(card) => project.cards.iter().any(|row| row.id == card),
+        SelectionRow::Channel(channel) => project.channels.iter().any(|row| row.id == channel),
+        SelectionRow::Project(_) | SelectionRow::Worktree(..) => false,
+    })
+    .map(|project| PaneRowPlace::Project(project.project.id))
+    .or_else(|| {
+        in_progress_rows(&model.projects, &state.nav, compact)
+            .into_iter()
+            .any(|candidate| candidate.row() == row)
+            .then_some(PaneRowPlace::InProgress)
+    })
 }
 
 /// The Attention list's "In progress" rows, in project order and then each
 /// project's own row order. A row here is never also in the main list: that
 /// one holds whatever needs the user or was dealt with there.
 fn in_progress_rows<'a>(
-    model: &'a SidebarModel,
-    state: &SidebarState,
+    projects: &'a [SidebarProject],
+    nav: &NavigationListState,
     compact: bool,
 ) -> Vec<InProgressRow<'a>> {
-    if state.filter != SidebarFilter::Attention {
+    if nav.filter != SidebarFilter::Attention {
         return Vec::new();
     }
-    let query = if compact && !state.controls_expanded {
+    let query = if compact && !nav.controls_expanded {
         fold("")
     } else {
-        fold(state.query.trim())
+        fold(nav.query.trim())
     };
     let mut rows = Vec::new();
-    let reachable = model
-        .projects
+    let reachable = projects
         .iter()
         .filter(|project| project.stand_in().is_none());
     for project in reachable.clone() {
@@ -17312,7 +17545,7 @@ fn in_progress_rows<'a>(
             channels_in_display_order(project.channels.iter().filter(|channel| {
                 channel.deletion != Some(RowDeletion::Deleting)
                     && channel.attention.only_working()
-                    && !state.lists_channel(channel)
+                    && !nav.lists_channel(channel)
                     && matches(&channel.folded_title)
             }))
             .into_iter()
@@ -17324,10 +17557,10 @@ fn in_progress_rows<'a>(
         rows.extend(
             cards_in_display_order(
                 project,
-                state.worktree_sort,
+                nav.worktree_sort,
                 project.panes.iter().filter(|card| {
                     card.attention.only_working()
-                        && !state.lists_card(card)
+                        && !nav.lists_card(card)
                         && (project_matches || card.search_rank(project, query.as_ref()).is_some())
                 }),
             )
@@ -17338,11 +17571,7 @@ fn in_progress_rows<'a>(
             }),
         );
     }
-    let Some(hold) = state
-        .list_hold
-        .get()
-        .filter(|_| !state.in_progress_collapsed)
-    else {
+    let Some(hold) = nav.list_hold.get().filter(|_| !nav.in_progress_collapsed) else {
         return rows;
     };
     // Held rows keep their slots whatever their agents have done since;
@@ -17410,7 +17639,7 @@ pub fn workspace_rows<'a>(
                 .map(|channel| Current::Channel(project, channel)),
         );
         destinations.extend(
-            worktrees_in_display_order(project, state.worktree_sort, &project.worktrees)
+            worktrees_in_display_order(project, state.nav.worktree_sort, &project.worktrees)
                 .into_iter()
                 .filter(|worktree| worktree.deletion != Some(RowDeletion::Deleting))
                 .map(|worktree| Current::Worktree(project, worktree)),
@@ -17879,17 +18108,17 @@ mod row_interaction {
         pub(super) fn selectable(
             content: Element<'a, SidebarAction>,
             row: super::SelectionRow,
-            state: &super::SidebarState,
+            nav: &super::NavigationListState,
             enabled: bool,
         ) -> Element<'a, SidebarAction> {
             Element::new(Self {
                 children: vec![content],
                 kind: Kind::Selectable {
                     row,
-                    selected: state.rows.contains(row),
-                    any_selected: !state.rows.is_empty(),
+                    selected: nav.rows.contains(row),
+                    any_selected: !nav.rows.is_empty(),
                     enabled,
-                    new_slot: state.opens_in_new_slot(row),
+                    new_slot: nav.opens_in_new_slot(row),
                 },
             })
         }

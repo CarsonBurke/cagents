@@ -13582,7 +13582,6 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
             .unwrap_or_default(),
         card_chrome: HashMap::new(),
         card_indices: card_index::CardIndex::default(),
-        navigation_cache: sidebar::NavigationCache::default(),
         place_index: inspector_activity::PlaceIndex::default(),
         palette: palette_ui::State::default(),
         commands: command_ui::Commands::default(),

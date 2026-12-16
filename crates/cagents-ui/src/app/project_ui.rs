@@ -1675,7 +1675,12 @@ impl Cagents {
                 Ok(editors) => {
                     let choices: Vec<_> =
                         editors.iter().map(|editor| editor.choice.clone()).collect();
-                    self.sidebar_model.external_editors = choices.clone();
+                    if *self.sidebar_model.external_editors != choices {
+                        sidebar::SharedRevisioned::set(
+                            &mut self.sidebar_model.external_editors,
+                            choices.clone(),
+                        );
+                    }
                     for runtime in self.cards.values_mut() {
                         if let CardRuntime::Repository(runtime) = runtime {
                             runtime.set_external_editors(choices.clone());

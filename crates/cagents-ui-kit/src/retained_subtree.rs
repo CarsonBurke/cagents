@@ -510,6 +510,14 @@ where
                             .expect("retained subtree props present during diff");
                         let element = build(&props);
                         state.rebuild(child, props, element);
+                    } else if let Some((kept_props, _)) = &mut state.retained
+                        && let Some(fresh_props) = props.borrow_mut().take()
+                    {
+                        // Adopt the equal incoming props so revision-fast
+                        // wrappers (like `SharedRevisioned`) pick up a new
+                        // revision after a no-op mutable borrow and release
+                        // older shared allocations immediately.
+                        *kept_props = fresh_props;
                     }
                 }
                 Source::RetainedWithLayout {
@@ -1808,5 +1816,94 @@ mod tests {
         let cache = ui.into_cache();
         // And move back without panicking or losing state.
         let _ui = UserInterface::build(frame(true), bounds, cache, &mut renderer);
+    }
+
+    #[test]
+    fn view_pure_adopts_equal_props_on_cache_hit() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        thread_local! {
+            static BUILDS: Cell<usize> = const { Cell::new(0) };
+        }
+        BUILDS.with(|b| b.set(0));
+
+        struct RevisionedProps {
+            revision: u64,
+            value: u32,
+            _token: std::sync::Arc<u32>,
+            comparisons: Rc<Cell<usize>>,
+        }
+
+        impl PartialEq for RevisionedProps {
+            fn eq(&self, other: &Self) -> bool {
+                if self.revision == other.revision {
+                    return true;
+                }
+                self.comparisons.set(self.comparisons.get() + 1);
+                self.value == other.value
+            }
+        }
+
+        fn build(props: &RevisionedProps) -> Element<'static, ()> {
+            BUILDS.with(|b| b.set(b.get() + 1));
+            cosmic::iced::widget::Space::new()
+                .width(props.value as f32)
+                .height(10.0)
+                .into()
+        }
+
+        let comparisons = Rc::new(Cell::new(0));
+        let make = |revision, value, token: std::sync::Arc<u32>| {
+            view_pure(
+                RevisionedProps {
+                    revision,
+                    value,
+                    _token: token,
+                    comparisons: Rc::clone(&comparisons),
+                },
+                build,
+            )
+        };
+
+        let first_token = std::sync::Arc::new(1);
+        let first_weak = std::sync::Arc::downgrade(&first_token);
+        let first = make(1, 40, first_token);
+        let mut tree = Tree::new(&first);
+        drop(first);
+        assert_eq!(BUILDS.with(Cell::get), 1);
+        assert!(
+            first_weak.upgrade().is_some(),
+            "retained props should hold the first Arc"
+        );
+
+        // Same revision: zero content comparisons, zero rebuilds.
+        let mut same = make(1, 40, std::sync::Arc::new(2));
+        tree.diff(same.as_widget_mut());
+        assert_eq!(comparisons.get(), 0);
+        assert_eq!(BUILDS.with(Cell::get), 1);
+        assert!(
+            first_weak.upgrade().is_none(),
+            "adopting equal incoming props must release the previous Arc"
+        );
+
+        // New revision with equal content: compares once, adopts revision 2, zero rebuilds.
+        let rev2_token = std::sync::Arc::new(3);
+        let mut bumped = make(2, 40, std::sync::Arc::clone(&rev2_token));
+        tree.diff(bumped.as_widget_mut());
+        assert_eq!(comparisons.get(), 1);
+        assert_eq!(BUILDS.with(Cell::get), 1);
+
+        // Subsequent frame at revision 2 hits O(1) without comparing again.
+        let mut settled = make(2, 40, rev2_token);
+        tree.diff(settled.as_widget_mut());
+        assert_eq!(comparisons.get(), 1);
+        assert_eq!(BUILDS.with(Cell::get), 1);
+
+        // Actual content change rebuilds once.
+        let mut changed = make(3, 80, std::sync::Arc::new(4));
+        tree.diff(changed.as_widget_mut());
+        assert_eq!(comparisons.get(), 2);
+        assert_eq!(BUILDS.with(Cell::get), 2);
     }
 }

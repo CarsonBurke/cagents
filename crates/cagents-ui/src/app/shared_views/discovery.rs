@@ -43,7 +43,7 @@
 use super::settlement::KeyChanges;
 use super::*;
 use crate::revision::next_revision;
-use crate::sidebar::{Revisioned, SidebarProject};
+use crate::sidebar::{Revisioned, SharedRevisioned, SidebarProject};
 use std::sync::atomic::Ordering::Relaxed;
 
 /// Startup checks repeatedly ask about admission while the pane and view
@@ -70,7 +70,7 @@ impl StartupScopes {
     pub(super) fn get<'a>(app: &Cagents, cache: &'a mut Option<Self>) -> &'a [Scope] {
         let inputs = StartupScopeInputs {
             roots: app.known_worktree_roots.generation(),
-            projects: Revisioned::revision(&app.sidebar_model.projects),
+            projects: SharedRevisioned::revision(&app.sidebar_model.projects),
             cards: app.durable.cards.revision(),
             filing: Revisioned::revision(&app.durable.card_scopes),
             owners: Revisioned::revision(&app.worktree_owners),
@@ -553,7 +553,7 @@ impl Cagents {
     fn refresh_view_topology(&self, discovery: &mut ViewDiscovery) -> u64 {
         let roots_generation = self.known_worktree_roots.generation();
         let projects = &self.sidebar_model.projects;
-        let projects_revision = Revisioned::revision(projects);
+        let projects_revision = SharedRevisioned::revision(projects);
         if let Some(topology) = &discovery.topology
             && topology.roots_generation == roots_generation
             && (topology.projects_revision.load(Relaxed) == projects_revision
