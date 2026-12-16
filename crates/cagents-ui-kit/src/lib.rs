@@ -68,6 +68,7 @@ pub mod repository_widget;
 pub mod retained_subtree;
 #[doc(hidden)]
 pub mod revision;
+pub mod section_reorder;
 pub mod settings_widgets;
 pub mod shortcut_hints;
 pub mod sidebar;

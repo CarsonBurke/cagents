@@ -957,13 +957,16 @@ mod tests {
         // has no Work section at all: no header and no placeholder.
         assert!(app.tracks_work(chat));
         assert_eq!(app.work_phase(chat), WorkPhase::Reading);
-        assert_eq!(app.context_section_order(chat), [Section::Workspace]);
+        assert_eq!(
+            app.context_section_order(chat),
+            [Section::Environment, Section::Workspace]
+        );
         drop(app.handle_pull_request_ui(listed(conversation, 1, &[], false)));
         assert_eq!(app.work_phase(chat), WorkPhase::Listed);
         assert!(!app.work_shown(chat, &app.work_summary(chat)));
         assert_eq!(
             app.context_section_order(chat),
-            [Section::Workspace],
+            [Section::Environment, Section::Workspace],
             "a chat that has done no work has no Work section"
         );
         // Collapsed while absent, it comes back collapsed, and ahead of the
@@ -977,7 +980,7 @@ mod tests {
         )));
         assert_eq!(
             app.context_section_order(chat),
-            [Section::Work, Section::Workspace]
+            [Section::Environment, Section::Work, Section::Workspace]
         );
         assert!(!app.context_sections.is_open(Section::Work));
         app.context_sections.set_open(Section::Work, true);
@@ -993,7 +996,12 @@ mod tests {
         assert_eq!((summary.count, summary.mentioned), (1, 1));
         assert_eq!(
             app.context_section_order(chat),
-            [Section::Work, Section::Mentioned, Section::Workspace]
+            [
+                Section::Environment,
+                Section::Work,
+                Section::Mentioned,
+                Section::Workspace
+            ]
         );
 
         // A conversation that only mentioned pull requests lists its
@@ -1008,12 +1016,15 @@ mod tests {
         assert_eq!((summary.count, summary.mentioned), (0, 1));
         assert_eq!(
             app.context_section_order(chat),
-            [Section::Mentioned, Section::Workspace]
+            [Section::Environment, Section::Mentioned, Section::Workspace]
         );
         app.settings.show_mentioned_pull_requests = false;
         assert!(!app.tracks_mentions(chat));
         assert_eq!(app.work_summary(chat).mentioned, 0);
-        assert_eq!(app.context_section_order(chat), [Section::Workspace]);
+        assert_eq!(
+            app.context_section_order(chat),
+            [Section::Environment, Section::Workspace]
+        );
 
         // Focusing another pane keeps this pane's inspector on its
         // conversation, and the other pane's lists nothing of it.
@@ -1025,7 +1036,10 @@ mod tests {
         assert!(!app.tracks_work(terminal));
         app.settings.inspector_show_work = false;
         assert!(!app.tracks_work(chat));
-        assert_eq!(app.context_section_order(chat), [Section::Workspace]);
+        assert_eq!(
+            app.context_section_order(chat),
+            [Section::Environment, Section::Workspace]
+        );
     }
 
     #[test]
