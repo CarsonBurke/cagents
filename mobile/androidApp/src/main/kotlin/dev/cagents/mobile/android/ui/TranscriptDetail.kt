@@ -1,6 +1,13 @@
 package dev.cagents.mobile.android.ui
 
+import android.content.ClipData
 import android.graphics.Bitmap
+import androidx.compose.material.icons.outlined.Check
+import androidx.compose.material.icons.outlined.ContentCopy
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.platform.ClipEntry
+import androidx.compose.ui.platform.LocalClipboard
+import kotlinx.coroutines.launch
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
@@ -95,6 +102,9 @@ internal fun TranscriptDetailDialog(
         }
     }
 
+    val clipboard = LocalClipboard.current
+    val scope = rememberCoroutineScope()
+    val pages = index > 0 || page?.next != null
     Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         Surface(color = MaterialTheme.colorScheme.surface, modifier = Modifier.fillMaxSize()) {
             Column(Modifier.fillMaxSize().safeDrawingPadding()) {
@@ -111,6 +121,29 @@ internal fun TranscriptDetailDialog(
                         overflow = TextOverflow.StartEllipsis,
                         modifier = Modifier.weight(1f),
                     )
+                    // Selection reaches only the lines on screen, so the
+                    // whole page is copied from here.
+                    val text = remember(page) { page?.let { copyable(it) } }
+                    if (!text.isNullOrEmpty()) {
+                        var copied by remember(text) { mutableStateOf(false) }
+                        LaunchedEffect(copied) {
+                            if (copied) {
+                                kotlinx.coroutines.delay(1500)
+                                copied = false
+                            }
+                        }
+                        IconButton(onClick = {
+                            scope.launch {
+                                clipboard.setClipEntry(ClipEntry(ClipData.newPlainText(detail.title, text)))
+                                copied = true
+                            }
+                        }) {
+                            Icon(
+                                if (copied) Icons.Outlined.Check else Icons.Outlined.ContentCopy,
+                                if (copied) "Copied" else if (pages) "Copy this page" else "Copy all",
+                            )
+                        }
+                    }
                 }
                 HorizontalDivider()
                 Box(Modifier.weight(1f).fillMaxWidth()) {
@@ -146,7 +179,6 @@ internal fun TranscriptDetailDialog(
                         else -> Unit
                     }
                 }
-                val pages = index > 0 || page?.next != null
                 if (pages || error != null) {
                     HorizontalDivider()
                     Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp)) {
@@ -193,6 +225,7 @@ private fun DetailLines(text: List<String>, patch: Boolean) {
             if (line.length <= DETAIL_LINE_MAX) listOf(line) else line.chunked(DETAIL_LINE_MAX)
         }
     }
+    val headers = remember(lines, patch) { if (patch) patchHeaders(lines) else null }
     val colors = MaterialTheme.colorScheme
     val status = LocalStatusColors.current
     val horizontal = rememberScrollState()
@@ -214,7 +247,7 @@ private fun DetailLines(text: List<String>, patch: Boolean) {
             ) {
                 items(lines.size) { index ->
                     val line = lines[index]
-                    if (patch && (line.startsWith("@@") || line.startsWith("diff ") || line.startsWith("+++") || line.startsWith("---") || line.startsWith("index "))) {
+                    if (headers?.get(index) == true) {
                         Text(
                             line,
                             fontFamily = FontFamily.Monospace,
@@ -241,8 +274,33 @@ private fun DetailLines(text: List<String>, patch: Boolean) {
     }
 }
 
+/**
+ * Which of a patch's [lines] are headers rather than changed lines: `@@`,
+ * and `diff`, `index`, `---` and `+++` before a file's first hunk. Within a
+ * hunk, `--- x` is a removed `-- x` and `+++` an added `++`.
+ */
+internal fun patchHeaders(lines: List<String>): BooleanArray {
+    var inHunk = false
+    return BooleanArray(lines.size) { index ->
+        val line = lines[index]
+        when {
+            line.startsWith("@@") -> { inHunk = true; true }
+            line.startsWith("diff ") -> { inHunk = false; true }
+            inHunk -> false
+            else -> line.startsWith("---") || line.startsWith("+++") || line.startsWith("index ")
+        }
+    }
+}
+
 /** The longest line the detail lays out as one; longer ones continue on the next. */
 private const val DETAIL_LINE_MAX = 2000
+
+/** A text page as the person reads it: its output, or its patches one after another. */
+private fun copyable(page: DetailPage): String? = when (page.kind) {
+    DetailKind.Output -> page.text
+    DetailKind.Diff -> page.patches.joinToString("\n") { it.text }.trimEnd('\n')
+    else -> null
+}
 
 private suspend fun loadTranscriptImage(vm: MainViewModel, request: Call.ReadDetail): Bitmap =
     withContext(Dispatchers.IO) {

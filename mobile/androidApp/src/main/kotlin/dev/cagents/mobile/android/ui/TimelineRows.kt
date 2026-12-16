@@ -51,6 +51,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -362,23 +363,37 @@ private fun rememberTicking(running: Boolean): Long {
 /**
  * The files a group's edits changed, a card each: what changed, by how many
  * lines, and its first changed lines. A tap opens the whole patch. Past
- * four, three show until the rest are asked for.
+ * four, three show; more come [EDIT_CARDS_PAGE] at a time, as the desktop's
+ * do, and fold back to three.
  */
 @Composable
 private fun EditCards(row: TimelineRow.Edits, context: TimelineContext) {
-    var all by rememberSaveable(row.key) { mutableStateOf(false) }
     val files = row.files
-    val shown = if (all || files.size <= 4) files else files.take(3)
+    var limit by rememberSaveable(row.key) { mutableIntStateOf(EDIT_CARDS_FOLDED) }
+    val shown = if (files.size <= EDIT_CARDS_FOLDED + 1) files else files.take(limit)
     Column(
         Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp).animateContentSize(),
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         shown.forEach { EditCard(it, context) }
-        if (shown.size < files.size) {
-            TextButton(onClick = { all = true }) { Text("${files.size - shown.size} more files") }
+        val rest = files.size - shown.size
+        when {
+            rest > 0 -> TextButton(onClick = { limit += EDIT_CARDS_PAGE }) {
+                Text(
+                    when {
+                        rest == 1 -> "1 more file"
+                        rest <= EDIT_CARDS_PAGE -> "$rest more files"
+                        else -> "Show $EDIT_CARDS_PAGE more of $rest files"
+                    },
+                )
+            }
+            shown.size > EDIT_CARDS_FOLDED + 1 -> TextButton(onClick = { limit = EDIT_CARDS_FOLDED }) { Text("Show fewer files") }
         }
     }
 }
+
+private const val EDIT_CARDS_FOLDED = 3
+private const val EDIT_CARDS_PAGE = 24
 
 @Composable
 private fun EditCard(file: EditedFile, context: TimelineContext) {
@@ -608,7 +623,7 @@ private fun EndedRow(row: TimelineRow.Ended) {
         Modifier.fillMaxWidth().padding(horizontal = TIMELINE_EDGE, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Icon(icon, null, Modifier.size(14.dp), tint = tint)
+        Icon(icon, null, Modifier.size(ICON), tint = tint)
         Spacer(Modifier.width(ICON_GAP))
         Text(label, style = MaterialTheme.typography.labelMedium, color = timelineInk())
     }

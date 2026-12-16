@@ -222,9 +222,10 @@ class TimelineTest {
     }
 
     @Test
-    fun aTurnThatFinishedWithAnErrorStandingSaysSo() {
-        val rows = conversationTimeline(rows(user("Go")), ConversationState(error = "Overloaded", finished = TurnEnd(TurnOutcome.Finished, 1)))
-        assertEquals(TimelineRow.Ended(TurnOutcome.FinishedWithError, 1), rows.last())
+    fun aNoticeBesideAFinishedTurnLeavesItsOutcomeToTheComputer() {
+        val rows = conversationTimeline(rows(user("Go")), ConversationState(error = "Your message wasn't sent.", finished = TurnEnd(TurnOutcome.Finished, 1)))
+        assertEquals(TimelineRow.Failure("Your message wasn't sent."), rows[rows.size - 2])
+        assertEquals(TimelineRow.Ended(TurnOutcome.Finished, 1), rows.last())
     }
 
     @Test

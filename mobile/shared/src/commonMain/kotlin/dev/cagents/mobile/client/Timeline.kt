@@ -93,14 +93,12 @@ fun conversationTimeline(rows: List<TranscriptRow>, state: ConversationState): L
     if (state.busy && state.requests.isEmpty()) {
         working(out, rows.lastOrNull())?.let { out += TimelineRow.Working(it) }
     }
-    val error = state.error?.takeIf { it.isNotBlank() }
-    error?.let { out += TimelineRow.Failure(it) }
+    state.error?.takeIf { it.isNotBlank() }?.let { out += TimelineRow.Failure(it) }
     val finished = state.finished
-    if (!state.busy && finished?.at != null) {
-        // A turn that finished with an error standing says so, as the desktop's does.
-        val outcome = if (error != null && finished.outcome == TurnOutcome.Finished) TurnOutcome.FinishedWithError else finished.outcome
-        out += TimelineRow.Ended(outcome, finished.at)
-    }
+    // The computer has already told a failure from a notice, such as a
+    // message that wasn't sent, in the outcome; an error standing beside it
+    // doesn't change how the turn ended.
+    if (!state.busy && finished?.at != null) out += TimelineRow.Ended(finished.outcome, finished.at)
     return out
 }
 

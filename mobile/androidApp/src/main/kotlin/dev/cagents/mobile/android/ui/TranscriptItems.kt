@@ -681,7 +681,7 @@ private fun CodeCaption(caption: String, copy: String?) {
                         copied = true
                     }
                 },
-                modifier = Modifier.size(40.dp),
+                modifier = Modifier.size(48.dp),
             ) {
                 Icon(
                     if (copied) Icons.Outlined.Check else Icons.Outlined.ContentCopy,
