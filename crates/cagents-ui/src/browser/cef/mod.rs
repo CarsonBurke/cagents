@@ -1,13 +1,11 @@
 //! Browser panes rendered by CEF, in a host process of their own (#5557).
 //!
-//! CEF is the default engine for every browser pane in the process;
-//! `CAGENTS_BROWSER_ENGINE=servo` keeps Servo available until it is removed. One
-//! client thread serves every pane: it starts the host with the first pane,
-//! relays each pane's commands to it and its events back, and presents its
-//! frames on the pane's child surface. The thread never waits on the host:
-//! it polls the host's socket, the compositor's connection and a wake the
-//! panes' mailboxes signal, so a busy or hung host cannot stall the UI or
-//! its compositor traffic.
+//! One client thread serves every browser pane in the process: it starts the
+//! host with the first pane, relays each pane's commands to it and its events
+//! back, and presents its frames on the pane's child surface. The thread never
+//! waits on the host: it polls the host's socket, the compositor's connection
+//! and a wake the panes' mailboxes signal, so a busy or hung host cannot stall
+//! the UI or its compositor traffic.
 //!
 //! Panes render pages, follow navigation, take the pointer, the wheel, the
 //! keyboard and input methods, and share text with the system clipboard.
@@ -28,7 +26,7 @@ use std::{
     collections::{HashMap, HashSet},
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
     sync::{
-        Arc, Mutex, OnceLock,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
@@ -54,16 +52,6 @@ use super::{
     handle::{CoalescedCommands, Command, CommandMailbox, EventBus, Waker},
     lifecycle::LifecycleMachine,
 };
-
-fn selects_cef(engine: Option<&std::ffi::OsStr>) -> bool {
-    engine != Some(std::ffi::OsStr::new("servo"))
-}
-
-/// Whether browser panes use the CEF host rather than Servo. Read once.
-pub(crate) fn selected() -> bool {
-    static SELECTED: OnceLock<bool> = OnceLock::new();
-    *SELECTED.get_or_init(|| selects_cef(std::env::var_os("CAGENTS_BROWSER_ENGINE").as_deref()))
-}
 
 /// What a pane reports when the host process ends under it.
 const HOST_GONE: &str = "The browser host stopped unexpectedly";
@@ -953,8 +941,6 @@ impl Client {
                     .ok();
                 self.paste(index, id, text);
             }
-            // Chromium shows a page's file dialogs itself.
-            Command::FilePickerResult { .. } => {}
             Command::Download { id, decision } => self.decide_download(index, id, decision),
             Command::RetryDownload { url } => {
                 if let (Some(pane), Some(host)) = (self.cards[index].pane, &mut self.host) {
@@ -1160,8 +1146,7 @@ impl Client {
         host.send_with(Request::Paste { pane, id, text }, fds);
     }
 
-    /// Sends one input event to the pane's browser. A hidden pane takes
-    /// none, as Servo's don't.
+    /// Sends one input event to the pane's browser. A hidden pane takes none.
     fn input(&mut self, index: usize, event: super::BrowserInput) {
         let card = &self.cards[index];
         if !card.visible {
@@ -1628,9 +1613,6 @@ impl Client {
         let mut reopen = None;
         // A paste the UI couldn't take, answered at once.
         let mut paste = None;
-        // A page the card's history held back until the browser's last
-        // load committed.
-        let mut waiting = None;
         // Its last download ended while its hibernation waited for it.
         let mut rehibernate = false;
         match event {
@@ -1727,8 +1709,8 @@ impl Client {
                 first,
                 ..
             } => {
-                waiting = card.with_history(|history, restore| {
-                    history.engine_history(restore, entries, current, first)
+                card.with_history(|history, restore| {
+                    history.engine_history(restore, entries, current, first);
                 });
                 card.publish_history();
             }
@@ -1928,9 +1910,6 @@ impl Client {
         }
         if let Some(id) = paste {
             self.paste(index, id, None);
-        }
-        if let Some(url) = waiting {
-            self.load(index, &url, false);
         }
         if let Some(reason) = reopen {
             self.reopen_in_software(index, &reason);
@@ -2568,15 +2547,5 @@ mod tests {
             }),
             "software"
         );
-    }
-
-    #[test]
-    fn cef_is_selected_by_default_and_servo_is_opt_in() {
-        use std::ffi::OsStr;
-
-        assert!(selects_cef(None));
-        assert!(selects_cef(Some(OsStr::new(""))));
-        assert!(selects_cef(Some(OsStr::new("cef"))));
-        assert!(!selects_cef(Some(OsStr::new("servo"))));
     }
 }

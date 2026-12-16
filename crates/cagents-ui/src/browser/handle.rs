@@ -22,7 +22,7 @@ const COMMAND_CAPACITY: usize = 64;
 // Count dispatches, so mixed input cannot queue more engine work than a burst
 // of keys. Keep navigation and replies on their own budget.
 const INPUT_COMMAND_CAPACITY: usize = 64;
-// Give other cards and Servo wakeups a turn between batches.
+// Give other cards and engine wakeups a turn between batches.
 const KEY_BATCH_SIZE: usize = 32;
 const EVENT_CAPACITY: usize = 128;
 const CRITICAL_EVENT_RESERVE: usize = 8;
@@ -50,10 +50,6 @@ pub(crate) enum Command {
     ClipboardText {
         id: DelegateRequestId,
         result: Result<String, String>,
-    },
-    FilePickerResult {
-        id: DelegateRequestId,
-        paths: Option<Vec<PathBuf>>,
     },
     /// What the person chose from the page's context menu `id`.
     ContextMenu {
@@ -86,7 +82,7 @@ pub(crate) enum Command {
 
 #[derive(Debug, Default)]
 pub(crate) struct CoalescedCommands {
-    /// Full physical size Servo renders this card at, clip or no clip.
+    /// Full physical size the browser renders this card at, clip or no clip.
     pub viewport: Option<PhysicalViewport>,
     /// Where the child surface sits and which part of that buffer it presents.
     pub placement: Option<SurfacePlacement>,
@@ -237,6 +233,7 @@ impl CommandMailbox {
     }
 
     /// What the engine selects on to learn that this card has work.
+    #[cfg(test)]
     pub(crate) fn receiver(&self) -> &Receiver<()> {
         &self.ready_rx
     }
@@ -482,10 +479,11 @@ impl EventBus {
         })
     }
 
-    /// Publishes without blocking Servo. Replaceable state is coalesced by
-    /// semantic kind. Lifecycle edges have dedicated reserved capacity, while
-    /// callers of rejectable delegate requests can use the return value to
-    /// complete the Servo request immediately when regular capacity is full.
+    /// Publishes without blocking the browser thread. Replaceable state is
+    /// coalesced by semantic kind. Lifecycle edges have dedicated reserved
+    /// capacity, while callers of rejectable delegate requests can use the
+    /// return value to complete the request immediately when regular capacity
+    /// is full.
     pub(crate) fn semantic(&self, event: BrowserEvent) -> bool {
         let supersedable = supersedable_kind(&event);
         let critical = is_critical(&event);
@@ -606,7 +604,7 @@ pub struct BrowserHandle {
     pub(crate) mailbox: Arc<CommandMailbox>,
     events: Arc<EventBus>,
     /// Teardown barrier. Nothing is ever sent on it; the engine thread holds
-    /// the paired sender for as long as this card owns any Servo or Wayland
+    /// the paired sender for as long as this card owns any engine or Wayland
     /// resource, so a `recv` here returns exactly when they are all destroyed.
     teardown: Option<Receiver<()>>,
 }
@@ -624,7 +622,7 @@ thread_local! {
     static SPAWN_FIXTURE: std::cell::RefCell<Option<RecordedSpawns>> = const { std::cell::RefCell::new(None) };
 }
 
-/// Records admission at the engine boundary without starting Servo or a window.
+/// Records admission at the engine boundary without starting a browser or a window.
 #[cfg(all(test, feature = "browser-protocol-fixture"))]
 pub(crate) struct SpawnFixture(RecordedSpawns);
 
@@ -686,8 +684,7 @@ impl BrowserHandle {
     /// thread if it is not already running.
     ///
     /// `agent` names the agent's pane this is, whose page runs in the
-    /// agent's profile, apart from the person's; only an engine that
-    /// [separates profiles](super::separates_profiles) opens one.
+    /// agent's profile, apart from the person's.
     pub fn spawn(
         restore: BrowserRestoreState,
         agent: Option<super::AgentPane>,
@@ -748,7 +745,7 @@ impl BrowserHandle {
 
     /// Reloads a page an agent ran scripts in, forgetting the service
     /// workers its origin has, which would outlive them, and loading past
-    /// the cache. Servo, which runs no agent's page, just reloads.
+    /// the cache.
     pub fn reload_fresh(&self) -> Result<(), BrowserError> {
         self.mailbox.send(Command::FreshReload)
     }
@@ -859,17 +856,17 @@ impl BrowserHandle {
             .collect()
     }
 
-    /// Sets the full physical size Servo renders at, independently of how much
-    /// of it is presented.
+    /// Sets the full physical size the browser renders at, independently of
+    /// how much of it is presented.
     pub fn resize(&self, viewport: PhysicalViewport) -> Result<(), BrowserError> {
         self.mailbox
             .update_coalesced(|state| state.viewport = Some(viewport))
     }
 
     /// Positions the native child surface and clips the region of `buffer` it
-    /// presents. Servo keeps rendering the whole `buffer`, so panning a card
-    /// past the edge of its clip crops the presented pixels without reflowing
-    /// the page.
+    /// presents. The browser keeps rendering the whole `buffer`, so panning a
+    /// card past the edge of its clip crops the presented pixels without
+    /// reflowing the page.
     ///
     /// Called on the UI thread before the frame that shows the placement: the
     /// position is sent from here, so that frame's commit applies it, and the
@@ -905,14 +902,14 @@ impl BrowserHandle {
     }
 
     /// Application-layer residency: whether this card is allowed to hold live
-    /// Servo and Wayland resources at all.
+    /// browser and Wayland resources at all.
     ///
     /// This is one of two independent inputs to the worker's effective
     /// visibility, and it is owned exclusively by the application's
     /// hibernate/restore policy. The other is
     /// [`set_presented`](Self::set_presented), owned by the widget. The worker
-    /// runs Servo only while both are true, so neither owner can clobber the
-    /// other's decision by writing last in a frame.
+    /// runs the browser only while both are true, so neither owner can clobber
+    /// the other's decision by writing last in a frame.
     pub fn set_visible(&self, visible: bool) -> Result<(), BrowserError> {
         self.mailbox
             .update_capture(visible, |state| state.residency = Some(visible))
@@ -1002,14 +999,6 @@ impl BrowserHandle {
         self.mailbox.send(Command::ClipboardText { id, result })
     }
 
-    pub fn respond_file_picker(
-        &self,
-        id: DelegateRequestId,
-        paths: Option<Vec<PathBuf>>,
-    ) -> Result<(), BrowserError> {
-        self.mailbox.send(Command::FilePickerResult { id, paths })
-    }
-
     pub fn drain_events(&self) -> Vec<BrowserEvent> {
         let mut events = Vec::new();
         while let Ok(event) = self.events.try_recv() {
@@ -1020,7 +1009,7 @@ impl BrowserHandle {
 
     /// Event-driven integration with iced. Prefer this over polling
     /// [`drain_events`](Self::drain_events); the bounded channel wakes iced only
-    /// when Servo produces a semantic event.
+    /// when the browser produces a semantic event.
     pub fn subscription(&self) -> cosmic::iced::Subscription<BrowserEvent> {
         cosmic::iced::Subscription::run_with(SubscriptionSource(self.events.clone()), event_stream)
     }
@@ -1030,8 +1019,8 @@ impl BrowserHandle {
         self.mailbox.request_shutdown();
     }
 
-    /// Requests card shutdown and waits until every Servo and Wayland resource
-    /// owned by this card has been destroyed on the engine thread.
+    /// Requests card shutdown and waits until every browser and Wayland
+    /// resource owned by this card has been destroyed on the engine thread.
     ///
     /// Repeated calls are harmless. The engine drops this card's teardown
     /// sender only after its webview, rendering context and Wayland lease are
@@ -1807,7 +1796,7 @@ mod tests {
         )));
         assert!(events.semantic(BrowserEvent::Ready {
             backend: super::super::BackendSelection {
-                selected: super::super::BrowserBackend::WaylandSubsurface,
+                selected: super::super::BrowserBackend::CefHost,
             },
         }));
         assert!(events.semantic(BrowserEvent::Crashed {
@@ -1876,7 +1865,7 @@ mod tests {
         }
         assert!(events.semantic(BrowserEvent::Ready {
             backend: super::super::BackendSelection {
-                selected: super::super::BrowserBackend::WaylandSubsurface,
+                selected: super::super::BrowserBackend::CefHost,
             },
         }));
         assert!(events.semantic(BrowserEvent::Crashed {

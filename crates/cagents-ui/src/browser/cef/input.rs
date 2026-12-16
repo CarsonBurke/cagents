@@ -215,7 +215,7 @@ mod tests {
     }
 
     #[test]
-    fn a_wheel_line_scrolls_as_far_as_servo_s() {
+    fn a_wheel_line_scrolls_by_one_notch() {
         let Some(Request::Wheel { dx, dy, x, y, .. }) = request(
             PANE,
             BrowserInput::Wheel {

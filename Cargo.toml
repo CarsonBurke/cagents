@@ -39,7 +39,7 @@ development = ["cagents-os/development"]
 # Opt-in local redraw-scheduling fixture; ordinary builds use a zero-state recorder.
 latency-harness = ["ui"]
 # Product identity only. Keep this separate from the embedded-browser
-# implementation so the CLI and daemon do not resolve Servo.
+# implementation so the CLI and daemon do not resolve browser crates.
 full = []
 # Test fixtures that the UI and daemon crates' tests share with this
 # library's. Only a dev-dependency selects it.
@@ -311,7 +311,7 @@ iced_widget = { path = "vendor/iced-widget" }
 
 # Backport upstream long-line shaping fix until cosmic-text accepts its release.
 [patch.crates-io]
-# Keep rusqlite/Servo compatibility while backporting upstream SQLite 3.50.7.
+# Backport upstream SQLite 3.50.7 while keeping rusqlite 0.37 compatibility.
 libsqlite3-sys = { path = "vendor/libsqlite3-sys" }
 # Display-only immutable full-context layout snapshots; see vendor/cosmic-text/LOCAL_CHANGES.md.
 cosmic-text = { path = "vendor/cosmic-text" }
@@ -331,12 +331,3 @@ cryoglyph = { path = "vendor/cryoglyph" }
 # Keep the clipboard worker alive when an input device is removed (#1464).
 [patch."https://github.com/pop-os/smithay-clipboard"]
 smithay-clipboard = { path = "vendor/smithay-clipboard" }
-
-# Enforce SameSite cookies in the embedded browser; see vendor/servo-net/README.cagents.md.
-[patch."https://github.com/servo/servo.git"]
-servo = { path = "vendor/servo" }
-servo-constellation = { path = "vendor/servo-constellation" }
-servo-constellation-traits = { path = "vendor/servo-constellation-traits" }
-servo-net = { path = "vendor/servo-net" }
-servo-net-traits = { path = "vendor/servo-net-traits" }
-servo-script = { path = "vendor/servo-script" }

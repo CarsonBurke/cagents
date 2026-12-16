@@ -1,5 +1,5 @@
-//! Files a browser pane received: downloads Chromium wrote, and pages Servo
-//! couldn't show that were fetched again.
+//! Files a browser pane received: downloads Chromium wrote and agent PDFs
+//! fetched by the browser host.
 //!
 //! Each lives in a private directory of its own under the browser cache,
 //! which holds a shared lock while anything uses it, so the cache's
@@ -25,7 +25,7 @@ use crate::browser_cache::private_directory;
 const MAX_FILE_NAME: usize = 200;
 
 /// How far into a file a PDF's signature may start.
-pub(super) const PDF_SIGNATURE_WINDOW: u16 = 1024;
+const PDF_SIGNATURE_WINDOW: u16 = 1024;
 
 /// A file a pane received.
 #[derive(Debug, Clone)]
@@ -39,14 +39,14 @@ pub struct ReceivedFile {
 
 /// Holds the cache lock through removal or expiry renewal.
 #[derive(Debug)]
-pub(super) struct CacheDirectory {
+struct CacheDirectory {
     tempdir: tempfile::TempDir,
     lock: File,
     handed_out: AtomicBool,
 }
 
 impl CacheDirectory {
-    pub(super) fn create(cache: &Path) -> io::Result<Self> {
+    fn create(cache: &Path) -> io::Result<Self> {
         if let Some(parent) = cache.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -68,7 +68,7 @@ impl CacheDirectory {
         })
     }
 
-    pub(super) fn path(&self) -> &Path {
+    fn path(&self) -> &Path {
         self.tempdir.path()
     }
 }
@@ -117,31 +117,6 @@ impl Drop for CachedDownload {
 }
 
 impl ReceivedFile {
-    /// `path`, written into `directory`, which goes once nothing uses it.
-    pub(super) fn cached(
-        path: PathBuf,
-        bytes: u64,
-        is_pdf: bool,
-        directory: CacheDirectory,
-    ) -> Self {
-        Self {
-            path,
-            bytes,
-            is_pdf,
-            cache: Some(CachedDownload::new(directory)),
-        }
-    }
-
-    /// A file of the person's own, which is used where it is.
-    pub(super) fn local(path: PathBuf, bytes: u64, is_pdf: bool) -> Self {
-        Self {
-            path,
-            bytes,
-            is_pdf,
-            cache: None,
-        }
-    }
-
     /// Whether it lives in the browser cache rather than where the person
     /// keeps it.
     pub fn is_cached(&self) -> bool {
@@ -333,7 +308,7 @@ fn split_extension(name: &str) -> (&str, &str) {
 }
 
 /// Whether `head`, the start of a file, is the start of a PDF.
-pub(super) fn is_pdf(head: &[u8]) -> bool {
+fn is_pdf(head: &[u8]) -> bool {
     head.windows(5).any(|window| window == b"%PDF-")
 }
 
@@ -358,7 +333,7 @@ pub fn display_name(suggested: &str) -> String {
 /// Keeps a name to one path component a file system and a file manager both
 /// show plainly: no separators, control characters or leading dots, and no
 /// more than [`MAX_FILE_NAME`] bytes.
-pub(super) fn sanitize(name: &str) -> String {
+fn sanitize(name: &str) -> String {
     let cleaned: String = name
         .chars()
         .map(|character| match character {
@@ -476,5 +451,110 @@ mod tests {
         let saved = save_into(&copied, &downloads, Placement::Copy).unwrap();
         assert_eq!(fs::read(saved).unwrap(), b"notes");
         assert!(copied.path.exists());
+    }
+
+    fn test_runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    #[test]
+    fn navigating_away_before_the_save_worker_opens_the_source() {
+        let root = tempfile::tempdir().unwrap();
+        let runtime = test_runtime();
+        let preview =
+            runtime.block_on(async { written(&root.path().join("cache"), "paper.pdf", b"%PDF-") });
+        let source = preview.path.clone();
+        let downloads = root.path().join("Downloads");
+        fs::create_dir(&downloads).unwrap();
+        fs::write(downloads.join("paper.pdf"), b"older").unwrap();
+
+        let worker = preview.clone();
+        drop(preview);
+        let saved = runtime
+            .block_on(async move {
+                tokio::task::spawn_blocking(move || save_into(&worker, &downloads, Placement::Copy))
+                    .await
+                    .unwrap()
+            })
+            .unwrap();
+
+        assert_eq!(saved.file_name().unwrap(), "paper (1).pdf");
+        assert_eq!(fs::read(&saved).unwrap(), b"%PDF-");
+        assert_eq!(
+            fs::read(saved.with_file_name("paper.pdf")).unwrap(),
+            b"older"
+        );
+        drop(runtime);
+        assert!(!source.parent().unwrap().exists());
+    }
+
+    #[test]
+    fn an_open_overlapping_save_keeps_the_handed_out_path_until_expiry() {
+        use crate::browser_cache::{CACHE_LIFETIME, prune};
+
+        let root = tempfile::tempdir().unwrap();
+        let cache = root.path().join("cache");
+        let runtime = test_runtime();
+        let mut preview = runtime.block_on(async { written(&cache, "paper.pdf", b"%PDF-") });
+        let worker = preview.clone();
+        let handed_out = preview.path.clone();
+        let opener = preview.clone().begin_external_open();
+        let cache_dir = handed_out.parent().unwrap();
+        let now = SystemTime::now();
+        File::open(cache_dir)
+            .unwrap()
+            .set_modified(now - CACHE_LIFETIME * 2)
+            .unwrap();
+
+        let saved = save_into(&worker, &root.path().join("Downloads"), Placement::Copy).unwrap();
+        preview.use_saved_copy(&saved);
+        assert_eq!(preview.path, saved);
+        drop(preview);
+        drop(worker);
+        prune(&cache, now);
+        fs::write(&saved, b"edited").unwrap();
+        assert_eq!(fs::read(&handed_out).unwrap(), b"%PDF-");
+
+        // Shutdown can discard the queued release without running its worker.
+        drop(runtime);
+        opener.finish(true);
+        prune(&cache, now + CACHE_LIFETIME / 2);
+        assert_eq!(fs::read(&handed_out).unwrap(), b"%PDF-");
+        prune(&cache, now + CACHE_LIFETIME * 2);
+        assert!(!cache_dir.exists());
+        assert_eq!(fs::read(saved).unwrap(), b"edited");
+    }
+
+    #[test]
+    fn a_definite_open_failure_releases_the_in_flight_copy() {
+        use crate::browser_cache::{CACHE_LIFETIME, prune};
+
+        let root = tempfile::tempdir().unwrap();
+        let cache = root.path().join("cache");
+        let runtime = test_runtime();
+        let preview = runtime.block_on(async { written(&cache, "paper.pdf", b"%PDF-") });
+        let path = preview.path.clone();
+        let open = preview.begin_external_open();
+        prune(&cache, SystemTime::now() + CACHE_LIFETIME * 2);
+        assert!(path.exists());
+
+        open.finish(false);
+        drop(runtime);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn an_unconfirmed_open_can_leave_the_copy_with_the_desktop() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = root.path().join("cache");
+        let runtime = test_runtime();
+        let preview = runtime.block_on(async { written(&cache, "paper.pdf", b"%PDF-") });
+        let path = preview.path.clone();
+        drop(preview.begin_external_open());
+        drop(runtime);
+        assert_eq!(fs::read(path).unwrap(), b"%PDF-");
     }
 }
