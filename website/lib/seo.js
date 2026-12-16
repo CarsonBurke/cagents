@@ -2,6 +2,7 @@ import { SITE } from "./downloads.js";
 import { escapeHtml } from "./html.js";
 import { DOCS_INDEX, docPages } from "./docs.js";
 import { DOWNLOAD_PATH } from "./download.js";
+import { HERO_ALT } from "./hero-render.js";
 import { downloadLinks, releaseAssetUrl, releaseVersion } from "./release.js";
 
 // The home page's headline, as index.html's hero says it; a test keeps the two
@@ -12,7 +13,7 @@ export const HOME_SUMMARY = "Run Claude Code, Codex and other coding agents side
 const home = {
   path: "",
   title: `cagents · ${HOME_HEADLINE}`,
-  description: "Run Claude Code, Codex, Antigravity and other coding agents side by side on every account you have, with your terminals, worktrees and pull requests. For Linux and macOS.",
+  description: "Run Claude Code, Codex, Antigravity and other coding agents side by side on every account you have, with your terminals and pull requests. For Linux and macOS.",
 };
 
 // Link previews are 1200 by 630 pixels, made by scripts/og-images.mjs into
@@ -21,7 +22,7 @@ const home = {
 export const SOCIAL_IMAGE_SIZE = { width: 1200, height: 630 };
 const socialImage = {
   url: new URL("og/home.png", SITE).href,
-  alt: "A cagents channel where Claude Code adds webhook retries while Codex reviews the change, beside the project sidebar.",
+  alt: `cagents: ${HOME_HEADLINE}. ${HERO_ALT}`,
 };
 
 // Every page names the same site and app, so search engines can join them.
