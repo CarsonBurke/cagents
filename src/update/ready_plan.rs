@@ -412,7 +412,7 @@ pub(super) fn try_held_source_return(
         reservation.finish_held_source_return(&source)?;
         return Ok(true);
     }
-    let mut guard = crate::instance::UiUpdateGuard::acquire()?;
+    let mut guard = crate::instance::UiUpdateGuard::acquire_waiting(UPDATE_GUARD_WAIT)?;
     let publication = crate::install_guard::reserve_darwin_publication()?;
     let handoff = acquire_unserved_runtime()?;
     if guard.has_running_windows()? {
@@ -806,7 +806,7 @@ impl Reservation<'_> {
         worker: &File,
         failure: &UpdateError,
     ) -> Result<Option<InstallLayout>, UpdateError> {
-        let guard = crate::instance::UiUpdateGuard::acquire()?;
+        let guard = crate::instance::UiUpdateGuard::acquire_waiting(UPDATE_GUARD_WAIT)?;
         let _publication = crate::install_guard::reserve_darwin_publication()?;
         if let Ok(target) = self.plan.target_layout(&source.prefix, job) {
             return Ok(Some(target));
@@ -874,14 +874,14 @@ impl Reservation<'_> {
         let slots = self.plan.ready.saved_windows();
         let executable = source.version_root.join("bin/cagents-ui");
         {
-            let mut guard = crate::instance::UiUpdateGuard::acquire()?;
+            let mut guard = crate::instance::UiUpdateGuard::acquire_waiting(UPDATE_GUARD_WAIT)?;
             if !self.verify_held_return_daemon(source)? {
                 return Err(invalid("The source has not finished its held return"));
             }
             guard.set_recovery_restore_only();
             guard.relaunch_missing_windows(slots, &executable)?;
         }
-        let guard = crate::instance::UiUpdateGuard::acquire()?;
+        let guard = crate::instance::UiUpdateGuard::acquire_waiting(UPDATE_GUARD_WAIT)?;
         let _publication = crate::install_guard::reserve_darwin_publication()?;
         if self.phase()? != Phase::Claimed || !self.verify_held_return_daemon(source)? {
             return Err(invalid(
@@ -912,7 +912,7 @@ impl Reservation<'_> {
     fn finish_return(&self, source: &InstallLayout) -> Result<(), UpdateError> {
         let slots = self.plan.ready.saved_windows();
         let executable = source.version_root.join("bin/cagents-ui");
-        let guard = crate::instance::UiUpdateGuard::acquire()?;
+        let guard = crate::instance::UiUpdateGuard::acquire_waiting(UPDATE_GUARD_WAIT)?;
         if self.phase()? != Phase::Returning
             || !self.plan.selection.source_is_unchanged(source)?
             || served_version_root(source)? != source.version_root
@@ -924,7 +924,7 @@ impl Reservation<'_> {
         self.verify_original_if_recorded(source)?;
         guard.relaunch_missing_windows(slots, &executable)?;
 
-        let guard = crate::instance::UiUpdateGuard::acquire()?;
+        let guard = crate::instance::UiUpdateGuard::acquire_waiting(UPDATE_GUARD_WAIT)?;
         let _publication = crate::install_guard::reserve_darwin_publication()?;
         if self.phase()? != Phase::Returning {
             return Err(invalid(
@@ -1395,7 +1395,7 @@ pub(super) fn recover_worker(
             "The interrupted update worker no longer matches the approved CLI",
         ));
     }
-    let mut guard = crate::instance::UiUpdateGuard::acquire()?;
+    let mut guard = crate::instance::UiUpdateGuard::acquire_waiting(UPDATE_GUARD_WAIT)?;
     if guard.has_running_windows()? {
         return Err(invalid(
             "A window reopened before the approved update could resume",

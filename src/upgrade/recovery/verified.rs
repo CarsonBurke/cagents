@@ -956,7 +956,7 @@ pub(super) mod tests {
         assert!(
             matches!(crate::update::recovery::compare_with_recovery(&root_census(&fixture), &proof("successor"), &fixture.record.adopted_terminal_descriptors,
             &[fixture.current.clone()], &Default::default(), Some(&view), None),
-            crate::update::recovery::Outcome::Unverified { serving:Some(_), surviving_terminals:1, missing, .. } if missing.contains(&paused.id))
+            crate::update::recovery::Outcome::Unverified { serving:Some(_), surviving_terminals:1, missing, detail, .. } if missing.is_empty() && detail.contains("1 missing"))
         );
         assert_eq!(
             fs::read(

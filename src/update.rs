@@ -126,6 +126,7 @@ const SMALL_ASSET_LIMIT: u64 = 1024 * 1024;
 const JOB_STATE_LIMIT: u64 = crate::terminal_ipc::MAX_FRAME_BYTES as u64;
 const ARCHIVE_LIMIT: u64 = 4 * 1024 * 1024 * 1024;
 const WORKER_LOCK_FD: i32 = 198;
+const UPDATE_GUARD_WAIT: Duration = Duration::from_secs(5);
 const NO_DAEMON_INSTALLED: &str = "The application files are installed. No daemon was serving before the update, and none is running now; the daemon will start at graphical login.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2067,14 +2068,19 @@ fn reconcile_failure(job: &UpdateJob) -> Result<Reconciled, UpdateError> {
     let served = served_version_root(&window)?;
     let daemon = installed_daemon_owner(&window)?;
     if job.version == window.version {
-        // The job's own recovery receipt, written by the target's verifier,
-        // decides it.
+        let state = window.prefix.join(".update");
+        // Settle Failed -> Complete structurally ONLY when all three hold:
+        // (a) `current` points to `job.version` and the live daemon serves
+        //     `job.version` (not rolled back),
+        // (b) the job's recovery receipt proves `Outcome::Usable` for that
+        //     exact live daemon proof, and
+        // (c) `job.refusal.is_none()` (with an older `recorded_by` worker and
+        //     no recorded window restore failure).
         if !failed_job_reached_its_target(job, &window, &served, daemon.as_ref())
-            || !protocol_check_could_have_failed_it(job)
+            || !failure_can_settle_for_target(&state, job)
         {
             return Ok(Reconciled::Shown);
         }
-        let state = window.prefix.join(".update");
         let proof = match judge_target_failure(
             &target_evidence(&state, &job.id)?,
             std::time::SystemTime::now(),
@@ -2116,98 +2122,22 @@ fn reconcile_failure(job: &UpdateJob) -> Result<Reconciled, UpdateError> {
     )
 }
 
-/// The refusals with which e8bbb84f2 and 0.2.3 workers fail the successor
-/// check through their own client, which cannot speak a newer protocol, each
-/// as the text that opens it and the text that closes it. Those releases are
-/// fixed, so these texts are too. The first is the connection refusal of the
-/// protocol discovery; the second is a handshake at another protocol.
-#[cfg(any(feature = "ui", feature = "host", test))]
-const PROTOCOL_REFUSALS: [(&str, &str); 2] = [
-    (
-        "could not configure the daemon connection: The running cagents service uses protocol ",
-        "without --restart-daemon, then reopen cagents.",
-    ),
-    (
-        "The confirmed successor does not serve this update's matched protocol",
-        "",
-    ),
-];
-
-/// What the worker reported after the protocol refusal that failed `job`,
-/// when that refusal is all that failed it: e8bbb84f2 and 0.2.3 record no
-/// release and lead their record with the refusal. Every other failure,
-/// including windows that did not reopen, an installer that failed, or a
-/// helper that exited early, opens with its own cause and stands.
+/// Structural precondition for settling a `Failed` job to `Complete`:
+/// - `job.phase == UpdatePhase::Failed`
+/// - `job.refusal.is_none()` (intentional refusals/rollbacks never settle)
+/// - `job.recorded_by` is absent or from an older version (never overriding a
+///   failure recorded by the target build's own worker)
+/// - no unrecovered window restore failure was recorded for `job.id`
 ///
-/// Those workers append any later failure to the record after a space, so
-/// beyond the refusal only the reports they write are allowed: a line they
-/// did not write is a failure of its own, and the record stands.
+/// Callers additionally verify that `current` points to `job.version`, the
+/// live daemon serves `job.version`, and the job's recovery receipt proves
+/// `Outcome::Usable` for that exact live daemon proof.
 #[cfg(any(feature = "ui", feature = "host", test))]
-fn protocol_refusal_reports(job: &UpdateJob) -> Option<String> {
-    if job.recorded_by.is_some() {
-        return None;
-    }
-    let reports = PROTOCOL_REFUSALS.iter().find_map(|(opening, closing)| {
-        job.message
-            .strip_prefix(opening)?
-            .split_once(closing)
-            .map(|(_, reports)| reports)
-    })?;
-    let mut lines = reports.split('\n');
-    // The refusal's own line ends with it, or with the verified service
-    // when the worker restarted it and had no reports to write first.
-    if !matches!(lines.next(), Some("" | SERVICE_VERIFIED)) {
-        return None;
-    }
-    for line in lines {
-        // The worker lists what still runs last; those lines name processes.
-        if line == "Still running, not attached:"
-            || line == "Still running; attachment could not be checked:"
-        {
-            break;
-        }
-        if !(line.is_empty()
-            || line.starts_with("  ")
-            || line == SERVICE_VERIFIED
-            || REPORT_LINES.contains(&line)
-            || stopped_background_tasks(line))
-        {
-            return None;
-        }
-    }
-    // Completion says the service was verified already.
-    Some(reports.replacen(SERVICE_VERIFIED, "", 1))
-}
-
-/// What e8bbb84f2 and 0.2.3 workers add once they restarted and verified
-/// the target's service.
-#[cfg(any(feature = "ui", feature = "host", test))]
-const SERVICE_VERIFIED: &str =
-    " The terminal service is ready and its original terminal inventory was verified.";
-
-/// The unindented lines of the reports e8bbb84f2 and 0.2.3 workers append to
-/// a failure, other than the stopped background tasks; their items are
-/// indented.
-#[cfg(any(feature = "ui", feature = "host", test))]
-const REPORT_LINES: [&str; 5] = [
-    "The terminal service accepted the stop.",
-    "Ended or stopped:",
-    "Current turns interrupted:",
-    "Interruption was not confirmed:",
-    "Paused after update recovery:",
-];
-
-#[cfg(any(feature = "ui", feature = "host", test))]
-fn stopped_background_tasks(line: &str) -> bool {
-    line == "1 background task stopped; it does not resume automatically."
-        || line
-            .strip_suffix(" background tasks stopped; they do not resume automatically.")
-            .is_some_and(|count| !count.is_empty() && count.bytes().all(|b| b.is_ascii_digit()))
-}
-
-#[cfg(any(feature = "ui", feature = "host", test))]
-fn protocol_check_could_have_failed_it(job: &UpdateJob) -> bool {
-    protocol_refusal_reports(job).is_some()
+fn failure_can_settle_for_target(state: &Path, job: &UpdateJob) -> bool {
+    job.phase == UpdatePhase::Failed
+        && job.refusal.is_none()
+        && job.recorded_by.as_deref() != Some(job.version.as_str())
+        && !windows::has_restore_failure(state, &job.id)
 }
 
 #[cfg(feature = "ui")]
@@ -2333,12 +2263,9 @@ fn finishing_presentation(mut job: UpdateJob) -> UpdateJob {
 
 #[cfg(any(feature = "ui", feature = "host"))]
 fn completed_presentation(mut job: UpdateJob) -> UpdateJob {
-    // Keep what the worker reported about sessions it ended, paused or left
-    // running; the success notice shows it as details.
-    let reports = protocol_refusal_reports(&job).unwrap_or_default();
     job.phase = UpdatePhase::Complete;
     job.message = format!(
-        "Update installed; cagents {} verified its terminal service{reports}",
+        "Update installed; cagents {} verified its terminal service",
         job.version
     );
     job.confirmation = None;
@@ -2382,7 +2309,7 @@ fn settle_under_worker_lease(
         || current.phase != UpdatePhase::Failed
         || current.version != judged.version
         || current.message != judged.message
-        || !protocol_check_could_have_failed_it(&current)
+        || !failure_can_settle_for_target(state, &current)
         || recovery::read_receipt(state, &judged.id)? != recovery::Reading::Usable(proof.clone())
     {
         return Ok(false);
@@ -2487,7 +2414,7 @@ fn settle_after_worker(
     }
     if job.phase != UpdatePhase::Failed
         || job.version != layout.version
-        || !protocol_check_could_have_failed_it(&job)
+        || !failure_can_settle_for_target(state, &job)
         || served_version_root(layout)? != layout.version_root
     {
         return Ok(None);
@@ -2665,7 +2592,7 @@ pub fn restart_windows(instance: &str) -> Result<(), UpdateError> {
         ));
     }
     layout.validated_programs()?;
-    let mut guard = crate::instance::UiUpdateGuard::acquire()?;
+    let mut guard = crate::instance::UiUpdateGuard::acquire_waiting(UPDATE_GUARD_WAIT)?;
     let windows = guard
         .prepare_and_close_windows_with_preflight(Duration::from_secs(45), |guard| {
             crate::install_guard::preflight_source_panes(guard, None, false).map(|_| ())
@@ -2977,8 +2904,52 @@ fn perform_update(
         archive,
         checksums,
     } = assets;
-    let (staged, daemon_digest) =
-        candidate::Staged::from_archive(&release, &archive, &cancellation)?;
+    let target_root = installation.prefix.join("versions").join(&release.version);
+    let target_daemon = target_root.join("bin/cagentsd");
+    let supports_prepared = preflight_candidate_preparation(&installer).is_ok();
+    let archive_digest: String = release
+        .archive
+        .sha256
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    // Extract the verified release ONCE while windows remain open and
+    // interactive, then probe the CLI, daemon digest, and first-frame UI
+    // directly from the prepared tree instead of re-decompressing the tarball.
+    let (staged, daemon_digest, prepared_ui_digest) = if supports_prepared {
+        let guard = crate::instance::UiUpdateGuard::acquire_waiting(UPDATE_GUARD_WAIT)?;
+        run_installer(
+            installation,
+            &release,
+            &installer,
+            &archive,
+            &checksums,
+            false,
+            &guard,
+            None,
+            &job.id,
+            survivors,
+            true,
+            false,
+        )?;
+        let (cli_file, _) =
+            candidate::open_prepared_binary(&target_root.join("bin/cagents"), None)?;
+        let staged = candidate::Staged::from_file(
+            cli_file,
+            release.version.clone(),
+            archive_digest,
+            &cancellation,
+        )?;
+        let (_, daemon_digest) = candidate::open_prepared_binary(&target_daemon, None)?;
+        let (_, ui_digest) =
+            candidate::open_prepared_binary(&target_root.join("bin/cagents-ui"), None)?;
+        drop(guard);
+        (staged, daemon_digest, Some(ui_digest))
+    } else {
+        let (staged, daemon_digest) =
+            candidate::Staged::from_archive(&release, &archive, &cancellation)?;
+        (staged, daemon_digest, None)
+    };
     let (source_protocol, _) = source::inspect_identity(None)?;
     if staged.identity.protocol == source_protocol {
         staged.verify_compatible_handshake(&cancellation)?;
@@ -2998,11 +2969,13 @@ fn perform_update(
         // release installer. Establish its shell support before the source
         // receives any shutdown request.
         preflight_recovery_shell(Path::new("/bin/bash"))?;
-        preflight_candidate_preparation(&installer)?;
+        if !supports_prepared {
+            preflight_candidate_preparation(&installer)?;
+        }
     }
     let mut recovery = recovery::Context::default();
     recovery.capture(state, job)?;
-    let mut guard = crate::instance::UiUpdateGuard::acquire()?;
+    let mut guard = crate::instance::UiUpdateGuard::acquire_waiting(UPDATE_GUARD_WAIT)?;
     // The launch fence now holds new work, as the drain did until here.
     drop(drain);
     confirmation::check_cancelled(state, job)?;
@@ -3013,7 +2986,17 @@ fn perform_update(
         job,
         guard.has_running_windows()?,
         &cancellation,
-        || candidate::archive_binary(&release, &archive, "cagents-ui", &cancellation),
+        || {
+            if let Some(expected_ui_digest) = prepared_ui_digest.as_deref() {
+                candidate::open_prepared_binary(
+                    &target_root.join("bin/cagents-ui"),
+                    Some(expected_ui_digest),
+                )
+                .map(|(file, _)| file)
+            } else {
+                candidate::archive_binary(&release, &archive, "cagents-ui", &cancellation)
+            }
+        },
         #[cfg(target_os = "linux")]
         guard.window_displays(),
     )?;
@@ -3059,35 +3042,15 @@ fn perform_update(
         )
         .map_err(io::Error::other)?
         .with_inspection(&inspected);
-        if !confirmed.covers(&context.apply(latest)) {
+        if !pane_inspection_remains_covered(&confirmed, &context.apply(latest)) {
             return Err(invalid(
                 "Session ownership changed during pane inspection; existing windows were kept open",
             ));
         }
     }
-    let target_root = installation.prefix.join("versions").join(&release.version);
-    let target_daemon = target_root.join("bin/cagentsd");
     #[cfg(target_os = "linux")]
     let mut candidate_launch_dispatched = false;
     let mut install_result = (|| {
-        if confirmed.replaces_daemon {
-            // A failed prepare can strand an immutable Prepared checkpoint.
-            // Retain the complete verified recovery owner before asking the
-            // source to stop; this phase never changes current or clients.
-            run_installer(
-                installation,
-                &release,
-                &installer,
-                &archive,
-                &checksums,
-                true,
-                &guard,
-                None,
-                &job.id,
-                survivors,
-                true,
-            )?;
-        }
         recovery.shutdown_requested = confirmed.replaces_daemon;
         if let Some(daemon) = &confirmed.daemon
             && recovery.census.as_ref().and_then(|c| c.source.as_ref())
@@ -3151,6 +3114,7 @@ fn perform_update(
             &job.id,
             survivors,
             false,
+            supports_prepared,
         )?;
         Ok(())
     })();
@@ -3420,7 +3384,7 @@ impl ReviewContext {
         selected_version: &str,
         window_owner_bin: Option<&Path>,
     ) -> Result<Self, UpdateError> {
-        let guard = crate::instance::UiUpdateGuard::acquire()?;
+        let guard = crate::instance::UiUpdateGuard::acquire_waiting(UPDATE_GUARD_WAIT)?;
         let windows = guard.verified_windows()?;
         let layout = locate(&crate::process::current_executable()?)?;
         if let Some(expected) = window_owner_bin {
@@ -3471,13 +3435,126 @@ pub(crate) fn inspect_source_panes(
     inspect_source_panes_mode(guard, proof, require_resumable, false)
 }
 
+/// Check whether post-window-preparation pane inspection still remains covered
+/// by `confirmed` consent. Benign background churn (finished turns, idle actor
+/// retirement, closed tabs, cleared blockers, or new non-blocking sessions that
+/// continue/resume cleanly) does not abort the update; any newly blocking,
+/// newly disrupted, or owner-changed session still requires re-confirmation.
+pub(super) fn pane_inspection_remains_covered(
+    confirmed: &impact::Preview,
+    observed: &impact::Preview,
+) -> bool {
+    if confirmed.covers(observed) {
+        return true;
+    }
+    if confirmed.candidate != observed.candidate
+        || confirmed.replaces_daemon != observed.replaces_daemon
+    {
+        return false;
+    }
+    // Reject any newly blocked console capability.
+    for (id, review) in &observed.labels.details.console_capabilities {
+        if review.capability == source_inspection::ConsoleCapability::Blocked
+            && !confirmed
+                .labels
+                .details
+                .console_capabilities
+                .get(id)
+                .is_some_and(|prev| {
+                    prev.capability == source_inspection::ConsoleCapability::Blocked
+                })
+        {
+            return false;
+        }
+    }
+    // Reject any newly stopped panes or windows beyond those already reviewed.
+    for pane in &observed.stopped {
+        if !confirmed.stopped.iter().any(|prev| {
+            prev.pane == pane.pane
+                && prev.kind == pane.kind
+                && prev.reason == pane.reason
+                && prev.recovery == pane.recovery
+        }) {
+            return false;
+        }
+    }
+    for window in &observed.stopped_windows {
+        if !confirmed.stopped_windows.iter().any(|prev| {
+            prev.window == window.window
+                && prev.reason == window.reason
+                && prev.recovery == window.recovery
+        }) {
+            return false;
+        }
+    }
+    match (&confirmed.daemon, &observed.daemon) {
+        (None, None) => true,
+        (Some(prev), Some(cur)) => {
+            if prev.policy != cur.policy || prev.capability.proof != cur.capability.proof {
+                return false;
+            }
+            // Blockers disappearing is benign; a newly introduced blocker requires review.
+            if cur
+                .blockers
+                .iter()
+                .any(|blocker| !prev.blockers.contains(blocker))
+            {
+                return false;
+            }
+            // Reject duplicate (id, kind) entries in observed sessions.
+            let mut seen = std::collections::BTreeSet::new();
+            for session in &cur.sessions {
+                if !seen.insert((session.id, session.kind)) {
+                    return false;
+                }
+            }
+            // Partition observed sessions into those already reviewed (validated
+            // through DaemonImpact::covers so every consent invariant—identity,
+            // input_only_consent, agent-run warnings, subagents—stays intact)
+            // and newly appeared sessions (only benign Continues/Resumes with
+            // no unconfirmed agent-run warning and no interrupted subagents).
+            let prev_keys: std::collections::BTreeSet<_> = prev
+                .sessions
+                .iter()
+                .map(|session| (session.id, session.kind))
+                .collect();
+            let mut cur_existing_sessions = Vec::new();
+            for session in &cur.sessions {
+                if prev_keys.contains(&(session.id, session.kind)) {
+                    cur_existing_sessions.push(session.clone());
+                } else if !matches!(
+                    session.disposition,
+                    impact::Disposition::Continues | impact::Disposition::Resumes
+                ) || session.reason.unconfirmed_agent_run()
+                    || !session.interrupted_subagents.is_empty()
+                {
+                    return false;
+                }
+            }
+            let cur_existing_keys: std::collections::BTreeSet<_> = cur_existing_sessions
+                .iter()
+                .map(|session| (session.id, session.kind))
+                .collect();
+            let mut prev_subset = prev.clone();
+            prev_subset
+                .sessions
+                .retain(|session| cur_existing_keys.contains(&(session.id, session.kind)));
+            prev_subset.blockers.clone_from(&cur.blockers);
+            let mut cur_existing = cur.clone();
+            cur_existing.sessions = cur_existing_sessions;
+            prev_subset.covers(&cur_existing)
+        }
+        _ => false,
+    }
+}
+
 // Recover only already-owned providers before publishing the inventory the
 // user will consent to. Never expand consent after windows have prepared.
 fn reconcile_saved_sources(
     destination_protocol: u16,
     replaces_compatible_daemon: bool,
 ) -> Result<source_inspection::SourceInspection, UpdateError> {
-    let guard = crate::instance::UiUpdateGuard::acquire()?;
+    let guard = crate::instance::UiUpdateGuard::acquire_waiting(UPDATE_GUARD_WAIT)?;
     let (protocol, proof) = source::inspect_identity(None)?;
     inspect_source_panes_mode(
         &guard,
@@ -4217,6 +4294,7 @@ fn preflight_candidate_preparation(installer: &File) -> Result<(), UpdateError> 
     )))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_installer(
     installation: &Installation,
     release: &Release,
@@ -4229,6 +4307,7 @@ fn run_installer(
     job_id: &str,
     survivors: &floor::Survivors,
     prepare_candidate: bool,
+    use_prepared_candidate: bool,
 ) -> Result<(), UpdateError> {
     // Keep sources above the destinations so remapping cannot overwrite a
     // still-needed input, even in a worker with many open descriptors.
@@ -4286,9 +4365,13 @@ fn run_installer(
         .stdin(Stdio::null());
     if prepare_candidate {
         command.args(["--prepare-candidate", job_id]);
-    } else if restart_daemon {
-        command.args(["--prepared-candidate", job_id]);
-        command.arg("--restart-daemon");
+    } else {
+        if use_prepared_candidate {
+            command.args(["--prepared-candidate", job_id]);
+        }
+        if restart_daemon {
+            command.arg("--restart-daemon");
+        }
     }
     unsafe { command.pre_exec(crate::daemon::seal_inherited_descriptors) };
     guard.inherit_for_install(&mut command)?;
@@ -8264,22 +8347,10 @@ mod reconciliation_tests {
         );
     }
 
-    /// The connection refusal 0.2.3 records, as it formats it.
-    const CONNECTION_REFUSAL: &str = "could not configure the daemon connection: The running cagents service uses protocol 202; live updates support only protocol 196 (0.2.2) and protocol 198. This source check did not request preparation or shutdown, or create an update checkpoint. Choose a newer release for the cold install. To cold-install safely: save your work, finish or close every hosted session, and quit every cagents window. Using the running build's matching CLI, run `cagents --no-start daemon stop --require-empty` (it refuses while sessions remain), then verify `cagents --no-start daemon status` reports stopped. Run the downloaded release's `sh /path/to/install.sh` without --restart-daemon, then reopen cagents.";
-
-    const HANDSHAKE_REFUSAL: &str =
-        "The confirmed successor does not serve this update's matched protocol";
-
-    /// What 0.2.3 appends to a recorded failure, in its order: the recovery
-    /// and prepared reports, the verified service once it restarted it, then
-    /// the paused report and what still runs.
-    const RECORD_REPORTS: &str = "\nThe terminal service accepted the stop.\n2 background tasks stopped; they do not resume automatically.\nEnded or stopped:\n  build: ended with the update\n\nCurrent turns interrupted:\n  review: current turn interrupted; resume it from its tab\n1 background task stopped; it does not resume automatically.\n\nInterruption was not confirmed:\n  notes: check its current turn in the running daemon\n";
-    const WORKER_REPORTS: &str = "\nPaused after update recovery:\n  review: open its tab to continue\n\nStill running, not attached:\nnpm run dev (pid 4242)\nStill running; attachment could not be checked:\ncargo watch: rebuilding";
-
     fn failed_with(message: &str) -> UpdateJob {
         UpdateJob {
             id: uuid::Uuid::new_v4().to_string(),
-            version: "0.2.4".into(),
+            version: "0.2.16".into(),
             phase: UpdatePhase::Failed,
             message: message.into(),
             log_path: "/nonexistent/update.log".into(),
@@ -8291,54 +8362,63 @@ mod reconciliation_tests {
     }
 
     #[test]
-    fn only_a_protocol_checking_workers_failure_is_reconciled() {
-        for refusal in [HANDSHAKE_REFUSAL, CONNECTION_REFUSAL] {
-            let mut job = failed_with(refusal);
-            assert_eq!(
-                protocol_refusal_reports(&job).as_deref(),
-                Some(""),
-                "{refusal}"
-            );
-            job.recorded_by = Some("0.2.4".into());
-            assert!(!protocol_check_could_have_failed_it(&job), "{refusal}");
-        }
-        // Failures with a cause of their own stand, from a worker of any
-        // release: windows that did not reopen, an installer that failed
-        // after committing, a helper that ended early, a foreign service, or
-        // a refusal that is not where the worker's record opens.
-        for message in [
-            "The daemon is ready and its original inventory was verified, but some saved windows did not reopen: no display. Run `cagents ui` to reopen the saved workspace.",
-            "installer failed (exit status: 1)",
-            "Update helper exited before completion",
-            "The terminal service does not belong to the confirmed installation; restart it from the installed release.",
-            "could not configure the daemon connection: connection refused",
-            "installer failed (exit status: 1) The confirmed successor does not serve this update's matched protocol",
-        ] {
-            assert!(
-                !protocol_check_could_have_failed_it(&failed_with(message)),
-                "{message}"
-            );
-        }
-        // 0.2.3 appends a later failure to the refusal after a space; it
-        // stands, wherever among the reports it lands.
-        let could_not_record = " The daemon is Ready and its original inventory was verified, but the update could not record recovery: No space left on device (os error 28). Run `cagents --no-start daemon status` and `cagents --no-start terminal list`; repair the update-state directory permissions or free disk space before retrying.";
-        let start_failed = " The daemon is Ready and its original inventory was verified, but its startup command reported failure: exit status: 1. Run `cagents --no-start daemon status` and inspect the update log before retrying.";
-        for refusal in [HANDSHAKE_REFUSAL, CONNECTION_REFUSAL] {
-            for message in [
-                format!("{refusal}{start_failed}"),
-                format!("{refusal}{RECORD_REPORTS}{start_failed}"),
-                format!("{refusal}{RECORD_REPORTS}{SERVICE_VERIFIED}{could_not_record}"),
-                format!("{refusal}{SERVICE_VERIFIED}{could_not_record}{WORKER_REPORTS}"),
-                format!("{refusal}: protocol 202"),
-                format!("{refusal}\nThe update stopped."),
-            ] {
-                assert!(
-                    !protocol_check_could_have_failed_it(&failed_with(&message)),
-                    "{message}"
-                );
-            }
-        }
-        // What 0.2.3 workers record is read without the field.
+    fn structural_settlement_checks_older_worker_no_refusal_and_no_restore_failure() {
+        let state = tempfile::tempdir().unwrap();
+        // Legacy worker without recorded_by or older worker (e.g. 0.2.15 -> 0.2.16)
+        // is structurally eligible once current + live daemon + Usable receipt agree.
+        let mut job = failed_with("The ready daemon's identity or inventory differs");
+        assert!(failure_can_settle_for_target(state.path(), &job));
+        job.recorded_by = Some("0.2.15".into());
+        assert!(failure_can_settle_for_target(state.path(), &job));
+
+        // A worker of the target version itself reports its own verdict.
+        job.recorded_by = Some("0.2.16".into());
+        assert!(!failure_can_settle_for_target(state.path(), &job));
+        job.recorded_by = Some("0.2.15".into());
+
+        // Intentional refusals never settle to Complete.
+        job.refusal = Some(impact::Refusal {
+            sessions: vec![],
+            blockers: vec!["active turn refused".into()],
+            expired: false,
+        });
+        assert!(!failure_can_settle_for_target(state.path(), &job));
+        job.refusal = None;
+
+        // A recorded window restore failure stays Failed until reopened.
+        windows::remember_slots(
+            state.path(),
+            &job,
+            vec!["primary".into()],
+            None,
+            #[cfg(target_os = "linux")]
+            None,
+        )
+        .unwrap();
+        assert!(failure_can_settle_for_target(state.path(), &job));
+        let _ = windows::reopen_failure(state.path(), &job, "no display");
+        // Write restore_failed directly when current symlink is absent in tempdir.
+        fs::write(
+            state.path().join(format!("{}.saved-windows.json", job.id)),
+            serde_json::json!({
+                "version": job.version,
+                "slots": ["primary"],
+                "restore_failed": true
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(!failure_can_settle_for_target(state.path(), &job));
+
+        // Corrupt/unreadable saved-windows.json fails closed (never settles to Complete).
+        fs::write(
+            state.path().join(format!("{}.saved-windows.json", job.id)),
+            b"not valid json",
+        )
+        .unwrap();
+        assert!(!failure_can_settle_for_target(state.path(), &job));
+
+        // What 0.2.3 workers record is read without recorded_by.
         let recorded: UpdateJob = serde_json::from_value(serde_json::json!({
             "id": uuid::Uuid::new_v4().to_string(), "version": "0.2.4", "phase": "Failed", "message": "",
             "log_path": "/nonexistent/update.log",
@@ -8347,40 +8427,18 @@ mod reconciliation_tests {
         assert_eq!(recorded.recorded_by, None);
     }
 
-    /// Settling keeps what the worker reported after its refusal: the
-    /// sessions it ended, interrupted, paused or left running.
     #[cfg(any(feature = "ui", feature = "host"))]
     #[test]
-    fn a_settled_update_keeps_the_workers_reports() {
-        for (refusal, verified) in [
-            (HANDSHAKE_REFUSAL, ""),
-            (CONNECTION_REFUSAL, SERVICE_VERIFIED),
-        ] {
-            for (record, kept) in [
-                (
-                    format!("{refusal}{RECORD_REPORTS}{verified}{WORKER_REPORTS}"),
-                    format!("{RECORD_REPORTS}{WORKER_REPORTS}"),
-                ),
-                (format!("{refusal}{verified}"), String::new()),
-                (
-                    format!("{refusal}{verified}{WORKER_REPORTS}"),
-                    WORKER_REPORTS.to_owned(),
-                ),
-            ] {
-                let job = failed_with(&record);
-                assert_eq!(
-                    protocol_refusal_reports(&job).as_ref(),
-                    Some(&kept),
-                    "{record}"
-                );
-                let completed = completed_presentation(job);
-                assert_eq!(completed.phase, UpdatePhase::Complete);
-                assert_eq!(
-                    completed.message,
-                    format!("Update installed; cagents 0.2.4 verified its terminal service{kept}")
-                );
-            }
-        }
+    fn a_settled_update_presents_clean_completion_notice() {
+        let mut job = failed_with("stale old-worker failure");
+        job.recorded_by = Some("0.2.15".into());
+        let completed = completed_presentation(job);
+        assert_eq!(completed.phase, UpdatePhase::Complete);
+        assert_eq!(
+            completed.message,
+            "Update installed; cagents 0.2.16 verified its terminal service"
+        );
+        assert!(completed.refusal.is_none());
     }
 
     #[cfg(feature = "ui")]
@@ -8644,12 +8702,25 @@ mod reconciliation_tests {
         restarted.host_incarnation = crate::model::HostIncarnation::new("restarted");
         assert_eq!(settle(&restarted), None);
         assert_eq!(recorded().phase, UpdatePhase::Failed);
-        // A worker that records its release reports its own verdict.
+        // A worker that records its own target release reports its own verdict.
         job.recorded_by = Some("0.2.4".into());
         write_job(&state, &job).unwrap();
         assert_eq!(step(), None);
         assert_eq!(recorded().phase, UpdatePhase::Failed);
-        job.recorded_by = None;
+        // An intentional refusal never settles to Complete.
+        job.recorded_by = Some("0.2.3".into());
+        job.refusal = Some(impact::Refusal {
+            sessions: vec![],
+            blockers: vec!["refused".into()],
+            expired: false,
+        });
+        write_job(&state, &job).unwrap();
+        assert_eq!(step(), None);
+        assert_eq!(recorded().phase, UpdatePhase::Failed);
+        job.refusal = None;
+        // An older worker (e.g. 0.2.3 -> 0.2.4, with recorded_by set) DOES
+        // settle structurally once current + live proof + Usable receipt match.
+        job.message = "stale failure from older worker".into();
         write_job(&state, &job).unwrap();
 
         // An active worker can replace its placeholder with the exact
@@ -8694,5 +8765,166 @@ mod reconciliation_tests {
         // Settled for good: a later daemon finds nothing to do.
         assert_eq!(settle(&restarted), None);
         assert_eq!(recorded().phase, UpdatePhase::Complete);
+    }
+
+    #[test]
+    fn pane_inspection_allows_benign_churn_and_rejects_newly_blocking_sessions() {
+        let proof = crate::model::HostSessionProof {
+            host_session_id: crate::model::HostSessionId::new("host-1"),
+            boot_id: crate::model::BootId::new("boot-1"),
+            host_incarnation: crate::model::HostIncarnation::new("inc-1"),
+        };
+        let session = |id: crate::model::TerminalId,
+                       disposition: impact::Disposition,
+                       reason: impact::SessionCause| impact::SessionImpact {
+            id,
+            kind: impact::SessionKind::NativeChat,
+            title: "chat".into(),
+            identity: format!("ident-{id}"),
+            disposition,
+            reason,
+            interrupted_subagents: vec![],
+            paired_input_pending: false,
+            input_only_consent: None,
+        };
+        let idle_id = crate::model::TerminalId::new();
+        let active_id = crate::model::TerminalId::new();
+        let base_preview =
+            |sessions: Vec<impact::SessionImpact>, blockers: Vec<String>| impact::Preview {
+                from_version: "0.2.15".into(),
+                windows: 1,
+                stopped: vec![],
+                stopped_windows: vec![],
+                labels: Default::default(),
+                editors: vec![],
+                candidate: impact::Candidate {
+                    version: "0.2.16".into(),
+                    protocol: 210,
+                    digest: "digest".into(),
+                },
+                replaces_daemon: true,
+                daemon: Some(impact::DaemonImpact {
+                    policy: impact::Policy::WhenIdle,
+                    capability: crate::terminal_ipc::ShutdownCapability {
+                        proof: proof.clone(),
+                        token: "tok".into(),
+                        inventory_generation: 1,
+                        live_terminals: 0,
+                        background_subagents: 0,
+                        background_identity: String::new(),
+                        expires_at_unix_ms: i64::MAX,
+                    },
+                    blockers,
+                    sessions,
+                }),
+            };
+
+        let confirmed = base_preview(
+            vec![
+                session(
+                    idle_id,
+                    impact::Disposition::Resumes,
+                    impact::SessionCause::Detail("resumes".into()),
+                ),
+                session(
+                    active_id,
+                    impact::Disposition::WaitsForIdle,
+                    impact::SessionCause::PendingDelivery,
+                ),
+            ],
+            vec![],
+        );
+
+        // Benign churn: idle chat retired and active turn finished (-> Resumes).
+        let benign = base_preview(
+            vec![
+                session(
+                    active_id,
+                    impact::Disposition::Resumes,
+                    impact::SessionCause::Detail("resumes".into()),
+                ),
+                session(
+                    crate::model::TerminalId::new(),
+                    impact::Disposition::Continues,
+                    impact::SessionCause::Detail("continues".into()),
+                ),
+            ],
+            vec![],
+        );
+        assert!(pane_inspection_remains_covered(&confirmed, &benign));
+
+        // Newly blocking active session appeared -> MUST reject.
+        let new_blocker_session = base_preview(
+            vec![
+                session(
+                    active_id,
+                    impact::Disposition::Resumes,
+                    impact::SessionCause::Detail("resumes".into()),
+                ),
+                session(
+                    crate::model::TerminalId::new(),
+                    impact::Disposition::WaitsForIdle,
+                    impact::SessionCause::PendingDelivery,
+                ),
+            ],
+            vec![],
+        );
+        assert!(!pane_inspection_remains_covered(
+            &confirmed,
+            &new_blocker_session
+        ));
+
+        // New daemon blocker appeared -> MUST reject.
+        let new_daemon_blocker = base_preview(
+            vec![session(
+                active_id,
+                impact::Disposition::Resumes,
+                impact::SessionCause::Detail("resumes".into()),
+            )],
+            vec!["new blocker".into()],
+        );
+        assert!(!pane_inspection_remains_covered(
+            &confirmed,
+            &new_daemon_blocker
+        ));
+
+        // Existing session gaining an unconfirmed agent-run warning -> MUST reject.
+        let escalated_warning = base_preview(
+            vec![session(
+                active_id,
+                impact::Disposition::Resumes,
+                impact::SessionCause::AgentRunUnconfirmed {
+                    queued_prompts: impact::QueuedPrompts::None,
+                },
+            )],
+            vec![],
+        );
+        assert!(!pane_inspection_remains_covered(
+            &confirmed,
+            &escalated_warning
+        ));
+
+        // Existing session whose process identity changed -> MUST reject.
+        let mut changed_identity = session(
+            active_id,
+            impact::Disposition::Resumes,
+            impact::SessionCause::Detail("resumes".into()),
+        );
+        changed_identity.identity = "different-process".into();
+        assert!(!pane_inspection_remains_covered(
+            &confirmed,
+            &base_preview(vec![changed_identity], vec![])
+        ));
+
+        // Duplicate (id, kind) in observed sessions -> MUST reject.
+        let dup = session(
+            active_id,
+            impact::Disposition::Resumes,
+            impact::SessionCause::Detail("resumes".into()),
+        );
+        assert!(!pane_inspection_remains_covered(
+            &confirmed,
+            &base_preview(vec![dup.clone(), dup], vec![])
+        ));
     }
 }

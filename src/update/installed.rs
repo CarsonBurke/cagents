@@ -426,7 +426,7 @@ pub(super) fn perform(
     })?;
     let mut recovery = recovery::Context::default();
     recovery.capture(state, job)?;
-    let mut guard = crate::instance::UiUpdateGuard::acquire()?;
+    let mut guard = crate::instance::UiUpdateGuard::acquire_waiting(UPDATE_GUARD_WAIT)?;
     // The launch fence now holds new work, as the drain did until here.
     drop(drain);
     confirmation::check_cancelled(state, job)?;
@@ -481,7 +481,7 @@ pub(super) fn perform(
         )
         .map_err(io::Error::other)?
         .with_inspection(&inspected);
-        if !confirmed.covers(&context.apply(latest))
+        if !pane_inspection_remains_covered(&confirmed, &context.apply(latest))
             || candidate.digest().map_err(io::Error::other)? != staged.identity.digest
         {
             return Err(invalid(

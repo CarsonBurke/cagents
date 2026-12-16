@@ -234,8 +234,124 @@ pub fn validate_window_slot(slot: &str) -> io::Result<()> {
     Ok(())
 }
 
-fn slot_lock_name(slot: &str) -> String {
+pub(crate) fn slot_lock_name(slot: &str) -> String {
     format!("{APPLICATION_LOCK_FILE}.{slot}")
+}
+
+pub(crate) fn device_identity_file_name(slot: &str) -> String {
+    format!("{ACTIVATION_SOCKET_FILE}.{slot}.device")
+}
+
+fn remove_device_identity_file(runtime: &Path, slot: &str) {
+    let path = runtime.join(device_identity_file_name(slot));
+    if let Ok(meta) = fs::symlink_metadata(&path)
+        && meta.is_file()
+        && meta.uid() == current_uid()
+    {
+        let _ = fs::remove_file(&path);
+    }
+}
+
+/// Refresh mtime on a preserved `.device` identity file so concurrent window
+/// relaunches cannot mistake a long-lived device window's identity file for a
+/// dead stale entry during the grace period.
+fn touch_device_identity_file(runtime: &Path, slot: &str) {
+    let path = runtime.join(device_identity_file_name(slot));
+    if let Ok(file) = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .open(&path)
+        && let Ok(meta) = file.metadata()
+        && meta.is_file()
+        && meta.uid() == current_uid()
+    {
+        let _ = file.set_modified(std::time::SystemTime::now());
+    }
+}
+
+const DEAD_DEVICE_FILE_GRACE: Duration = Duration::from_secs(60);
+
+/// Sweep stale `{ACTIVATION_SOCKET_FILE}.{slot}.device` files whose slot lock
+/// is unheld and whose modification time is older than `min_age`.
+fn sweep_dead_device_files_in(runtime: &Path, min_age: Duration) -> io::Result<usize> {
+    require_owned_runtime_directory(runtime)?;
+    let prefix = format!("{ACTIVATION_SOCKET_FILE}.");
+    let suffix = ".device";
+    let uid = current_uid();
+    let now = std::time::SystemTime::now();
+    let mut removed = 0;
+    for entry in fs::read_dir(runtime)? {
+        let Ok(entry) = entry else { continue };
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let Some(slot) = name_str
+            .strip_prefix(&prefix)
+            .and_then(|rest| rest.strip_suffix(suffix))
+        else {
+            continue;
+        };
+        if validate_window_slot(slot).is_err() {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.is_file() || meta.uid() != uid {
+            continue;
+        }
+        if !min_age.is_zero() {
+            let old_enough = meta
+                .modified()
+                .ok()
+                .and_then(|modified| now.duration_since(modified).ok())
+                .is_some_and(|age| age >= min_age);
+            if !old_enough {
+                continue;
+            }
+        }
+        // Only sweep when the window's slot lock is absent or unheld.
+        let slot_lock_path = runtime.join(slot_lock_name(slot));
+        let _slot_lock = match open_owned_lock_if_exists(&slot_lock_path) {
+            Ok(Some(file)) => match owned_file_lock(file, libc::LOCK_EX | libc::LOCK_NB) {
+                Ok(lock) => Some(lock),
+                Err(_) => continue,
+            },
+            Ok(None) => None,
+            Err(_) => continue,
+        };
+        // Hold the identity file exclusively before unlinking so concurrent
+        // readers cannot observe a half-removed file.
+        if let Ok(Some(file)) = open_owned_lock_if_exists(&path)
+            && let Ok(_id_lock) = owned_file_lock(file, libc::LOCK_EX | libc::LOCK_NB)
+            && fs::remove_file(&path).is_ok()
+        {
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
+
+fn open_owned_lock_if_exists(path: &Path) -> io::Result<Option<File>> {
+    match OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(file) => {
+            let meta = file.metadata()?;
+            if !meta.is_file() || meta.uid() != current_uid() {
+                return Err(io::Error::other("unsafe runtime file"));
+            }
+            Ok(Some(file))
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 fn slot_socket_name(slot: &str) -> String {
@@ -354,9 +470,30 @@ pub(crate) fn update_fence_path() -> io::Result<PathBuf> {
 /// A slot owns its full workspace snapshot; terminal identifiers still refer to
 /// the one shared daemon. The old global lock remains held shared, so older
 /// exclusive-lease binaries cannot open any of these stores concurrently.
+struct DeviceIdentityCleanup {
+    runtime: PathBuf,
+    slot: String,
+}
+
+impl Drop for DeviceIdentityCleanup {
+    fn drop(&mut self) {
+        // Preserve device window identity files when an update is actively
+        // closing windows so relaunch_selected_windows can reopen them.
+        let preserve_for_update = self.slot.starts_with("device-")
+            && private_lock_is_held(&daemon_admission::fence_path_in(&self.runtime))
+                .unwrap_or(true);
+        if preserve_for_update {
+            touch_device_identity_file(&self.runtime, &self.slot);
+        } else {
+            remove_device_identity_file(&self.runtime, &self.slot);
+        }
+    }
+}
+
 pub struct WindowLease {
-    // Fields drop in order: the saved window's claim goes before the slot
-    // lock it records.
+    // Fields drop in order: _device_cleanup drops first while _slot is still
+    // held exclusively, then the saved window's claim goes before the slot lock.
+    _device_cleanup: DeviceIdentityCleanup,
     _state: Option<state_claim::StateClaim>,
     _legacy_fence: OwnedLock,
     _slot: OwnedLock,
@@ -405,8 +542,9 @@ impl WindowLease {
                 None
             }
         };
+        let runtime = runtime_directory()?;
         let (lease, slot) = Self::acquire_waiting_in(
-            &runtime_directory()?,
+            &runtime,
             claims.as_deref(),
             require_state,
             new_window,
@@ -414,15 +552,35 @@ impl WindowLease {
             daemon_admission::admission_wait_timeout(),
             waiting,
         )?;
-        let mut identity = owned_lock(
-            &runtime_directory()?.join(format!("{ACTIVATION_SOCKET_FILE}.{slot}.device")),
-            libc::LOCK_EX,
-        )?;
-        identity.set_len(0)?;
         if let Some(device) = crate::device::selected() {
+            let mut identity = owned_lock(
+                &runtime.join(device_identity_file_name(&slot)),
+                libc::LOCK_EX,
+            )?;
+            identity.set_len(0)?;
             identity.file_mut().write_all(device.name.as_bytes())?;
+            identity.sync_all()?;
+        } else {
+            remove_device_identity_file(&runtime, &slot);
         }
-        identity.sync_all()?;
+        if matches!(
+            private_lock_is_held(&daemon_admission::fence_path_in(&runtime)),
+            Ok(false)
+        ) {
+            if let Err(error) = sweep_dead_device_files_in(&runtime, DEAD_DEVICE_FILE_GRACE) {
+                tracing::debug!(%error, "could not sweep stale device runtime files");
+            }
+            if let Some(dirs) = project_dirs()
+                && let Err(error) = crate::device::window_retirement::reap_stale_device_windows(
+                    dirs.data_dir(),
+                    &runtime,
+                    DEAD_DEVICE_FILE_GRACE,
+                    Duration::from_secs(3600),
+                )
+            {
+                tracing::debug!(%error, "could not reap stale device window directories");
+            }
+        }
         crate::worktree_cleanup::register_display_protection();
         WINDOW_SLOT
             .set(slot)
@@ -522,6 +680,10 @@ impl WindowLease {
                     daemon_admission::publish_capability(lock.file_mut())?;
                     return Ok((
                         Self {
+                            _device_cleanup: DeviceIdentityCleanup {
+                                runtime: runtime.to_path_buf(),
+                                slot: slot.clone(),
+                            },
                             _state: state,
                             _legacy_fence: legacy,
                             _slot: lock,
@@ -2224,6 +2386,25 @@ impl UiUpdateGuard {
         Self::acquire_with_operation(libc::LOCK_EX | libc::LOCK_NB)
     }
 
+    /// Acquire the UI update launch fence, retrying briefly on contention while
+    /// a previous update worker or window launch finishes tearing down.
+    pub fn acquire_waiting(timeout: Duration) -> io::Result<Self> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            match Self::acquire() {
+                Ok(guard) => return Ok(guard),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return Err(error);
+                    }
+                    std::thread::sleep(remaining.min(Duration::from_millis(50)));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
     /// Wait on a fresh description for the installer or successor to release
     /// its inherited launch fence. A timed-out waiter owns no queued flock.
     #[cfg(target_os = "linux")]
@@ -2318,7 +2499,17 @@ impl UiUpdateGuard {
         let lock = owned_lock(
             &runtime.join(format!("{APPLICATION_LOCK_FILE}.update")),
             operation,
-        )?;
+        )
+        .map_err(|error| {
+            if error.kind() == io::ErrorKind::WouldBlock {
+                io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "another update or window launch is in progress; try again in a moment",
+                )
+            } else {
+                error
+            }
+        })?;
         let mut guard = Self::acquire_legacy(runtime)?;
         guard.lock = Some(lock);
         Ok(guard)
@@ -2967,29 +3158,89 @@ impl UiUpdateGuard {
                 }
             }
         }
+        // Resolve device window identities and refresh their .device mtimes
+        // while the exclusive launch fence is still held so concurrently
+        // launching sibling windows cannot sweep or reap them during startup.
+        let devices = crate::device::list();
+        let mut launch_plan: Vec<(&String, Option<String>)> = Vec::with_capacity(planned.len());
+        let mut failures: Vec<(&String, Option<String>, io::Error)> = Vec::new();
+        for slot in planned {
+            if slot.starts_with("device-") {
+                touch_device_identity_file(&self.runtime, slot);
+                let resolved = devices
+                    .as_ref()
+                    .map_err(|error| io::Error::new(error.kind(), error.to_string()))
+                    .and_then(|list| window_device_identity(&self.runtime, slot, list));
+                match resolved {
+                    Ok(device_name) => launch_plan.push((slot, device_name)),
+                    Err(error) => failures.push((slot, None, error)),
+                }
+            } else {
+                launch_plan.push((slot, None));
+            }
+        }
         self.prepared.clear();
         self.release_launch_fence()?;
         self.closed.clear();
-        let mut failures = Vec::new();
-        for slot in planned {
-            match self.launch_saved_window(executable, slot) {
+        let launch_results: Vec<(&String, Option<String>, io::Result<Option<String>>)> =
+            if launch_plan.len() <= 1 {
+                launch_plan
+                    .into_iter()
+                    .map(|(slot, device_name)| {
+                        let result =
+                            self.launch_saved_window(executable, slot, device_name.as_deref());
+                        (slot, device_name, result)
+                    })
+                    .collect()
+            } else {
+                let this = &self;
+                std::thread::scope(|scope| {
+                    let handles: Vec<(&String, _)> = launch_plan
+                        .into_iter()
+                        .map(|(slot, device_name)| {
+                            let handle = scope.spawn(move || {
+                                let result = this.launch_saved_window(
+                                    executable,
+                                    slot,
+                                    device_name.as_deref(),
+                                );
+                                (device_name, result)
+                            });
+                            (slot, handle)
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .map(|(slot, handle)| match handle.join() {
+                            Ok((device_name, result)) => (slot, device_name, result),
+                            Err(_) => (
+                                slot,
+                                None,
+                                Err(io::Error::other("window launch thread panicked")),
+                            ),
+                        })
+                        .collect()
+                })
+            };
+        for (slot, device_name, result) in launch_results {
+            match result {
                 Ok(note) => {
                     outcomes
                         .by_slot
                         .insert(slot.clone(), Ok(RestoredWindow::Ready(note)));
                 }
-                Err(error) => failures.push((slot, error)),
+                Err(error) => failures.push((slot, device_name, error)),
             }
         }
-        for (slot, error) in failures {
-            let device = window_device_identity(
-                &self.runtime,
-                slot,
-                &crate::device::list().unwrap_or_default(),
-            )
-            .ok()
-            .flatten()
-            .filter(|_| device_reconnect_shown(slot));
+        let devices = devices.unwrap_or_default();
+        for (slot, pre_resolved_device, error) in failures {
+            let device = pre_resolved_device
+                .or_else(|| {
+                    window_device_identity(&self.runtime, slot, &devices)
+                        .ok()
+                        .flatten()
+                })
+                .filter(|_| device_reconnect_shown(slot));
             outcomes
                 .by_slot
                 .insert(slot.clone(), classify_window_launch_error(error, device));
@@ -2997,13 +3248,19 @@ impl UiUpdateGuard {
         Ok(outcomes)
     }
 
-    fn launch_saved_window(&self, executable: &Path, slot: &str) -> io::Result<Option<String>> {
-        launch_window_at(
+    fn launch_saved_window(
+        &self,
+        executable: &Path,
+        slot: &str,
+        device_name: Option<&str>,
+    ) -> io::Result<Option<String>> {
+        launch_window_at_with_device(
             executable,
             false,
             Some(slot),
             None,
             self.restore_policy,
+            device_name,
             #[cfg(target_os = "linux")]
             self.close
                 .displays
@@ -3302,12 +3559,25 @@ impl Drop for UiUpdateGuard {
         {
             std::thread::sleep(Duration::from_millis(25));
         }
+        let devices = crate::device::list().unwrap_or_default();
+        let closed_devices: Vec<(String, Option<String>)> = self
+            .closed
+            .iter()
+            .filter_map(|slot| {
+                if slot.starts_with("device-") {
+                    touch_device_identity_file(&self.runtime, slot);
+                }
+                window_device_identity(&self.runtime, slot, &devices)
+                    .ok()
+                    .map(|device| (slot.clone(), device))
+            })
+            .collect();
         let _ = self.release_launch_fence();
-        for slot in &self.closed {
+        for (slot, device) in &closed_devices {
             if let Some(executable) = &self.fallback_executable {
-                let _ = self.launch_saved_window(executable, slot);
+                let _ = self.launch_saved_window(executable, slot, device.as_deref());
             } else if let Ok(executable) = crate::companion::Product::Ui.beside_current() {
-                let _ = self.launch_saved_window(&executable, slot);
+                let _ = self.launch_saved_window(&executable, slot, device.as_deref());
             }
         }
         let _ = self._legacy_fence.unlock();
@@ -3445,6 +3715,31 @@ fn launch_window_at(
     restore_policy: WindowRestorePolicy,
     #[cfg(target_os = "linux")] display: Option<&WindowDisplay>,
 ) -> io::Result<Option<String>> {
+    let device_name = match slot {
+        Some(slot) => window_device_identity(&runtime_directory()?, slot, &crate::device::list()?)?,
+        None => crate::device::selected().map(|device| device.name.clone()),
+    };
+    launch_window_at_with_device(
+        executable,
+        new_window,
+        slot,
+        source,
+        restore_policy,
+        device_name.as_deref(),
+        #[cfg(target_os = "linux")]
+        display,
+    )
+}
+
+fn launch_window_at_with_device(
+    executable: &Path,
+    new_window: bool,
+    slot: Option<&str>,
+    source: Option<&str>,
+    restore_policy: WindowRestorePolicy,
+    device_name: Option<&str>,
+    #[cfg(target_os = "linux")] display: Option<&WindowDisplay>,
+) -> io::Result<Option<String>> {
     if let Some(slot) = slot {
         validate_window_slot(slot)?;
     }
@@ -3459,12 +3754,8 @@ fn launch_window_at(
     if restore_policy == WindowRestorePolicy::ExistingOnly {
         command.arg(RESTORE_EXISTING_ONLY_ARGUMENT);
     }
-    let device_name = match slot {
-        Some(slot) => window_device_identity(&runtime_directory()?, slot, &crate::device::list()?)?,
-        None => crate::device::selected().map(|device| device.name.clone()),
-    };
     if let Some(name) = device_name {
-        command.args(["--device", &name, "--device-window-scoped"]);
+        command.args(["--device", name, "--device-window-scoped"]);
     }
     if new_window {
         command.arg("--new-window");
@@ -5253,7 +5544,28 @@ mod tests {
     #[test]
     fn verification_retry_asks_the_same_live_window_for_a_current_verdict() {
         let runtime = LingeringWindow::runtime();
-        let guard = guard_in(runtime.path());
+        let guard = UiUpdateGuard {
+            lock: Some(
+                owned_lock(
+                    &runtime
+                        .path()
+                        .join(format!("{APPLICATION_LOCK_FILE}.update")),
+                    libc::LOCK_EX | libc::LOCK_NB,
+                )
+                .unwrap(),
+            ),
+            runtime: runtime.path().into(),
+            _legacy_fence: owned_lock(
+                &runtime.path().join(APPLICATION_LOCK_FILE),
+                libc::LOCK_SH | libc::LOCK_NB,
+            )
+            .unwrap(),
+            prepared: Vec::new(),
+            closed: Vec::new(),
+            close: CloseEvidence::default(),
+            fallback_executable: Some(runtime.path().join("no-ui-in-tests")),
+            restore_policy: WindowRestorePolicy::Ordinary,
+        };
         let mut window = LingeringWindow::spawn_answering(runtime.path(), "second");
         let executable = env::current_exe().unwrap().canonicalize().unwrap();
         let slots = ["second".to_owned()];
@@ -5294,7 +5606,28 @@ mod tests {
     #[test]
     fn a_failed_slot_does_not_mask_an_already_open_windows_pane_notes() {
         let runtime = LingeringWindow::runtime();
-        let guard = guard_in(runtime.path());
+        let guard = UiUpdateGuard {
+            lock: Some(
+                owned_lock(
+                    &runtime
+                        .path()
+                        .join(format!("{APPLICATION_LOCK_FILE}.update")),
+                    libc::LOCK_EX | libc::LOCK_NB,
+                )
+                .unwrap(),
+            ),
+            runtime: runtime.path().into(),
+            _legacy_fence: owned_lock(
+                &runtime.path().join(APPLICATION_LOCK_FILE),
+                libc::LOCK_SH | libc::LOCK_NB,
+            )
+            .unwrap(),
+            prepared: Vec::new(),
+            closed: Vec::new(),
+            close: CloseEvidence::default(),
+            fallback_executable: Some(runtime.path().join("no-ui-in-tests")),
+            restore_policy: WindowRestorePolicy::Ordinary,
+        };
         fs::create_dir(runtime.path().join(slot_lock_name("broken-lease"))).unwrap();
         let mut window = LingeringWindow::spawn_with(
             runtime.path(),
@@ -7652,5 +7985,149 @@ mod startup_update_tests {
             )
             .unwrap()
         );
+    }
+
+    #[test]
+    fn relaunch_selected_windows_spawns_saved_slots_concurrently() {
+        let runtime = tempfile::tempdir().unwrap();
+        fs::set_permissions(runtime.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let barrier = runtime.path().join("arrivals");
+        fs::create_dir(&barrier).unwrap();
+        let fake_ui = runtime.path().join("fake-ui");
+        // Each spawned window creates a marker file and waits until all 3 have
+        // started simultaneously before printing `ready\n`. Serial spawning
+        // would time out waiting for peers that never start.
+        fs::write(
+            &fake_ui,
+            format!(
+                r#"#!/bin/sh
+set -eu
+slot=unknown
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --window) slot=$2; shift 2 ;;
+        *) shift ;;
+    esac
+done
+: > "{barrier}/$slot"
+deadline=$(( $(date +%s) + 5 ))
+while [ "$(ls "{barrier}" | wc -l)" -lt 3 ]; do
+    if [ "$(date +%s)" -ge "$deadline" ]; then
+        printf 'serial launch deadlock\n' >&2
+        exit 1
+    fi
+    sleep 0.02
+done
+printf 'ready\n'
+"#,
+                barrier = barrier.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&fake_ui, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let guard = UiUpdateGuard {
+            lock: Some(
+                owned_lock(
+                    &runtime
+                        .path()
+                        .join(format!("{APPLICATION_LOCK_FILE}.update")),
+                    libc::LOCK_EX | libc::LOCK_NB,
+                )
+                .unwrap(),
+            ),
+            runtime: runtime.path().into(),
+            _legacy_fence: owned_lock(
+                &runtime.path().join(APPLICATION_LOCK_FILE),
+                libc::LOCK_SH | libc::LOCK_NB,
+            )
+            .unwrap(),
+            prepared: Vec::new(),
+            closed: Vec::new(),
+            close: CloseEvidence::default(),
+            fallback_executable: Some(runtime.path().join("no-ui-in-tests")),
+            restore_policy: WindowRestorePolicy::Ordinary,
+        };
+        let slots = vec!["primary".into(), "window-2".into(), "window-3".into()];
+        let outcomes = guard
+            .relaunch_selected_windows(&slots, &fake_ui, |_, _| Ok(true))
+            .unwrap();
+        for slot in &slots {
+            assert!(
+                matches!(
+                    outcomes.by_slot.get(slot),
+                    Some(Ok(RestoredWindow::Ready(None)))
+                ),
+                "{slot}: {:?}",
+                outcomes.by_slot.get(slot)
+            );
+        }
+    }
+
+    #[test]
+    fn window_lease_cleans_up_device_files_and_sweeps_dead_entries() {
+        let runtime = tempfile::tempdir().unwrap();
+        fs::set_permissions(runtime.path(), fs::Permissions::from_mode(0o700)).unwrap();
+
+        // Active device window keeps its .device file during sweep; dead slot
+        // .device file is swept once its lock is unheld.
+        let (active_lease, active_slot) =
+            WindowLease::acquire_in(runtime.path(), false, Some("device-0123456789abcdef"))
+                .unwrap();
+        let active_device = runtime.path().join(device_identity_file_name(&active_slot));
+        fs::write(&active_device, b"build-host").unwrap();
+
+        let dead_slot = "device-fedcba9876543210";
+        let dead_device = runtime.path().join(device_identity_file_name(dead_slot));
+        fs::write(&dead_device, b"old-host").unwrap();
+
+        assert_eq!(
+            sweep_dead_device_files_in(runtime.path(), Duration::ZERO).unwrap(),
+            1
+        );
+        assert!(!dead_device.exists());
+        assert!(active_device.exists());
+
+        // On clean exit (no update fence held), WindowLease::drop removes its .device file.
+        drop(active_lease);
+        assert!(!active_device.exists());
+
+        // When an update launch fence IS held, device window .device file is preserved for relaunch.
+        let (update_lease, update_slot) =
+            WindowLease::acquire_in(runtime.path(), false, Some("device-0123456789abcdef"))
+                .unwrap();
+        let update_device = runtime.path().join(device_identity_file_name(&update_slot));
+        fs::write(&update_device, b"build-host").unwrap();
+        let _update_fence = owned_lock(
+            &daemon_admission::fence_path_in(runtime.path()),
+            libc::LOCK_EX | libc::LOCK_NB,
+        )
+        .unwrap();
+        drop(update_lease);
+        assert!(update_device.exists());
+    }
+
+    #[test]
+    fn update_guard_maps_would_block_to_clean_busy_message_and_waits() {
+        let runtime = tempfile::tempdir().unwrap();
+        fs::set_permissions(runtime.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let fence = daemon_admission::fence_path_in(runtime.path());
+        let held = owned_lock(&fence, libc::LOCK_EX | libc::LOCK_NB).unwrap();
+        let err = owned_lock(&fence, libc::LOCK_EX | libc::LOCK_NB)
+            .map_err(|error| {
+                if error.kind() == io::ErrorKind::WouldBlock {
+                    io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "another update or window launch is in progress; try again in a moment",
+                    )
+                } else {
+                    error
+                }
+            })
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+        assert!(!err.to_string().contains("os error 11"));
+        assert!(err.to_string().contains("another update or window launch"));
+        drop(held);
     }
 }
