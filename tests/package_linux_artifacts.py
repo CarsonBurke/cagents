@@ -148,10 +148,8 @@ product = Path(os.environ['MOCK_PRODUCTS']) / name / triple / name
 product.parent.mkdir(parents=True, exist_ok=True)
 body = '#!/bin/sh\n# fresh:' + name + ':' + triple + '\n'
 variant = 'shared'
-if name in ('cagents', 'cagentsd'):
+if name in ('cagents', 'cagentsd', 'cagents-ui'):
     variant = 'browserless' if '--no-default-features' in args else 'full'
-if name == 'cagents-ui':
-    variant = 'full' if 'integrated-browser' in args else 'browserless'
 if '--timings' in args:
     timings = Path(args[args.index('--target-dir') + 1]) / 'cargo-timings'
     timings.mkdir(exist_ok=True)
@@ -505,12 +503,11 @@ with Path(os.environ['MOCK_CALLS']).open('a') as output:
                               "--locked", "--profile", "release", "--target-dir", str(self.target),
                               "--target", NATIVE]
                     defaults = ["--no-default-features"] if variant == "browserless" else []
-                    ui = [] if variant == "browserless" else ["--features", "integrated-browser"]
                     message = ["--message-format=json-render-diagnostics"]
                     expected = [
                         common + defaults + ["-p", "cagents-cli", "--bin", "cagents"] + message,
                         common + defaults + ["-p", "cagents-host", "--bin", "cagentsd"] + message,
-                        common + ["-p", "cagents-ui"] + ui + ["--bin", "cagents-ui"] + message,
+                        common + defaults + ["-p", "cagents-ui", "--bin", "cagents-ui"] + message,
                         common + ["-p", "cagents-dictate", "--features", "engine",
                                   "--bin", "cagents-dictate"] + message,
                     ]

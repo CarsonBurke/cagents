@@ -1085,7 +1085,7 @@ fn system_opener_failure_redaction_contract() {
     }
 }
 
-#[cfg(feature = "integrated-browser")]
+#[cfg(target_os = "linux")]
 #[test]
 fn the_browser_answers_the_chords_its_toolbar_shows() {
     use keyboard::key::Named;
@@ -1135,7 +1135,7 @@ fn the_browser_answers_the_chords_its_toolbar_shows() {
     assert!(browser_shortcut(card, &press(left, alt | keyboard::Modifiers::SHIFT)).is_none());
 }
 
-#[cfg(feature = "integrated-browser")]
+#[cfg(target_os = "linux")]
 #[test]
 fn reported_navigation_preserves_draft_until_submission() {
     let current = Url::parse("https://example.test/redirect").unwrap();
@@ -1148,7 +1148,7 @@ fn reported_navigation_preserves_draft_until_submission() {
     assert_eq!(address.submit(), Ok(current));
 }
 
-#[cfg(feature = "integrated-browser")]
+#[cfg(target_os = "linux")]
 #[test]
 fn unchanged_sanitized_address_submits_the_authoritative_location() {
     let url = Url::parse("https://alice:password@example.test:8443/path?api_key=hunter2#fragment")
@@ -1159,7 +1159,7 @@ fn unchanged_sanitized_address_submits_the_authoritative_location() {
     assert_eq!(address.as_str(), "https://example.test:8443/path");
 }
 
-#[cfg(feature = "integrated-browser")]
+#[cfg(target_os = "linux")]
 #[test]
 fn submitted_user_input_keeps_navigation_authority_but_redacts_presentation() {
     let url = Url::parse("https://alice:password@example.test:8443/path?api_key=hunter2#fragment")
@@ -2278,7 +2278,7 @@ fn a_checkouts_filter_beneath_the_palette_neither_opens_nor_takes_focus() {
     );
 }
 
-#[cfg(feature = "integrated-browser")]
+#[cfg(target_os = "linux")]
 #[test]
 fn the_browser_address_beneath_the_palette_takes_no_focus() {
     let (mut app, card) = super::browser_menu::tests::app_with_page();
@@ -8256,7 +8256,7 @@ pub(super) fn workspace_switcher_test_app(count: usize) -> Cagents {
 
 /// [`workspace_switcher_test_app`] with a focused pane, whose page the
 /// switcher may cover.
-#[cfg(feature = "integrated-browser")]
+#[cfg(target_os = "linux")]
 pub(super) fn workspace_switcher_test_app_with_pane(count: usize) -> Cagents {
     with_switcher_folders(context_inspector_test_app(true), count)
 }
@@ -13670,28 +13670,28 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         exit: None,
         document_tone_stale: false,
         settings,
-        #[cfg(feature = "integrated-browser")]
+        #[cfg(target_os = "linux")]
         browser_teardowns: Vec::new(),
-        #[cfg(feature = "integrated-browser")]
+        #[cfg(target_os = "linux")]
         browser_import: browser_import_ui::State::default(),
-        #[cfg(feature = "integrated-browser")]
+        #[cfg(target_os = "linux")]
         browser_menu: browser_menu::State::default(),
-        #[cfg(feature = "integrated-browser")]
+        #[cfg(target_os = "linux")]
         browser_clipboard: browser_clipboard::State::default(),
-        #[cfg(feature = "integrated-browser")]
+        #[cfg(target_os = "linux")]
         chrome_popup: chrome_popup::State::default(),
-        #[cfg(feature = "integrated-browser")]
+        #[cfg(target_os = "linux")]
         chrome_tip: chrome_tip::State::default(),
         terminal_teardowns: Vec::new(),
         terminal_review_card: None,
         terminal_review_revision: 0,
         terminal_review_identity: None,
         terminal_review_input: cagents_ui_terminal::ReviewInputBarrier::default(),
-        #[cfg(feature = "integrated-browser")]
+        #[cfg(target_os = "linux")]
         browser_factory: None,
-        #[cfg(feature = "integrated-browser")]
+        #[cfg(target_os = "linux")]
         browser_backend: browser_backend::State::default(),
-        #[cfg(feature = "integrated-browser")]
+        #[cfg(target_os = "linux")]
         browser_parent_lifetime: None,
         system_url_opener: file_manager::SystemUrlOpener::default(),
         device_file_opens: Default::default(),
@@ -16383,7 +16383,7 @@ fn a_pane_opened_without_a_chosen_pane_goes_at_the_end() {
 
 /// A browser opened from the sidebar or a menu opens beside the pane last
 /// chosen, like every other pane, not the one the pointer crossed.
-#[cfg(feature = "integrated-browser")]
+#[cfg(target_os = "linux")]
 #[test]
 fn a_browser_opens_after_the_focused_pane() {
     let (mut app, ids) = four_terminals();
@@ -16400,7 +16400,7 @@ fn a_browser_opens_after_the_focused_pane() {
     assert_eq!(app.durable.cards[2].id, browser);
 }
 
-#[cfg(feature = "integrated-browser")]
+#[cfg(target_os = "linux")]
 #[test]
 fn browser_created_before_factory_is_requeued_for_hydration() {
     let mut app = context_inspector_test_app(false);
@@ -16419,7 +16419,7 @@ fn browser_created_before_factory_is_requeued_for_hydration() {
     assert_eq!(*app.residency(card), Residency::Hibernated);
 }
 
-#[cfg(feature = "integrated-browser")]
+#[cfg(target_os = "linux")]
 #[test]
 fn restored_nonvisible_browser_waits_for_visible_lifecycle_hydration() {
     let url = Url::parse("about:blank").unwrap();

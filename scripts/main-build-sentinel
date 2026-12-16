@@ -32,13 +32,12 @@ WATCHER_TITLE = "Main Rust build sentinel: watcher error"
 # its terminal worker and the daemon's package, which a commit from before
 # each was split out lacks; there the library
 # alone with `host` is that lane, as it was then. `app` is the application
-# package with the widgets and views and the chat pane's rendering leaves it
-# composes, absent from commits before each was split out; `browser` is that
-# graph with
-# the integrated browser. Its protocol-fixture feature adds only the Wayland
-# registry test server, so one check covers every integrated-browser target.
+# package with the widgets, views, chat rendering leaves and Linux browser
+# profile import it composes, absent from commits before each was split out.
+# Its protocol-fixture opt-in adds only the Wayland registry test server, so
+# one check covers every UI target.
 # `editor` lints the kit as it ships: the application's tests enable the kit's
-# test-support feature, which `app` and `browser` therefore lint it with.
+# test-support feature, which `app` therefore lints it with.
 # `daemon` does the same for the shared library under `host`, whose
 # production paths `host` lints only with the daemon tests' test-support: it
 # checks the shared library with `host`, the daemon's library and cagentsd,
@@ -50,16 +49,14 @@ LANES = {
     "host": ["-p", "cagents", "-p", "cagents-os", "-p", "cagents-ids", "-p", "cagents-repository", "-p", "cagents-chat-host", "-p", "cagents-terminal-host", "-p", "cagents-git-watch", "-p", "cagents-source-control", "-p", "cagents-conversation-history", "-p", "cagents-fixture-workspace", "-p", "cagents-window-store", "-p", "cagents-host", "-p", "ghostty-vt", "-p", "ghostty-vt-sys", "--features", "cagents/host"],
     "daemon": ["-p", "cagents", "-p", "cagents-os", "-p", "cagents-ids", "-p", "cagents-repository", "-p", "cagents-chat-host", "-p", "cagents-terminal-host", "-p", "cagents-git-watch", "-p", "cagents-source-control", "-p", "cagents-conversation-history", "-p", "cagents-fixture-workspace", "-p", "cagents-window-store", "-p", "cagents-host", "--features", "cagents/host"],
     "ui": ["-p", "cagents", "--features", "ui"],
-    "app": ["-p", "cagents-ui", "-p", "cagents-ui-accounts", "-p", "cagents-ui-composer", "-p", "cagents-ui-kit", "-p", "cagents-terminal-client", "-p", "cagents-work-client", "-p", "cagents-ui-terminal", "-p", "cagents-ui-settings", "-p", "cagents-ui-transcript", "-p", "cagents-git-watch", "-p", "cagents-source-control", "-p", "cagents-conversation-history", "-p", "cagents-fixture-workspace",
+    "app": ["-p", "cagents-ui", "-p", "cagents-ui-accounts", "-p", "cagents-ui-composer", "-p", "cagents-ui-kit", "-p", "cagents-terminal-client", "-p", "cagents-work-client", "-p", "cagents-ui-terminal", "-p", "cagents-ui-settings", "-p", "cagents-ui-transcript", "-p", "cagents-git-watch", "-p", "cagents-source-control", "-p", "cagents-conversation-history", "-p", "cagents-fixture-workspace", "-p", "cagents-browser-import",
             "-p", "cagents-iced-contracts", "-p", "cagents-cosmic-text-contracts"],
-    "browser": ["-p", "cagents-ui", "-p", "cagents-ui-accounts", "-p", "cagents-ui-composer", "-p", "cagents-ui-kit", "-p", "cagents-terminal-client", "-p", "cagents-work-client", "-p", "cagents-ui-terminal", "-p", "cagents-ui-settings", "-p", "cagents-ui-transcript", "-p", "cagents-git-watch", "-p", "cagents-source-control", "-p", "cagents-conversation-history", "-p", "cagents-fixture-workspace", "-p", "cagents-browser-import",
-                "--features", "cagents-ui/browser-protocol-fixture"],
     "dictate": ["-p", "cagents-dictate", "--features", "engine"],
     "cef": ["-p", "cagents-browser", "--features", "engine"],
     "editor": ["-p", "ceditor"],
     "transcript": ["-p", "cagents-ui-transcript"],
 }
-APPLICATION_LANES = {"app", "browser"}
+APPLICATION_LANES = {"app"}
 # The targets a lane checks, when not all of them.
 LANE_TARGETS = {"daemon": ["--lib", "--bins"], "transcript": ["--lib"]}
 # Opt-in test code that `--all-targets` leaves out of every ordinary build,
@@ -69,7 +66,9 @@ LANE_TARGETS = {"daemon": ["--lib", "--bins"], "transcript": ["--lib"]}
 OPT_INS = {
     "host": [("crates/cagents-host/Cargo.toml", "qualification",
               ["--features", "cagents-host/qualification"])],
-    "app": [("crates/cagents-ui/Cargo.toml", "measurements", ["--features", "cagents-ui/measurements"])],
+    "app": [("crates/cagents-ui/Cargo.toml", "measurements", ["--features", "cagents-ui/measurements"]),
+            ("crates/cagents-ui/Cargo.toml", "browser-protocol-fixture",
+             ["--features", "cagents-ui/browser-protocol-fixture"])],
 }
 # Use the same cross-compilation tasks as development. On the sentinel's
 # persistent checkout Cargo keeps Darwin artifacts under the target triple.
@@ -106,39 +105,18 @@ TEST_LANES = {
     "host": ["--no-default-features", "-p", "cagents", "-p", "cagents-os", "-p", "cagents-ids", "-p", "cagents-repository", "-p", "cagents-chat-host", "-p", "cagents-terminal-host", "-p", "cagents-git-watch", "-p", "cagents-source-control", "-p", "cagents-conversation-history", "-p", "cagents-fixture-workspace", "-p", "cagents-window-store", "-p", "cagents-host", "-p", "ghostty-vt", "-p", "ghostty-vt-sys",
              "--features", "cagents/host"],
     "ui": ["--no-default-features", "-p", "cagents", "-p", "cagents-os", "-p", "cagents-ids", "-p", "cagents-repository", "-p", "cagents-ui", "-p", "cagents-ui-accounts", "-p", "cagents-ui-composer", "-p", "cagents-ui-kit", "-p", "cagents-terminal-client", "-p", "cagents-work-client", "-p", "cagents-ui-terminal",
-           "-p", "cagents-ui-settings", "-p", "cagents-ui-transcript", "-p", "cagents-git-watch", "-p", "cagents-source-control", "-p", "cagents-conversation-history", "-p", "cagents-fixture-workspace", "-p", "cagents-window-store",
-           "-p", "cagents-iced-contracts", "-p", "cagents-cosmic-text-contracts", "--features", "cagents/ui"],
-    "browser": ["--no-default-features", "-p", "cagents", "-p", "cagents-os", "-p", "cagents-ids", "-p", "cagents-repository", "-p", "cagents-ui", "-p", "cagents-ui-accounts", "-p", "cagents-ui-composer", "-p", "cagents-ui-kit", "-p", "cagents-terminal-client", "-p", "cagents-work-client", "-p", "cagents-ui-terminal",
-                "-p", "cagents-ui-settings", "-p", "cagents-ui-transcript", "-p", "cagents-git-watch", "-p", "cagents-source-control", "-p", "cagents-conversation-history", "-p", "cagents-fixture-workspace", "-p", "cagents-browser-import", "--features", "cagents-ui/browser-protocol-fixture"],
+           "-p", "cagents-ui-settings", "-p", "cagents-ui-transcript", "-p", "cagents-git-watch", "-p", "cagents-source-control", "-p", "cagents-conversation-history", "-p", "cagents-fixture-workspace", "-p", "cagents-window-store", "-p", "cagents-browser-import",
+           "-p", "cagents-iced-contracts", "-p", "cagents-cosmic-text-contracts", "--features", "cagents/ui,cagents-ui/browser-protocol-fixture"],
     "editor": ["-p", "ceditor"],
     "dictate": ["--no-default-features", "-p", "cagents-dictate", "--features", "engine"],
     "cef": ["--no-default-features", "-p", "cagents-browser", "--features", "engine"],
 }
-# These test targets run in the browserless UI lane. Keep the older browser
-# selection until the checkout contains the relocated engine-thread contract.
-BROWSER_ENGINE_CONTRACT = "crates/cagents-ui/tests/ui_contracts/browser_engine_thread.rs"
-BROWSER_REPEAT_PACKAGES = {
-    "cagents",
-    "cagents-os",
-    "cagents-ids",
-    "cagents-repository",
-    "cagents-terminal-client",
-    "cagents-work-client",
-    "cagents-ui-terminal",
-    "cagents-ui-accounts",
-    "cagents-ui-composer",
-    "cagents-ui-transcript",
-    "cagents-git-watch",
-    "cagents-source-control",
-    "cagents-conversation-history",
-    "cagents-fixture-workspace",
-}
-TEST_LANE_MANIFESTS = {"ui": "crates/cagents-ui/Cargo.toml", "browser": "crates/cagents-ui/Cargo.toml",
+TEST_LANE_MANIFESTS = {"ui": "crates/cagents-ui/Cargo.toml",
                        "editor": "crates/ceditor/Cargo.toml",
                        "dictate": "crates/cagents-dictate/Cargo.toml",
                        "cef": "crates/cagents-browser/Cargo.toml"}
 CORE_WORKTREE = "main-build-sentinel-core"
-UI_TEST_TRACK = frozenset({"ui", "browser"})
+UI_TEST_TRACK = frozenset({"ui"})
 # Paths verified not read by any Rust source, test, or build script.
 # When the tree diff between a verified passing commit and HEAD touches only
 # these paths, Rust check and test verdicts are identical and can be inherited.
@@ -147,7 +125,7 @@ NON_RUST_FILES = frozenset({"README.md", "CHANGELOG.md", "AGENTS.md", "LICENSE"}
 TEST_TITLE = "Main test sentinel: test failure"
 # UI/browser tests were isolated per thread in #2058; 8 threads keeps memory
 # bounded under app-cagents-test.slice while cutting test execution ~3x on fw16.
-TEST_THREADS = {"ui": "8", "browser": "8"}
+TEST_THREADS = {"ui": "8"}
 # Leave time for check-only ticks and other builds between automatic full
 # passes. A release can still demand the tests for its exact commit.
 TEST_PASS_COOLDOWN = 60 * 60
@@ -644,7 +622,7 @@ def report(repository, directory, state):
             f"Commit, parents and subject:\n```text\n{details}\n```\n\n"
             "Checks use `scripts/cargo-gate clippy --locked --no-default-features --all-targets` "
             "in separate CLI, host, shared UI (`--features ui`), application "
-            "(`-p cagents-ui`), integrated browser and dictation helper "
+            "(`-p cagents-ui`), dictation helper "
             "(`-p cagents-dictate --features engine`) and CEF browser host "
             "(`-p cagents-browser --features engine`) lanes, as well as `-p ceditor` and "
             "the daemon as it ships (the host lane with `--lib --bins`). "
@@ -763,11 +741,8 @@ def read_verdict(directory, sha):
 
 
 def test_command(lane, packages=None, checkout=None):
-    exclude = ()
-    if lane == "browser" and checkout is not None and (checkout / BROWSER_ENGINE_CONTRACT).is_file():
-        exclude = BROWSER_REPEAT_PACKAGES
     return ["scripts/cargo-gate", "test", "--locked", "--all-targets", "--no-fail-fast",
-            *present(TEST_LANES[lane], packages, exclude=exclude)]
+            *present(TEST_LANES[lane], packages)]
 
 
 def background_environment(*, yielding):

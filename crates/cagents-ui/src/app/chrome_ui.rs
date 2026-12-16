@@ -2731,7 +2731,7 @@ impl State {
     }
 
     /// The rename open now and its draft, if one is.
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     pub(super) fn rename_draft(&self) -> Option<&str> {
         self.rename.as_ref().map(|(_, draft)| draft.as_str())
     }
@@ -3376,7 +3376,7 @@ impl Cagents {
 
     /// Focuses the control popup `popup`'s keyboard is on again, as once
     /// its surface has opened.
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     pub(super) fn refocus_chrome_popup(&mut self, popup: Popup) -> Task<Message> {
         self.focus_chrome_popup(popup)
     }
@@ -3952,7 +3952,7 @@ impl Cagents {
         anchor: impl Into<Element<'a, Message>>,
         open: bool,
     ) -> Element<'a, Message> {
-        #[cfg(feature = "integrated-browser")]
+        #[cfg(target_os = "linux")]
         if super::chrome_popup::surfaces() {
             return crate::ui_controls::surface_popover(
                 anchor,
@@ -4005,7 +4005,7 @@ impl Cagents {
     pub(super) fn open_chrome_popup(&mut self, popup: Popup) -> Task<Message> {
         // The palette or a rename in a surface of its own holds the one
         // popup surface and the keyboard, which stays in it.
-        #[cfg(feature = "integrated-browser")]
+        #[cfg(target_os = "linux")]
         if self.window_overlay_holds_surface() {
             return self.refocus_window_overlay();
         }
@@ -4013,13 +4013,13 @@ impl Cagents {
         let adopted = self.chrome_ui.popup == Some(popup) && self.chrome_ui.popup_opened_itself;
         self.chrome_ui.close();
         self.chrome_ui.popup = Some(popup);
-        #[cfg(feature = "integrated-browser")]
+        #[cfg(target_os = "linux")]
         let adopted = if adopted {
             self.adopt_chrome_popup_surface(popup)
         } else {
             Task::none()
         };
-        #[cfg(not(feature = "integrated-browser"))]
+        #[cfg(not(target_os = "linux"))]
         let _ = adopted;
         // The notices popup opens on its close control, which is not the
         // first stop when "Dismiss all" precedes it.
@@ -4037,7 +4037,7 @@ impl Cagents {
                 .unwrap_or_default(),
         };
         let focus = self.focus_chrome_popup(popup);
-        #[cfg(feature = "integrated-browser")]
+        #[cfg(target_os = "linux")]
         let focus = adopted.chain(focus);
         focus
     }
@@ -4054,7 +4054,7 @@ impl Cagents {
         {
             return false;
         }
-        #[cfg(feature = "integrated-browser")]
+        #[cfg(target_os = "linux")]
         if self.window_overlay_holds_surface() {
             return false;
         }
@@ -4931,7 +4931,7 @@ impl Cagents {
         let header = self.native_header(tabs.into(), Some(actions.into()), true);
         // Its tips open over the panes, and a browser page draws over what
         // the window draws.
-        #[cfg(feature = "integrated-browser")]
+        #[cfg(target_os = "linux")]
         let header = self.chrome_tips(super::chrome_tip::TipSource::TitleBar, header);
         widget::column::with_children(vec![header, crate::design::horizontal_rule(), content])
             .width(Length::Fill)
@@ -5235,13 +5235,13 @@ impl Cagents {
                 label: Cow::Borrowed("Unavailable"),
                 mark: TabMark::Warning,
             }),
-            #[cfg(feature = "integrated-browser")]
+            #[cfg(target_os = "linux")]
             Some(CardRuntime::Browser(browser))
                 if browser.lifecycle == BrowserLifecycle::Restoring =>
             {
                 Some(busy("Restoring"))
             }
-            #[cfg(feature = "integrated-browser")]
+            #[cfg(target_os = "linux")]
             Some(CardRuntime::Browser(browser)) if browser.load_state.is_some() => {
                 Some(busy("Loading"))
             }

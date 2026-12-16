@@ -27,22 +27,22 @@ pub(super) fn presentation_title<'a>(kind: &CardKind, title: &'a str) -> &'a str
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum LoadState {
     Loading,
-    #[cfg(any(feature = "integrated-browser", test))]
+    #[cfg(any(target_os = "linux", test))]
     Ready,
     Failed,
     Unavailable,
-    #[cfg(any(feature = "integrated-browser", test))]
+    #[cfg(any(target_os = "linux", test))]
     Suspended,
 }
 impl LoadState {
     fn label(self) -> &'static str {
         match self {
             Self::Loading => "Loading",
-            #[cfg(any(feature = "integrated-browser", test))]
+            #[cfg(any(target_os = "linux", test))]
             Self::Ready => "Ready",
             Self::Failed => "Failed",
             Self::Unavailable => "Unavailable",
-            #[cfg(any(feature = "integrated-browser", test))]
+            #[cfg(any(target_os = "linux", test))]
             Self::Suspended => "Suspended",
         }
     }
@@ -266,11 +266,11 @@ impl Cagents {
     pub(super) fn browser_unavailable_reason(
         &self,
     ) -> Option<crate::capability::BrowserUnavailable> {
-        #[cfg(feature = "integrated-browser")]
+        #[cfg(target_os = "linux")]
         {
             self.browser_backend.unavailable()
         }
-        #[cfg(not(feature = "integrated-browser"))]
+        #[cfg(not(target_os = "linux"))]
         {
             None
         }
@@ -286,7 +286,7 @@ impl Cagents {
         match self.cards.get(&card) {
             Some(CardRuntime::Failed(_)) => LoadState::Failed,
             Some(CardRuntime::Loading) | None => LoadState::Loading,
-            #[cfg(feature = "integrated-browser")]
+            #[cfg(target_os = "linux")]
             Some(CardRuntime::Browser(browser)) => match browser.lifecycle {
                 BrowserLifecycle::Restoring => LoadState::Loading,
                 BrowserLifecycle::Hibernating | BrowserLifecycle::Hibernated => {
@@ -312,7 +312,7 @@ impl Cagents {
             return None;
         };
         // What the pane shows, which a pane standing in runs apart.
-        #[cfg(feature = "integrated-browser")]
+        #[cfg(target_os = "linux")]
         let session = self.browser_stand_in(card).unwrap_or(session);
         Some((session.id, session.current_url.clone()))
     }
@@ -354,7 +354,7 @@ impl Cagents {
 /// The one-time notice that browser pages run outside Chromium's sandbox,
 /// for `why`. `host` is the browser host's executable, which an AppArmor
 /// profile names.
-#[cfg(feature = "integrated-browser")]
+#[cfg(target_os = "linux")]
 pub(super) fn unsandboxed_notice(
     why: cagents_browser::protocol::Unsandboxed,
     host: Option<&std::path::Path>,
@@ -876,7 +876,7 @@ mod tests {
         assert!(!format!("{accessible:?}").contains("private"));
     }
 
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     #[test]
     fn the_unsandboxed_notice_says_how_to_turn_the_sandbox_on() {
         use cagents_browser::protocol::Unsandboxed;

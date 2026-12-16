@@ -5,7 +5,6 @@ mod history_start;
 mod pane_follow;
 mod published_card_edits;
 mod removal_tests;
-#[cfg(not(feature = "integrated-browser"))]
 mod replica_capture;
 mod repository_loads;
 mod seed_refusal;
@@ -3538,7 +3537,6 @@ fn observe_rename(app: &mut Cagents, channel: ChannelId, title: &str) {
 /// #2869: the save a rename burst defers hands the writer the burst's
 /// last name, which a reopened store holds, and projects no view for it.
 #[test]
-#[cfg(not(feature = "integrated-browser"))]
 fn a_deferred_rename_save_stores_the_latest_name_without_projecting_views() {
     use super::super::workspace_model_sync::ModelUpdate;
     let (mut app, model) = desktop_inventory_fixture();
@@ -4500,9 +4498,10 @@ fn reused_projection_seeds_new_scopes_and_drains_edits_after_equal_ack() {
 
 /// Settled metadata and a ready browser are ordinary presentation state;
 /// history and unrelated default drafts are deliberately not required.
-#[cfg(not(feature = "integrated-browser"))]
 fn presentation_fixture() -> (Cagents, ChannelId, ChannelId, Pane) {
     let (mut app, source, destination, pane) = channel_move_fixture();
+    #[cfg(target_os = "linux")]
+    let _ = app.browser_factory_unavailable(crate::capability::BrowserUnavailable::HostUnavailable);
     let repository = PathBuf::from("/repo/.git");
     let project = app.durable.channels[0].project_id;
     app.sidebar_model.projects.push(SidebarProject::new(
@@ -4534,7 +4533,6 @@ fn presentation_fixture() -> (Cagents, ChannelId, ChannelId, Pane) {
     (app, source, destination, pane)
 }
 
-#[cfg(not(feature = "integrated-browser"))]
 fn presentation_managed_notice(
     app: &mut Cagents,
     channel: ChannelId,
@@ -4628,7 +4626,6 @@ fn presentation_managed_notice(
     }
 }
 
-#[cfg(not(feature = "integrated-browser"))]
 fn presentation_edge(
     app: &Cagents,
     scope: Scope,
@@ -4682,7 +4679,6 @@ fn presentation_edge(
 }
 
 #[test]
-#[cfg(not(feature = "integrated-browser"))]
 fn presentation_edge_uses_the_selected_projector_and_chrome_update_tail() {
     let (mut app, source, destination, pane) = presentation_fixture();
     // Match the native bounded workload's saved history. Only 83 panes
@@ -4983,7 +4979,6 @@ fn presentation_order_normalization_checks_durable_order_and_keeps_history_in_pl
 }
 
 #[test]
-#[cfg(not(feature = "integrated-browser"))]
 fn presentation_scoped_chrome_matches_full_and_initializes_missing_caches() {
     let (mut app, source, _, pane) = presentation_fixture();
     let mut history = app.card_state(pane.id).unwrap().clone();
@@ -5067,7 +5062,6 @@ fn presentation_missing_terminal_ordinal_uses_the_global_counter() {
 }
 
 #[test]
-#[cfg(not(feature = "integrated-browser"))]
 fn presentation_noop_projection_does_not_copy_a_writer_held_workspace() {
     let (mut app, source, destination, _) = presentation_fixture();
     // Exercise the real shared reducer on an inactive, settled scope,
@@ -5092,7 +5086,6 @@ fn presentation_noop_projection_does_not_copy_a_writer_held_workspace() {
 }
 
 #[test]
-#[cfg(not(feature = "integrated-browser"))]
 fn presentation_settings_blur_keeps_the_complete_common_tail() {
     let (mut app, source, _, _) = presentation_fixture();
     let _directory = replica_capture::writer_fixture(&mut app);
@@ -5124,7 +5117,6 @@ fn presentation_settings_blur_keeps_the_complete_common_tail() {
 }
 
 #[test]
-#[cfg(not(feature = "integrated-browser"))]
 fn presentation_scoped_chrome_includes_retained_utility_and_keeps_focus() {
     let (mut app, source, _, pane) = presentation_fixture();
     drop(app.update(Message::Sidebar(SidebarAction::OpenSettings)));
@@ -5154,7 +5146,6 @@ fn presentation_scoped_chrome_includes_retained_utility_and_keeps_focus() {
 }
 
 #[test]
-#[cfg(not(feature = "integrated-browser"))]
 fn presentation_name_restoration_in_another_channel_refreshes_all_chrome() {
     let (mut app, source, destination, pane) = presentation_fixture();
     let mut other = app.card_state(pane.id).unwrap().clone();
@@ -5221,7 +5212,6 @@ fn presentation_name_restoration_in_another_channel_refreshes_all_chrome() {
 }
 
 #[test]
-#[cfg(not(feature = "integrated-browser"))]
 fn presentation_inactive_scope_refreshes_changed_active_primary_chrome() {
     let (mut app, source, destination, pane) = presentation_fixture();
     let make_chat = replica_capture::retained_chat;
@@ -5307,7 +5297,6 @@ fn presentation_inactive_scope_refreshes_changed_active_primary_chrome() {
 }
 
 #[test]
-#[cfg(not(feature = "integrated-browser"))]
 fn presentation_preserves_managed_attention_and_later_snapshot_marks_new_evidence() {
     let (mut app, source, channel, _) = presentation_fixture();
     let card = CardId::new();
@@ -5347,7 +5336,6 @@ fn presentation_preserves_managed_attention_and_later_snapshot_marks_new_evidenc
 }
 
 #[test]
-#[cfg(not(feature = "integrated-browser"))]
 fn presentation_keeps_duplicate_notification_owners_failclosed_until_full_metadata_repair() {
     use super::super::workspace_model_sync::{EdgeChanges, ModelUpdate};
     use crate::workspace_model::delta::EditEffects;
@@ -5674,7 +5662,6 @@ fn presentation_release_of_an_opening_terminal_keeps_its_admission_bypass() {
 }
 
 #[test]
-#[cfg(not(feature = "integrated-browser"))]
 fn presentation_projection_rejects_ahead_structure_aliases_metadata_and_transfer() {
     use super::super::workspace_model_sync::ModelUpdate;
     let (mut app, source, destination, pane) = presentation_fixture();
@@ -5770,10 +5757,12 @@ fn presentation_projection_rejects_ahead_structure_aliases_metadata_and_transfer
 }
 
 #[test]
-#[cfg(not(feature = "integrated-browser"))]
 fn presentation_projection_matches_full_projection_and_preserves_unrelated_runtime() {
     let (mut selected, source, _, pane) = presentation_fixture();
     let mut full = super::super::tests::context_inspector_test_app(false);
+    #[cfg(target_os = "linux")]
+    let _ =
+        full.browser_factory_unavailable(crate::capability::BrowserUnavailable::HostUnavailable);
     full.durable = selected.durable.clone();
     full.workspace_model = selected.workspace_model.clone().into();
     full.sidebar_model.projects = selected.sidebar_model.projects.clone();
@@ -5863,7 +5852,6 @@ fn presentation_projection_matches_full_projection_and_preserves_unrelated_runti
 }
 
 #[test]
-#[cfg(not(feature = "integrated-browser"))]
 fn presentation_projection_preserves_an_unrelated_draft_and_pending_history() {
     let (mut app, source, destination, pane) = presentation_fixture();
     drop(app.select_channel(destination));
@@ -5924,7 +5912,6 @@ fn presentation_projection_preserves_an_unrelated_draft_and_pending_history() {
 }
 
 #[test]
-#[cfg(not(feature = "integrated-browser"))]
 fn presentation_receipt_and_observer_echo_are_bounded_in_either_order() {
     use super::super::workspace_model_sync::ModelUpdate;
     use crate::workspace_model::delta::EditReceipt;
@@ -6022,7 +6009,6 @@ fn presentation_receipt_and_observer_echo_are_bounded_in_either_order() {
 }
 
 #[test]
-#[cfg(not(feature = "integrated-browser"))]
 fn presentation_duplicate_local_placement_uses_full_recovery_and_keeps_active_draft() {
     let (mut app, source, destination, pane) = presentation_fixture();
     drop(app.select_channel(destination));
@@ -6133,7 +6119,6 @@ fn presentation_duplicate_local_placement_uses_full_recovery_and_keeps_active_dr
 }
 
 #[test]
-#[cfg(not(feature = "integrated-browser"))]
 fn presentation_remote_width_with_a_pending_local_title_uses_the_full_overlay() {
     let (mut app, source, _, pane) = presentation_fixture();
     let scope = Scope::Channel(source);
@@ -6166,7 +6151,6 @@ fn presentation_remote_width_with_a_pending_local_title_uses_the_full_overlay() 
 }
 
 #[test]
-#[cfg(not(feature = "integrated-browser"))]
 fn committed_pending_view_edit_projects_once_after_acknowledgment() {
     use super::super::workspace_model_sync::{EdgeChanges, ModelUpdate};
     use crate::workspace_model::delta::{EditEffects, EditReceipt, ViewChanges, ViewRevision};
@@ -7256,18 +7240,29 @@ fn a_retained_editor_notice_stays_dismissed_until_the_shared_change_changes() {
     assert!(!app.notice_stands(key));
 }
 
-#[cfg(not(feature = "integrated-browser"))]
 #[test]
-fn browserless_shared_browser_keeps_saved_descriptor_and_external_open_state() {
+fn unavailable_shared_browser_keeps_saved_descriptor_and_external_open_state() {
     let (mut app, channel, _, pane) = fixture();
+    #[cfg(target_os = "linux")]
+    let _ = app.browser_factory_unavailable(crate::capability::BrowserUnavailable::HostUnavailable);
     let mut view = View::empty(channel);
     view.panes.push(pane.clone());
     drop(app.project_shared_view(&view, &HashSet::from([pane.id])));
+    #[cfg(target_os = "linux")]
+    drop(app.lifecycle_sweep());
     assert_eq!(app.card_state(pane.id).unwrap().kind, pane.kind);
-    assert!(
-        matches!(app.cards.get(&pane.id), Some(CardRuntime::Failed(reason))
-        if reason.contains("Open the saved URL in your system browser"))
-    );
+    #[cfg(target_os = "linux")]
+    assert!(matches!(
+        app.cards.get(&pane.id),
+        Some(CardRuntime::Failed(reason))
+            if reason.contains("the browser host is not installed")
+    ));
+    #[cfg(not(target_os = "linux"))]
+    assert!(matches!(
+        app.cards.get(&pane.id),
+        Some(CardRuntime::Failed(reason))
+            if reason.contains("Open the saved URL in your system browser")
+    ));
 }
 
 #[test]
@@ -12190,7 +12185,6 @@ fn a_pane_reopening_in_a_channel_keeps_its_place_until_it_starts() {
 /// exactly what a walk of every card would: open, not in a channel, in the
 /// workspace's card order whatever order the cards resolved in.
 #[test]
-#[cfg(not(feature = "integrated-browser"))]
 fn a_worktree_strip_lists_its_cards_in_workspace_order_without_walking_history() {
     let (mut app, channel, _, pane) = presentation_fixture();
     let path = PathBuf::from("/repo/feature");
@@ -12245,7 +12239,6 @@ fn a_worktree_strip_lists_its_cards_in_workspace_order_without_walking_history()
 }
 
 #[test]
-#[cfg(not(feature = "integrated-browser"))]
 fn settings_close_survives_a_view_edge_before_its_commit() {
     let (mut app, source, _, pane) = presentation_fixture();
     drop(app.update(Message::Sidebar(SidebarAction::OpenSettings)));
@@ -12269,7 +12262,6 @@ fn settings_close_survives_a_view_edge_before_its_commit() {
 }
 
 #[test]
-#[cfg(not(feature = "integrated-browser"))]
 fn settings_closed_in_a_shared_channel_stays_closed_across_view_edges() {
     let (mut app, source, _, pane) = presentation_fixture();
     drop(app.update(Message::Sidebar(SidebarAction::OpenSettings)));

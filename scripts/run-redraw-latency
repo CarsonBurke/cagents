@@ -67,7 +67,7 @@ cli=$(/usr/bin/python3 "$root/scripts/build-ceditor-product" cagents \
 /usr/bin/python3 "$root/scripts/build-ceditor-product" cagentsd \
     --locked --release --no-default-features -p cagents-host --features development --bin cagentsd >/dev/null
 ui=$(/usr/bin/python3 "$root/scripts/build-ceditor-product" cagents-ui \
-    --locked --release -p cagents-ui --features development,latency-harness --bin cagents-ui)
+    --locked --release --no-default-features -p cagents-ui --features development,latency-harness --bin cagents-ui)
 sandbox=$(mktemp -d "${TMPDIR:-/tmp}/cagents-latency-runtime.XXXXXXXX")
 printf '%s\n' 'Fixture provider and app state stays below this root.' >"$sandbox/.cagents-fixture-root"
 # PATH without mise's shims, which re-execute forever under a moved HOME.

@@ -172,7 +172,7 @@ impl Cagents {
     }
 
     fn daemon_health_is_covered(&self) -> bool {
-        #[cfg(feature = "integrated-browser")]
+        #[cfg(target_os = "linux")]
         if self.browser_import.open() {
             return true;
         }

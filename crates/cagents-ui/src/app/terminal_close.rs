@@ -1307,7 +1307,7 @@ impl Cagents {
                     // Explicit confirmation already obtained the daemon acknowledgement.
                     // Dropping the surface only detaches; never send a second shutdown.
                 }
-                #[cfg(feature = "integrated-browser")]
+                #[cfg(target_os = "linux")]
                 CardRuntime::Browser(browser) => {
                     self.begin_browser_teardown(browser.handle);
                 }

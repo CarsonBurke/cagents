@@ -522,6 +522,13 @@ impl Cagents {
                 if self.browser_import.busy() {
                     return Task::none();
                 }
+                if let Some(reason) = self.browser_unavailable_reason() {
+                    self.status = Some(
+                        TransientNotice::error(reason.to_string())
+                            .with_key(NoticeKey::BrowserUnavailable),
+                    );
+                    return Task::none();
+                }
                 self.browser_import.reason = self.browser_import.offer.take();
                 if self.browser_import.reason.is_some()
                     && let Some(CardRuntime::Browser(browser)) = self

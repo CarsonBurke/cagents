@@ -45,7 +45,6 @@ FORBIDDEN = {
     "cli": {**ACCOUNTS, **UI, **TERMINAL_UI, **GHOSTTY, **SQLITE, **CEF, **DAEMON, **GIT_WATCH, **WINDOW_STORE},
     "host": {**ACCOUNTS, **WORK_CLIENT, **UI, **TERMINAL_UI, **CEF, **CLI},
     "ui": {**GHOSTTY, **CEF, **DAEMON, **CLI},
-    "browser": {**GHOSTTY, **CEF, **DAEMON, **CLI},
     # ceditor builds on the UI kit, never on the application above it.
     "editor": {**GHOSTTY, **CEF, **APPLICATION, **DAEMON, **CLI, **GIT_WATCH, **TERMINAL_CLIENT, **WORK_CLIENT, **TERMINAL_UI},
     "accounts": {**GHOSTTY, **CEF, **UI, **RENDERERS, **APPLICATION, **TRANSCRIPT, **TERMINAL_CLIENT, **WORK_CLIENT, **TERMINAL_UI,

@@ -51,7 +51,7 @@ pub enum Action {
     CopyInstallerCommand,
     ReviewUpdate,
     CheckForUpdates,
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     ImportBrowserLogins,
     CancelDictationDownload,
     RemoveDictationModel(&'static str),
@@ -1217,7 +1217,7 @@ fn settings_category_controls<'a>(
                     SettingsField::BrowserSearchUrl,
                     invalid,
                 ),
-                #[cfg(feature = "integrated-browser")]
+                #[cfg(target_os = "linux")]
                 setting_field(
                     "Browser logins",
                     "Choose sites from local browser profiles to import into this app session.",

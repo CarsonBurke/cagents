@@ -107,7 +107,7 @@ impl State {
     }
 
     /// What is typed into the open palette's field, while it has one.
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     pub(super) fn query(&self) -> Option<&str> {
         self.query.as_deref()
     }
@@ -1442,9 +1442,9 @@ impl Cagents {
         if self.refresh_ui.focused {
             return Some(None);
         }
-        #[cfg(feature = "integrated-browser")]
+        #[cfg(target_os = "linux")]
         return self.overlay_keyboard();
-        #[cfg(not(feature = "integrated-browser"))]
+        #[cfg(not(target_os = "linux"))]
         None
     }
 
@@ -1746,7 +1746,7 @@ impl Cagents {
     }
 
     /// How wide the palette or rename open over the window is drawn.
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     pub(super) fn window_overlay_width(&self) -> f32 {
         if self.palette.recording.is_some() || self.palette.filtering_key {
             RECORDER_WIDTH
@@ -1759,7 +1759,7 @@ impl Cagents {
 
     /// Puts the keyboard back where the palette or rename open over the
     /// window had it: their surface, opening, had none to take it.
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     pub(super) fn refocus_window_overlay(&mut self) -> Task<Message> {
         if let Some(focus) = self.command_run_focus() {
             return focus;

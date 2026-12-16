@@ -578,9 +578,9 @@ mod tests {
 
 impl Cagents {
     pub(super) fn settings_pane(&self) -> Element<'_, Message> {
-        #[cfg(feature = "integrated-browser")]
+        #[cfg(target_os = "linux")]
         let browser_frames = crate::browser::frame_mode_diagnostic().map(std::borrow::Cow::Owned);
-        #[cfg(not(feature = "integrated-browser"))]
+        #[cfg(not(target_os = "linux"))]
         let browser_frames = None;
         cagents_ui_settings::settings_pane(
             self.settings_category,
@@ -632,7 +632,7 @@ fn message(action: cagents_ui_settings::Action) -> Message {
         Action::CopyInstallerCommand => Message::UpdateUi(update_ui::Action::CopyInstallerCommand),
         Action::ReviewUpdate => Message::UpdateUi(update_ui::Action::Apply),
         Action::CheckForUpdates => Message::UpdateUi(update_ui::Action::CheckNow),
-        #[cfg(feature = "integrated-browser")]
+        #[cfg(target_os = "linux")]
         Action::ImportBrowserLogins => Message::BrowserImport(browser_import_ui::Action::Open),
         Action::CancelDictationDownload => {
             Message::ChatUi(chat_ui::Action::DictationCancelDownload)

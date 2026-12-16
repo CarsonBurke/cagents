@@ -346,8 +346,7 @@ class TestLib(unittest.TestCase):
                               ("storage-host", None), ("storage-ui", None),
                               ("os", None), ("os-host", None), ("os-ui", None),
                               ("shared-ui", "test"), ("ui", None), ("ui-accounts", None), ("ui-composer", None), ("ui-kit", None), ("ui-settings", None), ("ui-transcript", None),
-                              ("terminal-client", None), ("terminal-client-ui", None), ("ui-terminal", None),
-                              ("browser", None)):
+                              ("terminal-client", None), ("terminal-client-ui", None), ("ui-terminal", None)):
             with self.subTest(lane=lane):
                 self.clear()
                 extra = [] if profile is None else ["--profile", profile]
@@ -358,7 +357,7 @@ class TestLib(unittest.TestCase):
                            "terminal-client": "cagents-terminal-client", "terminal-client-ui": "cagents-terminal-client", "ui-terminal": "cagents-ui-terminal",
                            "storage-host": "cagents-window-store", "storage-ui": "cagents-window-store",
                            "os": "cagents-os", "os-host": "cagents-os", "os-ui": "cagents-os",
-                           "ui-settings": "cagents-ui-settings", "ui-transcript": "cagents-ui-transcript", "browser": "cagents-ui"}.get(lane, "cagents")
+                           "ui-settings": "cagents-ui-settings", "ui-transcript": "cagents-ui-transcript"}.get(lane, "cagents")
                 options = ["--locked", "--no-default-features", "--manifest-path",
                            str(self.root / "Cargo.toml"), "--package", package, "--lib"]
                 options += {"ui-kit": ["--features", "default,test-support,tokio/signal,cagents-window-store/test-support"],
@@ -370,7 +369,7 @@ class TestLib(unittest.TestCase):
                             "storage-ui": ["--features", "ui"],
                             "os-host": ["--features", "host"],
                             "os-ui": ["--features", "ui"],
-                            "browser": ["--features", "browser-protocol-fixture"]}.get(lane, [])
+                            "ui": ["--features", "browser-protocol-fixture"]}.get(lane, [])
                 options += ["--config", "target.'cfg(all())'.runner="
                             + json.dumps(self.runner(lane)), *extra]
                 compiler = self.events("compiler")[0]
@@ -632,7 +631,7 @@ class TestLib(unittest.TestCase):
                  "shared-ui": ["--locked", "--no-default-features", "--package", "cagents", "--package", "cagents-os", "--package", "cagents-ids", "--package", "cagents-repository",
                                "--package", "cagents-ui", "--package", "cagents-ui-accounts", "--package", "cagents-ui-composer", "--package", "cagents-ui-kit", "--package", "cagents-terminal-client", "--package", "cagents-work-client", "--package", "cagents-ui-terminal",
                                "--package", "cagents-ui-settings", "--package", "cagents-ui-transcript", "--package", "cagents-git-watch", "--package", "cagents-source-control", "--package", "cagents-conversation-history", "--package", "cagents-fixture-workspace", "--package", "cagents-window-store",
-                               "--package", "cagents-iced-contracts", "--package", "cagents-cosmic-text-contracts", "--features", "cagents/ui"]}
+                               "--package", "cagents-browser-import", "--package", "cagents-iced-contracts", "--package", "cagents-cosmic-text-contracts", "--features", "cagents/ui"]}
         lanes["shared-cli"] = lanes["terminal-client"] = lanes["os"] = lanes["cli"]
         lanes["shared-host"] = lanes["chat-host"] = lanes["terminal-host"] = lanes["host"]
         lanes["storage-host"] = lanes["os-host"] = lanes["host"]
@@ -642,9 +641,6 @@ class TestLib(unittest.TestCase):
         lanes["ui-composer"] = ["--locked", "--no-default-features", "--package", "cagents-ui-composer"]
         lanes["ui-settings"] = ["--locked", "--no-default-features", "--package", "cagents-ui-settings"]
         lanes["ui-transcript"] = ["--locked", "--no-default-features", "--package", "cagents-ui-transcript"]
-        lanes["browser"] = ["--locked", "--no-default-features", "--package", "cagents-ui",
-                            "--package", "cagents-ui-accounts", "--package", "cagents-ui-composer", "--package", "cagents-ui-kit", "--package", "cagents-terminal-client", "--package", "cagents-work-client", "--package", "cagents-ui-terminal", "--package", "cagents-ui-settings", "--package", "cagents-ui-transcript", "--package", "cagents-git-watch", "--package", "cagents-source-control", "--package", "cagents-conversation-history", "--package", "cagents-fixture-workspace", "--package", "cagents-browser-import", "--features",
-                            "cagents-ui/browser-protocol-fixture"]
         for lane, selection in lanes.items():
             with self.subTest(lane=lane):
                 (self.root / "checked.jsonl").unlink(missing_ok=True)

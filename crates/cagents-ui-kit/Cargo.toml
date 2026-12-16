@@ -16,8 +16,6 @@ workspace = true
 # and so ceditor builds without the application. Never Ghostty or CEF.
 [features]
 default = []
-# Reports the embedded browser as compiled in; browser integration stays in cagents-ui.
-integrated-browser = ["cagents/integrated-browser"]
 # Opt-in local redraw-scheduling fixture; ordinary builds use a zero-state recorder.
 latency-harness = ["cagents/latency-harness"]
 # Test helpers the application's tests also use.

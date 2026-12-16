@@ -27,7 +27,7 @@ pub(super) enum Surface {
     /// The palette's page, and the stage of the saved command it runs.
     Palette(palette_ui::Page),
     /// A page's context menu, by its popup.
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     BrowserMenu(window::Id),
     /// The workspace switcher, by when its hold began.
     WorkspaceSwitcher(Option<Instant>),

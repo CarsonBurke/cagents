@@ -105,25 +105,6 @@ const HELPER_MODES: [&str; 6] = [
     DEVICE_RECONNECT_MODE,
 ];
 const LEASE_MARKER_FILE: &str = ".cagents-ui-lease-v1";
-// `full` names the product that ships the embedded browser: it claims that
-// package's application id, window class, and peer directory. A UI built with
-// `full` but without `integrated-browser` would claim them while running the
-// browserless code paths, so refuse the combination instead of shipping an
-// identity the binary cannot honour.
-//
-// macOS ships one product, `full`, whose UI has no integrated browser yet and
-// opens saved browser cards in the system browser: there is no browserless
-// peer package for it to be confused with.
-#[cfg(all(
-    target_os = "linux",
-    feature = "ui",
-    feature = "full",
-    not(feature = "integrated-browser")
-))]
-compile_error!(
-    "a `full` UI must select `integrated-browser`; build the browserless UI with \
-     --no-default-features --features ui"
-);
 #[cfg(feature = "full")]
 const PEER_PACKAGE_DIRECTORY: &str = "/usr/libexec/cagents-browserless";
 #[cfg(not(feature = "full"))]
@@ -910,7 +891,7 @@ fn install_global_subscriber(default_filter: &str) {
         )
         .with(tracing_subscriber::filter::filter_fn(move |metadata| {
             enabled
-                && (!cfg!(feature = "integrated-browser")
+                && (!cfg!(all(target_os = "linux", feature = "ui"))
                     || !sensitive_browser_diagnostic(metadata.target(), metadata.level()))
         }))
         .with(

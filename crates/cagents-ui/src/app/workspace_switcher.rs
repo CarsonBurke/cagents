@@ -543,7 +543,7 @@ impl Cagents {
     }
 
     /// Whether the switcher is held open, and so drawn.
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     pub(super) fn workspace_switcher_open(&self) -> bool {
         self.chrome_ui.workspace_preview_since.is_some()
             && self.workspace_switcher_selection().is_some()
@@ -553,7 +553,7 @@ impl Cagents {
     /// opening shows it from its top. Its first frame may already have
     /// reported that top as the list's scroll, so this keeps the selected
     /// row in view rather than trusting the offset alone.
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     pub(super) fn restore_workspace_switcher_scroll(&mut self) -> Task<Message> {
         if !self.workspace_switcher_open() {
             return Task::none();
@@ -617,9 +617,9 @@ impl Cagents {
     /// surface. Drawn in the window, the switcher hears of the pointer only
     /// when it moves, so a first report there is movement already.
     fn workspace_switcher_pointer_unmoved(&self) -> bool {
-        #[cfg(feature = "integrated-browser")]
+        #[cfg(target_os = "linux")]
         let on_surface = self.modal_is_surface();
-        #[cfg(not(feature = "integrated-browser"))]
+        #[cfg(not(target_os = "linux"))]
         let on_surface = false;
         on_surface && self.chrome_ui.workspace_switcher_pointer != Pointer::Moved
     }

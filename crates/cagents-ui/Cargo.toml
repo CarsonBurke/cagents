@@ -10,8 +10,8 @@ publish = false
 workspace = true
 
 [features]
-# The browserless UI. The packaged product selects `integrated-browser`.
-default = []
+default = ["full"]
+full = ["cagents/full"]
 development = ["cagents/development", "cagents-fixture-workspace/development"]
 # Experimental Linux-only UI iteration; never selected by production defaults.
 hot-reload = ["development", "dep:iced_hot", "iced_hot/hot"]
@@ -20,17 +20,7 @@ latency-harness = ["cagents/latency-harness", "cagents-ui-kit/latency-harness"]
 # Opt-in timing workloads in the library tests; ordinary test builds leave them out.
 measurements = []
 # Controlled registry tests only; never an ordinary UI dev-dependency.
-browser-protocol-fixture = ["integrated-browser", "dep:wayland-server", "wayland-protocols/server"]
-integrated-browser = [
-    "cagents/integrated-browser",
-    "cagents-ui-kit/integrated-browser",
-    "cagents-ui-terminal/integrated-browser",
-    "cagents-ui-settings/integrated-browser",
-    "dep:cagents-browser-import",
-    "dep:raw-window-handle",
-    "dep:wayland-client",
-    "dep:wayland-protocols",
-]
+browser-protocol-fixture = ["dep:wayland-server", "wayland-protocols/server"]
 
 [lib]
 # The UI's tests live in the library; `cargo test -p cagents-ui --lib` runs them.
@@ -71,7 +61,6 @@ cagents-ui-transcript = { path = "../cagents-ui-transcript" }
 # separate executable, so no UI lane links Chromium. Every lane speaks it to
 # draw page snapshots where the host is installed.
 cagents-browser = { path = "../cagents-browser" }
-cagents-browser-import = { path = "../browser-import", features = ["desktop-keyring"], optional = true }
 unicode-segmentation = "1.13.3"
 async-channel = "2.5"
 base64 = "0.22"
@@ -99,7 +88,6 @@ pulldown-cmark = { version = "0.12.2", default-features = false }
 regex = "1.13"
 rusqlite = { version = "0.37", features = ["bundled"] }
 jiff = "0.2.35"
-raw-window-handle = { version = "=0.6.2", optional = true }
 serde = { version = "1.0", features = ["derive", "rc"] }
 serde_json = "1.0"
 sha2 = "0.10"
@@ -111,14 +99,15 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 toml = { version = "1.1.4", features = ["preserve_order"] }
 url = { version = "2.5", features = ["serde"] }
 uuid = { version = "1.18", features = ["serde", "v4"] }
-wayland-server = { version = "=0.31.14", optional = true }
 # Platform backends are explicit rather than inherited from iced/winit defaults.
 # Match the common package identities so Cargo unifies widget/runtime features.
 [target.'cfg(target_os = "linux")'.dependencies]
+cagents-browser-import = { path = "../browser-import", features = ["desktop-keyring"] }
 libcosmic = { git = "https://github.com/pop-os/libcosmic.git", rev = "caec74c2559924443f12fc6faf97a5bcefe6271d", default-features = false, features = ["wayland", "x11"] }
-# These system-backed protocols belong only to the integrated Linux browser.
-wayland-client = { version = "=0.31.15", features = ["system"], optional = true }
-wayland-protocols = { version = "=0.32.13", features = ["client"], optional = true }
+raw-window-handle = "=0.6.2"
+wayland-client = { version = "=0.31.15", features = ["system"] }
+wayland-protocols = { version = "=0.32.13", features = ["client"] }
+wayland-server = { version = "=0.31.14", optional = true }
 [target.'cfg(target_os = "macos")'.dependencies]
 # macOS has no XDG portal, so libcosmic's file dialogs use the native panels.
 libcosmic = { git = "https://github.com/pop-os/libcosmic.git", rev = "caec74c2559924443f12fc6faf97a5bcefe6271d", default-features = false, features = ["rfd"] }
