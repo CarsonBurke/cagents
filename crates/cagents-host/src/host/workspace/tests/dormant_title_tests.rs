@@ -136,6 +136,34 @@ impl Workspace {
         id
     }
 
+    /// A channel its provider named `title`, whose primary conversation was
+    /// then replaced by `panes`, which clears an inferred name.
+    fn replaced(&self, title: &str, panes: Vec<Pane>) -> crate::model::ChannelId {
+        let id = crate::model::ChannelId::new();
+        for edit in [
+            ModelEdit::CreateChannel {
+                id,
+                repository: self.root.clone(),
+                title: String::new(),
+                title_source: Manual,
+                checkout: None,
+            },
+            ModelEdit::SuggestChannelTitle {
+                id,
+                title: title.into(),
+                source: crate::model::ChannelTitleSource::Provider,
+            },
+            ModelEdit::SeedView {
+                scope: Scope::Channel(id),
+                panes,
+                closed: Vec::new(),
+            },
+        ] {
+            edit_delta(&self.host, 1, edit).unwrap();
+        }
+        id
+    }
+
     fn chat(&self, title: &str) -> Pane {
         let session = dormant_chat(&self.host, &self.home, &self.root);
         pane(title, CardKind::Chat(session), &self.root)
@@ -167,8 +195,7 @@ impl Workspace {
 }
 
 /// A channel whose conversation is not resident takes the title its pane kept
-/// from when it was last shown, and a later change to the view does not read
-/// it again.
+/// from when it was last shown.
 #[test]
 fn a_dormant_conversation_names_its_unnamed_channel_at_start() {
     let workspace = Workspace::new();
@@ -248,4 +275,118 @@ fn a_dormant_title_names_no_terminal_channel_and_replaces_no_name() {
         )
     );
     drop(workspace.directory);
+}
+
+/// After its primary conversation is replaced, a pane still carries the
+/// previous conversation's title until the new one is named, so only the new
+/// conversation's own transcript names the channel.
+#[test]
+fn a_replaced_conversation_names_its_channel_only_by_its_own_opening() {
+    let workspace = Workspace::new();
+    let stale = workspace.replaced(
+        "Fix the flaky parser test",
+        vec![workspace.chat("Fix the flaky parser test")],
+    );
+    assert_eq!(workspace.name(stale), (String::new(), Prompt));
+    workspace.start_titler();
+    assert_eq!(workspace.name(stale), (String::new(), Prompt));
+
+    let workspace = Workspace::new();
+    transcript(
+        &workspace.home,
+        &workspace.root,
+        "Add retries to the sync worker",
+    );
+    let replaced = workspace.replaced(
+        "Fix the flaky parser test",
+        vec![workspace.chat("Fix the flaky parser test")],
+    );
+    workspace.start_titler();
+    assert_eq!(
+        workspace.name(replaced),
+        ("Add retries to the sync worker".into(), Prompt)
+    );
+}
+
+/// An opening read while the view changed still names the channel at the
+/// view's new revision, but not once the pane holds another conversation.
+#[test]
+fn an_opening_read_names_the_channel_across_an_unrelated_view_edit() {
+    let workspace = Workspace::new();
+    let placeholder = crate::agent::Provider::Claude.chat_title();
+    let chat = workspace.chat(placeholder);
+    let id = workspace.channel("", Manual, vec![chat.clone()]);
+    let dormant = titles::refresh(&workspace.host, titles::Target::Channel(id))
+        .unwrap()
+        .expect("a dormant conversation with nothing kept");
+    let (view, _) = snapshot_view(&workspace.host, id);
+    let mut narrower = chat.clone();
+    narrower.width_fraction = 0.5;
+    edit_delta(
+        &workspace.host,
+        1,
+        ModelEdit::ChangeView {
+            scope: Scope::Channel(id),
+            expected_revision: view.revision,
+            operation: uuid::Uuid::new_v4(),
+            change: crate::workspace_model::views::Change::Update {
+                before: chat,
+                pane: narrower,
+            },
+        },
+    )
+    .unwrap();
+    assert!(snapshot_view(&workspace.host, id).0.revision > view.revision);
+
+    let other = titles::Dormant::of_conversation(
+        titles::refresh(&workspace.host, titles::Target::Channel(id))
+            .unwrap()
+            .unwrap(),
+        "another-conversation",
+    );
+    titles::name_dormant(&workspace.host, &other, "Another task".into()).unwrap();
+    assert_eq!(workspace.name(id), (String::new(), Manual));
+
+    titles::name_dormant(
+        &workspace.host,
+        &dormant,
+        "Add retries to the sync worker".into(),
+    )
+    .unwrap();
+    assert_eq!(
+        workspace.name(id),
+        ("Add retries to the sync worker".into(), Prompt)
+    );
+}
+
+/// The window's fallback titles for an agent's pane, and a provider's
+/// placeholder, are not a conversation's name.
+#[test]
+fn an_agent_pane_title_or_placeholder_names_no_channel() {
+    let workspace = Workspace::new();
+    let provider = crate::agent::Provider::Claude;
+    let named = [
+        "Agent",
+        "Automation",
+        provider.chat_title(),
+        provider.label(),
+    ]
+    .map(|title| workspace.channel("", Manual, vec![workspace.chat(title)]));
+    workspace.start_titler();
+    for id in named {
+        assert_eq!(workspace.name(id), (String::new(), Manual));
+    }
+}
+
+fn snapshot_view(
+    host: &SharedHost,
+    id: crate::model::ChannelId,
+) -> (crate::workspace_model::views::View, u64) {
+    let (view, sequence) = writer(host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .view_snapshot(&Scope::Channel(id))
+        .unwrap();
+    (view.unwrap(), sequence)
 }

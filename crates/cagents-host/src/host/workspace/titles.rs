@@ -8,7 +8,7 @@ use crate::{
 };
 use ChannelTitleSource::{Prompt, Provider};
 use std::{
-    collections::{BTreeSet, HashSet},
+    collections::{BTreeSet, HashMap},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -88,9 +88,9 @@ pub(in crate::host) fn install(host: &SharedHost) {
     let working = Arc::new(AtomicBool::new(false));
     let working_step = working.clone();
     let (wake, receive) = crossbeam_channel::bounded(1);
-    // The dormant conversations whose transcript was read this run, so a
-    // channel's later view edits do not read it again.
-    let mut read = HashSet::new();
+    // What each dormant conversation's transcript opening read this run, so
+    // a channel's later view edits, or a retry, do not read it again.
+    let mut openings = HashMap::new();
     if let Err(error) = service::spawn(
         "cagents-channel-titles",
         Duration::from_secs(1),
@@ -108,9 +108,17 @@ pub(in crate::host) fn install(host: &SharedHost) {
             };
             let mut retry = Vec::new();
             for target in targets {
-                let outcome = refresh(&host, target).and_then(|dormant| match dormant {
-                    Some(dormant) if read.insert(dormant.key()) => name_dormant(&host, &dormant),
-                    _ => Ok(()),
+                let outcome = refresh(&host, target).and_then(|dormant| {
+                    let Some(dormant) = dormant else {
+                        return Ok(());
+                    };
+                    let opening = openings
+                        .entry(dormant.key())
+                        .or_insert_with(|| {
+                            cagents_conversation_history::opening_name(&dormant.launch)
+                        })
+                        .clone();
+                    opening.map_or(Ok(()), |title| name_dormant(&host, &dormant, title))
                 });
                 if let Err(error) = outcome {
                     match error.code {
@@ -122,7 +130,6 @@ pub(in crate::host) fn install(host: &SharedHost) {
                     }
                 }
             }
-            working_step.store(false, Ordering::Release);
             if !retry.is_empty() {
                 std::thread::sleep(Duration::from_millis(100));
                 let state = host.lock().unwrap_or_else(|p| p.into_inner());
@@ -132,6 +139,7 @@ pub(in crate::host) fn install(host: &SharedHost) {
                     }
                 }
             }
+            working_step.store(false, Ordering::Release);
             service::Next::Continue
         },
     ) {
@@ -210,7 +218,16 @@ pub(super) fn refresh(host: &SharedHost, target: Target) -> Result<Option<Dorman
         if !channel.title.is_empty() {
             return Ok(None);
         }
-        if let Some(title) = stored_title(&pane.title, expected.launch.provider) {
+        // The pane's title is its conversation's only while the channel's
+        // empty name is a given one, as schema 61 or a person clearing it
+        // left it. Replacing the primary conversation clears an inferred name
+        // to an empty inferred one, and the pane keeps the previous
+        // conversation's title until the new one is named. A managed agent's
+        // pane is titled after the agent, not its conversation.
+        if channel.title_source.is_given()
+            && !registry.is_agent_card(card).map_err(unavailable)?
+            && let Some(title) = stored_title(&pane.title, expected.launch.provider)
+        {
             suggest_dormant(host, &mut registry, id, card, view.revision, title, None)?;
             return Ok(None);
         }
@@ -222,7 +239,6 @@ pub(super) fn refresh(host: &SharedHost, target: Target) -> Result<Option<Dorman
             .map(|conversation| Dormant {
                 channel: id,
                 card,
-                revision: view.revision,
                 launch: expected.launch.clone(),
                 conversation,
             }));
@@ -267,7 +283,6 @@ pub(super) fn refresh(host: &SharedHost, target: Target) -> Result<Option<Dorman
 pub(in crate::host) struct Dormant {
     channel: ChannelId,
     card: CardId,
-    revision: u64,
     launch: crate::chat::Launch,
     conversation: String,
 }
@@ -277,27 +292,43 @@ impl Dormant {
     fn key(&self) -> (ChannelId, String) {
         (self.channel, self.conversation.clone())
     }
+
+    /// The same pane, as if it had held `conversation` when it was found.
+    #[cfg(test)]
+    pub(in crate::host) fn of_conversation(mut self, conversation: &str) -> Self {
+        conversation.clone_into(&mut self.conversation);
+        self
+    }
 }
 
 /// The title a window last showed for a chat pane, which it keeps as the
 /// pane's own title while the conversation is resident in it. A provider's
-/// placeholder, or a prompt that was only an image, names nothing.
+/// placeholder, the window's fallback names for an agent's pane, or a prompt
+/// that was only an image, names nothing.
 fn stored_title(title: &str, provider: crate::agent::Provider) -> Option<String> {
     crate::workspace_model::channel_title(title).filter(|title| {
-        title != provider.chat_title()
-            && title != provider.label()
+        ![
+            provider.chat_title(),
+            provider.label(),
+            "Agent",
+            "Automation",
+        ]
+        .contains(&title.as_str())
             && !crate::workspace_model::image_placeholder_prompt(title)
     })
 }
 
-/// Names the channel from the opening of a conversation found [`Dormant`],
-/// read from its transcript's head as a window names one whose loaded
-/// history starts after its first prompt. Reads the file outside every lock,
-/// then names the channel only if nothing changed meanwhile.
-pub(super) fn name_dormant(host: &SharedHost, dormant: &Dormant) -> Result<(), ProtocolError> {
-    let Some(title) = cagents_conversation_history::opening_name(&dormant.launch) else {
-        return Ok(());
-    };
+/// Names the channel from `title`, the opening of a conversation found
+/// [`Dormant`], read from its transcript's head as a window names one whose
+/// loaded history starts after its first prompt. The read happened outside
+/// every lock, so this names the channel only while it still shows no name
+/// and the same conversation is still its primary one, at whatever revision
+/// its view has reached since.
+pub(super) fn name_dormant(
+    host: &SharedHost,
+    dormant: &Dormant,
+    title: String,
+) -> Result<(), ProtocolError> {
     let gate = host
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -313,12 +344,26 @@ pub(super) fn name_dormant(host: &SharedHost, dormant: &Dormant) -> Result<(), P
     {
         return Ok(());
     }
+    let (view, _) = registry
+        .view_snapshot(&Scope::Channel(dormant.channel))
+        .map_err(unavailable)?;
+    let Some(view) = view.filter(|view| {
+        view.primary_chat() == Some(dormant.card)
+            && view.panes.iter().any(|pane| {
+                pane.id == dormant.card
+                    && matches!(&pane.kind, CardKind::Chat(session)
+                        if session.launch.session_id.as_deref() == Some(&dormant.conversation))
+            })
+    }) else {
+        // The edit that changed it offered the channel again.
+        return Ok(());
+    };
     suggest_dormant(
         host,
         &mut registry,
         dormant.channel,
         dormant.card,
-        dormant.revision,
+        view.revision,
         title,
         Some(&dormant.conversation),
     )
@@ -327,8 +372,9 @@ pub(super) fn name_dormant(host: &SharedHost, dormant: &Dormant) -> Result<(), P
 /// Suggests `title` from the channel's primary conversation while it is not
 /// resident. The title is a prompt's, the least of the automatic sources, so
 /// the conversation's own naming replaces it once its chat is resident. The
-/// commit is refused if the view changed, the chat became resident, or the
-/// pane now holds another conversation than `conversation`.
+/// commit is refused if the view changed, the chat became resident, the pane
+/// now holds another conversation than `conversation`, or the daemon is
+/// shutting down.
 fn suggest_dormant(
     host: &SharedHost,
     registry: &mut super::Registry,
@@ -350,7 +396,8 @@ fn suggest_dormant(
             let expected = super::Registry::title_conversation_at(sql, id, card, expected_revision)
                 .map_err(super::TitleAdmission::from)?;
             let state = host.lock().unwrap_or_else(|p| p.into_inner());
-            if state.chats.contains_key(&expected.id)
+            if state.is_shutting_down()
+                || state.chats.contains_key(&expected.id)
                 || conversation.is_some_and(|conversation| {
                     expected.launch.session_id.as_deref() != Some(conversation)
                 })
