@@ -91,7 +91,7 @@ function phoneVisual(root) {
   const fonts = [["regular", 400], ["medium", 500], ["bold", 700]].map(([weight, number]) =>
     `@font-face { font-family: "Roboto"; font-weight: ${number}; src: url(${dataUrl(root, `public/fonts/roboto-${weight}.woff2`, "font/woff2")}); }`);
   const { width, height } = SOCIAL_IMAGE_SIZE;
-  const frame = `.phone { position: absolute; left: ${Math.round((560 + width - PHONE_WIDTH) / 2)}px; top: ${Math.round((height - PHONE_WIDTH * 796 / 376) / 2)}px; width: ${PHONE_WIDTH}px; aspect-ratio: 376 / 796; container-type: inline-size; } .phone .ph { --scale: ${PHONE_WIDTH / 376}; }`;
+  const frame = `.phone { position: absolute; left: ${Math.round((560 + width - PHONE_WIDTH) / 2)}px; top: ${Math.round((height - PHONE_WIDTH * 752 / 376) / 2)}px; width: ${PHONE_WIDTH}px; aspect-ratio: 376 / 752; container-type: inline-size; } .phone .ph { --scale: ${PHONE_WIDTH / 376}; }`;
   return {
     style: [...fonts, ...rules, frame].join("\n  "),
     visual: `${phonePalette(["dark"])}<div class="phone">${phoneScreen()}</div>`,
