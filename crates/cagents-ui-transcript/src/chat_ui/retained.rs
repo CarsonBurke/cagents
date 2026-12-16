@@ -148,7 +148,7 @@ impl<Message: 'static> Widget<Message, cosmic::Theme, cosmic::Renderer> for Reta
 
     fn state(&self) -> tree::State {
         let element = self.build.invoke();
-        *self.pending.borrow_mut() = Some(Tree::new(&element));
+        *self.pending.borrow_mut() = Some(Tree::new_isolated(&element));
         tree::State::new(Memo {
             kept: Some((self.fingerprint, element)),
             laid_out: None,
@@ -156,7 +156,17 @@ impl<Message: 'static> Widget<Message, cosmic::Theme, cosmic::Renderer> for Reta
     }
 
     fn children(&self) -> Vec<Tree> {
-        vec![self.pending.borrow_mut().take().unwrap_or_else(Tree::empty)]
+        let pending = self.pending.borrow_mut().take();
+        debug_assert!(
+            pending.is_some(),
+            "chat_ui::retained::Retained::state() must be called before children()"
+        );
+        let child = pending.unwrap_or_else(|| {
+            let mut empty = Tree::empty();
+            empty.isolated_named = true;
+            empty
+        });
+        vec![child]
     }
 
     fn diff(&mut self, tree: &mut Tree) {
@@ -171,7 +181,7 @@ impl<Message: 'static> Widget<Message, cosmic::Theme, cosmic::Renderer> for Reta
             return;
         }
         let mut element = self.build.invoke();
-        children[0].diff(element.as_widget_mut());
+        children[0].diff_isolated(element.as_widget_mut());
         memo.kept = Some((self.fingerprint, element));
         memo.laid_out = None;
     }
@@ -447,5 +457,114 @@ mod tests {
         // The update's own relayout, inside the same frame.
         assert_eq!(frames.frame(1, 400.0, &[event]), 1);
         assert_eq!(frames.frame(1, 400.0, &[]), 0);
+    }
+
+    struct NamedStateful(widget::Id);
+
+    impl Widget<Message, cosmic::Theme, cosmic::Renderer> for NamedStateful {
+        fn id(&self) -> Option<widget::Id> {
+            Some(self.0.clone())
+        }
+
+        fn tag(&self) -> tree::Tag {
+            tree::Tag::of::<u64>()
+        }
+
+        fn state(&self) -> tree::State {
+            tree::State::new(0_u64)
+        }
+
+        fn size(&self) -> Size<Length> {
+            Size::new(Length::Fill, Length::Fixed(20.0))
+        }
+
+        fn layout(
+            &mut self,
+            _: &mut Tree,
+            _: &cosmic::Renderer,
+            limits: &layout::Limits,
+        ) -> layout::Node {
+            layout::Node::new(limits.resolve(Length::Fill, 20.0, Size::ZERO))
+        }
+
+        fn draw(
+            &self,
+            _: &Tree,
+            _: &mut cosmic::Renderer,
+            _: &cosmic::Theme,
+            _: &renderer::Style,
+            _: Layout<'_>,
+            _: mouse::Cursor,
+            _: &Rectangle,
+        ) {
+        }
+    }
+
+    #[test]
+    fn retained_row_isolates_named_descendants_from_outer_sweeps_and_reconciles_privately() {
+        struct ClearNamedOnDrop;
+        impl Drop for ClearNamedOnDrop {
+            fn drop(&mut self) {
+                tree::NAMED.with(|cell| cell.borrow_mut().clear());
+            }
+        }
+        let _guard = ClearNamedOnDrop;
+
+        let named_id = widget::Id::new("retained-row.named-stateful");
+        let make = |fingerprint, wrap_in_column| {
+            let id = named_id.clone();
+            kept::<Message>(fingerprint, move || {
+                let inner: Element<'static, Message> = Element::new(NamedStateful(id.clone()));
+                if wrap_in_column {
+                    widget::column![widget::Space::new().height(4.0), inner].into()
+                } else {
+                    inner
+                }
+            })
+        };
+
+        let initial = make(1, false);
+        let mut tree = Tree::new(&initial);
+        assert!(
+            tree.children[0].isolated_named,
+            "retained row child tree must be isolated from enclosing take_all_named sweeps"
+        );
+        *tree.children[0].state.downcast_mut::<u64>() = 42;
+
+        // An outer `take_all_named` sweep must not descend into or extract the
+        // retained row's named descendant.
+        let extracted = tree.take_all_named();
+        assert!(!extracted.contains_key("retained-row.named-stateful"));
+
+        // Seed an outer NAMED entry and verify that rebuilding the retained row
+        // with a new fingerprint and shifted tree shape reconciles its internal
+        // named widget privately via `diff_isolated` (preserving state `42` at
+        // the shifted slot) while leaving the enclosing NAMED map untouched.
+        tree::NAMED.with(|cell| {
+            cell.borrow_mut().insert(
+                std::borrow::Cow::Borrowed("outer.sentinel"),
+                (tree::State::new(99_u64), Vec::new()),
+            );
+        });
+
+        let mut rebuilt = make(2, true);
+        tree.diff(rebuilt.as_widget_mut());
+        assert!(tree.children[0].isolated_named);
+        assert_eq!(
+            *tree.children[0].children[1].state.downcast_ref::<u64>(),
+            42,
+            "private diff_isolated must preserve inner named widget state across shape shifts"
+        );
+        tree::NAMED.with(|cell| {
+            let map = cell.borrow();
+            let (state, _) = map
+                .get("outer.sentinel")
+                .expect("enclosing NAMED entry must survive retained row diff");
+            assert_eq!(*state.downcast_ref::<u64>(), 99);
+            assert!(
+                !map.contains_key("retained-row.named-stateful"),
+                "retained row named state must not leak into enclosing NAMED"
+            );
+        });
     }
 }
