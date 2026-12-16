@@ -11,7 +11,7 @@
 #
 #   scripts/native-evidence build after .
 #   tests/fixtures/website-scene.sh prepare     # once, with no session
-#   scripts/native-evidence start after --width 3200 --height 2000 \
+#   scripts/native-evidence start after --width 3000 --height 1900 \
 #       --acp --codex tool-rows
 #   scripts/native-evidence nested niri msg output winit scale 2
 #   tests/fixtures/website-scene.sh live        # each session
@@ -232,7 +232,9 @@ terminal-agents)
     # the left. A terminal the window adopts is a pane of no channel, so the
     # CLIs are typed into shells the channel already holds.
     billing=$fixture/home/projects/billing-service
+    # The CLI abbreviates the fixture home in displayed paths.
     listed=$(evidence cli terminal list)
+    listed=${listed//"~/projects/billing-service"/"$billing"}
     mapfile -t shells < <(awk -v directory="$billing" '$2 == "running" && $NF == directory && $(NF-1) == "billing-service" && $(NF-2) == "·" { print $1 }' <<<"$listed")
     agents=$(awk -v directory="$billing" '$2 == "running" && $NF == directory && $(NF-2) != "·" { count++ } END { print count + 0 }' <<<"$listed")
     [ "${#shells[@]}" -eq 1 ] && [ "$agents" -le 1 ] || {

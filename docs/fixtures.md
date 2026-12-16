@@ -304,7 +304,7 @@ In progress, In review and Stale.
 export CAGENTS_EVIDENCE_TASK=~/.local/state/cev/website
 scripts/native-evidence build after .
 tests/fixtures/website-scene.sh prepare
-scripts/native-evidence start after --width 3200 --height 2000 --acp --codex tool-rows
+scripts/native-evidence start after --width 3000 --height 1900 --acp --codex tool-rows
 scripts/native-evidence nested niri msg output winit scale 2
 tests/fixtures/website-scene.sh live
 ```
@@ -335,34 +335,28 @@ scripts/native-evidence nested niri msg output winit scale 2
 tests/fixtures/website-scene.sh hero
 ```
 
-Each image is a crop of the 3200×2000 window, given below as
-width×height+left+top in its pixels:
+The hero uses the whole 3200×2000 window. For the other product previews,
+capture the dark app at 3000×1900 at scale 2. Both site themes use the same
+capture. Keep a full WebP for expansion and export each inline preview as
+AVIF and WebP. Check the full window for private information, including
+terminal prompts and paths outside the inline crop.
 
-| Image | What the window shows | Crop |
-| --- | --- | --- |
-| `hero` | After `hero`, the whole window: the channel with both chats, the sidebar with checkouts shown, the title bar and the status bar | 3200x2000+0+0 |
-| `workspace-mobile` | The channel, after `scripts/native-evidence nested niri msg action set-column-width 534` narrows the window | 1068x1100+0+100 |
-| `accounts` | The Accounts page in the right half | 1328x1610+1858+100 |
-| `agents` | The channel's Claude Code chat, with its tool group and the `cargo test` row expanded | 1250x1060+528+100 |
-| `agents-terminal` | The same chat switched to its terminal | 1240x800+528+140 |
-| `review` | feat-webhook-retries' working-tree diff of `src/api.rs` filling the workspace, with source control beside it | 3092x1858+104+90 |
-| `editor` | The same file open in the editor, with source control beside it | 3092x1858+104+90 |
-| `worktrees` | The Work board filling the window | 2668x1404+528+88 |
-| `compare-claude-chat` | The channel's Claude Code chat, with its tool group and the `cargo test` row expanded | 1330x1856+522+90 |
-| `compare-claude-terminal` | The same chat switched to its terminal, cropped like the chat so the frame keeps its height | 1330x1856+522+90 |
-| `compare-claude-chat-mobile` | The chat, scrolled to its prompt, with the sidebar collapsed to its rail and the window narrowed by `scripts/native-evidence nested niri msg action set-column-width 534` | 840x1850+100+90 |
-| `compare-claude-terminal-mobile` | Its terminal in the same narrowed window | 840x1850+100+90 |
-| `worktrees-pane` | The Worktrees pane (<kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>E</kbd>) beside feat-webhook-retries' chat: acme-api's checkouts, from the pane's left edge | 1330x1320+1852+90 |
-| `cli` | After `tests/fixtures/website-scene.sh cli`, a terminal in acme-api after `cagents ls` and `cagents agent spawn --provider claude --worktree . --wait "Fix the token refresh race, then run the auth tests"`, run in `env PS1='$ ' bash --norc` | 2310x1420+104+142 |
-| `devices` | The status bar's device menu open, listing the scene's build-server | 780x390+2420+1610 |
-| `account-picker` | A new chat in feat-webhook-retries with its account picker open (<kbd>Ctrl</kbd>+<kbd>E</kbd>) | 1248x460+1852+1480 |
-| `sidebar-attention` | The Projects sidebar with its attention filter (the bell) on | 520x1320+0+90 |
-| `terminals` | After `terminals` and `terminal-agents` (below), the billing-service channel's two agent terminals | 3200x1944+0+0 |
-| `pr-review` | In a task of its own, [the fresh review](#a-fresh-review-from-the-offline-forge) run with `--live --website`: #57 with the Worktrees tab and source control closed, `src/cache.rs` selected and a comment typed on new line 23 | 2668x1855+522+90 |
+[The screen manifest](../website/screens.json) lists the full image for
+each crop, the alternate mobile preview where needed and the pixel origin
+for panning to the relevant pane on phones. For each crop, use the current
+WebP dimensions and update the origin if the pane moves.
 
-Take both themes of a scene in the same session, one shot straight after the
-other, and move the pointer off every control first, so neither frame has a
-hover the other lacks. Park it with `evidence drive hover 1,1`. A pointer left
+| Preview | Native scene |
+| --- | --- |
+| Accounts | Open Accounts beside the conversation after seeding [usage history](../tests/fixtures/account-history.py). Open the account picker in a new chat for the detail. |
+| Chat and terminal | Switch **Fix the token refresh race** from Claude Code chat to its terminal and keep the same pane width. |
+| Editor and review | Open the changed `src/api.rs` beside the feat-webhook-retries chat, first in the editor and then as a working-tree diff. |
+| Worktrees | Open the Worktrees pane beside that chat. Capture the Work board separately as described below. |
+| CLI | Run `cagents ls` in acme-api with a neutral prompt in a clean shell. |
+| Devices and sidebar | Open the status bar's device menu for build-server. For the sidebar, enable the attention filter. |
+| Pull request | Run [the fresh review](#a-fresh-review-from-the-offline-forge) with `--live --website` and type an inline comment on PR #57 in `src/cache.rs`. |
+
+Move the pointer off every control before capturing. Park it with `evidence drive hover 1,1`. A pointer left
 over a pane body focuses that pane, because focus follows the mouse, and the
 tab highlight then marks it rather than the pane you clicked. To change theme, close the window, set `app_theme` in
 the fixture's `config/cagents-development/settings.toml`, and run
@@ -380,8 +374,6 @@ beside them. A few things only settle after a step of their own:
   Codex. One terminal at a time keeps Claude Code on the left. A terminal
   started from the CLI is a pane of no channel, so the agents are typed into
   shells the channel already holds.
-  Switch **App theme** in Settings between the frames: a relaunch would end
-  the agents' turns.
 - Reset times count down, so press each account's refresh button just before
   each accounts shot.
 - Take the Work board in a session of its own, running
