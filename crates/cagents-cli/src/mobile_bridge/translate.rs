@@ -549,7 +549,10 @@ pub fn item(item: &chat::Item, place: &Place) -> api::Item {
             }
         }
         chat::ItemContent::Changes { changes, status } => api::ItemBody::Changes {
-            files: changes.iter().map(file_change).collect(),
+            files: changes
+                .iter()
+                .map(|change| file_change(change, &place.directory))
+                .collect(),
             status: tool_status(*status),
         },
         chat::ItemContent::WebSearch { query, results } => api::ItemBody::WebSearch {
@@ -654,7 +657,9 @@ fn step(content: &chat::ItemContent, place: &Place) -> Option<api::StepTitle> {
     );
     Some(api::StepTitle {
         verb: row.verb.into(),
-        label: row.label,
+        // Bounded as the desktop bounds a summary: a command or query's
+        // first line, at most `SUMMARY_LIMIT` characters.
+        label: step_title::headline(row.label),
         path: row.path,
         tally: match tally {
             Tally::Edit => api::StepTally::Edit,
@@ -669,11 +674,15 @@ fn step(content: &chat::ItemContent, place: &Place) -> Option<api::StepTitle> {
             Tally::Context => api::StepTally::Context,
             Tally::Image => api::StepTally::Image,
         },
-        count: count as u64,
+        // A finished edit that named no files still counts as one.
+        count: count.max(1) as u64,
     })
 }
 
-fn file_change(change: &chat::FileChange) -> api::FileChange {
+/// `change` as the phone is sent it, its paths named as the desktop keys
+/// them: relative to `directory`, the conversation's folder, where they lie
+/// within it, so one file named both ways is counted once.
+fn file_change(change: &chat::FileChange, directory: &Path) -> api::FileChange {
     let read = edit_preview::Preview::read(&change.diff);
     // Counted as the desktop counts them where the hunks add up, and
     // otherwise line by line.
@@ -695,10 +704,13 @@ fn file_change(change: &chat::FileChange) -> api::FileChange {
         chat::ChangeKind::Added => (api::ChangeKind::Added, None),
         chat::ChangeKind::Deleted => (api::ChangeKind::Deleted, None),
         chat::ChangeKind::Updated => (api::ChangeKind::Updated, None),
-        chat::ChangeKind::Renamed { from } => (api::ChangeKind::Renamed, Some(from.clone())),
+        chat::ChangeKind::Renamed { from } => (
+            api::ChangeKind::Renamed,
+            Some(step_title::edited_file(from, directory).into_owned()),
+        ),
     };
     api::FileChange {
-        path: change.path.clone(),
+        path: step_title::edited_file(&change.path, directory).into_owned(),
         change: change_kind,
         from,
         added_lines,

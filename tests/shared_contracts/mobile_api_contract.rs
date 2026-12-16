@@ -1688,8 +1688,9 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                 state: ConversationState {
                     activity: Activity::Idle,
                     busy: false,
-                    error: None,
+                    // The error the outcome reports still stands.
                     requests: Vec::new(),
+                    queued: Vec::new(),
                     finished: Some(TurnEnd {
                         outcome: TurnOutcome::FinishedWithError,
                         at: 1700000000000,

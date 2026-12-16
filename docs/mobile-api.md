@@ -585,7 +585,10 @@ times, and a `kind` with its own fields: `text`, `command`, `changes`,
 `web_search`, `tool`, `image` or `delivery`. Command and tool output is
 clipped to its last 4 KiB and tool input to its first 2 KiB, with `clipped`
 set. A tool can additionally set `output_clipped` when its output preview
-was clipped. File changes carry paths and line counts.
+was clipped. File changes carry paths and line counts. A changed file's
+`path`, and a renamed one's `from`, are relative to the conversation's
+directory where they lie in it, without `.` or repeated separators, so one
+file is always named the same way; a path outside it is sent as written.
 
 #### Steps as the desktop names them
 
@@ -611,8 +614,9 @@ tool it ran, where the desktop names the agent.
   still describing itself), `run`, `read`, `search`, `list`, `web`, `tool`,
   `skill`, `context` or `image`. Read an unknown one as `tool`. `count`,
   absent for one, is how many it counts as: the files an edit changed or a
-  shell command read. The desktop counts a file edited twice in one group
-  once, by its path relative to the conversation's directory.
+  shell command read, and at least one. The desktop counts a file edited
+  twice in one group once, by its `path`.
+- `label` is a single line of at most 240 characters.
 
 Each changed file's `preview` is the desktop's edit card: its first four
 changed lines, each led by `+` or `-`, without context lines or the

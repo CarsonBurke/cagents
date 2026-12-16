@@ -222,7 +222,7 @@ fn a_file_change_counts_lines_without_the_patch_headers() {
         lines: chat::LineOrigin::File,
     };
     assert_eq!(
-        file_change(&change),
+        file_change(&change, &place().directory),
         api::FileChange {
             path: "src/new.rs".into(),
             change: api::ChangeKind::Renamed,
@@ -899,6 +899,14 @@ fn a_shell_step_is_named_by_what_it_did() {
         step_of(shell("cat src/a.rs src/b.rs", done)),
         titled("Read", "a.rs, b.rs", false, api::StepTally::Read, 2)
     );
+    // A label is bounded as the desktop bounds a summary.
+    let long = format!("echo {}", "x".repeat(1000));
+    let label = step_of(shell(&long, done)).label;
+    assert_eq!(
+        label.chars().count(),
+        cagents::chat::step_title::SUMMARY_LIMIT
+    );
+    assert!(long.starts_with(&label));
     assert_eq!(
         step_of(shell("grep -rn foo src", done)),
         titled(
@@ -1015,6 +1023,36 @@ fn edits_are_counted_by_their_files() {
         step_of(edits(vec![change("a.rs"), change("b.rs")], done)),
         titled("Edited", "2 files", false, api::StepTally::Edit, 2)
     );
+    // The phone counts files by path, so each is sent as the desktop keys
+    // it: one named in full within the folder and relatively is one file.
+    let both = edits(
+        vec![
+            change("/home/person/project/src/a.rs"),
+            change("./src/a.rs"),
+        ],
+        done,
+    );
+    let sent = super::item(
+        &chat::Item {
+            content: both,
+            ..text("e", "")
+        },
+        &place(),
+    );
+    let api::ItemBody::Changes { files, .. } = &sent.body else {
+        panic!("{sent:?}");
+    };
+    assert_eq!(
+        files
+            .iter()
+            .map(|file| file.path.as_str())
+            .collect::<Vec<_>>(),
+        ["src/a.rs", "src/a.rs"]
+    );
+    let outside = file_change(&change("/etc/hosts"), &place().directory);
+    assert_eq!(outside.path, "/etc/hosts");
+    // A finished edit that named no files is still one edit.
+    assert_eq!(step_of(edits(Vec::new(), done)).count, 1);
     assert_eq!(
         step_of(edits(Vec::new(), chat::ToolStatus::Running)),
         titled("", "Preparing an edit", false, api::StepTally::Preparing, 1)
@@ -1034,7 +1072,7 @@ fn a_file_change_previews_its_first_changed_lines() {
         lines: chat::LineOrigin::File,
     };
     assert_eq!(
-        file_change(&change).preview,
+        file_change(&change, &place().directory).preview,
         [
             "-let a = 1;",
             "+let a = 2;",
@@ -1047,8 +1085,8 @@ fn a_file_change_previews_its_first_changed_lines() {
     // the desktop counts the hunks.
     assert_eq!(
         (
-            file_change(&change).added_lines,
-            file_change(&change).removed_lines
+            file_change(&change, &place().directory).added_lines,
+            file_change(&change, &place().directory).removed_lines
         ),
         (3, 2)
     );
@@ -1058,12 +1096,12 @@ fn a_file_change_previews_its_first_changed_lines() {
     };
     assert_eq!(
         (
-            file_change(&comment).added_lines,
-            file_change(&comment).removed_lines
+            file_change(&comment, &place().directory).added_lines,
+            file_change(&comment, &place().directory).removed_lines
         ),
         (0, 1)
     );
-    let json = serde_json::to_value(file_change(&change)).unwrap();
+    let json = serde_json::to_value(file_change(&change, &place().directory)).unwrap();
     assert_eq!(json["preview"][2], "");
     // A patch with no lines to show sends none.
     let empty = chat::FileChange {
@@ -1071,7 +1109,7 @@ fn a_file_change_previews_its_first_changed_lines() {
         ..change
     };
     assert!(
-        serde_json::to_value(file_change(&empty))
+        serde_json::to_value(file_change(&empty, &place().directory))
             .unwrap()
             .get("preview")
             .is_none()
@@ -1142,12 +1180,13 @@ fn a_settled_conversation_says_how_its_last_turn_ended() {
         later.state.finished.map(|finished| finished.outcome),
         Some(api::TurnOutcome::Stopped)
     );
+    // A reset always sends the state, so what it holds is asserted.
     let notice = mirror
-        .update("s", &ended("Turn failed", None), false)
-        .map(|update| update.state.finished.map(|finished| finished.outcome));
-    assert!(
-        notice.is_none() || notice == Some(Some(api::TurnOutcome::Stopped)),
-        "{notice:?}"
+        .update("s", &ended("Turn failed", None), true)
+        .unwrap();
+    assert_eq!(
+        notice.state.finished.map(|finished| finished.outcome),
+        Some(api::TurnOutcome::Stopped)
     );
 }
 
@@ -1170,7 +1209,15 @@ fn an_unchanged_item_is_sent_again_only_on_a_reset() {
             .collect::<Vec<_>>(),
         ["t"]
     );
+    // Mark the held translation: an unchanged item sends it as held, and
+    // one the daemon replaced, even with the same content, is translated
+    // again.
+    mirror.items.get_mut("c").unwrap().1.step = None;
     let reset = mirror.update("s", &next, true).unwrap();
     assert_eq!(reset.items.len(), 2);
+    assert_eq!(reset.items[0].step, None);
+    let mut replaced = next.clone();
+    replaced.items[0] = Arc::new((*next.items[0]).clone());
+    let reset = mirror.update("s", &replaced, true).unwrap();
     assert!(reset.items[0].step.is_some());
 }
