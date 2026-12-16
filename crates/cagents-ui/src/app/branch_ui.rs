@@ -296,10 +296,10 @@ impl Cagents {
         head: Oid,
         merge_base: Oid,
     ) -> Task<Message> {
-        if self.modal_is_open() || self.sidebar_state.active_worktree() != Some(&key) {
+        if self.modal_is_open() || !self.source_control_is_active(&key) {
             return Task::none();
         }
-        let current = self.sidebar_model.source_control.as_ref().is_some_and(|source| {
+        let current = self.source_control_model(&key).is_some_and(|source| {
             source.key == key && matches!(&source.branch_changes, BranchChanges::Ready(branch)
                 if branch.base_ref == base_ref && branch.head == head && branch.merge_base == merge_base
                     && branch.rows.iter().any(|row| row.entry.path == path && row.entry.old_path == old_path))
@@ -357,10 +357,10 @@ impl Cagents {
         opener: Option<CardId>,
     ) -> Task<Message> {
         use crate::repository::ChangeArea;
-        if self.modal_is_open() || !self.source_control_is_bound(&key) {
+        if self.modal_is_open() || !self.source_control_is_active(&key) {
             return Task::none();
         }
-        let Some(source) = self.sidebar_model.source_control.as_ref() else {
+        let Some(source) = self.source_control_model(&key) else {
             return Task::none();
         };
         let find = |area| {

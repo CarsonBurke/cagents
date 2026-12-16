@@ -227,7 +227,7 @@ impl Cagents {
         self.window_height - design::HEADER_HEIGHT - design::BORDER_WIDTH - status
     }
 
-    fn workspace_open(&self, card: CardId) -> bool {
+    pub(super) fn workspace_open(&self, card: CardId) -> bool {
         self.section_open(Section::Workspace) || self.workspace_alone(card)
     }
 
@@ -242,12 +242,17 @@ impl Cagents {
         }
     }
 
-    /// The workspace section's view while the inspector that draws source
-    /// control and files has it expanded. A folder that is not a Git
-    /// worktree has only its files.
+    /// The workspace section's view while any open inspector has it expanded.
+    /// A folder that is not a Git worktree has only its files.
     pub(super) fn workspace_view_shown(&self) -> Option<WorkspaceView> {
-        let owner = self.pane_inspectors.source_control()?;
-        self.workspace_open(owner).then(|| self.workspace_view())
+        let any_open = self
+            .pane_inspectors
+            .source_control()
+            .is_some_and(|card| self.workspace_open(card))
+            || self.workspace.mounted_visibility().any(|(card, _)| {
+                self.pane_inspectors.is_visible(card) && self.workspace_open(card)
+            });
+        any_open.then(|| self.workspace_view())
     }
 
     pub(super) fn workspace_view(&self) -> WorkspaceView {
@@ -270,7 +275,13 @@ impl Cagents {
                 self.context_sections.changes_shown = !self.context_sections.changes_shown;
             }
             Action::Show(view) => {
-                if view == WorkspaceView::SourceControl && self.active_folder_scope() {
+                let any_git = !self.active_folder_scope()
+                    || self
+                        .inspector_sources
+                        .entries
+                        .keys()
+                        .any(|key| !self.folder_scope(key));
+                if view == WorkspaceView::SourceControl && !any_git {
                     return Task::none();
                 }
                 self.context_sections.workspace_view = view;
@@ -285,7 +296,12 @@ impl Cagents {
             Some(key) if shown.is_some() && shown != before => self.reload_source_control(&key),
             _ => Task::none(),
         };
-        Task::batch([save, reload])
+        let secondary = if shown.is_some() && shown != before {
+            self.sync_inspector_sources()
+        } else {
+            Task::none()
+        };
+        Task::batch([save, reload, secondary])
     }
 
     /// Expands `section` and opens `card`'s inspector, for a command that
@@ -691,21 +707,70 @@ impl Cagents {
         }
     }
 
+    /// Resolves the worktree key that `card`'s inspector shows for `scope`.
+    pub(super) fn pane_worktree_key(
+        &self,
+        card: CardId,
+        scope: &pull_request_ui::WorkScope,
+    ) -> Option<ActiveWorktreeKey> {
+        match scope {
+            pull_request_ui::WorkScope::Worktree { path, .. } => {
+                self.sidebar_model.worktree_at(path)
+            }
+            pull_request_ui::WorkScope::Focus => {
+                let state = self.card_state(card);
+                match state.map(|card| &card.kind) {
+                    Some(CardKind::Browser(_)) => self.sidebar_state.active_worktree().cloned(),
+                    Some(CardKind::PullRequests(view)) => self
+                        .sidebar_model
+                        .projects
+                        .iter()
+                        .find(|project| project.repository == view.repository)
+                        .and_then(|project| {
+                            self.sidebar_model.worktree_at(project.primary_worktree())
+                        })
+                        .or_else(|| self.sidebar_state.active_worktree().cloned()),
+                    _ => state
+                        .and_then(super::worktree_ui::card_directory)
+                        .and_then(|path| self.sidebar_model.worktree_at(path))
+                        .or_else(|| self.sidebar_state.active_worktree().cloned()),
+                }
+            }
+            pull_request_ui::WorkScope::Elsewhere { .. }
+            | pull_request_ui::WorkScope::Unlisted { .. }
+            | pull_request_ui::WorkScope::Removed(_) => None,
+        }
+    }
+
     fn workspace_pane(&self, card: CardId, scope: pull_request_ui::WorkScope) -> Pane<'_> {
         let open = self.workspace_open(card);
-        let view = self.workspace_view();
-        let git = !self.active_folder_scope();
-        // Only one inspector draws the window's source control and files;
-        // another names its own worktree's changes and offers to show them.
-        let owner = self.pane_shows_source_control(card);
-        // Work this window cannot read has no changes to count; the panels'
-        // figures would be the focused worktree's.
+        let key = self.pane_worktree_key(card, &scope);
+        let source = key
+            .as_ref()
+            .and_then(|key| self.source_control_model(key))
+            .or_else(|| {
+                (key.is_none() && self.pane_inspectors.source_control() == Some(card))
+                    .then_some(self.sidebar_model.source_control.as_ref())
+                    .flatten()
+            });
+        let folder_scope = key
+            .as_ref()
+            .map_or_else(|| self.active_folder_scope(), |key| self.folder_scope(key));
+        let git = !folder_scope;
+        let view = if folder_scope {
+            WorkspaceView::Files
+        } else {
+            self.context_sections.workspace_view
+        };
+        // Work this window cannot read has no changes to count.
         let readable = matches!(
             scope,
             pull_request_ui::WorkScope::Focus | pull_request_ui::WorkScope::Worktree { .. }
         );
         let indicators = (git && readable).then(|| {
-            if owner {
+            if let Some(key) = key.as_ref() {
+                self.worktree_indicators_for(key)
+            } else if self.pane_inspectors.source_control() == Some(card) {
                 self.context_rail_indicators()
             } else {
                 self.pane_worktree_indicators(card, &scope)
@@ -734,7 +799,7 @@ impl Cagents {
                             choice.icon(),
                             format!("Show {}", choice.label().to_lowercase()),
                         )
-                        .compact()
+                        .dense()
                         .selected(open && view == choice)
                         .on_press_maybe(
                             (!self.modal_is_open())
@@ -747,9 +812,10 @@ impl Cagents {
         } else {
             Vec::new()
         };
-        // The worktree this inspector shows heads its section by its branch,
-        // with its controls on the header's row.
-        let shows_panel = open && owner && readable;
+        // Every open inspector shows its own worktree's changes and files
+        // directly, sharing source-control state across panes on the same
+        // worktree without focus gating.
+        let shows_panel = open && readable;
         let mut title: Cow<'_, str> = view.label().into();
         let mut tip = None;
         let mut spoken = None;
@@ -760,24 +826,13 @@ impl Cagents {
         // code is reviewed, lists them.
         let digest =
             (shows_panel && self.chat_card(card) && view == WorkspaceView::SourceControl && git)
-                .then(|| self.changes_digest(card))
+                .then(|| source.and_then(|source| self.changes_digest_for(card, source)))
                 .flatten();
         // The header's other controls arrange the list and wait for it to
         // be shown; until then its rows aren't built.
         let listed = digest.is_none() || self.context_sections.changes_shown;
-        let panel = shows_panel.then(|| {
-            if listed {
-                self.workspace_panel(view)
-            } else {
-                sidebar::folded_git_inspector_panel(
-                    &self.sidebar_model,
-                    &self.sidebar_state,
-                    self.modal_is_open(),
-                )
-            }
-        });
+        let panel = shows_panel.then(|| self.workspace_panel_for(card, view, source, listed));
         if let Some(panel) = panel {
-            let inspector_width = self.pane_inspector_width(card);
             if let Some((branch, about)) = panel.title {
                 spoken = Some(format!("{title}, {branch}"));
                 title = branch.into();
@@ -786,42 +841,31 @@ impl Cagents {
                 (count, description) = (None, None);
             }
             let mut leading: Vec<Element<'_, Message>> =
-                Vec::with_capacity(panel.controls.len() + 2);
+                Vec::with_capacity(panel.controls.len() + 3);
             if let Some(busy) = panel.busy {
                 leading.push(crate::interaction::tooltip(
                     widget::container(crate::ui_controls::activity_spinner(
-                        design::COMPACT_ICON_SIZE as f32,
+                        design::LEADING_ICON_SIZE as f32,
                         design::accent_color,
                     ))
-                    .center(design::COMPACT_CONTROL_SIZE),
+                    .center(design::DENSE_ROW_HEIGHT),
                     busy,
                 ));
             }
-            // Where the summary offers the push or publish in words, the
-            // header's glyph for it would repeat it; otherwise the glyph
-            // stays, with why a branch can't be pushed. Copy branch belongs to
-            // the branch the header names.
-            let summary_uploads = digest.is_some()
-                && sidebar::next_step_control(
-                    &self.sidebar_model,
-                    &self.sidebar_state,
-                    false,
-                    inspector_width,
-                )
-                .is_some();
-            let upload = panel.upload.filter(|_| !summary_uploads);
+            let map_action = move |action| Message::InspectorSidebar(card, action);
             leading.extend(
-                upload
+                panel
+                    .copy_branch
                     .into_iter()
-                    .chain(panel.copy_branch)
-                    .map(|control| control.map(Message::Sidebar)),
+                    .chain(panel.upload)
+                    .map(move |control| control.map(map_action)),
             );
             if listed {
                 leading.extend(
                     panel
                         .controls
                         .into_iter()
-                        .map(|control| control.map(Message::Sidebar)),
+                        .map(move |control| control.map(map_action)),
                 );
             }
             leading.append(&mut controls);
@@ -831,17 +875,17 @@ impl Cagents {
             // list's state survives a notice coming and going.
             let notices = panel.notices.map_or_else(
                 || iced::widget::Space::new().into(),
-                |notices| notices.map(Message::Sidebar),
+                |notices| notices.map(map_action),
             );
             let list = if listed {
-                panel.body.map(Message::Sidebar)
+                panel.body.map(map_action)
             } else {
                 iced::widget::Space::new().into()
             };
             let inner: Element<'_, Message> = match &digest {
                 Some(digest) => widget::column::with_capacity(3)
                     .spacing(space::XS)
-                    .push(self.changes_summary(digest, inspector_width))
+                    .push(self.changes_summary(card, digest))
                     .push(notices)
                     .push(list)
                     .width(Length::Fill)
@@ -881,8 +925,9 @@ impl Cagents {
                 } => self.elsewhere_body(repository, number, url),
                 pull_request_ui::WorkScope::Unlisted { label } => self.unlisted_body(label),
                 pull_request_ui::WorkScope::Removed(missing) => self.removed_body(&missing),
-                // This window's own worktree has its panel above.
-                _ => self.elsewhere_pane_body(card, view),
+                pull_request_ui::WorkScope::Focus | pull_request_ui::WorkScope::Worktree { .. } => {
+                    iced::widget::Space::new().into()
+                }
             }),
         };
         Pane {
@@ -902,56 +947,66 @@ impl Cagents {
         matches!(self.cards.get(&card), Some(CardRuntime::Chat(_)))
     }
 
-    /// The bound worktree's changes, with the part `card`'s conversation
-    /// made when its edits are known in full.
-    fn changes_digest(&self, card: CardId) -> Option<sidebar::ChangesDigest> {
+    /// `source`'s changes, with the part `card`'s conversation made when its
+    /// edits are known in full.
+    fn changes_digest_for(
+        &self,
+        card: CardId,
+        source: &sidebar::SourceControlModel,
+    ) -> Option<sidebar::ChangesDigest> {
         let runtime = match self.cards.get(&card) {
             Some(CardRuntime::Chat(runtime)) => Some(runtime),
             _ => None,
         };
-        sidebar::changes_digest(&self.sidebar_model, &self.sidebar_state, |root| {
-            runtime?.edited_under(root)
-        })
+        sidebar::changes_digest_for(source, |root| runtime?.edited_under(root))
     }
 
-    /// The summary heading a chat's workspace section: pressing it shows the
-    /// file list beneath, Review opens the first change in an editor pane,
-    /// and the branch's push or publish follows once nothing is uncommitted.
+    /// The summary heading a chat's workspace section: pressing it toggles the
+    /// file list beneath, and the diff icon opens the first change in an editor
+    /// pane beside `card`.
     fn changes_summary(
         &self,
+        card: CardId,
         digest: &sidebar::ChangesDigest,
-        inspector_width: f32,
     ) -> Element<'_, Message> {
         let enabled = !self.modal_is_open();
         let review = digest.first.as_ref().map(|(area, path)| {
             (
-                Cow::Borrowed("Review"),
-                Message::Sidebar(sidebar::SidebarAction::OpenChange {
-                    key: digest.key.clone(),
-                    path: path.clone(),
-                    area: *area,
-                }),
+                Cow::Borrowed("Review changes"),
+                Message::InspectorSidebar(
+                    card,
+                    sidebar::SidebarAction::OpenChange {
+                        key: digest.key.clone(),
+                        path: path.clone(),
+                        area: *area,
+                    },
+                ),
             )
         });
         sidebar::changes_summary(
             digest,
-            inspector_width,
             sidebar::SummaryActions {
                 disclosure: Some((
                     self.context_sections.changes_shown,
                     Message::ContextSection(Action::ToggleChangesList),
                 )),
                 review,
-                next: sidebar::next_step_control(
-                    &self.sidebar_model,
-                    &self.sidebar_state,
-                    !enabled,
-                    inspector_width,
-                )
-                .map(|control| control.map(Message::Sidebar)),
                 enabled,
             },
         )
+    }
+
+    fn worktree_indicators_for(&self, key: &ActiveWorktreeKey) -> sidebar::WorktreeIndicators<'_> {
+        self.sidebar_model
+            .project(key.project_id)
+            .and_then(|project| {
+                project
+                    .worktrees
+                    .iter()
+                    .find(|worktree| worktree.id == key.worktree_id)
+            })
+            .map(sidebar::worktree_indicators)
+            .unwrap_or_default()
     }
 
     /// A pull request with no worktree here has no changes or files to show
@@ -999,37 +1054,8 @@ impl Cagents {
         .into()
     }
 
-    /// Another open inspector draws the window's source control and files,
-    /// which this pane's shows once it is focused.
-    fn elsewhere_pane_body(&self, card: CardId, view: WorkspaceView) -> Element<'_, Message> {
-        widget::container(
-            widget::column::with_children(vec![
-                design::description(format!(
-                    "{} show in one inspector at a time.",
-                    match view {
-                        WorkspaceView::SourceControl => "Changes",
-                        WorkspaceView::Files => "Files",
-                    }
-                ))
-                .into(),
-                crate::ui_controls::button::secondary("Show here")
-                    .name(match view {
-                        WorkspaceView::SourceControl => "Show this pane's changes here",
-                        WorkspaceView::Files => "Show this pane's files here",
-                    })
-                    .on_press_maybe((!self.modal_is_open()).then_some(Message::FocusCard(card)))
-                    .into(),
-            ])
-            .spacing(space::S)
-            .width(Length::Fill),
-        )
-        .padding(space::L)
-        .width(Length::Fill)
-        .into()
-    }
-
-    /// The indicators of the worktree `card`'s inspector speaks for when it
-    /// does not draw source control: the work it shows, else its card's own.
+    /// The indicators of the worktree `card`'s inspector speaks for when no
+    /// active key was resolved directly: the work it shows, else its card's own.
     fn pane_worktree_indicators(
         &self,
         card: CardId,
@@ -1128,19 +1154,41 @@ impl Cagents {
         .into()
     }
 
-    /// The source control or files of the worktree the window shows, as
-    /// the inspector's card lays them out. A device's changes and files are
-    /// read through its own daemon and Git, and drawn as a local worktree's are.
-    fn workspace_panel(&self, view: WorkspaceView) -> sidebar::InspectorPanel<'_> {
-        let panel = match view {
-            WorkspaceView::Files => sidebar::files_inspector_panel,
-            WorkspaceView::SourceControl => sidebar::git_inspector_panel,
-        };
-        panel(
-            &self.sidebar_model,
-            &self.sidebar_state,
-            self.modal_is_open(),
-        )
+    /// The source control or files of `source` for `card`'s inspector, scoped
+    /// to `card` so multiple open inspectors on the same worktree never share
+    /// a `widget::Id`.
+    fn workspace_panel_for<'a>(
+        &'a self,
+        card: CardId,
+        view: WorkspaceView,
+        source: Option<&'a sidebar::SourceControlModel>,
+        listed: bool,
+    ) -> sidebar::InspectorPanel<'a> {
+        let scope = sidebar::PanelScope::Pane(card);
+        let modal = self.modal_is_open();
+        match view {
+            WorkspaceView::Files => sidebar::files_inspector_panel_for(
+                &self.sidebar_model,
+                &self.sidebar_state,
+                source,
+                scope,
+                modal,
+            ),
+            WorkspaceView::SourceControl if listed => sidebar::git_inspector_panel_for(
+                &self.sidebar_model,
+                &self.sidebar_state,
+                source,
+                scope,
+                modal,
+            ),
+            WorkspaceView::SourceControl => sidebar::folded_git_inspector_panel_for(
+                &self.sidebar_model,
+                &self.sidebar_state,
+                source,
+                scope,
+                modal,
+            ),
+        }
     }
 
     /// An editor pane's Problems and its definition or references results,
@@ -1480,5 +1528,62 @@ mod tests {
         let theme = cosmic::Theme::dark();
         let expected: iced::Color = theme.cosmic().primary(false).base.into();
         assert_eq!(super::pane_inspector::inspector_ground(&theme), expected);
+    }
+
+    #[test]
+    fn both_open_inspectors_show_changes_without_focus_gating() {
+        use crate::ui_controls::accessibility_probe::headless_renderer;
+        use iced::{
+            Size,
+            advanced::{Layout, layout, widget::Tree},
+            mouse,
+        };
+        let renderer = headless_renderer();
+        let mut app = crate::app::tests::context_inspector_test_app(true);
+        app.sidebar_model = sidebar::test_support::panel_model();
+        app.sidebar_state = sidebar::test_support::panel_state(&app.sidebar_model);
+        let first = app.workspace.focused().unwrap();
+        drop(app.clone_focused_pane());
+        let second = app.workspace.focused().unwrap();
+        assert_ne!(first, second);
+        app.open_pane_inspector_now(first);
+        app.open_pane_inspector_now(second);
+        assert!(app.pane_shows_source_control(first));
+        assert!(app.pane_shows_source_control(second));
+        assert!(
+            app.inspector_sources.entries.is_empty(),
+            "two inspectors on the same worktree share the primary model without extra polling"
+        );
+        for card in [first, second] {
+            let mut view = app.context_card_view(card, app.pane_inspector_toggle(card, true));
+            let mut tree = Tree::new(&view);
+            let root = view.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(
+                    Size::ZERO,
+                    Size::new(design::INSPECTOR_DEFAULT_WIDTH, 600.0),
+                ),
+            );
+            let accessible =
+                view.as_widget()
+                    .a11y_nodes(Layout::new(&root), &tree, mouse::Cursor::Unavailable);
+            let names: Vec<String> = accessible
+                .root()
+                .iter()
+                .chain(accessible.children())
+                .filter_map(|node| node.node().label().map(ToOwned::to_owned))
+                .collect();
+            assert!(
+                !names
+                    .iter()
+                    .any(|name| name.contains("Show here") || name.contains("one inspector")),
+                "inspector for {card:?} must not show single-inspector gating: {names:?}"
+            );
+            assert!(
+                names.iter().any(|name| name.contains("main")),
+                "inspector for {card:?} must display its branch and changes directly: {names:?}"
+            );
+        }
     }
 }

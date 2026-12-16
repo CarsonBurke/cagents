@@ -960,10 +960,21 @@ fn a_docked_files_filter_takes_keys_from_the_live_terminal_until_focus_returns()
             enter,
         ],
     );
-    assert_eq!(focused, Some(sidebar::files_filter_focus_id(&key)));
-    assert!(messages.iter().any(|message| matches!(
-        message, Message::Sidebar(SidebarAction::FilesQueryChanged { query, .. }) if query == "m"
-    )), "{messages:?}");
+    assert_eq!(
+        focused,
+        Some(sidebar::files_filter_focus_id_for(
+            sidebar::PanelScope::Pane(card),
+            &key
+        ))
+    );
+    assert!(
+        messages.iter().any(|message| matches!(
+            message,
+            Message::InspectorSidebar(id, SidebarAction::FilesQueryChanged { query, .. })
+                if *id == card && query == "m"
+        )),
+        "{messages:?}"
+    );
 
     // A later key on the same connection proves the shell still works
     // and bounds the check for leaked input without a timing assumption.

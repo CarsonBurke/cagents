@@ -48,8 +48,8 @@ pub use attention::{
     Concern as UpdateConcern, State as AttentionState, Summary as AttentionSummary,
 };
 pub use digest::{
-    ChangesDigest, ChatShare, NextStep, SummaryActions, changes_digest, changes_summary,
-    next_step_control,
+    ChangesDigest, ChatShare, NextStep, SummaryActions, changes_digest, changes_digest_for,
+    changes_summary,
 };
 
 mod attention_inputs;
@@ -3628,6 +3628,10 @@ impl SourceControlModel {
     /// Marks the panel as re-reading Git. The rows already on screen stay:
     /// a refresh replaces them when it lands rather than blanking the surface
     /// while it runs.
+    pub fn is_reloading(&self) -> bool {
+        self.reloading
+    }
+
     pub fn set_reloading(&mut self, reloading: bool) {
         self.reloading = reloading;
     }
@@ -4479,8 +4483,13 @@ pub struct SidebarState {
     /// plain terminal, while checkouts are hidden.
     pane_checkouts: BTreeMap<CardId, (ProjectId, WorktreeId)>,
     commit_draft: CommitDraft,
+    /// Immutable empty draft returned for secondary worktrees without a parked draft.
+    empty_commit_draft: CommitDraft,
     parked_commit_drafts: BTreeMap<PathBuf, CommitDraft>,
     commit_generation: u64,
+    /// Worktrees currently displayed in secondary open inspectors so git
+    /// confirmations (conflict markers, abort) are accepted for them too.
+    secondary_worktrees: HashSet<ActiveWorktreeKey>,
     /// File-tree folders the user opened. Everything else renders collapsed,
     /// so a fresh worktree shows its top level and loading a whole project
     /// tree stays cheap.
@@ -6211,6 +6220,50 @@ impl SidebarState {
         &self.commit_draft.message
     }
 
+    pub fn commit_message_for(&self, key: &ActiveWorktreeKey) -> &str {
+        &self.commit_draft_for(key).message
+    }
+
+    /// Updates the set of worktrees displayed in secondary open inspectors so
+    /// git confirmations (abort, conflict markers) apply to them too.
+    pub fn set_secondary_worktrees(&mut self, keys: HashSet<ActiveWorktreeKey>) {
+        self.secondary_worktrees = keys;
+    }
+
+    fn is_primary_worktree(&self, key: &ActiveWorktreeKey) -> bool {
+        match self.active_worktree.as_ref() {
+            Some(active) => active.canonical_path == key.canonical_path,
+            None => !self
+                .secondary_worktrees
+                .iter()
+                .any(|secondary| secondary.canonical_path == key.canonical_path),
+        }
+    }
+
+    fn is_active_worktree(&self, key: &ActiveWorktreeKey) -> bool {
+        self.active_worktree.as_ref() == Some(key) || self.secondary_worktrees.contains(key)
+    }
+
+    fn commit_draft_for(&self, key: &ActiveWorktreeKey) -> &CommitDraft {
+        if self.is_primary_worktree(key) {
+            &self.commit_draft
+        } else {
+            self.parked_commit_drafts
+                .get(&key.canonical_path)
+                .unwrap_or(&self.empty_commit_draft)
+        }
+    }
+
+    fn commit_draft_mut_for(&mut self, key: &ActiveWorktreeKey) -> &mut CommitDraft {
+        if self.is_primary_worktree(key) {
+            &mut self.commit_draft
+        } else {
+            self.parked_commit_drafts
+                .entry(key.canonical_path.clone())
+                .or_default()
+        }
+    }
+
     /// The discard awaiting confirmation, which the application mounts with
     /// [`discard_confirmation_dialog`].
     pub fn pending_discard(&self) -> Option<&DiscardConfirmation> {
@@ -6239,22 +6292,17 @@ impl SidebarState {
         message: &str,
         amend: bool,
     ) -> Option<u64> {
-        (self
-            .active_worktree
-            .as_ref()
-            .is_some_and(|active| active.canonical_path == key.canonical_path)
-            && self.commit_draft.message == message
-            && self.commit_draft.amend == amend)
-            .then_some(self.commit_draft.revision)
+        let draft = if self.is_primary_worktree(key) {
+            Some(&self.commit_draft)
+        } else {
+            self.parked_commit_drafts.get(&key.canonical_path)
+        }?;
+        (draft.message == message && draft.amend == amend).then_some(draft.revision)
     }
 
     /// Settle only the submitted draft, including while another tree is bound.
     pub fn clear_submitted_commit(&mut self, key: &ActiveWorktreeKey, revision: u64) {
-        let draft = if self
-            .active_worktree
-            .as_ref()
-            .is_some_and(|active| active.canonical_path == key.canonical_path)
-        {
+        let draft = if self.is_primary_worktree(key) {
             Some(&mut self.commit_draft)
         } else {
             self.parked_commit_drafts.get_mut(&key.canonical_path)
@@ -6271,20 +6319,22 @@ impl SidebarState {
         self.commit_draft.revision = self.commit_generation;
     }
 
+    fn revise_commit_draft_for(&mut self, key: &ActiveWorktreeKey) {
+        self.commit_generation = self.commit_generation.wrapping_add(1);
+        let revision = self.commit_generation;
+        self.commit_draft_mut_for(key).revision = revision;
+    }
+
     /// Replaces the draft with `message`: its first line the subject, the
     /// rest the description.
     fn fill_commit_draft(&mut self, message: &str) {
         self.revise_commit_draft();
-        message.clone_into(&mut self.commit_draft.message);
-        let (subject, description) = message.split_once('\n').unwrap_or((message, ""));
-        self.commit_draft.subject = subject.to_owned();
-        self.commit_draft.subject_composer = CommitComposer(
-            cosmic::iced::widget::text_editor::Content::with_text(subject),
-        );
-        self.commit_draft.composer =
-            CommitComposer(cosmic::iced::widget::text_editor::Content::with_text(
-                description.trim_start_matches('\n'),
-            ));
+        fill_commit_draft_entry(&mut self.commit_draft, message);
+    }
+
+    fn fill_commit_draft_for(&mut self, key: &ActiveWorktreeKey, message: &str) {
+        self.revise_commit_draft_for(key);
+        fill_commit_draft_entry(self.commit_draft_mut_for(key), message);
     }
 
     /// Fills an empty commit draft with the message Git prepared for the
@@ -6630,48 +6680,54 @@ impl SidebarState {
                     }),
                 });
             }
-            SidebarAction::CommitMessageChanged { message, .. } => {
-                self.fill_commit_draft(message);
+            SidebarAction::CommitMessageChanged { key, message } => {
+                self.fill_commit_draft_for(key, message);
             }
-            SidebarAction::CommitSubjectEditorCursor { cursor, .. } => {
-                self.commit_draft.subject_composer.0.move_to(*cursor);
+            SidebarAction::CommitSubjectEditorCursor { key, cursor } => {
+                self.commit_draft_mut_for(key)
+                    .subject_composer
+                    .0
+                    .move_to(*cursor);
             }
-            SidebarAction::CommitEditorCursor { cursor, .. } => {
-                self.commit_draft.composer.0.move_to(*cursor);
+            SidebarAction::CommitEditorCursor { key, cursor } => {
+                self.commit_draft_mut_for(key).composer.0.move_to(*cursor);
             }
-            SidebarAction::CommitSubjectEditorAction { action, .. } => {
-                self.commit_draft.subject_composer.0.perform(action.clone());
+            SidebarAction::CommitSubjectEditorAction { key, action } => {
+                self.commit_draft_mut_for(key)
+                    .subject_composer
+                    .0
+                    .perform(action.clone());
                 if action.is_edit() {
-                    self.revise_commit_draft();
-                    let text = self.commit_draft.subject_composer.0.text();
-                    self.commit_draft.subject = text.lines().collect::<Vec<_>>().join(" ");
+                    self.revise_commit_draft_for(key);
+                    let draft = self.commit_draft_mut_for(key);
+                    let text = draft.subject_composer.0.text();
+                    draft.subject = text.lines().collect::<Vec<_>>().join(" ");
                     if text.trim_end_matches('\n').contains('\n') {
                         // A pasted message stays a single subject line.
-                        self.commit_draft.subject_composer =
-                            CommitComposer(cosmic::iced::widget::text_editor::Content::with_text(
-                                &self.commit_draft.subject,
-                            ));
+                        draft.subject_composer = CommitComposer(
+                            cosmic::iced::widget::text_editor::Content::with_text(&draft.subject),
+                        );
                     }
-                    self.commit_draft.message = compose_commit_message(
-                        &self.commit_draft.subject,
-                        &self.commit_draft.composer.0.text(),
-                    );
+                    draft.message =
+                        compose_commit_message(&draft.subject, &draft.composer.0.text());
                 }
             }
-            SidebarAction::CommitEditorAction { action, .. } => {
-                self.commit_draft.composer.0.perform(action.clone());
+            SidebarAction::CommitEditorAction { key, action } => {
+                self.commit_draft_mut_for(key)
+                    .composer
+                    .0
+                    .perform(action.clone());
                 if action.is_edit() {
-                    self.revise_commit_draft();
-                    self.commit_draft.message = compose_commit_message(
-                        &self.commit_draft.subject,
-                        &self.commit_draft.composer.0.text(),
-                    );
+                    self.revise_commit_draft_for(key);
+                    let draft = self.commit_draft_mut_for(key);
+                    draft.message =
+                        compose_commit_message(&draft.subject, &draft.composer.0.text());
                 }
             }
-            SidebarAction::AmendChanged { amend, .. } => {
-                if self.commit_draft.amend != *amend {
-                    self.revise_commit_draft();
-                    self.commit_draft.amend = *amend;
+            SidebarAction::AmendChanged { key, amend } => {
+                if self.commit_draft_for(key).amend != *amend {
+                    self.revise_commit_draft_for(key);
+                    self.commit_draft_mut_for(key).amend = *amend;
                 }
             }
             SidebarAction::ChangePage { scope, page, .. } => {
@@ -6694,7 +6750,7 @@ impl SidebarState {
                 // Raised after a task finishes, which may be after the panel
                 // moved to another worktree; there it would ask about one
                 // the user is not looking at.
-                if self.active_worktree.as_ref() != Some(key) {
+                if !self.is_active_worktree(key) {
                     return;
                 }
                 self.git_confirmation = Some(GitConfirmation::StageConflictMarkers {
@@ -6704,7 +6760,7 @@ impl SidebarState {
                 });
             }
             SidebarAction::RequestAbortOperation { key, kind } => {
-                if self.active_worktree.as_ref() != Some(key) {
+                if !self.is_active_worktree(key) {
                     return;
                 }
                 self.git_confirmation = Some(GitConfirmation::AbortOperation {
@@ -7860,24 +7916,67 @@ pub fn selected_project<'a>(
         .find(|project| project.id == project_id)
 }
 
+/// Identifies which surface mounts a source-control panel so multiple open
+/// inspectors showing the same worktree never claim the same `widget::Id`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PanelScope {
+    /// Standalone or rail panel, using canonical `sidebar.*` widget IDs.
+    #[default]
+    Standalone,
+    /// A specific pane's inspector, scoping every widget ID to that pane.
+    Pane(CardId),
+}
+
+impl PanelScope {
+    fn id(self, canonical: &Id, kind: &str, suffix: impl std::fmt::Display) -> Id {
+        match self {
+            Self::Standalone => canonical.clone(),
+            Self::Pane(card) => Id::new(format!("card.{card}.sidebar.{kind}.{suffix}")),
+        }
+    }
+
+    fn entity(self, kind: &str, suffix: impl std::fmt::Display) -> Id {
+        match self {
+            Self::Standalone => entity_id(kind, suffix),
+            Self::Pane(card) => Id::new(format!("card.{card}.sidebar.{kind}.{suffix}")),
+        }
+    }
+}
+
 pub fn files_scroll_id(key: &ActiveWorktreeKey) -> Id {
-    entity_id("panel.files.scroll", key.worktree_id)
+    files_scroll_id_for(PanelScope::Standalone, key)
+}
+
+pub fn files_scroll_id_for(scope: PanelScope, key: &ActiveWorktreeKey) -> Id {
+    scope.entity("panel.files.scroll", key.worktree_id)
 }
 
 /// The Files view at its natural height in the inspector's card, from its
 /// filter down to its last row, which the card scrolls as a whole.
 pub fn files_block_id(key: &ActiveWorktreeKey) -> Id {
-    entity_id("panel.files.block", key.worktree_id)
+    files_block_id_for(PanelScope::Standalone, key)
+}
+
+pub fn files_block_id_for(scope: PanelScope, key: &ActiveWorktreeKey) -> Id {
+    scope.entity("panel.files.block", key.worktree_id)
 }
 
 pub fn files_filter_focus_id(key: &ActiveWorktreeKey) -> Id {
-    entity_id("panel.files.query", key.worktree_id)
+    files_filter_focus_id_for(PanelScope::Standalone, key)
+}
+
+pub fn files_filter_focus_id_for(scope: PanelScope, key: &ActiveWorktreeKey) -> Id {
+    scope.entity("panel.files.query", key.worktree_id)
 }
 
 /// The publish form's remote branch field, which takes focus as the form
 /// opens.
 pub fn publish_branch_focus_id(key: &ActiveWorktreeKey) -> Id {
-    entity_id("panel.publish.branch", key.worktree_id)
+    publish_branch_focus_id_for(PanelScope::Standalone, key)
+}
+
+pub fn publish_branch_focus_id_for(scope: PanelScope, key: &ActiveWorktreeKey) -> Id {
+    scope.entity("panel.publish.branch", key.worktree_id)
 }
 
 /// The pane's first row, which on macOS shares the window's top-left corner
@@ -12716,14 +12815,37 @@ struct HeaderParts<'a> {
 /// and nothing else. Navigation lives in its own row beneath, so an option
 /// never sits beside a peer it does not belong to.
 ///
-/// `compact` sizes the controls for a dense header row.
+#[cfg(test)]
 fn source_control_header_parts<'a>(
     state: &'a SidebarState,
     source: &'a SourceControlModel,
     worktree: Option<&'a SidebarWorktree>,
     modal_open: bool,
     view: PanelView,
-    compact: bool,
+    dense: bool,
+) -> HeaderParts<'a> {
+    source_control_header_parts_scoped(
+        state,
+        source,
+        worktree,
+        modal_open,
+        view,
+        dense,
+        PanelScope::Standalone,
+    )
+}
+
+/// `dense` sizes the controls for the inspector's dense header row (`28x28`,
+/// `14px` glyphs) and keeps push as a quiet icon button without divergence
+/// counts beside it.
+fn source_control_header_parts_scoped<'a>(
+    state: &'a SidebarState,
+    source: &'a SourceControlModel,
+    worktree: Option<&'a SidebarWorktree>,
+    modal_open: bool,
+    view: PanelView,
+    dense: bool,
+    scope: PanelScope,
 ) -> HeaderParts<'a> {
     let chrome = &source.chrome;
     let key = &source.key;
@@ -12749,7 +12871,7 @@ fn source_control_header_parts<'a>(
         None
     };
     let scale = |button: crate::ui_controls::IconButton<'a, SidebarAction>| {
-        if compact { button.compact() } else { button }
+        if dense { button.dense() } else { button }
     };
     let mut controls = Vec::with_capacity(1);
     // Pushing belongs to the branch the header names, not to the commit box:
@@ -12758,14 +12880,14 @@ fn source_control_header_parts<'a>(
     // requests have no place for the publish form it may open.
     let upload = (matches!(view, PanelView::Git(_))
         && matches!(source.data_state, SidebarDataState::Ready))
-    .then(|| upload_control(source, modal_open, compact))
+    .then(|| upload_control_scoped(source, modal_open, dense, scope))
     .flatten();
     let copy_branch = worktree
         .and_then(|row| row.branch.as_deref())
         .filter(|_| !worktree.is_some_and(|row| row.detached))
         .map(|branch| {
             scale(crate::ui_controls::icon_button(
-                Icon::CopyPath,
+                if dense { Icon::Copy } else { Icon::CopyPath },
                 format!("Copy branch {branch}"),
             ))
             .on_press_maybe(gated(
@@ -12776,7 +12898,7 @@ fn source_control_header_parts<'a>(
                 },
                 modal_open,
             ))
-            .id(entity_id("source.copy-branch", key.worktree_id))
+            .id(scope.entity("source.copy-branch", key.worktree_id))
             .into()
         });
     match view {
@@ -12795,7 +12917,11 @@ fn source_control_header_parts<'a>(
                     SidebarAction::ToggleFilesFilter { key: key.clone() },
                     modal_open,
                 ))
-                .id(chrome.files_filter_id.clone())
+                .id(scope.id(
+                    &chrome.files_filter_id,
+                    "panel.files.filter",
+                    key.worktree_id,
+                ))
                 .into(),
             );
         }
@@ -12808,7 +12934,8 @@ fn source_control_header_parts<'a>(
                 chrome,
                 state.change_list_mode(),
                 modal_open,
-                compact,
+                dense,
+                scope,
             ));
         }
         PanelView::Git(_) | PanelView::PullRequests => {}
@@ -12839,7 +12966,15 @@ fn source_control_header<'a>(
     modal_open: bool,
     view: PanelView,
 ) -> Element<'a, SidebarAction> {
-    let parts = source_control_header_parts(state, source, worktree, modal_open, view, false);
+    let parts = source_control_header_parts_scoped(
+        state,
+        source,
+        worktree,
+        modal_open,
+        view,
+        false,
+        PanelScope::Standalone,
+    );
     // Replace the identity glyph in place: neither the title nor the body
     // gives up room when a background read or mutation starts.
     let mut header = widget::row::with_children(vec![
@@ -12935,6 +13070,7 @@ fn panel_parts<'a>(
     modal_open: bool,
     view: PanelView,
     rows: bool,
+    scope: PanelScope,
 ) -> PanelParts<'a> {
     let chrome = &source.chrome;
     let key = &source.key;
@@ -12959,7 +13095,7 @@ fn panel_parts<'a>(
                 )
                 .push(
                     crate::ui_controls::button::secondary("Try again")
-                        .id(chrome.retry_id.clone())
+                        .id(scope.id(&chrome.retry_id, "panel.retry", key.worktree_id))
                         .on_press_maybe(gated(
                             SidebarAction::RefreshWorktree { key: key.clone() },
                             modal_open,
@@ -12971,13 +13107,13 @@ fn panel_parts<'a>(
         (SidebarDataState::Ready, PanelView::PullRequests) => PanelContent::None,
         (SidebarDataState::Ready, _) if !rows => PanelContent::None,
         (SidebarDataState::Ready, PanelView::Files) => {
-            PanelContent::Files(files_section_parts(state, source, modal_open, menus))
+            PanelContent::Files(files_section_parts(state, source, modal_open, menus, scope))
         }
         (SidebarDataState::Ready, PanelView::Git(tab)) => {
             let body = match tab {
-                ChangesTab::Changes => changes_section(state, source, modal_open),
+                ChangesTab::Changes => changes_section(state, source, modal_open, scope),
                 ChangesTab::Branch => branch_changes_section(state, source, modal_open),
-                ChangesTab::History => history_section(state, source, modal_open),
+                ChangesTab::History => history_section_scoped(state, source, modal_open, scope),
             };
             // The publish form is several rows tall and grows a wrapping
             // refusal, so it scrolls with the rows: pinned beside the commit
@@ -12991,7 +13127,7 @@ fn panel_parts<'a>(
                     .filter(|draft| draft.key == source.key)
                 {
                     Some(publish) => widget::column::with_children(vec![
-                        publish_picker(source, publish, modal_open),
+                        publish_picker(source, publish, modal_open, scope),
                         crate::design::horizontal_rule(),
                         body,
                     ])
@@ -13009,7 +13145,7 @@ fn panel_parts<'a>(
     let footer = (matches!(content, PanelContent::Git(_))
         && view == PanelView::Git(ChangesTab::Changes)
         && offers_commit(state, source))
-    .then(|| changes_footer(state, source, modal_open));
+    .then(|| changes_footer(state, source, modal_open, scope));
     PanelParts {
         notices,
         has_notices,
@@ -13032,7 +13168,15 @@ fn source_control_panel<'a>(
     let view = PanelView::new(panel, navigation, state).shown(source);
     let header = source_control_header(state, source, worktree, modal_open, view);
     let tabs = panel_navigation(source, modal_open, view, navigation, width);
-    let parts = panel_parts(state, source, menus, modal_open, view, true);
+    let parts = panel_parts(
+        state,
+        source,
+        menus,
+        modal_open,
+        view,
+        true,
+        PanelScope::Standalone,
+    );
     let notices = parts.notices.into();
     match parts.content {
         PanelContent::None => worktree_panel_chrome(header, tabs, notices, None),
@@ -13119,7 +13263,32 @@ pub fn git_inspector_panel<'a>(
     state: &'a SidebarState,
     modal_open: bool,
 ) -> InspectorPanel<'a> {
-    inspector_panel(model, state, modal_open, WorktreePanel::Changes, true)
+    git_inspector_panel_for(
+        model,
+        state,
+        bound_source_control(model, state),
+        PanelScope::Standalone,
+        modal_open,
+    )
+}
+
+/// [`git_inspector_panel`] for an explicit `source` and pane `scope`.
+pub fn git_inspector_panel_for<'a>(
+    model: &'a SidebarModel,
+    state: &'a SidebarState,
+    source: Option<&'a SourceControlModel>,
+    scope: PanelScope,
+    modal_open: bool,
+) -> InspectorPanel<'a> {
+    inspector_panel(
+        model,
+        state,
+        source,
+        scope,
+        modal_open,
+        WorktreePanel::Changes,
+        true,
+    )
 }
 
 /// The Git section as [`git_inspector_panel`] gives it while a summary folds
@@ -13130,7 +13299,32 @@ pub fn folded_git_inspector_panel<'a>(
     state: &'a SidebarState,
     modal_open: bool,
 ) -> InspectorPanel<'a> {
-    inspector_panel(model, state, modal_open, WorktreePanel::Changes, false)
+    folded_git_inspector_panel_for(
+        model,
+        state,
+        bound_source_control(model, state),
+        PanelScope::Standalone,
+        modal_open,
+    )
+}
+
+/// [`folded_git_inspector_panel`] for an explicit `source` and pane `scope`.
+pub fn folded_git_inspector_panel_for<'a>(
+    model: &'a SidebarModel,
+    state: &'a SidebarState,
+    source: Option<&'a SourceControlModel>,
+    scope: PanelScope,
+    modal_open: bool,
+) -> InspectorPanel<'a> {
+    inspector_panel(
+        model,
+        state,
+        source,
+        scope,
+        modal_open,
+        WorktreePanel::Changes,
+        false,
+    )
 }
 
 /// The Files section of the context inspector's floating card; see
@@ -13140,17 +13334,44 @@ pub fn files_inspector_panel<'a>(
     state: &'a SidebarState,
     modal_open: bool,
 ) -> InspectorPanel<'a> {
-    inspector_panel(model, state, modal_open, WorktreePanel::Files, true)
+    files_inspector_panel_for(
+        model,
+        state,
+        bound_source_control(model, state),
+        PanelScope::Standalone,
+        modal_open,
+    )
+}
+
+/// [`files_inspector_panel`] for an explicit `source` and pane `scope`.
+pub fn files_inspector_panel_for<'a>(
+    model: &'a SidebarModel,
+    state: &'a SidebarState,
+    source: Option<&'a SourceControlModel>,
+    scope: PanelScope,
+    modal_open: bool,
+) -> InspectorPanel<'a> {
+    inspector_panel(
+        model,
+        state,
+        source,
+        scope,
+        modal_open,
+        WorktreePanel::Files,
+        true,
+    )
 }
 
 fn inspector_panel<'a>(
     model: &'a SidebarModel,
     state: &'a SidebarState,
+    source: Option<&'a SourceControlModel>,
+    scope: PanelScope,
     modal_open: bool,
     panel: WorktreePanel,
     rows: bool,
 ) -> InspectorPanel<'a> {
-    let Some(source) = bound_source_control(model, state) else {
+    let Some(source) = source else {
         let loading = state.active_worktree().is_some();
         return InspectorPanel {
             title: None,
@@ -13173,8 +13394,17 @@ fn inspector_panel<'a>(
     };
     let worktree = bound_worktree(model, source);
     let view = PanelView::new(panel, PanelNavigation::GitViews, state).shown(source);
-    let header = source_control_header_parts(state, source, worktree, modal_open, view, true);
-    let parts = panel_parts(state, source, FileMenus::of(model), modal_open, view, rows);
+    let header =
+        source_control_header_parts_scoped(state, source, worktree, modal_open, view, true, scope);
+    let parts = panel_parts(
+        state,
+        source,
+        FileMenus::of(model),
+        modal_open,
+        view,
+        rows,
+        scope,
+    );
     // The notices stand apart from the body, so a summary that folds the
     // body away still shows a failed push or a refused read.
     let notices = parts.has_notices.then(|| {
@@ -13184,7 +13414,7 @@ fn inspector_panel<'a>(
             .into()
     });
     let body = if rows {
-        inspector_body(source, parts.content, parts.footer, modal_open, view)
+        inspector_body(source, parts.content, parts.footer, modal_open, view, scope)
     } else {
         widget::Space::new().into()
     };
@@ -13206,11 +13436,12 @@ fn inspector_body<'a>(
     footer: Option<Element<'a, SidebarAction>>,
     modal_open: bool,
     view: PanelView,
+    scope: PanelScope,
 ) -> Element<'a, SidebarAction> {
     let mut body = widget::column::with_capacity(3);
     if let PanelView::Git(_) = view {
         body = body.push(crate::ui_controls::pill_tabs(git_view_tabs(
-            source, modal_open, view,
+            source, modal_open, view, scope,
         )));
     }
     // The commit box heads what it commits, so a long list of changes never
@@ -13225,7 +13456,7 @@ fn inspector_body<'a>(
         PanelContent::None => body,
         PanelContent::Files(files) => body.push(
             widget::container(files.natural())
-                .id(files_block_id(&source.key))
+                .id(files_block_id_for(scope, &source.key))
                 .width(Length::Fill),
         ),
         PanelContent::Git(content) => body.push(content),
@@ -13239,6 +13470,7 @@ fn git_view_tabs<'a>(
     source: &'a SourceControlModel,
     modal_open: bool,
     view: PanelView,
+    scope: PanelScope,
 ) -> Vec<crate::ui_controls::ViewTab<'a, SidebarAction>> {
     ChangesTab::ALL
         .into_iter()
@@ -13263,7 +13495,11 @@ fn git_view_tabs<'a>(
                 ChangesTab::History => None,
             },
             selected: view == PanelView::Git(tab),
-            id: Some(source.chrome.changes_tab_id(tab).clone()),
+            id: Some(scope.id(
+                source.chrome.changes_tab_id(tab),
+                "panel.tab",
+                format!("{}.{tab:?}", source.key.worktree_id),
+            )),
             on_press: gated(
                 SidebarAction::SetChangesTab {
                     key: source.key.clone(),
@@ -13292,7 +13528,9 @@ fn panel_navigation<'a>(
     let chrome = &source.chrome;
     let tabs = match navigation {
         PanelNavigation::None => return None,
-        PanelNavigation::GitViews => git_view_tabs(source, modal_open, view),
+        PanelNavigation::GitViews => {
+            git_view_tabs(source, modal_open, view, PanelScope::Standalone)
+        }
         // The host said this is a Git worktree; see `worktree_sidebar`.
         PanelNavigation::Panels => {
             let narrow = width < FULL_PANEL_LABELS_MIN_WIDTH;
@@ -13513,6 +13751,7 @@ fn files_section_parts<'a>(
     source: &'a SourceControlModel,
     modal_open: bool,
     menus: FileMenus<'a>,
+    scope: PanelScope,
 ) -> FilesParts<'a> {
     let key = &source.key;
     let filter_key = key.clone();
@@ -13521,7 +13760,7 @@ fn files_section_parts<'a>(
     // opened, so a keystroke the overlay does not consume would otherwise still
     // be typed into this box.
     let mut filter = crate::ui_controls::field::search("Filter files", state.files_query())
-        .id(source.chrome.files_query_id.clone())
+        .id(files_filter_focus_id_for(scope, key))
         .width(Length::Fill);
     if !modal_open {
         filter = filter.on_input(move |query| SidebarAction::FilesQueryChanged {
@@ -14086,15 +14325,16 @@ fn list_mode_toggle<'a>(
     chrome: &SourceControlChrome,
     current: FileListMode,
     modal_open: bool,
-    compact: bool,
+    dense: bool,
+    scope: PanelScope,
 ) -> Element<'a, SidebarAction> {
     let (label, icon, mode) = match current {
         FileListMode::Tree => ("View as list", Icon::List, FileListMode::Flat),
         FileListMode::Flat => ("View as tree", Icon::Tree, FileListMode::Tree),
     };
     let mut button = crate::ui_controls::icon_button(icon, label);
-    if compact {
-        button = button.compact();
+    if dense {
+        button = button.dense();
     }
     button
         .on_press_maybe(gated(
@@ -14104,7 +14344,7 @@ fn list_mode_toggle<'a>(
             },
             modal_open,
         ))
-        .id(chrome.list_mode_id.clone())
+        .id(scope.id(&chrome.list_mode_id, "panel.list-mode", key.worktree_id))
         .into()
 }
 
@@ -14246,6 +14486,7 @@ fn changes_section<'a>(
     state: &'a SidebarState,
     source: &'a SourceControlModel,
     modal_open: bool,
+    scope: PanelScope,
 ) -> Element<'a, SidebarAction> {
     let mut column = widget::column::with_capacity(source.groups().len() + 2)
         .spacing(space::XS)
@@ -14304,7 +14545,7 @@ fn changes_section<'a>(
         let actions = expanded.then(|| {
             // Bulk commands materialize the complete group when activated.
             widget::container(widget::row::with_children(
-                group_commands(source, group, modal_open)
+                group_commands_scoped(source, group, modal_open, scope)
                     .into_iter()
                     .map(IconCommand::into_element),
             ))
@@ -14316,7 +14557,11 @@ fn changes_section<'a>(
         column = column.push(panel_section(
             &source.key,
             section,
-            source.chrome.section_id(section).clone(),
+            scope.id(
+                source.chrome.section_id(section),
+                "panel.section",
+                format!("{}.{section:?}", source.key.worktree_id),
+            ),
             // A count matters most while the rows are not drawn: a bare
             // "Unstaged" does not say it is folding forty files away. A
             // folded Untracked group was not walked, so it has no count.
@@ -14335,7 +14580,7 @@ fn changes_section<'a>(
                     };
                     design::caption(format!("No {noun}.")).into()
                 } else {
-                    change_group_view(state, source, group, modal_open)
+                    change_group_view(state, source, group, modal_open, scope)
                 }
             },
         ));
@@ -14505,6 +14750,7 @@ fn change_group_view<'a>(
     source: &'a SourceControlModel,
     group: &'a ChangeGroup,
     modal_open: bool,
+    panel_scope: PanelScope,
 ) -> Element<'a, SidebarAction> {
     let flat = state.change_list_mode() == FileListMode::Flat;
     let scope = ChangeTreeScope::Area(group.area);
@@ -14560,6 +14806,7 @@ fn change_group_view<'a>(
                     modal_open,
                     if flat { 0 } else { file.depth },
                     !flat,
+                    panel_scope,
                 ),
             });
         }
@@ -14578,6 +14825,7 @@ fn change_row_view<'a>(
     modal_open: bool,
     depth: usize,
     tree: bool,
+    scope: PanelScope,
 ) -> Element<'a, SidebarAction> {
     let chrome = &row.chrome;
     let selected = matches!(
@@ -14670,7 +14918,7 @@ fn change_row_view<'a>(
         selected,
         modal_open,
     );
-    let commands = row_commands(source, area, row, modal_open);
+    let commands = row_commands_scoped(source, area, row, modal_open, scope);
     if commands.is_empty() {
         return identity;
     }
@@ -14752,16 +15000,27 @@ impl<'a> IconCommand<'a> {
 /// them resolved, there is no unstage for an unmerged path, and untracked paths
 /// have nothing to unstage from. An in-flight Git command disables the actions
 /// in place, because a second mutation against the same index would race the first.
+#[cfg(test)]
 fn group_commands<'a>(
     source: &'a SourceControlModel,
     group: &'a ChangeGroup,
     modal_open: bool,
+) -> Vec<IconCommand<'a>> {
+    group_commands_scoped(source, group, modal_open, PanelScope::Standalone)
+}
+
+fn group_commands_scoped<'a>(
+    source: &'a SourceControlModel,
+    group: &'a ChangeGroup,
+    modal_open: bool,
+    scope: PanelScope,
 ) -> Vec<IconCommand<'a>> {
     let key = &source.key;
     let chrome = &group.chrome;
     if group.is_empty() {
         return Vec::new();
     }
+    let suffix = format!("{}.{:?}", key.worktree_id, group.area);
     let mut commands = Vec::with_capacity(2);
     if group.area == ChangeArea::Staged {
         commands.push(IconCommand {
@@ -14775,7 +15034,7 @@ fn group_commands<'a>(
                 },
                 modal_open || source.busy(),
             ),
-            id: chrome.unstage_all_id.clone(),
+            id: scope.id(&chrome.unstage_all_id, "panel.group.unstage", &suffix),
         });
     } else {
         commands.push(IconCommand {
@@ -14789,7 +15048,7 @@ fn group_commands<'a>(
                 },
                 modal_open || source.busy(),
             ),
-            id: chrome.stage_all_id.clone(),
+            id: scope.id(&chrome.stage_all_id, "panel.group.stage", &suffix),
         });
     }
     if matches!(group.area, ChangeArea::Unstaged | ChangeArea::Untracked) {
@@ -14804,7 +15063,7 @@ fn group_commands<'a>(
                 },
                 modal_open || source.busy(),
             ),
-            id: chrome.discard_all_id.clone(),
+            id: scope.id(&chrome.discard_all_id, "panel.group.discard", &suffix),
         });
     }
     commands
@@ -14851,14 +15110,31 @@ pub fn resolve_group_command(
 }
 
 /// The same three commands for one row, against that row alone.
+#[cfg(test)]
 fn row_commands<'a>(
     source: &'a SourceControlModel,
     area: ChangeArea,
     row: &'a ChangeRow,
     modal_open: bool,
 ) -> Vec<IconCommand<'a>> {
+    row_commands_scoped(source, area, row, modal_open, PanelScope::Standalone)
+}
+
+fn row_commands_scoped<'a>(
+    source: &'a SourceControlModel,
+    area: ChangeArea,
+    row: &'a ChangeRow,
+    modal_open: bool,
+    scope: PanelScope,
+) -> Vec<IconCommand<'a>> {
     let key = &source.key;
     let chrome = &row.chrome;
+    let suffix = format!(
+        "{}.{:?}.{}",
+        key.worktree_id,
+        area,
+        row.entry.path.as_path().display()
+    );
     let mut commands = Vec::with_capacity(2);
     if area == ChangeArea::Staged {
         commands.push(IconCommand {
@@ -14871,7 +15147,7 @@ fn row_commands<'a>(
                 },
                 modal_open || source.busy(),
             ),
-            id: chrome.unstage_id.clone(),
+            id: scope.id(&chrome.unstage_id, "panel.change.unstage", &suffix),
         });
     } else {
         commands.push(IconCommand {
@@ -14884,7 +15160,7 @@ fn row_commands<'a>(
                 },
                 modal_open || source.busy(),
             ),
-            id: chrome.stage_id.clone(),
+            id: scope.id(&chrome.stage_id, "panel.change.stage", &suffix),
         });
     }
     if matches!(area, ChangeArea::Unstaged | ChangeArea::Untracked) {
@@ -14898,7 +15174,7 @@ fn row_commands<'a>(
                 },
                 modal_open || source.busy(),
             ),
-            id: chrome.discard_id.clone(),
+            id: scope.id(&chrome.discard_id, "panel.change.discard", &suffix),
         });
     }
     commands
@@ -14996,26 +15272,51 @@ fn commit_description_style(
 /// draft is under way, which stays on screen rather than vanishing with the
 /// last change it was written for.
 fn offers_commit(state: &SidebarState, source: &SourceControlModel) -> bool {
+    let draft = state.commit_draft_for(&source.key);
     source.has_uncommitted_changes()
         || source.concludes_operation()
         || source.commits_by_continuing()
-        || (state.commit_draft.amend && source.operation.is_none())
-        || !state.commit_message().trim().is_empty()
+        || (draft.amend && source.operation.is_none())
+        || !draft.message.trim().is_empty()
+}
+
+fn fill_commit_draft_entry(draft: &mut CommitDraft, message: &str) {
+    message.clone_into(&mut draft.message);
+    let (subject, description) = message.split_once('\n').unwrap_or((message, ""));
+    draft.subject = subject.to_owned();
+    draft.subject_composer = CommitComposer(cosmic::iced::widget::text_editor::Content::with_text(
+        subject,
+    ));
+    draft.composer = CommitComposer(cosmic::iced::widget::text_editor::Content::with_text(
+        description.trim_start_matches('\n'),
+    ));
+}
+
+#[cfg(test)]
+fn upload_control<'a>(
+    source: &'a SourceControlModel,
+    modal_open: bool,
+    dense: bool,
+) -> Option<Element<'a, SidebarAction>> {
+    upload_control_scoped(source, modal_open, dense, PanelScope::Standalone)
 }
 
 /// The branch's push or publish control for the panel header, where it is
 /// reachable from every view, or `None` when there is nothing to send: an
-/// up-to-date branch, or no branch Git could be given.
-fn upload_control<'a>(
+/// up-to-date branch, a behind-only branch in the inspector, or no branch Git
+/// could be given.
+fn upload_control_scoped<'a>(
     source: &'a SourceControlModel,
     modal_open: bool,
-    compact: bool,
+    dense: bool,
+    scope: PanelScope,
 ) -> Option<Element<'a, SidebarAction>> {
     let scale = |button: crate::ui_controls::IconButton<'a, SidebarAction>| {
-        if compact { button.compact() } else { button }
+        if dense { button.dense() } else { button }
     };
     let key = &source.key;
     let chrome = &source.chrome;
+    let push_id = scope.id(&chrome.push_id, "panel.push", key.worktree_id);
     if let Some(reason) = source.unpushable_reason() {
         // Disabled, but still a Tab stop, so the keyboard can reach it and
         // read why from its tooltip.
@@ -15025,21 +15326,30 @@ fn upload_control<'a>(
                 crate::interaction::RichTip::new("Can’t push").note(reason),
             ))
             .focus_stop()
-            .id(chrome.push_id.clone())
+            .id(push_id)
             .into(),
         );
     }
     let branch = source.branch.as_ref()?;
     match &source.upstream {
         Some(_) if source.up_to_date => None,
+        // In the inspector header, a branch that is only behind its upstream
+        // has nothing to push and shouldn't add divergence noise.
+        Some(_) if dense && matches!(source.tracking, TrackingState::Compared { ahead: 0, .. }) => {
+            None
+        }
         Some(target) => {
-            let counts = match &source.tracking {
-                TrackingState::Compared { ahead, behind, .. } if *behind > 0 => {
-                    Some(format!("↑{ahead} ↓{behind}"))
-                }
-                TrackingState::Compared { ahead, .. } if *ahead > 0 => Some(format!("↑{ahead}")),
-                _ => None,
-            };
+            let counts = (!dense)
+                .then_some(match &source.tracking {
+                    TrackingState::Compared { ahead, behind, .. } if *behind > 0 => {
+                        Some(format!("↑{ahead} ↓{behind}"))
+                    }
+                    TrackingState::Compared { ahead, .. } if *ahead > 0 => {
+                        Some(format!("↑{ahead}"))
+                    }
+                    _ => None,
+                })
+                .flatten();
             let push = scale(crate::ui_controls::icon_button(
                 Icon::Push,
                 push_label(branch.as_str(), target, &source.tracking),
@@ -15051,14 +15361,17 @@ fn upload_control<'a>(
                     target: target.clone(),
                 }),
             )
-            .id(chrome.push_id.clone());
-            let mut upload = widget::row::with_children(vec![push.into()])
-                .spacing(space::XXS)
-                .align_y(cosmic::iced::Alignment::Center);
+            .id(push_id);
             if let Some(counts) = counts {
-                upload = upload.push(design::caption(counts));
+                Some(
+                    widget::row::with_children(vec![push.into(), design::caption(counts).into()])
+                        .spacing(space::XXS)
+                        .align_y(cosmic::iced::Alignment::Center)
+                        .into(),
+                )
+            } else {
+                Some(push.into())
             }
-            Some(upload.into())
         }
         // A repository with no remote has nowhere to publish to.
         None if source.remotes.is_empty() => None,
@@ -15074,7 +15387,7 @@ fn upload_control<'a>(
                     remotes: source.remotes.clone(),
                 }
             }))
-            .id(chrome.push_id.clone())
+            .id(push_id)
             .into(),
         ),
         // `git status` reported an upstream this panel could not name, so
@@ -15132,21 +15445,23 @@ fn changes_footer<'a>(
     state: &'a SidebarState,
     source: &'a SourceControlModel,
     modal_open: bool,
+    scope: PanelScope,
 ) -> Element<'a, SidebarAction> {
     let key = &source.key;
     let chrome = &source.chrome;
-    let message = state.commit_message();
+    let draft = state.commit_draft_for(key);
+    let message = draft.message.as_str();
     let input_key = key.clone();
     // Git refuses to amend in the middle of a merge, cherry-pick or rebase,
     // so a ticked Amend waits until the operation is over.
-    let amending = state.commit_draft.amend && source.operation.is_none();
+    let amending = draft.amend && source.operation.is_none();
     let continuing = source.commits_by_continuing();
     // With nothing staged, Continue commits nothing for the step and the
     // message is not used, so it needs none.
     let continues_without_commit = continuing && source.staged_count == 0;
     let can_commit = !modal_open
         && !source.busy()
-        && (continues_without_commit || !state.commit_draft.subject.trim().is_empty())
+        && (continues_without_commit || !draft.subject.trim().is_empty())
         && (if continuing {
             source.conflict_count() == 0 && !source.has_unstaged_changes()
         } else if amending {
@@ -15169,9 +15484,13 @@ fn changes_footer<'a>(
     let submit = commit_action.clone();
     let subject_submit = commit_action.clone();
     let mut subject_input =
-        crate::ui_controls::field::editor("Commit subject", &state.commit_draft.subject_composer.0)
+        crate::ui_controls::field::editor("Commit subject", &draft.subject_composer.0)
             .placeholder("Commit subject")
-            .id(chrome.commit_input_id.clone())
+            .id(scope.id(
+                &chrome.commit_input_id,
+                "panel.commit.message",
+                key.worktree_id,
+            ))
             .font(cosmic::iced::Font::DEFAULT)
             .wrapping(cosmic::iced::widget::text::Wrapping::None)
             .height(Length::Fixed(design::TEXT_BODY * 1.3 + 16.0))
@@ -15216,17 +15535,18 @@ fn changes_footer<'a>(
     let mut column = widget::column::with_capacity(5)
         .spacing(space::S)
         .push(subject_input);
-    let has_subject = !state.commit_draft.subject.trim().is_empty();
+    let has_subject = !draft.subject.trim().is_empty();
 
     let mut commit_input =
-        crate::ui_controls::field::editor("Commit description", &state.commit_draft.composer.0)
+        crate::ui_controls::field::editor("Commit description", &draft.composer.0)
             .placeholder("Description (optional)")
-            .id(chrome.commit_description_id.clone())
+            .id(scope.id(
+                &chrome.commit_description_id,
+                "panel.commit.description",
+                key.worktree_id,
+            ))
             .height(Length::Fixed(
-                (state.commit_draft.composer.0.line_count().clamp(2, 4) as f32)
-                    * design::TEXT_BODY
-                    * 1.3
-                    + 16.0,
+                (draft.composer.0.line_count().clamp(2, 4) as f32) * design::TEXT_BODY * 1.3 + 16.0,
             ))
             .font(cosmic::iced::Font::DEFAULT)
             .style(commit_description_style)
@@ -15328,7 +15648,7 @@ fn changes_footer<'a>(
         .icon(Icon::Commit)
         .name(commit_label)
         .description(format!("Shortcut: {commit_chord}"))
-        .id(chrome.commit_id.clone())
+        .id(scope.id(&chrome.commit_id, "panel.commit", key.worktree_id))
         .on_press_maybe(can_commit.then_some(commit_action)),
         crate::interaction::RichTip::new(commit_hint).shortcut(commit_chord),
     );
@@ -15339,7 +15659,7 @@ fn changes_footer<'a>(
     // Amending needs a commit; an unborn branch has none to offer, and Git
     // will not amend while an operation is stopped.
     let amend = (source.head_oid.is_some() && source.operation.is_none()).then(|| {
-        crate::ui_controls::field::checkbox(state.commit_draft.amend)
+        crate::ui_controls::field::checkbox(draft.amend)
             .label("Amend")
             .size(14)
             .text_size(design::TEXT_CAPTION)
@@ -15375,16 +15695,22 @@ fn publish_picker<'a>(
     source: &'a SourceControlModel,
     publish: &'a PublishDraft,
     modal_open: bool,
+    scope: PanelScope,
 ) -> Element<'a, SidebarAction> {
     let chrome = &source.chrome;
     let key = &publish.key;
     let mut remotes = widget::row::with_capacity(source.remotes.len()).spacing(space::XS);
     for (index, remote) in source.remotes.iter().enumerate() {
-        let id = chrome
+        let canonical = chrome
             .publish_remote_ids
             .get(index)
             .cloned()
             .unwrap_or_else(|| entity_id("panel.publish.remote", index));
+        let id = scope.id(
+            &canonical,
+            "panel.publish.remote",
+            format!("{}.{remote}", key.worktree_id),
+        );
         let name: &str = chrome
             .publish_remote_names
             .get(index)
@@ -15406,7 +15732,7 @@ fn publish_picker<'a>(
     }
     let branch_key = key.clone();
     let mut branch_input = crate::ui_controls::field::text("Remote branch", &publish.remote_branch)
-        .id(chrome.publish_branch_id.clone())
+        .id(publish_branch_focus_id_for(scope, key))
         .width(Length::Fill);
     if !modal_open {
         branch_input =
@@ -15416,8 +15742,11 @@ fn publish_picker<'a>(
             });
     }
     let blocked = publish.blocked_reason(source.busy());
-    let mut confirm =
-        crate::ui_controls::button::secondary("Publish").id(chrome.publish_id.clone());
+    let mut confirm = crate::ui_controls::button::secondary("Publish").id(scope.id(
+        &chrome.publish_id,
+        "panel.publish",
+        key.worktree_id,
+    ));
     if let Some(push) = publish
         .push_action()
         .filter(|_| blocked.is_none() && !modal_open)
@@ -15437,7 +15766,11 @@ fn publish_picker<'a>(
         })),
         widget::row::with_children(vec![
             crate::ui_controls::button::secondary("Cancel")
-                .id(chrome.publish_cancel_id.clone())
+                .id(scope.id(
+                    &chrome.publish_cancel_id,
+                    "panel.publish.cancel",
+                    key.worktree_id,
+                ))
                 .on_press_maybe(gated(SidebarAction::CancelPublish, modal_open))
                 .into(),
             confirm.into(),
@@ -15553,10 +15886,20 @@ fn commit_changes_section<'a>(
     column.into()
 }
 
+#[cfg(test)]
 fn history_section<'a>(
     state: &'a SidebarState,
     source: &'a SourceControlModel,
     modal_open: bool,
+) -> Element<'a, SidebarAction> {
+    history_section_scoped(state, source, modal_open, PanelScope::Standalone)
+}
+
+fn history_section_scoped<'a>(
+    state: &'a SidebarState,
+    source: &'a SourceControlModel,
+    modal_open: bool,
+    scope: PanelScope,
 ) -> Element<'a, SidebarAction> {
     let key = &source.key;
     if let Some(changes) = &source.commit_changes {
@@ -15624,7 +15967,11 @@ fn history_section<'a>(
             .class(sidebar_button_style(false))
             .padding([0.0, space::XS])
             .height(PANEL_ROW_HEIGHT)
-            .id(source.chrome.more_history_id.clone())
+            .id(scope.id(
+                &source.chrome.more_history_id,
+                "panel.history.more",
+                key.worktree_id,
+            ))
             .on_press_maybe(gated(
                 SidebarAction::LoadMoreHistory {
                     key: key.clone(),
