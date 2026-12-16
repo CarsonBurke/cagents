@@ -217,16 +217,16 @@ fn a_chart_recomputed_within_a_step_is_the_same_chart() {
     );
 }
 
-/// A gap runs from the last observed moment before it to the first after;
-/// a stretch split only because the accounts counted changed is no gap,
-/// and nor is the time before anything was observed.
+/// Stretches part at a time nothing observed and where the accounts counted
+/// change, and the time before anything was observed begins none.
 #[test]
-fn gaps_are_only_times_nothing_observed() {
+fn stretches_part_at_gaps_and_where_the_accounts_counted_change() {
     let observed = |members: Vec<Option<f32>>| Sample::Observed { left: 0.5, members };
     let plot = Plot {
         start: 0,
         now: 70,
         end: 100,
+        resets: Vec::new(),
         samples: vec![
             (0, Sample::Unobserved),
             (10, observed(vec![Some(0.5), None])),
@@ -245,6 +245,46 @@ fn gaps_are_only_times_nothing_observed() {
             ),
         ],
     };
-    assert_eq!(plot.observed().len(), 3);
-    assert_eq!(plot.gaps(), vec![(30, 60)]);
+    assert_eq!(
+        plot.observed(),
+        vec![vec![(10, 0.5), (20, 0.5)], vec![(30, 0.5)], vec![(60, 0.5)],]
+    );
+}
+
+/// The span runs past the latest of the members' next resets, so the refill
+/// and the start of the next period show, however short the asked span; a
+/// reset already passed counts from the next one.
+#[test]
+fn the_span_runs_through_the_latest_reset() {
+    let pace = Pace::Rough(0.1 / DAY as f64);
+    let soon = forecast(0.6, T + DAY, pace);
+    let late = forecast(0.4, T + 5 * DAY, pace);
+    // Reported a period ago: its next reset is a week on.
+    let mut stale = forecast(0.4, T - 2 * DAY, pace);
+    stale.observed_at = T - 3 * DAY;
+    let member = |forecast| Member {
+        history: None,
+        forecast,
+    };
+    let plot = super::plot(&[member(&soon), member(&late)], T, 3 * DAY, 3 * DAY);
+    assert_eq!(plot.resets, vec![T + DAY, T + 5 * DAY]);
+    assert!(plot.end > T + 5 * DAY);
+    assert_eq!(plot.end - (T + 5 * DAY), (T + 5 * DAY - plot.start) / 10);
+    let projected = plot.projected();
+    let at = |moment| projected.iter().find(|(at, _)| *at == moment).unwrap().1;
+    // Both refill, and the projection runs on after the last.
+    assert!(at(T + 5 * DAY) > at(T + 5 * DAY - 1));
+    let last = projected.last().unwrap().0;
+    assert!(last > T + 5 * DAY && plot.end - last < 6 * DAY / SAMPLES);
+
+    let plot = super::plot(&[member(&stale)], T, 3 * DAY, 3 * DAY);
+    assert_eq!(plot.resets, vec![T + 5 * DAY]);
+    // With no reset known, the span reaches as far ahead as asked.
+    let unknown = WindowForecast {
+        resets_at: None,
+        ..late
+    };
+    let open = super::plot(&[member(&unknown)], T, 3 * DAY, 3 * DAY);
+    assert!(open.resets.is_empty());
+    assert_eq!(open.end, open.now + 3 * DAY);
 }

@@ -584,8 +584,8 @@ fn chart_data(
         start: plot.start,
         end: plot.end,
         now: plot.now,
+        resets: plot.resets.clone(),
         observed: plot.observed(),
-        gaps: plot.gaps(),
         projected: plot.projected(),
         band: plot.band(),
         run_out,
@@ -1244,25 +1244,28 @@ mod tests {
                 range,
             )
         };
-        // Now is taken at the last whole step of the chart's grid.
-        let spans = |chart: &UsageChartData, days: u64| {
-            chart.end - chart.start == 2 * days * DAY
+        // Now is taken at the last whole step of the chart's grid, and the
+        // chart reaches back the range and ahead past the last reset.
+        let spans = |chart: &UsageChartData, days: u64, last_reset: u64| {
+            chart.now - chart.start == days * DAY
+                && chart.resets.last() == Some(&(NOW + last_reset))
+                && chart.end > NOW + last_reset
                 && chart.now <= NOW
                 && NOW - chart.now < 2 * days * DAY / chart::SAMPLES
         };
         let three = run(&Forecasts::default(), ChartRange::ThreeDays);
-        assert!(spans(&chart(&three), 3));
+        assert!(spans(&chart(&three), 3, 5 * DAY));
         let again = run(&three, ChartRange::ThreeDays);
         assert!(
             Arc::ptr_eq(&chart(&three), &chart(&again)),
             "an unchanged chart keeps its geometry"
         );
         let seven = run(&again, ChartRange::SevenDays);
-        assert!(spans(&chart(&seven), 7));
+        assert!(spans(&chart(&seven), 7, 5 * DAY));
         assert!(!Arc::ptr_eq(&chart(&again), &chart(&seven)));
         // An account's own chart, in the popover, keeps its three days.
         let own = seven.accounts[&inputs()[0].id].chart.clone().unwrap();
-        assert!(spans(&own, 3));
+        assert!(spans(&own, 3, 3 * DAY));
     }
 
     #[test]

@@ -11,9 +11,14 @@
 //! since its figure is then the mean of different accounts. The projection
 //! averages the accounts the line ends with, so the two meet at now.
 //!
-//! The grid is anchored to whole steps of the span, and now is taken at the
-//! last whole step, so a chart recomputed a minute later is the same chart
-//! and keeps its drawing.
+//! The span reaches back as far as asked, and ahead through the latest of
+//! the members' next resets and a little beyond, so the chart shows where
+//! the window runs to, the refill at its reset and the start of the next;
+//! with no reset known it reaches as far ahead as asked.
+//!
+//! The grid is anchored to whole steps of the asked span, and now is taken
+//! at the last whole step, so a chart recomputed a minute later is the same
+//! chart and keeps its drawing.
 
 use cagents::account::history::{GAP, WindowHistory};
 
@@ -56,6 +61,8 @@ pub struct Plot {
     pub start: u64,
     pub now: u64,
     pub end: u64,
+    /// Each member's next reset after now, in time order, without repeats.
+    pub resets: Vec<u64>,
     pub samples: Vec<(u64, Sample)>,
 }
 
@@ -86,29 +93,6 @@ impl Plot {
             stretches.push(current);
         }
         stretches
-    }
-
-    /// Each time nothing observed, between two observed moments: from the
-    /// last before it to the first after. A stretch that ends only because
-    /// the accounts counted change is no gap.
-    pub fn gaps(&self) -> Vec<(u64, u64)> {
-        let mut gaps = Vec::new();
-        let mut last: Option<u64> = None;
-        let mut unobserved = false;
-        for (at, sample) in &self.samples {
-            match sample {
-                Sample::Observed { .. } => {
-                    if let Some(from) = last.filter(|_| unobserved) {
-                        gaps.push((from, *at));
-                    }
-                    last = Some(*at);
-                    unobserved = false;
-                }
-                Sample::Unobserved => unobserved = true,
-                Sample::Projected { .. } => {}
-            }
-        }
-        gaps
     }
 
     /// The central projection.
@@ -164,13 +148,38 @@ fn began(history: Option<&WindowHistory>) -> Option<u64> {
     history?.points.first().map(|point| point.from)
 }
 
-/// Samples `members` from `now - past` to `now + ahead`, Unix seconds,
-/// with now taken at its last whole step.
+/// How much of a chart's span, up to its last reset, runs on after it: enough
+/// to show the refill and the next period starting, little enough that the
+/// time before it keeps the width.
+const AFTER_RESET: u64 = 10;
+
+/// `forecast`'s first reset after `now`, if it has one.
+fn next_reset(forecast: &WindowForecast, now: u64) -> Option<u64> {
+    let reset = forecast.resets_at?;
+    if reset > now {
+        return Some(reset);
+    }
+    let period = forecast.period.max(1);
+    Some(reset + ((now - reset) / period + 1) * period)
+}
+
+/// Samples `members` from `now - past`, Unix seconds, with now taken at its
+/// last whole step, through the latest of their next resets and a tenth of
+/// the span beyond, or to `now + ahead` where none has a reset.
 pub fn plot(members: &[Member<'_>], now: u64, past: u64, ahead: u64) -> Plot {
     let step = (past.saturating_add(ahead) / SAMPLES).max(1);
     let now = now / step * step;
     let start = now.saturating_sub(past);
-    let end = now.saturating_add(ahead);
+    let mut resets: Vec<u64> = members
+        .iter()
+        .filter_map(|member| next_reset(member.forecast, now))
+        .collect();
+    resets.sort_unstable();
+    resets.dedup();
+    let end = match resets.last() {
+        Some(&last) => last.saturating_add((last - start) / AFTER_RESET),
+        None => now.saturating_add(ahead),
+    };
     let mut samples = Vec::new();
 
     // The past, on the grid, then exactly now.
@@ -290,6 +299,7 @@ pub fn plot(members: &[Member<'_>], now: u64, past: u64, ahead: u64) -> Plot {
         start,
         now,
         end,
+        resets,
         samples,
     }
 }

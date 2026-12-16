@@ -1,13 +1,20 @@
 //! A chart of how much of an allowance was left over time, and how much is
 //! projected to be left: the observed part as a line over a wash that fades
 //! toward the baseline, the projection as a dashed line inside a lighter
-//! band of its plausible range, a hairline at now, and a marker where the
-//! projection runs out.
+//! band of its plausible range, a hairline at now, a dashed upright at each
+//! reset, each named above the plot, and a marker where the projection runs
+//! out.
 //!
-//! A time nothing observed is a faint tint with a dotted bridge across it,
-//! from the last figure before it to the first after, so an overnight gap
-//! reads as unobserved rather than as a fall to nothing, and a reset inside
-//! it as a rise rather than a jump out of nowhere.
+//! A time nothing observed is only a fine dotted bridge, from the last
+//! figure before it to the first after, with the wash carried on beneath it,
+//! so an overnight gap reads as unobserved rather than as a fall to nothing
+//! or a hole in the chart, and a reset inside it as a rise rather than a
+//! jump out of nowhere.
+//!
+//! Every label stays inside the chart's bounds: the plot is inset from them
+//! by room for its percentages, its day names, and the names of now and the
+//! reset above it, and a day or marker name near an edge is moved in to fit
+//! rather than cut off.
 //!
 //! One series, one hue: everything is drawn in the theme's accent, with the
 //! projection told apart by its dashes alone, and only the run-out marker in
@@ -41,13 +48,12 @@ pub struct UsageChartData {
     pub end: u64,
     /// Where the now hairline stands.
     pub now: u64,
-    /// Observed stretches, each a run of readings with no gap inside; a gap
-    /// between two is a time nothing observed.
+    /// Where the window resets, each marked with a dashed upright.
+    pub resets: Vec<u64>,
+    /// Observed stretches, each a run of readings with no gap inside; a time
+    /// nothing observed parts two, as does a change in what they measure,
+    /// such as where an account joins a pool.
     pub observed: Vec<Vec<(u64, f32)>>,
-    /// Each time nothing observed, from the last observed moment before it
-    /// to the first after. Stretches also part where what they measure
-    /// changes, such as where an account joins a pool, with no gap between.
-    pub gaps: Vec<(u64, u64)>,
     /// The central projection, from the latest reading on.
     pub projected: Vec<(u64, f32)>,
     /// The projection's plausible range: at each time, the least and most
@@ -76,16 +82,24 @@ struct UsageChart {
     height: f32,
 }
 
-/// Room for the percentage labels to the left and the tick labels below.
-const AXIS_LEFT: f32 = 36.0;
-const AXIS_BOTTOM: f32 = 18.0;
-const TOP: f32 = 16.0;
 const LABEL_SIZE: f32 = crate::design::TEXT_CAPTION;
+/// The height of a label's line box.
+const LABEL_LINE: f32 = LABEL_SIZE * 1.3;
+/// Between a label and the line it names.
+const LABEL_GAP: f32 = 4.0;
+/// Room for the percentage labels to the left, the day names below, the
+/// names of now and the reset above, and the end of the lines to the right.
+const AXIS_LEFT: f32 = 36.0;
+const AXIS_BOTTOM: f32 = LABEL_GAP + LABEL_LINE + 2.0;
+const TOP: f32 = LABEL_GAP + LABEL_LINE + 2.0;
+const RIGHT: f32 = 12.0;
 const LINE_WIDTH: f32 = 2.0;
 const DASH: [f32; 2] = [5.0, 4.0];
 /// The bridge across a time nothing observed: finer than the projection's
 /// dashes, so the two are not read as one.
 const BRIDGE_DASH: [f32; 2] = [1.5, 3.0];
+/// A reset's upright: finer than the projection's dashes.
+const RESET_DASH: [f32; 2] = [3.0, 3.0];
 
 #[derive(Default)]
 struct State {
@@ -152,10 +166,12 @@ struct Palette {
     /// at the baseline.
     area: Color,
     band: Color,
-    /// A time nothing observed, across the plot's height.
-    gap: Color,
+    /// The bridge across a time nothing observed.
+    bridge: Color,
     grid: Color,
     label: Color,
+    /// The names of now and the reset, and the reset's upright.
+    faint: Color,
     warning: Color,
     surface: Color,
     text: Color,
@@ -171,12 +187,10 @@ impl Palette {
             accent,
             area: alpha(accent, if dark { 0.24 } else { 0.18 }),
             band: alpha(accent, if dark { 0.07 } else { 0.05 }),
-            gap: alpha(
-                crate::design::muted_color(theme),
-                if dark { 0.04 } else { 0.03 },
-            ),
+            bridge: alpha(accent, 0.6),
             grid: crate::design::track(theme),
             label: crate::design::muted_color(theme),
+            faint: crate::design::faint_color(theme),
             warning: crate::design::warning_color(theme),
             surface: theme.current_container().base.into(),
             text: theme.current_container().on.into(),
@@ -200,7 +214,7 @@ impl Plot {
             area: Rectangle {
                 x: AXIS_LEFT,
                 y: TOP,
-                width: (size.width - AXIS_LEFT - 4.0).max(1.0),
+                width: (size.width - AXIS_LEFT - RIGHT).max(1.0),
                 height: (size.height - TOP - AXIS_BOTTOM).max(1.0),
             },
             start: data.start,
@@ -237,23 +251,90 @@ fn label(content: impl Into<String>, position: Point, color: Color) -> canvas::T
     }
 }
 
-/// The horizontal span `(left, width)` a gap covers inside `plot`, clamped
-/// to the plot area so an interval reaching past `start..end` cannot bleed
-/// over the axis labels; `None` when narrower than one logical pixel.
-fn gap_band(plot: Plot, from: u64, to: u64) -> Option<(f32, f32)> {
-    let min_x = plot.area.x;
-    let max_x = plot.area.x + plot.area.width;
-    let left = plot.x(from).clamp(min_x, max_x);
-    let right = plot.x(to).clamp(min_x, max_x);
-    let width = right - left;
-    (width >= 1.0).then_some((left, width))
+/// A label's width, estimated from its length: the labels are short, and
+/// an average advance of a caption's glyphs is close enough for the room
+/// around them to absorb.
+fn label_width(text: &str) -> f32 {
+    text.chars().count() as f32 * LABEL_SIZE * 0.56
+}
+
+/// Where each of `labels`, each at a time, is centred along a row as wide
+/// as the chart: under or over its time, moved in where it would cross the
+/// chart's edge, and left out where it would touch one already placed, as
+/// on a narrow card, so the rest stay whole and legible. Times outside the
+/// plot are left out.
+fn place_labels<'a>(
+    plot: Plot,
+    size: Size,
+    labels: impl IntoIterator<Item = (u64, &'a str)>,
+) -> Vec<(f32, &'a str)> {
+    let mut placed: Vec<(f32, f32, &str)> = Vec::new();
+    for (at, text) in labels {
+        let x = plot.x(at);
+        if x < plot.area.x - 0.5 || x > plot.area.x + plot.area.width + 0.5 {
+            continue;
+        }
+        let half = label_width(text) / 2.0;
+        let centre = x.clamp(half, (size.width - half).max(half));
+        let clear = placed.iter().all(|&(other, other_half, _)| {
+            (centre - other).abs() >= half + other_half + LABEL_SIZE * 0.5
+        });
+        if clear {
+            placed.push((centre, half, text));
+        }
+    }
+    placed.sort_by(|one, other| one.0.total_cmp(&other.0));
+    placed
+        .into_iter()
+        .map(|(centre, _, text)| (centre, text))
+        .collect()
+}
+
+/// The names above the plot: now's, then each reset's where they fit.
+fn marker_labels(plot: Plot, size: Size, data: &UsageChartData) -> Vec<(f32, &'static str)> {
+    place_labels(
+        plot,
+        size,
+        std::iter::once((data.now, "now")).chain(data.resets.iter().map(|&at| (at, "resets"))),
+    )
+}
+
+/// The outline of the wash beneath the observed line: from the baseline
+/// under the first reading, along every reading and across each time
+/// nothing observed, to the baseline under the last, so a gap leaves no
+/// hole in it.
+fn wash_outline(plot: Plot, data: &UsageChartData) -> Vec<Point> {
+    let mut points = data
+        .observed
+        .iter()
+        .flatten()
+        .map(|&point| plot.point(point));
+    let Some(first) = points.next() else {
+        return Vec::new();
+    };
+    let baseline = plot.y(0.0);
+    let mut outline = vec![Point::new(first.x, baseline), first];
+    outline.extend(points);
+    let last = outline[outline.len() - 1];
+    outline.push(Point::new(last.x, baseline));
+    outline
 }
 
 fn draw_chart(frame: &mut canvas::Frame, data: &UsageChartData, palette: Palette) {
     use cosmic::iced::advanced::text::Alignment;
     use cosmic::iced::alignment::Vertical;
-    let plot = Plot::new(frame.size(), data);
+    let size = frame.size();
+    let plot = Plot::new(size, data);
     let hairline = canvas::Stroke::default().with_width(1.0);
+    let dashed = |segments: &'static [f32], width: f32, color: Color| canvas::Stroke {
+        line_dash: canvas::LineDash {
+            segments,
+            offset: 0,
+        },
+        ..canvas::Stroke::default()
+            .with_width(width)
+            .with_color(color)
+    };
 
     for (fraction, text) in [(0.0, "0%"), (0.5, "50%"), (1.0, "100%")] {
         let y = plot.y(fraction).round() + 0.5;
@@ -271,25 +352,12 @@ fn draw_chart(frame: &mut canvas::Frame, data: &UsageChartData, palette: Palette
         });
     }
     let baseline = plot.y(0.0);
-    // A day's name is left out where it would be cut off at the chart's
-    // edge or touch the name before it, as on a narrow card, so the rest
-    // stay whole and legible. Names are short, so their width is estimated
-    // from their length rather than measured.
-    let mut drawn_to = f32::NEG_INFINITY;
-    for (at, text) in &data.ticks {
-        let x = plot.x(*at);
-        if x < plot.area.x || x > plot.area.x + plot.area.width {
-            continue;
-        }
-        let half = text.chars().count() as f32 * LABEL_SIZE * 0.3;
-        if x + half > frame.size().width || x - half < drawn_to + LABEL_SIZE * 0.5 {
-            continue;
-        }
-        drawn_to = x + half;
+    let ticks = data.ticks.iter().map(|(at, text)| (*at, text.as_str()));
+    for (x, text) in place_labels(plot, size, ticks) {
         frame.fill_text(canvas::Text {
             align_x: Alignment::Center,
             align_y: Vertical::Top,
-            ..label(text.clone(), Point::new(x, baseline + 4.0), palette.label)
+            ..label(text, Point::new(x, baseline + LABEL_GAP), palette.label)
         });
     }
 
@@ -311,51 +379,58 @@ fn draw_chart(frame: &mut canvas::Frame, data: &UsageChartData, palette: Palette
         });
         frame.fill(&band, palette.band);
     }
-    // Each time nothing observed: a tint across the plot's height.
-    for &(from, to) in &data.gaps {
-        if let Some((left, width)) = gap_band(plot, from, to) {
-            frame.fill_rectangle(
-                Point::new(left, plot.area.y),
-                Size::new(width, plot.area.height),
-                palette.gap,
-            );
+    // Each reset: a dashed upright from its name to the baseline.
+    for &at in &data.resets {
+        let x = plot.x(at).round() + 0.5;
+        if x < plot.area.x || x > plot.area.x + plot.area.width {
+            continue;
         }
+        frame.stroke(
+            &canvas::Path::line(Point::new(x, plot.area.y - 2.0), Point::new(x, baseline)),
+            dashed(&RESET_DASH, 1.0, palette.faint),
+        );
     }
-    // And between one stretch and the next, a dotted bridge between their
+    // One wash for the whole observed span, from full at the top to nothing
+    // at the baseline, so a stretch with little left is as faint as its
+    // height.
+    let outline = wash_outline(plot, data);
+    if outline.len() >= 4 {
+        let fade = canvas::Fill::from(
+            canvas::gradient::Linear::new(Point::new(0.0, plot.area.y), Point::new(0.0, baseline))
+                .add_stop(0.0, palette.area)
+                .add_stop(
+                    1.0,
+                    Color {
+                        a: 0.0,
+                        ..palette.area
+                    },
+                ),
+        );
+        let area = canvas::Path::new(|path| {
+            path.move_to(outline[0]);
+            for &point in &outline[1..] {
+                path.line_to(point);
+            }
+            path.close();
+        });
+        frame.fill(&area, fade);
+    }
+    // Between one stretch and the next, a dotted bridge between their
     // figures, whether a gap or a change in what is measured parts them.
     for pair in data.observed.windows(2) {
         let (Some(&before), Some(&after)) = (pair[0].last(), pair[1].first()) else {
             continue;
         };
-        let (from, to) = (plot.point(before), plot.point(after));
         frame.stroke(
-            &canvas::Path::line(from, to),
+            &canvas::Path::line(plot.point(before), plot.point(after)),
             canvas::Stroke {
-                line_dash: canvas::LineDash {
-                    segments: &BRIDGE_DASH,
-                    offset: 0,
-                },
-                ..canvas::Stroke::default()
-                    .with_width(1.0)
-                    .with_color(palette.label)
+                line_cap: canvas::LineCap::Round,
+                ..dashed(&BRIDGE_DASH, 1.2, palette.bridge)
             },
         );
     }
-    // One wash for the whole plot, from full at the top to nothing at the
-    // baseline, so a stretch with little left is as faint as its height.
-    let fade = canvas::Fill::from(
-        canvas::gradient::Linear::new(Point::new(0.0, plot.area.y), Point::new(0.0, baseline))
-            .add_stop(0.0, palette.area)
-            .add_stop(
-                1.0,
-                Color {
-                    a: 0.0,
-                    ..palette.area
-                },
-            ),
-    );
     for stretch in &data.observed {
-        let (Some(&first), Some(&last)) = (stretch.first(), stretch.last()) else {
+        let Some(&first) = stretch.first() else {
             continue;
         };
         if stretch.len() == 1 {
@@ -366,15 +441,6 @@ fn draw_chart(frame: &mut canvas::Frame, data: &UsageChartData, palette: Palette
             );
             continue;
         }
-        let area = canvas::Path::new(|path| {
-            path.move_to(Point::new(plot.x(first.0), baseline));
-            for &point in stretch {
-                path.line_to(plot.point(point));
-            }
-            path.line_to(Point::new(plot.x(last.0), baseline));
-            path.close();
-        });
-        frame.fill(&area, fade);
         let line = canvas::Path::new(|path| {
             path.move_to(plot.point(first));
             for &point in &stretch[1..] {
@@ -398,18 +464,7 @@ fn draw_chart(frame: &mut canvas::Frame, data: &UsageChartData, palette: Palette
                 path.line_to(plot.point(point));
             }
         });
-        frame.stroke(
-            &projection,
-            canvas::Stroke {
-                line_dash: canvas::LineDash {
-                    segments: &DASH,
-                    offset: 0,
-                },
-                ..canvas::Stroke::default()
-                    .with_width(LINE_WIDTH - 0.5)
-                    .with_color(palette.accent)
-            },
-        );
+        frame.stroke(&projection, dashed(&DASH, LINE_WIDTH - 0.5, palette.accent));
     }
 
     let now = plot.x(data.now).round() + 0.5;
@@ -421,22 +476,31 @@ fn draw_chart(frame: &mut canvas::Frame, data: &UsageChartData, palette: Palette
             ),
             hairline.with_color(palette.label),
         );
+    }
+    for (x, text) in marker_labels(plot, size, data) {
         frame.fill_text(canvas::Text {
             align_x: Alignment::Center,
             align_y: Vertical::Bottom,
-            ..label("Now", Point::new(now, plot.area.y - 3.0), palette.label)
+            ..label(text, Point::new(x, plot.area.y - LABEL_GAP), palette.faint)
         });
+    }
+    // Where the observed line hands over to the projection: the latest
+    // reading.
+    if let (Some(&latest), false) = (data.projected.first(), data.observed.is_empty()) {
+        frame.fill(
+            &canvas::Path::circle(plot.point(latest), 3.0),
+            palette.accent,
+        );
     }
     if let Some((at, text)) = &data.run_out {
         // A solid dot needs no surface behind it, whatever the chart sits
         // on.
         let point = Point::new(plot.x(*at), baseline);
         frame.fill(&canvas::Path::circle(point, 3.5), palette.warning);
-        let width = text.chars().count() as f32 * LABEL_SIZE * 0.56;
         // Words that cannot sit clear of the lines are left out: the
         // marker stands alone, and the forecast beside the chart, or its
         // readout under the pointer, says when.
-        if let Some(position) = run_out_label(plot, frame.size(), data, point.x, width) {
+        if let Some(position) = run_out_label(plot, size, data, point.x, label_width(text)) {
             frame.fill_text(canvas::Text {
                 align_x: Alignment::Left,
                 align_y: Vertical::Bottom,
@@ -831,9 +895,10 @@ mod tests {
             accent,
             area: Color { a: 0.2, ..accent },
             band: Color { a: 0.06, ..accent },
-            gap: Color::from_rgba(0.5, 0.5, 0.5, 0.04),
+            bridge: Color { a: 0.6, ..accent },
             grid: Color::from_rgb(0.3, 0.3, 0.3),
             label: Color::from_rgb(0.6, 0.6, 0.6),
+            faint: Color::from_rgb(0.45, 0.45, 0.45),
             warning: Color::from_rgb(0.9, 0.6, 0.1),
             surface: Color::from_rgb(0.1, 0.1, 0.1),
             text: Color::WHITE,
@@ -923,25 +988,105 @@ mod tests {
         assert_ne!(line_a, line_b);
     }
 
+    /// Every label keeps inside the chart: the percentages left of the plot
+    /// and the names above and below it have room inside its bounds, and a
+    /// day or marker name at either end is moved in rather than cut off.
     #[test]
-    fn gap_bands_clamp_to_plot_and_skip_subpixel_intervals() {
-        let chart_data = data();
-        let plot = Plot::new(Size::new(400.0, 160.0), &chart_data);
+    fn labels_stay_inside_the_chart() {
+        let size = Size::new(600.0, 168.0);
+        let data = UsageChartData {
+            start: 0,
+            end: 10_000,
+            now: 9_990,
+            resets: vec![10_000],
+            ticks: vec![
+                (0, "Mon".into()),
+                (5_000, "Tue".into()),
+                (10_000, "Wed".into()),
+            ],
+            ..UsageChartData::default()
+        };
+        let plot = Plot::new(size, &data);
+        // The top percentage and the names over the plot, each a line box
+        // high, fit above it; the day names fit below.
+        assert!(plot.area.y - LABEL_LINE / 2.0 >= 0.0);
+        assert!(plot.area.y - LABEL_GAP - LABEL_LINE >= 0.0);
+        assert!(plot.y(0.0) + LABEL_GAP + LABEL_LINE <= size.height);
+        assert!(label_width("100%") + 6.0 <= AXIS_LEFT);
+        // The plot leaves room at the right for the end of its lines.
+        assert!(plot.area.x + plot.area.width <= size.width - RIGHT);
 
-        // Normal gap inside the plot.
-        let (left, width) = gap_band(plot, 1_000, 2_000).expect("interior gap");
-        assert!((left - plot.x(1_000)).abs() < 0.01);
-        assert!((width - (plot.x(2_000) - plot.x(1_000))).abs() < 0.01);
+        let within = |placed: &[(f32, &str)]| {
+            placed.iter().all(|&(centre, text)| {
+                let half = label_width(text) / 2.0;
+                centre - half >= 0.0 && centre + half <= size.width
+            })
+        };
+        let ticks = place_labels(
+            plot,
+            size,
+            data.ticks.iter().map(|(at, text)| (*at, text.as_str())),
+        );
+        assert_eq!(ticks.len(), 3, "first and last days are kept: {ticks:?}");
+        assert!(within(&ticks), "{ticks:?}");
 
-        // A gap reaching past the end clamps to the plot's right edge.
-        let (left, width) = gap_band(plot, 3_500, 5_000).expect("clamped gap");
-        assert!((left - plot.x(3_500)).abs() < 0.01);
-        assert!((left + width - (plot.area.x + plot.area.width)).abs() < 0.01);
+        // Now and the reset share the right end: now is named, and the
+        // reset's name, which would touch it, is left out.
+        let markers = marker_labels(plot, size, &data);
+        assert_eq!(
+            markers.iter().map(|(_, text)| *text).collect::<Vec<_>>(),
+            ["now"]
+        );
+        assert!(within(&markers));
+        // Apart, both are named, in order.
+        let apart = UsageChartData {
+            now: 3_000,
+            ..data.clone()
+        };
+        let markers = marker_labels(plot, size, &apart);
+        assert_eq!(
+            markers.iter().map(|(_, text)| *text).collect::<Vec<_>>(),
+            ["now", "resets"]
+        );
+        assert!(within(&markers));
+        // A reset past the span is not named.
+        let beyond = UsageChartData {
+            resets: vec![20_000],
+            ..apart
+        };
+        assert_eq!(marker_labels(plot, size, &beyond).len(), 1);
+    }
 
-        // Zero-width, reversed, or subpixel gaps are skipped.
-        assert_eq!(gap_band(plot, 1_000, 1_000), None);
-        assert_eq!(gap_band(plot, 2_000, 1_000), None);
-        assert_eq!(gap_band(plot, 1_000, 1_001), None);
+    /// A time nothing observed leaves no hole in the wash: it runs on
+    /// beneath the bridge, from the first reading to the last.
+    #[test]
+    fn the_wash_runs_across_a_gap() {
+        let size = Size::new(400.0, 160.0);
+        let data = UsageChartData {
+            start: 0,
+            end: 4_000,
+            now: 3_000,
+            observed: vec![
+                vec![(0, 0.8), (500, 0.7)],
+                vec![(1_500, 0.6)],
+                vec![(2_000, 0.5), (3_000, 0.4)],
+            ],
+            ..UsageChartData::default()
+        };
+        let plot = Plot::new(size, &data);
+        let outline = wash_outline(plot, &data);
+        let baseline = plot.y(0.0);
+        assert_eq!(outline.first(), Some(&Point::new(plot.x(0), baseline)));
+        assert_eq!(outline.last(), Some(&Point::new(plot.x(3_000), baseline)));
+        // Every reading on the outline, and nothing else between the ends:
+        // no drop to the baseline at the gaps.
+        assert_eq!(outline.len(), 5 + 2);
+        assert!(
+            outline[1..outline.len() - 1]
+                .iter()
+                .all(|point| point.y < baseline)
+        );
+        assert!(wash_outline(plot, &UsageChartData::default()).is_empty());
     }
 
     #[test]
