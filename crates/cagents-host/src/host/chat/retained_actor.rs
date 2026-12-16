@@ -2501,6 +2501,62 @@ pub(in crate::host) fn finish_exited_attachment_for_start(
     Ok(true)
 }
 
+/// Retires an already-completed outdated retained actor's helper process as a
+/// resumable stop (`Ending::Stopped`), using the caller's existing teardown
+/// fence (`closing`) and detached-work disposition (`detached`). Only actors
+/// with no attached UI subscribers and a confirmed resumable conversation ID
+/// are finalized here; the helper exits cleanly with a verified retirement
+/// receipt so reopening the chat spawns a current-version helper in place.
+pub(super) fn finish_outdated_exited_attachment(
+    host: &SharedHost,
+    id: TerminalId,
+    expected_handle: &Handle,
+    closing: &super::capacity::Reservation,
+    detached: DetachedWork,
+) -> Result<bool, String> {
+    let (source, target) = {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        if state.shutting_down {
+            return Ok(false);
+        }
+        let Some(record) = state.chats.get(&id) else {
+            return Ok(false);
+        };
+        if !record.handle.same_attachment(expected_handle)
+            || !super::capacity::is_outdated_actor(record)
+            || !record.handle.is_completed()
+            || record.handle.is_close_only()
+            || super::capacity::has_ui_subscribers(record)
+            || record.returning_terminal
+            || record.paired_terminal.is_some()
+            || record
+                .session
+                .terminal
+                .as_ref()
+                .is_some_and(|terminal| state.terminals.contains_key(&terminal.id))
+            || record.handle.confirmed_session_id().is_none()
+            || record.handle.failure().is_some()
+        {
+            return Ok(false);
+        }
+        (
+            record.current_session(),
+            super::CloseTarget::from_record(record),
+        )
+    };
+    close_with_target(
+        host,
+        &source,
+        None,
+        Some(&target),
+        Some(closing),
+        Ending::Stopped,
+        detached,
+    )?;
+    super::super::state::retire_recovered_upgrade_chat(host, id);
+    Ok(true)
+}
+
 /// An unnamed pane whose actor never confirmed a conversation does not use
 /// the standard resume retirement. Its exact cleanup receipt is still valid
 /// evidence of which messages were left queued.
@@ -3591,8 +3647,15 @@ fn close_with_target_inner(
             }
             // Cleanup attached without a worker for a view proved closed; the
             // helper's pair is rechecked below before anything is ended.
+            // An already-completed outdated actor retired as a stop may also
+            // carry stale terminal-origin metadata with no live worker; the
+            // check below still requires close proof if a paired holder exists.
             (Some(terminal), None)
-                if record.handle.is_close_only() && !state.terminals.contains_key(&terminal.id) =>
+                if !state.terminals.contains_key(&terminal.id)
+                    && (record.handle.is_close_only()
+                        || (ending == Ending::Stopped
+                            && record.handle.is_completed()
+                            && super::capacity::is_outdated_actor(record))) =>
             {
                 None
             }
@@ -3691,8 +3754,20 @@ fn close_with_target_inner(
         &lineage,
         scope.as_ref().map_err(String::as_str),
     )?;
+    let stale_terminal_origin = pair_holder.is_none()
+        && ending == Ending::Stopped
+        && handle.is_completed()
+        && super::capacity::is_outdated_identity(source.id, &identity)
+        && source.terminal.as_ref().is_some_and(|terminal| {
+            !host
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .terminals
+                .contains_key(&terminal.id)
+        });
     if paired.is_none()
         && source.terminal.is_some()
+        && !stale_terminal_origin
         && !paired_view_proved_closed(host, &issued, pair_holder.as_ref(), &proof)?
     {
         return Err(

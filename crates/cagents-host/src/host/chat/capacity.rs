@@ -110,12 +110,142 @@ fn refusal(used: usize, starting: usize, limit: usize) -> String {
     )
 }
 
+#[cfg(test)]
+pub(super) mod outdated_test_override {
+    use super::TerminalId;
+    use std::{collections::BTreeMap, sync::Mutex};
+
+    #[derive(Clone, Copy)]
+    struct Flags {
+        legacy_stop: bool,
+    }
+
+    static OVERRIDE: Mutex<BTreeMap<TerminalId, Flags>> = Mutex::new(BTreeMap::new());
+
+    pub(super) struct Guard(TerminalId);
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            OVERRIDE
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&self.0);
+        }
+    }
+
+    pub(super) fn mark(id: TerminalId) -> Guard {
+        OVERRIDE
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(id, Flags { legacy_stop: false });
+        Guard(id)
+    }
+
+    pub(super) fn mark_legacy(id: TerminalId) -> Guard {
+        OVERRIDE
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(id, Flags { legacy_stop: true });
+        Guard(id)
+    }
+
+    pub(super) fn is_marked(id: TerminalId) -> bool {
+        OVERRIDE
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains_key(&id)
+    }
+
+    pub(super) fn forces_legacy_stop(id: TerminalId) -> bool {
+        OVERRIDE
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&id)
+            .is_some_and(|flags| flags.legacy_stop)
+    }
+}
+
+fn is_outdated_record(record: &crate::daemon::holder_registry::Record) -> bool {
+    let current = crate::version();
+    if let Some(product) = current.strip_suffix("+unstamped") {
+        // Lib test binaries do not call `stamp_version!` while the real
+        // helper executable they spawn does. Compare by product version
+        // (and required capabilities) so current-build helpers spawned by
+        // tests are not treated as outdated.
+        return record.build.as_ref().is_none_or(|build| {
+            let helper_product = build
+                .version
+                .split_once('+')
+                .map_or(build.version.as_str(), |(version, _)| version);
+            helper_product != product
+                || (record.kind == crate::daemon::holder_registry::Kind::Native
+                    && !build
+                        .capabilities
+                        .iter()
+                        .any(|capability| capability == "event-driven-orphan-reaping"))
+        });
+    }
+    record.is_outdated()
+}
+
+/// Whether `identity` belongs to an outdated retained actor helper whose build
+/// differs from the running daemon.
+pub(super) fn is_outdated_identity(
+    id: TerminalId,
+    identity: &chat::runtime::ActorIdentity,
+) -> bool {
+    #[cfg(test)]
+    if outdated_test_override::is_marked(id) {
+        return true;
+    }
+    #[cfg(not(test))]
+    let _ = id;
+    is_outdated_record(&identity.record)
+}
+
+/// Whether any interactive UI client (as opposed to the daemon's own
+/// `EXECUTION_CLIENT` sentinel) is currently subscribed to `record`.
+pub(super) fn has_ui_subscribers(record: &Record) -> bool {
+    record
+        .subscribers
+        .keys()
+        .any(|&client| client != super::super::agent_execution::EXECUTION_CLIENT)
+}
+
+/// Whether `record` is hosted by an outdated retained actor helper whose
+/// build differs from the running daemon.
+pub(super) fn is_outdated_actor(record: &Record) -> bool {
+    matches!(
+        record.handle.native_continuity(),
+        chat::NativeContinuity::RetainedClaudeActor { .. }
+    ) && record
+        .handle
+        .actor_identity()
+        .is_some_and(|identity| is_outdated_identity(record.session.id, &identity))
+}
+
+fn background_tasks_clear(outdated: bool, background_tasks: Option<usize>) -> bool {
+    if outdated {
+        // Older retained helpers (such as 0.2.9) predate reporting live
+        // background tasks and report `None`. Preserve any helper that
+        // explicitly reports a non-zero count.
+        background_tasks.is_none_or(|tasks| tasks == 0)
+    } else {
+        background_tasks == Some(0)
+    }
+}
+
 /// A chat whose provider [`make_room`] may stop: a retained Claude actor,
 /// which resumes in place, that has finished a turn and has nothing under
-/// way, which no window shows, and which no transition holds.
+/// way, which no window shows (or an idle outdated-version actor with a
+/// confirmed resumable conversation), and which no transition holds.
 struct Spare {
     id: TerminalId,
     handle: Handle,
+    /// Hosted by an outdated helper version that should rotate off first.
+    outdated: bool,
+    /// Shown in a window right now.
+    visible: bool,
     /// A window keeps it in a background tab.
     open: bool,
     finished_at: u64,
@@ -125,40 +255,61 @@ struct Spare {
 
 fn spare(state: &HostState, id: TerminalId, record: &Record) -> Option<Spare> {
     let handle = &record.handle;
+    let outdated = is_outdated_actor(record);
+    let visible = record.subscribers.values().any(|&visible| visible);
     if !matches!(
         handle.native_continuity(),
         chat::NativeContinuity::RetainedClaudeActor { .. }
     ) || handle.actor_identity().is_none()
         || !can_stop(state, id, record)
-        || record.subscribers.values().any(|&visible| visible)
+        || (!outdated && visible)
+        || (outdated && (handle.confirmed_session_id().is_none() || handle.failure().is_some()))
     {
         return None;
     }
+    let finished_at = if outdated {
+        handle.finished_at().unwrap_or(0)
+    } else {
+        handle.finished_at()?
+    };
     Some(Spare {
         id,
         handle: handle.clone(),
+        outdated,
+        visible,
         open: !record.subscribers.is_empty(),
-        finished_at: handle.finished_at()?,
+        finished_at,
         agent: None,
     })
 }
 
 fn can_stop(state: &HostState, id: TerminalId, record: &Record) -> bool {
     let handle = &record.handle;
+    let outdated = is_outdated_actor(record);
+    let tasks_clear = background_tasks_clear(outdated, handle.background_tasks());
+    let no_live_terminal = if outdated {
+        record
+            .session
+            .terminal
+            .as_ref()
+            .is_none_or(|terminal| !state.terminals.contains_key(&terminal.id))
+    } else {
+        record.session.terminal.is_none()
+    };
     let settled = !handle.is_close_only()
         && holds_slot(state, record)
         && !handle.is_completed()
         && handle.takes_courier()
         && handle.update_activity() == (false, true)
         && handle.background_subagents().is_empty()
-        && handle.background_tasks() == Some(0)
+        && tasks_clear
         // A job or wakeup the provider scheduled runs only while it does.
         && handle
             .schedule_pending_until()
             .is_none_or(|until| until <= crate::chat::now_ms().unwrap_or_default());
     let untouched = !record.returning_terminal
         && record.paired_terminal.is_none()
-        && record.session.terminal.is_none()
+        && no_live_terminal
         && !state.chat_spawning.contains_key(&id)
         && !state.native_actor_startups.contains_key(&id)
         && !state.native_closing.contains_key(&id)
@@ -239,7 +390,14 @@ fn make_room(host: &SharedHost) -> bool {
             Err(()) => false,
         });
     }
-    spares.sort_by_key(|spare| (spare.open, spare.finished_at));
+    spares.sort_by_key(|spare| {
+        (
+            !spare.outdated,
+            spare.visible,
+            spare.open,
+            spare.finished_at,
+        )
+    });
     spares.into_iter().any(|spare| stop_spare(host, spare))
 }
 
@@ -261,7 +419,7 @@ fn stop_spare(host: &SharedHost, candidate: Spare) -> bool {
         None => None,
     };
     let generation = candidate.handle.resident_generation();
-    let (_fence, registry) = {
+    let (fence, registry) = {
         let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
         let Some(record) = state.chats.get(&candidate.id) else {
             return false;
@@ -303,6 +461,21 @@ fn stop_spare(host: &SharedHost, candidate: Spare) -> bool {
     drop(stopping);
     match stopped {
         Ok(true) => {
+            if candidate.outdated
+                && let Err(error) = retained_actor::finish_outdated_exited_attachment(
+                    host,
+                    candidate.id,
+                    &candidate.handle,
+                    &fence,
+                    detached,
+                )
+            {
+                tracing::debug!(
+                    chat = %candidate.id,
+                    %error,
+                    "stopped outdated provider to make room; helper retirement will retry"
+                );
+            }
             tracing::info!(chat = %candidate.id, "stopped an idle chat's provider to make room");
             true
         }
@@ -3878,6 +4051,43 @@ printf '{"type":"control_response","response":{"subtype":"success","request_id":
         host.lock().unwrap().chats.remove(&live.id);
         let inspection = inspect(&host, source.id).unwrap();
         release(&host, &inspection.proof, false).unwrap();
+    }
+
+    #[test]
+    fn outdated_background_tasks_check_allows_none_but_protects_nonzero() {
+        assert!(background_tasks_clear(true, None));
+        assert!(background_tasks_clear(true, Some(0)));
+        assert!(!background_tasks_clear(true, Some(1)));
+        assert!(!background_tasks_clear(false, None));
+        assert!(background_tasks_clear(false, Some(0)));
+        assert!(!background_tasks_clear(false, Some(1)));
+    }
+
+    #[test]
+    fn outdated_record_detection_handles_old_versions_and_unstamped_test_builds() {
+        use crate::daemon::holder_registry::{BuildIdentity, Kind, Process, Record};
+        let process = Process::read(std::process::id() as i32).unwrap();
+        let mut record = Record {
+            version: 4,
+            build: Some(BuildIdentity::current(Kind::Native)),
+            kind: Kind::Native,
+            application: crate::instance::APPLICATION_ID.into(),
+            boot: crate::daemon::read_boot_id().unwrap(),
+            terminal: TerminalId::new(),
+            holder: process.clone(),
+            root: process,
+        };
+        assert!(!is_outdated_record(&record));
+        record.build.as_mut().unwrap().version =
+            format!("{}+local.abc1234", crate::build_version::PRODUCT);
+        assert!(
+            !is_outdated_record(&record),
+            "same product version with local stamp matches unstamped test harness"
+        );
+        record.build.as_mut().unwrap().version = "0.2.9".into();
+        assert!(is_outdated_record(&record));
+        record.build = None;
+        assert!(is_outdated_record(&record));
     }
 
     #[test]
