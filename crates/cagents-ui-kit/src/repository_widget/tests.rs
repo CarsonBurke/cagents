@@ -4475,7 +4475,7 @@ fn visible_row_projection_bounds_widgets_for_large_virtualized_lists() {
         },
         DIFF_ROW_HEIGHT,
     );
-    assert!(top.end - top.start <= 34);
+    assert!(top.end - top.start <= (720.0 / ROW_HEIGHT).ceil() as usize + 1 + VISIBLE_ROW_OVERSCAN);
     // A partial row at each edge plus the overscan on both sides.
     assert!(
         middle.end - middle.start
@@ -5086,6 +5086,7 @@ fn diff_scroll_observer_distinguishes_redraw_from_wheel_without_duplicate_events
         });
     let mut element = Element::new(DiffScrollObserver {
         content: content.into(),
+        policy: None,
     });
     let mut tree = Tree::new(element.as_widget());
     let bounds = iced::Rectangle::with_size(iced::Size::new(300.0, 200.0));
@@ -5157,6 +5158,7 @@ fn diff_scroll_observer_ignores_nested_scrollable_wheel_animation() {
     });
     let mut element = Element::new(DiffScrollObserver {
         content: content.into(),
+        policy: None,
     });
     let mut tree = Tree::new(element.as_widget());
     let bounds = iced::Rectangle::with_size(iced::Size::new(300.0, 200.0));
@@ -5201,6 +5203,625 @@ fn diff_scroll_observer_ignores_nested_scrollable_wheel_animation() {
             ..
         }
     ));
+}
+
+#[test]
+fn diff_scroll_observer_policy_suppresses_per_frame_messages_within_overscan() {
+    let renderer = headless_renderer();
+    let card = CardId::new();
+    let seen = Cell::new(None);
+    let rows = RowOffsets::uniform(200, 20.0);
+    let viewport = ListViewport {
+        offset: 0.0,
+        height: 200.0,
+    };
+    let visible = visible_diff_rows(&rows, viewport);
+    let make = |pending_anchor, current_change, change_offsets: Vec<f32>| {
+        let scrollable = widget::scrollable(
+            iced::widget::Space::new()
+                .width(600.0)
+                .height(rows.total_height()),
+        )
+        .direction(iced::widget::scrollable::Direction::Both {
+            vertical: crate::design::scrollbar(),
+            horizontal: crate::design::scrollbar(),
+        })
+        .height(200.0)
+        .width(300.0);
+        Element::new(DiffScrollObserver {
+            content: scrollable.into(),
+            policy: Some(DiffScrollPolicy::new(
+                &seen,
+                &rows,
+                &visible,
+                viewport,
+                20.0,
+                0.0,
+                300.0,
+                Some(DiffViewportReport {
+                    card,
+                    pending_anchor,
+                    current_change,
+                    change_offsets,
+                }),
+            )),
+        })
+    };
+
+    let mut element = make(false, 0, vec![0.0, 1200.0]);
+    let mut tree = Tree::new(element.as_widget());
+    let bounds = iced::Rectangle::with_size(iced::Size::new(300.0, 200.0));
+    let node = element.as_widget_mut().layout(
+        &mut tree,
+        &renderer,
+        &layout::Limits::new(iced::Size::ZERO, bounds.size()),
+    );
+    let now = Instant::now();
+    let cursor = iced::mouse::Cursor::Available(iced::Point::new(20.0, 20.0));
+
+    // Initial RedrawRequested at the initial offset leaves `seen` untouched
+    // (avoiding clobbering a pending scroll_to restore or another active copy)
+    // with zero DiffViewport messages and zero layout invalidation.
+    let mut messages = Vec::new();
+    let mut shell = Shell::new(&mut messages);
+    element.as_widget_mut().update(
+        &mut tree,
+        &iced::Event::Window(iced::window::Event::RedrawRequested(now)),
+        Layout::new(&node),
+        cursor,
+        &renderer,
+        &mut iced::advanced::clipboard::Null,
+        &mut shell,
+        &bounds,
+    );
+    let layout_invalid = shell.is_layout_invalid();
+    assert!(messages.is_empty());
+    assert!(!layout_invalid);
+    assert!(seen.get().is_none());
+
+    // Scrolling within the mounted overscan band (without crossing change #1 at y=1200)
+    // updates `seen` with ZERO DiffViewport messages and ZERO layout invalidation.
+    let mut messages = Vec::new();
+    let mut shell = Shell::new(&mut messages);
+    element.as_widget_mut().update(
+        &mut tree,
+        &iced::Event::Mouse(iced::mouse::Event::WheelScrolled {
+            delta: iced::mouse::ScrollDelta::Pixels { x: 0.0, y: -40.0 },
+        }),
+        Layout::new(&node),
+        cursor,
+        &renderer,
+        &mut iced::advanced::clipboard::Null,
+        &mut shell,
+        &bounds,
+    );
+    let layout_invalid = shell.is_layout_invalid();
+    assert!(
+        messages.is_empty(),
+        "scrolling within overscan must emit 0 messages"
+    );
+    assert!(
+        !layout_invalid,
+        "scrolling within overscan must not invalidate layout"
+    );
+    assert!(seen.get().unwrap().offset >= 39.0);
+
+    // Scrolling horizontally triggers a local layout invalidation with ZERO messages.
+    let mut messages = Vec::new();
+    let mut shell = Shell::new(&mut messages);
+    element.as_widget_mut().update(
+        &mut tree,
+        &iced::Event::Mouse(iced::mouse::Event::WheelScrolled {
+            delta: iced::mouse::ScrollDelta::Pixels { x: -50.0, y: 0.0 },
+        }),
+        Layout::new(&node),
+        cursor,
+        &renderer,
+        &mut iced::advanced::clipboard::Null,
+        &mut shell,
+        &bounds,
+    );
+    let layout_invalid = shell.is_layout_invalid();
+    assert!(
+        messages.is_empty(),
+        "horizontal scrolling must emit 0 messages"
+    );
+    assert!(
+        layout_invalid,
+        "horizontal scrolling must invalidate layout locally"
+    );
+    assert!(seen.get().unwrap().horizontal >= 49.0);
+
+    // Crossing the hunk boundary at y=1200 emits exactly one user-initiated DiffViewport.
+    let mut messages = Vec::new();
+    let mut shell = Shell::new(&mut messages);
+    element.as_widget_mut().update(
+        &mut tree,
+        &iced::Event::Mouse(iced::mouse::Event::WheelScrolled {
+            delta: iced::mouse::ScrollDelta::Pixels { x: 0.0, y: -1250.0 },
+        }),
+        Layout::new(&node),
+        cursor,
+        &renderer,
+        &mut iced::advanced::clipboard::Null,
+        &mut shell,
+        &bounds,
+    );
+    let layout_invalid = shell.is_layout_invalid();
+    assert_eq!(messages.len(), 1);
+    assert!(matches!(
+        messages[0],
+        RepositoryAction::DiffViewport {
+            user_initiated: true,
+            ..
+        }
+    ));
+    assert!(
+        layout_invalid,
+        "crossing overscan must invalidate layout locally"
+    );
+}
+
+#[test]
+fn diff_scroll_observer_policy_preserves_existing_seen_before_scroll_or_from_undrawn_copy() {
+    let renderer = headless_renderer();
+    let card = CardId::new();
+    let initial_seen = DiffScrollSeen {
+        offset: 480.0,
+        horizontal: 120.0,
+        height: 200.0,
+    };
+    let seen = Cell::new(Some(initial_seen));
+    let rows = RowOffsets::uniform(200, 20.0);
+    let viewport = ListViewport {
+        offset: 480.0,
+        height: 200.0,
+    };
+    let visible = visible_diff_rows(&rows, viewport);
+    let scrollable = widget::scrollable(
+        iced::widget::Space::new()
+            .width(600.0)
+            .height(rows.total_height()),
+    )
+    .direction(iced::widget::scrollable::Direction::Both {
+        vertical: crate::design::scrollbar(),
+        horizontal: crate::design::scrollbar(),
+    })
+    .height(200.0)
+    .width(300.0);
+    let mut element = Element::new(DiffScrollObserver {
+        content: scrollable.into(),
+        policy: Some(DiffScrollPolicy::new(
+            &seen,
+            &rows,
+            &visible,
+            viewport,
+            20.0,
+            120.0,
+            300.0,
+            Some(DiffViewportReport {
+                card,
+                pending_anchor: false,
+                current_change: 0,
+                change_offsets: vec![0.0, 1200.0],
+            }),
+        )),
+    });
+    let mut tree = Tree::new(element.as_widget());
+    let bounds = iced::Rectangle::with_size(iced::Size::new(300.0, 200.0));
+    let node = element.as_widget_mut().layout(
+        &mut tree,
+        &renderer,
+        &layout::Limits::new(iced::Size::ZERO, bounds.size()),
+    );
+    let cursor = iced::mouse::Cursor::Available(iced::Point::new(20.0, 20.0));
+
+    for event in [
+        iced::Event::Window(iced::window::Event::RedrawRequested(Instant::now())),
+        iced::Event::Mouse(iced::mouse::Event::CursorMoved {
+            position: iced::Point::new(24.0, 24.0),
+        }),
+    ] {
+        let mut messages = Vec::new();
+        let mut shell = Shell::new(&mut messages);
+        element.as_widget_mut().update(
+            &mut tree,
+            &event,
+            Layout::new(&node),
+            cursor,
+            &renderer,
+            &mut iced::advanced::clipboard::Null,
+            &mut shell,
+            &bounds,
+        );
+        let layout_invalid = shell.is_layout_invalid();
+        assert!(messages.is_empty());
+        assert!(
+            !layout_invalid,
+            "unchanged fresh mount must not invalidate layout or clobber pending restore"
+        );
+        assert_eq!(seen.get(), Some(initial_seen));
+    }
+}
+
+#[test]
+fn diff_scroll_observer_policy_does_not_clear_anchor_on_non_scroll_after_programmatic_jump() {
+    let renderer = headless_renderer();
+    let card = CardId::new();
+    let scroll_id = widget::Id::new("diff-scroll-programmatic-jump-test");
+    let seen = Cell::new(None);
+    let rows = RowOffsets::uniform(200, 20.0);
+    let viewport = ListViewport {
+        offset: 0.0,
+        height: 200.0,
+    };
+    let visible = visible_diff_rows(&rows, viewport);
+    let scrollable = widget::scrollable(
+        iced::widget::Space::new()
+            .width(600.0)
+            .height(rows.total_height()),
+    )
+    .id(scroll_id.clone())
+    .height(200.0)
+    .width(300.0);
+    let mut element = Element::new(DiffScrollObserver {
+        content: scrollable.into(),
+        policy: Some(DiffScrollPolicy::new(
+            &seen,
+            &rows,
+            &visible,
+            viewport,
+            20.0,
+            0.0,
+            300.0,
+            Some(DiffViewportReport {
+                card,
+                pending_anchor: true,
+                current_change: 0,
+                change_offsets: vec![0.0, 1200.0],
+            }),
+        )),
+    });
+    let mut tree = Tree::new(element.as_widget());
+    let bounds = iced::Rectangle::with_size(iced::Size::new(300.0, 200.0));
+    let node = element.as_widget_mut().layout(
+        &mut tree,
+        &renderer,
+        &layout::Limits::new(iced::Size::ZERO, bounds.size()),
+    );
+    let cursor = iced::mouse::Cursor::Available(iced::Point::new(20.0, 20.0));
+
+    // Seed initial observed offset at 0.0.
+    let mut messages = Vec::new();
+    element.as_widget_mut().update(
+        &mut tree,
+        &iced::Event::Window(iced::window::Event::RedrawRequested(Instant::now())),
+        Layout::new(&node),
+        cursor,
+        &renderer,
+        &mut iced::advanced::clipboard::Null,
+        &mut Shell::new(&mut messages),
+        &bounds,
+    );
+    assert!(messages.is_empty());
+
+    // Simulate an async programmatic `scroll_to` jump to y=1400 (past change #1).
+    let mut scroll_op = iced::advanced::widget::operation::scrollable::scroll_to::<()>(
+        scroll_id,
+        iced::widget::scrollable::AbsoluteOffset {
+            x: None,
+            y: Some(1400.0),
+        },
+    );
+    element
+        .as_widget_mut()
+        .operate(&mut tree, Layout::new(&node), &renderer, &mut scroll_op);
+
+    // Non-scroll pointer events arriving before RedrawRequested must notice the
+    // programmatic jump (updating `seen` and invalidating layout) WITHOUT
+    // misreporting it as user-initiated input that clears `pending_anchor`.
+    let mut messages = Vec::new();
+    let mut shell = Shell::new(&mut messages);
+    element.as_widget_mut().update(
+        &mut tree,
+        &iced::Event::Mouse(iced::mouse::Event::CursorMoved {
+            position: iced::Point::new(24.0, 24.0),
+        }),
+        Layout::new(&node),
+        cursor,
+        &renderer,
+        &mut iced::advanced::clipboard::Null,
+        &mut shell,
+        &bounds,
+    );
+    let layout_invalid = shell.is_layout_invalid();
+    assert!(
+        messages.is_empty(),
+        "CursorMoved after programmatic scroll_to must not emit user_initiated DiffViewport"
+    );
+    assert!(layout_invalid);
+    assert!(seen.get().unwrap().offset >= 1399.0);
+
+    let mut messages = Vec::new();
+    element.as_widget_mut().update(
+        &mut tree,
+        &iced::Event::Mouse(iced::mouse::Event::ButtonReleased(
+            iced::mouse::Button::Left,
+        )),
+        Layout::new(&node),
+        cursor,
+        &renderer,
+        &mut iced::advanced::clipboard::Null,
+        &mut Shell::new(&mut messages),
+        &bounds,
+    );
+    assert!(
+        messages.is_empty(),
+        "ButtonReleased without scrollbar movement must not clear pending_anchor"
+    );
+
+    // An actual user wheel scroll DOES clear `pending_anchor`.
+    let mut messages = Vec::new();
+    element.as_widget_mut().update(
+        &mut tree,
+        &iced::Event::Mouse(iced::mouse::Event::WheelScrolled {
+            delta: iced::mouse::ScrollDelta::Pixels { x: 0.0, y: -40.0 },
+        }),
+        Layout::new(&node),
+        cursor,
+        &renderer,
+        &mut iced::advanced::clipboard::Null,
+        &mut Shell::new(&mut messages),
+        &bounds,
+    );
+    assert_eq!(messages.len(), 1);
+    assert!(matches!(
+        messages[0],
+        RepositoryAction::DiffViewport {
+            user_initiated: true,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn diff_scroll_observer_policy_resets_relayout_dedup_when_mounted_window_shifts() {
+    let renderer = headless_renderer();
+    let scroll_id = widget::Id::new("diff-scroll-window-shift-test");
+    let seen = Cell::new(None);
+    let rows = RowOffsets::uniform(200, 20.0);
+    let make = |offset: f32| {
+        let viewport = ListViewport {
+            offset,
+            height: 200.0,
+        };
+        let visible = visible_diff_rows(&rows, viewport);
+        let scrollable = widget::scrollable(
+            iced::widget::Space::new()
+                .width(600.0)
+                .height(rows.total_height()),
+        )
+        .id(scroll_id.clone())
+        .height(200.0)
+        .width(300.0);
+        Element::new(DiffScrollObserver {
+            content: scrollable.into(),
+            policy: Some(DiffScrollPolicy::new(
+                &seen, &rows, &visible, viewport, 20.0, 0.0, 300.0, None,
+            )),
+        })
+    };
+
+    let bounds = iced::Rectangle::with_size(iced::Size::new(300.0, 200.0));
+    let cursor = iced::mouse::Cursor::Available(iced::Point::new(20.0, 20.0));
+
+    // Start with the mounted window at y=1500 and the scrollable at y=1500.
+    let mut element = make(1500.0);
+    let mut tree = Tree::new(element.as_widget());
+    let node = element.as_widget_mut().layout(
+        &mut tree,
+        &renderer,
+        &layout::Limits::new(iced::Size::ZERO, bounds.size()),
+    );
+    let mut jump_1500 = iced::advanced::widget::operation::scrollable::scroll_to::<()>(
+        scroll_id.clone(),
+        iced::widget::scrollable::AbsoluteOffset {
+            x: None,
+            y: Some(1500.0),
+        },
+    );
+    element
+        .as_widget_mut()
+        .operate(&mut tree, Layout::new(&node), &renderer, &mut jump_1500);
+    element.as_widget_mut().update(
+        &mut tree,
+        &iced::Event::Window(iced::window::Event::RedrawRequested(Instant::now())),
+        Layout::new(&node),
+        cursor,
+        &renderer,
+        &mut iced::advanced::clipboard::Null,
+        &mut Shell::new(&mut Vec::new()),
+        &bounds,
+    );
+
+    // Scroll all the way back to y=0.0; this triggers relayout and records
+    // `last_relayout_for = Some(0.0)`.
+    let mut messages = Vec::new();
+    let mut shell = Shell::new(&mut messages);
+    element.as_widget_mut().update(
+        &mut tree,
+        &iced::Event::Mouse(iced::mouse::Event::WheelScrolled {
+            delta: iced::mouse::ScrollDelta::Pixels { x: 0.0, y: 2000.0 },
+        }),
+        Layout::new(&node),
+        cursor,
+        &renderer,
+        &mut iced::advanced::clipboard::Null,
+        &mut shell,
+        &bounds,
+    );
+    assert!(shell.is_layout_invalid());
+
+    // Diff against the rebuilt window mounted at y=0.0, then jump to y=1500 and
+    // diff against a window mounted at y=1500 again.
+    let mut mounted_top = make(0.0);
+    tree.diff(mounted_top.as_widget_mut());
+    let node = mounted_top.as_widget_mut().layout(
+        &mut tree,
+        &renderer,
+        &layout::Limits::new(iced::Size::ZERO, bounds.size()),
+    );
+    let mut jump_1500 = iced::advanced::widget::operation::scrollable::scroll_to::<()>(
+        scroll_id.clone(),
+        iced::widget::scrollable::AbsoluteOffset {
+            x: None,
+            y: Some(1500.0),
+        },
+    );
+    mounted_top
+        .as_widget_mut()
+        .operate(&mut tree, Layout::new(&node), &renderer, &mut jump_1500);
+    let mut mounted_1500 = make(1500.0);
+    tree.diff(mounted_1500.as_widget_mut());
+    let node = mounted_1500.as_widget_mut().layout(
+        &mut tree,
+        &renderer,
+        &layout::Limits::new(iced::Size::ZERO, bounds.size()),
+    );
+
+    // Returning to y=0.0 again MUST still invalidate layout even though
+    // `last_relayout_for` previously held `0.0`.
+    let mut messages = Vec::new();
+    let mut shell = Shell::new(&mut messages);
+    mounted_1500.as_widget_mut().update(
+        &mut tree,
+        &iced::Event::Mouse(iced::mouse::Event::WheelScrolled {
+            delta: iced::mouse::ScrollDelta::Pixels { x: 0.0, y: 2000.0 },
+        }),
+        Layout::new(&node),
+        cursor,
+        &renderer,
+        &mut iced::advanced::clipboard::Null,
+        &mut shell,
+        &bounds,
+    );
+    assert!(
+        shell.is_layout_invalid(),
+        "returning to y=0.0 after mounted window shifted must invalidate layout"
+    );
+}
+
+#[test]
+fn diff_viewport_height_and_horizontal_survive_apply_and_realize_change() {
+    let view = RepositoryView {
+        selected_file: None,
+        project: ProjectId::new(),
+        repository: PathBuf::from("/repo/.git"),
+        worktree: PathBuf::from("/repo"),
+    };
+    let mut runtime = RepositoryRuntime::new(view);
+    runtime.selected = Some(RepositoryFile {
+        path: PathBuf::from("file.rs"),
+        staged_old_path: None,
+        unstaged_old_path: None,
+        staged: false,
+        unstaged: true,
+        status: Some(" M".into()),
+        directory: false,
+        index_oid: None,
+    });
+    let row = InlineDiffRow {
+        old_line: Some(1),
+        new_line: Some(1),
+        text: "line".into(),
+        kind: DiffRowKind::Context,
+        changed: Vec::new(),
+    };
+    runtime.set_diff_state(
+        DiffBasis::IndexToWorktree,
+        DiffState::ready(staged_text_diff(DiffModel {
+            line_counts: [0; 2],
+            before: Arc::from(""),
+            after: Arc::from(""),
+            hunks: Vec::new(),
+            absent: [false; 2],
+            inline_rows: vec![row; 200],
+            split_rows: Vec::new(),
+            inline_change_starts: vec![5, 100],
+            split_change_starts: Vec::new(),
+            unchanged: Default::default(),
+            additions: 1,
+            deletions: 1,
+            max_line_width: [34; 2],
+            syntax: DiffSyntax::default(),
+        })),
+    );
+    runtime.diff_viewport_height.set(540.0);
+    runtime.diff_scroll_seen.set(Some(DiffScrollSeen {
+        offset: 320.0,
+        horizontal: 85.0,
+        height: 540.0,
+    }));
+
+    runtime.apply_diff_viewport(DiffViewportAnchor::FIRST_CHANGE);
+    assert_eq!(runtime.diff_viewport.height, 540.0);
+    assert_eq!(runtime.live_diff_viewport().height, 540.0);
+    assert!(runtime.diff_scroll_seen.get().is_none());
+
+    runtime.diff_scroll_seen.set(Some(DiffScrollSeen {
+        offset: 320.0,
+        horizontal: 85.0,
+        height: 540.0,
+    }));
+    runtime.diff_change = 1;
+    runtime.realize_current_change();
+    assert_eq!(runtime.diff_viewport.height, 540.0);
+    assert_eq!(runtime.diff_horizontal, 85.0);
+    assert!(runtime.diff_scroll_seen.get().is_none());
+}
+
+#[test]
+fn set_surface_mode_preserves_live_diff_scroll_across_editor_and_preview_roundtrips() {
+    let view = RepositoryView {
+        selected_file: None,
+        project: ProjectId::new(),
+        repository: PathBuf::from("/repo/.git"),
+        worktree: PathBuf::from("/repo"),
+    };
+    let mut runtime = RepositoryRuntime::new(view);
+    runtime.source_surface = SourceSurface::Diff;
+    runtime.markdown_mode = MarkdownMode::Edit;
+    runtime.diff_viewport_height.set(540.0);
+    runtime.diff_scroll_seen.set(Some(DiffScrollSeen {
+        offset: 410.0,
+        horizontal: 92.0,
+        height: 540.0,
+    }));
+
+    // Diff -> Edit -> Diff preserves live offset, height, and horizontal.
+    runtime.set_surface_mode(SourceSurface::Editor, MarkdownMode::Edit);
+    assert!(runtime.diff_scroll_seen.get().is_none());
+    assert_eq!(runtime.diff_viewport.offset, 410.0);
+    assert_eq!(runtime.diff_viewport.height, 540.0);
+    assert_eq!(runtime.diff_horizontal, 92.0);
+    runtime.set_surface_mode(SourceSurface::Diff, MarkdownMode::Edit);
+    assert_eq!(runtime.live_diff_viewport().offset, 410.0);
+    assert_eq!(runtime.live_diff_viewport().height, 540.0);
+    assert_eq!(runtime.live_diff_horizontal(), 92.0);
+
+    // Diff -> Preview -> Diff preserves updated live offset and horizontal.
+    runtime.diff_scroll_seen.set(Some(DiffScrollSeen {
+        offset: 735.0,
+        horizontal: 48.0,
+        height: 540.0,
+    }));
+    runtime.set_surface_mode(SourceSurface::Editor, MarkdownMode::Preview);
+    assert!(runtime.diff_scroll_seen.get().is_none());
+    assert_eq!(runtime.diff_viewport.offset, 735.0);
+    assert_eq!(runtime.diff_horizontal, 48.0);
+    runtime.set_surface_mode(SourceSurface::Diff, MarkdownMode::Edit);
+    assert_eq!(runtime.live_diff_viewport().offset, 735.0);
+    assert_eq!(runtime.live_diff_horizontal(), 48.0);
 }
 
 #[test]

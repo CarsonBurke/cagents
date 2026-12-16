@@ -3155,6 +3155,13 @@ struct RetainedDiff {
 /// The open buffer against the newer file on disk, for one buffer revision
 /// and one disk version: either moving makes it a comparison of something
 /// else, and it is no longer shown.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct DiffScrollSeen {
+    offset: f32,
+    height: f32,
+    horizontal: f32,
+}
+
 struct DiskComparison {
     identity: AsyncIdentity,
     revision: u64,
@@ -3163,6 +3170,30 @@ struct DiskComparison {
     viewport: ListViewport,
     horizontal: f32,
     scroll_id: widget::Id,
+    /// Where the disk comparison was last seen scrolled, written directly by
+    /// `DiffScrollObserver` without emitting a per-frame `on_scroll` message.
+    scroll_seen: Cell<Option<DiffScrollSeen>>,
+}
+
+impl DiskComparison {
+    fn live_viewport(&self) -> ListViewport {
+        self.scroll_seen
+            .get()
+            .map_or(self.viewport, |seen| ListViewport {
+                offset: seen.offset,
+                height: if seen.height.is_finite() && seen.height > 0.0 {
+                    seen.height
+                } else {
+                    self.viewport.height
+                },
+            })
+    }
+
+    fn live_horizontal(&self) -> f32 {
+        self.scroll_seen
+            .get()
+            .map_or(self.horizontal, |seen| seen.horizontal)
+    }
 }
 
 /// What the live working-buffer diff worker produces.
@@ -3348,7 +3379,10 @@ struct VisibleRows {
 /// A diff row at the default editor typography: one editor line. A runtime
 /// uses [`RepositoryRuntime::diff_typography`], which follows the editor.
 const DIFF_ROW_HEIGHT: f32 = DIFF_LINE_HEIGHT;
-const VISIBLE_ROW_OVERSCAN: usize = 6;
+const VISIBLE_ROW_OVERSCAN: usize = 16;
+/// Safety margin (in rows) inside [`VISIBLE_ROW_OVERSCAN`] before scrolling
+/// triggers a local relayout to remount newly approaching diff rows.
+const DIFF_SCROLL_REMOUNT_MARGIN_ROWS: usize = 4;
 const INITIAL_VIEWPORT_HEIGHT: f32 = 900.0;
 /// Room for the widest zoom step the viewer's label can hold, so the controls
 /// either side of it do not move when the step changes.
@@ -3712,6 +3746,12 @@ pub struct RepositoryRuntime {
         crate::pull_request_review::discussion::Anchor,
     )>,
     diff_horizontal: f32,
+    /// Where the diff scrollable was last seen scrolled, written directly by
+    /// `DiffScrollObserver` without emitting per-frame `DiffViewport` messages.
+    diff_scroll_seen: Cell<Option<DiffScrollSeen>>,
+    /// Latest finite viewport height observed by `Responsive` or `DiffScrollObserver`,
+    /// preserved across scroll resets so clamping always uses the real height.
+    diff_viewport_height: Cell<f32>,
     preview_scroll_id: widget::Id,
     /// Where the rendered preview was last seen scrolled, written directly by
     /// the scroll tracker without emitting a message on every scroll step.
@@ -3954,6 +3994,8 @@ impl RepositoryRuntime {
             diff_layout_revision: 0,
             review_line_anchor: None,
             diff_horizontal: 0.0,
+            diff_scroll_seen: Cell::new(None),
+            diff_viewport_height: Cell::new(0.0),
             preview_scroll_id: widget::Id::new(format!("repository.preview.{identity}")),
             preview_scroll_seen: Cell::new(None),
             preview_find: preview_find::PreviewFind::default(),
@@ -8603,7 +8645,13 @@ impl RepositoryRuntime {
         // A comparison rebuilt for a newer file keeps the reader's place.
         let (viewport, horizontal, scroll_id) = self.disk_comparison.take().map_or_else(
             || (ListViewport::default(), 0.0, widget::Id::unique()),
-            |previous| (previous.viewport, previous.horizontal, previous.scroll_id),
+            |previous| {
+                (
+                    previous.live_viewport(),
+                    previous.live_horizontal(),
+                    previous.scroll_id,
+                )
+            },
         );
         let comparison = |state| DiskComparison {
             identity: identity.clone(),
@@ -8613,6 +8661,7 @@ impl RepositoryRuntime {
             viewport,
             horizontal,
             scroll_id: scroll_id.clone(),
+            scroll_seen: Cell::new(None),
         };
         let snapshot = document.content.text_snapshot();
         if snapshot.len() as u64 > MAX_DIFF_SIDE_BYTES
@@ -9985,6 +10034,15 @@ impl RepositoryRuntime {
                     layout.set_folding(model, false);
                     layout.set_row_height(row_height);
                 }
+                if comparison.viewport.offset > 0.0 || comparison.horizontal > 0.0 {
+                    return iced::widget::scrollable::scroll_to(
+                        comparison.scroll_id.clone(),
+                        iced::widget::scrollable::AbsoluteOffset {
+                            x: Some(comparison.horizontal),
+                            y: Some(comparison.viewport.offset),
+                        },
+                    );
+                }
                 Task::none()
             }
             RepositoryAction::DiskComparisonViewport {
@@ -9996,6 +10054,7 @@ impl RepositoryRuntime {
                 if let Some(comparison) = &mut self.disk_comparison {
                     comparison.viewport = ListViewport { offset, height };
                     comparison.horizontal = horizontal;
+                    comparison.scroll_seen.set(None);
                 }
                 Task::none()
             }
@@ -10033,6 +10092,7 @@ impl RepositoryRuntime {
                 }
                 self.retain_viewports();
                 self.preview_scroll_seen.set(None);
+                self.diff_scroll_seen.set(None);
                 self.retain_current_file_history();
                 self.push_lsp_close();
                 self.selected = None;
@@ -10461,6 +10521,7 @@ impl RepositoryRuntime {
                 }
                 self.diff_viewport = ListViewport { offset, height };
                 self.diff_horizontal = horizontal;
+                self.diff_scroll_seen.set(None);
                 if user_initiated
                     && let (Some(model), Some(layout)) = (self.diff_model(), self.diff_layout())
                 {
@@ -10521,7 +10582,7 @@ impl RepositoryRuntime {
                     offset: 0.0,
                     row: Some(diff_layout::Anchor::Leading(0.0)),
                     first_change: false,
-                    horizontal: self.diff_horizontal,
+                    horizontal: self.live_diff_horizontal(),
                     change: self.diff_change,
                 });
                 self.capture_diff_viewport();
@@ -11208,6 +11269,7 @@ impl RepositoryRuntime {
         self.source_surface = SourceSurface::Editor;
         self.markdown_mode = MarkdownMode::Edit;
         self.preview_scroll_seen.set(None);
+        self.diff_scroll_seen.set(None);
         self.next_identity(card, path);
         self.file_list_generation = self.file_list_generation.wrapping_add(1).max(1);
         self.file_list_loading = false;
@@ -11225,19 +11287,51 @@ impl RepositoryRuntime {
         }
     }
 
+    fn live_diff_viewport(&self) -> ListViewport {
+        let fallback_height = {
+            let observed = self.diff_viewport_height.get();
+            if observed.is_finite() && observed > 0.0 {
+                observed
+            } else {
+                self.diff_viewport.height
+            }
+        };
+        self.diff_scroll_seen.get().map_or(
+            ListViewport {
+                offset: self.diff_viewport.offset,
+                height: fallback_height,
+            },
+            |seen| ListViewport {
+                offset: seen.offset,
+                height: if seen.height.is_finite() && seen.height > 0.0 {
+                    seen.height
+                } else {
+                    fallback_height
+                },
+            },
+        )
+    }
+
+    fn live_diff_horizontal(&self) -> f32 {
+        self.diff_scroll_seen
+            .get()
+            .map_or(self.diff_horizontal, |seen| seen.horizontal)
+    }
+
     fn current_diff_viewport(&self) -> DiffViewportAnchor {
         if let Some(anchor) = self.pending_diff_anchor {
             return anchor;
         }
         let mode = self.diff_mode;
+        let offset = self.live_diff_viewport().offset;
         DiffViewportAnchor {
-            offset: self.diff_viewport.offset,
+            offset,
             row: self.diff_layout().map(|layout| {
                 layout
                     .folded(mode)
-                    .to_model(layout.rows(mode).anchor(self.diff_viewport.offset))
+                    .to_model(layout.rows(mode).anchor(offset))
             }),
-            horizontal: self.diff_horizontal,
+            horizontal: self.live_diff_horizontal(),
             change: self.diff_change,
             first_change: false,
         }
@@ -11249,6 +11343,8 @@ impl RepositoryRuntime {
     }
 
     fn apply_diff_viewport(&mut self, anchor: DiffViewportAnchor) {
+        self.diff_viewport.height = self.live_diff_viewport().height;
+        self.diff_scroll_seen.set(None);
         if anchor.first_change {
             self.diff_horizontal = anchor.horizontal;
             self.diff_change = 0;
@@ -11388,7 +11484,7 @@ impl RepositoryRuntime {
             Some(SourceLineAnchor {
                 line,
                 fraction,
-                horizontal: self.diff_horizontal,
+                horizontal: self.live_diff_horizontal(),
             })
         });
         if let Some(source) = source {
@@ -11485,6 +11581,16 @@ impl RepositoryRuntime {
         if was_preview != will_be_preview {
             self.preview_scroll_seen.set(None);
         }
+        let was_diff = self.source_surface == SourceSurface::Diff;
+        let will_be_diff = surface == SourceSurface::Diff;
+        if was_diff {
+            self.diff_viewport = self.live_diff_viewport();
+            self.diff_horizontal = self.live_diff_horizontal();
+        }
+        if was_diff != will_be_diff {
+            self.diff_viewport.height = self.live_diff_viewport().height;
+            self.diff_scroll_seen.set(None);
+        }
         self.source_surface = surface;
         self.markdown_mode = mode;
     }
@@ -11520,8 +11626,8 @@ impl RepositoryRuntime {
         let (id, x, y) = match self.source_surface {
             SourceSurface::Diff if self.diff_model().is_some() => (
                 &self.diff_scroll_id,
-                self.diff_horizontal,
-                self.diff_viewport.offset,
+                self.live_diff_horizontal(),
+                self.live_diff_viewport().offset,
             ),
             SourceSurface::Editor
                 if self.markdown_mode == MarkdownMode::Preview
@@ -11681,7 +11787,7 @@ impl RepositoryRuntime {
         let (model, layout) = (self.diff_model()?, self.diff_layout()?);
         let rows = layout.rows(self.diff_mode);
         let starts = model.change_starts(self.diff_mode);
-        let offset = self.diff_viewport.offset;
+        let offset = self.live_diff_viewport().offset;
         // A short folded comparison may clamp multiple changes to the same
         // reachable scroll offset. Keep explicit stepping exact there.
         if self
@@ -11734,7 +11840,7 @@ impl RepositoryRuntime {
     /// own, but virtualization reads this runtime offset: left unclamped, it
     /// mounts rows below the ones on screen and the viewport draws blank.
     fn reachable_diff_offset(&self, rows: &RowOffsets, offset: f32) -> f32 {
-        let height = self.diff_viewport.height;
+        let height = self.live_diff_viewport().height;
         if !(height.is_finite() && height > 0.0) {
             return offset;
         }
@@ -11747,8 +11853,14 @@ impl RepositoryRuntime {
         // An explicit step supersedes whatever position was still waiting for
         // geometry; measuring review threads later must not undo it.
         self.pending_diff_anchor = None;
+        // Persist live viewport height and horizontal scroll before clearing
+        // `diff_scroll_seen` so `scroll_to_change` (which keeps X unchanged)
+        // and `reachable_diff_offset` retain accurate geometry.
+        self.diff_viewport.height = self.live_diff_viewport().height;
+        self.diff_horizontal = self.live_diff_horizontal();
         if let Some(offset) = self.current_change_offset() {
             self.diff_viewport.offset = offset;
+            self.diff_scroll_seen.set(None);
         }
     }
 
@@ -14026,7 +14138,7 @@ fn disk_notice<'a>(
 /// layout the reader chose for diffs: lines only on disk are removed, lines
 /// only in the buffer are added.
 fn disk_comparison_view<'a>(
-    card: CardId,
+    _card: CardId,
     runtime: &'a RepositoryRuntime,
     comparison: &'a DiskComparison,
 ) -> Element<'a, RepositoryAction> {
@@ -14063,9 +14175,18 @@ fn disk_comparison_view<'a>(
         let geometry = DiffScrollGeometry::new(size.width, gutter, mode);
         let viewport_width = geometry.viewport_width;
         let overflow = geometry.overflow(code_width);
-        let horizontal = comparison.horizontal.clamp(0.0, overflow);
+        let horizontal = comparison.live_horizontal().clamp(0.0, overflow);
         let rows = layout.rows(mode);
-        let visible = visible_diff_rows(rows, comparison.viewport);
+        let mut viewport = comparison.live_viewport();
+        if size.height.is_finite() && size.height > 0.0 {
+            viewport.height = size.height;
+        }
+        if viewport.height.is_finite() && viewport.height > 0.0 {
+            let max_offset =
+                (rows.total_height() + crate::design::SCROLLBAR_GUTTER - viewport.height).max(0.0);
+            viewport.offset = viewport.offset.clamp(0.0, max_offset);
+        }
+        let visible = visible_diff_rows(rows, viewport);
         let palette = DiffPalette::new(&cosmic::theme::active());
         let mut children = Vec::with_capacity(visible.end - visible.start + 3);
         if visible.top_space > 0.0 {
@@ -14118,21 +14239,28 @@ fn disk_comparison_view<'a>(
             accessible_text: None,
             viewport: Some(iced::Size::new(viewport_width, size.height)),
         });
-        widget::scrollable(canvas)
+        let scrollable = widget::scrollable(canvas)
             .direction(iced::widget::scrollable::Direction::Both {
                 vertical: crate::design::scrollbar(),
                 horizontal: crate::design::scrollbar(),
             })
             .id(comparison.scroll_id.clone())
-            .on_scroll(move |viewport| RepositoryAction::DiskComparisonViewport {
-                card,
-                offset: viewport.absolute_offset().y,
-                height: viewport.bounds().height,
-                horizontal: viewport.absolute_offset().x,
-            })
             .height(Length::Fill)
             .width(Length::Fill)
-            .into()
+            .into();
+        Element::new(DiffScrollObserver {
+            content: scrollable,
+            policy: Some(DiffScrollPolicy::new(
+                &comparison.scroll_seen,
+                rows,
+                &visible,
+                viewport,
+                typography.line_height,
+                horizontal,
+                overflow,
+                None,
+            )),
+        })
     });
     widget::column::with_children([legend.into(), rows.into()]).into()
 }
@@ -14881,13 +15009,24 @@ fn diff_model_view<'a>(
             let geometry = DiffScrollGeometry::new(size.width, gutter, runtime.diff_mode);
             let viewport_width = geometry.viewport_width;
             let overflow = geometry.overflow(code_width);
-            let horizontal = runtime.diff_horizontal.clamp(0.0, overflow);
+            let horizontal = runtime.live_diff_horizontal().clamp(0.0, overflow);
             let layout = runtime
                 .diff_layout()
                 .expect("rendered comparison owns its row layout");
             let rows = layout.rows(runtime.diff_mode);
             let folded = layout.folded(runtime.diff_mode);
-            let visible = visible_diff_rows(rows, runtime.diff_viewport);
+            let mut viewport = runtime.live_diff_viewport();
+            if size.height.is_finite() && size.height > 0.0 {
+                runtime.diff_viewport_height.set(size.height);
+                viewport.height = size.height;
+            }
+            if viewport.height.is_finite() && viewport.height > 0.0 {
+                let max_offset = (rows.total_height() + crate::design::SCROLLBAR_GUTTER
+                    - viewport.height)
+                    .max(0.0);
+                viewport.offset = viewport.offset.clamp(0.0, max_offset);
+            }
+            let visible = visible_diff_rows(rows, viewport);
             let palette = DiffPalette::new(&cosmic::theme::active());
             let context = review.and_then(|review| {
                 let path = runtime.selected.as_ref()?.path.to_str()?;
@@ -15054,18 +15193,32 @@ fn diff_model_view<'a>(
                     horizontal: crate::design::scrollbar(),
                 })
                 .id(runtime.diff_scroll_id.clone())
-                .on_scroll(move |viewport| RepositoryAction::DiffViewport {
-                    card,
-                    offset: viewport.absolute_offset().y,
-                    height: viewport.bounds().height,
-                    horizontal: viewport.absolute_offset().x,
-                    user_initiated: false,
-                })
                 .height(Length::Fill)
                 .width(Length::Fill)
                 .into();
+            let change_offsets: Vec<f32> = model
+                .change_starts(runtime.diff_mode)
+                .iter()
+                .map(|row| rows.offset(folded.display(*row)))
+                .collect();
             Element::new(DiffScrollObserver {
                 content: scrollable,
+                policy: Some(DiffScrollPolicy::new(
+                    &runtime.diff_scroll_seen,
+                    rows,
+                    &visible,
+                    viewport,
+                    typography.line_height,
+                    horizontal,
+                    overflow,
+                    Some(DiffViewportReport {
+                        card,
+                        pending_anchor: runtime.pending_diff_anchor.is_some()
+                            || runtime.pending_diff_source.is_some(),
+                        current_change: runtime.diff_change,
+                        change_offsets,
+                    }),
+                )),
             })
         })
         .into()
@@ -15798,23 +15951,164 @@ struct DiffAccessibleText<'a> {
     lines: (Option<u32>, Option<u32>),
 }
 
-/// The scrollable reports layout clamps as well as input. Tag its viewport
-/// messages at the event boundary without capturing or dispatching extra input.
+/// Controls when [`DiffScrollObserver`] triggers a local relayout or emits a
+/// viewport message instead of rebuilding the whole window on every scroll step.
+struct DiffScrollPolicy<'a> {
+    seen: &'a Cell<Option<DiffScrollSeen>>,
+    mounted_height: f32,
+    safe_min_y: f32,
+    safe_max_y: f32,
+    all_mounted: bool,
+    mounted_horizontal: f32,
+    max_horizontal: f32,
+    diff_report: Option<DiffViewportReport>,
+}
+
+struct DiffViewportReport {
+    card: CardId,
+    pending_anchor: bool,
+    current_change: usize,
+    change_offsets: Vec<f32>,
+}
+
+impl<'a> DiffScrollPolicy<'a> {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        seen: &'a Cell<Option<DiffScrollSeen>>,
+        rows: &RowOffsets,
+        visible: &VisibleRows,
+        viewport: ListViewport,
+        line_height: f32,
+        mounted_horizontal: f32,
+        max_horizontal: f32,
+        diff_report: Option<DiffViewportReport>,
+    ) -> Self {
+        let total_rows = rows.len();
+        let all_mounted = visible.start == 0 && visible.end >= total_rows;
+        let mounted_height = if viewport.height.is_finite() && viewport.height > 0.0 {
+            viewport.height
+        } else {
+            INITIAL_VIEWPORT_HEIGHT
+        };
+        let margin = DIFF_SCROLL_REMOUNT_MARGIN_ROWS as f32 * line_height.max(1.0);
+        let safe_min_y = if visible.start == 0 {
+            0.0
+        } else {
+            rows.offset(visible.start) + margin
+        };
+        let safe_max_y = if visible.end >= total_rows {
+            f32::INFINITY
+        } else {
+            (rows.offset(visible.end) - margin - mounted_height).max(0.0)
+        };
+        Self {
+            seen,
+            mounted_height,
+            safe_min_y,
+            safe_max_y,
+            all_mounted,
+            mounted_horizontal,
+            max_horizontal,
+            diff_report,
+        }
+    }
+}
+
+#[derive(Default)]
+struct DiffScrollState {
+    modifiers: iced::keyboard::Modifiers,
+    last_seen: Option<DiffScrollSeen>,
+    last_policy_window: Option<(f32, f32, f32, f32)>,
+    last_relayout_for: Option<DiffScrollSeen>,
+    last_report_key: Option<(CardId, bool, usize)>,
+    last_reported_change: Option<usize>,
+    reported_pending_clear: bool,
+}
+
+struct OuterScrollableProbe {
+    seen: bool,
+    offset: iced::Vector,
+    height: f32,
+    wheel_animating: bool,
+}
+
+impl OuterScrollableProbe {
+    fn new() -> Self {
+        Self {
+            seen: false,
+            offset: iced::Vector::ZERO,
+            height: 0.0,
+            wheel_animating: false,
+        }
+    }
+}
+
+impl Operation for OuterScrollableProbe {
+    fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+        if !self.seen {
+            visit(self);
+        }
+    }
+    fn scrollable(
+        &mut self,
+        _: Option<&iced::widget::Id>,
+        bounds: iced::Rectangle,
+        _: iced::Rectangle,
+        translation: iced::Vector,
+        state: &mut dyn iced::advanced::widget::operation::Scrollable,
+    ) {
+        if !self.seen {
+            self.seen = true;
+            self.offset = translation;
+            self.height = bounds.height;
+            self.wheel_animating = state.is_wheel_animating();
+        }
+    }
+}
+
+/// Observes the diff scrollable locally without per-frame `on_scroll` messages:
+/// updates the live scroll cell, triggers a local `shell.invalidate_layout()`
+/// only when scrolling crosses the mounted overscan band or shifts horizontally,
+/// and publishes `DiffViewport` only when user input clears a pending anchor or
+/// crosses a hunk boundary (and still tags Shift-clicks on `ReviewLine`).
 struct DiffScrollObserver<'a> {
     content: Element<'a, RepositoryAction>,
+    policy: Option<DiffScrollPolicy<'a>>,
 }
 
 impl Widget<RepositoryAction, cosmic::Theme, cosmic::Renderer> for DiffScrollObserver<'_> {
     fn tag(&self) -> iced::advanced::widget::tree::Tag {
-        iced::advanced::widget::tree::Tag::of::<iced::keyboard::Modifiers>()
+        iced::advanced::widget::tree::Tag::of::<DiffScrollState>()
     }
     fn state(&self) -> iced::advanced::widget::tree::State {
-        iced::advanced::widget::tree::State::new(iced::keyboard::Modifiers::default())
+        iced::advanced::widget::tree::State::new(DiffScrollState::default())
     }
     fn children(&self) -> Vec<Tree> {
         vec![Tree::new(&self.content)]
     }
     fn diff(&mut self, tree: &mut Tree) {
+        let state = tree.state.downcast_mut::<DiffScrollState>();
+        if let Some(policy) = &self.policy {
+            let window = (
+                policy.mounted_height,
+                policy.safe_min_y,
+                policy.safe_max_y,
+                policy.mounted_horizontal,
+            );
+            if state.last_policy_window != Some(window) {
+                state.last_policy_window = Some(window);
+                state.last_relayout_for = None;
+            }
+            let report_key = policy
+                .diff_report
+                .as_ref()
+                .map(|r| (r.card, r.pending_anchor, r.current_change));
+            if state.last_report_key != report_key {
+                state.last_report_key = report_key;
+                state.reported_pending_clear = false;
+                state.last_reported_change = None;
+            }
+        }
         tree.diff_children(std::slice::from_mut(&mut self.content));
     }
     fn size(&self) -> iced::Size<Length> {
@@ -15852,62 +16146,50 @@ impl Widget<RepositoryAction, cosmic::Theme, cosmic::Renderer> for DiffScrollObs
         shell: &mut Shell<'_, RepositoryAction>,
         viewport: &iced::Rectangle,
     ) {
-        let modifiers = tree.state.downcast_mut::<iced::keyboard::Modifiers>();
+        let state = tree.state.downcast_mut::<DiffScrollState>();
         match event {
             iced::Event::Keyboard(iced::keyboard::Event::ModifiersChanged(value)) => {
-                *modifiers = *value
+                state.modifiers = *value
             }
             iced::Event::Window(iced::window::Event::Unfocused) => {
-                *modifiers = iced::keyboard::Modifiers::default()
+                state.modifiers = iced::keyboard::Modifiers::default()
             }
             _ => {}
         }
-        let extend = modifiers.shift();
-        let wheel_animating = matches!(
-            event,
-            iced::Event::Window(iced::window::Event::RedrawRequested(_))
-        ) && {
-            struct Animating {
-                seen: bool,
-                animating: bool,
-            }
-            impl Operation for Animating {
-                fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
-                    if !self.seen {
-                        visit(self);
-                    }
-                }
-                fn scrollable(
-                    &mut self,
-                    _: Option<&iced::widget::Id>,
-                    _: iced::Rectangle,
-                    _: iced::Rectangle,
-                    _: iced::Vector,
-                    state: &mut dyn iced::advanced::widget::operation::Scrollable,
-                ) {
-                    if !self.seen {
-                        self.seen = true;
-                        self.animating = state.is_wheel_animating();
-                    }
-                }
-            }
-            let mut check = Animating {
-                seen: false,
-                animating: false,
-            };
+        let extend = state.modifiers.shift();
+        let before = {
+            let mut probe = OuterScrollableProbe::new();
             self.content.as_widget_mut().operate(
                 &mut tree.children[0],
                 layout,
                 renderer,
-                &mut check,
+                &mut probe,
             );
-            check.animating
+            probe
         };
+        let wheel_animating = matches!(
+            event,
+            iced::Event::Window(iced::window::Event::RedrawRequested(_))
+        ) && before.wheel_animating;
         let user_initiated = wheel_animating
             || matches!(
                 event,
                 iced::Event::Mouse(_) | iced::Event::Touch(_) | iced::Event::Keyboard(_)
             );
+        if let Some(policy) = &self.policy
+            && state.last_seen.is_none()
+            && before.seen
+        {
+            // Seed `last_seen` from the mounted scrollable's initial state
+            // without overwriting `policy.seen` or triggering a relayout, so
+            // an async `scroll_to` restore or kept undrawn copy cannot be
+            // clobbered by an initial 0.0 offset.
+            state.last_seen = Some(DiffScrollSeen {
+                offset: before.offset.y.max(0.0),
+                height: before.height,
+                horizontal: before.offset.x.clamp(0.0, policy.max_horizontal),
+            });
+        }
         let mut messages = Vec::new();
         let mut local = Shell::new(&mut messages);
         if shell.is_event_captured() {
@@ -15936,6 +16218,88 @@ impl Widget<RepositoryAction, cosmic::Theme, cosmic::Renderer> for DiffScrollObs
             }
             message
         });
+
+        let Some(policy) = &self.policy else {
+            return;
+        };
+        let mut after = OuterScrollableProbe::new();
+        self.content
+            .as_widget_mut()
+            .operate(&mut tree.children[0], layout, renderer, &mut after);
+        if !after.seen {
+            return;
+        }
+        let horizontal = after.offset.x.clamp(0.0, policy.max_horizontal);
+        let now = DiffScrollSeen {
+            offset: after.offset.y.max(0.0),
+            height: after.height,
+            horizontal,
+        };
+        let previous = state.last_seen.replace(now);
+        let changed_since_last = previous.is_some_and(|prev| prev != now);
+        let before_y = before.offset.y.max(0.0);
+        let before_x = before.offset.x.clamp(0.0, policy.max_horizontal);
+        let moved_y_by_event = before.seen && (now.offset - before_y).abs() > 0.01;
+        let moved_x_by_event = before.seen && (now.horizontal - before_x).abs() > 0.01;
+        let moved_by_event = moved_y_by_event || moved_x_by_event;
+
+        if !changed_since_last && !moved_by_event {
+            return;
+        }
+        policy.seen.set(Some(now));
+
+        let horizontal_moved = (now.horizontal - policy.mounted_horizontal).abs() > 0.05;
+        let left_overscan = now.offset < policy.safe_min_y || now.offset > policy.safe_max_y;
+        let height_changed = !policy.all_mounted
+            && now.height > 0.0
+            && (now.height - policy.mounted_height).abs() > 1.0;
+
+        if (horizontal_moved || left_overscan || height_changed)
+            && state.last_relayout_for != Some(now)
+        {
+            state.last_relayout_for = Some(now);
+            shell.invalidate_layout();
+        }
+
+        if let Some(report) = &policy.diff_report {
+            if !report.pending_anchor {
+                state.reported_pending_clear = false;
+            }
+            let clears_pending = user_initiated
+                && moved_by_event
+                && report.pending_anchor
+                && !state.reported_pending_clear;
+            let new_change = if report.change_offsets.is_empty() {
+                report.current_change
+            } else {
+                report
+                    .change_offsets
+                    .partition_point(|&offset| offset <= now.offset + 0.5)
+                    .saturating_sub(1)
+            };
+            if new_change == report.current_change {
+                state.last_reported_change = None;
+            }
+            let crossed_change = user_initiated
+                && moved_y_by_event
+                && new_change != report.current_change
+                && state.last_reported_change != Some(new_change);
+            if clears_pending || crossed_change {
+                if clears_pending {
+                    state.reported_pending_clear = true;
+                }
+                if crossed_change {
+                    state.last_reported_change = Some(new_change);
+                }
+                shell.publish(RepositoryAction::DiffViewport {
+                    card: report.card,
+                    offset: now.offset,
+                    height: now.height,
+                    horizontal: now.horizontal,
+                    user_initiated: true,
+                });
+            }
+        }
     }
     fn draw(
         &self,
