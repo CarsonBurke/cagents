@@ -148,21 +148,22 @@ impl PaneHistory {
         first: usize,
     ) -> Option<Url> {
         let live = self.live.as_mut()?;
-        let current = first + current;
-        // An entry the host couldn't pass is the one the browser reported
-        // there before, or, for the current one, the page's own address,
-        // which reaches the pane whole.
+        let current = first.saturating_add(current);
+        // For the current entry, the page's own address reaches the pane
+        // whole; for any other entry the host couldn't pass, keep what the
+        // browser reported there before.
         let known = |live: &NavigationState, index: usize| {
-            live.engine_entry(index)
+            (index == current)
+                .then(|| live.url())
+                .or_else(|| live.engine_entry(index))
                 .filter(|url| **url != unavailable())
-                .or_else(|| (index == current).then(|| live.url()))
                 .cloned()
                 .unwrap_or_else(unavailable)
         };
         let list = (0..first)
             .map(|index| known(live, index))
             .chain(entries.iter().enumerate().map(|(offset, entry)| {
-                let index = first + offset;
+                let index = first.saturating_add(offset);
                 if wire::clipped(entry, wire::MAX_URL) {
                     return known(live, index);
                 }
@@ -376,6 +377,30 @@ mod tests {
             "x".repeat(wire::MAX_URL)
         ))
         .unwrap();
+        history.address(&mut restore, long.clone());
+        let entries = vec![
+            url("a").to_string(),
+            format!("{}…", "x".repeat(wire::MAX_URL)),
+        ];
+        assert_eq!(history.engine_history(&mut restore, entries, 1, 0), None);
+        assert_eq!(shown(&restore), (vec![url("a"), long.clone()], 1, long));
+    }
+
+    #[test]
+    fn a_clipped_current_address_replaces_a_stale_forward_entry() {
+        let mut restore = fresh("a");
+        let mut history = PaneHistory::default();
+        history.open(&mut restore);
+        report(&mut history, &mut restore, &["a"], 0);
+        report(&mut history, &mut restore, &["a", "b"], 1);
+        assert_eq!(history.traverse(&mut restore, -1), Some(Some(Step::Back)));
+        report(&mut history, &mut restore, &["a", "b"], 0);
+        let long = Url::parse(&format!(
+            "https://example.test/{}",
+            "x".repeat(wire::MAX_URL)
+        ))
+        .unwrap();
+        assert!(history.navigate(&mut restore, long.clone()));
         history.address(&mut restore, long.clone());
         let entries = vec![
             url("a").to_string(),

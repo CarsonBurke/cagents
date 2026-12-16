@@ -508,10 +508,15 @@ wrap_display_handler! {
                 && let Some(url) = text(url)
             {
                 host::send(Event::Address { pane: self.pane.0, url }, Vec::new());
-                // A committed load, or a page's `history.pushState`, which
-                // changes no loading state, has a new entry to report.
-                if let Some(browser) = browser.and_then(|browser| browser.host()) {
-                    send_history(self.pane.0, &browser);
+                // A page's `history.pushState`, which changes no loading
+                // state, has a new entry to report. Cross-document loads
+                // report theirs in `on_load_start`, after `Event::Document`,
+                // and again when loading finishes.
+                if let Some(browser) = browser
+                    && browser.is_loading() == 0
+                    && let Some(host) = browser.host()
+                {
+                    send_history(self.pane.0, &host);
                 }
             }
         }

@@ -264,6 +264,9 @@ impl NavigationState {
     /// and the card's entries behind the load still end with the window up
     /// to the engine's current entry, which the engine still shows.
     fn stoppable_window(&self) -> Option<usize> {
+        if self.engine_index != self.reported_index {
+            return None;
+        }
         let start = self.pending.as_ref()?.window_start?;
         let window = self.engine.get(start..=self.engine_index)?;
         let behind = self.back.len().checked_sub(window.len())?;
@@ -296,7 +299,7 @@ impl NavigationState {
         self.pending = Some(PendingLoad {
             url,
             reason: LoadReason::Navigate,
-            window_start: Some(self.window_start),
+            window_start: (self.engine_index == self.reported_index).then_some(self.window_start),
             from: self.load_origin(),
             waiting: false,
             replaced: Vec::new(),
@@ -792,6 +795,35 @@ mod tests {
             assert_eq!(shown(&state), (urls(&["a", "b", "c", "d", "e"]), 1));
             assert_eq!(state.url(), &url("b"));
             // The page then navigates by itself, which the card records.
+            let mut engine = state.engine_entries().to_vec();
+            engine.push(url("f"));
+            let last = engine.len() - 1;
+            assert_eq!(state.engine_history_changed(engine, last), None);
+            assert_eq!(shown(&state), (urls(&["a", "b", "f"]), 2));
+        }
+    }
+
+    #[test]
+    fn back_during_a_typed_load_after_an_uncommitted_back_loads_instead_of_stopping() {
+        for back_committed_first in [false, true] {
+            let mut state = replacing(&urls(&["a"]), 0);
+            report(&mut state, &["a"], 0);
+            report(&mut state, &["a", "b"], 1);
+            report(&mut state, &["a", "b", "c"], 2);
+            // Back is still in flight (`reported_index` is still `c`) when a
+            // typed address replaces it; Chromium drops the Back and starts
+            // loading `x` from `c`, so stopping `x` would leave Chromium on `c`.
+            assert_eq!(state.traverse(-1), Some(HistoryStep::Back));
+            assert!(state.navigate(url("x")));
+            assert_eq!(state.traverse(-1), Some(HistoryStep::Load(url("b"))));
+            if back_committed_first {
+                report(&mut state, &["a", "b", "c"], 1);
+                report(&mut state, &["a", "b", "b"], 2);
+            } else {
+                report(&mut state, &["a", "b", "c", "b"], 3);
+            }
+            assert_eq!(shown(&state), (urls(&["a", "b", "x"]), 1));
+            assert_eq!(state.url(), &url("b"));
             let mut engine = state.engine_entries().to_vec();
             engine.push(url("f"));
             let last = engine.len() - 1;

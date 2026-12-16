@@ -164,6 +164,10 @@
   return function (x, y) {
     if (typeof x !== 'number' || typeof y !== 'number') return;
     finishRestore();
+    // The UI already holds (x, y) as this reopened page's scroll; if the
+    // restore ends elsewhere — including (0, 0) — send() must report it.
+    reportedX = x;
+    reportedY = y;
     restoring = { x, y, observer: null, watched: [null, null], giveUp: 0 };
     giveUpIn(get(currentDocument(), readyStateOf) === 'complete' ? AFTER_LOAD : LONGEST_RESTORE);
     attempt();

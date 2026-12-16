@@ -649,7 +649,10 @@ fn a_page_its_agent_left_warns_of_the_agents_code_until_the_person_loads_it_anew
     assert!(app.agent_code_warning(card, browser).is_some());
     // Asking to reload isn't reloading: the page might never go.
     drop(app.update(Message::BrowserReload(card)));
-    assert_eq!(app.browser_agents.lingering[&browser], Some(Reload));
+    assert_eq!(
+        app.browser_agents.lingering[&browser].map(|load| load.arrival),
+        Some(Reload)
+    );
     for arrival in [Typed, Other] {
         app.browser_document_started(card, arrival);
         assert!(app.agent_code_warning(card, browser).is_some());
@@ -857,6 +860,48 @@ fn stepping_forward_onto_the_agents_entries_warns_again() {
         assert!(app.agent_code_warning(card, browser).is_some(), "{after}");
         crate::browser::assume_profiles_separate(None);
     }
+}
+
+#[cfg(feature = "integrated-browser")]
+#[test]
+fn typing_an_address_with_optimistic_history_clears_and_keeps_clear_of_the_warning() {
+    use crate::browser::DocumentArrival::Typed;
+    // After takeover at [a], typing `b` publishes [a, b] at index 1 ahead of
+    // DocumentStarted(Typed); committing `b` must clear the warning and stay
+    // clear when post-commit history repeats [a, b] at index 1.
+    let (mut app, card, browser) = running_agent_page();
+    history(&mut app, card, &["a"], 0);
+    set_control(&mut app, BrowserControl::Person);
+    if let Some(CardRuntime::Browser(runtime)) = app.cards.get_mut(&card) {
+        runtime.address = BrowserAddress::user_input("https://example.test/b".into());
+    }
+    drop(app.update(Message::BrowserNavigate(card)));
+    // Optimistic history published by the engine on FreshNavigate.
+    history(&mut app, card, &["a", "b"], 1);
+    app.browser_document_started(card, Typed);
+    assert_eq!(app.agent_code_warning(card, browser), None);
+    // Post-commit history from on_load_start repeats [a, b] at index 1.
+    history(&mut app, card, &["a", "b"], 1);
+    assert_eq!(app.agent_code_warning(card, browser), None);
+    // Stepping back onto the agent's `a` warns again.
+    history(&mut app, card, &["a", "b"], 0);
+    assert!(app.agent_code_warning(card, browser).is_some());
+    crate::browser::assume_profiles_separate(None);
+
+    // On a clean page with one agent forward entry ahead ([a, b], at 0),
+    // typing `c` publishes [a, c] at index 1 ahead of DocumentStarted(Typed);
+    // it must stay clean rather than warning as a forward step onto `b`.
+    let (mut app, card, browser) = reloaded_agent_page(&["a", "b"], 0);
+    if let Some(CardRuntime::Browser(runtime)) = app.cards.get_mut(&card) {
+        runtime.address = BrowserAddress::user_input("https://example.test/c".into());
+    }
+    drop(app.update(Message::BrowserNavigate(card)));
+    history(&mut app, card, &["a", "c"], 1);
+    assert_eq!(app.agent_code_warning(card, browser), None);
+    app.browser_document_started(card, Typed);
+    history(&mut app, card, &["a", "c"], 1);
+    assert_eq!(app.agent_code_warning(card, browser), None);
+    crate::browser::assume_profiles_separate(None);
 }
 
 #[cfg(feature = "integrated-browser")]

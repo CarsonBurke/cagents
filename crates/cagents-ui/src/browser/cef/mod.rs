@@ -1339,6 +1339,7 @@ impl Client {
             Event::Terminated { reason, .. } | Event::SoftwareNeeded { reason, .. } => {
                 // The browser outlives its page's process; close it too.
                 close = card.pane.take();
+                card.history.close(&mut card.restore);
                 gone(self.relay.as_ref(), card);
                 card.surface = None;
                 card.fault(reason);
@@ -1347,6 +1348,7 @@ impl Client {
                 // A browser the card closed is no longer its pane, so this
                 // is one the page closed itself.
                 card.pane = None;
+                card.history.close(&mut card.restore);
                 gone(self.relay.as_ref(), card);
                 card.surface = None;
                 card.events.semantic(BrowserEvent::InputMethod(None));
