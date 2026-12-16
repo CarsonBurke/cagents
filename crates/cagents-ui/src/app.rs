@@ -5,6 +5,8 @@ mod automation_pane;
 mod automation_ui;
 mod branch_ui;
 #[cfg(feature = "integrated-browser")]
+mod browser_clipboard;
+#[cfg(feature = "integrated-browser")]
 mod browser_import_ui;
 #[cfg(feature = "integrated-browser")]
 mod browser_menu;
@@ -4729,6 +4731,8 @@ pub enum Message {
         action: browser_menu::Action,
     },
     #[cfg(feature = "integrated-browser")]
+    BrowserClipboard(browser_clipboard::Action),
+    #[cfg(feature = "integrated-browser")]
     ChromePopup(chrome_popup::Action),
     #[cfg(feature = "integrated-browser")]
     ChromeTip(chrome_tip::Action),
@@ -5720,6 +5724,9 @@ pub struct Cagents {
     /// The context menu open over a browser page, if any.
     #[cfg(feature = "integrated-browser")]
     browser_menu: browser_menu::State,
+    /// Pages' questions whether they may read the clipboard.
+    #[cfg(feature = "integrated-browser")]
+    browser_clipboard: browser_clipboard::State,
     /// The chrome popup shown as a surface of its own, if one is.
     #[cfg(feature = "integrated-browser")]
     chrome_popup: chrome_popup::State,
@@ -13193,6 +13200,13 @@ impl Cagents {
                             .map(cosmic::Action::App),
                     );
                 }
+                DelegateRequest::ClipboardPermission {
+                    id: request,
+                    origin,
+                    embedder,
+                } => {
+                    tasks.push(self.ask_browser_clipboard_read(id, request, origin, embedder));
+                }
                 DelegateRequest::ClipboardWrite { text } => {
                     chat_ui::invalidate_copy_intent();
                     tasks.push(iced::clipboard::write(text).map(cosmic::Action::App));
@@ -13331,6 +13345,8 @@ impl Cagents {
                 }
             }
             BrowserEvent::DocumentStarted(arrival) => {
+                // The page that asked is gone.
+                self.refuse_browser_clipboard_read(id);
                 tasks.push(self.browser_menu_document_started(id));
                 self.browser_document_started(id, arrival);
             }
@@ -13613,6 +13629,7 @@ impl Cagents {
             let mut rows: Vec<Element<'a, Message>> =
                 vec![toolbar, crate::design::horizontal_rule()];
             rows.extend(self.browser_agent_notices(id, session.id));
+            rows.extend(self.browser_clipboard_question(id));
             if browser_runtime.is_some_and(|browser| browser.address_error) {
                 rows.push(
                     crate::design::caption("Invalid URL — edit the address and try again.").into(),
@@ -18822,6 +18839,8 @@ impl Application for Cagents {
             #[cfg(feature = "integrated-browser")]
             browser_menu: browser_menu::State::default(),
             #[cfg(feature = "integrated-browser")]
+            browser_clipboard: browser_clipboard::State::default(),
+            #[cfg(feature = "integrated-browser")]
             chrome_popup: chrome_popup::State::default(),
             #[cfg(feature = "integrated-browser")]
             chrome_tip: chrome_tip::State::default(),
@@ -22014,6 +22033,8 @@ impl Cagents {
             Message::BrowserImport(action) => self.update_browser_import(action),
             #[cfg(feature = "integrated-browser")]
             Message::BrowserMenu { popup, action } => self.update_browser_menu(popup, action),
+            #[cfg(feature = "integrated-browser")]
+            Message::BrowserClipboard(action) => self.update_browser_clipboard(action),
             #[cfg(feature = "integrated-browser")]
             Message::ChromePopup(action) => self.update_chrome_popup(action),
             #[cfg(feature = "integrated-browser")]

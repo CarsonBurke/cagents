@@ -471,8 +471,9 @@ pub enum Request {
         pane: PaneId,
         connected: bool,
     },
-    /// The system clipboard's text, answering [`Event::ClipboardRead`];
-    /// `None` when it holds none. Empty with a memfd attached when longer
+    /// The system clipboard's text, answering [`Event::ClipboardRead`] or,
+    /// once the person allows it, [`Event::ClipboardPermission`]; `None`
+    /// when it holds none or the person refused. Empty with a memfd attached when longer
     /// than [`MAX_INLINE_TEXT`].
     Paste {
         pane: PaneId,
@@ -867,6 +868,18 @@ pub enum Event {
         pane: PaneId,
         id: u64,
     },
+    /// The focused frame of the pane, just clicked or typed in, asks to
+    /// read the clipboard with `navigator.clipboard.read` or `readText`.
+    /// The UI asks the person whether `origin` may, and answers with
+    /// [`Request::Paste`]: the system clipboard's text if they allow it,
+    /// `None` if not. `embedder` is the page's own origin when the frame
+    /// asking is embedded from another.
+    ClipboardPermission {
+        pane: PaneId,
+        id: u64,
+        origin: String,
+        embedder: Option<String>,
+    },
     /// The person asked for a context menu over the page, which the page
     /// did not cancel: the UI shows its own and answers with
     /// [`Request::ContextMenu`]. `x` and `y` are where, in physical pixels
@@ -1116,6 +1129,13 @@ impl Event {
             } => bound_history(entries, current, first),
             Self::Scrolled { scroll, .. } => *scroll = scroll.bounded(),
             Self::ClipboardWrite { text, .. } if text.len() > MAX_INLINE_TEXT => text.clear(),
+            Self::ClipboardPermission {
+                origin, embedder, ..
+            } => {
+                for text in std::iter::once(origin).chain(embedder) {
+                    clip(text, MAX_TEXT);
+                }
+            }
             Self::Refused { scheme: text, .. } => clip(text, MAX_SCHEME),
             Self::Target { target, .. } => clip(target, MAX_TARGET_ID),
             Self::Download { state, .. } => match state {
@@ -1158,6 +1178,7 @@ impl Event {
             | Self::TextInput { pane, .. }
             | Self::ClipboardWrite { pane, .. }
             | Self::ClipboardRead { pane, .. }
+            | Self::ClipboardPermission { pane, .. }
             | Self::Target { pane, .. }
             | Self::Terminated { pane, .. }
             | Self::SoftwareNeeded { pane, .. }
@@ -1687,6 +1708,12 @@ mod tests {
             Event::ClipboardRead {
                 pane: PaneId(3),
                 id: 9,
+            },
+            Event::ClipboardPermission {
+                pane: PaneId(3),
+                id: 10,
+                origin: "https://editor.example".into(),
+                embedder: Some("https://example.com".into()),
             },
         ];
         for event in events {

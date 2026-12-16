@@ -304,7 +304,7 @@ pub struct DelegateRequestId(pub u64);
 
 impl DelegateRequestId {
     /// Clipboard replies outlive individual webviews and CEF host processes.
-    pub(super) fn clipboard() -> Self {
+    pub(crate) fn clipboard() -> Self {
         static NEXT_CLIPBOARD_REQUEST: AtomicU64 = AtomicU64::new(1);
         Self(NEXT_CLIPBOARD_REQUEST.fetch_add(1, Ordering::Relaxed))
     }
@@ -314,6 +314,17 @@ impl DelegateRequestId {
 pub enum DelegateRequest {
     ClipboardRead {
         id: DelegateRequestId,
+    },
+    /// The page's focused frame, just clicked or typed in, asks to read
+    /// the clipboard with `navigator.clipboard`. The window asks the person
+    /// whether `origin` may, and answers with `respond_clipboard`: the
+    /// clipboard's text if they allow it, an error if not. `embedder`
+    /// is the page's own origin when the frame is embedded from another.
+    /// Only CEF asks.
+    ClipboardPermission {
+        id: DelegateRequestId,
+        origin: String,
+        embedder: Option<String>,
     },
     ClipboardWrite {
         text: String,

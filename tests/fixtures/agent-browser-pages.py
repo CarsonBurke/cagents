@@ -99,6 +99,27 @@ reached.addEventListener("load", () => reached.contentDocument.body.dataset.reac
 """
 
 
+# A button that reads the clipboard with navigator.clipboard.readText, which
+# the person is asked about, and what the read gave or why it failed.
+CLIPBOARD_READ_PAGE = """<!doctype html>
+<html><head><title>Clipboard read</title></head>
+<body style="font: 28px sans-serif; margin: 24px">
+<button id="read" style="font: 28px sans-serif; padding: 12px 20px">Read the clipboard</button>
+<p>Read: <output id="result" style="font-weight: bold">nothing yet</output></p>
+<script>
+const result = document.getElementById("result");
+document.getElementById("read").addEventListener("click", () => {
+  result.textContent = "waiting";
+  navigator.clipboard.readText().then(
+    (text) => { result.textContent = JSON.stringify(text); },
+    (error) => { result.textContent = error.name + ": " + error.message; },
+  );
+});
+</script>
+</body></html>
+"""
+
+
 # Text to select and fields to paste or drop it into: on the page, and in a
 # sandboxed frame that runs no scripts. The PDF at /doc.pdf has a line of its
 # own to select and copy. An image and an area that keeps its context menu to
@@ -365,6 +386,9 @@ class Pages(http.server.BaseHTTPRequestHandler):
             return
         if self.path == "/clipboard":
             self.respond(CLIPBOARD_PAGE.encode())
+            return
+        if self.path == "/clipboard-read":
+            self.respond(CLIPBOARD_READ_PAGE.encode())
             return
         if self.path == "/selection":
             self.respond(SELECTION_PAGE.encode())

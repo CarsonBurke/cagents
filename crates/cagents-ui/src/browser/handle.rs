@@ -791,6 +791,19 @@ impl BrowserHandle {
             .collect()
     }
 
+    /// The clipboard answers sent to the page so far, in order.
+    #[cfg(test)]
+    pub(crate) fn sent_clipboard_answers(
+        &self,
+    ) -> Vec<(DelegateRequestId, Result<String, String>)> {
+        std::iter::from_fn(|| self.mailbox.try_recv())
+            .filter_map(|command| match command {
+                Command::ClipboardText { id, result } => Some((id, result)),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// Sets the full physical size Servo renders at, independently of how much
     /// of it is presented.
     pub fn resize(&self, viewport: PhysicalViewport) -> Result<(), BrowserError> {

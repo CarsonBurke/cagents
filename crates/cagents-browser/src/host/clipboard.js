@@ -2,7 +2,9 @@
 // stays in this closure: bridge('copy', text, selection) puts text on the
 // system clipboard, selection saying it is the page's selection rather than
 // text the page chose; bridge('paste') asks for the system clipboard's text
-// and returns a token the returned function is later called with.
+// and bridge('read') asks the person whether the page may have it. Each
+// returns a token the returned function is later called with, with the text,
+// or null, and for a read, true.
 //
 // The page runs after this and may replace any built-in, so everything used
 // later is taken now and called through `apply`.
@@ -69,6 +71,13 @@
   const policyOf = getter(Document.prototype, 'permissionsPolicy');
   const featurePolicyOf = getter(Document.prototype, 'featurePolicy');
   const Policy = view.PermissionsPolicy || view.FeaturePolicy;
+  const navigatorObject = view.navigator;
+  const userActivationOf = getter(Navigator.prototype, 'userActivation');
+  const UserActivationClass = view.UserActivation;
+  const activeOf = UserActivationClass ? getter(UserActivationClass.prototype, 'isActive') : () => false;
+  const PromiseClass = Promise;
+  const BlobClass = Blob;
+  const ClipboardItemClass = view.ClipboardItem;
   const allowsFeature = Policy && Policy.prototype.allowsFeature;
   const listen = (type, listener, capture) => apply(addListener, view, [type, listener, capture]);
 
@@ -156,6 +165,8 @@
   // A middle click pastes Chromium's selection buffer, which the whole
   // browser would share, so that paste is refused outright.
   const pastes = create(null);
+  // Reads waiting for the person's answer, by token.
+  const reads = create(null);
   let middleClick = false;
   listen(
     'mouseup',
@@ -190,7 +201,10 @@
 
   // navigator.clipboard writes text the same way, from a focused document
   // the permissions policy lets write, as Chromium requires. Other kinds of
-  // content can't reach the system, and the clipboard isn't read.
+  // content can't reach the system. It reads text only from a focused
+  // document the policy lets read, just after a click or key in it, and
+  // only once the person allows it: the browser process checks again and
+  // has the UI ask them.
   // The methods go on the instance: Blink fills in the clipboard's prototype
   // after this runs. Its own methods, still on the prototype, reach only
   // Chromium's clipboard, never the system's.
@@ -204,18 +218,33 @@
         return false;
       }
     };
-    const allowed = () => {
+    const allowed = (feature) => {
       try {
         const doc = currentDocument();
         const policy = get(doc, policyOf) || get(doc, featurePolicyOf);
-        return !policy || !allowsFeature || apply(allowsFeature, policy, ['clipboard-write']);
+        return !policy || !allowsFeature || apply(allowsFeature, policy, [feature]);
+      } catch (_) {
+        return false;
+      }
+    };
+    const activated = () => {
+      try {
+        return apply(activeOf, get(navigatorObject, userActivationOf), []) === true;
       } catch (_) {
         return false;
       }
     };
     const refusal = () => {
-      if (!allowed()) return 'Writing to the clipboard is not allowed here.';
+      if (!allowed('clipboard-write')) return 'Writing to the clipboard is not allowed here.';
       if (!focused()) return 'Document is not focused.';
+      return null;
+    };
+    const readRefusal = () => {
+      if (!allowed('clipboard-read')) return 'Reading the clipboard is not allowed here.';
+      if (!focused()) return 'Document is not focused.';
+      if (!activated()) return 'Reading the clipboard needs a click or key press first.';
+      // A document that runs no listeners can't be given the answer.
+      if (!live()) return 'This document cannot read the clipboard.';
       return null;
     };
     const define = (name, value) =>
@@ -248,12 +277,20 @@
         },
       ]);
     });
-    const unreadable = () => refuse('This page cannot read the clipboard.');
+    const ask = (items) => {
+      const refused = readRefusal();
+      if (refused) return refuse(refused);
+      const token = bridge('read');
+      if (typeof token !== 'number') return refuse('The clipboard could not be read.');
+      return new PromiseClass((done, fail) => {
+        reads[token] = { done, fail, items };
+      });
+    };
     define('readText', function readText() {
-      return unreadable();
+      return ask(false);
     });
     define('read', function read() {
-      return unreadable();
+      return ask(true);
     });
   }
 
@@ -279,8 +316,30 @@
   };
   if (!live()) return null;
 
-  // Finishes a paste with the system clipboard's text, or null for none.
-  const finishPaste = function (token, text) {
+  // Answers a read with the system clipboard's text, or null when the
+  // person refused it or it holds none.
+  const finishRead = (token, text) => {
+    const read = reads[token];
+    delete reads[token];
+    if (!read) return;
+    if (typeof text !== 'string') {
+      read.fail(new Exception('Reading the clipboard was not allowed.', 'NotAllowedError'));
+    } else if (!read.items) {
+      read.done(text);
+    } else if (ClipboardItemClass) {
+      read.done([new ClipboardItemClass({ 'text/plain': new BlobClass([text], { type: 'text/plain' }) })]);
+    } else {
+      read.fail(new Exception('The clipboard could not be read.', 'NotAllowedError'));
+    }
+  };
+
+  // Finishes a paste with the system clipboard's text, or null for none;
+  // with `read`, a read instead.
+  const finishPaste = function (token, text, read) {
+    if (read === true) {
+      finishRead(token, text);
+      return;
+    }
     const paste = pastes[token];
     delete pastes[token];
     if (!paste || typeof text !== 'string' || !get(paste.target, isConnected)) return;

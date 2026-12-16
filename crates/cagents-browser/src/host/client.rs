@@ -871,10 +871,16 @@ wrap_permission_handler! {
             _browser: Option<&mut Browser>,
             _prompt_id: u64,
             _requesting_origin: Option<&CefString>,
-            _requested_permissions: u32,
+            requested_permissions: u32,
             callback: Option<&mut PermissionPromptCallback>,
         ) -> ::std::os::raw::c_int {
-            if !host::driven(self.pane.0) {
+            // Chromium asks about its clipboard only when a page calls the
+            // clipboard's own methods around the frame's script, which
+            // would read Chromium's clipboard rather than the system's,
+            // and an allowance here would stay in the profile. The script's
+            // reads are asked about in the UI instead.
+            let clipboard = requested_permissions & PermissionRequestTypes::CLIPBOARD.get_raw() != 0;
+            if !host::driven(self.pane.0) && !clipboard {
                 return 0;
             }
             if let Some(callback) = callback {
@@ -1109,6 +1115,9 @@ wrap_client! {
                 render::PASTE_MESSAGE if arguments.get_type(0) == ValueType::INT => {
                     let frame_id = CefString::from(&frame.identifier()).to_string();
                     host::paste_requested(pane, frame_id, arguments.int(0));
+                }
+                render::READ_MESSAGE if arguments.get_type(0) == ValueType::INT => {
+                    host::read_requested(pane, frame, arguments.int(0));
                 }
                 _ => return 0,
             }
