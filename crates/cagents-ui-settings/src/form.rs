@@ -809,6 +809,10 @@ impl SettingsDraft {
         self.account_usage_display
     }
 
+    pub fn composer_status_bar(&self) -> settings::ComposerStatusBar {
+        self.composer_status_bar
+    }
+
     pub fn confirmation(&self, kind: settings::Confirmation) -> Option<bool> {
         self.confirmations.get(&kind).copied()
     }

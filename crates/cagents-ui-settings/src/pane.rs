@@ -862,6 +862,14 @@ fn settings_category_controls<'a>(
             let status_bar_toggles = settings::ComposerStatusBarItem::ALL
                 .into_iter()
                 .map(|item| {
+                    let synonyms = match item {
+                        settings::ComposerStatusBarItem::Branch => "git worktree",
+                        settings::ComposerStatusBarItem::Account => "usage ring provider",
+                        settings::ComposerStatusBarItem::Model => "reasoning effort",
+                        settings::ComposerStatusBarItem::Permissions => "approval mode",
+                        settings::ComposerStatusBarItem::Context => "tokens usage ring",
+                        settings::ComposerStatusBarItem::Cost => "dollars spend price",
+                    };
                     settings_widgets::toggle(
                         item.label(),
                         item.description(),
@@ -872,7 +880,7 @@ fn settings_category_controls<'a>(
                         },
                     )
                     .keywords(format!(
-                        "composer status bar footer {} cost dollars spend branch git",
+                        "composer status bar footer {} {synonyms}",
                         item.key()
                     ))
                 })
@@ -3492,5 +3500,15 @@ mod keyboard_table_tests {
                 item.label()
             );
         }
+        let cost_only = announced(
+            SettingsCategory::General,
+            "dollars",
+            DictationSettings::default(),
+        );
+        assert!(find(&cost_only, "Cost").enabled);
+        assert!(
+            !cost_only.iter().any(|control| control.name == "Branch"),
+            "searching dollars should narrow to Cost: {cost_only:#?}"
+        );
     }
 }

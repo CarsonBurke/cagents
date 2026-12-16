@@ -2692,7 +2692,8 @@ impl Cagents {
                 .projects
                 .iter()
                 .flat_map(|project| project.worktrees.iter())
-                .find(|worktree| worktree.path == directory)
+                .filter(|worktree| directory.starts_with(&worktree.path))
+                .max_by_key(|worktree| worktree.path.components().count())
                 .and_then(|worktree| worktree.branch.clone()),
         }
     }
@@ -6547,19 +6548,19 @@ impl Runtime {
             } else {
                 label
             };
-            status.push(bounded(
-                footer_cell(
-                    widget::row::with_children(vec![
-                        crate::ui_controls::passive_icon(crate::sidebar::worktree_icon(), 12),
-                        label.into(),
-                    ])
-                    .spacing(step::GAP_XS)
-                    .align_y(Alignment::Center),
-                ),
-                branch,
-                "Branch",
-                fit.label_limit(),
-            ));
+            let cell = footer_cell(
+                widget::row::with_children(vec![
+                    crate::ui_controls::passive_icon(crate::sidebar::worktree_icon(), 12),
+                    label.into(),
+                ])
+                .spacing(step::GAP_XS)
+                .align_y(Alignment::Center),
+            );
+            status.push(if fit == FooterFit::Wide {
+                bounded(cell, branch, "Branch", fit.label_limit())
+            } else {
+                crate::interaction::tooltip_above(cell, format!("Branch: {branch}"))
+            });
         }
         let mut engine = Vec::new();
         if !self.closed_elsewhere {
