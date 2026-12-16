@@ -119,7 +119,8 @@ internal fun rememberPhotoSources(watch: ConversationWatch, limit: Int, tell: (S
             },
             choosePhotos = {
                 val request = PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-                val room = latestLimit - watch.images.size - watch.preparing
+                // Where only one goes, a new one takes the place of the one there.
+                val room = if (latestLimit == 1) 1 else latestLimit - watch.images.size - watch.preparing
                 when {
                     room <= 0 -> tell(photoLimitNote(latestLimit))
                     room == 1 -> one.launch(request)
