@@ -866,6 +866,12 @@ pub enum Action {
     /// Takes a waiting message back into the composer to be revised: the one
     /// named, or the newest that can be taken back.
     TakeBackQueued(Target, Option<QueueEntry>),
+    /// Takes every waiting message that can come back into the composer,
+    /// in the order they wait, ahead of the draft.
+    TakeBackAllQueued(Target),
+    /// Folds the queue docked on the composer down to its heading, or opens
+    /// it again.
+    ToggleQueue(Target),
     RemoveQueued(Target, QueueEntry),
     /// Hands everything the provider holds queued to the running turn now,
     /// without stopping its subagents.
@@ -1513,6 +1519,8 @@ impl Action {
             Self::CopyQueued(..) => "CopyQueued",
             Self::Latest(..) => "Latest",
             Self::TakeBackQueued(..) => "TakeBackQueued",
+            Self::TakeBackAllQueued(..) => "TakeBackAllQueued",
+            Self::ToggleQueue(..) => "ToggleQueue",
             Self::RemoveQueued(..) => "RemoveQueued",
             Self::SendQueuedNow(..) => "SendQueuedNow",
             Self::DismissRestoredWaiting(..) => "DismissRestoredWaiting",
@@ -1787,6 +1795,8 @@ impl Action {
             | Self::RemoveAttachment(target, ..)
             | Self::ComposerUndo(target, _)
             | Self::TakeBackQueued(target, _)
+            | Self::TakeBackAllQueued(target)
+            | Self::ToggleQueue(target)
             | Self::RemoveQueued(target, _)
             | Self::SendQueuedNow(target)
             | Self::Model(target, _)
@@ -4516,7 +4526,62 @@ struct Recall {
     /// Whether the text comes back to the composer, rather than only
     /// leaving the queue.
     returns: bool,
+    /// The take-back of every waiting message it was asked back with, and
+    /// its place among them, where it was.
+    batch: Option<BatchMember>,
 }
+
+/// One message of a [`RecallBatch`]: the batch, and where it waited among
+/// the messages the batch takes back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BatchMember {
+    batch: u64,
+    place: usize,
+}
+
+/// Every waiting message taken back at once, which go ahead of the draft in
+/// the order they waited. Held follow-ups come back at once, but each of
+/// the provider's comes back only once the provider lets go of it, and
+/// those answers can come in any order, so each is placed after those of
+/// the batch that waited ahead of it and are already back.
+#[derive(Debug)]
+struct RecallBatch {
+    id: u64,
+    /// The draft up to the end of the last of them back, and the files up
+    /// to its last: while the draft still starts with these, an edit since
+    /// (typing on after them, say) has not moved what `placed` points into.
+    prefix: String,
+    prefix_files: Vec<Attachment>,
+    /// Each one back so far: its place in the queue, and where its text and
+    /// files end in the draft.
+    placed: Vec<Placed>,
+    /// How the first of them back waited, which is how sending the draft
+    /// again queues it.
+    resend: Option<(usize, PromptMode)>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Placed {
+    place: usize,
+    bytes: usize,
+    files: usize,
+}
+
+impl RecallBatch {
+    fn new(id: u64) -> Self {
+        Self {
+            id,
+            prefix: String::new(),
+            prefix_files: Vec::new(),
+            placed: Vec::new(),
+            resend: None,
+        }
+    }
+}
+
+/// What separates messages taken back together from each other and from
+/// the draft they go ahead of: a blank line, so each reads as its own.
+const TAKEN_BACK_SEPARATOR: &str = "\n\n";
 
 impl Recall {
     /// What the composer says when the provider didn't let go of this
@@ -4905,6 +4970,12 @@ pub(super) struct Runtime {
     /// Provider queue entries already back in the composer, hidden until the
     /// provider's own listing drops them.
     taken_back: Vec<String>,
+    /// Where the messages taken back together are going in the draft.
+    recall_batch: Option<RecallBatch>,
+    /// The last [`RecallBatch`] id given out.
+    recall_batches: u64,
+    /// Whether the queue docked on the composer is folded to its heading.
+    queue_collapsed: bool,
     restored_queue: Option<RestoredQueue>,
     complete_exit_queue: bool,
     /// How the draft was queued before it was taken back, which is how
@@ -6323,7 +6394,17 @@ impl Runtime {
                         }
                         chat::QueueDelivery::NextTurn => PromptMode::Queue,
                     };
-                    self.take_back(&recall.message.text, recall.message.attachments, queued);
+                    match recall.batch {
+                        Some(member) => self.return_to_batch(
+                            member,
+                            &recall.message.text,
+                            recall.message.attachments,
+                            queued,
+                        ),
+                        None => {
+                            self.take_back(&recall.message.text, recall.message.attachments, queued)
+                        }
+                    }
                     self.taken_back.push(recall.message.id);
                 }
                 Some(_) => kept = Some(recall.refused(label, listed, None)),
@@ -6338,6 +6419,196 @@ impl Runtime {
         if let Some(kept) = kept {
             self.note_attempt(kept);
         }
+        // Once every message of a batch has been answered, where the rest
+        // would go no longer matters.
+        if let Some(batch) = &self.recall_batch
+            && !self
+                .recalling
+                .iter()
+                .any(|recall| recall.batch.is_some_and(|member| member.batch == batch.id))
+        {
+            self.recall_batch = None;
+        }
+    }
+
+    /// Whether any waiting message can come back to the composer now, or is
+    /// already on its way there, which a take-back of them all then says.
+    fn can_take_back_all(&self) -> bool {
+        !self.recalling.is_empty()
+            || self
+                .followups
+                .iter()
+                .any(|followup| !self.followup_sending(followup.id))
+            || self.snapshot.queued_messages.iter().any(|message| {
+                !self.queue_taken_back(&message.id) && self.provider_take_back(message)
+            })
+    }
+
+    /// Starts taking back every waiting message that can come back, in the
+    /// order they wait: what the provider holds, then the follow-ups held
+    /// here, which go after it. The follow-ups come back now, ahead of the
+    /// draft; returns the provider's, each with its place in the batch, for
+    /// the caller to ask back. One already with the agent, on its way to it
+    /// or back, or too large to edit here stays where it is.
+    fn begin_take_back_all(&mut self) -> (u64, Vec<(usize, chat::QueuedMessage)>) {
+        self.recall_batches = self.recall_batches.wrapping_add(1);
+        let id = self.recall_batches;
+        self.recall_batch = Some(RecallBatch::new(id));
+        let provider: Vec<chat::QueuedMessage> = self
+            .snapshot
+            .queued_messages
+            .iter()
+            .filter(|message| {
+                !self.queue_taken_back(&message.id) && self.provider_take_back(message)
+            })
+            .cloned()
+            .collect();
+        let held: Vec<u64> = self
+            .followups
+            .iter()
+            .filter(|followup| !self.followup_sending(followup.id))
+            .map(|followup| followup.id)
+            .collect();
+        let first_held = provider.len();
+        for (offset, followup_id) in held.into_iter().enumerate() {
+            let Some(index) = self
+                .followups
+                .iter()
+                .position(|followup| followup.id == followup_id)
+            else {
+                continue;
+            };
+            let followup = self.followups.remove(index);
+            self.return_to_batch(
+                BatchMember {
+                    batch: id,
+                    place: first_held + offset,
+                },
+                &followup.text,
+                followup.attachments,
+                PromptMode::Queue,
+            );
+        }
+        (id, provider.into_iter().enumerate().collect())
+    }
+
+    /// Puts a message of the batch `member` names back in the draft: after
+    /// those of its batch that waited ahead of it and are already back, or
+    /// ahead of the draft when none are, each set apart by a blank line.
+    /// Its files go the same way among the draft's. The draft and its own
+    /// files stay, after the batch.
+    fn return_to_batch(
+        &mut self,
+        member: BatchMember,
+        text: &str,
+        attachments: Vec<Attachment>,
+        queued: PromptMode,
+    ) {
+        if self.history.recalling_recoverable() {
+            self.restore_unsent_after_recall();
+        }
+        let mut batch = self
+            .recall_batch
+            .take()
+            .filter(|batch| batch.id == member.batch)
+            .unwrap_or_else(|| RecallBatch::new(member.batch));
+        let mut draft = self.unsent_text();
+        let mut files = self.unsent_attachments().to_vec();
+        // An edit inside what came back, or running on from its last, may
+        // have moved what the batch points into. What comes back then goes
+        // ahead of the draft, as a single take-back does, and nothing is
+        // lost.
+        let intact = draft.strip_prefix(&batch.prefix).is_some_and(|rest| {
+            batch.prefix.is_empty() || rest.is_empty() || rest.starts_with(TAKEN_BACK_SEPARATOR)
+        });
+        if !intact || !files.starts_with(&batch.prefix_files) {
+            batch.placed.clear();
+        }
+        if batch.placed.is_empty() && draft.trim().is_empty() {
+            draft.clear();
+        }
+        let (bytes, file_offset) = batch
+            .placed
+            .iter()
+            .filter(|placed| placed.place < member.place)
+            .max_by_key(|placed| placed.place)
+            .map_or((0, 0), |placed| (placed.bytes, placed.files));
+        let (bytes, file_offset) = if draft.is_char_boundary(bytes) && file_offset <= files.len() {
+            (bytes, file_offset)
+        } else {
+            (0, 0)
+        };
+        let text = text.trim_end();
+        let (insertion, end) = if text.is_empty() {
+            (String::new(), bytes)
+        } else if bytes > 0 {
+            let insertion = format!("{TAKEN_BACK_SEPARATOR}{text}");
+            let end = bytes + insertion.len();
+            (insertion, end)
+        } else if draft.is_empty() {
+            (text.to_owned(), text.len())
+        } else {
+            (format!("{text}{TAKEN_BACK_SEPARATOR}"), text.len())
+        };
+        draft.insert_str(bytes, &insertion);
+        // The same image or file already in the draft stays where it is.
+        let fresh: Vec<Attachment> = attachments
+            .into_iter()
+            .filter(|attachment| {
+                !files
+                    .iter()
+                    .any(|old| match (&old.reference, &attachment.reference) {
+                        (Some(a), Some(b)) => a.id == b.id && a.device == b.device,
+                        (None, None) => old.path == attachment.path,
+                        _ => false,
+                    })
+            })
+            .collect();
+        let added = fresh.len();
+        files.splice(file_offset..file_offset, fresh);
+        for placed in &mut batch.placed {
+            if placed.place > member.place {
+                placed.bytes += insertion.len();
+                placed.files += added;
+            }
+        }
+        batch.placed.push(Placed {
+            place: member.place,
+            bytes: end,
+            files: file_offset + added,
+        });
+        if batch.resend.is_none_or(|(place, _)| member.place < place) {
+            batch.resend = Some((member.place, queued));
+        }
+        // The caret lands at the end of what came back, where revising it
+        // continues from.
+        let caret = batch
+            .placed
+            .iter()
+            .map(|placed| placed.bytes)
+            .max()
+            .unwrap_or(end);
+        let last_file = batch
+            .placed
+            .iter()
+            .map(|placed| placed.files)
+            .max()
+            .unwrap_or_default();
+        batch.prefix = draft[..caret].to_owned();
+        batch.prefix_files = files[..last_file].to_vec();
+        let before_caret = &draft[..caret];
+        let mut composer = text_editor::Content::with_text(&draft);
+        composer.move_to(text_editor::Cursor {
+            position: text_editor::Position {
+                line: before_caret.bytes().filter(|byte| *byte == b'\n').count(),
+                column: before_caret.rsplit('\n').next().unwrap_or_default().len(),
+            },
+            selection: None,
+        });
+        self.replace_edited_draft(composer);
+        self.replace_attachments(files);
+        self.resend = batch.resend.map(|(_, mode)| mode);
+        self.recall_batch = Some(batch);
     }
 
     /// The waiting message the keyboard takes back: the newest one that can
@@ -6674,6 +6945,9 @@ impl Runtime {
             resume_guards: Vec::new(),
             next_written: 0,
             recalling: Vec::new(),
+            recall_batch: None,
+            recall_batches: 0,
+            queue_collapsed: false,
             taken_back: Vec::new(),
             restored_queue: None,
             complete_exit_queue: false,
@@ -23956,11 +24230,81 @@ impl Cagents {
                                 message,
                                 answered,
                                 returns: true,
+                                batch: None,
                             });
                         }
                         return Task::batch([task, focus]);
                     }
                 }
+            }
+            Action::TakeBackAllQueued(target) => {
+                let Some(runtime) = self.chat_runtime_mut(target) else {
+                    return Task::none();
+                };
+                let held = runtime.followups.len();
+                let (batch, provider) = runtime.begin_take_back_all();
+                let returned_held = held != runtime.followups.len();
+                if provider.is_empty() && !returned_held {
+                    runtime.recall_batch = None;
+                    // Everything left is on its way somewhere already.
+                    if runtime.recalling.iter().any(|recall| recall.returns) {
+                        runtime.note_attempt(
+                            "Those messages are already on their way back to the composer.",
+                        );
+                    } else if !runtime.recalling.is_empty() {
+                        runtime.note_attempt(
+                            "Those messages are being removed from the queue, so they can't be taken back.",
+                        );
+                    }
+                    return Task::none();
+                }
+                if returned_held {
+                    let _ = runtime.present();
+                }
+                let mut tasks = vec![
+                    iced::widget::operation::focus(card_control_id(target.card, "chat-composer"))
+                        .map(cosmic::Action::App),
+                ];
+                // Each of the provider's goes the way a single take-back
+                // does: it returns only once the provider has let go of it,
+                // and one it has begun on stays the turn it became.
+                for (place, message) in provider {
+                    let Some(runtime) = self.chat_runtime_mut(target) else {
+                        break;
+                    };
+                    let id = message.id.clone();
+                    let answered = runtime
+                        .snapshot
+                        .queue_removals
+                        .iter()
+                        .filter(|removal| removal.id == id)
+                        .count();
+                    let sent = runtime.next_command;
+                    tasks.push(self.chat_send(
+                        target,
+                        Command::RemoveQueued { id: id.clone() },
+                        false,
+                    ));
+                    if let Some(runtime) = self.chat_runtime_mut(target)
+                        && runtime.next_command != sent
+                        && let Some(pending) = runtime.commands.newest_mut()
+                    {
+                        pending.recall = Some(id);
+                        runtime.recalling.push(Recall {
+                            message,
+                            answered,
+                            returns: true,
+                            batch: Some(BatchMember { batch, place }),
+                        });
+                    }
+                }
+                return Task::batch(tasks);
+            }
+            Action::ToggleQueue(target) => {
+                if let Some(runtime) = self.chat_runtime_mut(target) {
+                    runtime.queue_collapsed = !runtime.queue_collapsed;
+                }
+                return Task::none();
             }
             Action::RemoveQueued(target, entry) => match entry {
                 QueueEntry::Local(id) => {
@@ -24022,6 +24366,7 @@ impl Cagents {
                             message,
                             answered,
                             returns: false,
+                            batch: None,
                         });
                     }
                     return task;

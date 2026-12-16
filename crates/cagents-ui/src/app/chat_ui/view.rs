@@ -965,6 +965,9 @@ const QUEUE_CEILING: f32 = 180.0;
 /// The line a waiting message's preview is set on.
 const QUEUE_LINE_HEIGHT: f32 = 18.0;
 
+/// The height of the count beside the queue's heading.
+const QUEUE_BADGE: f32 = 18.0;
+
 /// The padding a status-line control is drawn with.
 ///
 /// The default dropdown padding is sized for a settings page; on a status line
@@ -1355,10 +1358,10 @@ impl QueueTiming {
             (chat::QueueDelivery::NextTurn, _) => Self::NextTurn,
         }
     }
-    /// The glyph a waiting row leads with and what it says on hover, or
-    /// none for one on its way, which spins. Each timing has its own glyph,
-    /// so a message held for the reader is told apart from one waiting for
-    /// the turn without hovering it.
+    /// The glyph a waiting row ends with where it is marked, and what it
+    /// says on hover, or none for one on its way, which spins. Each timing
+    /// has its own glyph, so a message held for the reader is told apart
+    /// from one waiting for the turn without hovering it.
     fn mark(self) -> Option<(Icon, &'static str)> {
         Some(match self {
             Self::NextStep => (Icon::Send, "Goes in at the agent's next step"),
@@ -1405,15 +1408,36 @@ fn unconfirmed_detail(retry: bool) -> &'static str {
     }
 }
 
-/// One waiting message: when it goes, what it says, and what can be done
-/// with it.
-fn queue_row<'a>(
+/// One waiting message in the queue docked on the composer.
+struct QueueRow<'a> {
     timing: QueueTiming,
     text: Cow<'a, str>,
     attachments: &'a [Attachment],
     controls: Vec<Element<'a, Message>>,
-) -> Element<'a, Message> {
-    let marker = match timing.mark() {
+}
+
+impl QueueTiming {
+    /// Whether a row says when it goes with a glyph. Waiting for the next
+    /// step or the next turn is what a queue is, so a row says it only where
+    /// the queue holds both kinds; anything else, such as one held for the
+    /// reader, on its way, or unconfirmed, is always marked.
+    fn marked(self, mixed: bool) -> bool {
+        !matches!(self, Self::NextStep | Self::NextTurn) || mixed
+    }
+}
+
+/// One waiting message: what it says, what it is waiting on where that is
+/// worth saying (`marked`), and what can be done with it, which shows over
+/// its end while the pointer is over the row or one of them has the
+/// keyboard. The row keeps its layout either way.
+fn queue_row(row: QueueRow<'_>, marked: bool) -> Element<'_, Message> {
+    let QueueRow {
+        timing,
+        text,
+        attachments,
+        controls,
+    } = row;
+    let marker = marked.then(|| match timing.mark() {
         Some((glyph, tip)) => crate::interaction::tooltip(
             crate::ui_controls::passive_icon(glyph, design::COMPACT_ICON_SIZE),
             tip,
@@ -1422,7 +1446,7 @@ fn queue_row<'a>(
             f32::from(design::COMPACT_ICON_SIZE),
             design::accent_color,
         ),
-    };
+    });
     // Named as the composer named them: an image by its `[Image N]`
     // reference, not the stored copy's file name.
     let names = || {
@@ -1435,10 +1459,10 @@ fn queue_row<'a>(
     // A message of files alone is named by them rather than left blank.
     debug_assert!(text.len() <= QUEUE_PREVIEW_BYTES);
     let has_text = !text.is_empty();
-    let preview: Cow<'a, str> = if has_text { text } else { names().into() };
-    let mut details: Vec<Element<'a, Message>> = Vec::new();
+    let preview: Cow<'_, str> = if has_text { text } else { names().into() };
+    let mut marks: Vec<Element<'_, Message>> = Vec::new();
     if !attachments.is_empty() && has_text {
-        details.push(crate::interaction::tooltip(
+        marks.push(crate::interaction::tooltip(
             widget::row::with_children(vec![
                 crate::ui_controls::passive_icon(Icon::Attachment, design::COMPACT_ICON_SIZE),
                 design::caption(attachments.len().to_string()).into(),
@@ -1448,28 +1472,45 @@ fn queue_row<'a>(
             names(),
         ));
     }
+    marks.extend(marker);
     let preview = widget::container(
-        crate::ui_controls::FadeText::heading(preview)
+        crate::ui_controls::fade_text(preview)
             .lines(QUEUE_PREVIEW_LINES)
             .width(Length::Fill),
     )
     .width(Length::Fill)
     .max_height(QUEUE_LINE_HEIGHT * QUEUE_PREVIEW_LINES as f32)
     .clip(true);
-    let mut row = vec![marker, preview.into()];
-    if !details.is_empty() {
-        row.push(widget::row::with_children(details).spacing(space::S).into());
+    let region = crate::ui_controls::hover_reveal::Region::new();
+    let fill = crate::ui_controls::RowFill {
+        ground: design::raised,
+        selected: false,
+    };
+    let mut end = crate::ui_controls::row_end(
+        preview,
+        (!marks.is_empty()).then(|| {
+            widget::row::with_children(marks)
+                .spacing(space::S)
+                .align_y(Alignment::Center)
+                .into()
+        }),
+    )
+    .gap(step::GAP_S);
+    if !controls.is_empty() {
+        end = end.actions(
+            widget::row::with_children(controls).align_y(Alignment::Center),
+            &region,
+            fill,
+        );
     }
-    row.push(
-        widget::row::with_children(controls)
-            .align_y(Alignment::Center)
-            .into(),
-    );
-    widget::row::with_children(row)
-        .spacing(step::GAP_S)
-        .padding([space::XS, space::XS])
-        .align_y(Alignment::Center)
-        .into()
+    crate::ui_controls::hover_reveal::filled_region(
+        widget::container(end)
+            .width(Length::Fill)
+            .padding([step::GAP_S, step::GAP_S]),
+        &region,
+        fill,
+        design::RADIUS_S,
+    )
 }
 
 /// Whether a key press takes the newest waiting message back into the
@@ -1489,6 +1530,49 @@ fn queue_key(press: &text_editor::KeyPress, empty: bool) -> bool {
         && !press.modifiers.control()
         && !press.modifiers.logo()
         && (press.modifiers.alt() || empty)
+}
+
+/// How many messages wait, beside the queue's heading.
+fn queue_count_badge<'a>(count: usize) -> Element<'a, Message> {
+    widget::container(
+        design::caption(count.to_string()).wrapping(iced::widget::text::Wrapping::None),
+    )
+    .padding([0.0, step::GAP_XS + space::XXS])
+    .center_y(Length::Fixed(QUEUE_BADGE))
+    .class(design::surface(
+        Some(design::soft_lift),
+        [QUEUE_BADGE / 2.0; 4],
+        false,
+    ))
+    .into()
+}
+
+/// The single rule between two waiting messages, and under the queue.
+fn queue_hairline<'a>() -> Element<'a, Message> {
+    widget::container(iced::widget::Space::new())
+        .width(Length::Fill)
+        .height(Length::Fixed(design::BORDER_WIDTH))
+        .class(cosmic::theme::Container::custom(|theme| {
+            widget::container::Style {
+                background: Some(iced::Background::Color(design::hairline(theme))),
+                ..Default::default()
+            }
+        }))
+        .into()
+}
+
+/// Whether a key press takes every waiting message back into the composer:
+/// Ctrl+Up, which leaves the draft where it is, after them.
+fn queue_all_key(press: &text_editor::KeyPress) -> bool {
+    matches!(press.status, text_editor::Status::Focused { .. })
+        && matches!(
+            press.key,
+            keyboard::Key::Named(keyboard::key::Named::ArrowUp)
+        )
+        && press.modifiers.control()
+        && !press.modifiers.shift()
+        && !press.modifiers.alt()
+        && !press.modifiers.logo()
 }
 
 /// A failure, as an entry of the transcript: what went wrong, set apart the
@@ -4197,33 +4281,33 @@ impl Runtime {
     /// finished, which the heading says when the provider reports it. A stop
     /// under way comes first, since it decides what happens to them.
     pub(super) fn queue_title(&self, count: usize) -> String {
+        match self.queue_heading(count) {
+            (label, Some(status)) => format!("{label} · {count} · {status}"),
+            (label, None) => format!("{label} · {count}"),
+        }
+    }
+
+    /// [`Self::queue_title`] in its parts: whether the messages are queued or
+    /// sent, and what is happening to them, if anything.
+    pub(super) fn queue_heading(&self, count: usize) -> (&'static str, Option<String>) {
         let send_now = self.send_now_count();
         let provider = self.session.launch.provider.label();
+        let queued = |status: &str| ("Queued", Some(status.to_owned()));
         match self.snapshot.send_now {
-            _ if self.snapshot.stopping() && send_now > 0 => {
-                format!("Queued · {count} · waiting for the turn to stop")
-            }
+            _ if self.snapshot.stopping() && send_now > 0 => queued("waiting for the turn to stop"),
             Some(standing)
                 if standing.in_flight() && self.waiting_for_compaction() && send_now > 0 =>
             {
-                format!("Queued · {count} · waiting for compaction")
+                queued("waiting for compaction")
             }
-            Some(chat::SendNow::Requested) if send_now > 0 => {
-                format!("Queued · {count} · sending now…")
-            }
+            Some(chat::SendNow::Requested) if send_now > 0 => queued("sending now…"),
             Some(chat::SendNow::Delivering) if send_now > 0 => {
-                format!("Queued · {count} · goes in at {provider}'s next step")
+                ("Queued", Some(format!("goes in at {provider}'s next step")))
             }
-            Some(chat::SendNow::Stopped) if send_now > 0 => {
-                format!("Queued · {count} · reply cut short, sending now…")
-            }
-            Some(chat::SendNow::Declined) if send_now > 0 => {
-                format!("Queued · {count} · couldn't send early")
-            }
-            _ if self.update_holds && !self.followups.is_empty() => {
-                format!("Queued · {count} · held for the update")
-            }
-            _ if self.queue_held() => format!("Queued · {count} · waiting for you"),
+            Some(chat::SendNow::Stopped) if send_now > 0 => queued("reply cut short, sending now…"),
+            Some(chat::SendNow::Declined) if send_now > 0 => queued("couldn't send early"),
+            _ if self.update_holds && !self.followups.is_empty() => queued("held for the update"),
+            _ if self.queue_held() => queued("waiting for you"),
             // Everything listed has gone to the agent, which has yet to read it.
             _ if self
                 .snapshot
@@ -4233,12 +4317,15 @@ impl Runtime {
                 .count()
                 == count =>
             {
-                format!(
-                    "Sent · {count} · {provider} reads {} at its next step",
-                    if count == 1 { "it" } else { "them" }
+                (
+                    "Sent",
+                    Some(format!(
+                        "{provider} reads {} at its next step",
+                        if count == 1 { "it" } else { "them" }
+                    )),
                 )
             }
-            _ => format!("Queued · {count}"),
+            _ => ("Queued", None),
         }
     }
 
@@ -4327,7 +4414,7 @@ impl Runtime {
             }
         };
         let enabled = self.can_send_now() && !transitioning;
-        let control = crate::ui_controls::button::secondary(label)
+        let control = crate::ui_controls::button::soft(label)
             .icon(Icon::Send)
             .id(card_control_id(self.target.card, "chat-send-now"))
             .name(name)
@@ -6392,6 +6479,7 @@ impl Runtime {
             // the queue, and is not left to fall through to that walk.
             let take_back =
                 !recall_newer && (self.newest_take_back().is_some() || !self.recalling.is_empty());
+            let take_back_all = self.can_take_back_all();
             let viewing = self.image_viewer.is_some();
             let side_question = self.side_question.is_some();
             let subagent_shown = self.selected_subagent.is_some();
@@ -6549,6 +6637,12 @@ impl Runtime {
                             submit
                         });
                     }
+                    // Ctrl+Up takes them all back, whatever the draft holds.
+                    if take_back_all && queue_all_key(&press) {
+                        return Some(text_editor::Binding::Custom(action(
+                            Action::TakeBackAllQueued(target),
+                        )));
+                    }
                     if take_back && queue_key(&press, self.composer.is_empty()) {
                         return Some(text_editor::Binding::Custom(action(
                             Action::TakeBackQueued(target, None),
@@ -6611,7 +6705,6 @@ impl Runtime {
                         submit_control(shown, alternate, enter_sends, send_refusal.clone());
                     let control = crate::ui_controls::icon_button(name, tooltip)
                         .id(card_control_id(target.card, "chat-submit-0"))
-                        .selected(sends)
                         .on_press(action(if read_only {
                             // Only ever refused, which a plain submit says.
                             Action::Submit(target, mode)
@@ -6620,6 +6713,7 @@ impl Runtime {
                         }));
                     if sends {
                         control
+                            .soft()
                             .tone(crate::design::Tone::Themed(design::accent_color))
                             .into()
                     } else {
@@ -9741,21 +9835,21 @@ impl Runtime {
                     Action::RemoveQueued(target, entry),
                 ));
             }
-            rows.push(queue_row(
-                QueueTiming::of_provider_message(
+            rows.push(QueueRow {
+                timing: QueueTiming::of_provider_message(
                     queued.delivery,
                     recalling,
                     held,
                     send_now,
                     compacting,
                 ),
-                preview.as_ref().map_or_else(
+                text: preview.as_ref().map_or_else(
                     || Cow::Borrowed("Message…"),
                     |preview| Cow::Owned(preview.preview.to_string()),
                 ),
-                &queued.attachments,
+                attachments: &queued.attachments,
                 controls,
-            ));
+            });
         }
         // A message on its way to the provider's queue, or to steer the
         // turn, joins the list at once; the provider's own listing replaces
@@ -9768,18 +9862,18 @@ impl Runtime {
         {
             let outgoing = &unconfirmed.outgoing;
             let retry = self.can_retry(unconfirmed);
-            rows.push(queue_row(
-                QueueTiming::Unconfirmed(retry),
-                outgoing.preview.as_str().into(),
-                &outgoing.prompt.attachments,
-                copy(
+            rows.push(QueueRow {
+                timing: QueueTiming::Unconfirmed(retry),
+                text: outgoing.preview.as_str().into(),
+                attachments: &outgoing.prompt.attachments,
+                controls: copy(
                     outgoing.prompt.text(),
                     QueueCopy::Initial(Arc::downgrade(&outgoing.prompt.source)),
                 )
                 .into_iter()
                 .chain(self.unconfirmed_controls(outgoing.delivery, retry))
                 .collect(),
-            ));
+            });
         }
         // One the provider took goes when its own listing says; until that
         // listing has it, when it was asked to.
@@ -9789,35 +9883,35 @@ impl Runtime {
             .map(|outgoing| (outgoing, true))
             .chain(self.commands.unsent().map(|outgoing| (outgoing, false)));
         for (outgoing, taken) in leaving.filter(|(outgoing, _)| !outgoing.in_transcript()) {
-            rows.push(queue_row(
-                match outgoing.mode {
+            rows.push(QueueRow {
+                timing: match outgoing.mode {
                     _ if !taken => QueueTiming::Leaving,
                     PromptMode::Steer if compacting => QueueTiming::AfterCompaction,
                     PromptMode::Steer => QueueTiming::NextStep,
                     _ => QueueTiming::NextTurn,
                 },
-                outgoing.preview.as_str().into(),
-                &outgoing.prompt.attachments,
-                copy(
+                text: outgoing.preview.as_str().into(),
+                attachments: &outgoing.prompt.attachments,
+                controls: copy(
                     outgoing.prompt.text(),
                     QueueCopy::Initial(Arc::downgrade(&outgoing.prompt.source)),
                 )
                 .into_iter()
                 .collect(),
-            ));
+            });
         }
         for followup in &self.followups {
             let entry = QueueEntry::Local(followup.id);
             let sending = self.followup_sending(followup.id);
-            rows.push(queue_row(
-                if sending {
+            rows.push(QueueRow {
+                timing: if sending {
                     QueueTiming::Leaving
                 } else {
                     QueueTiming::NextTurn
                 },
-                followup.preview.as_str().into(),
-                &followup.attachments,
-                copy(&followup.text, QueueCopy::Local(followup.id))
+                text: followup.preview.as_str().into(),
+                attachments: &followup.attachments,
+                controls: copy(&followup.text, QueueCopy::Local(followup.id))
                     .into_iter()
                     .chain([
                         control(
@@ -9834,77 +9928,123 @@ impl Runtime {
                         ),
                     ])
                     .collect(),
-            ));
+            });
         }
         if rows.is_empty() {
             return None;
         }
         let count = rows.len();
-        if self.snapshot.queued_messages.len() == chat::QueuedMessage::LIMIT {
-            rows.push(design::caption("Showing the first 128 queued messages").into());
-        }
-        let mut header: Vec<Element<'_, Message>> = vec![
-            design::caption(self.queue_title(count))
+        let (label, status) = self.queue_heading(count);
+        // "Sending…" is the one thing about the queue a reader can't see
+        // from its rows.
+        let status = match (status, self.queue_sending()) {
+            (Some(status), true) if !status.ends_with("sending now…") => {
+                Some(format!("{status} · Sending…"))
+            }
+            (None, true) => Some("Sending…".to_owned()),
+            (status, _) => status,
+        };
+        let collapsed = self.queue_collapsed;
+        let toggle = widget::button::custom(
+            widget::row::with_children(vec![
+                crate::ui_controls::passive_icon(
+                    if collapsed {
+                        Icon::ChevronRight
+                    } else {
+                        Icon::ChevronDown
+                    },
+                    design::COMPACT_ICON_SIZE,
+                ),
+                design::body(label)
+                    .font(design::heading_font())
+                    .wrapping(iced::widget::text::Wrapping::None)
+                    .into(),
+                queue_count_badge(count),
+            ])
+            .spacing(step::GAP_S)
+            .align_y(Alignment::Center),
+        )
+        .name(if collapsed {
+            "Show the queue"
+        } else {
+            "Hide the queue"
+        })
+        .description(self.queue_title(count))
+        .class(crate::ui_controls::button::quiet_class())
+        .padding([0.0, step::GAP_XS])
+        .height(design::DENSE_ROW_HEIGHT)
+        .on_press(action(Action::ToggleQueue(target)));
+        let mut header: Vec<Element<'_, Message>> = vec![toggle.into()];
+        header.push(match status {
+            Some(status) => crate::ui_controls::FadeText::caption(status)
                 .width(Length::Fill)
                 .into(),
-        ];
-        // The one thing about the queue a reader cannot discover by looking.
-        if self.queue_sending() {
-            header.push(design::caption("Sending…").into());
-        } else if self.newest_take_back().is_some() {
-            // Bare Up belongs to the caret once there is a draft.
-            let empty = self
-                .composer
-                .lines()
-                .all(|line| line.text.trim().is_empty());
-            header.push(crate::interaction::tooltip(
-                crate::ui_controls::passive_icon(Icon::Keyboard, design::COMPACT_ICON_SIZE),
-                if empty {
-                    "↑ to edit the latest queued message"
-                } else {
-                    "Alt+↑ to edit the latest queued message"
-                },
-            ));
-        }
+            None => iced::widget::Space::new().width(Length::Fill).into(),
+        });
         header.extend(self.send_now_control(transitioning));
-        Some(
-            widget::container(
-                widget::column::with_children(vec![
-                    widget::row::with_children(header)
-                        .align_y(Alignment::Center)
-                        .spacing(step::GAP_S)
-                        .padding([0.0, step::GAP_XS])
+        let header: Element<'_, Message> = widget::row::with_children(header)
+            .align_y(Alignment::Center)
+            .spacing(step::GAP_S)
+            .into();
+        let mut panel: Vec<Element<'_, Message>> = vec![header];
+        if !collapsed {
+            // Waiting for the next step or the next turn is what the queue
+            // is; a row says which only while it holds both.
+            let mixed = rows.iter().any(|row| row.timing == QueueTiming::NextStep)
+                && rows.iter().any(|row| row.timing == QueueTiming::NextTurn);
+            let mut list: Vec<Element<'_, Message>> = Vec::with_capacity(2 * rows.len());
+            for (index, row) in rows.into_iter().enumerate() {
+                // Messages are told apart by a hairline between them, not
+                // a glyph on each.
+                if index > 0 {
+                    list.push(queue_hairline());
+                }
+                let marked = row.timing.marked(mixed);
+                list.push(queue_row(row, marked));
+            }
+            if self.snapshot.queued_messages.len() == chat::QueuedMessage::LIMIT {
+                list.push(
+                    widget::container(design::caption("Showing the first 128 queued messages"))
+                        .padding([step::GAP_XS, step::GAP_S])
                         .into(),
-                    // The list runs to the panel's foot, its inset scrolling
-                    // with it, so a row passing the foot fades into the
-                    // panel rather than stopping short of it.
-                    widget::container(crate::interaction::overflow_fade_y(
-                        widget::scrollable(
-                            widget::column::with_children(rows)
-                                .spacing(step::GAP_XS)
-                                .padding(design::with_vertical_rail(
-                                    iced::Padding::ZERO.bottom(step::GAP_S),
-                                )),
-                        )
-                        .id(card_control_id(self.target.card, "chat-queue"))
-                        .direction(iced::widget::scrollable::Direction::Vertical(
-                            design::scrollbar(),
-                        ))
-                        .height(Length::Shrink),
-                        design::sunken,
+                );
+            }
+            // The list runs to the panel's foot, its inset scrolling with
+            // it, so a row passing the foot fades into the composer rather
+            // than stopping short of it.
+            panel.push(
+                widget::container(crate::interaction::overflow_fade_y(
+                    widget::scrollable(
+                        widget::column::with_children(list)
+                            .padding(design::with_vertical_rail(iced::Padding::ZERO)),
+                    )
+                    .id(card_control_id(self.target.card, "chat-queue"))
+                    .direction(iced::widget::scrollable::Direction::Vertical(
+                        design::scrollbar(),
                     ))
-                    .max_height(QUEUE_CEILING + step::GAP_S)
-                    .into(),
-                ])
-                .spacing(step::GAP_XS),
-            )
+                    .height(Length::Shrink),
+                    design::raised,
+                ))
+                .max_height(QUEUE_CEILING)
+                .into(),
+            );
+        }
+        // On the composer's own surface, inside its one outline, set off
+        // from the draft below by a single rule.
+        Some(
+            widget::column![
+                widget::column::with_children(panel)
+                    .spacing(step::GAP_XS)
+                    .padding(
+                        iced::Padding::from([step::GAP_XS, step::GAP_S]).bottom(if collapsed {
+                            step::GAP_XS
+                        } else {
+                            step::GAP_S
+                        })
+                    ),
+                queue_hairline(),
+            ]
             .width(Length::Fill)
-            .padding(iced::Padding::new(step::GAP_S).bottom(0.0))
-            .class(design::surface(
-                Some(design::sunken),
-                [design::RADIUS_M, design::RADIUS_M, 0.0, 0.0],
-                false,
-            ))
             .into(),
         )
     }

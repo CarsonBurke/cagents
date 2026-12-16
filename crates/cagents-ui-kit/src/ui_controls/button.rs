@@ -30,6 +30,9 @@ enum Weight {
     Destructive,
     /// A command that should stay out of the way until it is wanted.
     Quiet,
+    /// A command on a raised surface, such as the composer's, lifted off it
+    /// by [`design::soft_lift`] without an edge.
+    Soft,
 }
 
 pub struct Button<'a, Message> {
@@ -69,6 +72,13 @@ pub fn destructive<'a, Message>(label: impl Into<Cow<'a, str>>) -> Button<'a, Me
 /// A command without a surface of its own until it is hovered.
 pub fn quiet<'a, Message>(label: impl Into<Cow<'a, str>>) -> Button<'a, Message> {
     Button::new(label, Weight::Quiet)
+}
+
+/// A command on a [`design::raised`] surface, such as the composer's: a
+/// borderless [`design::soft_lift`], shared with the controls and chips
+/// beside it.
+pub fn soft<'a, Message>(label: impl Into<Cow<'a, str>>) -> Button<'a, Message> {
+    Button::new(label, Weight::Soft)
 }
 
 /// A quiet control that shows or hides the section below it: led by a
@@ -303,7 +313,12 @@ fn paint(weight: Weight, status: Status, theme: &cosmic::Theme) -> Paint {
     let lift = |amount| design::mix(surface, on, amount);
     if matches!(status, Status::Disabled) {
         return Paint {
-            fill: (weight != Weight::Quiet).then(|| lift(0.05)),
+            fill: match weight {
+                Weight::Quiet => None,
+                // Its surface stays, as the controls beside it keep theirs.
+                Weight::Soft => Some(design::soft_lift(theme)),
+                _ => Some(lift(0.05)),
+            },
             edge: None,
             ink: design::disabled_color(theme),
         };
@@ -330,6 +345,15 @@ fn paint(weight: Weight, status: Status, theme: &cosmic::Theme) -> Paint {
                 Status::Active | Status::Disabled => 0.07,
             })),
             edge: Some(design::hairline(theme)),
+            ink: on,
+        },
+        Weight::Soft => Paint {
+            fill: Some(match status {
+                Status::Hovered => design::soft_lift_hovered(theme),
+                Status::Pressed => design::soft_lift_pressed(theme),
+                Status::Active | Status::Disabled => design::soft_lift(theme),
+            }),
+            edge: None,
             ink: on,
         },
         Weight::Quiet => Paint {
@@ -424,7 +448,7 @@ fn style(weight: Weight) -> cosmic::theme::Button {
             outline_width: match (focused, weight) {
                 (false, _) => 0.0,
                 (true, Weight::Primary | Weight::Destructive) => 2.0 * design::BORDER_WIDTH,
-                (true, Weight::Secondary | Weight::Quiet) => design::BORDER_WIDTH,
+                (true, Weight::Secondary | Weight::Quiet | Weight::Soft) => design::BORDER_WIDTH,
             },
             outline_color: if focused {
                 design::accent_color(theme)

@@ -556,7 +556,15 @@ fn an_image_attachment_is_named_by_its_reference_and_its_source() {
     assert_eq!(attachment_source(&file), None);
 
     let attachments = [pasted, file];
-    let mut row = queue_row(QueueTiming::NextTurn, "".into(), &attachments, Vec::new());
+    let mut row = queue_row(
+        QueueRow {
+            timing: QueueTiming::NextTurn,
+            text: "".into(),
+            attachments: &attachments,
+            controls: Vec::new(),
+        },
+        false,
+    );
     assert_eq!(
         texts(&mut row, Size::new(600.0, 200.0)),
         ["Image 243, notes.txt"]

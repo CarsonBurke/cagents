@@ -3434,6 +3434,242 @@ fn a_provider_queued_message_returns_to_the_composer_once_the_provider_lets_go()
     assert_eq!(runtime.resend, Some(PromptMode::Queue));
 }
 
+fn queued_with(id: &str, text: &str, files: &[&str]) -> chat::QueuedMessage {
+    let mut message = provider_message(id, text);
+    message.attachments = files.iter().map(Attachment::file).collect();
+    message
+}
+
+/// Ctrl+Up takes every waiting message back at once, ahead of the draft
+/// and in the order they waited, each set apart by a blank line, however
+/// the provider's answers come in. Their files keep that order too, ahead
+/// of the draft's own, and a file already there is not added twice.
+#[test]
+fn taking_back_every_queued_message_keeps_their_order_ahead_of_the_draft() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let (card, target, handle) = provider_queue(
+        &mut app,
+        vec![
+            queued_with("first", "first message", &["first.png"]),
+            queued_with("second", "second message", &["first.png", "second.png"]),
+            queued_with("third", "", &["third.png"]),
+            queued_with("fourth", "fourth message\n", &[]),
+        ],
+    );
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    runtime.replace_draft(text_editor::Content::with_text("typed since"));
+    runtime.attach([PathBuf::from("later.png")]);
+    assert!(runtime.can_take_back_all());
+    drop(app.handle_chat_ui(Action::TakeBackAllQueued(target)));
+    let runtime = chat_runtime(&app, card);
+    for id in ["first", "second", "third", "fourth"] {
+        assert!(runtime.is_recalling(id), "{id} is asked back");
+    }
+    assert_eq!(runtime.composer.text().trim(), "typed since");
+    for _ in 0..4 {
+        settle(&mut app, card, Ok(()));
+    }
+    // The provider lets go of them out of order.
+    provider_drops(&mut app, target, &handle, "third", Some(true));
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(runtime.composer.text(), "typed since");
+    assert_eq!(
+        paths(&runtime.attachments),
+        [Path::new("third.png"), Path::new("later.png")]
+    );
+    provider_drops(&mut app, target, &handle, "fourth", Some(true));
+    assert_eq!(
+        chat_runtime(&app, card).composer.text(),
+        "fourth message\n\ntyped since"
+    );
+    provider_drops(&mut app, target, &handle, "first", Some(true));
+    assert_eq!(
+        chat_runtime(&app, card).composer.text(),
+        "first message\n\nfourth message\n\ntyped since"
+    );
+    provider_drops(&mut app, target, &handle, "second", Some(true));
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(
+        runtime.composer.text(),
+        "first message\n\nsecond message\n\nfourth message\n\ntyped since"
+    );
+    assert_eq!(
+        paths(&runtime.attachments),
+        [
+            Path::new("first.png"),
+            Path::new("second.png"),
+            Path::new("third.png"),
+            Path::new("later.png"),
+        ]
+    );
+    // The caret ends the last of them, where revising them goes on.
+    let caret = runtime.composer.cursor().position;
+    assert_eq!((caret.line, caret.column), (4, "fourth message".len()));
+    assert!(runtime.recalling.is_empty() && runtime.recall_batch.is_none());
+    assert_eq!(runtime.resend, Some(PromptMode::Queue));
+    assert!(runtime.snapshot.queued_messages.is_empty());
+    assert!(!runtime.can_take_back_all());
+}
+
+/// Writing below what came back keeps the order of what is still to come;
+/// an edit inside it puts the rest ahead of the draft, as a single
+/// take-back would, and nothing is lost.
+#[test]
+fn messages_taken_back_together_survive_edits_while_others_are_on_their_way() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let (card, target, handle) = provider_queue(
+        &mut app,
+        vec![
+            provider_message("a", "alpha"),
+            provider_message("b", "beta"),
+            provider_message("c", "gamma"),
+        ],
+    );
+    drop(app.handle_chat_ui(Action::TakeBackAllQueued(target)));
+    for _ in 0..3 {
+        settle(&mut app, card, Ok(()));
+    }
+    provider_drops(&mut app, target, &handle, "a", Some(true));
+    assert_eq!(chat_runtime(&app, card).composer.text(), "alpha");
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    runtime.replace_draft(text_editor::Content::with_text("alpha\n\na note"));
+    provider_drops(&mut app, target, &handle, "c", Some(true));
+    assert_eq!(
+        chat_runtime(&app, card).composer.text(),
+        "alpha\n\ngamma\n\na note"
+    );
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    runtime.replace_draft(text_editor::Content::with_text("ALPHA gamma"));
+    provider_drops(&mut app, target, &handle, "b", Some(true));
+    assert_eq!(
+        chat_runtime(&app, card).composer.text(),
+        "beta\n\nALPHA gamma"
+    );
+}
+
+/// What can't come back stays queued: a message already with the agent,
+/// one too large to edit here, and one already on its way back, which is
+/// not asked for twice. A refused one stays too, and the rest still come.
+#[test]
+fn taking_back_every_queued_message_leaves_what_cannot_come_back() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let mut steered = provider_message("steered", "with the agent");
+    steered.delivery = chat::QueueDelivery::WithAgent;
+    let mut large = provider_message("large", "too large");
+    large.editable = false;
+    let (card, target, handle) = provider_queue(
+        &mut app,
+        vec![
+            steered,
+            provider_message("single", "asked back alone"),
+            large,
+            provider_message("kept", "refused"),
+            provider_message("free", "comes back"),
+        ],
+    );
+    app.chat_runtime_mut(target)
+        .unwrap()
+        .replace_draft(text_editor::Content::with_text("draft"));
+    drop(app.handle_chat_ui(Action::TakeBackQueued(
+        target,
+        Some(QueueEntry::Provider("single".into())),
+    )));
+    settle(&mut app, card, Ok(()));
+    drop(app.handle_chat_ui(Action::TakeBackAllQueued(target)));
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(
+        runtime
+            .recalling
+            .iter()
+            .map(|recall| (recall.message.id.as_str(), recall.batch.is_some()))
+            .collect::<Vec<_>>(),
+        [("single", false), ("kept", true), ("free", true)]
+    );
+    settle(&mut app, card, Ok(()));
+    settle(&mut app, card, Ok(()));
+    provider_drops(&mut app, target, &handle, "kept", Some(false));
+    provider_drops(&mut app, target, &handle, "free", Some(true));
+    provider_drops(&mut app, target, &handle, "single", Some(true));
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(
+        runtime.composer.text(),
+        "asked back alone\ncomes back\n\ndraft"
+    );
+    assert_eq!(
+        runtime
+            .snapshot
+            .queued_messages
+            .iter()
+            .map(|message| message.id.as_str())
+            .collect::<Vec<_>>(),
+        ["steered", "large", "kept"]
+    );
+    assert!(runtime.recalling.is_empty());
+    // The refused one can be asked for again; the others never can.
+    assert!(runtime.can_take_back_all());
+}
+
+/// Follow-ups held here come back at once, in order and ahead of the
+/// draft; one already being sent stays on its way.
+#[test]
+fn taking_back_every_held_followup_leaves_the_one_being_sent() {
+    let (mut app, card, target) = live_app(Some("followup"));
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    Arc::make_mut(&mut runtime.snapshot).busy = true;
+    Arc::make_mut(&mut runtime.snapshot).capabilities.queue = false;
+    runtime
+        .followups
+        .push(followup(0, "sending", &["sending.png"]));
+    runtime.followups.push(followup(1, "one", &["one.png"]));
+    runtime
+        .followups
+        .push(followup(2, "two", &["one.png", "two.png"]));
+    runtime.replace_draft(text_editor::Content::with_text("draft"));
+    runtime.attach([PathBuf::from("draft.png")]);
+    drop(app.chat_send(target, Command::Refresh, false));
+    app.chat_runtime_mut(target)
+        .unwrap()
+        .commands
+        .newest_mut()
+        .unwrap()
+        .followups = vec![0];
+    drop(app.handle_chat_ui(Action::TakeBackAllQueued(target)));
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(runtime.composer.text(), "one\n\ntwo\n\ndraft");
+    assert_eq!(
+        paths(&runtime.attachments),
+        [
+            Path::new("one.png"),
+            Path::new("two.png"),
+            Path::new("draft.png")
+        ]
+    );
+    assert_eq!(
+        runtime
+            .followups
+            .iter()
+            .map(|followup| followup.text.as_str())
+            .collect::<Vec<_>>(),
+        ["sending"]
+    );
+    assert_eq!(runtime.resend, Some(PromptMode::Queue));
+    assert!(!runtime.can_take_back_all());
+}
+
+/// The queue folds to its heading and opens again.
+#[test]
+fn the_queue_folds_and_opens() {
+    let (mut app, card, target) = live_app(Some("followup"));
+    app.chat_runtime_mut(target)
+        .unwrap()
+        .followups
+        .push(followup(0, "waiting", &[]));
+    drop(app.handle_chat_ui(Action::ToggleQueue(target)));
+    assert!(chat_runtime(&app, card).queue_collapsed);
+    drop(app.handle_chat_ui(Action::ToggleQueue(target)));
+    assert!(!chat_runtime(&app, card).queue_collapsed);
+}
+
 #[test]
 fn a_message_the_agent_started_on_is_not_taken_back() {
     let mut app = crate::app::tests::context_inspector_test_app(false);

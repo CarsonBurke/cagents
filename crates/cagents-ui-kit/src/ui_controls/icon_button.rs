@@ -64,6 +64,8 @@ pub struct IconButton<'a, Message> {
     disabled_reason: Option<Cow<'a, str>>,
     focus_stop: bool,
     tone: Option<Tone>,
+    /// Drawn on [`design::soft_lift`] rather than the quiet surface.
+    soft: bool,
     on_press: Option<Message>,
     id: Option<widget::Id>,
 }
@@ -105,6 +107,7 @@ fn control<'a, Message>(glyph: Glyph, label: TipBody<'a>) -> IconButton<'a, Mess
         disabled_reason: None,
         focus_stop: false,
         tone: None,
+        soft: false,
         on_press: None,
         id: None,
     }
@@ -120,6 +123,14 @@ impl<'a, Message> IconButton<'a, Message> {
 
     pub fn on_press_maybe(mut self, message: Option<Message>) -> Self {
         self.on_press = message;
+        self
+    }
+
+    /// Lifts the control off the [`design::raised`] surface it sits on with
+    /// a borderless [`design::soft_lift`], as the composer's Send is: the
+    /// one control there that stands for what pressing Enter does.
+    pub fn soft(mut self) -> Self {
+        self.soft = true;
         self
     }
 
@@ -222,6 +233,7 @@ impl<'a, Message: Clone + 'a> From<IconButton<'a, Message>> for Element<'a, Mess
             disabled_reason,
             focus_stop,
             tone,
+            soft,
             on_press,
             id,
         } = control;
@@ -247,7 +259,11 @@ impl<'a, Message: Clone + 'a> From<IconButton<'a, Message>> for Element<'a, Mess
             .name(name.clone())
             .selected(selected)
             .focus_stop(focus_stop)
-            .class(control_style(selected, tone))
+            .class(if soft {
+                soft_control_style(tone)
+            } else {
+                control_style(selected, tone)
+            })
             .width(scale.target())
             .height(scale.target())
             .padding(0)
@@ -373,6 +389,38 @@ fn styled_control(selected: bool, tone: Option<Tone>, outlined: bool) -> cosmic:
         pressed: Box::new(move |focused, theme| widget::button::Style {
             background: Some(iced::Background::Color(pressed_fill(theme))),
             ..appearance(focused, theme)
+        }),
+    }
+}
+
+/// An icon control on [`design::soft_lift`], borderless, deepening under the
+/// pointer as the composer's other soft controls do. Keyboard focus rings it.
+pub fn soft_control_style(tone: Option<Tone>) -> cosmic::theme::Button {
+    let appearance = move |focused: bool, theme: &cosmic::Theme, fill: iced::Color| {
+        let component = &theme.current_container().component;
+        focus_ring(
+            widget::button::Style {
+                background: Some(iced::Background::Color(fill)),
+                icon_color: Some(tone.map_or(component.on.into(), |tone| tone.resolve(theme))),
+                ..design::button_style()
+            },
+            focused,
+            theme,
+        )
+    };
+    cosmic::theme::Button::Custom {
+        active: Box::new(move |focused, theme| {
+            appearance(focused, theme, design::soft_lift(theme))
+        }),
+        disabled: Box::new(move |theme| widget::button::Style {
+            icon_color: Some(disabled_icon_color(theme)),
+            ..appearance(false, theme, design::soft_lift(theme))
+        }),
+        hovered: Box::new(move |focused, theme| {
+            appearance(focused, theme, design::soft_lift_hovered(theme))
+        }),
+        pressed: Box::new(move |focused, theme| {
+            appearance(focused, theme, design::soft_lift_pressed(theme))
         }),
     }
 }

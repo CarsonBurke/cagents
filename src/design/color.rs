@@ -441,6 +441,44 @@ pub fn raised(theme: &Theme) -> Color {
     mix(base(theme), theme.current_container().on.into(), 0.045)
 }
 
+/// How far a [`soft_lift`] leans from the composer's surface toward the ink.
+const SOFT_LIFT: f32 = 0.07;
+/// A [`soft_lift`] under the pointer.
+const SOFT_LIFT_HOVERED: f32 = 0.11;
+/// A [`soft_lift`] held down by the pointer.
+const SOFT_LIFT_PRESSED: f32 = 0.15;
+
+/// The soft neutral fill that lifts a borderless control or chip off the
+/// [`raised`] surface it sits on, such as the composer's: its Send, the
+/// queue's Send now and the images in the draft share it, so they read as
+/// one family without an edge each. A tint toward the ink, it reads the same
+/// way on light and dark themes.
+pub fn soft_lift(theme: &Theme) -> Color {
+    mix(
+        raised(theme),
+        theme.current_container().on.into(),
+        SOFT_LIFT,
+    )
+}
+
+/// [`soft_lift`] under the pointer.
+pub fn soft_lift_hovered(theme: &Theme) -> Color {
+    mix(
+        raised(theme),
+        theme.current_container().on.into(),
+        SOFT_LIFT_HOVERED,
+    )
+}
+
+/// [`soft_lift`] held down by the pointer.
+pub fn soft_lift_pressed(theme: &Theme) -> Color {
+    mix(
+        raised(theme),
+        theme.current_container().on.into(),
+        SOFT_LIFT_PRESSED,
+    )
+}
+
 /// The chip behind inline code in prose.
 ///
 /// The chip is all that sets a short identifier apart from the words around
