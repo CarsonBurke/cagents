@@ -295,8 +295,8 @@ test("download links fall back to guides until the files are released", () => {
   for (const html of [page, released]) {
     assert.doesNotMatch(html, /%%|<!--platform-script/, "every download placeholder is filled");
   }
-  assert.match(page, /data-for="linux" href="[^"]+">Install on Linux</);
-  assert.match(released, /data-for="linux" href="[^"]+">Download for Linux</);
+  assert.match(page, /data-for="linux" href="[^"]+" aria-label="Install on Linux">/);
+  assert.match(released, /data-for="linux" href="[^"]+" aria-label="Download for Linux">/);
   // Open Anyway applies only to the downloaded disk image.
   assert.doesNotMatch(page, /Open Anyway/);
   assert.match(released, /Open Anyway/);
@@ -339,12 +339,13 @@ test("every platform the page shows content for is one the visitor can have", ()
   const named = new Set([...page.matchAll(/data-for="([^"]+)"/g)].flatMap(([, list]) => list.split(" ")));
   for (const platform of named) assert.ok(VISITOR_PLATFORMS.includes(platform), `data-for names ${platform}`);
   for (const platform of VISITOR_PLATFORMS) {
-    assert.ok(named.has(platform), `nothing on the page is for ${platform} visitors`);
+    // A phone or tablet is offered nothing: the page's other platforms are hidden from it.
+    if (platform !== "mobile") assert.ok(named.has(platform), `nothing on the page is for ${platform} visitors`);
     assert.ok(css.includes(`:root[data-platform="${platform}"] [data-for]:not([data-for~="${platform}"])`), `styles.css never hides other platforms' content from ${platform} visitors`);
   }
   for (const [, platform] of page.matchAll(/data-download-item="(\w+)"/g)) assert.ok(VISITOR_PLATFORMS.includes(platform));
   // The hero and the closing band each offer a visitor exactly one primary
-  // action, and a phone or tablet none: it reads that cagents runs on a computer.
+  // action, and a phone or tablet none.
   for (const section of [/<section class="hero"[\s\S]*?<\/section>/.exec(page)[0], /<section class="closing"[\s\S]*?<\/section>/.exec(page)[0]]) {
     for (const platform of VISITOR_PLATFORMS) {
       const shown = [...section.matchAll(/<a class="button primary" data-for="([^"]+)"/g)].filter(([, list]) => list.split(" ").includes(platform));
