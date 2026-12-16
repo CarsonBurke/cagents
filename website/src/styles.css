@@ -3477,10 +3477,10 @@ main:has(> .closing:last-child) + .footer {
   user-select: text;
 }
 
-/* The phone beside the window: the Android app, over the window's lower
-   right corner, where the review pane is empty, and hanging below it. The
-   padding keeps the stage's band under the part that hangs. On narrower
-   screens the window alone has room. */
+/* The phone beside the headline: the Android app, in the copy's empty
+   right margin and standing on the window's top edge, so it covers none of
+   the window's controls. Where the copy leaves no room for it the window
+   shows alone. */
 .hero-devices {
   position: relative;
   max-width: 1240px;
@@ -3492,24 +3492,25 @@ main:has(> .closing:last-child) + .footer {
   display: none;
 }
 
-@media (min-width: 900px) {
-  .hero-devices {
-    padding-bottom: 14%;
-  }
-
+@media (min-width: 1100px) {
   .hero-phone {
     position: absolute;
-    top: 38cqw;
-    right: calc(-1 * min(3cqw, var(--gutter) - 0.5rem));
-    z-index: 1;
+    right: 0;
+    bottom: calc(100% + 1.5rem);
     display: block;
-    width: 18cqw;
+    width: 150px;
     border-radius: 12% / 5.6%;
     transition: translate 200ms ease;
   }
 
-  .hero-phone:hover {
+  .hero-phone:is(:hover, :focus-visible) {
     translate: 0 -6px;
+  }
+}
+
+@media (min-width: 1300px) {
+  .hero-phone {
+    width: 192px;
   }
 }
 
@@ -3521,8 +3522,9 @@ main:has(> .closing:last-child) + .footer {
 
 /* The Android app's screen (lib/phone.js), drawn as Material 3 draws it,
    in dp: a 360 by 780 screen in an 8dp bezel. Like the window, it is laid
-   out at that size and scaled to its frame: by main.js through --scale,
-   then by typed calc() where the browser has it. Its colours are the app's
+   out at that size and scaled to its frame: by typed calc() where the
+   browser has it, else by main.js through --scale, else by the frame's
+   width at its widest (each frame's --scale below). Its colours are the app's
    own (--ph-*), from the style element beside it. */
 .hero-phone,
 .phone-frame {
@@ -3531,9 +3533,20 @@ main:has(> .closing:last-child) + .footer {
 }
 
 .phone-frame {
+  --scale: 0.851;
   position: relative;
   width: min(100%, 20rem);
   margin: 0 auto;
+}
+
+.hero-phone {
+  --scale: 0.399;
+}
+
+@media (min-width: 1300px) {
+  .hero-phone {
+    --scale: 0.511;
+  }
 }
 
 .ph {
@@ -3552,7 +3565,7 @@ main:has(> .closing:last-child) + .footer {
   font: 400 16px/24px "Roboto", system-ui, sans-serif;
   letter-spacing: 0.5px;
   text-align: left;
-  transform: scale(var(--scale, 0.5));
+  transform: scale(var(--scale));
   transform: scale(calc(100cqw / 376px));
   transform-origin: 0 0;
   user-select: none;
@@ -3747,7 +3760,7 @@ main:has(> .closing:last-child) + .footer {
   background: var(--ph-surface-container-highest);
   color: var(--ph-on-surface-variant);
   font-size: 9px;
-  line-height: 11px;
+  line-height: 10px;
   letter-spacing: 0.5px;
   text-align: center;
 }

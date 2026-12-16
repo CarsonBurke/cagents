@@ -16,8 +16,8 @@
           <p class="lede">
             The cagents Android app shows your computer's projects and
             conversations as they run. Approve a command, answer a question
-            or steer a turn from wherever you are, over SSH straight to your
-            computer.
+            or steer a turn wherever your phone can reach the computer, over
+            SSH straight to it.
           </p>
           <!--feature-actions-->
         </div>
@@ -30,9 +30,9 @@
         <header class="section-head">
           <h2 id="do-title">What you can do from the phone</h2>
           <p class="section-lede">
-            The app shows what cagents on the computer shows, in the same
-            order and with the same marks, so you don't have to relearn
-            anything to use it.
+            Your agents' conversations, what they ask of you and the work you
+            start, with the marks the desktop app uses. Code review, the browser
+            and files stay on the computer.
           </p>
         </header>
         <ul class="points">
@@ -74,7 +74,7 @@
           <li><h3>Your own SSH server</h3><p>The computer runs OpenSSH 8.7 or newer, reachable from the phone on the same network or over a VPN such as Tailscale.</p></li>
           <li><h3>A key that runs one command</h3><p>Pairing authorizes the phone's key with <code>command=</code> and <code>restrict</code>, so it can run the cagents bridge and nothing else.</p></li>
           <li><h3>A key that stays on the phone</h3><p>The app makes its own Ed25519 key. From Android 13, where the phone supports it, the private key stays in the Keystore's secure hardware.</p></li>
-          <li><h3>At home or away</h3><p>The code lists the computer's addresses, Tailscale first, and its host key, so the app reaches it from anywhere without trusting a key on first use.</p></li>
+          <li><h3>At home or away</h3><p>The code lists the computer's addresses, Tailscale first, and its host key. The app connects on your network or over the VPN, without trusting a key on first use.</p></li>
         </ul>
       </section>
 
@@ -108,7 +108,7 @@
           <li><h3>Android 10 or newer</h3><p>On a phone or a tablet. Android 12 and newer colour the app from your wallpaper.</p></li>
           <li><h3>cagents on the computer</h3><p>A version with phone pairing, which puts a phone icon in its status bar.</p></li>
           <li><h3>An SSH server</h3><p>OpenSSH 8.7 or newer on the computer, which the phone can reach directly or over a VPN.</p></li>
-          <li><h3>A push service, for alerts</h3><p>Google Play services, or a UnifiedPush distributor such as ntfy.</p></li>
+          <li><h3>A push service, for alerts</h3><p>Google Play services or a UnifiedPush distributor such as ntfy, and a cagents version that can wake the phone. Settings shows Notifications once it can.</p></li>
         </ul>
       </section>
 
@@ -118,7 +118,7 @@
         </header>
         <div class="faq-answers">
           <details><summary>Does anything go through a cagents server?</summary><p>No. The app talks to your computer over SSH. Only alerts, if you turn them on, pass through your phone's push service, and they carry none of your conversations.</p></details>
-          <details><summary>What can a paired phone do on my computer?</summary><p>What you can do in cagents there: read your conversations, answer approvals, send messages and start agents in your projects. Its key can run only the cagents bridge, not a shell.</p></details>
+          <details><summary>What can a paired phone do on my computer?</summary><p>It can read your conversations, answer approvals, send messages and start agents in your projects, as you. Its key can run only the cagents bridge, not a shell.</p></details>
           <details><summary>How do I unpair a phone?</summary><p>Click the phone icon in the cagents status bar on the computer and remove the phone. It will no longer connect.</p></details>
         </div>
       </section>

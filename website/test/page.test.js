@@ -319,15 +319,19 @@ test("the Android app's page links its APK only from a release that carries it",
   });
   const desktop = Object.values(PLATFORMS).map(({ asset }) => asset);
   for (const html of [mobile(null), mobile(desktop), mobile([...desktop, "cagents-android-0.2.5.apk"])]) {
-    assert.match(html, /No cagents release includes the app yet/);
+    assert.match(html, /<a class="button primary" href="#install">Build the app<\/a>/);
     assert.match(html, /\.\/gradlew :androidApp:assemblePreview/);
     assert.doesNotMatch(html, /\.apk"/);
   }
+  // Without a release to read, the page claims nothing about what releases carry.
+  assert.doesNotMatch(mobile(null), /latest cagents release/);
+  assert.match(mobile(desktop), new RegExp(`The latest cagents release, ${releaseTag.replace(/^v/, "")}, doesn't include the app yet`));
   const html = mobile([...desktop, "cagents-android-0.2.5.apk", "SHA256SUMS-android"]);
   const download = `https://github.com/CarsonBurke/cagents/releases/download/${releaseTag}/`;
   assert.ok(html.includes(`<a class="button primary" href="${download}cagents-android-0.2.5.apk">`));
   assert.ok(html.includes(`curl -fsSLO ${download}SHA256SUMS-android`));
-  assert.doesNotMatch(html, /No cagents release includes|gradlew/);
+  assert.ok(html.includes('<a class="button primary" href="#install">Get the app</a>'));
+  assert.doesNotMatch(html, /doesn't include the app|gradlew/);
 });
 
 test("every platform the page shows content for is one the visitor can have", () => {

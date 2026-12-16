@@ -20,7 +20,7 @@ import { readFileSync } from "node:fs";
 import { HERO } from "./app-scenes.js";
 import { code } from "./download.js";
 import { escapeHtml } from "./html.js";
-import { androidDownload } from "./release.js";
+import { androidDownload, releaseVersion } from "./release.js";
 
 const APP = new URL("../../mobile/androidApp/src/main/", import.meta.url);
 const UI = new URL("kotlin/dev/cagents/mobile/android/ui/", APP);
@@ -80,7 +80,11 @@ export function phoneSchemes(source = readFileSync(new URL("Theme.kt", UI), "utf
   const scheme = (name) => {
     const body = source.match(new RegExp(`private val ${name} = \\w+ColorScheme\\(([\\s\\S]*?)\\n\\)`))?.[1];
     if (!body) throw new Error(`Theme.kt has no ${name}`);
-    return Object.fromEntries([...body.matchAll(/(\w+) = ([^,\n]+),/g)].map(([, role, value]) => [role, colour(value.trim(), named)]));
+    return Object.fromEntries(body.split("\n").map((line) => line.trim()).filter(Boolean).map((line) => {
+      const [, role, value] = line.match(/^(\w+) = (.+?),?$/) ?? [];
+      if (!role) throw new Error(`Theme.kt: can't read the ${name} line ${line}`);
+      return [role, colour(value, named)];
+    }));
   };
   // `val status = if (dark) { StatusColors(…) } else { StatusColors(…) }`
   const status = source.match(/val status = if \(dark\) \{\s*StatusColors\(([^)]*(?:\)[^)]*)*?)\)\s*\} else \{\s*StatusColors\(([\s\S]*?)\)\s*\}/);
@@ -120,6 +124,8 @@ const argb = (value) => {
 
 export function drawableSvg(name, { tinted, source = readFileSync(new URL(`${name}.xml`, DRAWABLES), "utf8") }) {
   const attribute = (text, key) => text.match(new RegExp(`android:${key}="([^"]*)"`))?.[1];
+  const unsupported = source.match(/<(?:group|clip-path)\b|android:(?:fillAlpha|strokeAlpha|trimPath\w*|alpha|tint)=/)?.[0];
+  if (unsupported) throw new Error(`${name}.xml uses ${unsupported}, which drawableSvg doesn't draw`);
   const viewBox = `0 0 ${attribute(source, "viewportWidth")} ${attribute(source, "viewportHeight")}`;
   const gradients = [];
   const paths = [...source.matchAll(/<path\b([^>]*?)(?:\/>|>([\s\S]*?)<\/path>)/g)].map(([, attributes, inner = ""], index) => {
@@ -146,7 +152,7 @@ export function drawableSvg(name, { tinted, source = readFileSync(new URL(`${nam
     }
     if (!filled) out.push(`fill="none"`);
     if (paint("strokeColor", "stroke")) {
-      out.push(`stroke-width="${attribute(attributes, "strokeWidth") ?? 1}"`);
+      out.push(`stroke-width="${attribute(attributes, "strokeWidth") ?? 0}"`);
       const cap = attribute(attributes, "strokeLineCap");
       const join = attribute(attributes, "strokeLineJoin");
       if (cap) out.push(`stroke-linecap="${cap}"`);
@@ -203,10 +209,8 @@ const STATE_MARKS = {
   plan: "ic_mark_plan",
   question: "ic_mark_question",
   waiting: "ic_mark_waiting",
-  failed: "ic_mark_error",
 };
-const stateMark = (state) => state === "working" ? `<span class="ph-state">${spinner}</span>`
-  : mark(STATE_MARKS[state], `ph-state${state === "failed" ? " ph-failed" : ""}`);
+const stateMark = (state) => state === "working" ? `<span class="ph-state">${spinner}</span>` : mark(STATE_MARKS[state], "ph-state");
 
 // What the phone marks of a hero channel, as RowMark ranks its sessions: a
 // request first, then work. The hero's unread marks have no counterpart on
@@ -285,20 +289,35 @@ export function phoneScreen({ computer = "workstation", scene = HERO } = {}) {
           </div>`;
 }
 
-// What the picture shows, for the reader who can't see it.
-export const PHONE_ALT = "The cagents Android app's Projects screen: the computer's projects and channels, with Codex waiting for approval to run a kubectl command and Claude Code waiting on a plan.";
+// What the picture shows, for the reader who can't see it: the scene's
+// projects, and what in them waits on you.
+const PROVIDERS = { claude: "Claude Code", codex: "Codex", antigravity: "Antigravity", muse: "Muse", omp: "Oh My Pi" };
+const ASKS = { approval: "asks you to approve a command", plan: "waits for you to review its plan", question: "asks you a question", waiting: "waits for you" };
+export function phoneAlt(scene = HERO) {
+  const asks = scene.projects.flatMap(({ channels }) => channels).flatMap((key) => {
+    const channel = scene.channels[key];
+    const state = rowState(channel);
+    if (!state || state === "working") return [];
+    const provider = channel.panes.find((pane) => pane.provider)?.provider;
+    if (!PROVIDERS[provider]) throw new Error(`phoneAlt has no name for the provider of ${key}`);
+    return [`${PROVIDERS[provider]} ${ASKS[state]} in “${channel.title}”`];
+  });
+  const list = (items) => items.length > 1 ? `${items.slice(0, -1).join(", ")} and ${items.at(-1)}` : items[0];
+  return `The cagents Android app's Projects screen, listing the computer's ${list(scene.projects.map(({ name }) => name))} projects and their channels${asks.length ? `: ${list(asks)}` : ""}.`;
+}
 
 // The home page's hero phone: the app beside the window, leading to the
-// Android app's page.
+// Android app's page, which its name says; the picture is its description.
 export function renderHeroPhone(href) {
   return `${phonePalette()}
-          <a class="hero-phone" href="${href}" aria-label="${escapeHtml(PHONE_ALT)} About the Android app">${phoneScreen()}</a>`;
+          <a class="hero-phone" href="${href}" aria-describedby="hero-phone-picture">${phoneScreen()}<span class="visually-hidden">About the Android app</span></a>
+          <p id="hero-phone-picture" class="visually-hidden">${escapeHtml(phoneAlt())}</p>`;
 }
 
 // The phone on its own page, as a picture.
 export function renderPhoneFigure() {
   return `${phonePalette()}
-          <div class="phone-frame" role="img" aria-label="${escapeHtml(PHONE_ALT)}">${phoneScreen()}</div>`;
+          <div class="phone-frame" role="img" aria-label="${escapeHtml(phoneAlt())}">${phoneScreen()}</div>`;
 }
 
 // How to get the app: the APK from the latest release when it carries one
@@ -326,29 +345,39 @@ export function renderAndroidInstall(release) {
           <div class="command">
             <h3>From your computer</h3>
             <p>Check the APK against the release's checksums, then install it on a phone connected with USB debugging on.</p>
-            ${code(`curl -fsSLO ${download.apk}\ncurl -fsSLO ${download.checksums}\nsha256sum --check --ignore-missing SHA256SUMS-android\nadb install ${apk}`, "Android install command")}
+            ${code(`curl -fsSLO ${download.apk}\ncurl -fsSLO ${download.checksums}\nsha256sum --check --ignore-missing SHA256SUMS-android\nadb install -r ${apk}`, "Android install command")}
           </div>
         </div>`;
   }
+  const latest = releaseVersion(release);
+  const status = latest
+    ? `The latest cagents release, ${escapeHtml(latest)}, doesn't include the app yet, and it isn't in an app store.`
+    : `The app isn't in an app store. When a cagents release includes it, this page will link its APK.`;
   return `<header class="section-head">
-          <h2 id="install-title">Get the app</h2>
+          <h2 id="install-title">Build the app</h2>
           <p class="section-lede">
-            No cagents release includes the app yet, and it isn't in an app
-            store. Until a release does, build the preview from the repository:
-            the app's release code, signed with your own debug key.
+            ${status} Until then, build the preview from the repository: the
+            app's release code, signed with your own debug key.
           </p>
         </header>
         <div class="commands">
           <div class="command">
             <h3>Build and install</h3>
             <p>
-              You need JDK 21, which Gradle fetches when it's missing, the
-              Android SDK at <code>ANDROID_HOME</code>, and a phone connected
-              with USB debugging on. The build takes a few gigabytes of memory
-              and several minutes.
+              You need JDK 21, the Android SDK at <code>ANDROID_HOME</code>,
+              and a phone connected with USB debugging on. The build takes a
+              few gigabytes of memory and several minutes.
             </p>
-            ${code(`git clone https://github.com/CarsonBurke/cagents\ncd cagents/mobile\nCAGENTS_GRADLE_LOCAL=1 ./gradlew :androidApp:assemblePreview\nadb install androidApp/build/outputs/apk/preview/*.apk`, "Android build command")}
-            <p>The preview installs as <code>dev.cagents.mobile.debug</code>, so a release build can later install beside it.</p>
+            ${code(`git clone --depth 1 https://github.com/CarsonBurke/cagents\ncd cagents/mobile\nCAGENTS_GRADLE_LOCAL=1 ./gradlew :androidApp:assemblePreview\nadb install -r androidApp/build/outputs/apk/preview/*.apk`, "Android build command")}
+            <p>
+              The preview installs as <code>dev.cagents.mobile.debug</code>, so
+              a release build installs beside it rather than over it. Moving to
+              the release build later means pairing each computer again.
+            </p>
           </div>
         </div>`;
 }
+
+// The page's primary action: the APK when a release has one, the build
+// otherwise. Both lead to the install section.
+export const androidAction = (release) => ({ href: "#install", label: androidDownload(release) ? "Get the app" : "Build the app" });

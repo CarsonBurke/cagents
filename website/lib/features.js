@@ -2,7 +2,7 @@ import { escapeHtml, plainText } from "./html.js";
 import { icon } from "./icons.js";
 import { installButtons } from "./layout.js";
 import { ARROW } from "./links.js";
-import { PHONE_ALT, renderAndroidInstall, renderPhoneFigure } from "./phone.js";
+import { androidAction, phoneAlt, renderAndroidInstall, renderPhoneFigure } from "./phone.js";
 import { renderPage } from "./screens.js";
 import { featureImage, featureMetadata, hubMetadata } from "./seo.js";
 
@@ -11,8 +11,8 @@ import { featureImage, featureMetadata, hubMetadata } from "./seo.js";
 // beside its `icon` (lib/icons.js). `highlights` are the three things the
 // features page says about it. `screenshot` (named as in screens.json) leads
 // the page and its link preview, unless `phone` puts the Android app's screen
-// there instead. `docs` is where to read more. `action` replaces the install
-// buttons with a link of the page's own.
+// there instead. `docs` is where to read more. `action(release)` replaces the
+// install buttons with a link of the page's own.
 //
 // The page's own source (NAME/index.html) holds its copy; the build adds the
 // breadcrumb, install actions, related pages and structured data.
@@ -96,7 +96,7 @@ export const features = {
     // The page leads with the app's own screen (lib/phone.js) rather than a
     // capture of the desktop app, and its action is the app, not cagents.
     phone: true,
-    action: { href: "#install", label: "Get the app" },
+    action: androidAction,
     highlights: [
       "Approve, answer and steer agents away from your desk",
       "A direct SSH connection to your computer, with no relay",
@@ -218,7 +218,8 @@ export function renderFeature(html, name, { screens, release }) {
   }
   const hero = `<nav class="breadcrumb" aria-label="Breadcrumb"><ol><li><a href="/">cagents</a></li><li><a href="/${HUB.path}">${HUB.name}</a></li></ol></nav>
           <p class="eyebrow">${icon(page.icon, "eyebrow-icon")}${escapeHtml(page.name)}</p>`;
-  const primary = page.action ? `<a class="button primary" href="${escapeHtml(page.action.href)}">${escapeHtml(page.action.label)}</a>` : installButtons();
+  const action = page.action?.(release);
+  const primary = action ? `<a class="button primary" href="${escapeHtml(action.href)}">${escapeHtml(action.label)}</a>` : installButtons();
   const actions = `<div class="actions">${primary}
             <a class="arrow-link" href="${escapeHtml(page.docs.href)}">${escapeHtml(page.docs.label)}</a>
           </div>`;
@@ -232,7 +233,7 @@ export function renderFeature(html, name, { screens, release }) {
     .replace("<!--feature-hero-->", () => hero)
     .replace("<!--feature-actions-->", () => actions)
     .replace("<!--related-features-->", () => more);
-  const image = featureImage(name, page.phone ? PHONE_ALT : `${page.name} in cagents: ${screens[page.screenshot].alt}`);
+  const image = featureImage(name, page.phone ? phoneAlt() : `${page.name} in cagents: ${screens[page.screenshot].alt}`);
   return rendered.replace("<!--page-metadata-->", () => featureMetadata({ ...page, image, questions: questions(rendered) }, HUB));
 }
 
