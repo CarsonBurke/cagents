@@ -778,6 +778,6 @@ fn worktree_channel(
                 .map(|name| name.to_string_lossy().into_owned())
         })
         .unwrap_or_else(|| checkout.display().to_string());
-    worktree_repair::checkout_channel(tx, repository, Some(&checkout), &title)
+    worktree_repair::checkout_channel(tx, repository, Some((&checkout, &title)))
         .map(|(channel, _)| Some(channel))
 }

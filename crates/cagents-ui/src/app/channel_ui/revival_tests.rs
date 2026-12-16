@@ -652,7 +652,7 @@ fn resuming_from_the_picker_returns_to_the_revived_channel() {
 
 /// A channel the user deleted stays deleted: reopening a card that was closed
 /// in it opens nothing, and resuming it from the picker opens it in its
-/// checkout's channel, made for it under the branch's name.
+/// checkout's channel, a new one its conversation names.
 #[test]
 fn a_deleted_channel_is_not_revived() {
     let mut fixture = fixture();
@@ -680,7 +680,7 @@ fn a_deleted_channel_is_not_revived() {
 
     drop(fixture.app.resume_saved_conversation(saved));
     assert_eq!(fixture.app.durable.channels.len(), channels + 1);
-    assert_eq!(fixture.resumed_in_checkout_channel().title, "main");
+    assert_eq!(fixture.resumed_in_checkout_channel().title, "");
     assert_eq!(fixture.resumed().title, TITLE);
 }
 

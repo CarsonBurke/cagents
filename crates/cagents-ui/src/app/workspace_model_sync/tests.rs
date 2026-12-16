@@ -7706,9 +7706,10 @@ fn shared_folder_reopen_loads_new_rows_and_keeps_an_adopted_terminal_in_its_fold
         "the pane joins its own Folder's channel, not the nested Folder's"
     );
     assert!(
-        after_rows.iter().any(
-            |(label, _)| label.starts_with("Open channel parent,") && label.contains("working")
-        ),
+        after_rows
+            .iter()
+            .any(|(label, _)| label.starts_with("Open channel New channel,")
+                && label.contains("working")),
         "the agent's activity follows it to that channel's row: {after_rows:?}"
     );
     assert_eq!(
