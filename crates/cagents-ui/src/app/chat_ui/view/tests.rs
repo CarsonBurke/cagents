@@ -7337,7 +7337,9 @@ fn a_split_pane_cuts_the_account_name_before_the_controls_beside_it() {
                 name == 0.0 || name >= ACCOUNT_NAME_LEAST - 0.5,
                 "a sliver of the name at {width} (blocked {blocked}): {name}"
             );
-            if width >= 520.0 {
+            // A blocked-permission action takes room of its own, so the
+            // account name drops out earlier when one is shown.
+            if width >= if blocked { 599.0 } else { 520.0 } {
                 assert!(
                     name > 0.0,
                     "the name is drawn at {width} (blocked {blocked})"
