@@ -27,7 +27,7 @@
         </div>
       </section>
 
-      <section class="section split" aria-labelledby="automatic-title">
+      <section class="section" aria-labelledby="automatic-title">
         <header class="section-head">
           <h2 id="automatic-title">Automatic picks the account with room</h2>
           <p class="section-lede">
@@ -36,11 +36,11 @@
             signed-in account with the most allowance left.
           </p>
         </header>
-        <ul class="checklist">
-          <li><span><strong>Everything follows it.</strong> New chats, terminals and agents started from the command line all use the same choice.</span></li>
-          <li><span><strong>Chats move between turns.</strong> When an account runs out, your next message can go to another one, carrying the conversation with it.</span></li>
-          <li><span><strong>Never mid-task.</strong> A busy turn, queued messages, a pending approval or a running subagent keeps the conversation where it is.</span></li>
-          <li><span><strong>Only fresh numbers count.</strong> Accounts with stale, unknown or conflicting usage are left out.</span></li>
+        <ul class="points">
+          <li><h3>Used everywhere</h3><p>New chats, terminals and agents started from the command line all use the same choice.</p></li>
+          <li><h3>Switches between turns</h3><p>When an account runs out, your next message can go to another one, and the conversation goes with it.</p></li>
+          <li><h3>Never in the middle of work</h3><p>A running turn, queued messages, a pending approval or a working subagent keeps the conversation on its account.</p></li>
+          <li><h3>Only current usage counts</h3><p>Accounts whose usage is stale, unknown or conflicting are left out.</p></li>
         </ul>
       </section>
 
@@ -52,11 +52,11 @@
             conversation, as the default for a provider, or for everything in
             a project.
           </p>
-          <ul class="checklist">
-            <li><span><strong>For one conversation.</strong> Pick an account from the chat's account picker before you send the first message.</span></li>
-            <li><span><strong>For a project.</strong> Choose “Use for this project” from an account's menu, and new chats and terminals in every worktree of that project use that login.</span></li>
-            <li><span><strong>From the command line.</strong> <code>cagents account default claude automatic</code> sets or restores a provider's default.</span></li>
-            <li><span><strong>Use a reset when you have one.</strong> When an account nears its limit and its plan has a usage reset available, use it from the account's menu, after a confirmation.</span></li>
+          <ul class="points">
+            <li><h3>For one conversation</h3><p>Pick an account from the chat's account picker before you send the first message.</p></li>
+            <li><h3>For a project</h3><p>Choose “Use for this project” from an account's menu, and new chats and terminals in every worktree of that project use that login.</p></li>
+            <li><h3>From the command line</h3><p><code>cagents account default claude automatic</code> sets or restores a provider's default.</p></li>
+            <li><h3>Usage resets</h3><p>When an account nears its limit and its plan has a reset available, use it from the account's menu after a confirmation.</p></li>
           </ul>
         </div>
         <div class="stage">
@@ -66,7 +66,7 @@
         </div>
       </section>
 
-      <section class="section split" aria-labelledby="homes-title">
+      <section class="section" aria-labelledby="homes-title">
         <header class="section-head">
           <h2 id="homes-title">Each login keeps its own home</h2>
           <p class="section-lede">
@@ -75,10 +75,10 @@
             credentials.
           </p>
         </header>
-        <ul class="checklist">
-          <li><span><strong>Your setup comes along.</strong> A new Claude Code home gets a copy of your <code>settings.json</code> and MCP servers; Codex homes share your <code>config.toml</code>, or get their own copy.</span></li>
-          <li><span><strong>No stray keys.</strong> Managed accounts don't inherit <code>ANTHROPIC_API_KEY</code> or <code>OPENAI_API_KEY</code> from your shell.</span></li>
-          <li><span><strong>Duplicates are flagged.</strong> Two homes on the same login are marked so you can archive the extra one, and a home whose login changed is flagged so you can sign it in again.</span></li>
+        <ul class="points">
+          <li><h3>Your settings copied over</h3><p>A new Claude Code home gets a copy of your <code>settings.json</code> and MCP servers; Codex homes share your <code>config.toml</code>, or get their own copy.</p></li>
+          <li><h3>No API keys from your shell</h3><p>Managed accounts don't inherit <code>ANTHROPIC_API_KEY</code> or <code>OPENAI_API_KEY</code> from your shell.</p></li>
+          <li><h3>Duplicate logins flagged</h3><p>Two homes on the same login are marked so you can archive the extra one, and a home whose login changed is flagged so you can sign it in again.</p></li>
         </ul>
       </section>
 
