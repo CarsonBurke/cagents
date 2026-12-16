@@ -3966,7 +3966,7 @@ fn user_workspace_message_blocked_while_modal(message: &Message) -> bool {
         Message::UpdateUi(update_ui::Action::Apply) => true,
         Message::PullRequestUi(action) => !action.allowed_while_modal(),
         Message::PullRequestReview { action, .. } => !action.allowed_while_modal(),
-        Message::Sidebar(action) => {
+        Message::Sidebar(action) | Message::InspectorSidebar(_, action) => {
             !answers_discard_confirmation(action) && !matches!(action, SidebarAction::ListHover(_))
         }
         #[cfg(target_os = "linux")]
@@ -4292,6 +4292,18 @@ pub enum Message {
         /// the panel already shows it.
         result: Result<Option<Box<SourceControlModel>>, String>,
     },
+    /// A worktree snapshot for an open secondary inspector whose worktree
+    /// differs from the window's primary bound worktree.
+    SecondarySourceControlLoaded {
+        key: ActiveWorktreeKey,
+        request: u64,
+        result: Result<SourceControlRead, String>,
+    },
+    SecondaryDirectoryFilesLoaded {
+        key: ActiveWorktreeKey,
+        request: u64,
+        result: Result<Option<Box<SourceControlModel>>, String>,
+    },
     /// One page of the bound worktree's history.
     SourceControlHistory {
         generation: u64,
@@ -4435,6 +4447,10 @@ pub enum Message {
         basis: DiffBasis,
     },
     Sidebar(SidebarAction),
+    /// A source-control or files action triggered from `CardId`'s inspector,
+    /// carrying the originating pane so editor panes open beside it and widget
+    /// focus targets its own scoped controls.
+    InspectorSidebar(CardId, SidebarAction),
     /// Folds the Attention list's In progress section, once a probe of the
     /// drawn rows has said whether one of them had keyboard focus.
     FoldInProgress {
@@ -5787,6 +5803,8 @@ pub struct Cagents {
     history_ui: history_ui::State,
     refresh_ui: refresh_ui::State,
     source_control_mutations: HashMap<PathBuf, SourceControlMutation>,
+    inspector_sources: source_control_ui::InspectorSources,
+    inspector_action_card: Option<CardId>,
     operation_recovery: crate::operation_recovery::Shared,
     account_ui: account_ui::Accounts,
     /// The sign-ins running in open terminals, which the account views ask
@@ -14376,29 +14394,57 @@ impl Cagents {
             .sync_active_worktree(&self.sidebar_model, &focus);
         if !changed {
             let history = self.load_pending_history();
-            return Task::batch([history, self.load_deferred_files()]);
+            let secondary = self.sync_inspector_sources();
+            return Task::batch([history, self.load_deferred_files(), secondary]);
         }
         self.cancel_source_read();
         self.reset_device_source_poll();
         self.cancel_branch_changes();
         self.history_ui.cancel();
         self.history_ui.next_page_request();
+        let previous_primary = self.sidebar_model.source_control.take();
         let Some(key) = self.sidebar_state.active_worktree().cloned() else {
-            self.sidebar_model.source_control = None;
-            return Task::none();
+            if let Some(previous) = previous_primary {
+                self.inspector_sources
+                    .store_ready(previous.key.clone(), previous);
+            }
+            return self.sync_inspector_sources();
         };
-        let mut source = if self.folder_scope(&key) {
-            SourceControlModel::loading_folder(key.clone())
+        if let Some(previous) = previous_primary
+            && previous.key != key
+        {
+            self.inspector_sources
+                .store_ready(previous.key.clone(), previous);
+        }
+        let primary_task = if let Some(mut promoted) = self.inspector_sources.take_model(&key) {
+            promoted.set_mutation(
+                self.source_control_mutations
+                    .get(&key.canonical_path)
+                    .map(|mutation| mutation.kind),
+            );
+            let needs_load = matches!(promoted.data_state, sidebar::SidebarDataState::Loading);
+            self.sidebar_model.source_control = Some(promoted);
+            if needs_load {
+                self.source_control_snapshot_task(key)
+            } else {
+                Task::batch([self.load_pending_history(), self.load_deferred_files()])
+            }
         } else {
-            SourceControlModel::loading(key.clone())
+            let mut source = if self.folder_scope(&key) {
+                SourceControlModel::loading_folder(key.clone())
+            } else {
+                SourceControlModel::loading(key.clone())
+            };
+            source.set_mutation(
+                self.source_control_mutations
+                    .get(&key.canonical_path)
+                    .map(|mutation| mutation.kind),
+            );
+            self.sidebar_model.source_control = Some(source);
+            self.source_control_snapshot_task(key)
         };
-        source.set_mutation(
-            self.source_control_mutations
-                .get(&key.canonical_path)
-                .map(|mutation| mutation.kind),
-        );
-        self.sidebar_model.source_control = Some(source);
-        self.source_control_snapshot_task(key)
+        let secondary = self.sync_inspector_sources();
+        Task::batch([primary_task, secondary])
     }
 
     /// Asks for the first page of history once, and only once the `History`
@@ -14507,14 +14553,25 @@ impl Cagents {
             .filter(|card| browsers.contains(card))
     }
 
-    /// The pane a source control or files row was opened from: the pane
-    /// whose inspector draws those panels, since only one does, or the pane
-    /// last chosen when none in the strip does.
+    /// The pane a source control or files row was opened from: the pane whose
+    /// inspector emitted the action when present, else the primary inspector
+    /// pane, else the pane last chosen.
     pub(super) fn panel_opener(&self) -> Option<CardId> {
-        self.pane_inspectors
-            .source_control()
+        self.inspector_action_card
             .filter(|card| self.workspace.card(*card).is_some())
+            .or_else(|| {
+                self.pane_inspectors
+                    .source_control()
+                    .filter(|card| self.workspace.card(*card).is_some())
+            })
             .or_else(|| self.placement_anchor())
+    }
+
+    /// Widget ID scope of the surface currently handling a sidebar action.
+    pub(super) fn inspector_panel_scope(&self) -> sidebar::PanelScope {
+        self.inspector_action_card
+            .or_else(|| self.pane_inspectors.source_control())
+            .map_or(sidebar::PanelScope::Standalone, sidebar::PanelScope::Pane)
     }
 
     /// The repository pane whose unsaved work on `worktree`'s `path` keeps
@@ -14565,20 +14622,24 @@ impl Cagents {
         path: &RepoPath,
         opener: Option<CardId>,
     ) -> Task<Message> {
-        if self.sidebar_state.active_worktree() != Some(key) {
+        if !self.source_control_is_active(key) {
             return Task::none();
         }
-        let ignored = self
-            .sidebar_model
-            .source_control
-            .as_ref()
-            .filter(|source| source.key == *key)
-            .is_some_and(|source| {
-                source
-                    .files
-                    .iter()
-                    .any(|row| row.path == *path && row.ignored)
-            });
+        self.route_panel_open_in(key, path, opener)
+    }
+
+    pub(super) fn route_panel_open_in(
+        &mut self,
+        key: &ActiveWorktreeKey,
+        path: &RepoPath,
+        opener: Option<CardId>,
+    ) -> Task<Message> {
+        let ignored = self.source_control_model(key).is_some_and(|source| {
+            source
+                .files
+                .iter()
+                .any(|row| row.path == *path && row.ignored)
+        });
         // A browser that refuses navigation because of this very file's
         // unsaved edits already shows what was asked for. Focus it rather than
         // opening a second copy that would lack those edits.
@@ -15548,31 +15609,38 @@ impl Cagents {
     /// card, which scrolls its sections as one, brings the Files view's
     /// start into view when the reader was past it, keeping the sections
     /// above it where they were otherwise.
-    fn reset_files_scroll(key: &ActiveWorktreeKey) -> Task<Message> {
+    fn reset_files_scroll_for(
+        scope: sidebar::PanelScope,
+        key: &ActiveWorktreeKey,
+    ) -> Task<Message> {
         Task::batch([
             iced::widget::scrollable::scroll_to(
-                sidebar::files_scroll_id(key),
+                sidebar::files_scroll_id_for(scope, key),
                 iced::widget::scrollable::AbsoluteOffset {
                     x: None,
                     y: Some(0.0),
                 },
             )
             .map(cosmic::Action::App),
-            crate::interaction::reveal_start(sidebar::files_block_id(key)),
+            crate::interaction::reveal_start(sidebar::files_block_id_for(scope, key)),
         ])
     }
 
-    /// Reloads the bound worktree, keeping whatever mutation is in flight
-    /// visible so a refresh cannot make a running command look finished.
+    /// Reloads the bound or secondary worktree, keeping whatever mutation is
+    /// in flight visible so a refresh cannot make a running command look
+    /// finished.
     fn reload_source_control(&mut self, key: &ActiveWorktreeKey) -> Task<Message> {
-        if !self.source_control_is_bound(key) {
-            return Task::none();
+        if self.source_control_is_bound(key) {
+            if let Some(source) = self.sidebar_model.source_control.as_mut() {
+                source.set_reloading(true);
+            }
+            self.reset_device_source_poll();
+            return self.source_control_snapshot_task(key.clone());
         }
-        if let Some(source) = self.sidebar_model.source_control.as_mut() {
-            source.set_reloading(true);
+        if self.inspector_sources.entries.contains_key(key) {
+            return self.reload_secondary_source_control(key);
         }
-        self.reset_device_source_poll();
-        self.source_control_snapshot_task(key.clone())
+        Task::none()
     }
 
     fn source_control_snapshot_task(&mut self, key: ActiveWorktreeKey) -> Task<Message> {
@@ -15700,6 +15768,144 @@ impl Cagents {
         })
     }
 
+    pub(super) fn secondary_source_snapshot_task(
+        &mut self,
+        key: ActiveWorktreeKey,
+    ) -> Task<Message> {
+        let remote = crate::device::is_remote();
+        let request = self.inspector_sources.next_generation();
+        let cancellation = CancellationToken::default();
+        if let Some(entry) = self.inspector_sources.entries.get_mut(&key) {
+            if let Some(previous) = entry.cancel.take() {
+                previous.cancel();
+            }
+            entry.generation = request;
+            entry.cancel = Some(cancellation.clone());
+            entry.dirty = false;
+        }
+        if self.folder_scope(&key) {
+            let expanded = self
+                .sidebar_state
+                .expanded_directory_paths()
+                .map(|path| path.as_path().to_path_buf())
+                .collect::<Vec<_>>();
+            let previous = self
+                .inspector_sources
+                .entries
+                .get(&key)
+                .and_then(|entry| entry.model.folder_listing().cloned());
+            return source_control_ui::folder_task(
+                key,
+                request,
+                self.sidebar_state.files_query().to_owned(),
+                expanded,
+                remote,
+                previous,
+                cancellation,
+            )
+            .map(|action| match action {
+                cosmic::Action::App(Message::DirectoryFilesLoaded {
+                    key,
+                    request,
+                    result,
+                }) => cosmic::Action::App(Message::SecondaryDirectoryFilesLoaded {
+                    key,
+                    request,
+                    result,
+                }),
+                other => other,
+            });
+        }
+        let worktree = key.canonical_path.clone();
+        let untracked_changes = self.sidebar_state.section_expanded(PanelSection::Untracked);
+        let browse_files =
+            self.workspace_view_shown() == Some(context_sections::WorkspaceView::Files);
+        let options = crate::repository::SnapshotOptions {
+            untracked_changes,
+            untracked_files: untracked_changes || browse_files,
+        };
+        let bound = self
+            .inspector_sources
+            .entries
+            .get(&key)
+            .map(|entry| &entry.model);
+        let previous_errors = bound
+            .map(|source| source.ignored_directory_errors().clone())
+            .unwrap_or_default();
+        let tree = if browse_files {
+            FileTree::Built
+        } else {
+            FileTree::Deferred
+        };
+        let (previous, previous_digest) = source_control_ui::kept_source(bound, tree);
+        let expanded = self
+            .sidebar_state
+            .expanded_directory_paths()
+            .cloned()
+            .collect::<Vec<_>>();
+        let key_for_read = key.clone();
+        cosmic::task::future(async move {
+            let result = tokio::task::spawn_blocking(move || {
+                let (read, ignored) = cagents_source_control::answer_repository(
+                    RepositoryRequest::Snapshot {
+                        worktree: worktree.clone(),
+                        options,
+                        previous: previous_digest,
+                        files: !remote || browse_files,
+                        ignored: browse_files,
+                    },
+                    &cancellation,
+                )?
+                .into_browsing_snapshot()?;
+                let (mut snapshot, digest) = match source_control_ui::snapshot_to_build(
+                    read,
+                    previous.as_deref(),
+                    previous_digest,
+                    tree,
+                )? {
+                    ControlFlow::Continue(build) => build,
+                    ControlFlow::Break(kept) => return Ok(kept),
+                };
+                if browse_files {
+                    snapshot.files.ignored = ignored.ignored;
+                    snapshot.files.ignored_directories = ignored.ignored_directories;
+                }
+                if browse_files && remote {
+                    source_control_ui::expand_device_ignored_directories(
+                        &worktree,
+                        &mut snapshot.files,
+                        &expanded,
+                        &previous_errors,
+                        &cancellation,
+                    )?;
+                } else if browse_files {
+                    repository_widget::expand_ignored_directories(
+                        &worktree,
+                        &mut snapshot.files,
+                        &expanded,
+                        &previous_errors,
+                        &cancellation,
+                    )?;
+                }
+                Ok(source_control_ui::source_control_read(
+                    key_for_read,
+                    previous.as_deref(),
+                    snapshot,
+                    digest,
+                    tree,
+                ))
+            })
+            .await
+            .map_err(|error| format!("source-control reader join failed: {error}"))
+            .and_then(|result| result);
+            Message::SecondarySourceControlLoaded {
+                key,
+                request,
+                result,
+            }
+        })
+    }
+
     fn source_control_history_task(
         generation: u64,
         key: ActiveWorktreeKey,
@@ -15748,7 +15954,7 @@ impl Cagents {
         kind: MutationKind,
         commit_revision: Option<u64>,
     ) -> Option<uuid::Uuid> {
-        if !self.source_control_is_bound(key)
+        if !self.source_control_is_active(key)
             || self.folder_scope(key)
             || self
                 .source_control_mutations
@@ -15756,8 +15962,10 @@ impl Cagents {
         {
             return None;
         }
-        let source = self.sidebar_model.source_control.as_mut()?;
-        if source.busy() {
+        if self
+            .source_control_model(key)
+            .is_none_or(SourceControlModel::busy)
+        {
             return None;
         }
         let id = uuid::Uuid::new_v4();
@@ -15769,8 +15977,10 @@ impl Cagents {
                 commit_revision,
             },
         );
-        source.set_error(None);
-        source.set_mutation(Some(kind));
+        if let Some(source) = self.source_control_model_mut(key) {
+            source.set_error(None);
+            source.set_mutation(Some(kind));
+        }
         // Their comparisons are stale until the completion refreshes them.
         for runtime in self.cards.values_mut() {
             if let CardRuntime::Repository(runtime) = runtime
@@ -18797,6 +19007,8 @@ impl Application for Cagents {
             history_ui: history_ui::State::default(),
             refresh_ui: refresh_ui::State::default(),
             source_control_mutations: HashMap::new(),
+            inspector_sources: source_control_ui::InspectorSources::default(),
+            inspector_action_card: None,
             operation_recovery: Default::default(),
             device_ui: device_ui::State::default(),
             device_update_ui: device_update_ui::State::default(),
@@ -19969,13 +20181,13 @@ impl Cagents {
         // back under a dialog or an update as a local window does; and the
         // refusal comes before the route, which would act on the window's
         // own device by path.
-        if let Message::Sidebar(action) = &message
+        if let Message::Sidebar(action) | Message::InspectorSidebar(_, action) = &message
             && self.refuse_sidebar_elsewhere(action)
         {
             return ControlFlow::Break(Task::none());
         }
         if crate::device::is_remote()
-            && let Message::Sidebar(action) = &message
+            && let Message::Sidebar(action) | Message::InspectorSidebar(_, action) = &message
             && let Some(route) = device_ui::sidebar_route(action)
         {
             return ControlFlow::Break(self.route_device_sidebar_action(route));
@@ -20039,6 +20251,7 @@ impl Cagents {
                 | Message::ProjectUi(_)
                 | Message::ChannelUi(_)
                 | Message::Sidebar(_)
+                | Message::InspectorSidebar(_, _)
                 | Message::FoldInProgress { .. }
                 | Message::FocusCard(_)
                 | Message::PaneWidgetFocused(_)
@@ -20684,6 +20897,12 @@ impl Cagents {
                 handled!(flow)
             }
             Message::Sidebar(action) => handled!(self.update_sidebar(action)),
+            Message::InspectorSidebar(card, action) => {
+                let previous = self.inspector_action_card.replace(card);
+                let result = self.update_sidebar(action);
+                self.inspector_action_card = previous;
+                handled!(result)
+            }
             Message::FoldInProgress { refocus } => {
                 if !self.sidebar_state.fold_in_progress() {
                     return Task::none();
@@ -22776,6 +22995,16 @@ impl Cagents {
                 request,
                 result,
             } => handled!(self.source_control_loaded(key, request, result)),
+            Message::SecondarySourceControlLoaded {
+                key,
+                request,
+                result,
+            } => handled!(self.secondary_source_control_loaded(key, request, result)),
+            Message::SecondaryDirectoryFilesLoaded {
+                key,
+                request,
+                result,
+            } => self.secondary_directory_files_loaded(key, request, result),
             Message::SourceControlHistory {
                 generation,
                 key,

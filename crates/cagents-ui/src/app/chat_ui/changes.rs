@@ -61,6 +61,7 @@ pub(super) struct State {
     pub(super) open: bool,
     pub(super) list_scroll: Cell<f32>,
     file_open_request: Option<u64>,
+    file_open_line: Option<u32>,
     selected: Option<FileChangeKey>,
     /// The edit of the selected file to show first, until the page that
     /// has it arrives.
@@ -184,6 +185,7 @@ impl State {
 
     /// Selects `key`, showing first the edit the item `item` made to it
     /// once its edits arrive.
+    #[cfg(test)]
     pub(super) fn select_edit(&mut self, key: FileChangeKey, item: String) {
         self.select(key);
         self.seek = Some(Seek {
@@ -1017,10 +1019,143 @@ impl Runtime {
 }
 
 impl Cagents {
+    /// Opens an edited file from a chat edit card directly in an editor/diff
+    /// pane beside the chat, rather than the cramped inline "Files changed"
+    /// overlay. Prefers the native working-tree or branch diff view when the
+    /// file belongs to a listed worktree with changes, and otherwise opens the
+    /// file in an editor pane jumping to the first edited line.
+    pub(super) fn open_edit_in_editor_pane(
+        &mut self,
+        target: Target,
+        key: FileChangeKey,
+        item: String,
+    ) -> Task<Message> {
+        if !matches!(self.cards.get(&target.card), Some(CardRuntime::Chat(runtime)) if runtime.target == target)
+            || self.workspace_inputs_blocked()
+            || self.refuse_card_elsewhere(target.card)
+        {
+            return Task::none();
+        }
+        let (full_path, line) = {
+            let Some(runtime) = self.chat_runtime_mut(target) else {
+                return Task::none();
+            };
+            runtime.close_footer_menus();
+            let resolved = runtime
+                .changes
+                .list
+                .as_ref()
+                .unwrap_or(runtime.snapshot.file_changes.as_ref())
+                .files
+                .iter()
+                .find(|file| file.key == key)
+                .and_then(|file| file.resolved_path.clone())
+                .map(PathBuf::from);
+            let path = resolved.unwrap_or_else(|| {
+                edits::normalize_lexical_path(runtime.working_directory(), &key.path)
+            });
+            let line = runtime.edit_first_line(&item, &key.path);
+            (path, line)
+        };
+        if self.refuse_in_deleting_worktree(&full_path) {
+            return Task::none();
+        }
+        if let Some(task) = self.try_open_worktree_diff(target.card, &full_path) {
+            return task;
+        }
+        self.chat_open_changed_file_at(target, full_path, line)
+    }
+
+    /// Finds the most specific listed worktree owning `full_path` and opens
+    /// its native working-tree or branch diff pane beside `opener` when that
+    /// file has a known diff in the worktree's source-control model.
+    fn try_open_worktree_diff(
+        &mut self,
+        opener: CardId,
+        full_path: &Path,
+    ) -> Option<Task<Message>> {
+        use crate::repository::{ChangeArea, DiffBasis, RepoPath};
+        use crate::sidebar::BranchChanges;
+        let wt_key = self.longest_matching_worktree(full_path)?;
+        let rel = full_path.strip_prefix(&wt_key.canonical_path).ok()?;
+        if rel.as_os_str().is_empty() {
+            return None;
+        }
+        let repo_path = RepoPath::parse(rel).ok()?;
+        let source = self.source_control_model(&wt_key)?;
+        for area in [
+            ChangeArea::Unstaged,
+            ChangeArea::Untracked,
+            ChangeArea::Conflict,
+            ChangeArea::Staged,
+        ] {
+            if source
+                .group(area)
+                .is_some_and(|group| group.rows().iter().any(|row| row.entry.path == repo_path))
+            {
+                return Some(self.open_working_change(wt_key, repo_path, area, Some(opener)));
+            }
+        }
+        if let BranchChanges::Ready(branch) = &source.branch_changes
+            && let Some(row) = branch.rows.iter().find(|row| row.entry.path == repo_path)
+        {
+            let basis = DiffBasis::MergeBaseToHead {
+                base_ref: branch.base_ref.clone(),
+                head: branch.head.clone(),
+                merge_base: branch.merge_base.clone(),
+            };
+            let old_path = row.entry.old_path.clone();
+            return Some(self.open_committed_file(
+                wt_key,
+                repo_path,
+                old_path,
+                basis,
+                Some(opener),
+            ));
+        }
+        None
+    }
+
+    /// Most specific listed worktree (`canonical_path` longest prefix) holding
+    /// `path`, so nested worktrees like `.worktrees/feature/...` resolve to
+    /// the inner worktree rather than the outer repository root.
+    fn longest_matching_worktree(&self, path: &Path) -> Option<ActiveWorktreeKey> {
+        self.sidebar_model
+            .projects
+            .iter()
+            .flat_map(|project| {
+                project
+                    .worktrees
+                    .iter()
+                    .filter(|worktree| path.starts_with(&worktree.path))
+                    .map(move |worktree| {
+                        (
+                            worktree.path.components().count(),
+                            ActiveWorktreeKey {
+                                project_id: project.id,
+                                worktree_id: worktree.id,
+                                canonical_path: worktree.path.clone(),
+                            },
+                        )
+                    })
+            })
+            .max_by_key(|(depth, _)| *depth)
+            .map(|(_, key)| key)
+    }
+
     pub(super) fn chat_open_changed_file(
         &mut self,
         target: Target,
         path: PathBuf,
+    ) -> Task<Message> {
+        self.chat_open_changed_file_at(target, path, None)
+    }
+
+    pub(super) fn chat_open_changed_file_at(
+        &mut self,
+        target: Target,
+        path: PathBuf,
+        line: Option<u32>,
     ) -> Task<Message> {
         if self.chat_runtime_mut(target).is_none() || self.workspace_inputs_blocked() {
             return Task::none();
@@ -1035,13 +1170,16 @@ impl Cagents {
         if crate::device::is_remote() {
             // The owning daemon canonicalizes the directory before selecting
             // and reading this file; never resolve a device path on the UI host.
-            return self.open_file_path(target.card, path);
+            return self.open_file_path_at(
+                target.card,
+                path,
+                line.map(|number| format!("L{number}")),
+            );
         }
         let id = NEXT_REVIEW_REQUEST.fetch_add(1, Ordering::Relaxed);
-        self.chat_runtime_mut(target)
-            .unwrap()
-            .changes
-            .file_open_request = Some(id);
+        let runtime = self.chat_runtime_mut(target).unwrap();
+        runtime.changes.file_open_request = Some(id);
+        runtime.changes.file_open_line = line;
         cosmic::task::future(async move {
             let reported = path.clone();
             let result = tokio::task::spawn_blocking(move || std::fs::canonicalize(path))
@@ -1066,6 +1204,7 @@ impl Cagents {
             return Task::none();
         }
         runtime.changes.file_open_request = None;
+        let line = runtime.changes.file_open_line.take();
         if crate::device::is_remote()
             || self.workspace_inputs_blocked()
             || self.refuse_in_deleting_worktree(&reported)
@@ -1073,7 +1212,12 @@ impl Cagents {
             return Task::none();
         }
         match result {
-            Ok(path) => self.open_file_path(target.card, path),
+            Ok(path) => {
+                if let Some(task) = self.try_open_worktree_diff(target.card, &path) {
+                    return task;
+                }
+                self.open_file_path_at(target.card, path, line.map(|number| format!("L{number}")))
+            }
             Err(error) => {
                 self.status = Some(TransientNotice::error(format!(
                     "Could not open the reported file: {error}"
@@ -1935,5 +2079,71 @@ mod tests {
         assert!(state.patch.is_none());
         assert!(state.list.is_some());
         assert_eq!(state.list_scroll.get(), 80.0);
+    }
+
+    #[test]
+    fn clicking_file_edit_opens_editor_diff_pane_instead_of_modal() {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        app.workspace.resize_viewport(1200.0);
+        app.sidebar_model = crate::sidebar::test_support::panel_model();
+        app.sidebar_state = crate::sidebar::test_support::panel_state(&app.sidebar_model);
+        let worktree = app
+            .sidebar_state
+            .active_worktree()
+            .unwrap()
+            .canonical_path
+            .clone();
+        let chat_card = super::super::tests::live_chat(&mut app, Some("edit-opens-pane"));
+        if let Some(CardRuntime::Chat(runtime)) = app.cards.get_mut(&chat_card) {
+            runtime.session.launch.recipe.working_directory = worktree.clone();
+        }
+        let target = match app.cards.get(&chat_card) {
+            Some(CardRuntime::Chat(runtime)) => runtime.target,
+            _ => unreachable!(),
+        };
+        // `src/app.rs` is an unstaged change in `panel_model()`'s source control.
+        let before_cards = app.workspace.cards().len();
+        let key_first = FileChangeKey {
+            source: FileChangeSource::Conversation,
+            path: "src/app.rs".into(),
+        };
+        drop(app.handle_chat_ui(Action::OpenEdit(
+            target,
+            key_first,
+            "e1".into(),
+            "edit-card.t1.e1.0".into(),
+        )));
+        let Some(CardRuntime::Chat(runtime)) = app.cards.get(&chat_card) else {
+            unreachable!();
+        };
+        assert!(
+            !runtime.changes.open,
+            "clicking a file edit card must never open the cramped inline Files changed modal"
+        );
+        assert_eq!(app.workspace.cards().len(), before_cards + 1);
+        let editor = app.workspace.focused().unwrap();
+        assert_ne!(editor, chat_card);
+        assert!(
+            matches!(app.cards.get(&editor), Some(CardRuntime::Repository(_))),
+            "file edit must open in a native repository editor/diff pane"
+        );
+        // Clicking a second edited file in the same worktree reuses the editor
+        // pane beside the chat rather than opening a second pane.
+        let key_second = FileChangeKey {
+            source: FileChangeSource::Conversation,
+            path: "README.md".into(),
+        };
+        drop(app.handle_chat_ui(Action::OpenEdit(
+            target,
+            key_second,
+            "e2".into(),
+            "edit-card.t1.e2.0".into(),
+        )));
+        assert_eq!(
+            app.workspace.cards().len(),
+            before_cards + 1,
+            "multi-file edit clicks should reuse the editor pane beside the chat"
+        );
+        assert_eq!(app.workspace.focused(), Some(editor));
     }
 }

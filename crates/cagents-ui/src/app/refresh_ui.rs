@@ -565,6 +565,38 @@ impl Cagents {
         }
     }
 
+    /// Marks any open secondary inspector's worktree in `project` whose
+    /// watched state changed so the next reload tick refreshes it once.
+    pub(super) fn mark_secondary_inspector_watch_changes(
+        &mut self,
+        project: ProjectId,
+        change: &crate::git_watch::Change,
+    ) -> Option<bool> {
+        self.workspace_view_shown()?;
+        let mut untracked_only: Option<bool> = None;
+        for (key, entry) in &mut self.inspector_sources.entries {
+            if key.project_id != project {
+                continue;
+            }
+            let worktree = key.worktree_id;
+            let hit = if change.worktrees.contains(&worktree)
+                || change.references
+                || change.configuration
+                || change.rescan
+            {
+                Some(false)
+            } else {
+                change.untracked.contains(&worktree).then_some(true)
+            };
+            if let Some(only_untracked) = hit {
+                entry.dirty = true;
+                untracked_only =
+                    Some(untracked_only.map_or(only_untracked, |prev| prev && only_untracked));
+            }
+        }
+        untracked_only
+    }
+
     /// Whether the panel's read lists untracked files, and so whether their
     /// changes are worth watching for.
     pub(super) fn source_control_reads_untracked(&self) -> bool {
@@ -590,7 +622,12 @@ impl Cagents {
             .filter(|source| !source.busy())
             .map(|source| source.key.clone())
             .filter(|_| shown.is_some());
-        match key {
+        let secondary = if shown.is_some() {
+            self.reload_dirty_secondary_sources()
+        } else {
+            Task::none()
+        };
+        let primary = match key {
             // A background read: the rows stay as they are, without the
             // "Refreshing…" state or its stand-down of row actions, which a
             // stream of agent writes would otherwise keep on.
@@ -609,7 +646,8 @@ impl Cagents {
                 }
                 Task::none()
             }
-        }
+        };
+        Task::batch([primary, secondary])
     }
 
     /// The one next refresh wake.  This is deliberately a deadline instead of

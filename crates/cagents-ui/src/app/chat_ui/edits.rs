@@ -38,6 +38,68 @@ pub(super) fn more_control(turn: &str) -> String {
     format!("edit-cards-more.{turn}")
 }
 
+/// Normalizes `raw` against `directory` lexically (collapsing `.` and `..`)
+/// without blocking on filesystem I/O.
+pub(super) fn normalize_lexical_path(directory: &Path, raw: &str) -> PathBuf {
+    use std::path::Component;
+    let joined = {
+        let candidate = Path::new(raw);
+        if candidate.is_absolute() {
+            candidate.to_path_buf()
+        } else {
+            directory.join(candidate)
+        }
+    };
+    let mut normalized = PathBuf::new();
+    for component in joined.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !normalized.pop() && !joined.is_absolute() {
+                    normalized.push(component);
+                }
+            }
+            other => normalized.push(other),
+        }
+    }
+    normalized
+}
+
+/// First 1-based target-file line modified by unified diff `patch`, if any.
+pub(super) fn first_edited_line(patch: &str) -> Option<u32> {
+    let mut current: Option<u32> = None;
+    let mut hunk_start: Option<u32> = None;
+    for line in patch.lines() {
+        if let Some(rest) = line.strip_prefix("@@ ") {
+            if let Some(plus) = rest
+                .split_whitespace()
+                .find_map(|tok| tok.strip_prefix('+'))
+            {
+                let start = plus
+                    .split(',')
+                    .next()
+                    .and_then(|num| num.parse::<u32>().ok())?;
+                current = Some(start);
+                hunk_start.get_or_insert(start.max(1));
+            }
+            continue;
+        }
+        let Some(num) = current.as_mut() else {
+            continue;
+        };
+        if line.starts_with('+') && !line.starts_with("+++") {
+            return Some((*num).max(1));
+        }
+        if line.starts_with('-') && !line.starts_with("---") {
+            return Some((*num).max(1));
+        }
+        if line.starts_with(' ') {
+            *num = num.saturating_add(1);
+        }
+    }
+    hunk_start
+}
+
 /// The patch of `item`'s `index`th change.
 fn diff(item: &chat::Item, index: usize) -> &str {
     match &item.content {
@@ -216,6 +278,25 @@ impl Runtime {
 
     pub(super) fn working_directory(&self) -> &Path {
         self.session.launch.recipe.working_directory.as_path()
+    }
+
+    /// The first 1-based line modified by `item_id` in `path`, when that edit
+    /// item is in the loaded transcript and carries a unified diff header.
+    pub(super) fn edit_first_line(&self, item_id: &str, path: &str) -> Option<u32> {
+        let directory = self.working_directory();
+        let wanted = turn::edited_file(path, directory);
+        self.snapshot
+            .items
+            .iter()
+            .find(|item| item.id == item_id)
+            .and_then(|item| match &item.content {
+                ItemContent::Changes { changes, .. } => changes.iter().find_map(|change| {
+                    (turn::edited_file(&change.path, directory) == wanted)
+                        .then(|| first_edited_line(&change.diff))
+                        .flatten()
+                }),
+                _ => None,
+            })
     }
 
     /// The control of `turn`'s `index`th card, counting every file its
@@ -459,8 +540,8 @@ impl Runtime {
                         files(more)
                     ))
                     .compact()
-                    .description("Opens every file this conversation changed")
-                    .on_press(action(Action::ChangesPicker(target, true)))
+                    .description("Opens this pane's changes list in the inspector")
+                    .on_press(action(Action::ReviewTurnEdits(target)))
                     .into(),
                 );
             }
@@ -963,6 +1044,27 @@ mod tests {
         assert!(
             measured < guessed,
             "a card of two lines, once read, is estimated as that"
+        );
+    }
+
+    #[test]
+    fn first_edited_line_and_lexical_path_normalize_edit_targets() {
+        assert_eq!(
+            first_edited_line("@@ -10,4 +42,5 @@\n ctx1\n ctx2\n+added\n"),
+            Some(44)
+        );
+        assert_eq!(
+            first_edited_line("@@ -1,2 +1,1 @@\n-removed\n ctx\n"),
+            Some(1)
+        );
+        assert_eq!(first_edited_line("no hunk header"), None);
+        assert_eq!(
+            normalize_lexical_path(Path::new("/repo/work"), "./src/../src/app.rs"),
+            PathBuf::from("/repo/work/src/app.rs")
+        );
+        assert_eq!(
+            normalize_lexical_path(Path::new("/repo/work"), "/other/dir/./file.rs"),
+            PathBuf::from("/other/dir/file.rs")
         );
     }
 }

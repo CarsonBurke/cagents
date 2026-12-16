@@ -929,10 +929,11 @@ pub enum Action {
     ChangeBack(Target),
     ChangePatches(Target, Option<chat::FilePatchCursor>),
     ChangePatch(Target, usize),
-    /// Opens a file's edits where the conversation's changes are reviewed,
-    /// at the one made by the item with this id, from its card, the control
-    /// named last.
+    /// Opens a file's edit directly in an editor/diff pane beside the chat.
     OpenEdit(Target, chat::FileChangeKey, String, String),
+    /// Reveals the chat pane's inspector Changes list for an exchange that
+    /// edited more files than fit inline.
+    ReviewTurnEdits(Target),
     /// Shows every edit card of the exchange whose group has this key, or
     /// only its first few again.
     UnfoldEdits(Target, String, bool),
@@ -1537,6 +1538,7 @@ impl Action {
             Self::ChangePatches(..) => "ChangePatches",
             Self::ChangePatch(..) => "ChangePatch",
             Self::OpenEdit(..) => "OpenEdit",
+            Self::ReviewTurnEdits(..) => "ReviewTurnEdits",
             Self::UnfoldEdits(..) => "UnfoldEdits",
             Self::ChangePatchView(..) => "ChangePatchView",
             Self::ChangesLoaded(..) => "ChangesLoaded",
@@ -24470,46 +24472,24 @@ impl Cagents {
                     }
                 }
             }
-            Action::OpenEdit(target, key, item, card) => {
+            Action::OpenEdit(target, key, item, _card) => {
+                return self.open_edit_in_editor_pane(target, key, item);
+            }
+            Action::ReviewTurnEdits(target) => {
                 if !matches!(self.cards.get(&target.card), Some(CardRuntime::Chat(runtime)) if runtime.target == target)
                 {
                     return Task::none();
                 }
-                let Some(runtime) = self.chat_runtime_mut(target) else {
-                    return Task::none();
-                };
-                runtime.close_footer_menus();
-                // An open list is already current; a closed one is read
-                // as opening it would.
-                let list = !runtime.changes.open;
-                if list {
-                    runtime.changes.show();
+                if let Some(runtime) = self.chat_runtime_mut(target) {
+                    runtime.close_footer_menus();
                 }
-                let resolved_path = runtime
-                    .changes
-                    .list
-                    .as_ref()
-                    .unwrap_or(runtime.snapshot.file_changes.as_ref())
-                    .files
-                    .iter()
-                    .find(|file| file.key == key)
-                    .and_then(|file| file.resolved_path.clone());
-                runtime.changes.opened_from = Some(card);
-                runtime.changes.select_edit(key, item);
-                runtime.changes.resolved_path = resolved_path;
-                return Task::batch([
-                    if list {
-                        self.chat_change_files(target, None)
-                    } else {
-                        Task::none()
-                    },
-                    self.chat_change_patches(target, None),
-                    iced::widget::operation::focus(card_control_id(
-                        target.card,
-                        "chat-changes-close",
-                    ))
-                    .map(cosmic::Action::App),
-                ]);
+                if !self.active_folder_scope() {
+                    self.context_sections.workspace_view =
+                        context_sections::WorkspaceView::SourceControl;
+                }
+                self.context_sections.changes_shown = true;
+                return self
+                    .reveal_context_section(target.card, context_sections::Section::Workspace);
             }
             Action::ChangeSelect(target, key) => {
                 if let Some(runtime) = self.chat_runtime_mut(target) {

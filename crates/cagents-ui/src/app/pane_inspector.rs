@@ -1296,10 +1296,11 @@ impl Cagents {
         self.release_undrawn_agents_holds();
     }
 
-    /// Whether this pane's inspector draws the window's source control and
-    /// files.
+    /// Whether this pane's inspector draws source control and files: any open
+    /// inspector shows its worktree's changes without focus gating.
+    #[cfg(test)]
     pub(super) fn pane_shows_source_control(&self, card: CardId) -> bool {
-        self.pane_inspectors.source_control() == Some(card)
+        self.pane_inspectors.is_visible(card)
     }
 
     fn pane_inspector_toggle_id(&self, card: CardId) -> widget::Id {

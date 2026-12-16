@@ -554,10 +554,16 @@ impl Cagents {
         }
     }
 
-    /// Open a provider-reported filesystem path without applying URL semantics.
+    /// Open a provider-reported filesystem path without applying URL semantics,
+    /// jumping to an optional fragment such as `L42`.
     /// Local callers resolve symlinks off-thread before creating the pane;
     /// device callers retain components for resolution by the owning daemon.
-    pub(super) fn open_file_path(&mut self, source: CardId, path: PathBuf) -> Task<Message> {
+    pub(super) fn open_file_path_at(
+        &mut self,
+        source: CardId,
+        path: PathBuf,
+        fragment: Option<String>,
+    ) -> Task<Message> {
         if self.workspace.card(source).is_none() || self.workspace_inputs_blocked() {
             return Task::none();
         }
@@ -568,7 +574,7 @@ impl Cagents {
         if self.refuse_in_deleting_worktree(&path) {
             return Task::none();
         }
-        self.open_file_in_pane(Some(source), path, None)
+        self.open_file_in_pane(Some(source), path, fragment)
     }
 
     /// Opens `path` in a file pane. In a device window the pane reads and

@@ -894,15 +894,21 @@ impl Cagents {
             work.insert(selected, git_watch::Interest::Active);
         }
         // A Changes panel listing untracked files has its checkout report
-        // paths the index does not track, too.
-        if self.workspace_view_shown().is_some()
-            && self.source_control_reads_untracked()
-            && let Some(source) = self.sidebar_model.source_control.as_ref()
-        {
-            work.insert(
-                (source.key.project_id, source.key.worktree_id),
-                git_watch::Interest::Inspected,
-            );
+        // paths the index does not track, too. Mark every open inspector's
+        // worktree (primary and secondary) once, deduplicated by key.
+        if self.workspace_view_shown().is_some() && self.source_control_reads_untracked() {
+            if let Some(source) = self.sidebar_model.source_control.as_ref() {
+                work.insert(
+                    (source.key.project_id, source.key.worktree_id),
+                    git_watch::Interest::Inspected,
+                );
+            }
+            for key in self.inspector_sources.entries.keys() {
+                work.insert(
+                    (key.project_id, key.worktree_id),
+                    git_watch::Interest::Inspected,
+                );
+            }
         }
         self.refresh_ui.git.set_work(work);
         self.start_git_reads()
@@ -1052,6 +1058,13 @@ impl Cagents {
                 )));
             }
             if let Some(untracked_only) = self.source_control_watch_change(project, &change) {
+                self.refresh_ui
+                    .source_reload
+                    .owe(Instant::now(), untracked_only);
+            }
+            if let Some(untracked_only) =
+                self.mark_secondary_inspector_watch_changes(project, &change)
+            {
                 self.refresh_ui
                     .source_reload
                     .owe(Instant::now(), untracked_only);

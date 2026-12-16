@@ -13735,6 +13735,8 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         history_ui: history_ui::State::default(),
         refresh_ui: refresh_ui::State::default(),
         source_control_mutations: HashMap::new(),
+        inspector_sources: source_control_ui::InspectorSources::default(),
+        inspector_action_card: None,
         operation_recovery: Default::default(),
         device_ui: device_ui::State::default(),
         device_update_ui: device_update_ui::State::default(),
