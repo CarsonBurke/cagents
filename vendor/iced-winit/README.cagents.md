@@ -229,11 +229,16 @@ kept presenting frames nobody could see, every streamed update drew and
 presented the whole window. Once a window has presented, it now skips its
 frames while occluded or hidden and lets its animations and timed redraws
 lapse rather than waking the event loop; when it goes from occluded or hidden
-to visible it draws in full, and its widgets renew their requests. Updates and
-views still run while it is hidden, so it shows current state at once. A
-window that has never presented draws regardless, because first-frame
-observers such as the update probe wait for a present even when the app opens
-hidden, behind a locked screen or on another space.
+to visible it draws in full, and its widgets renew their requests. Program
+updates and window-state synchronization (such as OS window titles) still run
+while a window is occluded or hidden, while rebuilding its `UserInterface`
+(`program.view`, `UserInterface::build`, and drag-destination registration) is
+deferred by parking its `user_interface::Cache` until the window becomes
+visible again or receives an event, accessibility request, or `Action::Widget`
+operation (#8171). A window that has never presented draws and builds
+regardless, because first-frame observers such as the update probe wait for a
+present even when the app opens hidden, behind a locked screen or on another
+space.
 
 On X11, compositing window managers redirect even depth-24 windows offscreen
 and withhold `VisibilityNotify`, and `winit-x11` ignores `_NET_WM_STATE`
