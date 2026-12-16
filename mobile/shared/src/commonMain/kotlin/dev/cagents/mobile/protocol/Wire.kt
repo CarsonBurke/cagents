@@ -149,6 +149,8 @@ object ItemSerializer : KSerializer<Item> {
             body = body,
             startedAt = obj.long("started_at"),
             at = obj.long("at"),
+            // A step the app can't read leaves the item without one rather than failing the update.
+            step = (obj["step"] as? JsonObject)?.let { runCatching { json.decodeFromJsonElement<StepTitle>(it) }.getOrNull() },
         )
     }
 

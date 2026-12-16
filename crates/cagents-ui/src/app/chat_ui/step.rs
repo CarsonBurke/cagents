@@ -1057,17 +1057,12 @@ impl Runtime {
         item: &chat::Item,
         title: Option<&tool_title::Title>,
     ) -> Option<(&'static str, String)> {
-        if !turn::names_path(&item.content, title) {
-            return None;
-        }
-        let (verb, label) = turn::step_title(&item.content, title);
-        let directory = match &item.content {
-            ItemContent::Command {
-                working_directory, ..
-            } if !working_directory.is_empty() => std::path::Path::new(working_directory.as_str()),
-            _ => self.session.launch.recipe.working_directory.as_path(),
-        };
-        Some((verb, turn::shown_path(&label, directory).into_owned()))
+        chat::step_title::named_file(
+            &item.content,
+            title,
+            self.session.launch.recipe.working_directory.as_path(),
+            crate::ui_controls::home_folder(),
+        )
     }
 
     /// How a shell command's row tells what it did, with the paths it
@@ -1078,66 +1073,12 @@ impl Runtime {
         item: &chat::Item,
         reading: &chat::command_reading::Reading,
     ) -> turn::Said {
-        let ItemContent::Command {
-            working_directory,
-            status,
-            ..
-        } = &item.content
-        else {
-            return turn::command_said(reading, ToolStatus::Succeeded, &str::to_owned, None);
-        };
-        let conversation = self.session.launch.recipe.working_directory.as_path();
-        let ran_in = if working_directory.is_empty() {
-            conversation.to_path_buf()
-        } else {
-            conversation.join(working_directory)
-        };
-        let home = || std::env::var_os("HOME").map(std::path::PathBuf::from);
-        let at = |path: &str| match path.strip_prefix("~/") {
-            Some(rest) => home().map(|home| home.join(rest)),
-            None if path == "~" => home(),
-            None => Some(ran_in.join(path)),
-        };
-        let directory = match reading.directory.as_deref() {
-            Some(directory) => at(directory),
-            None => Some(ran_in.clone()),
-        };
-        let shown = |path: &str| match directory.as_ref().map(|directory| {
-            if path.starts_with('~') {
-                at(path)
-            } else {
-                Some(directory.join(path))
-            }
-        }) {
-            Some(Some(full)) => {
-                let full = full.to_string_lossy();
-                turn::shown_path(&full, conversation).into_owned()
-            }
-            _ => path.to_owned(),
-        };
-        // Where a leading `cd` went somewhere other than where the command
-        // would have run anyway, the row says so, as the `cd` did.
-        let moved = match (&reading.directory, &directory) {
-            (None, _) => None,
-            (Some(_), Some(directory)) => {
-                let directory = directory.to_string_lossy();
-                turn::command_directory(&directory, &ran_in)
-                    .map(|_| turn::shown_path(&directory, conversation).into_owned())
-            }
-            (Some(written), None) => Some(written.clone()),
-        };
-        let mut said = turn::command_said(reading, *status, &shown, moved.as_deref());
-        // What ran names its files as written; where it ran in the
-        // conversation's own directory, that much of each path says nothing.
-        // Elsewhere, a path made relative would read as relative to there.
-        if !said.path
-            && moved.is_none()
-            && turn::command_directory(&ran_in.to_string_lossy(), conversation).is_none()
-            && let Some(label) = turn::relative_command(&said.label, conversation)
-        {
-            said.label = label;
-        }
-        said
+        chat::step_title::said_command(
+            &item.content,
+            reading,
+            self.session.launch.recipe.working_directory.as_path(),
+            crate::ui_controls::home_folder(),
+        )
     }
 
     /// The summary line's toggle, without the actions placed beside it.

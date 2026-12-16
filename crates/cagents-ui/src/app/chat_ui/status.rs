@@ -1,5 +1,6 @@
 //! On-demand status shared by a conversation's transcript, tab and inspector.
 
+use super::view::OutcomeIcon as _;
 use super::*;
 use crate::agent::ActivityState;
 use std::sync::Weak;

@@ -193,6 +193,7 @@ Decide by features, never by comparing `server_version`.
 | `answer_unwatched` | A session `request`'s `id`, `token` and `quick` answers, and `request.answer`, which answers it without watching the conversation, with its `outcome_unknown` error. See [Answering from the session list](#answering-from-the-session-list). |
 | `multiple_images` | `conversation.send_images`: up to 5 images with one message. See [Transcript details and images](#transcript-details-and-images). |
 | `start_work` | `work.options`, `worktree.create`, `channel.create` and `session.start`: a new channel in an open project, and a new agent in a channel with its first message. Only for a phone paired to allow it; see [Starting work](#starting-work). |
+| `step_titles` | Each step item's `step`, each changed file's `preview`, and the state's `finished`: a step named as the desktop's row names it, what it counts as in its group's summary, an edit's first changed lines, and how a settled conversation's last turn ended. See [Steps as the desktop names them](#steps-as-the-desktop-names-them). |
 
 - An absent `features` means the computer predates the list and has no
   feature beyond what `conversation_details` says.
@@ -585,6 +586,49 @@ times, and a `kind` with its own fields: `text`, `command`, `changes`,
 clipped to its last 4 KiB and tool input to its first 2 KiB, with `clipped`
 set. A tool can additionally set `output_clipped` when its output preview
 was clipped. File changes carry paths and line counts.
+
+#### Steps as the desktop names them
+
+With `step_titles`, every item but `text` and `delivery` carries a `step`:
+what the desktop's row for it says, computed by the same code. One exception:
+a step that messages or starts another agent is named here as the command or
+tool it ran, where the desktop names the agent.
+
+```json
+"step":{"verb":"Read","label":"src/report.rs","path":true,"tally":"read"}
+```
+
+- `verb` and `label` are the row's words, "Read" and "src/report.rs", "Ran"
+  and "cargo test in crates/cli", "Searched" and "for invoice in src". A
+  shell command is named by what it did, a tool call from its whole input
+  rather than the clipped one sent. `verb` is empty where the label says it
+  all. Paths are relative to the conversation's directory where they lie
+  in it, and written from `~` in the home directory.
+- `path`, when true, says the label is the path of the one file the step
+  acted on, which the desktop shows by its last components.
+- `tally` is what the step counts as in its group's one-line summary,
+  "Edited 2 files, ran 3 commands, read a file": `edit`, `preparing` (an edit
+  still describing itself), `run`, `read`, `search`, `list`, `web`, `tool`,
+  `skill`, `context` or `image`. Read an unknown one as `tool`. `count`,
+  absent for one, is how many it counts as: the files an edit changed or a
+  shell command read. The desktop counts a file edited twice in one group
+  once, by its path relative to the conversation's directory.
+
+Each changed file's `preview` is the desktop's edit card: its first four
+changed lines, each led by `+` or `-`, without context lines or the
+indentation a hunk's lines share, and an empty string between lines from
+different hunks. It is absent when the patch shows no lines.
+
+`state.finished` closes a settled conversation, as the desktop's "Finished
+5 min ago" does: `{"outcome":"finished","at":1795000000000}`, with `at` in Unix
+milliseconds. `outcome` is `finished`, `finished_with_error` (an error still
+stands), `stopped` (the person stopped it), `failed`, or `unknown` (the
+provider never said how it ended, so its work may or may not be done; read an
+unknown value as this too). It is absent while the agent works, while a
+message waits to be sent, while later items are still to load, and when the
+turn's end isn't known. The outcome is kept from when the turn ended: only the
+provider's own later account of that turn, that it was stopped or its outcome
+is unknown, changes an ordinary finish.
 
 On a slow connection, updates are combined: the bridge holds back while
 the phone is behind and then sends everything that changed since the last

@@ -27,7 +27,10 @@ use std::{
 
 use cagents_mobile_api as api;
 
-use super::{Failure, Outbox, WatchSocket, daemon_lost, details, translate::Mirror};
+use super::{
+    Failure, Outbox, WatchSocket, daemon_lost, details,
+    translate::{self, Mirror},
+};
 use cagents::{
     agent::Provider,
     chat,
@@ -362,6 +365,7 @@ impl Connection {
         feed: Sender<Input>,
     ) -> End {
         let provider = session.launch.provider;
+        let place = translate::Place::local(session.launch.recipe.working_directory.clone());
         let snapshot = match self.attach(session) {
             Ok(snapshot) => snapshot,
             Err(error) => {
@@ -378,7 +382,7 @@ impl Connection {
             session: self.chat_id.to_string(),
             provider,
             snapshot,
-            mirror: Mirror::new(provider),
+            mirror: Mirror::new(provider, place),
             detail: details::Scope::new(self.detail.clone()),
             // Attaching dropped the change notices that arrived during it,
             // so read once to begin with.
