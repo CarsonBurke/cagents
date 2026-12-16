@@ -9,7 +9,9 @@ import { renderArrowLinks } from "./links.js";
 import { renderPerformancePage } from "./performance.js";
 import { renderReleasesPage } from "./releases.js";
 import { renderPage } from "./screens.js";
-import { renderDownloadSeo, renderHomeSeo, renderNotFoundSeo } from "./seo.js";
+import { docsFor, renderDocPage, renderDocsIndex, renderDocsSearch } from "./docs.js";
+import { pages } from "./pages.js";
+import { docMetadata, docsIndexMetadata, renderDownloadSeo, renderHomeSeo, renderNotFoundSeo } from "./seo.js";
 import { renderLogos } from "./icons.js";
 import { renderHeroWindow, renderThemeShowcase } from "./themes.js";
 
@@ -21,6 +23,10 @@ const renderers = {
   features: (html) => renderHub(html),
   releases: (html, { releases }) => renderReleasesPage(html, releases),
   performance: (html) => renderPerformancePage(html),
+  docs: (html) => html
+    .replace("<!--docs-search-->", () => renderDocsSearch())
+    .replace("<!--docs-index-->", () => renderDocsIndex())
+    .replace("<!--page-metadata-->", () => docsIndexMetadata()),
   "not-found": (html) => renderNotFoundSeo(html)
     .replace("<!--feature-cards-->", () => Object.values(features).map((page) => featureCard(page)).join("")),
 };
@@ -30,6 +36,13 @@ const renderers = {
 export function renderSitePage(html, { root, screens, release, releases, page = "home" }) {
   const feature = features[page] ? page : undefined;
   const layout = renderLayout(html, root, { feature, page, home: page === "home" });
-  const rendered = feature ? renderFeature(layout, feature, screens) : renderers[page](layout, { root, screens, release, releases });
+  const doc = pages[page]?.doc;
+  const rendered = feature ? renderFeature(layout, feature, screens)
+    : doc ? renderDoc(layout, docsFor(root)[doc])
+    : renderers[page](layout, { root, screens, release, releases });
   return keepFlagsWhole(renderArrowLinks(renderLogos(renderDownloads(rendered, { release }))));
+}
+
+function renderDoc(html, page) {
+  return html.replace("<!--doc-page-->", () => renderDocPage(page)).replace("<!--page-metadata-->", () => docMetadata(page));
 }

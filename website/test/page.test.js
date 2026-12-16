@@ -6,7 +6,7 @@ import { features, GROUPS } from "../lib/features.js";
 import { keepFlagsWhole } from "../lib/html.js";
 import { renderArrowLinks } from "../lib/links.js";
 import { renderSitePage } from "../lib/page.js";
-import { pages } from "../lib/pages.js";
+import { pages, pageSource } from "../lib/pages.js";
 import { PLATFORMS } from "../lib/release.js";
 import { loadCurated, releaseNotes } from "../lib/releases.js";
 import { HERO_ALT, HERO_DIGEST, HERO_RENDERS, HERO_SCALE, heroDigest, windowRules } from "../lib/hero-render.js";
@@ -28,12 +28,12 @@ const released = renderSitePage(source, {
   },
 });
 // Every other page the site builds, as served.
-const otherPages = Object.entries(pages).filter(([name]) => name !== "home").map(([name, { source }]) =>
-  renderSitePage(readFileSync(new URL(source, root), "utf8"), { root, screens, release: null, releases: releaseNotes(loadCurated(root), null), page: name }));
+const otherPages = Object.entries(pages).filter(([name]) => name !== "home").map(([name]) =>
+  renderSitePage(pageSource(name, root), { root, screens, release: null, releases: releaseNotes(loadCurated(root), null), page: name }));
 
 test("every screenshot screens.json lists is shown on some page", () => {
-  const shown = new Set(Object.values(pages).flatMap(({ source }) =>
-    [...readFileSync(new URL(source, root), "utf8").matchAll(/<!--(?:screenshot:([a-z0-9-]+?)(?::eager)?|compare:([a-z0-9-]+?):([a-z0-9-]+?))-->/g)]
+  const shown = new Set(Object.keys(pages).flatMap((name) =>
+    [...pageSource(name, root).matchAll(/<!--(?:screenshot:([a-z0-9-]+?)(?::eager)?|compare:([a-z0-9-]+?):([a-z0-9-]+?))-->/g)]
       .flatMap((names) => names.slice(1).filter(Boolean))));
   assert.deepEqual(Object.keys(screens).filter((name) => !shown.has(name)), []);
 });
@@ -102,7 +102,6 @@ test("in-page links and repository links lead somewhere", () => {
 });
 
 test("install actions lead to project guides or release downloads", () => {
-  const guide = "https://github.com/CarsonBurke/cagents/blob/main/docs/installation.md";
   const downloads = "/download/";
   for (const html of [page, released]) {
     const installs = [...html.matchAll(/<a class="button primary[^"]*"(?: data-for="([^"]+)")? href="([^"]+)"/g)];
@@ -110,7 +109,7 @@ test("install actions lead to project guides or release downloads", () => {
     assert.ok(generic.length >= 3, "the navigation, hero and closing band each offer the download page");
     for (const [, , href] of generic) assert.equal(href, downloads);
     for (const [, , href] of installs) {
-      assert.match(href, /^(?:\/download\/$|https:\/\/github\.com\/CarsonBurke\/cagents\/(?:blob\/main\/docs\/installation\.md|releases\/download\/v\d+\.\d+\.\d+\/))/, href);
+      assert.match(href, /^(?:\/download\/$|\/docs\/installation\/#|https:\/\/github\.com\/CarsonBurke\/cagents\/releases\/download\/v\d+\.\d+\.\d+\/)/, href);
     }
   }
   assert.doesNotMatch(
@@ -338,6 +337,9 @@ test("every text link is an arrow link, with the arrow drawn rather than typed",
   for (const html of [page, released, ...otherPages]) {
     // A breadcrumb is navigation, styled as a trail rather than a link.
     const main = html.slice(html.indexOf("<main"), html.indexOf("</main>")).replace(/<nav class="breadcrumb"[\s\S]*?<\/nav>/, "");
+    // The docs are reading pages, whose links sit in sentences and lists
+    // (see docs.test.js).
+    if (main.includes('class="docs-layout')) continue;
     for (const [anchor] of main.matchAll(/<a\b[^>]*>/g)) {
       const classes = anchor.match(/\bclass="([^"]*)"/)?.[1].split(/\s+/) ?? [];
       assert.ok(classes.some((name) => roles.has(name)), `${anchor} has no link style`);

@@ -7,8 +7,9 @@ on:
     paths:
       - ".github/workflows/pages.yml"
       - "website/**"
-      # The download page shows the installation guide's commands.
-      - "docs/installation.md"
+      # The docs pages are the guides in docs/, and the download page shows
+      # the installation guide's commands.
+      - "docs/*.md"
       # The home page draws the app's window with the app's palettes and
       # icons, and the README's renders of it must keep up with them.
       - "src/terminal/theme.rs"
@@ -18,8 +19,9 @@ on:
     paths:
       - ".github/workflows/pages.yml"
       - "website/**"
-      # The download page shows the installation guide's commands.
-      - "docs/installation.md"
+      # The docs pages are the guides in docs/, and the download page shows
+      # the installation guide's commands.
+      - "docs/*.md"
       # The home page draws the app's window with the app's palettes and
       # icons, and the README's renders of it must keep up with them.
       - "src/terminal/theme.rs"

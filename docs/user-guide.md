@@ -221,7 +221,7 @@ or reveals it. Each header counts what its section holds, so a collapsed one
 still reads at a glance, and the inspector remembers which are expanded.
 
 - **Pull requests** lists the PRs the focused conversation worked on (see
-  [A conversation's pull requests](#a-conversations-pull-requests)). It appears
+  [A conversation's work](#a-conversations-work)). It appears
   once there is one.
 - **Worktrees** lists the other worktrees the conversation edited, most
   recently edited first: those whose branch heads no PR it worked on, such as

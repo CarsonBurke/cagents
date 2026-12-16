@@ -455,3 +455,6 @@ function setUpHeroWindow(frame) {
 }
 
 setUpHeroWindow(document.querySelector(".hero-frame"));
+
+// The docs' sidebar, contents and search, only on docs pages.
+if (document.querySelector(".docs-page")) import("./docs.js");

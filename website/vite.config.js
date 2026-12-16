@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { defineConfig } from "vite";
@@ -10,6 +11,10 @@ import { loadScreens } from "./lib/screens.js";
 const root = new URL("./", import.meta.url);
 const pageNames = Object.fromEntries(Object.entries(pages).map(([name, { source }]) => [source, name]));
 const inputs = Object.keys(pageNames).map((source) => fileURLToPath(new URL(source, root)));
+// Pages drawn from a template (the docs pages) have no file of their own: the
+// build reads the template in their place, under their own address.
+const templated = new Map(Object.values(pages).filter(({ template }) => template)
+  .map(({ source, template }) => [fileURLToPath(new URL(source, root)), fileURLToPath(new URL(template, root))]));
 
 // One request per build or dev server; CAGENTS_SITE_OFFLINE=1 skips it and
 // links every download to its guide.
@@ -35,6 +40,24 @@ export default defineConfig({
     },
   },
   plugins: [
+    {
+      name: "cagents-templated-pages",
+      enforce: "pre",
+      resolveId: (id) => (templated.has(id) ? id : null),
+      load: (id) => (templated.has(id) ? readFileSync(templated.get(id), "utf8") : null),
+      // The dev server answers a templated page's address from its template.
+      configureServer(server) {
+        server.middlewares.use(async (request, response, next) => {
+          const path = new URL(request.url, "http://localhost").pathname;
+          const page = path.endsWith("/") ? `${path}index.html` : path;
+          const file = fileURLToPath(new URL(`.${page}`, root));
+          if (!templated.has(file)) return next();
+          const html = await server.transformIndexHtml(page, readFileSync(templated.get(file), "utf8"), request.originalUrl);
+          response.setHeader("Content-Type", "text/html; charset=utf-8");
+          response.end(html);
+        });
+      },
+    },
     {
       name: "cagents-page",
       transformIndexHtml: {

@@ -94,7 +94,7 @@ test("without a readable release, the page links to the guides and names no vers
   // The guide's macOS command names its own release; nothing else does.
   const text = html.replace(/<pre[\s\S]*?<\/pre>|<svg[\s\S]*?<\/svg>|<script[\s\S]*?<\/script>/g, "").replace(/<[^>]*>/g, " ");
   assert.doesNotMatch(text, /\bv?\d+\.\d+\.\d+\b/);
-  assert.match(html, /<a class="button primary" href="[^"]+installation\.md#install-with-the-verified-installer">Install steps<\/a>/);
+  assert.match(html, /<a class="button primary" href="\/docs\/installation\/#install-with-the-verified-installer">Install steps<\/a>/);
   assert.ok(html.includes("curl -fsSLO https://github.com/CarsonBurke/cagents/releases/latest/download/SHA256SUMS\n"));
   assert.match(html, /See the latest release(?:'|&#39;)s <span class="arrow-tail">files/);
   assert.doesNotMatch(html, /class="digest"/);
