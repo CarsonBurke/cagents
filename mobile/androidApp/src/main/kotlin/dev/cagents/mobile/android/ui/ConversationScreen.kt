@@ -72,7 +72,8 @@ import dev.cagents.mobile.client.ConnectionState
 import dev.cagents.mobile.client.Conversation
 import dev.cagents.mobile.client.Decision
 import dev.cagents.mobile.client.SettledRequest
-import dev.cagents.mobile.client.TranscriptRow
+import dev.cagents.mobile.client.TimelineRow
+import dev.cagents.mobile.client.conversationTimeline
 import dev.cagents.mobile.client.transcriptRows
 import dev.cagents.mobile.client.RemoteState
 import dev.cagents.mobile.client.computerName
@@ -351,8 +352,14 @@ private fun Transcript(
     val allSettled by vm.settled.collectAsStateWithLifecycle()
     val settled = remember(allSettled, session) { allSettled.filter { it.session == session } }
     val pending = remember(conversation.state.requests) { conversation.state.requests.mapTo(HashSet()) { it.id } }
-    val reversed = remember(conversation.items, settled, pending) {
-        transcriptRows(conversation.items, settled, pending, now = System.currentTimeMillis()).asReversed()
+    val reversed = remember(conversation.items, conversation.state, settled, pending) {
+        conversationTimeline(
+            transcriptRows(conversation.items, settled, pending, now = System.currentTimeMillis()),
+            conversation.state,
+        ).asReversed()
+    }
+    val rowContext = remember(details, updateOn, conversation.streamingTextId) {
+        TimelineContext(if (details) ({ detail = it }) else null, updateOn, conversation.streamingTextId)
     }
     val atEnd by remember {
         derivedStateOf { listState.firstVisibleItemIndex == 0 && listState.firstVisibleItemScrollOffset <= END_SLOP_PX }
@@ -393,19 +400,10 @@ private fun Transcript(
         ) {
             items(reversed, key = { it.key }, contentType = { row ->
                 when (row) {
-                    is TranscriptRow.Of -> row.item.body::class
-                    is TranscriptRow.Settled -> TranscriptRow.Settled::class
+                    is TimelineRow.Prose -> row.item.body::class
+                    else -> row::class
                 }
-            }) { row ->
-                when (row) {
-                    is TranscriptRow.Of -> TranscriptItem(
-                        row.item, if (details) ({ detail = it }) else null,
-                        streaming = row.item.id == conversation.streamingTextId,
-                        updateOn = updateOn,
-                    )
-                    is TranscriptRow.Settled -> SettledRequestRow(row.request)
-                }
-            }
+            }) { row -> TimelineRowView(row, rowContext) }
             val state = conversation.state
             if (state.hasEarlier || state.loadingEarlier) {
                 item(key = "earlier") {
@@ -489,7 +487,6 @@ private fun BottomPanel(
             conversation.ended?.let { message ->
                 Notice(message, action = "Try again") { vm.rewatch(session) }
             }
-            state.error?.let { Notice(it, error = true) }
 
             if (deciding) {
                 DecisionSheet(

@@ -2,11 +2,37 @@ package dev.cagents.mobile.android.ui
 
 import android.graphics.Bitmap
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.width
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.Surface
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.text.selection.SelectionContainer
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -69,58 +95,141 @@ internal fun TranscriptDetailDialog(
         }
     }
 
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text(detail.title) },
-        text = {
-            val current = page
-            val bitmap = image
-            when {
-                loading -> CircularProgressIndicator()
-                error != null -> Text(error.orEmpty(), color = MaterialTheme.colorScheme.error)
-                bitmap != null -> Image(
-                    bitmap.asImageBitmap(), detail.title,
-                    modifier = Modifier.fillMaxWidth().heightIn(max = 420.dp),
-                )
-                current != null -> SelectionContainer {
-                    when (current.kind) {
-                        DetailKind.Output -> if (current.text.isEmpty()) Text("No output") else Code(current.text, preserveTrailingWhitespace = true)
-                        DetailKind.Diff -> {
-                            val patch = current.patches.joinToString("\n") { it.text }
-                            if (patch.isEmpty()) Text("No diff was recorded.") else Code(patch, preserveTrailingWhitespace = true)
+    Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        Surface(color = MaterialTheme.colorScheme.surface, modifier = Modifier.fillMaxSize()) {
+            Column(Modifier.fillMaxSize().safeDrawingPadding()) {
+                Row(
+                    Modifier.fillMaxWidth().padding(start = 4.dp, end = 16.dp, top = 4.dp, bottom = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    IconButton(onClick = onDismiss) { Icon(Icons.Outlined.Close, "Close") }
+                    Text(
+                        detail.title,
+                        style = MaterialTheme.typography.titleMedium,
+                        fontFamily = if (detail.path != null) FontFamily.Monospace else null,
+                        maxLines = 1,
+                        overflow = TextOverflow.StartEllipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+                HorizontalDivider()
+                Box(Modifier.weight(1f).fillMaxWidth()) {
+                    val current = page
+                    val bitmap = image
+                    when {
+                        loading -> CircularProgressIndicator(Modifier.align(Alignment.Center))
+                        error != null -> Text(
+                            error.orEmpty(),
+                            color = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.padding(16.dp),
+                        )
+                        bitmap != null -> Image(
+                            bitmap.asImageBitmap(), detail.title,
+                            modifier = Modifier.fillMaxSize().padding(8.dp),
+                        )
+                        current != null -> when (current.kind) {
+                            DetailKind.Output -> if (current.text.isEmpty()) {
+                                Text("No output.", modifier = Modifier.padding(16.dp))
+                            } else {
+                                DetailLines(remember(current) { current.text.trimEnd('\n').lines() }, patch = false)
+                            }
+                            DetailKind.Diff -> {
+                                val lines = remember(current) { current.patches.joinToString("\n") { it.text }.trimEnd('\n').lines() }
+                                if (lines.all { it.isEmpty() }) {
+                                    Text("No diff was recorded.", modifier = Modifier.padding(16.dp))
+                                } else {
+                                    DetailLines(lines, patch = true)
+                                }
+                            }
+                            else -> Unit
                         }
                         else -> Unit
                     }
                 }
-                else -> Unit
-            }
-        },
-        dismissButton = {
-            Row {
-                if (index > 0) TextButton(enabled = !loading, onClick = { index-- }) { Text("Previous") }
-                page?.next?.let { next ->
-                    TextButton(enabled = !loading, onClick = {
-                        if (cursors.size == index + 1) {
-                            cursors.add(next)
-                        } else if (cursors[index + 1] != next) {
-                            while (cursors.lastIndex > index) cursors.removeAt(cursors.lastIndex)
-                            cursors.add(next)
+                val pages = index > 0 || page?.next != null
+                if (pages || error != null) {
+                    HorizontalDivider()
+                    Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp)) {
+                        if (index > 0) TextButton(enabled = !loading, onClick = { index-- }) { Text("Previous") }
+                        Spacer(Modifier.weight(1f))
+                        if (error != null) TextButton(onClick = {
+                            if (index == 0) {
+                                attempt++
+                            } else {
+                                while (cursors.lastIndex > 0) cursors.removeAt(cursors.lastIndex)
+                                index = 0
+                            }
+                        }) { Text("Reload") }
+                        page?.next?.let { next ->
+                            TextButton(enabled = !loading, onClick = {
+                                if (cursors.size == index + 1) {
+                                    cursors.add(next)
+                                } else if (cursors[index + 1] != next) {
+                                    while (cursors.lastIndex > index) cursors.removeAt(cursors.lastIndex)
+                                    cursors.add(next)
+                                }
+                                index++
+                            }) { Text("Next") }
                         }
-                        index++
-                    }) { Text("Next") }
-                }
-                if (error != null) TextButton(onClick = {
-                    if (index == 0) {
-                        attempt++
-                    } else {
-                        while (cursors.lastIndex > 0) cursors.removeAt(cursors.lastIndex)
-                        index = 0
                     }
-                }) { Text("Reload") }
+                }
             }
-        },
-        confirmButton = { TextButton(onClick = onDismiss) { Text("Close") } },
-    )
+        }
+    }
+}
+
+/**
+ * Saved output or a patch, a line each, kept as written: the whole scrolls
+ * sideways together, as a code view does, so long lines never wrap, and
+ * only the lines on screen are laid out. A patch's lines take its colours.
+ */
+@Composable
+private fun DetailLines(lines: List<String>, patch: Boolean) {
+    val colors = MaterialTheme.colorScheme
+    val status = LocalStatusColors.current
+    val horizontal = rememberScrollState()
+    // Monospace, so the widest line's width is its length in advances: every
+    // line, and a patch line's wash, spans it, whichever lines are laid out.
+    val measurer = rememberTextMeasurer()
+    val density = LocalDensity.current
+    val advance = remember(measurer) {
+        measurer.measure("0000000000", TextStyle(fontFamily = FontFamily.Monospace, fontSize = 12.sp)).size.width / 10f
+    }
+    val widest = remember(lines) { lines.maxOfOrNull { it.length } ?: 0 }
+    BoxWithConstraints(Modifier.fillMaxSize()) {
+        val width = maxOf(maxWidth, with(density) { (advance * widest).toDp() } + 48.dp)
+        SelectionContainer {
+            LazyColumn(
+                Modifier.fillMaxSize().horizontalScroll(horizontal).width(width),
+                contentPadding = PaddingValues(vertical = 8.dp),
+            ) {
+                items(lines.size) { index ->
+                    val line = lines[index]
+                    if (patch && (line.startsWith("@@") || line.startsWith("diff ") || line.startsWith("+++") || line.startsWith("---") || line.startsWith("index "))) {
+                        Text(
+                            line,
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 12.sp,
+                            color = colors.onSurfaceVariant,
+                            softWrap = false,
+                            modifier = Modifier.fillMaxWidth().background(colors.surfaceContainerHigh).padding(horizontal = 10.dp, vertical = 2.dp),
+                        )
+                    } else if (patch) {
+                        PatchLine(line, status.success, colors.error)
+                    } else {
+                        Text(
+                            line,
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 12.sp,
+                            lineHeight = 18.sp,
+                            softWrap = false,
+                            modifier = Modifier.padding(horizontal = 10.dp),
+                        )
+                    }
+                }
+            }
+        }
+    }
 }
 
 private suspend fun loadTranscriptImage(vm: MainViewModel, request: Call.ReadDetail): Bitmap =
