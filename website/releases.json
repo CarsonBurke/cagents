@@ -1,5 +1,26 @@
 [
   {
+    "tag": "v0.2.16",
+    "date": "2026-12-16",
+    "headline": "Embedded Linux browser panes now run on Chromium, updates unpack ahead of restart and reopen your windows together, and pickers, transcripts and Workspace have a cleaner look.",
+    "new": [
+      "Embedded Linux browser panes now run on Chromium with persistent sign-in import, direct file downloads, history and scroll restore, sandboxed pages, touch input and prompted clipboard read.",
+      "In-app updates are faster and smoother: Update checks for the latest release, unpacks before closing windows, relaunches them together, and lets you park idle sessions instead of blocking.",
+      "The model picker, permissions popover, dropdown menus, filter tabs, pull request hover cards, Changes header and Workspace view have been redesigned, with a soft periwinkle default accent.",
+      "Customize the composer status bar (branch and cost hidden by default, split-pane accounts beside their rings), and click any file edit to open it directly in an editor or diff pane.",
+      "Chat transcripts are cleaner, with coherent turn-state rows, a horizontal Context compacted divider, clearer expanded tool cards, and a single diff card per edit with no duplicates."
+    ],
+    "fixed": [
+      "Deleting channels with pending or stuck panes finishes right away without sidebar warnings, and saved windows no longer stall waiting on old sessions or continuity save refusals.",
+      "Opening the command palette and clearing / stays responsive in large workspaces, and multiple open inspectors show changes without needing focus.",
+      "Old-version background chat helpers rotate out automatically after updates, canceled update stages no longer block later retries, and stale update and window files clean themselves up.",
+      "Popovers dismiss reliably with Escape or clicking outside, row hover action buttons sit flush with the edge, and pull request state icons keep clear contrast."
+    ],
+    "install": [
+      "Linux now ships one unified cagents package with the Chromium browser instead of a separate browserless download; existing cagents-browserless Debian installs transition automatically."
+    ]
+  },
+  {
     "tag": "v0.2.15",
     "date": "2026-12-15",
     "headline": "Attach any file to any chat, follow an agent's plan and edits as cards in its conversation, and use cagents on a Mac with trackpad scrolling that follows your fingers and far less CPU.",
