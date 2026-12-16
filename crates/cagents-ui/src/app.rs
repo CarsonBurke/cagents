@@ -14644,7 +14644,8 @@ impl Cagents {
         path: &RepoPath,
         opener: Option<CardId>,
     ) -> Task<Message> {
-        if !self.source_control_is_active(key) {
+        if self.sidebar_state.active_worktree() != Some(key) && !self.source_control_is_active(key)
+        {
             return Task::none();
         }
         self.route_panel_open_in(key, path, opener)
