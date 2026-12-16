@@ -793,7 +793,10 @@ impl Board {
     /// window's cards, when the projects changed since it last looked. Their
     /// channels' and panes' states change far more often than their pull
     /// requests, and change no label, so this is apart from [`Self::refresh`].
-    pub fn observe_work(&mut self, projects: &crate::sidebar::Revisioned<Vec<SidebarProject>>) {
+    pub fn observe_work(
+        &mut self,
+        projects: &crate::sidebar::SharedRevisioned<Vec<SidebarProject>>,
+    ) {
         self.work.observe(projects, &self.window);
     }
 

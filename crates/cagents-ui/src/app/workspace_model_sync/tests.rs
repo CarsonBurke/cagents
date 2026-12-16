@@ -7444,7 +7444,6 @@ fn shared_folder_reopen_loads_new_rows_and_keeps_an_adopted_terminal_in_its_fold
     fn sidebar_frame(
         app: &Cagents,
         renderer: &mut cosmic::Renderer,
-        navigation: &crate::sidebar::NavigationCache,
         cache: cosmic::iced::runtime::user_interface::Cache,
     ) -> (
         cosmic::iced::runtime::user_interface::Cache,
@@ -7456,13 +7455,12 @@ fn shared_folder_reopen_loads_new_rows_and_keeps_an_adopted_terminal_in_its_fold
         };
         let shortcuts = crate::settings::KeyboardShortcuts::default();
         let mut ui = cosmic::iced::runtime::UserInterface::build(
-            crate::sidebar::view_cached(
+            crate::sidebar::view_in_window(
                 &app.sidebar_model,
                 &app.sidebar_state,
                 crate::sidebar::SidebarMode::Expanded,
                 280.0,
                 false,
-                navigation,
                 &shortcuts,
                 crate::sidebar::WindowCorner::default(),
             ),
@@ -7532,7 +7530,6 @@ fn shared_folder_reopen_loads_new_rows_and_keeps_an_adopted_terminal_in_its_fold
     }
 
     let mut renderer = super::super::tests::headless_renderer();
-    let navigation = crate::sidebar::NavigationCache::default();
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path().canonicalize().unwrap();
     let parent = root.join("parent");
@@ -7640,7 +7637,6 @@ fn shared_folder_reopen_loads_new_rows_and_keeps_an_adopted_terminal_in_its_fold
     let (retained_cache, before_rows) = sidebar_frame(
         &app,
         &mut renderer,
-        &navigation,
         cosmic::iced::runtime::user_interface::Cache::default(),
     );
     assert!(
@@ -7676,7 +7672,7 @@ fn shared_folder_reopen_loads_new_rows_and_keeps_an_adopted_terminal_in_its_fold
             .count(),
         1
     );
-    let (_, after_rows) = sidebar_frame(&app, &mut renderer, &navigation, retained_cache);
+    let (_, after_rows) = sidebar_frame(&app, &mut renderer, retained_cache);
     for expected in ["Open project parent", "Open project nested"] {
         let matches = after_rows
             .iter()
@@ -10087,7 +10083,7 @@ fn a_window_that_has_reached_no_registry_yet_neither_retires_nor_publishes() {
 /// its cache; a changed order still reaches the sidebar.
 #[test]
 fn reconciling_unchanged_navigation_orders_keeps_the_sidebar_revision() {
-    use crate::sidebar::Revisioned;
+    use crate::sidebar::SharedRevisioned;
     use crate::workspace_model::{NavigationItem, NavigationOrder};
 
     let (mut app, _, repository) = app_with_project();
@@ -10108,11 +10104,11 @@ fn reconciling_unchanged_navigation_orders_keeps_the_sidebar_revision() {
         app.sidebar_model.projects[0].navigation_order,
         vec![NavigationItem::Worktree("/repo/worktree".into())]
     );
-    let settled = Revisioned::revision(&app.sidebar_model.projects);
+    let settled = SharedRevisioned::revision(&app.sidebar_model.projects);
 
     drop(app.reconcile_workspace_model());
     assert_eq!(
-        Revisioned::revision(&app.sidebar_model.projects),
+        SharedRevisioned::revision(&app.sidebar_model.projects),
         settled,
         "an order the sidebar already shows takes no new revision"
     );
@@ -10120,7 +10116,10 @@ fn reconciling_unchanged_navigation_orders_keeps_the_sidebar_revision() {
     app.workspace_model.navigation_orders[0].items =
         vec![NavigationItem::Worktree("/repo/other".into())];
     drop(app.reconcile_workspace_model());
-    assert_ne!(Revisioned::revision(&app.sidebar_model.projects), settled);
+    assert_ne!(
+        SharedRevisioned::revision(&app.sidebar_model.projects),
+        settled
+    );
     assert_eq!(
         app.sidebar_model.projects[0].navigation_order,
         vec![NavigationItem::Worktree("/repo/other".into())]
@@ -11389,11 +11388,11 @@ fn a_partial_project_order_keeps_first_ranks_and_the_settled_sidebar_revision() 
             .collect::<Vec<_>>()
     );
 
-    let revision = sidebar::Revisioned::revision(&app.sidebar_model.projects);
+    let revision = sidebar::SharedRevisioned::revision(&app.sidebar_model.projects);
     let durable = Arc::clone(&app.durable);
     assert!(!app.order_sidebar_projects());
     assert_eq!(
-        sidebar::Revisioned::revision(&app.sidebar_model.projects),
+        sidebar::SharedRevisioned::revision(&app.sidebar_model.projects),
         revision
     );
     assert!(Arc::ptr_eq(&app.durable, &durable));

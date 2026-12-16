@@ -75,7 +75,7 @@ impl Cagents {
         if !self.worktrees_pane_open() {
             return;
         }
-        let revision = sidebar::Revisioned::revision(&self.sidebar_model.projects);
+        let revision = sidebar::SharedRevisioned::revision(&self.sidebar_model.projects);
         self.worktrees_ui
             .refresh(revision, &self.sidebar_model.projects);
         let agents = self.worktree_agents();

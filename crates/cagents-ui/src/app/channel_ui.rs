@@ -4297,7 +4297,7 @@ pub(in crate::app) mod tests {
 
     #[test]
     fn a_projection_that_changes_no_channel_row_keeps_the_sidebar_revision() {
-        use crate::sidebar::Revisioned;
+        use crate::sidebar::SharedRevisioned;
 
         let mut app = super::super::tests::context_inspector_test_app(true);
         let card = app.workspace.focused().unwrap();
@@ -4325,12 +4325,12 @@ pub(in crate::app) mod tests {
             Vec::new(),
         ));
         drop(app.project_workspace(false));
-        let settled = Revisioned::revision(&app.sidebar_model.projects);
+        let settled = SharedRevisioned::revision(&app.sidebar_model.projects);
 
         drop(app.project_workspace(false));
         app.refresh_sidebar_channels();
         assert_eq!(
-            Revisioned::revision(&app.sidebar_model.projects),
+            SharedRevisioned::revision(&app.sidebar_model.projects),
             settled,
             "rows that are already current take no new revision"
         );
@@ -4338,17 +4338,17 @@ pub(in crate::app) mod tests {
         Arc::make_mut(&mut app.durable).channels[0].title = "Lexer".into();
         drop(app.project_workspace(false));
         assert_ne!(
-            Revisioned::revision(&app.sidebar_model.projects),
+            SharedRevisioned::revision(&app.sidebar_model.projects),
             settled,
             "a changed row takes a new revision"
         );
         assert_eq!(app.sidebar_model.projects[0].channels[0].title, "Lexer");
 
         Arc::make_mut(&mut app.durable).channels.clear();
-        let renamed = Revisioned::revision(&app.sidebar_model.projects);
+        let renamed = SharedRevisioned::revision(&app.sidebar_model.projects);
         drop(app.project_workspace(false));
         assert_ne!(
-            Revisioned::revision(&app.sidebar_model.projects),
+            SharedRevisioned::revision(&app.sidebar_model.projects),
             renamed,
             "a removed row takes a new revision"
         );

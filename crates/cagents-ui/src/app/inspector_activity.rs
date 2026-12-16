@@ -135,7 +135,7 @@ pub(super) struct PlaceIndex {
 
 #[derive(Debug)]
 struct Places {
-    /// The [`sidebar::Revisioned`] revision of the projects it was built from.
+    /// The [`sidebar::SharedRevisioned`] revision of the projects it was built from.
     revision: u64,
     folders: HashMap<PathBuf, Listed>,
 }
@@ -152,10 +152,10 @@ impl PlaceIndex {
     /// worktree ahead of a repository within each project.
     fn listed(
         &self,
-        projects: &sidebar::Revisioned<Vec<sidebar::SidebarProject>>,
+        projects: &sidebar::SharedRevisioned<Vec<sidebar::SidebarProject>>,
         directory: &Path,
     ) -> Option<Listed> {
-        let revision = sidebar::Revisioned::revision(projects);
+        let revision = sidebar::SharedRevisioned::revision(projects);
         let mut places = self.places.borrow_mut();
         if places
             .as_ref()

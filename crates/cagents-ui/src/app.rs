@@ -5575,7 +5575,6 @@ pub struct Cagents {
     terminal_transfers: HashMap<uuid::Uuid, terminal_transfer::Transfer>,
     card_chrome: HashMap<CardId, CardChrome>,
     card_indices: card_index::CardIndex,
-    navigation_cache: sidebar::NavigationCache,
     /// Where each folder Projects lists sits, for the inspectors' activity
     /// blocks to name a pane's place without scanning every project.
     place_index: inspector_activity::PlaceIndex,
@@ -8474,7 +8473,7 @@ impl Cagents {
         );
         runtime.set_syntax_theme(self.settings.syntax_theme());
         drop(runtime.set_diff_hide_unchanged(self.settings.diff_hide_unchanged));
-        runtime.set_external_editors(self.sidebar_model.external_editors.clone());
+        runtime.set_external_editors((*self.sidebar_model.external_editors).clone());
         let released = self.released_repository_navigation.remove(&card);
         if let Some(navigation) = self
             .durable
@@ -18917,7 +18916,6 @@ impl Application for Cagents {
             terminal_transfers: HashMap::new(),
             card_chrome: HashMap::new(),
             card_indices: card_index::CardIndex::default(),
-            navigation_cache: sidebar::NavigationCache::default(),
             place_index: inspector_activity::PlaceIndex::default(),
             palette: palette_ui::State::default(),
             recently_closed: Vec::new(),
@@ -19539,13 +19537,12 @@ impl Application for Cagents {
             crate::performance::ui_trace::Phase::View,
             "sidebar",
         );
-        let sidebar = sidebar::view_cached(
+        let sidebar = sidebar::view_in_window(
             &self.sidebar_model,
             &self.sidebar_state,
             sidebar_mode,
             self.settings.sidebar_width,
             self.modal_is_open(),
-            &self.navigation_cache,
             &self.settings.keyboard_shortcuts,
             sidebar::WindowCorner {
                 rounded: !self.window_corners_sharp(),

@@ -167,7 +167,7 @@ impl Cagents {
         }
         self.candidates_ui
             .set_local(self.sidebar_model.device.is_none());
-        let revision = sidebar::Revisioned::revision(&self.sidebar_model.projects);
+        let revision = sidebar::SharedRevisioned::revision(&self.sidebar_model.projects);
         self.candidates_ui
             .refresh(revision, &self.sidebar_model.projects);
     }
