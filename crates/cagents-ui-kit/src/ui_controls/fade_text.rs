@@ -97,6 +97,7 @@ pub struct FadeText<'a> {
     edge: FadeEdge,
     limit: Option<usize>,
     whole: bool,
+    least: f32,
     lines: usize,
     marks: Vec<Mark>,
 }
@@ -179,6 +180,7 @@ pub fn fade_text<'a>(content: impl Into<Cow<'a, str>>) -> FadeText<'a> {
         edge: FadeEdge::End,
         limit: None,
         whole: false,
+        least: 0.0,
         lines: 1,
         marks: Vec::new(),
     }
@@ -277,6 +279,14 @@ impl<'a> FadeText<'a> {
         self
     }
 
+    /// Draws nothing, and takes no room, where its row leaves it less than
+    /// `width` and the line doesn't fit: a few faded pixels of a name read
+    /// as a smudge rather than as the name. For a single unmarked line.
+    pub fn least(mut self, width: f32) -> Self {
+        self.least = width;
+        self
+    }
+
     /// Lets the text wrap over at most `lines` lines, at words where it can
     /// and anywhere in a word too long for one, the last line fading at its
     /// end where there is more. For a preview, a summary or a reason whose
@@ -363,6 +373,7 @@ impl<'a> FadeText<'a> {
             name,
             cut,
             whole: self.whole && !wraps,
+            least: if wraps { 0.0 } else { self.least },
             lines: self.lines,
         })
     }
@@ -458,6 +469,8 @@ struct Faded<'a, Message> {
     cut: bool,
     /// The text is drawn whole or not at all.
     whole: bool,
+    /// Less room than this, too little for the line, leaves it out.
+    least: f32,
     /// The most lines the text wraps over; one does not wrap.
     lines: usize,
 }
@@ -763,6 +776,10 @@ impl<Message> Widget<Message, Theme, Renderer> for Faded<'_, Message> {
             natural,
             last: None,
         };
+        let width = node.size().width;
+        if width < self.least && natural > width + 0.5 {
+            return layout::Node::new(Size::new(0.0, node.size().height));
+        }
         node
     }
 
@@ -829,7 +846,8 @@ impl<Message> Widget<Message, Theme, Renderer> for Faded<'_, Message> {
         viewport: &Rectangle,
     ) {
         let bounds = layout.bounds();
-        if bounds.intersection(viewport).is_none() {
+        // Left out for want of room, or with nothing to draw.
+        if bounds.width <= 0.0 || bounds.intersection(viewport).is_none() {
             return;
         }
         let color = self

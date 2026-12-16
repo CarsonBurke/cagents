@@ -444,6 +444,9 @@ const NARROW_FOOTER_LABEL: usize = 20;
 /// The same where the model is named only on hover, for the text drawn in
 /// its place while the session switches.
 const TIGHT_FOOTER_LABEL: usize = 14;
+/// The least room a split pane's footer draws the account's name in: about
+/// four characters of a caption, enough to tell one account from another.
+const ACCOUNT_NAME_LEAST: f32 = 28.0;
 const MESSAGE_ACTION_FOOTER: f32 = MESSAGE_ACTION_HEIGHT + step::GAP_XS;
 /// What one row of the timeline draws: its line box and the padding above
 /// and below it. Rows are [`step::GAP_XS`] apart, so this plus that gap is
@@ -1078,11 +1081,12 @@ fn composer_editor_style(
 enum FooterFit {
     /// The account by name and every figure.
     Wide,
-    /// A split pane: the account shows as its avatar.
+    /// A split pane: the account's name is cut first, before the model or
+    /// the permission mode, as the pane narrows.
     Narrow,
-    /// Narrower still: the model shows as its provider's icon, and the
-    /// context ring stands without its figure, which joins the cost in the
-    /// ring's tooltip.
+    /// Narrower still: the account shows as its ring or avatar alone, the
+    /// model as its provider's icon, and the context ring stands without its
+    /// figure, which joins the cost in the ring's tooltip.
     Tight,
 }
 
@@ -6655,9 +6659,9 @@ impl Runtime {
                     .align_y(Alignment::Center),
             ));
         }
-        let mut leading = status;
-        leading.extend(notice);
-        leading.extend(self.schedule_controls(fit));
+        // What the reader acts on: a blocked permission and the schedule.
+        let mut actions: Vec<Element<'_, Message>> = notice.into_iter().collect();
+        actions.extend(self.schedule_controls(fit));
         // Every item carries `CONTROL_PADDING` on each side, so the items
         // themselves sit only `GAP_XS` apart, as the composer's controls do.
         let trailing: Element<'_, Message> = widget::row::with_children(engine)
@@ -6669,6 +6673,8 @@ impl Runtime {
             // one holds the footer's far edge. The flex row stays shrink-wide
             // inside a filling container: a filling flex row hands its width
             // to every item as a minimum, setting each on a line of its own.
+            let mut leading = status;
+            leading.extend(actions);
             widget::row::with_children(vec![
                 widget::container(
                     widget::flex_row(leading)
@@ -6685,18 +6691,29 @@ impl Runtime {
             .into()
         } else {
             // The trailing controls keep their width while the account
-            // group gives up the remaining space.
+            // group gives up the remaining space, its name first, before what
+            // the reader acts on: a blocked permission and the schedule.
             // The filling container holds the trailing group at the far
             // edge, as in a wide pane, while the shrinkable inside it keeps
             // the leading group at its natural width.
-            widget::row::with_children(vec![
-                widget::container(crate::ui_controls::shrinkable(
-                    widget::row::with_children(leading)
+            let status = widget::row::with_children(status)
+                .spacing(step::GAP_XS)
+                .align_y(Alignment::Center);
+            let leading: Element<'_, Message> = if actions.is_empty() {
+                status.into()
+            } else {
+                crate::ui_controls::trailing(
+                    status,
+                    widget::row::with_children(actions)
                         .spacing(step::GAP_XS)
                         .align_y(Alignment::Center),
-                ))
-                .width(Length::Fill)
-                .into(),
+                    step::GAP_XS,
+                )
+            };
+            widget::row::with_children(vec![
+                widget::container(crate::ui_controls::shrinkable(leading))
+                    .width(Length::Fill)
+                    .into(),
                 trailing,
             ])
             .spacing(step::GAP_S)
@@ -7493,11 +7510,23 @@ impl Runtime {
     ) -> Element<'a, Message> {
         let target = self.target;
         let open = self.account_picker && !transitioning;
-        // A narrow footer shows the account as its avatar, named on hover
-        // and to assistive technology, so the controls beside it keep room.
-        let named = fit == FooterFit::Wide;
+        // A ring or avatar alone says nothing about whose allowance it is,
+        // so the name stays beside it down to a split pane. There it is held
+        // to the room the model, permission mode and context leave, and cut
+        // first; the tightest footer shows the glyph alone, named on hover
+        // and to assistive technology.
+        let named = fit != FooterFit::Tight;
         let label = || -> Element<'a, Message> {
-            crate::ui_controls::FadeText::caption(accounts.current).into()
+            let name = crate::ui_controls::FadeText::caption(accounts.current);
+            if fit == FooterFit::Wide {
+                name.into()
+            } else {
+                // Cut to a budget, and left out where the room left would
+                // show only a faded sliver of it.
+                name.limit(fit.label_limit())
+                    .least(ACCOUNT_NAME_LEAST)
+                    .into()
+            }
         };
         // The account's usage stands where its avatar would: the allowance
         // it has least of, a figure a reader acts on before sending, where an
@@ -7527,8 +7556,9 @@ impl Runtime {
             // routing can hand off later at a safe idle boundary.
             //
             // The glyph alone says nothing to a screen reader, so it carries
-            // the figure, and without its caption the account's name too.
-            let avatar = match (named, gauge) {
+            // the figure, and the account's name too wherever the caption
+            // beside it may be cut short or left out.
+            let avatar = match (fit == FooterFit::Wide, gauge) {
                 (true, None) => glyph(true),
                 (true, Some(gauge)) => {
                     crate::ui_controls::labelled(glyph(true), gauge.label.clone())
@@ -7570,20 +7600,24 @@ impl Runtime {
                 ),
             );
         }
+        let chevron: Element<'a, Message> = widget::icon(Icon::ChevronDown.handle())
+            .size(design::COMPACT_ICON_SIZE)
+            .into();
         let anchor = widget::button::custom(
-            widget::row::with_children(
-                std::iter::once(glyph(false))
-                    .chain(named.then(label))
-                    .chain(std::iter::once(
-                        widget::icon(Icon::ChevronDown.handle())
-                            .size(design::COMPACT_ICON_SIZE)
-                            .into(),
-                    )),
-            )
+            widget::row::with_children([
+                glyph(false),
+                // The name gives way where the row is short; the chevron
+                // that says this is a picker keeps its place.
+                if named {
+                    crate::ui_controls::trailing(label(), chevron, step::GAP_XS)
+                } else {
+                    chevron
+                },
+            ])
             .spacing(step::GAP_XS)
             .align_y(Alignment::Center),
         )
-        .name(match (named, gauge) {
+        .name(match (fit == FooterFit::Wide, gauge) {
             (true, None) => Cow::Borrowed("Choose an account"),
             (true, Some(gauge)) => Cow::Owned(format!("Choose an account, {}", gauge.label)),
             (false, None) => Cow::Owned(format!("Choose an account, now {}", accounts.current)),
@@ -7601,8 +7635,8 @@ impl Runtime {
             shortcuts,
             "Choose an account",
         );
-        // A narrow footer shows no name, so the tooltip says it first.
-        let tip = if named {
+        // A footer that cuts or hides the name says it whole in the tooltip.
+        let tip = if fit == FooterFit::Wide {
             tip
         } else {
             tip.row(crate::interaction::TipRow::new(
