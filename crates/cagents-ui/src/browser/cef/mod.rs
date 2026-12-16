@@ -1,7 +1,7 @@
 //! Browser panes rendered by CEF, in a host process of their own (#5557).
 //!
-//! `CAGENTS_BROWSER_ENGINE=cef` selects this engine for every browser pane in
-//! the process; Servo remains the default until CEF reaches parity. One
+//! CEF is the default engine for every browser pane in the process;
+//! `CAGENTS_BROWSER_ENGINE=servo` keeps Servo available until it is removed. One
 //! client thread serves every pane: it starts the host with the first pane,
 //! relays each pane's commands to it and its events back, and presents its
 //! frames on the pane's child surface. The thread never waits on the host:
@@ -55,12 +55,14 @@ use super::{
     lifecycle::LifecycleMachine,
 };
 
+fn selects_cef(engine: Option<&std::ffi::OsStr>) -> bool {
+    engine != Some(std::ffi::OsStr::new("servo"))
+}
+
 /// Whether browser panes use the CEF host rather than Servo. Read once.
 pub(crate) fn selected() -> bool {
     static SELECTED: OnceLock<bool> = OnceLock::new();
-    *SELECTED.get_or_init(|| {
-        std::env::var_os("CAGENTS_BROWSER_ENGINE").is_some_and(|engine| engine == "cef")
-    })
+    *SELECTED.get_or_init(|| selects_cef(std::env::var_os("CAGENTS_BROWSER_ENGINE").as_deref()))
 }
 
 /// What a pane reports when the host process ends under it.
@@ -2442,5 +2444,15 @@ mod tests {
             }),
             "software"
         );
+    }
+
+    #[test]
+    fn cef_is_selected_by_default_and_servo_is_opt_in() {
+        use std::ffi::OsStr;
+
+        assert!(selects_cef(None));
+        assert!(selects_cef(Some(OsStr::new(""))));
+        assert!(selects_cef(Some(OsStr::new("cef"))));
+        assert!(!selects_cef(Some(OsStr::new("servo"))));
     }
 }

@@ -1,11 +1,12 @@
 # Importing browser logins
 
 The integrated browser offers **Import browser logins** when its first tab
-opens. With CEF (`CAGENTS_BROWSER_ENGINE=cef`) the offer is made once for the
-in-app browser's profile, and again if the desktop keyring that protects its
-saved logins becomes unavailable; with Servo it is made once per application
-session. Choose **Skip** to continue without reading any installed browser
-profile. Open the same flow later from **Settings → Links → Browser logins**.
+opens. By default (CEF) the offer is made once for the in-app browser's
+profile, and again if the desktop keyring that protects its saved logins
+becomes unavailable; with Servo (`CAGENTS_BROWSER_ENGINE=servo`) it is made
+once per application session. Choose **Skip** to continue without reading any
+installed browser profile. Open the same flow later from **Settings → Links →
+Browser logins**.
 
 **Scan local profiles** grants access to local profile metadata and cookie
 databases. The scan lists browsers, profiles, and cookie hosts; it does not

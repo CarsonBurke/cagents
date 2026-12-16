@@ -131,7 +131,7 @@ mise run dev      # build and run the browserless development UI
 
 `mise run dev` builds the matched CLI, UI, and daemon separately and uses an
 isolated development instance that can run beside an installed copy.
-`mise run dev:browser` includes the embedded Servo browser.
+`mise run dev:browser` includes the embedded CEF browser.
 
 `mise tasks` lists the checks, tests, formatting, and packaging tasks. See
 [development](docs/development.md#tasks) for what each does, and for runner

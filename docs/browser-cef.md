@@ -1,10 +1,10 @@
 # CEF browser panes
 
-Browser panes are moving from Servo to Chromium, embedded through CEF
-(issue #5557). Servo stays the default until CEF reaches parity; setting
-`CAGENTS_BROWSER_ENGINE=cef` serves every browser pane in that process from
-CEF instead. In development, `mise run dev:browser -- --cef` builds the CEF
-browser host as well and sets the variable.
+Browser panes run on Chromium, embedded through CEF (issue #5557). CEF is
+the default engine for integrated builds; `CAGENTS_BROWSER_ENGINE=servo`
+keeps Servo available until Servo is removed. In development, `mise run
+dev:browser` builds the CEF browser host and uses CEF by default (pass `--
+--servo` to run Servo instead).
 
 CEF works on Linux only so far. CEF panes render pages, resize, follow
 navigation and history, and report their address, title and loading state.

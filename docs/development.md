@@ -507,9 +507,10 @@ directly.
 
 | Option | Effect |
 | --- | --- |
-| `--browserless` | Build without Servo and open saved browser URLs in the system browser |
+| `--browserless` | Build without the embedded browser and open saved browser URLs in the system browser |
 | `--dictation` | Build the speech recognition helper beside the UI. A launch without this option can still use a helper already built there. Hot reload does not support this option. |
-| `--cef` | Build the [CEF browser host](browser-cef.md) beside the UI and render browser panes with it instead of Servo. Prepares the pinned CEF distribution on this computer, where the host loads it from. Not with `--browserless` or hot reload. |
+| `--cef` | Build the [CEF browser host](browser-cef.md) beside the UI and render browser panes with CEF. This is the default for the integrated browser (`mise run dev:browser`); prepares the pinned CEF distribution on this computer, where the host loads it from. Not with `--browserless` or hot reload. |
+| `--servo` | Render browser panes with Servo instead of CEF, without building the CEF browser host. Not with `--browserless` or hot reload. |
 | `--hot` | Experimental browserless Linux body-only UI hot reload; requires the exact recorded cargo-hot installation and bubblewrap |
 | `--hot-integrated` | Explicitly select embedded-browser hot reload instead |
 | `--debug` | Opt into local raw stderr tracing/panic output and Rust backtraces (`CAGENTS_LOCAL_DEBUG=1`, `cagents=debug,cagentsd=debug,warn`); an explicit `RUST_LOG` or `RUST_BACKTRACE` takes precedence |
@@ -3117,8 +3118,10 @@ app, from a shell where the desktop session or `DISPLAY` is unavailable, such as
 plain SSH. It runs headless: KWin's virtual backend hosts a nested niri session,
 driven by `niri-harness`, running `scripts/run-development --browserless`.
 `build SIDE CHECKOUT --integrated` (or `pair --integrated`) builds that side's UI
-with the embedded browser instead, and its sessions run the runner without
-`--browserless`, for evidence of the integrated lane. The fixture records web
+with the embedded browser and the CEF browser host (when present in the
+checkout), and its sessions run the runner without `--browserless` (using CEF by
+default; `--servo` selects Servo without building the CEF host, and `--cef`
+passes `--cef` explicitly). The fixture records web
 links handed to the desktop portal or `xdg-open` in `state/opened-urls`.
 Add `start SIDE --instance NAME` to opt a new task into a named instance.
 It stays in the existing private compositor through the runner's `--in-session`

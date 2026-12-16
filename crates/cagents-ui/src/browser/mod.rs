@@ -1,9 +1,9 @@
 //! Browser cards embedded in libcosmic on Wayland.
 //!
 //! Every card registers with one engine thread that all cards share; see
-//! [`engine`]. Servo serves them by default; see [`servo`].
-//! `CAGENTS_BROWSER_ENGINE=cef` instead serves every card from the CEF
-//! browser host, a separate process; see [`cef`]. Either way the iced widget
+//! [`engine`]. The CEF browser host, a separate process, serves them by
+//! default; see [`cef`]. `CAGENTS_BROWSER_ENGINE=servo` instead selects Servo;
+//! see [`servo`]. Either way the iced widget
 //! supplies input, IME, visibility, and logical geometry, and the engine
 //! presents the page on the card's own child `wl_surface`: the widget does not
 //! import or draw browser pixels.
