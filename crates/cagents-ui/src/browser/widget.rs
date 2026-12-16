@@ -39,12 +39,12 @@ struct WidgetState {
     preedit: Option<Preedit>,
 }
 
-/// Native geometry for one frame: the full buffer Servo renders, the clipped
-/// region actually presented, and whether anything is presented at all.
+/// Native geometry for one frame: the full buffer the browser renders, the
+/// clipped region actually presented, and whether anything is presented at all.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct NativePlacement {
-    /// Full physical size of the widget rectangle. Servo lays the page out at
-    /// this size regardless of clipping.
+    /// Full physical size of the widget rectangle. The browser lays the page
+    /// out at this size regardless of clipping.
     buffer: PhysicalViewport,
     placement: SurfacePlacement,
     /// False only when the widget rectangle and the clip rectangle do not
@@ -57,8 +57,8 @@ struct NativePlacement {
 /// Partial clipping is expressed as a `wp_viewport` source rectangle, not as
 /// visibility: blanking the whole card the moment one pixel left the clip made
 /// a workspace pan flicker every card fully off and on, and each flip cost a
-/// Servo show/hide plus a forced repaint. Only a card with no overlap at all is
-/// unmapped.
+/// browser show/hide plus a forced repaint. Only a card with no overlap at all
+/// is unmapped.
 fn native_placement(
     bounds: Rectangle,
     clip: Rectangle,
@@ -91,8 +91,8 @@ fn native_placement(
         (0.0, 0.0)
     };
 
-    // The source rectangle lives in Servo's buffer, whose origin is the widget
-    // rectangle's origin, and may never leave it.
+    // The source rectangle lives in the browser's buffer, whose origin is the
+    // widget rectangle's origin, and may never leave it.
     let source_x = (((left - bounds.x).max(0.0) * scale).round() as u32).min(buffer.width - 1);
     let source_y = (((top - bounds.y).max(0.0) * scale).round() as u32).min(buffer.height - 1);
     let source = PhysicalViewport::from_logical(width, height, scale);
@@ -566,7 +566,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for BrowserWidget<'_, Mess
             {
                 let (x, y, unit) = match delta {
                     ScrollDelta::Lines { x, y } => (f64::from(*x), f64::from(*y), WheelUnit::Lines),
-                    // iced's pixel deltas are logical; Servo scrolls by device pixels.
+                    // iced's pixel deltas are logical; the browser scrolls by device pixels.
                     ScrollDelta::Pixels { x, y } => {
                         let scale = f64::from(self.scale_factor);
                         (
@@ -774,7 +774,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for BrowserWidget<'_, Mess
         _cursor: mouse::Cursor,
         _viewport: &Rectangle,
     ) {
-        // Servo renders directly into the positioned Wayland child surface.
+        // The browser renders directly into the positioned Wayland child surface.
     }
 }
 
@@ -840,7 +840,7 @@ mod tests {
             &mut Shell::new(&mut messages),
             &clip,
         );
-        // iced's pixel deltas are logical; at a scale factor of 2 Servo
+        // iced's pixel deltas are logical; at a scale factor of 2 the browser
         // receives twice as many device pixels.
         assert_eq!(
             handle.mailbox.drain_coalesced().wheel,

@@ -60,14 +60,14 @@ impl Default for PhysicalViewport {
 }
 
 /// Native placement of a browser child surface: where its presented region sits
-/// inside the parent surface, and which part of Servo's buffer is presented
-/// there.
+/// inside the parent surface, and which part of the browser's buffer is
+/// presented there.
 ///
 /// The widget derives this from the intersection of its layout rectangle with
 /// iced's clip rectangle. Clipping is expressed as a `wp_viewport` source
 /// rectangle rather than as visibility so that a partially scrolled-out card is
-/// cropped instead of unmapped, and so Servo keeps laying the page out at the
-/// full widget size while the card is panned.
+/// cropped instead of unmapped, and so the browser keeps laying the page out at
+/// the full widget size while the card is panned.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SurfacePlacement {
     /// Logical position of the presented region inside the parent surface.
@@ -76,10 +76,10 @@ pub struct SurfacePlacement {
     /// Logical size of the presented region: the `wp_viewport` destination.
     pub logical_width: i32,
     pub logical_height: i32,
-    /// Physical origin of the presented region inside Servo's buffer.
+    /// Physical origin of the presented region inside the browser's buffer.
     pub source_x: u32,
     pub source_y: u32,
-    /// Physical size of the presented region inside Servo's buffer.
+    /// Physical size of the presented region inside the browser's buffer.
     pub source_width: u32,
     pub source_height: u32,
     /// How far the strip's scroll moved the presented region left, in
@@ -92,8 +92,8 @@ impl SurfacePlacement {
     /// Presents the whole buffer at the parent surface origin.
     ///
     /// A unit buffer scale plus a viewport destination preserves the exact
-    /// physical Servo buffer while supporting fractional logical scaling, so the
-    /// destination is the buffer divided by the scale factor.
+    /// physical browser buffer while supporting fractional logical scaling, so
+    /// the destination is the buffer divided by the scale factor.
     pub fn unclipped(buffer: PhysicalViewport, scale_factor: f32) -> Self {
         let (logical_width, logical_height) =
             logical_extent(buffer.width, buffer.height, scale_factor);
@@ -129,16 +129,6 @@ fn logical_extent(width: u32, height: u32, scale_factor: f32) -> (i32, i32) {
     (logical(width), logical(height))
 }
 
-/// Where a navigation was initiated when there is no live source document.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum InitialCookieSite {
-    /// The person chose the address in the app's own UI.
-    Destination,
-    /// The address came from a page or from history without a cookie context.
-    #[default]
-    Opaque,
-}
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BrowserRestoreState {
     pub url: Url,
@@ -148,8 +138,6 @@ pub struct BrowserRestoreState {
     pub scroll_y: f64,
     pub scale_factor: f32,
     pub viewport: PhysicalViewport,
-    #[serde(skip)]
-    pub(crate) initial_cookie_site: InitialCookieSite,
 }
 
 impl BrowserRestoreState {
@@ -159,9 +147,6 @@ impl BrowserRestoreState {
             self.history_index = 0;
         } else {
             self.history_index = self.history_index.min(self.history.len() - 1);
-            if self.url != self.history[self.history_index] {
-                self.initial_cookie_site = InitialCookieSite::Opaque;
-            }
             self.url = self.history[self.history_index].clone();
         }
         self.scale_factor = if self.scale_factor.is_finite() {
@@ -182,8 +167,7 @@ impl BrowserRestoreState {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BrowserBackend {
-    WaylandSubsurface,
-    /// The CEF browser host, presenting its frames as DMA-BUFs.
+    /// The CEF browser host, presenting its frames as DMA-BUFs or shared memory.
     CefHost,
 }
 
@@ -332,12 +316,6 @@ pub enum DelegateRequest {
     ClipboardClear,
     NewWindow {
         url: Option<Url>,
-    },
-    FilePicker {
-        id: DelegateRequestId,
-        multiple: bool,
-        current_paths: Vec<PathBuf>,
-        filters: Vec<String>,
     },
 }
 
@@ -520,7 +498,8 @@ pub enum BrowserEvent {
     ClosedByContent,
     /// A different top-level document became active, even at the same URL.
     ActiveDocumentChanged,
-    /// The page loaded is one Servo cannot show, such as a PDF.
+    /// The page loaded is one the browser host cannot show inline (an agent's
+    /// PDF).
     Unrenderable(super::UnrenderableDocument),
     /// The person asked an agent's page to go to, or open a window at, an
     /// address of `scheme` it may not; empty when the address has none.
@@ -566,12 +545,8 @@ pub enum BrowserError {
     ThreadStopped,
     #[error("invalid URL: {0}")]
     InvalidUrl(SanitizedLocation),
-    #[error("GPU interop unavailable: {0}")]
-    Interop(String),
     #[error("Wayland subsurface fallback unavailable: {0}")]
     Wayland(String),
-    #[error("Servo failed: {0}")]
-    Servo(String),
     #[error("the browser host failed: {0}")]
     Host(String),
 }

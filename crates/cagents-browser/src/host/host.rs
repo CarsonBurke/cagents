@@ -1495,8 +1495,7 @@ fn touch_event(id: i32, x: f32, y: f32, type_: TouchEventType, modifiers: u32) -
     }
 }
 
-/// The scroll distance of one wheel notch, in pixels: the UI's, which
-/// matches Servo's.
+/// The scroll distance of one wheel notch, in pixels, matching the UI's.
 const WHEEL_NOTCH: f32 = 76.0;
 
 fn wheel(pane: PaneId, x: f32, y: f32, dx: f32, dy: f32) {

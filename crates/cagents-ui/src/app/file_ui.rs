@@ -323,9 +323,8 @@ impl Cagents {
             return Task::none();
         }
         #[cfg(feature = "integrated-browser")]
-        if crate::browser::separates_profiles()
-            && self.settings.link_destination(self.clicked_link_gesture())
-                == LinkOpenDestination::IntegratedBrowser
+        if self.settings.link_destination(self.clicked_link_gesture())
+            == LinkOpenDestination::IntegratedBrowser
             && let Ok(url) = Url::from_file_path(&path)
         {
             return self.add_browser(url);

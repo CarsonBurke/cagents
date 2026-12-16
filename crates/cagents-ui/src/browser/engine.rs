@@ -1,8 +1,7 @@
 //! The engine that serves this process's browser cards.
 //!
-//! Every card registers with the selected engine's thread, which it shares
-//! with every other card: CEF's client thread by default, and Servo's engine
-//! thread when `CAGENTS_BROWSER_ENGINE=servo` selects it.
+//! Every card registers with the CEF client thread, which it shares with every
+//! other card.
 
 use std::sync::Arc;
 
@@ -37,11 +36,7 @@ pub(crate) fn register(
     registration: Registration,
     agent: Option<AgentPane>,
 ) -> Result<(), BrowserError> {
-    if super::cef::selected() {
-        super::cef::register(registration, agent)
-    } else {
-        super::servo::register(registration, agent)
-    }
+    super::cef::register(registration, agent)
 }
 
 /// Whether this is the engine thread, which a card's teardown must not wait
@@ -60,7 +55,6 @@ pub struct ProcessShutdown;
 
 impl Drop for ProcessShutdown {
     fn drop(&mut self) {
-        super::servo::shutdown();
         super::cef::shutdown();
     }
 }

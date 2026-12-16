@@ -61,9 +61,9 @@ pub struct SharedWayland {
     pub(crate) display: usize,
     /// The parent's `wl_surface`.
     pub(crate) parent: usize,
-    /// Keeps the prepared parent alive, and lends an engine's own children
-    /// its protocol globals.
-    pub(super) host: Arc<WaylandHost>,
+    /// Keeps the prepared parent alive while the engine's own children attach
+    /// to it.
+    pub(super) _host: Arc<WaylandHost>,
 }
 
 /// Production factory for embedding a browser engine into a child of an existing Wayland
@@ -191,7 +191,7 @@ impl RawWaylandSubsurfaceFactory {
                 else {
                     unreachable!()
                 };
-                match preparation.finish(self.display, self.lifetime_guard.clone()) {
+                match preparation.finish(self.lifetime_guard.clone()) {
                     Ok(host) => {
                         *slot = FactoryHost::Ready(Arc::new(host));
                         CapabilityProbe::Available
@@ -254,7 +254,7 @@ impl WaylandSubsurfaceFactory for RawWaylandSubsurfaceFactory {
         Ok(SharedWayland {
             display: self.display,
             parent: self.parent_surface,
-            host: self.host()?,
+            _host: self.host()?,
         })
     }
 }
@@ -463,18 +463,16 @@ impl WaylandPreparation {
     }
     fn finish(
         self,
-        display: usize,
         lifetime_guard: Arc<dyn Any + Send + Sync>,
     ) -> Result<WaylandHost, BrowserUnavailable> {
         let bound = self.bound.ok_or(BrowserUnavailable::InitializationFailed)?;
         Ok(WaylandHost {
-            display,
-            connection: self.connection,
-            dispatch: Mutex::new((self.queue, self.state)),
-            compositor: bound.compositor,
-            subcompositor: bound.subcompositor,
-            viewporter: bound.viewporter,
-            parent: self.parent,
+            _connection: self.connection,
+            _dispatch: Mutex::new((self.queue, self.state)),
+            _compositor: bound.compositor,
+            _subcompositor: bound.subcompositor,
+            _viewporter: bound.viewporter,
+            _parent: self.parent,
             _registry: self.registry,
             _lifetime_guard: lifetime_guard,
         })
@@ -490,35 +488,14 @@ delegate_noop!(WaylandDispatch: ignore wp_viewporter::WpViewporter);
 delegate_noop!(WaylandDispatch: ignore wp_viewport::WpViewport);
 
 pub(super) struct WaylandHost {
-    pub(super) display: usize,
-    connection: Connection,
-    pub(super) dispatch: Mutex<(EventQueue<WaylandDispatch>, WaylandDispatch)>,
-    pub(super) compositor: wl_compositor::WlCompositor,
-    pub(super) subcompositor: wl_subcompositor::WlSubcompositor,
-    pub(super) viewporter: wp_viewporter::WpViewporter,
-    pub(super) parent: wl_surface::WlSurface,
+    _connection: Connection,
+    _dispatch: Mutex<(EventQueue<WaylandDispatch>, WaylandDispatch)>,
+    _compositor: wl_compositor::WlCompositor,
+    _subcompositor: wl_subcompositor::WlSubcompositor,
+    _viewporter: wp_viewporter::WpViewporter,
+    _parent: wl_surface::WlSurface,
     _registry: wl_registry::WlRegistry,
     _lifetime_guard: Arc<dyn Any + Send + Sync>,
-}
-
-impl WaylandHost {
-    pub(super) fn dispatch_pending(&self) -> Result<(), BrowserError> {
-        let mut dispatch = self
-            .dispatch
-            .lock()
-            .map_err(|_| BrowserError::Wayland("Wayland event queue lock was poisoned".into()))?;
-        let (event_queue, state) = &mut *dispatch;
-        event_queue
-            .dispatch_pending(state)
-            .map_err(|error| BrowserError::Wayland(format!("dispatch child events: {error}")))?;
-        Ok(())
-    }
-
-    pub(super) fn flush(&self) -> Result<(), BrowserError> {
-        self.connection
-            .flush()
-            .map_err(|error| BrowserError::Wayland(format!("flush child surface: {error}")))
-    }
 }
 
 /// Where a pane's child surface sits in its parent window.
@@ -736,7 +713,7 @@ pub(super) mod tests {
 
     #[test]
     fn a_source_rectangle_never_leaves_the_attached_buffer() {
-        // A card that grew before Servo presented at the new size: the
+        // A card that grew before the browser presented at the new size: the
         // requested rectangle must be cropped, never committed as-is, because
         // wp_viewport answers out_of_buffer by killing the connection.
         assert_eq!(

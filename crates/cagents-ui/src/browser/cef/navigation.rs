@@ -14,7 +14,7 @@ use url::Url;
 
 use super::super::{
     BrowserRestoreState,
-    history::{HistoryStep, LoadOrder, NavigationState},
+    history::{HistoryStep, NavigationState},
 };
 
 /// The address standing in for an entry the host couldn't pass whole: one cut
@@ -51,12 +51,7 @@ impl PaneHistory {
     /// Starts the history of a new browser for the pane, returning the
     /// offset to scroll its first page to.
     pub(super) fn open(&mut self, restore: &mut BrowserRestoreState) -> Option<Scroll> {
-        let live = NavigationState::restored(
-            &restore.url,
-            &restore.history,
-            restore.history_index,
-            LoadOrder::Replaces,
-        );
+        let live = NavigationState::restored(&restore.url, &restore.history, restore.history_index);
         self.live = Some(live);
         store(self.live.as_ref(), restore);
         let scroll = scroll_of(restore).bounded();
@@ -77,9 +72,9 @@ impl PaneHistory {
         self.left_page(restore);
         match &mut self.live {
             Some(live) => {
-                let load = live.navigate(url);
+                live.navigate(url);
                 store(Some(&*live), restore);
-                load
+                true
             }
             None => {
                 restore.history.truncate(restore.history_index + 1);
@@ -119,7 +114,6 @@ impl PaneHistory {
                         }
                         return Some(Some(Step::Stop));
                     }
-                    HistoryStep::Wait => None,
                 }
             }
             None => {
@@ -138,16 +132,16 @@ impl PaneHistory {
 
     /// Takes the browser's report of its history: entries as the host
     /// passed them, the first of which is the browser's entry `first`.
-    /// Returns a page waiting to be loaded, which a browser whose loads
-    /// replace one another never leaves.
     pub(super) fn engine_history(
         &mut self,
         restore: &mut BrowserRestoreState,
         entries: Vec<String>,
         current: usize,
         first: usize,
-    ) -> Option<Url> {
-        let live = self.live.as_mut()?;
+    ) {
+        let Some(live) = self.live.as_mut() else {
+            return;
+        };
         let current = first.saturating_add(current);
         // For the current entry, the page's own address reaches the pane
         // whole; for any other entry the host couldn't pass, keep what the
@@ -170,9 +164,8 @@ impl PaneHistory {
                 Url::parse(entry).unwrap_or_else(|_| known(live, index))
             }))
             .collect();
-        let waiting = live.engine_history_changed(list, current);
+        live.engine_history_changed(list, current);
         store(Some(&*live), restore);
-        waiting.map(|(url, _)| url)
     }
 
     /// The page's address changed, as by a redirect or the page's own
@@ -255,7 +248,6 @@ mod tests {
             scroll_y: 0.0,
             scale_factor: 1.0,
             viewport: PhysicalViewport::new(800, 600),
-            initial_cookie_site: Default::default(),
         }
     }
 
@@ -266,10 +258,7 @@ mod tests {
         paths: &[&str],
         current: usize,
     ) {
-        assert_eq!(
-            history.engine_history(restore, strings(paths), current, 0),
-            None
-        );
+        history.engine_history(restore, strings(paths), current, 0);
     }
 
     fn shown(restore: &BrowserRestoreState) -> (Vec<Url>, usize, Url) {
@@ -382,7 +371,7 @@ mod tests {
             url("a").to_string(),
             format!("{}…", "x".repeat(wire::MAX_URL)),
         ];
-        assert_eq!(history.engine_history(&mut restore, entries, 1, 0), None);
+        history.engine_history(&mut restore, entries, 1, 0);
         assert_eq!(shown(&restore), (vec![url("a"), long.clone()], 1, long));
     }
 
@@ -406,7 +395,7 @@ mod tests {
             url("a").to_string(),
             format!("{}…", "x".repeat(wire::MAX_URL)),
         ];
-        assert_eq!(history.engine_history(&mut restore, entries, 1, 0), None);
+        history.engine_history(&mut restore, entries, 1, 0);
         assert_eq!(shown(&restore), (vec![url("a"), long.clone()], 1, long));
     }
 
@@ -434,7 +423,7 @@ mod tests {
         // left out before the list, and the entry after it was cut short.
         let long = format!("{}…", "x".repeat(wire::MAX_URL));
         let entries = vec![long, url("c").to_string()];
-        assert_eq!(history.engine_history(&mut restore, entries, 1, 1), None);
+        history.engine_history(&mut restore, entries, 1, 1);
         // `a` is still the entry the browser reported there before; the
         // entry cut short, which it never reported whole, stands empty.
         let blank = Url::parse("about:blank").unwrap();

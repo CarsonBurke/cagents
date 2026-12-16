@@ -227,28 +227,18 @@ fn the_indicator_names_the_agent_and_offers_the_other_hand_over() {
 
 #[test]
 fn where_agents_pages_cannot_run_the_indicator_only_names_the_agent() {
-    for (pages, why) in [
-        (
-            AgentPages::NoBrowser,
-            "Agents' pages need the integrated browser.",
-        ),
-        (
-            AgentPages::EngineCannot,
-            "This browser engine can't open agents' pages.",
-        ),
-    ] {
-        for control in [BrowserControl::Agent, BrowserControl::Person] {
-            let shown = indicator("Ada", control, pages, false);
-            assert_eq!(shown.chip, "Ada");
-            assert_eq!(shown.action, None);
-            assert_eq!(shown.tip, format!("Ada opened this page. {why}"));
-        }
-        assert!(
-            indicator("Ada", BrowserControl::Ended, pages, false)
-                .tip
-                .contains("has ended")
-        );
+    let why = "Agents' pages need the integrated browser.";
+    for control in [BrowserControl::Agent, BrowserControl::Person] {
+        let shown = indicator("Ada", control, AgentPages::NoBrowser, false);
+        assert_eq!(shown.chip, "Ada");
+        assert_eq!(shown.action, None);
+        assert_eq!(shown.tip, format!("Ada opened this page. {why}"));
     }
+    assert!(
+        indicator("Ada", BrowserControl::Ended, AgentPages::NoBrowser, false)
+            .tip
+            .contains("has ended")
+    );
 }
 
 #[cfg(feature = "integrated-browser")]
@@ -257,14 +247,9 @@ fn an_agents_page_opens_only_in_its_own_profile() {
     let lineage = lineage();
     let profile = profile(lineage).unwrap();
     assert_eq!(profile.as_str(), lineage.0.as_uuid().simple().to_string());
-    assert_eq!(
-        launch(Owner::Agent(lineage), true),
-        Launch::Open(Some(profile))
-    );
-    // Servo has one profile for every page.
-    assert_eq!(launch(Owner::Agent(lineage), false), Launch::Unsupported);
-    assert_eq!(launch(Owner::Person, false), Launch::Open(None));
-    assert_eq!(launch(Owner::Unknown, true), Launch::Wait);
+    assert_eq!(launch(Owner::Agent(lineage)), Launch::Open(Some(profile)));
+    assert_eq!(launch(Owner::Person), Launch::Open(None));
+    assert_eq!(launch(Owner::Unknown), Launch::Wait);
 }
 
 fn app_with_agent_page(control: BrowserControl) -> (Cagents, CardId, BrowserId) {
@@ -597,7 +582,6 @@ fn a_take_over_by_a_press_says_so_and_offers_the_page_back() {
 /// window has seen drive it.
 #[cfg(feature = "integrated-browser")]
 fn running_agent_page() -> (Cagents, CardId, BrowserId) {
-    crate::browser::assume_profiles_separate(Some(true));
     let (mut app, card, browser) = app_with_agent_page(BrowserControl::Agent);
     let page = Url::parse("https://example.test/").unwrap();
     app.cards.insert(
@@ -679,7 +663,6 @@ fn a_page_its_agent_left_warns_of_the_agents_code_until_the_person_loads_it_anew
     assert!(app.agent_code_warning(card, browser).is_some());
     app.browser_document_started(card, Typed);
     assert_eq!(app.agent_code_warning(card, browser), None);
-    crate::browser::assume_profiles_separate(None);
 }
 
 #[cfg(feature = "integrated-browser")]
@@ -698,7 +681,6 @@ fn a_reload_asked_while_the_agent_drives_leaves_the_warning_that_follows_it() {
     assert_eq!(app.browser_agents.lingering[&browser], None);
     app.browser_document_started(card, Reload);
     assert!(app.agent_code_warning(card, browser).is_some());
-    crate::browser::assume_profiles_separate(None);
 }
 
 #[cfg(feature = "integrated-browser")]
@@ -737,7 +719,6 @@ fn the_warning_holds_its_place_from_the_take_over_and_takes_in_its_notice() {
         result: Err("the daemon is busy".into()),
     }));
     assert_eq!(app.agent_code_warning(card, browser), None);
-    crate::browser::assume_profiles_separate(None);
 }
 
 #[cfg(feature = "integrated-browser")]
@@ -760,7 +741,6 @@ fn a_failed_reload_or_a_closed_page_leaves_no_false_all_clear() {
     app.workspace_model.browser_agents.clear();
     drop(app.settle_browser_agents());
     assert!(app.browser_agents.lingering.is_empty());
-    crate::browser::assume_profiles_separate(None);
 }
 
 /// Browser pane `card` reports its history as `pages` of
@@ -811,7 +791,6 @@ fn going_back_or_forward_past_what_the_person_loaded_warns_again() {
     set_control(&mut app, BrowserControl::Agent);
     history(&mut app, card, &["a", "b", "c", "d"], 0);
     assert_eq!(app.agent_code_warning(card, browser), None);
-    crate::browser::assume_profiles_separate(None);
 }
 
 #[cfg(feature = "integrated-browser")]
@@ -832,13 +811,11 @@ fn a_frames_navigation_from_what_the_person_loaded_stays_theirs() {
     // Before the reload is the agent's.
     history(&mut app, card, &["a", "b", "c", "c", "c"], 1);
     assert!(app.agent_code_warning(card, browser).is_some());
-    crate::browser::assume_profiles_separate(None);
     // With nothing ahead of the reloaded page, the frame's entry grows the
     // list.
     let (mut app, card, browser) = reloaded_agent_page(&["a", "b", "c"], 2);
     history(&mut app, card, &["a", "b", "c", "c"], 3);
     assert_eq!(app.agent_code_warning(card, browser), None);
-    crate::browser::assume_profiles_separate(None);
 }
 
 #[cfg(feature = "integrated-browser")]
@@ -850,7 +827,6 @@ fn stepping_forward_onto_the_agents_entries_warns_again() {
         // reads like one a frame would add.
         history(&mut app, card, pages, 3);
         assert!(app.agent_code_warning(card, browser).is_some(), "{pages:?}");
-        crate::browser::assume_profiles_separate(None);
     }
     // With one entry ahead, the agent's page may rewrite its address as it
     // comes back, before the window hears of the step: the list then reads
@@ -859,7 +835,6 @@ fn stepping_forward_onto_the_agents_entries_warns_again() {
         let (mut app, card, browser) = reloaded_agent_page(&["a", "b", "c", "d"], 2);
         history(&mut app, card, &["a", "b", "c", after], 3);
         assert!(app.agent_code_warning(card, browser).is_some(), "{after}");
-        crate::browser::assume_profiles_separate(None);
     }
 }
 
@@ -887,7 +862,6 @@ fn typing_an_address_with_optimistic_history_clears_and_keeps_clear_of_the_warni
     // Stepping back onto the agent's `a` warns again.
     history(&mut app, card, &["a", "b"], 0);
     assert!(app.agent_code_warning(card, browser).is_some());
-    crate::browser::assume_profiles_separate(None);
 
     // On a clean page with one agent forward entry ahead ([a, b], at 0),
     // typing `c` publishes [a, c] at index 1 ahead of DocumentStarted(Typed);
@@ -902,7 +876,6 @@ fn typing_an_address_with_optimistic_history_clears_and_keeps_clear_of_the_warni
     app.browser_document_started(card, Typed);
     history(&mut app, card, &["a", "c"], 1);
     assert_eq!(app.agent_code_warning(card, browser), None);
-    crate::browser::assume_profiles_separate(None);
 }
 
 #[cfg(feature = "integrated-browser")]
@@ -933,7 +906,6 @@ fn a_popup_beside_a_page_that_warns_warns_too() {
     assert!(app.browser_agents.lingering.contains_key(&browser));
     assert!(app.browser_agents.lingering.contains_key(&popup));
     assert!(!app.browser_agents.lingering.contains_key(&other));
-    crate::browser::assume_profiles_separate(None);
 }
 
 #[cfg(feature = "integrated-browser")]
@@ -1080,7 +1052,6 @@ fn a_pane_opened_blank_keeps_where_the_person_went_once_it_is_known_to_be_theirs
 #[test]
 fn a_page_reported_from_another_profile_than_its_owners_is_not_saved() {
     use crate::browser::BrowserEvent;
-    crate::browser::assume_profiles_separate(Some(true));
     let (mut app, card, _) = app_with_agent_page(BrowserControl::Agent);
     drop(app.settle_browser_agents());
     let agents = app.workspace_model.browser_agents[0].lineage;
@@ -1108,7 +1079,6 @@ fn a_page_reported_from_another_profile_than_its_owners_is_not_saved() {
     );
     assert!(!app.browser_event_is_stale(card, None, &url));
     assert!(!app.browser_event_is_stale(card, profile(agents).as_ref(), &url));
-    crate::browser::assume_profiles_separate(None);
 }
 
 #[cfg(feature = "integrated-browser")]
@@ -1141,7 +1111,6 @@ fn only_what_the_window_knows_for_certain_is_recorded_as_the_persons() {
 #[cfg(feature = "integrated-browser")]
 #[test]
 fn a_pane_opened_blank_that_proves_an_agents_reopens_at_its_page_in_the_agents_profile() {
-    crate::browser::assume_profiles_separate(Some(true));
     let (mut app, card, browser) = app_with_agent_page(BrowserControl::Agent);
     let listed = std::mem::take(&mut app.workspace_model.browser_agents);
     app.browser_agents.forget_registry();
@@ -1170,7 +1139,6 @@ fn a_pane_opened_blank_that_proves_an_agents_reopens_at_its_page_in_the_agents_p
     };
     assert_eq!(*kept, saved);
     assert!(!app.browser_agents.known.persons.contains(&browser));
-    crate::browser::assume_profiles_separate(None);
 }
 
 #[cfg(feature = "integrated-browser")]

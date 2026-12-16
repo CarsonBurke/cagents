@@ -7,9 +7,8 @@ use super::{
     DevicePoint, WheelUnit,
 };
 
-// Servo's paint thread treats wheel deltas as device pixels, including when
-// the DOM event advertises DeltaLine. Match servoshell's line-wheel distance
-// before dispatch so ordinary mouse notches do not move just one pixel.
+// Convert line-based mouse wheel notches to device pixels before dispatch so
+// ordinary mouse notches scroll a consistent distance.
 const WHEEL_LINE_PIXELS: f64 = 76.0;
 
 pub(crate) fn wheel_pixels(x: f64, y: f64, unit: WheelUnit) -> (f64, f64) {

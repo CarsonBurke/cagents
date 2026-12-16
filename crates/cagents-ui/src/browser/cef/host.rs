@@ -252,7 +252,7 @@ impl Host {
 }
 
 /// Where the host keeps its profile: cookies, storage and caches, one per
-/// cagents instance, apart from the Servo browser's.
+/// cagents instance.
 fn profile() -> Result<PathBuf, String> {
     let directory = crate::instance::project_dirs()
         .ok_or("no data directory for the browser profile")?

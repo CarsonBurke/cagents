@@ -814,7 +814,6 @@ mod action_tests {
 
         #[tokio::test(flavor = "current_thread")]
         async fn an_agents_page_waits_to_learn_whose_it_is_then_opens_in_its_profile() {
-            crate::browser::assume_profiles_separate(Some(true));
             let spawns = BrowserHandle::record_spawns();
             let (mut app, card, parent) = app();
             show_in_view(&mut app, card, 7);
@@ -838,12 +837,10 @@ mod action_tests {
                 app.cards.get(&card),
                 Some(CardRuntime::Browser(browser)) if browser.profile.is_some()
             ));
-            crate::browser::assume_profiles_separate(None);
         }
 
         #[tokio::test(flavor = "current_thread")]
         async fn a_page_the_edges_show_is_the_persons_opens_in_the_persons_profile() {
-            crate::browser::assume_profiles_separate(Some(true));
             let spawns = BrowserHandle::record_spawns();
             let (mut app, card, parent) = app();
             show_in_view(&mut app, card, 7);
@@ -855,12 +852,10 @@ mod action_tests {
             let spawned = spawns.spawns();
             assert_eq!(spawned.len(), 1);
             assert_eq!(spawned[0].1, None);
-            crate::browser::assume_profiles_separate(None);
         }
 
         #[tokio::test(flavor = "current_thread")]
         async fn an_agents_page_found_in_the_persons_profile_reopens_in_its_own() {
-            crate::browser::assume_profiles_separate(Some(true));
             let spawns = BrowserHandle::record_spawns();
             let (mut app, card, parent) = app();
             hydrate(&mut app, card, parent).await;
@@ -878,12 +873,10 @@ mod action_tests {
                 app.cards.get(&card),
                 Some(CardRuntime::Browser(browser)) if browser.profile.is_some()
             ));
-            crate::browser::assume_profiles_separate(None);
         }
 
         #[tokio::test(flavor = "current_thread", start_paused = true)]
         async fn without_the_daemon_an_unknown_page_waits_and_says_so() {
-            crate::browser::assume_profiles_separate(Some(true));
             let spawns = BrowserHandle::record_spawns();
             let (mut app, card, parent) = app();
             app.browser_agents.forget_registry();
@@ -951,12 +944,10 @@ mod action_tests {
             assert_eq!(spawned.len(), 2);
             assert_eq!(spawned[1].1, browser_agents::profile(agent.lineage));
             assert_eq!(spawned[1].0.url, address);
-            crate::browser::assume_profiles_separate(None);
         }
 
         #[tokio::test(flavor = "current_thread")]
         async fn without_the_daemon_a_page_known_to_be_an_agents_opens_in_its_profile() {
-            crate::browser::assume_profiles_separate(Some(true));
             let spawns = BrowserHandle::record_spawns();
             let (mut app, card, parent) = app();
             app.browser_agents.forget_registry();
@@ -975,12 +966,10 @@ mod action_tests {
             assert_eq!(spawned.len(), 1);
             assert_eq!(spawned[0].1, browser_agents::profile(lineage));
             assert_eq!(spawned[0].0.url, address);
-            crate::browser::assume_profiles_separate(None);
         }
 
         #[tokio::test(flavor = "current_thread")]
         async fn without_the_daemon_a_page_known_to_be_the_persons_opens_at_once() {
-            crate::browser::assume_profiles_separate(Some(true));
             let spawns = BrowserHandle::record_spawns();
             let (mut app, card, parent) = app();
             app.browser_agents.forget_registry();
@@ -993,22 +982,6 @@ mod action_tests {
             assert_eq!(spawned.len(), 1);
             assert_eq!(spawned[0].1, None);
             assert!(!app.browser_waits_for_daemon(card));
-            crate::browser::assume_profiles_separate(None);
-        }
-
-        #[tokio::test(flavor = "current_thread")]
-        async fn servo_never_loads_an_agents_page() {
-            crate::browser::assume_profiles_separate(Some(false));
-            let spawns = BrowserHandle::record_spawns();
-            let (mut app, card, parent) = app();
-            let agent = agent_page(&mut app, card);
-            app.workspace_model.browser_agents.push(agent);
-            drop(app.settle_browser_agents());
-            hydrate(&mut app, card, parent).await;
-            assert!(spawns.spawns().is_empty());
-            assert!(matches!(app.cards.get(&card), Some(CardRuntime::Failed(_))));
-            assert!(app.browser_agent_unsupported(card));
-            crate::browser::assume_profiles_separate(None);
         }
 
         #[tokio::test(flavor = "current_thread")]

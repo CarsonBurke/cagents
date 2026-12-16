@@ -329,22 +329,17 @@ pub(super) enum Launch {
     Open(Option<crate::browser::Profile>),
     /// Not until the window knows whose it is.
     Wait,
-    /// Never: it is an agent's, and this engine has no profile apart from
-    /// the person's to open it in.
-    Unsupported,
 }
 
-/// How a pane with `owner` may start, under an engine that does or doesn't
-/// run each agent's pages in a profile of their own.
+/// How a pane with `owner` may start.
 #[cfg(feature = "integrated-browser")]
-pub(super) fn launch(owner: Owner, separates_profiles: bool) -> Launch {
+pub(super) fn launch(owner: Owner) -> Launch {
     match owner {
         Owner::Person => Launch::Open(None),
         Owner::Unknown => Launch::Wait,
-        Owner::Agent(lineage) => match profile(lineage) {
-            Some(profile) if separates_profiles => Launch::Open(Some(profile)),
-            _ => Launch::Unsupported,
-        },
+        Owner::Agent(lineage) => Launch::Open(Some(
+            profile(lineage).expect("agent lineage UUID hex is a valid profile name"),
+        )),
     }
 }
 
@@ -372,16 +367,10 @@ pub(super) struct HandOver {
 /// The longest agent name the chip shows whole.
 const INDICATOR_NAME: usize = 16;
 
-/// Whether, and if not why not, this window runs agents' pages.
+/// Whether this window runs agents' pages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum AgentPages {
     Run,
-    /// The engine has no profile apart from the person's to run one in.
-    #[cfg_attr(
-        not(feature = "integrated-browser"),
-        allow(dead_code, reason = "a browserless window has no engine")
-    )]
-    EngineCannot,
     /// Browserless, nothing runs a page.
     #[cfg_attr(
         feature = "integrated-browser",
@@ -405,13 +394,7 @@ pub(super) fn indicator(
         // there is nothing to hand over.
         BrowserControl::Agent | BrowserControl::Person if pages != AgentPages::Run => Indicator {
             chip,
-            tip: format!(
-                "{name} opened this page. {}",
-                match pages {
-                    AgentPages::NoBrowser => "Agents' pages need the integrated browser.",
-                    _ => "This browser engine can't open agents' pages.",
-                }
-            ),
+            tip: format!("{name} opened this page. Agents' pages need the integrated browser."),
             action: None,
             live: false,
         },
@@ -480,11 +463,7 @@ fn live_dot<'a>(tone: design::Tone, live: bool) -> Element<'a, Message> {
 /// Whether this window runs agents' pages.
 fn agent_pages() -> AgentPages {
     #[cfg(feature = "integrated-browser")]
-    return if crate::browser::separates_profiles() {
-        AgentPages::Run
-    } else {
-        AgentPages::EngineCannot
-    };
+    return AgentPages::Run;
     #[cfg(not(feature = "integrated-browser"))]
     AgentPages::NoBrowser
 }
@@ -793,7 +772,7 @@ impl Cagents {
             }
             (owner, _) => owner,
         };
-        let launch = launch(owner, crate::browser::separates_profiles());
+        let launch = launch(owner);
         if launch == Launch::Wait
             && let std::collections::hash_map::Entry::Vacant(entry) =
                 self.browser_agents.waiting.entry(card)
@@ -865,13 +844,9 @@ impl Cagents {
         // page is, as when a view runs ahead of its edges: only a verdict
         // that runs the pane elsewhere makes its reports another's. A stand-in
         // runs the person's profile, and an agent's page never does.
-        match launch(
-            self.browser_pane_owner(card, session.id),
-            crate::browser::separates_profiles(),
-        ) {
+        match launch(self.browser_pane_owner(card, session.id)) {
             Launch::Open(owners) => owners.as_ref() != profile,
             Launch::Wait => false,
-            Launch::Unsupported => true,
         }
     }
 
@@ -912,12 +887,6 @@ impl Cagents {
             self.browser_agents.unloaded.insert(card, address);
         }
         self.remember_persons_browser(session.id);
-    }
-
-    /// Whether `card` is an agent's pane that this engine never loads.
-    #[cfg(feature = "integrated-browser")]
-    pub(super) fn browser_agent_unsupported(&self, card: CardId) -> bool {
-        !crate::browser::separates_profiles() && self.card_browser_agent(card).is_some()
     }
 
     /// Brings the window up to date with its model's agent panes after the
@@ -1590,12 +1559,11 @@ impl Cagents {
         rows
     }
 
-    /// What browser pane `card`, showing page `browser`, says about code
-    /// its agent ran there, while it may still run: see
-    /// [`Self::warns_of_agent_code`].
+    /// What browser pane showing page `browser` says about code its agent ran
+    /// there, while it may still run: see [`Self::warns_of_agent_code`].
     #[cfg(feature = "integrated-browser")]
-    pub(super) fn agent_code_warning(&self, card: CardId, browser: BrowserId) -> Option<String> {
-        if !self.warns_of_agent_code(browser) || self.browser_agent_unsupported(card) {
+    pub(super) fn agent_code_warning(&self, _card: CardId, browser: BrowserId) -> Option<String> {
+        if !self.warns_of_agent_code(browser) {
             return None;
         }
         let agent = self.browser_agent(browser)?;
@@ -1871,31 +1839,6 @@ impl Cagents {
                         .name("Open this pane blank")
                         .on_press(Message::BrowserAgent(Action::OpenBlank { card }))
                         .into(),
-                ])
-                .spacing(space::S),
-            )
-            .class(cosmic::theme::Container::Secondary)
-            .max_width(520)
-            .padding(space::XL),
-        )
-        .center(Length::Fill)
-        .into()
-    }
-
-    /// What an agent's pane shows instead of its page under an engine
-    /// without profiles of its own.
-    #[cfg(feature = "integrated-browser")]
-    pub(super) fn browser_agent_placeholder<'a>(&self) -> Element<'a, Message> {
-        widget::container(
-            widget::container(
-                widget::column::with_children(vec![
-                    design::title(crate::browser::AGENT_ENGINE_NEEDED).into(),
-                    widget::text(
-                        "Each agent's pages run apart from yours, with none of your sign-ins, which this engine can't do.",
-                    )
-                    .wrapping(cosmic::iced::widget::text::Wrapping::Word)
-                    .width(Length::Fill)
-                    .into(),
                 ])
                 .spacing(space::S),
             )

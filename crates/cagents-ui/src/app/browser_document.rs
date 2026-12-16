@@ -1,22 +1,34 @@
-//! What a browser pane shows for a page Servo cannot render.
+//! What a browser pane shows for a PDF that Chromium's viewer cannot open
+//! inline (an agent's pane).
 //!
-//! A PDF is fetched again as a file and read in the pane through
-//! [`PdfDocument`]; any other such file is offered as a download or to the
-//! application the desktop opens it with. The browser's page stays loaded
-//! underneath, hidden, so its history, address and reload work as before,
-//! and navigating anywhere else puts it back on screen.
+//! The PDF is fetched inside the CEF host using the pane's own request context
+//! and read in the pane through [`PdfDocument`], or offered as a download or
+//! to the application the desktop opens it with. The browser's page stays
+//! loaded underneath, hidden, so its history, address and reload work as
+//! before, and navigating anywhere else puts it back on screen.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::*;
 use crate::browser::{
-    FetchFailure, FetchMode, FetchProgress, PdfFetchUpdate, Placement, ReceivedFile, Reserved,
-    UnrenderableDocument, fetch_document, save_into,
+    PdfFetchUpdate, Placement, ReceivedFile, Reserved, UnrenderableDocument, save_into,
 };
 use crate::pdf_viewer::{PdfAction, PdfDocument};
 
 /// Identifies the current document and fetch attempt.
 static GENERATIONS: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FetchFailure {
+    PreviewTooLarge,
+    Other(String),
+}
+
+impl From<&str> for FetchFailure {
+    fn from(message: &str) -> Self {
+        Self::Other(message.to_owned())
+    }
+}
 
 pub(super) struct BrowserDocument {
     document: UnrenderableDocument,
@@ -30,8 +42,6 @@ pub(super) struct BrowserDocument {
     saving: bool,
     /// Private cache directory reserved for a host-side CEF agent PDF fetch.
     reserved: Option<Reserved>,
-    /// Dropping the document stops its Servo fetch.
-    _fetching: Option<iced::task::Handle>,
 }
 
 enum Fetch {
@@ -56,7 +66,7 @@ enum Intent {
 #[derive(Debug, Clone)]
 pub enum Action {
     Reserved(u64, Result<Reserved, String>),
-    Progress(u64, FetchProgress),
+    Fetched(u64, Result<ReceivedFile, FetchFailure>),
     Viewer(u64, PdfAction),
     Saved(u64, Result<PathBuf, String>),
     Download,
@@ -167,8 +177,7 @@ impl Cagents {
             return Task::none();
         }
         let prior_job = browser.document.as_ref().and_then(|current| {
-            (current.document.fetched_by_host() && matches!(current.fetch, Fetch::Running { .. }))
-                .then_some(current.generation)
+            matches!(current.fetch, Fetch::Running { .. }).then_some(current.generation)
         });
         let pdf = document.is_pdf();
         browser.document = Some(Box::new(BrowserDocument {
@@ -180,7 +189,6 @@ impl Cagents {
             saved: None,
             saving: false,
             reserved: None,
-            _fetching: None,
         }));
         if let Some(job) = prior_job {
             self.cancel_host_pdf_fetch(card, job);
@@ -207,9 +215,7 @@ impl Cagents {
                 .is_some_and(|document| without_fragment(document.url()) != without_fragment(url))
         {
             browser.document.take().and_then(|document| {
-                (document.document.fetched_by_host()
-                    && matches!(document.fetch, Fetch::Running { .. }))
-                .then_some(document.generation)
+                matches!(document.fetch, Fetch::Running { .. }).then_some(document.generation)
             })
         } else {
             None
@@ -264,10 +270,7 @@ impl Cagents {
                     .await
                     .unwrap_or_else(|_| Err("The file couldn't be checked.".to_owned()))
                     .map_err(FetchFailure::Other);
-                    Message::BrowserDocument(
-                        card,
-                        Action::Progress(job, FetchProgress::Finished(result)),
-                    )
+                    Message::BrowserDocument(card, Action::Fetched(job, result))
                 })
             }
         }
@@ -298,49 +301,29 @@ impl Cagents {
         let Some(document) = self.browser_document_mut(card, None) else {
             return Task::none();
         };
-        let prior_job = (document.document.fetched_by_host()
-            && matches!(document.fetch, Fetch::Running { .. }))
-        .then_some(document.generation);
+        let prior_job =
+            matches!(document.fetch, Fetch::Running { .. }).then_some(document.generation);
         let generation = GENERATIONS.fetch_add(1, Ordering::Relaxed);
         document.generation = generation;
         document.intent = intent;
         document.reserved = None;
-        document._fetching = None;
         document.fetch = Fetch::Running {
             received: 0,
             total: None,
         };
-        if document.document.fetched_by_host() {
-            let suggested = suggested_pdf_name(&document.document.url);
-            if let Some(job) = prior_job {
-                self.cancel_host_pdf_fetch(card, job);
-            }
-            return cosmic::task::future(async move {
-                let result = tokio::task::spawn_blocking(move || {
-                    crate::browser_cache::prune(&cache, std::time::SystemTime::now());
-                    Reserved::create(&cache, &suggested).map_err(|error| error.to_string())
-                })
-                .await
-                .unwrap_or_else(|_| Err("The download was interrupted.".to_owned()));
-                Message::BrowserDocument(card, Action::Reserved(generation, result))
-            });
+        let suggested = suggested_pdf_name(&document.document.url);
+        if let Some(job) = prior_job {
+            self.cancel_host_pdf_fetch(card, job);
         }
-        let mode = match intent {
-            Intent::View => FetchMode::Preview,
-            Intent::Save | Intent::Open => FetchMode::Download,
-        };
-        let (task, handle) = Task::run(
-            fetch_document(document.document.clone(), cache, mode),
-            move |progress| {
-                cosmic::Action::App(Message::BrowserDocument(
-                    card,
-                    Action::Progress(generation, progress),
-                ))
-            },
-        )
-        .abortable();
-        document._fetching = Some(handle.abort_on_drop());
-        task
+        cosmic::task::future(async move {
+            let result = tokio::task::spawn_blocking(move || {
+                crate::browser_cache::prune(&cache, std::time::SystemTime::now());
+                Reserved::create(&cache, &suggested).map_err(|error| error.to_string())
+            })
+            .await
+            .unwrap_or_else(|_| Err("The download was interrupted.".to_owned()));
+            Message::BrowserDocument(card, Action::Reserved(generation, result))
+        })
     }
 
     pub(super) fn update_browser_document(
@@ -387,7 +370,7 @@ impl Cagents {
                 }
                 Task::none()
             }
-            Action::Progress(generation, progress) => {
+            Action::Fetched(generation, result) => {
                 let tone = crate::pdf_viewer::theme_tone(&cosmic::theme::active());
                 let scale =
                     effective_surface_scale(self.window_scale_factor, self.settings.ui_scale);
@@ -397,18 +380,12 @@ impl Cagents {
                 else {
                     return Task::none();
                 };
-                match progress {
-                    FetchProgress::Receiving { received, total } => {
-                        document.fetch = Fetch::Running { received, total };
-                        Task::none()
-                    }
-                    FetchProgress::Finished(Err(failure)) => {
-                        document._fetching = None;
+                match result {
+                    Err(failure) => {
                         document.fetch = Fetch::Failed(failure);
                         Task::none()
                     }
-                    FetchProgress::Finished(Ok(fetched)) => {
-                        document._fetching = None;
+                    Ok(fetched) => {
                         let intent = document.intent;
                         let path = fetched.path.clone();
                         let pdf = fetched.is_pdf;
@@ -479,16 +456,12 @@ impl Cagents {
                 let cancel_job = if let Some(document) = self.browser_document_mut(card, None)
                     && matches!(document.fetch, Fetch::Running { .. })
                 {
-                    document._fetching = None;
                     document.reserved = None;
                     document.fetch = match document.intent {
                         Intent::View => Fetch::Stopped,
                         Intent::Save | Intent::Open => Fetch::Idle,
                     };
-                    document
-                        .document
-                        .fetched_by_host()
-                        .then_some(document.generation)
+                    Some(document.generation)
                 } else {
                     None
                 };
@@ -862,13 +835,19 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        let (mut document, fetched) = runtime.block_on(crate::browser::fetch_preview_fixture(
-            &root.path().join("cache"),
-        ));
+        let page = Url::parse("https://example.test/paper.pdf").unwrap();
+        let document = UnrenderableDocument::agent_pdf(
+            page.clone(),
+            "application/octet-stream".into(),
+            String::new(),
+        );
+        let fetched = runtime.block_on(async {
+            let reserved = Reserved::create(&root.path().join("cache"), "paper.pdf").unwrap();
+            std::fs::write(reserved.path(), b"%PDF-").unwrap();
+            let path = reserved.path().to_owned();
+            reserved.received(&path, 5).unwrap()
+        });
         let path = fetched.path.clone();
-        let page = document.url.clone();
-        // Use the fallback panel where no PDF viewer holds the source.
-        document.content_type = "application/octet-stream".into();
         let mut app = super::super::tests::context_inspector_test_app(true);
         let card = app.workspace.focused().unwrap();
         app.cards.insert(
