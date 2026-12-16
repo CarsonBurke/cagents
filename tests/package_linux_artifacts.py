@@ -36,8 +36,8 @@ HANG_GUARD = 60
 
 
 def for_variant(variant, products):
-    return tuple(product for product in products
-                 if variant == "full" or product not in FULL_ONLY)
+    assert variant == "full", variant
+    return tuple(products)
 
 
 def shipped_path(product):
@@ -489,58 +489,57 @@ with Path(os.environ['MOCK_CALLS']).open('a') as output:
                     self.assertEqual(payload.extractfile(member).read(), (self.cef / path).read_bytes())
         self.assertEqual(payload.extractfile(credits).read(), (self.cef / "CREDITS.html").read_bytes())
 
-    def test_native_build_uses_exact_artifacts_for_both_variants_and_configured_targets(self):
-        for variant in ("full", "browserless"):
-            for configured in (NATIVE, "aarch64-unknown-linux-gnu"):
-                with self.subTest(variant=variant, configured=configured):
-                    self.reset_outputs()
-                    self.configuration.write_text(f'[build]\ntarget="{configured}"\n')
-                    result = self.package(variant)
-                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                    self.assert_packages(variant)
-                    self.assertEqual(self.version_probes(), [])
-                    common = ["build", "--manifest-path", str(self.checkout / "Cargo.toml"),
-                              "--locked", "--profile", "release", "--target-dir", str(self.target),
-                              "--target", NATIVE]
-                    defaults = ["--no-default-features"] if variant == "browserless" else []
-                    message = ["--message-format=json-render-diagnostics"]
-                    expected = [
-                        common + defaults + ["-p", "cagents-cli", "--bin", "cagents"] + message,
-                        common + defaults + ["-p", "cagents-host", "--bin", "cagentsd"] + message,
-                        common + defaults + ["-p", "cagents-ui", "--bin", "cagents-ui"] + message,
-                        common + ["-p", "cagents-dictate", "--features", "engine",
-                                  "--bin", "cagents-dictate"] + message,
-                    ]
-                    if variant == "full":
-                        expected.append(common + ["--package", "ceditor", "--bin", "ceditor"] + message)
-                        expected.append(common + ["--no-default-features", "-p", "cagents-browser",
-                                                  "--features", "engine", "--bin", "cagents-browser"]
-                                        + message)
-                    self.assertEqual(self.builds(), expected)
-                    tree, = (args for args in self.events("cargo") if args[0] == "tree")
-                    packages = [tree[i + 1] for i, option in enumerate(tree) if option == "-p"]
-                    self.assertEqual(packages, ["cagents-cli", "cagents-host", "cagents-ui", "cagents-dictate"]
-                                     + (["ceditor", "cagents-browser"] if variant == "full" else []))
-                    self.assertEqual("cagents-browser/engine" in tree[tree.index("--features") + 1],
-                                     variant == "full")
-                    self.assertEqual(self.events("cef-dist"), [["verify"]] if variant == "full" else [])
-                    for path, original in self.decoys.items():
-                        self.assertEqual(path.read_bytes(), original)
+    def test_native_build_uses_exact_artifacts_for_configured_targets(self):
+        for configured in (NATIVE, "aarch64-unknown-linux-gnu"):
+            with self.subTest(configured=configured):
+                self.reset_outputs()
+                self.configuration.write_text(f'[build]\ntarget="{configured}"\n')
+                result = self.package("full")
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assert_packages("full")
+                self.assertEqual(self.version_probes(), [])
+                common = ["build", "--manifest-path", str(self.checkout / "Cargo.toml"),
+                          "--locked", "--profile", "release", "--target-dir", str(self.target),
+                          "--target", NATIVE]
+                message = ["--message-format=json-render-diagnostics"]
+                expected = [
+                    common + ["-p", "cagents-cli", "--bin", "cagents"] + message,
+                    common + ["-p", "cagents-host", "--bin", "cagentsd"] + message,
+                    common + ["-p", "cagents-ui", "--bin", "cagents-ui"] + message,
+                    common + ["-p", "cagents-dictate", "--features", "engine",
+                              "--bin", "cagents-dictate"] + message,
+                    common + ["--package", "ceditor", "--bin", "ceditor"] + message,
+                    common + ["--no-default-features", "-p", "cagents-browser",
+                              "--features", "engine", "--bin", "cagents-browser"] + message,
+                ]
+                self.assertEqual(self.builds(), expected)
+                tree, = (args for args in self.events("cargo") if args[0] == "tree")
+                packages = [tree[i + 1] for i, option in enumerate(tree) if option == "-p"]
+                self.assertEqual(packages, ["cagents-cli", "cagents-host", "cagents-ui", "cagents-dictate",
+                                            "ceditor", "cagents-browser"])
+                self.assertIn("cagents-browser/engine", tree[tree.index("--features") + 1])
+                self.assertEqual(self.events("cef-dist"), [["verify"]])
+                for path, original in self.decoys.items():
+                    self.assertEqual(path.read_bytes(), original)
 
-    def test_release_reuses_shared_products_without_overwriting_variant_bytes(self):
+    def test_retired_browserless_variant_is_refused(self):
+        result = self.package("browserless")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("unknown package variant: browserless", result.stderr)
+        self.assertFalse(self.dist.exists())
+
+    def test_release_reuses_staged_products_for_cagents_and_ceditor(self):
         gzip = shutil.which("gzip", path=os.defpath)
         self.assertIsNotNone(gzip)
         self.tool("gzip", f"os.execv({gzip!r}, sys.argv)\n")
         result = self.package_release()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(self.events("gzip"), [["-n", "-8", "-c"]] * 3)
+        self.assertEqual(self.events("gzip"), [["-n", "-8", "-c"]] * 2)
         builds = self.builds()
         products = [args[args.index("--bin") + 1] if "--bin" in args else "ceditor" for args in builds]
-        self.assertEqual(products, [*PRODUCTS, *PRODUCTS[:3]])
-        self.assertEqual([product for product, args in zip(products, builds) if "tokio/signal" in args],
-                         ["ceditor"])
-        self.assertEqual([Path(args[-1]).parent.name for args in self.events("objdump")],
-                         ["full", "browserless"])
+        self.assertEqual(products, list(PRODUCTS))
+        self.assertEqual([product for product, args in zip(products, builds) if "tokio/signal" in args], [])
+        self.assertEqual([Path(args[-1]).parent.name for args in self.events("objdump")], ["full"])
         self.assertEqual((self.directory / "sherpa-calls").read_text().splitlines(),
                          [str(self.target / "sherpa-onnx")])
 
@@ -551,32 +550,30 @@ with Path(os.environ['MOCK_CALLS']).open('a') as output:
                         for name in names}
 
         full = archive_bytes("cagents", "bin/", map(shipped_path, PRODUCTS))
-        browserless = archive_bytes("cagents-browserless", "bin/", for_variant("browserless", PRODUCTS))
         editor = archive_bytes("ceditor", f"lib/ceditor/releases/{VERSION}/bin/",
                                ("cagents", "cagentsd", "ceditor"))
         for product in PRODUCTS[:3]:
             self.assertIn(b"# variant: full\n", full[product])
-            self.assertIn(b"# variant: browserless\n", browserless[product])
-        self.assertEqual(full["cagents-dictate"], browserless["cagents-dictate"])
         self.assertEqual(full["ceditor"], editor["ceditor"])
         deb = self.dist / f"cagents_{VERSION}_amd64.deb"
         with tarfile.open(deb) as debian:
             self.assertEqual(full["ceditor"], debian.extractfile("./usr/libexec/cagents/ceditor").read())
+            preinst = debian.extractfile("./DEBIAN/preinst").read().decode()
+            self.assertIn("other_package=cagents-browserless\n", preinst)
         for product in ("cagents", "cagentsd"):
-            self.assertEqual(browserless[product], editor[product])
-        for package in ("cagents", "cagents-browserless"):
-            report = (self.dist / f"{package}-{VERSION}-sizes.txt").read_text()
-            self.assertRegex(report, r"(?m)^build_seconds=[0-9]+$")
-            self.assertRegex(report, r"(?m)^editor_build_seconds=[0-9]+$")
-            self.assertRegex(report, r"(?m)^browser_build_seconds=[0-9]+$")
+            self.assertEqual(full[product], editor[product])
+        report = (self.dist / f"cagents-{VERSION}-sizes.txt").read_text()
+        self.assertRegex(report, r"(?m)^build_seconds=[0-9]+$")
+        self.assertRegex(report, r"(?m)^editor_build_seconds=[0-9]+$")
+        self.assertRegex(report, r"(?m)^browser_build_seconds=[0-9]+$")
 
-    def test_sharded_release_builds_and_assembles_exact_variant_packages(self):
+    def test_sharded_release_builds_and_assembles_exact_packages(self):
         shards = self.directory / "shards"
         shards.mkdir()
         sherpa_cache = self.directory / "custom-sherpa"
         env = dict(self.environment, MOCK_RELEASE_PIPELINE="1",
                    CAGENTS_SHERPA_ONNX_CACHE_DIR=str(sherpa_cache))
-        for shard in ("full-ui", "core", "browserless-ui"):
+        for shard in ("full-ui", "core", "editor"):
             result = subprocess.run(
                 [str(self.checkout / "scripts/package-release-linux"),
                  "--build-shard", shard, "--output", str(shards)],
@@ -589,12 +586,10 @@ with Path(os.environ['MOCK_CALLS']).open('a') as output:
                          [str(sherpa_cache)])
         builds = self.builds()
         products = [args[args.index("--bin") + 1] if "--bin" in args else "ceditor" for args in builds]
-        self.assertEqual(sorted(products), sorted([*PRODUCTS, *PRODUCTS[:3]]))
-        self.assertEqual([product for product, args in zip(products, builds) if "tokio/signal" in args],
-                         ["ceditor"])
-        self.assertEqual([Path(args[-1]).parent.name for args in self.events("objdump")],
-                         ["full", "browserless"])
-        self.assertEqual(sum(1 for args in self.events("cargo") if args[0] == "tree"), 2)
+        self.assertEqual(sorted(products), sorted(PRODUCTS))
+        self.assertEqual([product for product, args in zip(products, builds) if "tokio/signal" in args], [])
+        self.assertEqual([Path(args[-1]).parent.name for args in self.events("objdump")], ["full"])
+        self.assertEqual(sum(1 for args in self.events("cargo") if args[0] == "tree"), 1)
 
         # Simulate actions/download-artifact dropping POSIX execute bits.
         for path in shards.rglob("*"):
@@ -608,7 +603,7 @@ with Path(os.environ['MOCK_CALLS']).open('a') as output:
         )
         self.assertEqual(assemble.returncode, 0, assemble.stdout + assemble.stderr)
         # Assembly must not invoke Cargo (no cold git fetch on empty CARGO_HOME).
-        self.assertEqual(sum(1 for args in self.events("cargo") if args[0] == "tree"), 2)
+        self.assertEqual(sum(1 for args in self.events("cargo") if args[0] == "tree"), 1)
 
         def archive_bytes(product, prefix, names):
             path = self.dist / f"{product}-{VERSION}-{NATIVE}.tar.gz"
@@ -617,38 +612,35 @@ with Path(os.environ['MOCK_CALLS']).open('a') as output:
                         for name in names}
 
         full = archive_bytes("cagents", "bin/", map(shipped_path, PRODUCTS))
-        browserless = archive_bytes("cagents-browserless", "bin/", for_variant("browserless", PRODUCTS))
         editor = archive_bytes("ceditor", f"lib/ceditor/releases/{VERSION}/bin/",
                                ("cagents", "cagentsd", "ceditor"))
         for product in PRODUCTS[:3]:
             self.assertIn(b"# variant: full\n", full[product])
-            self.assertIn(b"# variant: browserless\n", browserless[product])
-        self.assertEqual(full["cagents-dictate"], browserless["cagents-dictate"])
         self.assertEqual(full["ceditor"], editor["ceditor"])
         # The editor's shard builds the browser host; assembly ships it as built
         # beside the distribution it prepares and verifies.
         self.assertEqual(full["browser/cagents-browser"], (shards / "editor/cagents-browser").read_bytes())
         self.assertEqual(self.events("cef-dist"), [["ensure"], ["verify"]])
         for product in ("cagents", "cagentsd"):
-            self.assertEqual(browserless[product], editor[product])
-        for package in ("cagents", "cagents-browserless"):
-            report = (self.dist / f"{package}-{VERSION}-sizes.txt").read_text()
-            self.assertRegex(report, r"(?m)^build_seconds=[0-9]+$")
-            self.assertRegex(report, r"(?m)^editor_build_seconds=[0-9]+$")
-            self.assertRegex(report, r"(?m)^browser_build_seconds=[0-9]+$")
-            self.assertRegex(report, r"(?m)^resolved_package_ids=[1-9][0-9]*$")
+            self.assertEqual(full[product], editor[product])
+        report = (self.dist / f"cagents-{VERSION}-sizes.txt").read_text()
+        self.assertRegex(report, r"(?m)^build_seconds=[0-9]+$")
+        self.assertRegex(report, r"(?m)^editor_build_seconds=[0-9]+$")
+        self.assertRegex(report, r"(?m)^browser_build_seconds=[0-9]+$")
+        self.assertRegex(report, r"(?m)^resolved_package_ids=[1-9][0-9]*$")
 
         # Reject invalid shard and --only combinations cleanly.
-        bad_shard = subprocess.run(
-            [str(self.checkout / "scripts/package-release-linux"),
-             "--build-shard", "bogus", "--output", str(shards)],
-            cwd=self.checkout, env=env, capture_output=True, text=True, timeout=HANG_GUARD,
-        )
-        self.assertNotEqual(bad_shard.returncode, 0)
+        for bad_name in ("bogus", "browserless-ui"):
+            bad_shard = subprocess.run(
+                [str(self.checkout / "scripts/package-release-linux"),
+                 "--build-shard", bad_name, "--output", str(shards)],
+                cwd=self.checkout, env=env, capture_output=True, text=True, timeout=HANG_GUARD,
+            )
+            self.assertNotEqual(bad_shard.returncode, 0)
         bad_only = subprocess.run(
             [str(self.checkout / "scripts/package-linux.sh"),
-             "--variant", "browserless", "--stage", str(self.directory / "bad-stage"),
-             "--only", "ceditor"],
+             "--variant", "full", "--stage", str(self.directory / "bad-stage"),
+             "--only", "unknown-product"],
             cwd=self.checkout, env=env, capture_output=True, text=True, timeout=HANG_GUARD,
         )
         self.assertNotEqual(bad_only.returncode, 0)
@@ -711,11 +703,11 @@ with Path(os.environ['MOCK_CALLS']).open('a') as output:
                 self.assert_build_prefix(2)
                 self.assertFalse(self.dist.exists())
 
-    def test_release_reports_a_failed_archive_worker(self):
+    def test_release_reports_a_failed_packaging_stage(self):
         result = self.package_release(MOCK_UI_DYNSYM_EXIT="7")
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("cannot inspect full UI dynamic symbols", result.stderr)
-        self.assertEqual(len(self.builds()), 9)
+        self.assertEqual(len(self.builds()), 6)
         self.assertFalse(self.dist.exists())
 
     def test_failed_compressor_leaves_the_previous_portable_archive_intact(self):
@@ -778,7 +770,7 @@ sys.exit(17)
         timings.mkdir()
         result = self.package_release(CAGENTS_RELEASE_CARGO_TIMINGS_DIR=str(timings))
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(len(self.builds()), 9)
+        self.assertEqual(len(self.builds()), 6)
         self.assertTrue(all("--timings" in args for args in self.builds()))
         self.assertEqual({path.name: path.read_text().strip() for path in timings.iterdir()}, {
             "full-cagents.html": "full cagents",
@@ -787,34 +779,9 @@ sys.exit(17)
             "full-cagents-dictate.html": "shared cagents-dictate",
             "full-ceditor.html": "shared ceditor",
             "full-cagents-browser.html": "shared cagents-browser",
-            "browserless-cagents.html": "browserless cagents",
-            "browserless-cagentsd.html": "browserless cagentsd",
-            "browserless-cagents-ui.html": "browserless cagents-ui",
         })
         self.assertEqual(list(self.dist.glob("*.html")), [])
         self.assertRegex(result.stdout, r"(?m)^full archive and Debian package took [0-9]+s$")
-        self.assertRegex(result.stdout, r"(?m)^browserless archive and Debian package took [0-9]+s$")
-
-    def test_release_stops_the_overlapping_compressor_when_the_build_fails(self):
-        ready = self.directory / "packaging-ready"
-        stopped = self.directory / "compressor-stopped"
-        os.mkfifo(ready)
-        self.tool("gzip", r'''
-import signal
-assert len(os.sched_getaffinity(0)) == 1
-def stop(*_):
-    Path(os.environ['MOCK_COMPRESSOR_STOPPED']).touch()
-    sys.exit(143)
-signal.signal(signal.SIGTERM, stop)
-signal.alarm(10)  # Keep the fixture bounded even if the caller leaks its worker.
-Path(os.environ['MOCK_PACKAGING_READY']).write_text('ready\n')
-signal.pause()
-''')
-        result = self.package_release(MOCK_PACKAGING_READY=str(ready),
-                                      MOCK_COMPRESSOR_STOPPED=str(stopped))
-        self.assertEqual(result.returncode, 101, result.stdout + result.stderr)
-        self.assertIn("fixture browserless compiler failure during full packaging", result.stderr)
-        self.assertTrue(stopped.is_file())
 
     def test_local_profile_archive_only_builds_and_checksums_just_the_archive(self):
         result = self.package("full", "--archive-only", CAGENTS_CARGO_PROFILE="local")
@@ -840,33 +807,31 @@ signal.pause()
         self.assertFalse(self.calls.exists() and self.builds())
 
     def test_each_build_failure_preserves_101_before_protocol_or_package_output(self):
-        for variant in ("full", "browserless"):
-            for count, product in enumerate(for_variant(variant, PRODUCTS), 1):
-                with self.subTest(variant=variant, product=product):
+        for count, product in enumerate(PRODUCTS, 1):
+            with self.subTest(product=product):
+                self.reset_outputs()
+                result = self.package("full", MOCK_BUILD_FAILURE=product)
+                self.assertEqual(result.returncode, 101, result.stdout + result.stderr)
+                self.assertIn("fixture compiler failure: " + product, result.stderr)
+                self.assert_build_prefix(count)
+                self.assertFalse(self.protocol.exists())
+                self.assertEqual(self.events("readelf"), [])
+                self.assertFalse(self.dist.exists())
+
+    def test_missing_or_ambiguous_artifact_refuses_before_protocol_or_package_output(self):
+        for variable in ("MOCK_MISSING_ARTIFACT", "MOCK_AMBIGUOUS_ARTIFACT"):
+            for count, product in enumerate(PRODUCTS, 1):
+                with self.subTest(variable=variable, product=product):
                     self.reset_outputs()
-                    result = self.package(variant, MOCK_BUILD_FAILURE=product)
-                    self.assertEqual(result.returncode, 101, result.stdout + result.stderr)
-                    self.assertIn("fixture compiler failure: " + product, result.stderr)
+                    result = self.package("full", **{variable: product})
+                    self.assertNotEqual(result.returncode, 0)
+                    found = 0 if variable == "MOCK_MISSING_ARTIFACT" else 2
+                    self.assertIn(f"exactly one executable for {product} (found {found})",
+                                  result.stderr)
                     self.assert_build_prefix(count)
                     self.assertFalse(self.protocol.exists())
                     self.assertEqual(self.events("readelf"), [])
                     self.assertFalse(self.dist.exists())
-
-    def test_missing_or_ambiguous_artifact_refuses_before_protocol_or_package_output(self):
-        for variant in ("full", "browserless"):
-            for variable in ("MOCK_MISSING_ARTIFACT", "MOCK_AMBIGUOUS_ARTIFACT"):
-                for count, product in enumerate(for_variant(variant, PRODUCTS), 1):
-                    with self.subTest(variant=variant, variable=variable, product=product):
-                        self.reset_outputs()
-                        result = self.package(variant, **{variable: product})
-                        self.assertNotEqual(result.returncode, 0)
-                        found = 0 if variable == "MOCK_MISSING_ARTIFACT" else 2
-                        self.assertIn(f"exactly one executable for {product} (found {found})",
-                                      result.stderr)
-                        self.assert_build_prefix(count)
-                        self.assertFalse(self.protocol.exists())
-                        self.assertEqual(self.events("readelf"), [])
-                        self.assertFalse(self.dist.exists())
 
     @staticmethod
     def dynamic_symbols(name="unrelated_runtime_api", binding="GLOBAL", index="15"):
@@ -926,7 +891,7 @@ signal.pause()
                 self.assertFalse(self.dist.exists())
                 self.assertEqual(len(self.events("readelf")), 1)
 
-    def test_font_imports_remain_valid_and_browserless_does_not_gain_full_link_policy(self):
+    def test_font_imports_remain_valid(self):
         self.reset_outputs()
         result = self.package("full", MOCK_UI_DYNSYM=self.dynamic_symbols("hb_system_import", index="UND"))
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -938,10 +903,6 @@ signal.pause()
             "_ZN2sh9BuiltInId17gl_MaxDrawBuffersE", binding="<OS specific>: 10"))
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assert_packages("full")
-        self.reset_outputs()
-        result = self.package("browserless", MOCK_UI_DYNSYM="not used", MOCK_UI_DYNSYM_EXIT="7")
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assert_packages("browserless")
 
     def test_prebuilt_layout_does_not_require_python(self):
         for command in ("awk", "date", "gzip", "install", "mktemp", "mv", "sed",
@@ -952,88 +913,80 @@ signal.pause()
         self.configuration.write_text('[build]\ntarget="aarch64-unknown-linux-gnu"\n')
         for product in PRODUCTS:
             self.prebuilt_product(product)
-        for variant in ("full", "browserless"):
-            with self.subTest(variant=variant):
-                self.reset_outputs()
-                result = self.package(variant, CAGENTS_SKIP_BUILD="1", PATH=str(self.tools))
-                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                self.assertEqual(self.builds(), [])
-                self.assertEqual(self.version_probes(), list(for_variant(variant, INSPECTED)))
-                self.assert_packages(variant, fresh=False)
+        self.reset_outputs()
+        result = self.package("full", CAGENTS_SKIP_BUILD="1", PATH=str(self.tools))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.builds(), [])
+        self.assertEqual(self.version_probes(), list(INSPECTED))
+        self.assert_packages("full", fresh=False)
 
     def test_matching_prebuilt_full_versions_package_exact_bytes(self):
-        for variant in ("full", "browserless"):
-            for version, newline in ((VERSION, "\n"), (VERSION + "+local.1234567", "")):
-                with self.subTest(variant=variant, version=version, newline=newline):
-                    self.reset_outputs()
-                    for product in PRODUCTS:
-                        self.prebuilt_product(product, output=f"{product} {version}" + newline)
-                    result = self.package(variant, CAGENTS_SKIP_BUILD="1", VERSION=version)
-                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                    self.assertEqual(self.builds(), [])
-                    self.assertEqual(self.version_probes(), list(for_variant(variant, INSPECTED)))
-                    self.assert_packages(variant, fresh=False, version=version)
-                    for path, original in self.prebuilt_bytes.items():
-                        self.assertEqual(path.read_bytes(), original)
+        for version, newline in ((VERSION, "\n"), (VERSION + "+local.1234567", "")):
+            with self.subTest(version=version, newline=newline):
+                self.reset_outputs()
+                for product in PRODUCTS:
+                    self.prebuilt_product(product, output=f"{product} {version}" + newline)
+                result = self.package("full", CAGENTS_SKIP_BUILD="1", VERSION=version)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(self.builds(), [])
+                self.assertEqual(self.version_probes(), list(INSPECTED))
+                self.assert_packages("full", fresh=False, version=version)
+                for path, original in self.prebuilt_bytes.items():
+                    self.assertEqual(path.read_bytes(), original)
 
     def test_each_prebuilt_product_rejects_mismatched_or_malformed_versions_before_outputs(self):
         self.forbid_packaging_after_version_failure()
         version = VERSION + "+local.1234567"
-        for variant in ("full", "browserless"):
-            for product in for_variant(variant, PRODUCTS):
-                for output in (f"other-product {version}\n", f"{product} 9.9.8\n",
-                               f"{product} {VERSION}\n", f"{product} {VERSION}+local.other\n", "",
-                               f" {product} {version}\n", f"{product} {version} \n",
-                               f"{product} {version}\nextra output\n", f"{product} {version}\n\n"):
-                    with self.subTest(variant=variant, product=product, output=output):
-                        self.reset_outputs()
-                        for companion in PRODUCTS:
-                            self.prebuilt_product(companion, version=version)
-                        self.prebuilt_product(product, output=output)
-                        self.dist.mkdir()
-                        sentinel = self.dist / "existing-output"
-                        sentinel.write_bytes(b"existing output\n")
-                        result = self.package(variant, CAGENTS_SKIP_BUILD="1", VERSION=version)
-                        self.assert_prebuilt_failure(
-                            result, product, "does not report requested version", sentinel=sentinel)
+        for product in PRODUCTS:
+            for output in (f"other-product {version}\n", f"{product} 9.9.8\n",
+                           f"{product} {VERSION}\n", f"{product} {VERSION}+local.other\n", "",
+                           f" {product} {version}\n", f"{product} {version} \n",
+                           f"{product} {version}\nextra output\n", f"{product} {version}\n\n"):
+                with self.subTest(product=product, output=output):
+                    self.reset_outputs()
+                    for companion in PRODUCTS:
+                        self.prebuilt_product(companion, version=version)
+                    self.prebuilt_product(product, output=output)
+                    self.dist.mkdir()
+                    sentinel = self.dist / "existing-output"
+                    sentinel.write_bytes(b"existing output\n")
+                    result = self.package("full", CAGENTS_SKIP_BUILD="1", VERSION=version)
+                    self.assert_prebuilt_failure(
+                        result, product, "does not report requested version", sentinel=sentinel)
 
     def test_each_prebuilt_product_requires_success_even_with_matching_output(self):
         self.forbid_packaging_after_version_failure()
-        for variant in ("full", "browserless"):
-            for product in for_variant(variant, PRODUCTS):
-                with self.subTest(variant=variant, product=product):
-                    self.reset_outputs()
-                    for companion in PRODUCTS:
-                        self.prebuilt_product(companion)
-                    self.prebuilt_product(product, status=17)
-                    result = self.package(variant, CAGENTS_SKIP_BUILD="1", CAGENTS_SKIP_STRIP="1")
-                    self.assert_prebuilt_failure(result, product, "could not verify prebuilt")
+        for product in PRODUCTS:
+            with self.subTest(product=product):
+                self.reset_outputs()
+                for companion in PRODUCTS:
+                    self.prebuilt_product(companion)
+                self.prebuilt_product(product, status=17)
+                result = self.package("full", CAGENTS_SKIP_BUILD="1", CAGENTS_SKIP_STRIP="1")
+                self.assert_prebuilt_failure(result, product, "could not verify prebuilt")
 
     def test_local_profile_prebuilt_archive_only_validates_and_preserves_inputs(self):
         version = VERSION + "+local.1234567"
         for product in PRODUCTS:
             self.prebuilt_product(product, version=version, profile="local")
-        for variant in ("full", "browserless"):
-            with self.subTest(variant=variant):
-                self.reset_outputs()
-                result = self.package(variant, "--archive-only", CAGENTS_SKIP_BUILD="1",
-                                      CAGENTS_CARGO_PROFILE="local", CAGENTS_SKIP_STRIP="1",
-                                      VERSION=version)
-                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                self.assertEqual(self.builds(), [])
-                self.assertEqual(self.events("cargo"), [])
-                self.assertEqual(self.version_probes(), list(for_variant(variant, INSPECTED)))
-                name = "cagents" if variant == "full" else "cagents-browserless"
-                archive = f"{name}-{version}-{NATIVE}.tar.gz"
-                checksum = "SHA256SUMS" if variant == "full" else "SHA256SUMS-browserless"
-                self.assertEqual({path.name for path in self.dist.iterdir()}, {archive, checksum})
-                digest = hashlib.sha256((self.dist / archive).read_bytes()).hexdigest()
-                self.assertEqual((self.dist / checksum).read_text(), f"{digest}  {archive}\n")
-                with tarfile.open(self.dist / archive, "r:gz") as portable:
-                    for product in for_variant(variant, PRODUCTS):
-                        self.assertEqual(portable.extractfile(
-                                             f"{name}-{version}/bin/{shipped_path(product)}").read(),
-                                         self.prebuilt_bytes[self.target / "local" / product])
+        self.reset_outputs()
+        result = self.package("full", "--archive-only", CAGENTS_SKIP_BUILD="1",
+                              CAGENTS_CARGO_PROFILE="local", CAGENTS_SKIP_STRIP="1",
+                              VERSION=version)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.builds(), [])
+        self.assertEqual(self.events("cargo"), [])
+        self.assertEqual(self.version_probes(), list(INSPECTED))
+        archive = f"cagents-{version}-{NATIVE}.tar.gz"
+        checksum = "SHA256SUMS"
+        self.assertEqual({path.name for path in self.dist.iterdir()}, {archive, checksum})
+        digest = hashlib.sha256((self.dist / archive).read_bytes()).hexdigest()
+        self.assertEqual((self.dist / checksum).read_text(), f"{digest}  {archive}\n")
+        with tarfile.open(self.dist / archive, "r:gz") as portable:
+            for product in PRODUCTS:
+                self.assertEqual(portable.extractfile(
+                                     f"cagents-{version}/bin/{shipped_path(product)}").read(),
+                                 self.prebuilt_bytes[self.target / "local" / product])
         self.reset_outputs()
         self.prebuilt_product("cagentsd", version=VERSION, profile="local")
         self.forbid_packaging_after_version_failure()
@@ -1102,12 +1055,6 @@ signal.pause()
                 self.assertIn(message, result.stderr)
                 self.assertFalse(self.dist.exists())
         table.write_text(original)
-        # The browserless package neither verifies CEF nor reads the table.
-        self.reset_outputs()
-        table.write_text("not a table\n")
-        result = self.package("browserless", MOCK_CEF_VERIFY_FAILURE="1")
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(self.events("cef-dist"), [])
 
     def test_the_browser_tree_ships_only_plain_files_with_plain_names(self):
         sandbox = self.cef / "chrome-sandbox"

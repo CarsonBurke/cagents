@@ -40,15 +40,13 @@ SMOKE_CACHE_ID = (
 HANG_GUARD = 60
 ARTIFACTS = (
     f"cagents_{VERSION}_amd64.deb",
-    f"cagents-browserless_{VERSION}_amd64.deb",
     f"cagents-{VERSION}-x86_64-unknown-linux-gnu.tar.gz",
-    f"cagents-browserless-{VERSION}-x86_64-unknown-linux-gnu.tar.gz",
     f"ceditor-{VERSION}-x86_64-unknown-linux-gnu.tar.gz",
 )
 APPIMAGE = f"cagents-{VERSION}-x86_64.AppImage"
 APPIMAGE_ALIAS = "cagents-x86_64.AppImage"
-EDITOR_ARTIFACTS = (ARTIFACTS[0], ARTIFACTS[2], ARTIFACTS[4], APPIMAGE)
-PAYLOAD_ARTIFACTS = (*ARTIFACTS[:4], APPIMAGE)
+EDITOR_ARTIFACTS = (*ARTIFACTS, APPIMAGE)
+PAYLOAD_ARTIFACTS = (*ARTIFACTS[:2], APPIMAGE)
 
 
 class SmokeBoundary(unittest.TestCase):
@@ -73,12 +71,12 @@ class SmokeBoundary(unittest.TestCase):
             "bundled=sys.argv[sys.argv.index('CAGENTS_SMOKE_BUNDLED_EDITOR')+1]=='1'\n"
             "scratch=next(sys.argv[i + 1] for i, arg in enumerate(sys.argv)\n"
             "             if arg=='--bind' and sys.argv[i + 2]=='/tmp')\n"
-            f"has_editor=artifact=={ARTIFACTS[4]!r} or bundled and artifact in {EDITOR_ARTIFACTS!r}\n"
+            f"has_editor=artifact=={ARTIFACTS[2]!r} or bundled and artifact in {EDITOR_ARTIFACTS!r}\n"
             "if has_editor and artifact!=os.environ.get('SMOKE_CONTRACT_NO_DIGEST'):\n"
             "    letter='b' if artifact==os.environ.get('SMOKE_CONTRACT_OTHER_EDITOR') else 'a'\n"
             "    pathlib.Path(scratch, 'ceditor.sha256').write_text(letter*64+'\\n')\n"
             f"if artifact in {PAYLOAD_ARTIFACTS!r} and artifact!=os.environ.get('SMOKE_CONTRACT_NO_PAYLOAD'):\n"
-            "    letter='b' if artifact.startswith('cagents-browserless') else 'a'\n"
+            "    letter='a'\n"
             "    daemon='c' if artifact==os.environ.get('SMOKE_CONTRACT_OTHER_DAEMON') else letter\n"
             "    report=f'{letter * 64}  cagents\\n{letter * 64}  cagents-ui\\n{daemon * 64}  cagentsd\\n'\n"
             "    if os.environ.get('SMOKE_CONTRACT_NO_DICTATE') not in ('all', artifact):\n"
@@ -271,10 +269,10 @@ class SmokeBoundary(unittest.TestCase):
         self.assert_clean()
 
     def test_missing_editor_digest_fails_the_release_smoke(self):
-        result = self.invoke(SMOKE_CONTRACT_NO_DIGEST=ARTIFACTS[2])
+        result = self.invoke(SMOKE_CONTRACT_NO_DIGEST=ARTIFACTS[1])
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn(f"{ARTIFACTS[2]} produced no valid editor digest", result.stderr)
-        self.assertNotIn(f"Artifact smoke passed: {ARTIFACTS[2]}\n", result.stdout)
+        self.assertIn(f"{ARTIFACTS[1]} produced no valid editor digest", result.stderr)
+        self.assertNotIn(f"Artifact smoke passed: {ARTIFACTS[1]}\n", result.stdout)
         self.assert_clean()
 
     def test_missing_or_malformed_payload_digests_fail_the_release_smoke(self):
@@ -288,16 +286,15 @@ class SmokeBoundary(unittest.TestCase):
                 self.assert_clean()
 
     def test_portable_and_debian_packages_must_ship_the_same_daemon(self):
-        for debian, portable in zip(ARTIFACTS[:2], ARTIFACTS[2:4]):
-            with self.subTest(portable=portable):
-                result = self.invoke(SMOKE_CONTRACT_OTHER_DAEMON=portable)
-                self.assertNotEqual(result.returncode, 0)
-                self.assertIn(f"{portable} ships different executable bytes from {debian}", result.stderr)
-                self.assertNotIn(f"Artifact smoke passed: {portable}\n", result.stdout)
-                self.assert_clean()
+        debian, portable = ARTIFACTS[0], ARTIFACTS[1]
+        result = self.invoke(SMOKE_CONTRACT_OTHER_DAEMON=portable)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(f"{portable} ships different executable bytes from {debian}", result.stderr)
+        self.assertNotIn(f"Artifact smoke passed: {portable}\n", result.stdout)
+        self.assert_clean()
 
     def test_portable_and_debian_packages_must_agree_on_the_optional_dictation_helper(self):
-        debian, portable = ARTIFACTS[1], ARTIFACTS[3]
+        debian, portable = ARTIFACTS[0], ARTIFACTS[1]
         for fault in ("SMOKE_CONTRACT_OTHER_DICTATE", "SMOKE_CONTRACT_NO_DICTATE"):
             with self.subTest(fault=fault):
                 result = self.invoke(**{fault: portable})
@@ -330,9 +327,9 @@ class SmokeBoundary(unittest.TestCase):
     def test_full_packages_must_ship_the_same_browser_host(self):
         for fault in ("SMOKE_CONTRACT_OTHER_BROWSER", "SMOKE_CONTRACT_NO_BROWSER", "SMOKE_CONTRACT_OTHER_LIBCEF"):
             with self.subTest(fault=fault):
-                result = self.invoke(**{fault: ARTIFACTS[2]})
+                result = self.invoke(**{fault: ARTIFACTS[1]})
                 self.assertNotEqual(result.returncode, 0)
-                self.assertIn(f"{ARTIFACTS[2]} ships different executable bytes from {ARTIFACTS[0]}",
+                self.assertIn(f"{ARTIFACTS[1]} ships different executable bytes from {ARTIFACTS[0]}",
                               result.stderr)
                 self.assert_clean()
         for fault in ("SMOKE_CONTRACT_BROWSER_FIRST", "SMOKE_CONTRACT_NO_LIBCEF"):
@@ -1019,9 +1016,9 @@ signal.pause()
             (["--ref", "HEAD", "--output", str(self.directory / "o13"), "--build-shard", "core",
               "--timings-dir", str(self.directory)], {},
              "--timings-dir must not overlap --output"),
-            (["--ref", "HEAD", "--output", str(self.directory / "o14"), "--build-shard", "browserless-ui"],
+            (["--ref", "HEAD", "--output", str(self.directory / "o14"), "--build-shard", "editor"],
              {"CAGENTS_RELEASE_CEF_CACHE_DIR": f"{cef_link}/"}, "must not be a symlink"),
-            (["--ref", "HEAD", "--output", str(self.directory / "o15"), "--build-shard", "browserless-ui"],
+            (["--ref", "HEAD", "--output", str(self.directory / "o15"), "--build-shard", "editor"],
              {"CAGENTS_RELEASE_CEF_CACHE_DIR": str(ghostty_open)}, "mode 0700"),
         ]
         for args, extra, expected in invalid:

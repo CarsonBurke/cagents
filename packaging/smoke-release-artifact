@@ -146,7 +146,6 @@ cleanup() {
 }
 trap cleanup EXIT
 case $artifact in
-    cagents-browserless*) product=cagents-browserless ;;
     cagents*) product=cagents ;;
     ceditor*) product=ceditor ;;
     *) fail 'unexpected artifact' ;;

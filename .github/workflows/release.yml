@@ -104,7 +104,7 @@ jobs:
             sccache_size: 4G
           - shard: core
             sccache_size: 2G
-          - shard: browserless-ui
+          - shard: editor
             sccache_size: 3G
     runs-on: ubuntu-24.04
     timeout-minutes: 240
@@ -156,7 +156,7 @@ jobs:
       - name: Restore the prepared CEF distribution
         id: cef-cache
         # The shard that builds the CEF browser host links the distribution.
-        if: matrix.shard == 'browserless-ui'
+        if: matrix.shard == 'editor'
         continue-on-error: true
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -267,7 +267,7 @@ jobs:
           path: ${{ env.CAGENTS_WORK_ROOT }}/sherpa-onnx
           key: release-linux-sherpa-onnx-v1-${{ hashFiles('scripts/sherpa-onnx-libs') }}
       - name: Save the prepared CEF distribution
-        if: matrix.shard == 'browserless-ui' && steps.cef-cache.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+        if: matrix.shard == 'editor' && steps.cef-cache.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
         continue-on-error: true
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -371,11 +371,11 @@ jobs:
         with:
           name: linux-shard-core
           path: ${{ runner.temp }}/linux-shards
-      - name: Take the Linux browserless-ui shard
+      - name: Take the Linux editor shard
         if: steps.reuse.outputs.valid != 'true' && needs.build-linux-shard.result == 'success'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: linux-shard-browserless-ui
+          name: linux-shard-editor
           path: ${{ runner.temp }}/linux-shards
       - name: Restore the smoke runtime cache
         id: smoke-cache

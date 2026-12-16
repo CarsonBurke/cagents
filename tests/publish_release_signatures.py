@@ -68,8 +68,6 @@ def cagents_archive(path: Path, product: str, version: str, desktop: str, browse
         if browser:
             files.update(dict.fromkeys(BROWSER_TREE, b"x"))
             executables.add("bin/browser/cagents-browser")
-    else:
-        links["bin/cagents-browserless"] = "cagents"
     archive(path, f"{product}-{version}", files, executables, links)
 
 
@@ -312,12 +310,8 @@ class PublisherSignatures(unittest.TestCase):
         dist = Path(tempfile.mkdtemp(prefix=f"dist-{version}-", dir=self.directory))
         cagents_archive(dist / f"cagents-{version}-{TARGET}.tar.gz", "cagents", version, "dev.cagents.Cagents",
                         browser)
-        cagents_archive(dist / f"cagents-browserless-{version}-{TARGET}.tar.gz", "cagents-browserless", version,
-                        "dev.cagents.Cagents.Browserless")
         editor_archive(dist / f"ceditor-{version}-{TARGET}.tar.gz", version)
-        for name in (f"cagents_{version}_amd64.deb", f"cagents-browserless_{version}_amd64.deb",
-                     f"cagents-{version}-sizes.txt", f"cagents-{version}-artifact-comparison.txt",
-                     f"cagents-browserless-{version}-sizes.txt"):
+        for name in (f"cagents_{version}_amd64.deb", f"cagents-{version}-sizes.txt"):
             (dist / name).write_text(name + variant)
         (dist / "install.sh").write_text("#!/bin/sh\nDEFAULT_REPOSITORY='CarsonBurke/cagents'\n")
         if appimage:
@@ -328,9 +322,6 @@ class PublisherSignatures(unittest.TestCase):
             lines = subprocess.run(["sha256sum", "--", *names], cwd=dist, check=True, text=True,
                                    capture_output=True, timeout=HANG_GUARD).stdout
             (dist / manifest).write_text(lines)
-        browserless = [f"cagents-browserless-{version}-{TARGET}.tar.gz", f"cagents-browserless_{version}_amd64.deb",
-                       f"cagents-browserless-{version}-sizes.txt"]
-        sums("SHA256SUMS-browserless", browserless)
         sums("SHA256SUMS-ceditor", [f"ceditor-{version}-{TARGET}.tar.gz"])
         sums("SHA256SUMS", sorted(path.name for path in dist.iterdir()))
         if macos:
@@ -518,7 +509,7 @@ class PublisherSignatures(unittest.TestCase):
     def test_the_bridge_release_is_signed_once_by_a_key_the_previous_release_trusts(self):
         result = self.verify("0.2.4", self.bundle("0.2.4", ["old"]))
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("Validated v0.2.4: 16 assets", result.stdout)
+        self.assertIn("Validated v0.2.4: 11 assets", result.stdout)
         # 0.2.3 reads exactly one signature, so a second one would strand it.
         self.assertRefused(self.verify("0.2.4", self.bundle("0.2.4", ["old", "new"])), "exactly one signature")
         # Signed by a key only 0.2.4 trusts, 0.2.3 could not install it.
@@ -578,7 +569,7 @@ class PublisherSignatures(unittest.TestCase):
         recovery = self.bundle("0.2.6", ["old"])
         result = self.verify("0.2.6", recovery, "--bridge", str(older))
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("Validated v0.2.6: 18 assets", result.stdout)
+        self.assertIn("Validated v0.2.6: 13 assets", result.stdout)
         # Later releases need only the new key: generation 2 builds read
         # 0.2.6's metadata, which they trust, and generation 1 builds 0.2.4's.
         both = self.bridges(release_metadata=legacy, release_metadata_2=recovery)
@@ -939,7 +930,7 @@ class PublisherSignatures(unittest.TestCase):
     def test_a_release_may_carry_the_macos_build_whole_and_checked(self):
         result = self.verify("0.2.4", self.bundle("0.2.4", ["old"], macos=True))
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("Validated v0.2.4: 19 assets", result.stdout)
+        self.assertIn("Validated v0.2.4: 14 assets", result.stdout)
         # Its checksums cover what they name, and a Linux release's are as before.
         dist = self.bundle("0.2.4", ["old"], macos=True)
         (dist / "install-macos.sh").write_text("#!/bin/sh\nDEFAULT_REPOSITORY='CarsonBurke/cagents'\nexit\n")
@@ -947,10 +938,10 @@ class PublisherSignatures(unittest.TestCase):
         # The signed metadata names the macOS files; one missing is refused.
         dist = self.bundle("0.2.4", ["old"], macos=True)
         (dist / "SHA256SUMS-macos").unlink()
-        self.assertRefused(self.verify("0.2.4", dist), "exactly the 17 expected assets")
+        self.assertRefused(self.verify("0.2.4", dist), "exactly the 12 expected assets")
         dist = self.bundle("0.2.4", ["old"])
         shutil.copyfile(self.bundle("0.2.4", ["old"], macos=True) / "install-macos.sh", dist / "install-macos.sh")
-        self.assertRefused(self.verify("0.2.4", dist), "exactly the 17 expected assets")
+        self.assertRefused(self.verify("0.2.4", dist), "exactly the 12 expected assets")
 
     def test_the_macos_archive_holds_only_its_version_tree(self):
         dist = self.bundle("0.2.4", ["old"], macos=True)
@@ -968,7 +959,7 @@ class PublisherSignatures(unittest.TestCase):
         image, alias = self.add_disk_images(dist, "0.2.4", ["old"])
         accepted = self.verify("0.2.4", dist)
         self.assertEqual(accepted.returncode, 0, accepted.stderr)
-        self.assertIn("Validated v0.2.4: 21 assets", accepted.stdout)
+        self.assertIn("Validated v0.2.4: 16 assets", accepted.stdout)
 
         alias.unlink()
         self.assertRefused(self.verify("0.2.4", dist), "expected assets")
@@ -1085,7 +1076,7 @@ class PublisherSignatures(unittest.TestCase):
         dist = self.bundle("0.2.4", ["old"], appimage=True)
         accepted = self.verify("0.2.4", dist)
         self.assertEqual(accepted.returncode, 0, accepted.stderr)
-        self.assertIn("Validated v0.2.4: 18 assets", accepted.stdout)
+        self.assertIn("Validated v0.2.4: 13 assets", accepted.stdout)
 
         manifest = dist / "SHA256SUMS"
         original = manifest.read_text()

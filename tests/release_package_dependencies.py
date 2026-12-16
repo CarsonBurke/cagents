@@ -350,35 +350,32 @@ class PackageDependencies(unittest.TestCase):
         self.assertIn(diagnostic, result.stderr)
         self.assertFalse(dist.exists() and any(dist.iterdir()), "no partial package may be published")
 
-    def test_only_integrated_package_requires_egl(self):
+    def test_package_runtime_dependencies_match_rootfs_provisioning(self):
         runtime_packages = provisioned_runtime_packages()
-        for variant in ("full", "browserless"):
-            with self.subTest(variant=variant):
-                dependencies = self.dependencies(variant)
-                self.assertIn("libc6 (>= 2.35)", dependencies)
-                self.assertEqual("libegl1" in dependencies, variant == "full")
-                self.assertEqual("xdg-utils" in dependencies, variant == "browserless")
-                # The dictation helper captures audio through ALSA in both.
-                self.assertIn("libasound2", dependencies)
-                # Keep preparation self-contained for every declared runtime
-                # package instead of relying on incidental apt transitivity.
-                required_packages = set()
-                for dependency in dependencies:
-                    match = re.fullmatch(
-                        r"([a-z0-9][a-z0-9+.-]*)(?: \((?:<<|<=|=|>=|>>) [^()\s]+\))?",
-                        dependency,
-                    )
-                    self.assertIsNotNone(match, f"unsupported Debian dependency: {dependency}")
-                    required_packages.add(match.group(1))
-                # Ubuntu 24.04's 64-bit time_t transition renamed ALSA's
-                # library; the renamed package provides the old name.
-                required_packages = {
-                    RUNTIME_PROVIDERS.get(package, package) for package in required_packages
-                }
-                self.assertEqual(
-                    required_packages - runtime_packages, set(),
-                    f"{variant} runtime dependencies missing from rootfs provisioning",
-                )
+        dependencies = self.dependencies("full")
+        self.assertIn("libc6 (>= 2.35)", dependencies)
+        self.assertIn("libegl1", dependencies)
+        # The dictation helper captures audio through ALSA.
+        self.assertIn("libasound2", dependencies)
+        # Keep preparation self-contained for every declared runtime
+        # package instead of relying on incidental apt transitivity.
+        required_packages = set()
+        for dependency in dependencies:
+            match = re.fullmatch(
+                r"([a-z0-9][a-z0-9+.-]*)(?: \((?:<<|<=|=|>=|>>) [^()\s]+\))?",
+                dependency,
+            )
+            self.assertIsNotNone(match, f"unsupported Debian dependency: {dependency}")
+            required_packages.add(match.group(1))
+        # Ubuntu 24.04's 64-bit time_t transition renamed ALSA's
+        # library; the renamed package provides the old name.
+        required_packages = {
+            RUNTIME_PROVIDERS.get(package, package) for package in required_packages
+        }
+        self.assertEqual(
+            required_packages - runtime_packages, set(),
+            "full runtime dependencies missing from rootfs provisioning",
+        )
 
     def test_full_package_depends_on_what_the_browser_tree_loads_from_the_system(self):
         dependencies = self.dependencies("full")
@@ -386,37 +383,27 @@ class PackageDependencies(unittest.TestCase):
         self.assertEqual(len(names), len(set(names)))
         self.assertLessEqual(set(runtime_table().values()), set(names))
         self.assertIn("libc6 (>= 2.35)", dependencies)
-        browserless = self.dependencies("browserless")
-        self.assertNotIn("libnss3", {dependency.split(" ", 1)[0] for dependency in browserless})
 
-    def test_only_full_debian_package_ships_browser_apparmor_profile_and_maintainer_scripts(self):
+    def test_debian_package_ships_browser_apparmor_profile_and_maintainer_scripts(self):
         expected_profile = (ROOT / "packaging/apparmor/cagents-browser").read_bytes()
-        for variant in ("full", "browserless"):
-            with self.subTest(variant=variant):
-                result, dist = self.package(variant)
-                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                name = "cagents" if variant == "full" else "cagents-browserless"
-                deb = dist / f"{name}_{VERSION}_amd64.deb"
-                fsys = subprocess.check_output(["dpkg-deb", "--fsys-tarfile", str(deb)], timeout=HANG_GUARD)
-                ctrl = subprocess.check_output(["dpkg-deb", "--ctrl-tarfile", str(deb)], timeout=HANG_GUARD)
-                with tarfile.open(fileobj=io.BytesIO(fsys), mode="r:") as data, \
-                        tarfile.open(fileobj=io.BytesIO(ctrl), mode="r:") as control:
-                    control_names = {Path(member).name for member in control.getnames()}
-                    if variant == "full":
-                        member = data.getmember("./usr/share/cagents/apparmor/cagents-browser")
-                        self.assertEqual(member.mode, 0o644)
-                        self.assertEqual(data.extractfile(member).read(), expected_profile)
-                        for phase in ("postinst", "postrm"):
-                            self.assertIn(phase, control_names)
-                            script = next(info for info in control.getmembers() if Path(info.name).name == phase)
-                            self.assertEqual(script.mode, 0o755)
-                            body = control.extractfile(script).read().decode()
-                            self.assertIn(f"mode={phase}\n", body)
-                            self.assertNotIn("@MODE@", body)
-                    else:
-                        self.assertEqual([m for m in data.getnames() if "apparmor" in m], [])
-                        for phase in ("postinst", "postrm"):
-                            self.assertNotIn(phase, control_names)
+        result, dist = self.package("full")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        deb = dist / f"cagents_{VERSION}_amd64.deb"
+        fsys = subprocess.check_output(["dpkg-deb", "--fsys-tarfile", str(deb)], timeout=HANG_GUARD)
+        ctrl = subprocess.check_output(["dpkg-deb", "--ctrl-tarfile", str(deb)], timeout=HANG_GUARD)
+        with tarfile.open(fileobj=io.BytesIO(fsys), mode="r:") as data, \
+                tarfile.open(fileobj=io.BytesIO(ctrl), mode="r:") as control:
+            control_names = {Path(member).name for member in control.getnames()}
+            member = data.getmember("./usr/share/cagents/apparmor/cagents-browser")
+            self.assertEqual(member.mode, 0o644)
+            self.assertEqual(data.extractfile(member).read(), expected_profile)
+            for phase in ("postinst", "postrm"):
+                self.assertIn(phase, control_names)
+                script = next(info for info in control.getmembers() if Path(info.name).name == phase)
+                self.assertEqual(script.mode, 0o755)
+                body = control.extractfile(script).read().decode()
+                self.assertIn(f"mode={phase}\n", body)
+                self.assertNotIn("@MODE@", body)
 
     def test_only_the_distribution_cef_dist_prepared_is_shipped(self):
         library = self.cef / "libvulkan.so.1"
@@ -452,50 +439,44 @@ class PackageDependencies(unittest.TestCase):
             f'  printf "%s\\n" "${{binary##*/}}" >> {shlex.quote(str(strip_calls))}\n'
             '  printf "# fixture strip mutation\\n" >> "$binary"\ndone\n'
         )
-        for variant in ("full", "browserless"):
-            originals = {binary: (self.binaries / binary).read_bytes()
-                         for binary in executables(variant)}
-            for preserve in (False, True):
-                with self.subTest(variant=variant, preserve=preserve):
-                    strip_calls.unlink(missing_ok=True)
-                    self.environment.pop("CAGENTS_SKIP_STRIP", None)
-                    if preserve:
-                        self.environment["CAGENTS_SKIP_STRIP"] = "1"
-                    result, dist = self.package(variant)
-                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                    self.assertEqual(
-                        strip_calls.read_text().splitlines() if strip_calls.exists() else [],
-                        [] if preserve else list(originals),
-                    )
-                    self.assertEqual(self.invocations.read_text().splitlines(),
-                                     list(packaged_binaries(variant)))
-                    name = "cagents" if variant == "full" else "cagents-browserless"
-                    archive = dist / f"{name}-{VERSION}-x86_64-unknown-linux-gnu.tar.gz"
-                    deb = dist / f"{name}_{VERSION}_amd64.deb"
-                    deb_payload = subprocess.check_output(
-                        ["dpkg-deb", "--fsys-tarfile", str(deb)], timeout=HANG_GUARD,
-                    )
-                    with tarfile.open(archive, "r:gz") as portable, \
-                            tarfile.open(fileobj=io.BytesIO(deb_payload), mode="r:") as debian:
-                        for binary, original in originals.items():
-                            expected = original if preserve else original + marker
-                            path = "browser/" + binary if binary == "cagents-browser" else binary
-                            for payload, member in (
-                                (portable, f"{name}-{VERSION}/bin/{path}"),
-                                (debian, f"./usr/libexec/{name}/{path}"),
-                            ):
-                                with self.subTest(binary=binary, member=member):
-                                    self.assertEqual(payload.extractfile(member).read(), expected)
-                            self.assertEqual((self.binaries / binary).read_bytes(), original)
+        originals = {binary: (self.binaries / binary).read_bytes() for binary in EXECUTABLES}
+        for preserve in (False, True):
+            with self.subTest(preserve=preserve):
+                strip_calls.unlink(missing_ok=True)
+                self.environment.pop("CAGENTS_SKIP_STRIP", None)
+                if preserve:
+                    self.environment["CAGENTS_SKIP_STRIP"] = "1"
+                result, dist = self.package("full")
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(
+                    strip_calls.read_text().splitlines() if strip_calls.exists() else [],
+                    [] if preserve else list(originals),
+                )
+                self.assertEqual(self.invocations.read_text().splitlines(), list(PACKAGED))
+                archive = dist / f"cagents-{VERSION}-x86_64-unknown-linux-gnu.tar.gz"
+                deb = dist / f"cagents_{VERSION}_amd64.deb"
+                deb_payload = subprocess.check_output(
+                    ["dpkg-deb", "--fsys-tarfile", str(deb)], timeout=HANG_GUARD,
+                )
+                with tarfile.open(archive, "r:gz") as portable, \
+                        tarfile.open(fileobj=io.BytesIO(deb_payload), mode="r:") as debian:
+                    for binary, original in originals.items():
+                        expected = original if preserve else original + marker
+                        path = "browser/" + binary if binary == "cagents-browser" else binary
+                        for payload, member in (
+                            (portable, f"cagents-{VERSION}/bin/{path}"),
+                            (debian, f"./usr/libexec/cagents/{path}"),
+                        ):
+                            with self.subTest(binary=binary, member=member):
+                                self.assertEqual(payload.extractfile(member).read(), expected)
+                        self.assertEqual((self.binaries / binary).read_bytes(), original)
 
-    def test_newer_requirement_from_each_packaged_elf_raises_its_variants(self):
+    def test_newer_requirement_from_each_packaged_elf_raises_its_dependency(self):
         for newer in PACKAGED:
             self.readelf({newer: self.version_info("GLIBC_2.2.5", "GLIBC_2.39")})
-            for variant in ("full", "browserless"):
-                with self.subTest(binary=newer, variant=variant):
-                    dependencies = self.dependencies(variant)
-                    expected = "2.39" if newer in packaged_binaries(variant) else "2.35"
-                    self.assertIn(f"libc6 (>= {expected})", dependencies)
+            with self.subTest(binary=newer):
+                dependencies = self.dependencies("full")
+                self.assertIn("libc6 (>= 2.39)", dependencies)
 
     def test_numeric_maximum_preserves_baseline_and_orders_double_and_patch_versions(self):
         for versions, expected in [
@@ -507,17 +488,15 @@ class PackageDependencies(unittest.TestCase):
                 binary: self.version_info(f"GLIBC_{version}")
                 for binary, version in zip(PACKAGED, versions)
             })
-            for variant in ("full", "browserless"):
-                with self.subTest(versions=versions, variant=variant):
-                    self.assertIn(f"libc6 (>= {expected})", self.dependencies(variant))
+            with self.subTest(versions=versions):
+                self.assertIn(f"libc6 (>= {expected})", self.dependencies("full"))
 
     def test_failed_inspection_is_not_hidden_by_valid_stdout_or_later_binaries(self):
-        for variant in ("full", "browserless"):
-            for binary in packaged_binaries(variant):
-                self.readelf({}, failures={binary: 7})
-                with self.subTest(binary=binary, variant=variant):
-                    label = binary if binary in EXECUTABLES[:5] else "browser/" + binary
-                    self.refused(variant, f"cannot inspect glibc requirements for {label}")
+        for binary in PACKAGED:
+            self.readelf({}, failures={binary: 7})
+            with self.subTest(binary=binary):
+                label = binary if binary in EXECUTABLES[:5] else "browser/" + binary
+                self.refused("full", f"cannot inspect glibc requirements for {label}")
 
     def test_missing_malformed_or_unsupported_version_needs_refuse_packaging(self):
         valid = self.version_info("GLIBC_2.35")
@@ -533,15 +512,12 @@ class PackageDependencies(unittest.TestCase):
             ("duplicate needs sections", valid + valid),
         ]:
             self.readelf({"cagents-ui": output})
-            for variant in ("full", "browserless"):
-                with self.subTest(output=name, variant=variant):
-                    self.refused(variant, "missing or malformed required glibc versions for cagents-ui")
+            with self.subTest(output=name):
+                self.refused("full", "missing or malformed required glibc versions for cagents-ui")
 
     def test_readelf_warning_and_missing_tool_refuse_before_package_output(self):
         self.readelf({}, warnings={"cagentsd": "readelf: Warning: invalid version data\n"})
-        for variant in ("full", "browserless"):
-            with self.subTest(reason="warning", variant=variant):
-                self.refused(variant, "readelf reported invalid version information for cagentsd")
+        self.refused("full", "readelf reported invalid version information for cagentsd")
         # Leave only explicit ordinary commands and fixtures on PATH, so a real
         # host readelf cannot accidentally satisfy the missing-tool control.
         for command in (
@@ -553,9 +529,7 @@ class PackageDependencies(unittest.TestCase):
             (self.tools / command).symlink_to(executable)
         (self.tools / "readelf").unlink()
         self.environment["PATH"] = str(self.tools)
-        for variant in ("full", "browserless"):
-            with self.subTest(reason="missing tool", variant=variant):
-                self.refused(variant, "required command not found: readelf")
+        self.refused("full", "required command not found: readelf")
 
 
 if __name__ == "__main__":

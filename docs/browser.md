@@ -356,16 +356,15 @@ host.
 
 ## Packaging
 
-The full Linux archive, Debian package and AppImage ship the host in
+The Linux archive, Debian package and AppImage ship the host in
 `bin/browser/` (`/usr/libexec/cagents/browser/` in the package), beside the
 runtime `scripts/cef-dist` prepared: libcef, Chromium's data and resource
 files, the Vulkan loader, SwiftShader and `locales/`. They leave out the
 SUID `chrome-sandbox`, the headers and the marker; CEF's `CREDITS.html`
-ships as `share/doc/cagents/CEF-CREDITS.html`. The browserless package has
-no host.
+ships as `share/doc/cagents/CEF-CREDITS.html`.
 
 Ubuntu 23.10 and later restrict unprivileged user namespaces unless an
-AppArmor 4 profile grants `userns` to the executable. The full `.deb` ships
+AppArmor 4 profile grants `userns` to the executable. The `.deb` ships
 that profile (`packaging/apparmor/cagents-browser`) at
 `/usr/share/cagents/apparmor/cagents-browser`; its `postinst` installs and
 loads it at `/etc/apparmor.d/cagents-browser` only when `apparmor_parser`
@@ -388,9 +387,8 @@ Ubuntu 24.04 smoke installs the package and runs the host there.
 
 The release builder keeps the prepared distribution in its cache's `cef/`
 directory, and the release workflow caches it by `scripts/cef-dist`'s hash. A
-sharded release builds the host in the `browserless-ui` shard, beside the
-editor; the assembling job prepares the same pinned distribution and verifies
-it before packaging.
+sharded release builds the host in the `editor` shard, beside the editor; the
+assembling job prepares the same pinned distribution and verifies it before
+packaging.
 
-The macOS bundle and merging the browserless and integrated builds follow in
-later phases of #5557.
+The macOS CEF bundle follows in a later phase of #5557.

@@ -7,7 +7,7 @@
 - [Native platform roadmap](#native-platform-roadmap)
 - [Publishing](#publishing)
 - [Signing](#signing)
-- [Comparing package variants](#comparing-package-variants)
+- [Local package builds](#local-package-builds)
 
 GitHub Actions builds and signs eligible releases. The release operator
 publishes the draft after rehearsing the update on fw16. Releases that need
@@ -18,36 +18,32 @@ the recovery key are built and signed on the local release path.
 `scripts/build-release-linux` builds an exact Git tag in a private, rootless
 Ubuntu 22.04 environment with Rust 1.93, Zig 0.17.1, and Git 2.55. This
 keeps the glibc 2.35 baseline instead of inheriting a newer workstation's libc.
-It runs no tests itself: every lane's tests (CLI, host, browserless UI,
-integrated UI, dictation helper and editor) gate a release earlier, when main's
+It runs no tests itself: every lane's tests (CLI, host, UI, CEF browser host,
+dictation helper and editor) gate a release earlier, when main's
 build sentinel on fw16 runs them on each commit it checks, in the ordinary test
 profile ([Watching main after merges](development.md#watching-main-after-merges)).
 `mise run release -- build` requires the tagged commit's passing verdict. The
 builder packages the shipped binaries with `release` and checks them and the
-desktop metadata. The full archive and Debian package ship Ceditor beside
-the matched Cagents binaries. Both cagents packages ship the dictation helper
-`cagents-dictate` and its third-party notices. The helper links against the
+desktop metadata. The archive and Debian package ship Ceditor beside
+the matched Cagents binaries, along with the dictation helper `cagents-dictate`
+and its third-party notices. The helper links against the
 sherpa-onnx libraries that `scripts/sherpa-onnx-libs` verifies. The builder and
 the publisher require the helper and its notices for sources that include it.
 
-The full archive, Debian package and AppImage also ship the CEF browser host
+The archive, Debian package and AppImage also ship the CEF browser host
 with the Chromium runtime it loads; see
 [CEF browser panes](browser.md#packaging). The builder keeps the pinned
 CEF distribution in the cache's `cef/` directory, so only the first build
 downloads it.
 
-The full package and standalone archive share one Ceditor build. Release
-qualification builds Ceditor with the browserless UI's Tokio features so Cargo
-can reuse their common libraries. The standalone archive uses private copies
-of the staged browserless CLI and daemon. Each Cagents variant builds its own
-CLI, daemon and UI for its product identity, and both use one staged dictation
-helper. The size reports count the shared helper's build time under the full
-variant. Cargo builds one variant at a time while a single-CPU worker packages
-the previous one.
+The `cagents` package and standalone `ceditor` archive share one Ceditor build
+and staged `cagents` and `cagentsd` binaries. Sharded GitHub Actions builds
+split Linux compilation into three parallel shards (`full-ui`, `core`, and
+`editor`, with `cagents-browser` built beside `ceditor` in `editor`).
 
-Before exposing the bundle, the builder installs and removes each Debian
-package and extracts each portable archive in a disposable Ubuntu 24.04 runtime
-image, all five at once. This runtime checks actual package dependencies, shipped commands,
+Before exposing the bundle, the builder installs and removes the Debian
+package and extracts the portable and standalone editor archives in disposable
+Ubuntu 24.04 runtime images, all at once. This runtime checks actual package dependencies, shipped commands,
 matched daemon startup as the production instance (which shows the shipped
 binaries were built without debug assertions or the development feature, the
 setting their whole production identity follows) and safe shutdown, live-daemon removal guards, and
@@ -103,21 +99,15 @@ empty target directory with a build after switching commits.
 
 ## Native integrated browser capability smoke
 
-Before publishing integrated artifacts, follow [the Wayland capability qualification](browser-wayland.md#qualification) with matched native executables. The browser requires `wl_compositor`, `wl_subcompositor`, and `wp_viewporter` at version 1 or newer. Verify a capable compositor and missing-protocol/timeout states, normal workspace startup, retained descriptors, and the system-browser action. Source registry fixtures do not replace Winit/native validation. Browserless artifacts retain their external-browser behavior.
+Before publishing Linux artifacts, follow [the Wayland capability qualification](browser-wayland.md#qualification) with matched native executables. The browser requires `wl_compositor`, `wl_subcompositor`, and `wp_viewporter` at version 1 or newer. Verify a capable compositor and missing-protocol/timeout states, normal workspace startup, retained descriptors, and the system-browser action. Source registry fixtures do not replace Winit/native validation.
 
 ## Artifacts
 
 - `cagents-${VERSION}-x86_64-unknown-linux-gnu.tar.gz`
 - `cagents_${VERSION}_amd64.deb`
 - `cagents-${VERSION}-sizes.txt`
-- `cagents-${VERSION}-artifact-comparison.txt`
-- `cagents-${VERSION}-x86_64.AppImage` and its identical `cagents-x86_64.AppImage` alias
 - `SHA256SUMS`
 - `install.sh`
-- `cagents-browserless-${VERSION}-x86_64-unknown-linux-gnu.tar.gz`
-- `cagents-browserless_${VERSION}_amd64.deb`
-- `cagents-browserless-${VERSION}-sizes.txt`
-- `SHA256SUMS-browserless`
 - `ceditor-${VERSION}-x86_64-unknown-linux-gnu.tar.gz`
 - `SHA256SUMS-ceditor`
 - with a Linux AppImage build, `cagents-${VERSION}-x86_64.AppImage` and its
@@ -394,7 +384,7 @@ need to be established for each target.
 
 | Target | Current release status | Decision or prerequisite |
 | --- | --- | --- |
-| Linux x86_64 GNU | Supported local build/package lane | Keep matched full, browserless and editor artifacts and native smoke coverage |
+| Linux x86_64 GNU | Supported build/package lane | Keep matched `cagents` and standalone `ceditor` artifacts and native smoke coverage |
 | Windows x64 | No supported native application or package | Qualify runtime and companion discovery before choosing installer layout |
 | Windows ARM64 | Unqualified; inclusion undecided | Choose support policy and qualify dependencies/toolchains before enabling artifacts |
 | macOS Apple Silicon | Packaging, installer and release lane ([macOS](#macos)); the daemon and UI ports are in progress | Qualify the native runtime, then publish the first release with the macOS build |
@@ -403,9 +393,9 @@ need to be established for each target.
 Each new target progresses through the following gates. Passing an isolated
 crate check is useful evidence, but does not establish application support.
 
-1. **Runtime and build boundaries.** Check and test the CLI, daemon, browserless
-   UI, integrated UI and standalone editor on the native target, keeping the
-   daemon/UI graphs isolated. Establish native IPC, process/session ownership,
+1. **Runtime and build boundaries.** Check and test the CLI, daemon, UI, CEF
+   browser host, and standalone editor on the native target, keeping the
+   daemon/UI/CEF graphs isolated. Establish native IPC, process/session ownership,
    filesystem/storage, shell/PTY and display behavior. Preserve saved browser
    descriptors when embedded surfaces are unavailable, and report the actual
    browser capability. Linux X11 support in [#2](https://github.com/CarsonBurke/cagents/issues/2)
@@ -413,7 +403,7 @@ crate check is useful evidence, but does not establish application support.
 2. **Provider-free native smoke.** Run a matched executable set in an isolated
    native session. Open the UI, use settings and a hosted terminal, and exercise
    reconnect, daemon shutdown and restart without invoking a paid provider.
-   Check both browserless preservation and the target's actual integrated
+   Check both unavailable-browser preservation and the target's actual integrated
    browser capability. Record source identity, toolchain, architecture and
    binary identities before proposing installable artifacts.
 3. **Installation and lifecycle.** Choose the native layout and explicit
@@ -950,22 +940,18 @@ Development builds, and rehearsal builds compiled with
 directory with the same layout (`latest/download/…` and `download/vVERSION/…`).
 Published builds ignore that variable.
 
-## Comparing package variants
+## Local package builds
 
-`scripts/package-linux.sh` builds the full package by default and writes
-browserless build outputs to a separate Cargo target directory. Run both
-variants to compare their measurement reports without either overwriting the
-other:
+`scripts/package-linux.sh` builds the Linux portable archive, Debian package,
+and size report:
 
 ```sh
-mise run package -- --variant full
-mise run package -- --variant browserless
-cat dist/cagents-"${VERSION}"-sizes.txt \
-  dist/cagents-browserless-"${VERSION}"-sizes.txt
+mise run package
+cat dist/cagents-"${VERSION}"-sizes.txt
 ```
 
-Automation schedules use the operating system's IANA timezone database. Both
-Debian variants depend on `tzdata`; portable Linux installations also need that
+Automation schedules use the operating system's IANA timezone database. The
+Debian package depends on `tzdata`; portable Linux installations also need that
 package (or the distribution's equivalent zoneinfo database). The build and
 offline runtime images install it explicitly, including UTC and named regional
 zones, so minimal images exercise the same schedule contract as desktops. The

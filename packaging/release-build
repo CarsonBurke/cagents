@@ -17,7 +17,7 @@ case ${1:-} in
     ''|--provision) [[ $# -le 1 ]] || fail 'unexpected arguments' ;;
     --build-shard)
         [[ $# -eq 2 && -n $2 ]] || fail '--build-shard requires a shard name'
-        case $2 in full-ui|core|browserless-ui) ;; *) fail "unknown build shard: $2" ;; esac
+        case $2 in full-ui|core|editor) ;; *) fail "unknown build shard: $2" ;; esac
         BUILD_SHARD=$2
         ;;
     --assemble-shards)
@@ -219,7 +219,6 @@ else
     # An older source ref can be exported with this entrypoint. It has only
     # the standalone packagers.
     ./scripts/package-linux.sh --variant full
-    ./scripts/package-linux.sh --variant browserless
     standalone_started=$SECONDS
     ./scripts/package-ceditor-linux.sh
     printf 'Standalone ceditor packaging took %s seconds\n' "$((SECONDS - standalone_started))"
@@ -232,24 +231,10 @@ metric() {
     printf '%s' "$value"
 }
 full_report="/dist/cagents-$VERSION-sizes.txt"
-browserless_report="/dist/cagents-browserless-$VERSION-sizes.txt"
-comparison="/dist/cagents-$VERSION-artifact-comparison.txt"
-: > "$comparison"
 measurements=(resolved_package_ids build_seconds installed_binary_bytes portable_archive_bytes debian_package_bytes)
 if ((browser_host)); then measurements+=(browser_runtime_bytes); fi
 for measurement in "${measurements[@]}"; do
-    full=$(metric "$full_report" "$measurement")
-    browserless=$(metric "$browserless_report" "$measurement")
-    case $measurement in
-        resolved_package_ids) reduction=resolved_package_id_reduction ;;
-        build_seconds) reduction=build_seconds_reduction ;;
-        installed_binary_bytes) reduction=installed_binary_byte_reduction ;;
-        portable_archive_bytes) reduction=portable_archive_byte_reduction ;;
-        debian_package_bytes) reduction=debian_package_byte_reduction ;;
-        browser_runtime_bytes) reduction=browser_runtime_byte_reduction ;;
-    esac
-    printf 'full_%s=%s\nbrowserless_%s=%s\n%s=%s\n' \
-        "$measurement" "$full" "$measurement" "$browserless" "$reduction" "$((full - browserless))" >> "$comparison"
+    metric "$full_report" "$measurement" >/dev/null
 done
 
 # The host writes and signs release-metadata.json over these files (see
@@ -308,11 +293,8 @@ check_editor_desktop() {
     grep -Fqx "StartupWMClass=$editor_desktop" "$entry"
     [[ -s $share/icons/hicolor/scalable/apps/$editor_desktop.svg ]]
 }
-for product in cagents cagents-browserless; do
-    case $product in
-        cagents) desktop=dev.cagents.Cagents ;;
-        cagents-browserless) desktop=dev.cagents.Cagents.Browserless ;;
-    esac
+for product in cagents; do
+    desktop=dev.cagents.Cagents
     tar -xzf "/dist/$product-$VERSION-$CAGENTS_RELEASE_TARGET.tar.gz" -C "$staging"
     root="$staging/$product-$VERSION"
     desktop-file-validate "$root/share/applications/$desktop.desktop"
@@ -441,16 +423,12 @@ settings_path=$(XDG_CONFIG_HOME="$editor_config" "$editor_root/bin/ceditor" --se
     sha256sum \
         "cagents-$VERSION-$CAGENTS_RELEASE_TARGET.tar.gz" \
         "cagents_${VERSION}_${DEB_ARCH}.deb" "cagents-$VERSION-sizes.txt" \
-        "cagents-$VERSION-artifact-comparison.txt" \
-        "cagents-browserless-$VERSION-$CAGENTS_RELEASE_TARGET.tar.gz" \
-        "cagents-browserless_${VERSION}_${DEB_ARCH}.deb" "cagents-browserless-$VERSION-sizes.txt" \
         "ceditor-$VERSION-$CAGENTS_RELEASE_TARGET.tar.gz" \
-        SHA256SUMS-browserless SHA256SUMS-ceditor install.sh "${appimage[@]}" > SHA256SUMS
+        SHA256SUMS-ceditor install.sh "${appimage[@]}" > SHA256SUMS
     sha256sum --check --strict SHA256SUMS
-    sha256sum --check --strict SHA256SUMS-browserless
     sha256sum --check --strict SHA256SUMS-ceditor
     shopt -s nullglob dotglob
     assets=(*)
-    ((${#assets[@]} == 12 + ${#appimage[@]})) || fail 'unexpected release asset count'
+    ((${#assets[@]} == 7 + ${#appimage[@]})) || fail 'unexpected release asset count'
 )
 printf 'Verified all local release assets for %s at source %s\n' "$VERSION" "$SOURCE_COMMIT"

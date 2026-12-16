@@ -36,15 +36,13 @@ can still be removed on older glibc systems.
 
 The `.deb` declares `git (>= 2.36)`, `libc6 (>= 2.35)`, Fontconfig, FreeType,
 GCC/libstdc++, Wayland client, xkbcommon, ALSA (`libasound2`, which dictation's
-microphone capture uses, through PipeWire or PulseAudio where they run) and zlib
-runtime dependencies. The full package also requires `libegl1` and the desktop
-libraries Chromium's CEF runtime loads (`packaging/cef-runtime-depends`,
-including NSS/NSPR, ATK/AT-SPI, Cairo, Pango, CUPS, D-Bus, GBM, udev, and
-X11/XCB); the browserless package does not add these dependencies. The portable
-archive needs equivalent libraries. Git 2.36 or newer is required for
-NUL-delimited worktree discovery, so Ubuntu 22.04's default Git 2.34 must be
-upgraded separately. Hosted terminals need a shell, PTY support, and Linux
-`/proc`.
+microphone capture uses, through PipeWire or PulseAudio where they run), zlib,
+`libegl1`, and the desktop libraries Chromium's CEF runtime loads
+(`packaging/cef-runtime-depends`, including NSS/NSPR, ATK/AT-SPI, Cairo, Pango,
+CUPS, D-Bus, GBM, udev, and X11/XCB). The portable archive needs equivalent
+libraries. Git 2.36 or newer is required for NUL-delimited worktree discovery,
+so Ubuntu 22.04's default Git 2.34 must be upgraded separately. Hosted
+terminals need a shell, PTY support, and Linux `/proc`.
 
 Interface text uses the desktop's installed fonts with Fontconfig fallbacks.
 Install Open Sans and Noto Sans Mono if they are not already available.
@@ -211,26 +209,13 @@ also installs `/etc/apparmor.d/cagents-browser` (from
 unprivileged user namespaces without shipping a SUID `chrome-sandbox`;
 site-local additions belong in `/etc/apparmor.d/local/cagents-browser`.
 
-A separately named **browserless** package, without the embedded browser,
-can be installed alongside the full package. It uses
-`/usr/libexec/cagents-browserless`, exposes `/usr/bin/cagents-browserless`, and
-installs separately identified desktop and AppStream metadata:
-
-```sh
-curl -fsSL --proto '=https' --fail-early --remote-name-all \
-  "$base/cagents-browserless_${VERSION}_amd64.deb" "$base/SHA256SUMS-browserless"
-sha256sum --ignore-missing --strict --check SHA256SUMS-browserless
-sudo apt install git "./cagents-browserless_${VERSION}_amd64.deb"
-cagents-browserless ui
-```
-
-Browserless builds keep terminals, repositories, worktrees, GitHub
-pull-request flows, and persistence. New links open through the desktop portal,
-falling back to `xdg-open` when no portal is available; Debian packages install
-`xdg-utils`, and portable or source users must provide it for that fallback. A
-restored browser pane keeps its saved URL, history, scroll position, and
-fidelity, shows that the integrated browser is unavailable, and offers **Open
-in system browser**.
+If you previously installed the retired `cagents-browserless` package, install
+`cagents` as above and remove `cagents-browserless` once your daemon is stopped;
+the `cagents` package coordinates with any running `cagents-browserless` daemon
+during upgrade. When the embedded browser is unavailable (for example, outside a
+capable Wayland session or without `cagents-browser`), cagents preserves saved
+browser panes with their URL, history, and scroll position, and offers **Open in
+system browser**.
 
 How Debian upgrades treat a running daemon is described in
 [Daemon and upgrades](daemon.md#debian-packages).
@@ -497,7 +482,7 @@ update is refused before anything changes; follow the cold installation the
 refusal describes. Builds that cannot update themselves say why in About instead
 of offering an update: a package installed by the system package manager
 names it, a build from source asks you to install a release, and a build
-without `curl` asks for it. Browserless builds do not download full releases.
+without `curl` asks for it. Retired browserless builds do not download full releases.
 
 The detached updater rechecks the selected release, verifies and seals the
 downloaded bytes, and asks every open window to save. Dirty editors, unsent
@@ -659,8 +644,7 @@ updater's lock.
 Remove a Debian installation with:
 
 ```sh
-sudo apt remove cagents             # full package
-sudo apt remove cagents-browserless # browserless package
+sudo apt remove cagents
 ```
 
 APT removal and purge do not delete files in users' XDG directories,

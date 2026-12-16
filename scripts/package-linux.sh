@@ -18,7 +18,6 @@ BINARIES='cagents cagents-ui cagentsd cagents-dictate'
 BROWSER_DEPENDS=$ROOT_DIR/packaging/cef-runtime-depends
 STAGE=
 PACKAGE_STAGE=
-REUSE_DICTATE=
 ONLY_PRODUCTS=
 
 fail() {
@@ -26,16 +25,15 @@ fail() {
     exit 1
 }
 
-USAGE='usage: package-linux.sh [--variant full|browserless] [--archive-only]'
+USAGE='usage: package-linux.sh [--variant full] [--archive-only]'
 while [ "$#" -gt 0 ]; do
     case $1 in
-        --variant|--stage|--package-stage|--reuse-dictate|--only)
+        --variant|--stage|--package-stage|--only)
             [ "$#" -ge 2 ] && [ -n "$2" ] || fail "$USAGE"
             case $1 in
                 --variant) VARIANT=$2 ;;
                 --stage) STAGE=$2 ;;
                 --package-stage) PACKAGE_STAGE=$2 ;;
-                --reuse-dictate) REUSE_DICTATE=$2 ;;
                 --only) ONLY_PRODUCTS=$2 ;;
             esac
             shift 2
@@ -48,16 +46,12 @@ while [ "$#" -gt 0 ]; do
         *) fail "$USAGE" ;;
     esac
 done
-# The isolated release driver stages exact Cargo outputs so another variant
-# can build while this one packs its archives.
+# The isolated release driver stages exact Cargo outputs so packaging can run
+# from verified prebuilt binaries or assembled CI shards.
 if [ -n "$STAGE$PACKAGE_STAGE" ]; then
     [ "$PROFILE" = release ] && [ "$ARCHIVE_ONLY" = 0 ] &&
         [ "${CAGENTS_SKIP_BUILD:-0}" != 1 ] || fail 'invalid staged release options'
     [ -z "$STAGE" ] || [ -z "$PACKAGE_STAGE" ] || fail 'select one release stage'
-fi
-if [ -n "$REUSE_DICTATE" ]; then
-    [ -n "$STAGE" ] && [ "$VARIANT" = browserless ] && [ -x "$REUSE_DICTATE" ] ||
-        fail 'reusing the dictation helper requires a browserless build stage and an executable'
 fi
 if [ -n "$ONLY_PRODUCTS" ]; then
     [ -n "$STAGE" ] || fail '--only requires --stage'
@@ -80,8 +74,7 @@ if [ -n "$ONLY_PRODUCTS" ]; then
     set -f
     for item in $ONLY_PRODUCTS; do
         case $item in
-            cagents|cagentsd|cagents-ui|cagents-dictate) ;;
-            ceditor|cagents-browser) [ "$VARIANT" = full ] || fail "--only $item requires --variant full" ;;
+            cagents|cagentsd|cagents-ui|cagents-dictate|ceditor|cagents-browser) ;;
             *) set +f; IFS=$old_ifs; fail "unknown --only product: $item" ;;
         esac
     done
@@ -132,24 +125,10 @@ case $VARIANT in
         CHECKSUM_NAME=SHA256SUMS
         SIZE_NAME=cagents-$VERSION-sizes.txt
         EXTRA_DEPENDS=', libegl1'
+        # Keep for one release after retiring cagents-browserless so dpkg
+        # upgrades coordinate cleanly with any running browserless daemon.
         OTHER_PACKAGE=cagents-browserless
         BINARIES="$BINARIES ceditor"
-        ;;
-    browserless)
-        TARGET_DIR=${CARGO_TARGET_DIR:-"$ROOT_DIR/target/browserless"}
-        TOP_LEVEL=cagents-browserless-$VERSION
-        ARCHIVE_NAME=cagents-browserless-$VERSION-$RELEASE_TARGET.tar.gz
-        DEB_NAME=cagents-browserless_${VERSION}_${DEB_ARCH}.deb
-        PACKAGE_NAME=cagents-browserless
-        PACKAGE_SUMMARY='browserless coding-agent workspace for Wayland'
-        PACKAGE_DESCRIPTION=' cagents without the integrated browser; saved browser cards
- remain available for opening in the system browser.'
-        COMMAND_NAME=cagents-browserless
-        DESKTOP_ID=dev.cagents.Cagents.Browserless
-        CHECKSUM_NAME=SHA256SUMS-browserless
-        SIZE_NAME=cagents-browserless-$VERSION-sizes.txt
-        EXTRA_DEPENDS=', xdg-utils'
-        OTHER_PACKAGE=cagents
         ;;
     *) fail "unknown package variant: $VARIANT" ;;
 esac
@@ -230,7 +209,7 @@ elif [ "${CAGENTS_SKIP_BUILD:-0}" != 1 ]; then
     # Link the dictation helper against sherpa-onnx's verified libraries,
     # never ones its build script downloads unchecked, unless the caller
     # names the libraries to use.
-    if want_product cagents-dictate && [ -z "$REUSE_DICTATE" ] && [ -z "${SHERPA_ONNX_LIB_DIR:-}" ]; then
+    if want_product cagents-dictate && [ -z "${SHERPA_ONNX_LIB_DIR:-}" ]; then
         SHERPA_ONNX_LIB_DIR=$("$SCRIPT_DIR/sherpa-onnx-libs" "${CAGENTS_SHERPA_ONNX_CACHE_DIR:-$TARGET_DIR/sherpa-onnx}") \
             || fail 'could not provide the verified sherpa-onnx libraries'
     fi
@@ -270,46 +249,24 @@ elif [ "${CAGENTS_SKIP_BUILD:-0}" != 1 ]; then
     # package features and compile/link both host and UI implementation graphs.
     # Override config build.target with the validated native release target and
     # use Cargo's exact executable paths, including configured output layouts.
-    if [ "$VARIANT" = browserless ]; then
-        if want_product cagents; then
-            CLI_BINARY=$(build_target cagents --no-default-features -p cagents-cli --bin cagents)
-        fi
-        if want_product cagentsd; then
-            HOST_BINARY=$(build_target cagentsd --no-default-features -p cagents-host --bin cagentsd)
-        fi
-        if want_product cagents-ui; then
-            UI_BINARY=$(build_target cagents-ui --no-default-features -p cagents-ui --bin cagents-ui)
-        fi
-    else
-        if want_product cagents; then
-            CLI_BINARY=$(build_target cagents -p cagents-cli --bin cagents)
-        fi
-        if want_product cagentsd; then
-            HOST_BINARY=$(build_target cagentsd -p cagents-host --bin cagentsd)
-        fi
-        if want_product cagents-ui; then
-            UI_BINARY=$(build_target cagents-ui -p cagents-ui --bin cagents-ui)
-        fi
+    if want_product cagents; then
+        CLI_BINARY=$(build_target cagents -p cagents-cli --bin cagents)
     fi
-    # Both variants ship the same helper: it has no browser.
+    if want_product cagentsd; then
+        HOST_BINARY=$(build_target cagentsd -p cagents-host --bin cagentsd)
+    fi
+    if want_product cagents-ui; then
+        UI_BINARY=$(build_target cagents-ui -p cagents-ui --bin cagents-ui)
+    fi
     if want_product cagents-dictate; then
-        DICTATE_BINARY=$REUSE_DICTATE
-        if [ -z "$DICTATE_BINARY" ]; then
-            DICTATE_BINARY=$(build_target cagents-dictate -p cagents-dictate --features engine --bin cagents-dictate)
-        fi
+        DICTATE_BINARY=$(build_target cagents-dictate -p cagents-dictate --features engine --bin cagents-dictate)
     fi
-    if [ "$VARIANT" = full ] && want_product ceditor; then
+    if want_product ceditor; then
         EDITOR_BUILD_STARTED=$(date +%s)
-        set --
-        if [ -n "$STAGE" ]; then
-            # The release builds browserless UI later. Match its Tokio features
-            # so Cargo can reuse the shared Cagents and libcosmic libraries.
-            set -- --features tokio/signal
-        fi
-        EDITOR_BINARY=$(build_target ceditor --package ceditor "$@" --bin ceditor)
+        EDITOR_BINARY=$(build_target ceditor --package ceditor --bin ceditor)
         EDITOR_BUILD_SECONDS=$(($(date +%s) - EDITOR_BUILD_STARTED))
     fi
-    if [ "$VARIANT" = full ] && want_product cagents-browser; then
+    if want_product cagents-browser; then
         # Its own invocation: the host alone resolves CEF. Its RUNPATH is
         # exactly $ORIGIN, naming no directory of this machine, and the
         # vendored cef-dll-sys prepares the pinned distribution it links.
@@ -345,28 +302,16 @@ if [ "$ARCHIVE_ONLY" = 0 ] && [ -z "$PACKAGE_STAGE" ] && { [ -z "$ONLY_PRODUCTS"
     # `cargo tree` only reads Cargo.lock, so unifying the features here resolves
     # nothing that a build would compile. Never copy these feature sets into a
     # build command.
-    if [ "$VARIANT" = browserless ]; then
-        RESOLVED_PACKAGE_IDS=$(
-            cargo tree --manifest-path "$ROOT_DIR/Cargo.toml" --locked \
-                -p cagents-cli -p cagents-host -p cagents-ui -p cagents-dictate --no-default-features \
-                --features cagents-dictate/engine \
-                --edges normal --prefix none |
-                sed -e 's/ (\*)$//' -e '/^$/d' |
-                LC_ALL=C sort -u |
-                wc -l
-        )
-    else
-        RESOLVED_PACKAGE_IDS=$(
-            cargo tree --manifest-path "$ROOT_DIR/Cargo.toml" --locked \
-                -p cagents-cli -p cagents-host -p cagents-ui -p cagents-dictate -p ceditor \
-                -p cagents-browser \
-                --features cagents-dictate/engine,cagents-browser/engine \
-                --edges normal --prefix none |
-                sed -e 's/ (\*)$//' -e '/^$/d' |
-                LC_ALL=C sort -u |
-                wc -l
-        )
-    fi
+    RESOLVED_PACKAGE_IDS=$(
+        cargo tree --manifest-path "$ROOT_DIR/Cargo.toml" --locked \
+            -p cagents-cli -p cagents-host -p cagents-ui -p cagents-dictate -p ceditor \
+            -p cagents-browser \
+            --features cagents-dictate/engine,cagents-browser/engine \
+            --edges normal --prefix none |
+            sed -e 's/ (\*)$//' -e '/^$/d' |
+            LC_ALL=C sort -u |
+            wc -l
+    )
     RESOLVED_PACKAGE_IDS=$((RESOLVED_PACKAGE_IDS))
 fi
 
@@ -465,14 +410,10 @@ install -m 0755 "$UI_BINARY" "$BIN_DIR/cagents-ui"
 install -m 0755 "$HOST_BINARY" "$BIN_DIR/cagentsd"
 install -m 0755 "$DICTATE_BINARY" "$BIN_DIR/cagents-dictate"
 install -m 0644 /dev/null "$BIN_DIR/.cagents-ui-lease-v1"
-if [ "$VARIANT" = full ]; then
-    install -m 0755 "$ROOT_DIR/packaging/cagents-uninstall" "$BIN_DIR/cagents-uninstall"
-    install -m 0755 "$EDITOR_BINARY" "$BIN_DIR/ceditor"
-    install -m 0644 "$ROOT_DIR/packaging/$EDITOR_DESKTOP_ID.desktop" "$SHARE_DIR/applications/$EDITOR_DESKTOP_ID.desktop"
-    install -m 0644 "$ROOT_DIR/packaging/$EDITOR_DESKTOP_ID.svg" "$SHARE_DIR/icons/hicolor/scalable/apps/$EDITOR_DESKTOP_ID.svg"
-else
-    ln -s cagents "$BIN_DIR/cagents-browserless"
-fi
+install -m 0755 "$ROOT_DIR/packaging/cagents-uninstall" "$BIN_DIR/cagents-uninstall"
+install -m 0755 "$EDITOR_BINARY" "$BIN_DIR/ceditor"
+install -m 0644 "$ROOT_DIR/packaging/$EDITOR_DESKTOP_ID.desktop" "$SHARE_DIR/applications/$EDITOR_DESKTOP_ID.desktop"
+install -m 0644 "$ROOT_DIR/packaging/$EDITOR_DESKTOP_ID.svg" "$SHARE_DIR/icons/hicolor/scalable/apps/$EDITOR_DESKTOP_ID.svg"
 # Opt in when repacking already-qualified executable bytes. Skipping the build
 # alone must retain the normal release stripping behavior.
 if [ "${CAGENTS_SKIP_STRIP:-0}" != 1 ]; then
@@ -885,33 +826,19 @@ debian_package_bytes=$DEB_BYTES
 EOF
 touch -d "@$SOURCE_DATE_EPOCH" "$OUTPUT_STAGE/$SIZE_NAME"
 
-if [ "$VARIANT" = full ]; then
-    install -m 0755 "$ROOT_DIR/install.sh" "$OUTPUT_STAGE/install.sh"
-    touch -d "@$SOURCE_DATE_EPOCH" "$OUTPUT_STAGE/install.sh"
-    (
-        cd "$OUTPUT_STAGE"
-        sha256sum "$ARCHIVE_NAME" "$DEB_NAME" "$SIZE_NAME" install.sh > "$CHECKSUM_NAME"
-    )
-    publish_outputs "$ARCHIVE_NAME" "$DEB_NAME" "$SIZE_NAME" install.sh "$CHECKSUM_NAME"
-    printf 'Created %s package:\n  %s\n  %s\n  %s\n  %s\n  %s\n' \
-        "$VARIANT" \
-        "$DIST_DIR/$ARCHIVE_NAME" \
-        "$DIST_DIR/$DEB_NAME" \
-        "$DIST_DIR/$SIZE_NAME" \
-        "$DIST_DIR/$CHECKSUM_NAME" \
-        "$DIST_DIR/install.sh"
-else
-    (
-        cd "$OUTPUT_STAGE"
-        sha256sum "$ARCHIVE_NAME" "$DEB_NAME" "$SIZE_NAME" > "$CHECKSUM_NAME"
-    )
-    publish_outputs "$ARCHIVE_NAME" "$DEB_NAME" "$SIZE_NAME" "$CHECKSUM_NAME"
-    printf 'Created %s package:\n  %s\n  %s\n  %s\n  %s\n' \
-        "$VARIANT" \
-        "$DIST_DIR/$ARCHIVE_NAME" \
-        "$DIST_DIR/$DEB_NAME" \
-        "$DIST_DIR/$SIZE_NAME" \
-        "$DIST_DIR/$CHECKSUM_NAME"
-fi
+install -m 0755 "$ROOT_DIR/install.sh" "$OUTPUT_STAGE/install.sh"
+touch -d "@$SOURCE_DATE_EPOCH" "$OUTPUT_STAGE/install.sh"
+(
+    cd "$OUTPUT_STAGE"
+    sha256sum "$ARCHIVE_NAME" "$DEB_NAME" "$SIZE_NAME" install.sh > "$CHECKSUM_NAME"
+)
+publish_outputs "$ARCHIVE_NAME" "$DEB_NAME" "$SIZE_NAME" install.sh "$CHECKSUM_NAME"
+printf 'Created %s package:\n  %s\n  %s\n  %s\n  %s\n  %s\n' \
+    "$VARIANT" \
+    "$DIST_DIR/$ARCHIVE_NAME" \
+    "$DIST_DIR/$DEB_NAME" \
+    "$DIST_DIR/$SIZE_NAME" \
+    "$DIST_DIR/$CHECKSUM_NAME" \
+    "$DIST_DIR/install.sh"
 printf 'Measurements (%s): %s resolved package IDs; build %s seconds; installed binaries %s bytes; browser runtime %s bytes; archive %s bytes; deb %s bytes\n' \
     "$VARIANT" "$RESOLVED_PACKAGE_IDS" "$BUILD_SECONDS" "$INSTALLED_BYTES" "$BROWSER_RUNTIME_BYTES" "$ARCHIVE_BYTES" "$DEB_BYTES"
