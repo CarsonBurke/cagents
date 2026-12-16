@@ -415,9 +415,9 @@ private fun LeadMark(lead: Session?, live: Int, fallback: ImageVector) {
 
 /**
  * One row of the sidebar: [lead], the title and its worktree, and the
- * state's mark at its end. Beneath the title, only when the state needs the
- * person, what it is about: the request, or the failure. [extra] is said
- * only to TalkBack.
+ * state's mark at its end, as the desktop's sidebar draws it. What a state
+ * that needs the person is about, the request or the failure, is said to
+ * TalkBack with [extra]; the row opens it.
  */
 @Composable
 private fun SidebarRow(
@@ -435,7 +435,6 @@ private fun SidebarRow(
     modifier: Modifier = Modifier,
     dimmed: Boolean = false,
 ) {
-    val status = LocalStatusColors.current
     val about = mark.about.takeIf { mark.needsYou }
     val failed = mark.state == RowState.Failed
     val detail = about?.let { if (failed) it.failure else askText(it) }?.takeIf { it.isNotBlank() }
@@ -471,20 +470,10 @@ private fun SidebarRow(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     style = MaterialTheme.typography.bodyLarge,
-                    fontWeight = if (detail != null) FontWeight.Medium else null,
                     color = if (dimmed) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface,
                     modifier = Modifier.weight(1f, fill = false),
                 )
                 worktree?.let { WorktreeChip(it) }
-            }
-            detail?.let {
-                Text(
-                    it,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = if (failed) MaterialTheme.colorScheme.error else status.attention,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
             }
         }
         mark.state?.let {

@@ -3521,14 +3521,14 @@ main:has(> .closing:last-child) + .footer {
 }
 
 /* The Android app's screen (lib/phone.js), drawn as Material 3 draws it,
-   in dp: a 360 by 736 screen in an 8dp bezel. Like the window, it is laid
+   in dp: a 360 by 720 screen in an 8dp bezel. Like the window, it is laid
    out at that size and scaled to its frame: by typed calc() where the
    browser has it, else by main.js through --scale, else by the frame's
    width at its widest (each frame's --scale below). Its colours are the app's
    own (--ph-*), from the style element beside it. */
 .hero-phone,
 .phone-frame {
-  aspect-ratio: 376 / 752;
+  aspect-ratio: 376 / 736;
   container-type: inline-size;
 }
 
@@ -3547,7 +3547,7 @@ main:has(> .closing:last-child) + .footer {
   position: absolute;
   inset: 0 auto auto 0;
   width: 376px;
-  height: 752px;
+  height: 736px;
   padding: 8px;
   border-radius: 46px;
   background: #0b0b0d;
@@ -3759,29 +3759,12 @@ main:has(> .closing:last-child) + .footer {
   text-align: center;
 }
 
-.ph-text {
-  display: flex;
+.ph-title {
   flex: 1;
-  flex-direction: column;
   min-width: 0;
-}
-
-.ph-title,
-.ph-ask {
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
-}
-
-.ph-asks .ph-title {
-  font-weight: 500;
-}
-
-.ph-ask {
-  color: var(--ph-attention);
-  font-size: 14px;
-  line-height: 20px;
-  letter-spacing: 0.25px;
 }
 
 .ph-state {
