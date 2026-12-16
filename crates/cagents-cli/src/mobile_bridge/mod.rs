@@ -216,6 +216,7 @@ const FEATURES: &[api::Feature] = &[
     api::Feature::ChatSettings,
     api::Feature::SlashCommands,
     api::Feature::StartWork,
+    api::Feature::MultipleImages,
 ];
 
 /// How long the computer waits to take an answer given outside its
@@ -791,33 +792,19 @@ impl Bridge {
                 name,
                 png_base64,
                 mode,
-            } => {
-                if mode == api::SendMode::Unknown {
-                    return Err(Failure::Refused(bad_request(
-                        "This computer doesn't support that way of sending.",
-                    )));
-                }
-                // Only the input thread starts uploads. A watch holds this
-                // slot until the daemon replies or the watch ends.
-                if Arc::strong_count(&self.upload_slot) != 1 {
-                    return Err(Failure::Refused(api::Error {
-                        open_url: None,
-                        code: api::ErrorCode::Unavailable,
-                        message: "Another image is still sending.".into(),
-                    }));
-                }
-                self.to_conversation(
-                    &session,
-                    conversation::Command::ImagePrompt {
-                        id,
-                        text,
-                        name,
-                        png_base64,
-                        mode,
-                        slot: self.upload_slot.clone(),
-                    },
-                )
-            }
+            } => self.send_images(
+                id,
+                session,
+                text,
+                vec![api::ImageUpload { name, png_base64 }],
+                mode,
+            ),
+            api::Call::SendImages {
+                session,
+                text,
+                images,
+                mode,
+            } => self.send_images(id, session, text, images, mode),
             api::Call::Send {
                 session,
                 text,
@@ -993,6 +980,42 @@ impl Bridge {
     /// Send `command` to a watched conversation; its watch answers.
     fn command(&self, id: u64, session: &str, command: chat::Command) -> Result<Answered, Failure> {
         self.to_conversation(session, conversation::Command::Chat { id, command })
+    }
+
+    /// Send a message with `images` to a watched conversation, which stores
+    /// them and answers; see [`details::upload`].
+    fn send_images(
+        &self,
+        id: u64,
+        session: String,
+        text: String,
+        images: Vec<api::ImageUpload>,
+        mode: api::SendMode,
+    ) -> Result<Answered, Failure> {
+        if mode == api::SendMode::Unknown {
+            return Err(Failure::Refused(bad_request(
+                "This computer doesn't support that way of sending.",
+            )));
+        }
+        // Only the input thread starts uploads. A watch holds this slot
+        // until the daemon replies or the watch ends.
+        if Arc::strong_count(&self.upload_slot) != 1 {
+            return Err(Failure::Refused(api::Error {
+                open_url: None,
+                code: api::ErrorCode::Unavailable,
+                message: "Another image is still sending.".into(),
+            }));
+        }
+        self.to_conversation(
+            &session,
+            conversation::Command::ImagePrompt {
+                id,
+                text,
+                images,
+                mode,
+                slot: self.upload_slot.clone(),
+            },
+        )
     }
 
     fn read_detail(

@@ -361,6 +361,12 @@ class RecordedMessagesTest {
     }
 
     @Test
+    fun severalPhotosNeedTheirOwnFeature() {
+        assertTrue(assertIs<ServerLine.WelcomeLine>(server("welcome multiple images")).welcome.supports(Feature.MultipleImages))
+        assertFalse(assertIs<ServerLine.WelcomeLine>(server("welcome start work")).welcome.supports(Feature.MultipleImages))
+    }
+
+    @Test
     fun startingWorkAnswersWithWhatItMade() {
         assertTrue(assertIs<ServerLine.WelcomeLine>(server("welcome start work")).welcome.supports(Feature.StartWork))
         assertFalse(assertIs<ServerLine.WelcomeLine>(server("welcome answer unwatched features")).welcome.supports(Feature.StartWork))
@@ -448,6 +454,12 @@ class RecordedMessagesTest {
             "conversation.diff" to Call.ReadDetail(session, "edit", DetailKind.Diff, "src/lib.rs", "next"),
             "conversation.image" to Call.ReadDetail(session, "image", DetailKind.Image),
             "conversation.send_image" to Call.SendImage(session, "Look here", SendMode.Send, ImageAttachment("image.png", "aW1hZ2U=")),
+            "conversation.send_images" to Call.SendImages(
+                session,
+                "Which is right?",
+                SendMode.Queue,
+                listOf(ImageAttachment("before.png", "YmVmb3Jl"), ImageAttachment("after.png", "YWZ0ZXI=")),
+            ),
             "conversation.interrupt" to Call.Interrupt(session),
             "conversation.answer" to Call.Answer(session, "r1", "allow", listOf(FieldAnswer("reason", listOf("ci")))),
             "conversation.answer with note" to Call.Answer(session, "r2", "deny", emptyList(), note = "Use the staging database instead."),

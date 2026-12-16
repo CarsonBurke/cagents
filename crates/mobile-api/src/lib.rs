@@ -38,10 +38,27 @@ pub const API_VERSION: u32 = 1;
 /// The oldest API version this build still serves.
 pub const MIN_API_VERSION: u32 = 1;
 /// The longest line a client may send, newline excluded.
-pub const MAX_CLIENT_LINE_BYTES: usize = 1024 * 1024;
-/// A PNG and a prompt fit together in one client line, including base64.
+pub const MAX_CLIENT_LINE_BYTES: usize = 4 * 1024 * 1024;
+/// The largest PNG a client may send.
 pub const MAX_UPLOAD_IMAGE_BYTES: usize = 512 * 1024;
+/// The most images one `conversation.send_images` message may carry.
+pub const MAX_UPLOAD_IMAGES: usize = 5;
+/// The longest text a message with images may carry, in UTF-8 bytes.
+pub const MAX_IMAGE_TEXT_BYTES: usize = 64 * 1024;
+/// The longest image name a client may send, in UTF-8 bytes.
+pub const MAX_IMAGE_NAME_BYTES: usize = 256;
 pub const MAX_DOWNLOAD_IMAGE_BYTES: usize = 8 * 1024 * 1024;
+
+// The most images, each at its largest, fit in one client line with the
+// longest text and names, even were each byte of the text and names escaped
+// as `\u00XX`, leaving room for the rest of the request. Base64 needs no
+// escaping, and neither serde nor kotlinx escapes its `/`.
+const _: () = {
+    const ESCAPED: usize = "\\u00XX".len();
+    let image = MAX_UPLOAD_IMAGE_BYTES.div_ceil(3) * 4 + MAX_IMAGE_NAME_BYTES * ESCAPED;
+    let request = MAX_UPLOAD_IMAGES * image + MAX_IMAGE_TEXT_BYTES * ESCAPED + 64 * 1024;
+    assert!(request <= MAX_CLIENT_LINE_BYTES);
+};
 
 // ---------------------------------------------------------------------------
 // Client to server
@@ -200,6 +217,19 @@ pub enum Call {
         text: String,
         name: String,
         png_base64: String,
+        #[serde(default)]
+        mode: SendMode,
+    },
+    /// Send a message with 1 to [`MAX_UPLOAD_IMAGES`] PNGs, in order. Under
+    /// [`Feature::MultipleImages`], which a client checks first: a server
+    /// from before it refuses a small request as an unknown op rather than
+    /// sending it without its images, but closes the connection on a line
+    /// over its 1 MiB limit.
+    #[serde(rename = "conversation.send_images")]
+    SendImages {
+        session: String,
+        text: String,
+        images: Vec<ImageUpload>,
         #[serde(default)]
         mode: SendMode,
     },
@@ -399,6 +429,7 @@ impl Call {
         "conversation.diff",
         "conversation.image",
         "conversation.send_image",
+        "conversation.send_images",
         "conversation.send",
         "conversation.interrupt",
         "conversation.remove_queued",
@@ -433,6 +464,16 @@ pub enum SendMode {
     /// than guess.
     #[serde(other)]
     Unknown,
+}
+
+/// One PNG of a `conversation.send_images` request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageUpload {
+    /// A display name of up to [`MAX_IMAGE_NAME_BYTES`].
+    pub name: String,
+    /// A non-animated PNG of up to [`MAX_UPLOAD_IMAGE_BYTES`] in standard
+    /// padded base64.
+    pub png_base64: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -587,6 +628,9 @@ pub enum Feature {
     /// paired to allow it may: the computer otherwise lists it in
     /// [`Welcome::withheld`].
     StartWork,
+    /// The `conversation.send_images` op: a message with up to
+    /// [`MAX_UPLOAD_IMAGES`] PNGs, where `conversation.send_image` sends one.
+    MultipleImages,
     /// A feature from a newer server.
     #[serde(other)]
     Unknown,

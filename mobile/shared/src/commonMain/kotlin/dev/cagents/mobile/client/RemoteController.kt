@@ -7,6 +7,7 @@ import dev.cagents.mobile.protocol.ImageAttachment
 import dev.cagents.mobile.protocol.RemoteError
 import dev.cagents.mobile.protocol.Event
 import dev.cagents.mobile.protocol.Feature
+import dev.cagents.mobile.protocol.MAX_UPLOAD_IMAGES
 import dev.cagents.mobile.protocol.FieldAnswer
 import dev.cagents.mobile.protocol.Notice
 import dev.cagents.mobile.protocol.Project
@@ -446,8 +447,28 @@ class RemoteController(
         syncs?.trySend(Sync(session, kind))
     }
 
-    suspend fun send(session: String, text: String, mode: SendMode, image: ImageAttachment? = null) =
-        call(if (image == null) Call.Send(session, text, mode) else Call.SendImage(session, text, mode, image))
+    /**
+     * Sends [text] with [images]. One photo goes as `conversation.send_image`,
+     * which every computer serving [Feature.ConversationDetails] takes; more
+     * need [Feature.MultipleImages]. Without it they are refused here, sending
+     * nothing: a computer from before it may close the connection on a line
+     * of several photos rather than answer [ErrorCode.UnknownOp].
+     */
+    suspend fun send(session: String, text: String, mode: SendMode, images: List<ImageAttachment> = emptyList()): Unit {
+        if (images.size > 1 && !_state.value.supports(Feature.MultipleImages)) {
+            throw RequestFailed(RemoteError(ErrorCode.UnknownOp, "This computer's cagents takes one photo per message. Update it to send several."))
+        }
+        if (images.size > MAX_UPLOAD_IMAGES) {
+            throw RequestFailed(RemoteError(ErrorCode.BadRequest, "Up to $MAX_UPLOAD_IMAGES photos go with one message."))
+        }
+        call(
+            when (images.size) {
+                0 -> Call.Send(session, text, mode)
+                1 -> Call.SendImage(session, text, mode, images.single())
+                else -> Call.SendImages(session, text, mode, images)
+            },
+        )
+    }
 
     suspend fun readDetail(request: Call.ReadDetail): DetailPage {
         // Reads can end with their watch when the app goes to the background.

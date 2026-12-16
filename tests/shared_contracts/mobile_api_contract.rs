@@ -328,6 +328,39 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
             ),
         ),
         (
+            "conversation.send_images",
+            request(
+                61,
+                Call::SendImages {
+                    session: session(),
+                    text: "Which is right?".into(),
+                    images: vec![
+                        ImageUpload {
+                            name: "before.png".into(),
+                            png_base64: "YmVmb3Jl".into(),
+                        },
+                        ImageUpload {
+                            name: "after.png".into(),
+                            png_base64: "YWZ0ZXI=".into(),
+                        },
+                    ],
+                    mode: SendMode::Queue,
+                },
+            ),
+        ),
+        (
+            "welcome multiple images",
+            server(ServerLine::Welcome(Welcome {
+                api: 1,
+                server_version: "0.3.3".into(),
+                host: Some("desktop".into()),
+                conversation_details: true,
+                features: vec![Feature::ConversationDetails, Feature::MultipleImages],
+                push: None,
+                withheld: Vec::new(),
+            })),
+        ),
+        (
             "ok output page",
             server(ServerLine::Ok {
                 id: 20,

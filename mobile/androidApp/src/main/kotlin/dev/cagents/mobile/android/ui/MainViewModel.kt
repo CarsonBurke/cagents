@@ -418,8 +418,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun rewatch(session: String) = controller.rewatch(session)
 
     /** Sends a message; [done] says whether the computer took it. */
-    fun send(session: String, text: String, mode: SendMode, image: ImageAttachment?, done: (Boolean) -> Unit) =
-        act(onSuccess = { done(true) }, onFailure = { done(false) }) { controller.send(session, text, mode, image) }
+    fun send(session: String, text: String, mode: SendMode, images: List<ImageAttachment>, done: (Boolean) -> Unit) =
+        act(onSuccess = { done(true) }, onFailure = { done(false) }) { controller.send(session, text, mode, images) }
 
     /** Where drafts are kept: for each conversation of each computer, in order, outliving screens. */
     val drafts get() = graph.drafts

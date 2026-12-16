@@ -54,8 +54,7 @@ pub enum Command {
     ImagePrompt {
         id: u64,
         text: String,
-        name: String,
-        png_base64: String,
+        images: Vec<api::ImageUpload>,
         mode: api::SendMode,
         slot: Arc<()>,
     },
@@ -481,11 +480,10 @@ impl Connection {
                 Ok(Input::Command(Command::ImagePrompt {
                     id,
                     text,
-                    name,
-                    png_base64,
+                    images,
                     mode,
                     slot,
-                })) => match details::upload(&followed.snapshot, text, name, &png_base64, mode) {
+                })) => match details::upload(&followed.snapshot, text, images, mode) {
                     Ok(command) => self.command(&mut followed, id, command, Some(slot)),
                     Err(error) => {
                         self.outbox.error(Some(id), error);

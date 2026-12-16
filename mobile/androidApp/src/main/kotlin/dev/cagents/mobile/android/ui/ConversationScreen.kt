@@ -492,7 +492,7 @@ internal class ConversationWatch(private val vm: MainViewModel, private val sess
             }
             done(delivered)
         }
-        vm.send(session, draft.text.trim(), mode, draft.image, sent)
+        vm.send(session, draft.text.trim(), mode, listOfNotNull(draft.image), sent)
     }
 
     private fun cleared() {
