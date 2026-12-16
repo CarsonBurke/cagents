@@ -217,6 +217,55 @@ impl Turn {
             .filter(|placed| placed.slot != Slot::Thinking)
     }
 
+    /// Summary line for the given subset of work steps (e.g. excluding edits
+    /// already rendered beneath the strip as canonical edit diff cards).
+    pub(super) fn summarize_work<'c, T: Borrow<Item>>(
+        &self,
+        work: &[Placed],
+        items: &[T],
+        presented: &impl Presented<'c>,
+    ) -> String {
+        let mut summary = match work {
+            [] => return String::new(),
+            [only] => match items.get(only.index).map(Borrow::borrow) {
+                Some(item) => headline(if let Some(coordinated) = presented.coordinated(item) {
+                    coordinated.summary()
+                } else if let ItemContent::Tool {
+                    name,
+                    input,
+                    status,
+                    ..
+                } = &item.content
+                {
+                    match presented.titled(item) {
+                        Some(title) => title.line(),
+                        None => Title::of(name, input, *status).line(),
+                    }
+                } else if let Some(said) = presented.read_command(item) {
+                    said.line()
+                } else {
+                    let (verb, label) = step_title(&item.content, None);
+                    if verb.is_empty() {
+                        label.into_owned()
+                    } else {
+                        format!("{verb} {label}")
+                    }
+                }),
+                None => "1 step".to_owned(),
+            },
+            steps => summarize_steps(
+                steps,
+                items,
+                presented,
+                self.failed + self.denied > 0,
+                self.denied >= steps.len(),
+            )
+            .unwrap_or_else(|| format!("{} steps", steps.len())),
+        };
+        summary.push_str(&self.state_suffix());
+        summary
+    }
+
     /// When this stretch of work began, if any of its items carried a stamp.
     pub(super) fn started_at(&self) -> Option<u64> {
         self.span.start
@@ -467,6 +516,19 @@ impl Span {
         };
         self.end = self.end.max(other.end);
     }
+}
+
+/// Whether `item` is a succeeded file edit rendered directly as its canonical
+/// edit diff card (`TurnPart::Edits` in the main transcript, or an inline edit
+/// card in a subagent transcript) rather than duplicated inside a tool group.
+pub(super) fn is_carded_edit(item: &Item) -> bool {
+    matches!(
+        &item.content,
+        ItemContent::Changes {
+            changes,
+            status: ToolStatus::Succeeded,
+        } if !changes.is_empty()
+    )
 }
 
 /// Whether the agent is addressing the reader with this item.
@@ -1469,11 +1531,12 @@ fn file_name(path: &str) -> &str {
 pub(super) fn names_path(content: &ItemContent, title: Option<&Title>) -> bool {
     match content {
         ItemContent::Changes { changes, .. } => changes.len() == 1,
-        // A read is labelled with the file it read, whether that is also
-        // the command (a built-in read), beside a shell command (Codex), or
-        // stored as "Read <file>"; one with no label shows its command.
+        // A read or directory listing is labelled with the path it acted on,
+        // whether that is also the command (a built-in read), beside a shell
+        // command (Codex), or stored as "Read <file>"; one with no label shows
+        // its command.
         ItemContent::Command {
-            action: chat::CommandAction::Read,
+            action: chat::CommandAction::Read | chat::CommandAction::List,
             label,
             ..
         } => !label.is_empty(),

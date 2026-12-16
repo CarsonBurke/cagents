@@ -639,23 +639,17 @@ impl Headline {
                 .width(Length::Fill)
                 .into(),
             Self::Path { verb, path } => {
-                let (anchor, rest) = path.split_at(anchor(&path));
-                let mut path = vec![];
-                if !anchor.is_empty() {
-                    path.push(line(anchor.to_owned()).into());
-                }
-                path.push(
-                    line(rest.to_owned())
-                        .edge(crate::ui_controls::FadeEdge::Start)
-                        .width(Length::Fill)
-                        .into(),
-                );
-                let path = widget::row::with_children(path).width(Length::Fill);
+                // Uniform middle elision across every path-bearing tool row
+                // and edit card: keeps both the leading path prefix (`~/`,
+                // `/`, `.worktrees/...`) and the trailing file name intact,
+                // eliding the middle at whole glyphs with `…` rather than
+                // cutting a letter in half right next to the verb.
+                let path = line(path)
+                    .edge(super::edit_card::PATH_FADE_EDGE)
+                    .width(Length::Fill);
                 if verb.is_empty() {
                     return path.into();
                 }
-                // The gap stands for the space between the words, outside
-                // the path, so the fade never takes it.
                 widget::row::with_children(vec![line(verb).into(), path.into()])
                     .spacing(space::XS)
                     .width(Length::Fill)
@@ -690,21 +684,6 @@ impl Headline {
             }
         }
     }
-}
-
-/// How much of a shown path, from its start, says where it lies outside
-/// the working directory: `~/`, `/`, or a run of `../`. A row keeps it in
-/// view, so the path still reads as outside once the rest of it fades.
-fn anchor(path: &str) -> usize {
-    let anchor = if path.starts_with("~/") {
-        2
-    } else if path.starts_with('/') {
-        1
-    } else {
-        path.len() - path.trim_start_matches("../").len()
-    };
-    // A path that is nothing but its anchor is shown whole.
-    if anchor < path.len() { anchor } else { 0 }
 }
 
 /// One disclosure row. Its accessible name carries what its trailing
@@ -861,13 +840,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_path_keeps_what_says_it_lies_outside_in_view() {
-        assert_eq!(anchor("~/.claude/settings.json"), 2);
-        assert_eq!(anchor("/etc/hosts"), 1);
-        assert_eq!(anchor("../../other/a.rs"), 6);
-        assert_eq!(anchor("src/a.rs"), 0);
-        assert_eq!(anchor("/"), 0);
-        assert_eq!(anchor("../"), 0);
+    fn path_headlines_use_the_shared_middle_elision_edge() {
+        assert_eq!(
+            super::edit_card::PATH_FADE_EDGE,
+            crate::ui_controls::FadeEdge::Middle
+        );
     }
 
     #[test]

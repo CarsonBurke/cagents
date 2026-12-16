@@ -436,6 +436,7 @@ pub(super) const NOTICE_LINES: usize = 3;
 /// line too long to read at a glance cannot wrap down the transcript either.
 pub(super) const NOTICE_CHARS: usize = 480;
 
+#[cfg(test)]
 const MESSAGE_ACTION_HEIGHT: f32 = 24.0;
 /// The most characters a footer name shows before it is cut.
 const FOOTER_LABEL: usize = 32;
@@ -447,7 +448,7 @@ const TIGHT_FOOTER_LABEL: usize = 14;
 /// The least room a split pane's footer draws the account's name in: about
 /// four characters of a caption, enough to tell one account from another.
 const ACCOUNT_NAME_LEAST: f32 = 28.0;
-const MESSAGE_ACTION_FOOTER: f32 = MESSAGE_ACTION_HEIGHT + step::GAP_XS;
+const MESSAGE_ACTION_FOOTER: f32 = 0.0;
 /// What one row of the timeline draws: its line box and the padding above
 /// and below it. Rows are [`step::GAP_XS`] apart, so this plus that gap is
 /// the timeline's pitch.
@@ -515,6 +516,9 @@ impl Rhythm {
             _ if card => Self::Line,
             (ItemContent::Text { .. }, turn::Slot::Thinking) => Self::Line,
             (ItemContent::Text { .. } | ItemContent::Image { .. }, _) => Self::Block,
+            // A compaction boundary divider separates the work before and after
+            // compaction with full block breathing room, not tight line pitch.
+            (content, _) if step::is_compaction_notice(content) => Self::Block,
             // A step, or a notice the grouping placed among the prose, is
             // drawn as a step's row.
             _ => Self::Line,
@@ -547,6 +551,14 @@ impl<'a> VirtualRows<'a> {
         self.append(
             virtualized::Row::once(0, 0, 80.0, None, move || row),
             Some(Rhythm::Opening),
+            0.0,
+        )
+    }
+    /// A single-line row on the timeline rhythm (e.g. a turn-state row).
+    fn push_line(&mut self, row: Element<'a, Message>) -> usize {
+        self.append(
+            virtualized::Row::once(0, 0, TIMELINE_ROW, None, move || row),
+            Some(Rhythm::Line),
             0.0,
         )
     }
@@ -908,33 +920,35 @@ fn user_bubble<'a>(
         .into()
 }
 
-/// Reserve an external action row so hovering never shifts the transcript.
-/// The hover also keeps its controls visible while they are keyboard-focused,
-/// and while `pinned`: when they say something, such as why a copy failed.
-///
-/// The actions keep their own width. Prose and bubbles are as wide as their
-/// text, so a reply shorter than its Copy and time, such as "On it.", would
-/// otherwise wrap them into its own width and stack them over itself (#7686).
+/// Floating copy & timestamp pill revealed directly beneath a message on
+/// hover, keyboard focus, or while `pinned` (e.g. showing copy feedback) —
+/// without reserving dead vertical space that would inflate inter-row gaps.
 pub(super) fn message_actions<'a>(
     message: Element<'a, Message>,
     actions: Element<'a, Message>,
     alignment: Alignment,
     pinned: bool,
 ) -> Element<'a, Message> {
-    super::hover::over_fitting(
-        widget::column::with_children(vec![
-            message,
-            widget::Space::new().height(MESSAGE_ACTION_HEIGHT).into(),
-        ])
-        .spacing(step::GAP_XS)
-        // Should the message ever fill the row, it keeps its side.
-        .align_x(alignment),
+    let floating =
         widget::container(actions)
-            .height(Length::Fill)
-            .align_y(Alignment::End),
-        pinned,
-        alignment,
-    )
+            .padding([2.0, 6.0])
+            .class(cosmic::theme::Container::custom(|theme| {
+                widget::container::Style {
+                    background: Some(iced::Background::Color(design::floating_fill(theme))),
+                    border: iced::Border {
+                        color: design::hairline(theme),
+                        width: design::BORDER_WIDTH,
+                        radius: design::RADIUS_S.into(),
+                    },
+                    shadow: iced::Shadow {
+                        color: iced::Color::from_rgba(0.0, 0.0, 0.0, 0.16),
+                        offset: iced::Vector::new(0.0, 2.0),
+                        blur_radius: 8.0,
+                    },
+                    ..Default::default()
+                }
+            }));
+    super::hover::over_under(message, floating, pinned, alignment, 2.0)
 }
 
 /// How tall the pinned plan is allowed to grow.
@@ -1834,34 +1848,73 @@ impl TurnOutcome {
     }
 }
 
-/// The row that closes a working transcript: the working spinner, or the
-/// glyph of what the agent waits for, beside what the agent is doing. Without a glyph its place
-/// stays empty, so the words keep their position.
-fn activity_row<'a>(
-    glyph: Option<Icon>,
+/// Leading glyph for every turn-state row in the transcript.
+///
+/// Every turn state (working, compacting, stopping, waiting on user or
+/// background work, finished, stopped, failed) shares the same 14px leading
+/// icon column as tool rows, so no state ever floats as an un-iconed orphan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum TurnStateGlyph {
+    /// Active work where this row carries the transcript's single spinner.
+    Spinner,
+    /// Active work where a live step row above already carries the spinner:
+    /// a calm accent dot centred in the same 14px leading slot.
+    WorkingDot,
+    /// A semantic state icon (Check, Ended, Error, AgentBackground, or an
+    /// AttentionState mark) in the 14px leading slot.
+    Icon(Icon),
+}
+
+fn turn_state_glyph_view<'a>(glyph: TurnStateGlyph) -> Element<'a, Message> {
+    match glyph {
+        TurnStateGlyph::Spinner => {
+            crate::sidebar::status_glyph(Icon::AgentWorking, design::LEADING_ICON_SIZE)
+        }
+        TurnStateGlyph::WorkingDot => {
+            widget::container(disclosure::state_dot(design::accent_color))
+                .width(Length::Fixed(f32::from(design::LEADING_ICON_SIZE)))
+                .height(Length::Fixed(f32::from(design::LEADING_ICON_SIZE)))
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center)
+                .into()
+        }
+        TurnStateGlyph::Icon(icon) => crate::sidebar::status_glyph(icon, design::LEADING_ICON_SIZE),
+    }
+}
+
+/// One coherent turn-state row matching the transcript timeline row grammar:
+/// 14px leading icon/spinner slot, `GAP_S` spacing, `[GAP_XS, TIMELINE_EDGE]`
+/// padding, and normal `TEXT_TRANSCRIPT` (14px) typography.
+fn turn_state_row<'a>(
+    glyph: TurnStateGlyph,
     label: String,
+    tooltip: Option<String>,
     failure: Option<Element<'a, Message>>,
 ) -> Element<'a, Message> {
-    let glyph = match glyph {
-        Some(glyph) => crate::sidebar::status_glyph(glyph, design::COMPACT_ICON_SIZE),
-        None => widget::Space::new()
-            .width(design::COMPACT_ICON_SIZE)
-            .height(design::COMPACT_ICON_SIZE)
-            .into(),
+    let ink = if glyph == TurnStateGlyph::Icon(Icon::Error) {
+        design::destructive_text
+    } else {
+        design::timeline_text
     };
-    let caption = |label: String| -> Element<'a, Message> {
-        design::caption(label.replace(['\n', '\r'], " "))
-            .class(cosmic::theme::Text::Custom(design::muted_text))
+    let text_cell = |text: String| -> Element<'a, Message> {
+        design::transcript(text.replace(['\n', '\r'], " "))
+            .class(cosmic::theme::Text::Custom(ink))
             .wrapping(iced::widget::text::Wrapping::None)
             .into()
     };
     let mut parts = Vec::new();
     if !label.is_empty() {
-        parts.push(caption(label));
+        let cell = text_cell(label);
+        parts.push(match tooltip {
+            Some(full) => {
+                widget::tooltip(cell, design::caption(full), widget::tooltip::Position::Top).into()
+            }
+            None => cell,
+        });
     }
     if let Some(failure) = failure {
         if !parts.is_empty() {
-            parts.push(caption(" · ".into()));
+            parts.push(text_cell(" · ".into()));
         }
         parts.push(failure);
     }
@@ -1870,11 +1923,29 @@ fn activity_row<'a>(
         .direction(iced::widget::scrollable::Direction::Horizontal(
             iced::widget::scrollable::Scrollbar::hidden(),
         ));
-    widget::row::with_children(vec![glyph, crate::interaction::overflow_fade_x(status)])
-        .spacing(step::GAP_XS)
+    widget::container(
+        widget::row::with_children(vec![
+            turn_state_glyph_view(glyph),
+            crate::interaction::overflow_fade_x(status),
+        ])
+        .spacing(step::GAP_S)
         .align_y(Alignment::Center)
-        .width(Length::Fill)
-        .into()
+        .width(Length::Fill),
+    )
+    .padding([step::GAP_XS as u16, step::TIMELINE_EDGE as u16])
+    .width(Length::Fill)
+    .into()
+}
+
+/// The row that closes a working transcript; delegates to [`turn_state_row`]
+/// so every active state uses the same leading icon slot, typography, and
+/// timeline alignment.
+fn activity_row<'a>(
+    glyph: TurnStateGlyph,
+    label: String,
+    failure: Option<Element<'a, Message>>,
+) -> Element<'a, Message> {
+    turn_state_row(glyph, label, None, failure)
 }
 
 /// What leads a [`menu_row`]: nothing, in a list without icons, or the list
@@ -3885,60 +3956,157 @@ impl Runtime {
     }
 
     /// The glyph and words of the line that closes a working transcript.
-    /// Where the newest row already shows the work with a spinner, the line
-    /// drops the words that repeat that row and its spinner. What it says
-    /// beyond them, such as subagents working, a provider failure or the
-    /// provider's own detail, stays; with nothing left, its place stays empty.
+    ///
+    /// Where the newest row already shows the live work with a spinner, the
+    /// closing row drops redundant generic working words (including generic
+    /// provider details such as `"Claude is working"`). If nothing distinct
+    /// remains — no subagents working, no compaction/stopping state, no
+    /// failure — returns `None` so no phantom blank row or awkward gap
+    /// appears above the composer. When distinct state remains, it keeps a
+    /// calm working dot in the 14px leading slot so it aligns with every
+    /// other turn-state row.
     fn closing_line(
         &self,
         glyph: Icon,
         label: String,
         failure: bool,
         selected: Option<&chat::Subagent>,
-    ) -> (Option<Icon>, String) {
+    ) -> Option<(TurnStateGlyph, String)> {
         if glyph != Icon::AgentWorking || !self.work_shown(selected) {
-            return (Some(glyph), label);
+            let lead = if glyph == Icon::AgentWorking {
+                TurnStateGlyph::Spinner
+            } else {
+                TurnStateGlyph::Icon(glyph)
+            };
+            return Some((lead, label));
         }
         let plain = match selected {
             Some(agent) => items_activity(&agent.items),
             None => activity_label(&self.snapshot),
         };
-        let rest = if label == plain {
-            ""
-        } else {
-            label
-                .strip_prefix(plain)
-                .and_then(|rest| rest.strip_prefix(" · "))
-                .unwrap_or(&label)
+        // A generic provider detail like "Claude is working" (or a child's
+        // generic detail) is redundant while a running step row directly above
+        // already carries the spinner. Meaningful states like Compacting,
+        // Stopping, or Waiting on background work stay visible.
+        let generic_detail = match selected {
+            Some(agent) if plain == "Working" && !agent.detail.trim().is_empty() => {
+                Some(agent.detail.trim())
+            }
+            None if plain == "Working"
+                && !self.snapshot.compacting
+                && !self.snapshot.stopping()
+                && self.snapshot.detail != chat::WAITING_ON_BACKGROUND_WORK
+                && !self.snapshot.detail.is_empty() =>
+            {
+                Some(self.snapshot.detail.as_str())
+            }
+            _ => None,
         };
-        // A blank caption keeps the row's height.
-        let rest = if rest.is_empty() && !failure {
-            " "
-        } else {
-            rest
+        let strip = |prefix: &str| -> Option<&str> {
+            if label == prefix {
+                Some("")
+            } else {
+                label
+                    .strip_prefix(prefix)
+                    .and_then(|rest| rest.strip_prefix(" · "))
+            }
         };
-        (None, rest.to_owned())
+        let rest = strip(plain)
+            .or_else(|| generic_detail.and_then(strip))
+            .unwrap_or(&label);
+        if rest.is_empty() && !failure {
+            return None;
+        }
+        Some((TurnStateGlyph::WorkingDot, rest.to_owned()))
     }
 
     /// The line that closes a working transcript, as [`Self::closing_line`]
-    /// words it. Where it drops words, assistive technology still hears the
-    /// whole status; a row holding a failure control keeps the control's own
-    /// name instead.
+    /// words it. Returns `None` when a running step row already carries the
+    /// live state and nothing extra needs to be said.
     fn closing_row<'a>(
         &self,
         glyph: Icon,
         label: String,
         failure: Option<Element<'a, Message>>,
         selected: Option<&chat::Subagent>,
-    ) -> Element<'a, Message> {
-        let (shown, words) = self.closing_line(glyph, label.clone(), failure.is_some(), selected);
+    ) -> Option<Element<'a, Message>> {
+        let (shown, words) =
+            self.closing_line(glyph, label.clone(), failure.is_some(), selected)?;
         let named = failure.is_none() && words != label;
         let row = activity_row(shown, words, failure);
-        if named {
+        Some(if named {
             crate::ui_controls::labelled(row, label)
         } else {
             row
+        })
+    }
+
+    /// The settled turn-state row closing an idle transcript (e.g.
+    /// `"Finished 10 min ago"`), rendered one row below the final message at
+    /// normal transcript font size with its outcome icon in the 14px leading
+    /// slot. When the turn ended on an assistant answer, hovering the row
+    /// reveals a quiet Copy control beside the outcome without showing a
+    /// persistent always-on copy icon at rest.
+    pub(super) fn settled_turn_row(
+        &self,
+        caption: String,
+        full: String,
+    ) -> Element<'static, Message> {
+        let outcome = self.finished_outcome();
+        let base = turn_state_row(
+            TurnStateGlyph::Icon(outcome.icon()),
+            caption,
+            Some(full),
+            None,
+        );
+        let Some(answer_id) = self.closing_answer() else {
+            return base;
+        };
+        let Some(item) = self
+            .snapshot
+            .items
+            .iter()
+            .rev()
+            .find(|item| item.id == answer_id)
+        else {
+            return base;
+        };
+        let state = self.row_copy_state(item, None);
+        let copy_action = if item.logical_copy_body().is_some()
+            && !self
+                .coordination_for(item)
+                .is_some_and(|card| card.is_card())
+        {
+            Action::CopyMessage(
+                self.target,
+                self.row_target(item),
+                self.message_copy_source(item),
+            )
+        } else if let Some(source) = self.excerpted_output_source(item) {
+            Action::CopyStep(self.target, self.row_target(item), CopyPart::Text, source)
+        } else {
+            Action::Copy(self.target, self.row_target(item), CopyPart::Text)
+        };
+        let mut controls = Vec::new();
+        if let Some(said) = state.said() {
+            controls.push(said);
         }
+        controls.push(small_icon(
+            state.icon(),
+            state.label("Copy this message"),
+            copy_action,
+        ));
+        let trailing = widget::container(
+            widget::row::with_children(controls)
+                .spacing(step::GAP_XS)
+                .align_y(Alignment::Center),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .padding(iced::Padding::ZERO.right(step::TIMELINE_EDGE))
+        .align_x(Alignment::End)
+        .align_y(Alignment::Center);
+        super::hover::over_pinned(base, trailing, state.is_telling())
     }
 
     /// Whether the queue docked on the composer says a message is on its way:
@@ -4323,16 +4491,6 @@ impl Runtime {
         text
     }
 
-    /// The closing caption, when it stands in `item`'s footer. A turn whose
-    /// outcome is unknown is closed by its own notice instead, which asks
-    /// the reader to look before going on.
-    fn closing_footer(&self, item: &chat::Item) -> Option<(String, String)> {
-        (self.closing_answer() == Some(item.id.as_str())
-            && self.finished_outcome() != TurnOutcome::Unknown)
-            .then(|| self.closing_caption())
-            .flatten()
-    }
-
     /// How the last turn ended, for the stamp that closes a settled
     /// transcript. The turn's own outcome is kept from when it finished, so a
     /// later notice does not rewrite it; an error standing now is still said,
@@ -4423,12 +4581,16 @@ impl Runtime {
                 .iter()
                 .map(|item| (scroll::item_id(&item.id), item.id.as_str()))
                 .chain(self.turns.iter().flat_map(|turn| {
-                    let key = turn.steps.first().and_then(|step| items.get(step.index));
+                    let key = turn
+                        .steps
+                        .iter()
+                        .filter_map(|step| items.get(step.index))
+                        .find(|item| !turn::is_carded_edit(item));
                     turn.steps.iter().filter_map(move |step| {
-                        Some((
-                            scroll::steps_id(&key?.id),
-                            items.get(step.index)?.id.as_str(),
-                        ))
+                        let key = key?;
+                        let item = items.get(step.index)?;
+                        (!turn::is_carded_edit(item))
+                            .then(|| (scroll::steps_id(&key.id), item.id.as_str()))
                     })
                 })),
         ));
@@ -5124,9 +5286,15 @@ impl Runtime {
                 // The subagent's own messages to it open its exchanges; the
                 // rest of its work keeps the main transcript's rhythm.
                 let rhythm = if delivery {
-                    Rhythm::Line
+                    if step::is_compaction_notice(&item.content) {
+                        Rhythm::Block
+                    } else {
+                        Rhythm::Line
+                    }
                 } else if item.role == chat::Role::User && !item.content.is_step() {
                     Rhythm::Opening
+                } else if turn::is_carded_edit(item) {
+                    Rhythm::Block
                 } else {
                     let card = cached
                         .coordination
@@ -5192,6 +5360,9 @@ impl Runtime {
                                         ItemContent::Image { .. } => {
                                             self.image_preview(item, cached)
                                         }
+                                        _ if turn::is_carded_edit(item) => {
+                                            self.changes_cards_view(item, cached)
+                                        }
                                         _ => self.step_view(item, cached, markdown_settings),
                                     }
                                 },
@@ -5224,14 +5395,22 @@ impl Runtime {
             // has ended, its transcript closes with how, as the lead's closes
             // with its finished stamp, rather than leaving that to its tab.
             if !child_has_activity && !agent.is_live() {
-                transcript.push(
-                    design::caption(self.child_outcome(agent))
-                        .class(cosmic::theme::Text::Custom(design::muted_text))
-                        .into(),
-                );
+                let icon = match agent.status {
+                    chat::ToolStatus::Failed => Icon::Error,
+                    chat::ToolStatus::Stopped | chat::ToolStatus::Ended => Icon::Ended,
+                    _ => Icon::Check,
+                };
+                transcript.push_line(turn_state_row(
+                    TurnStateGlyph::Icon(icon),
+                    self.child_outcome(agent),
+                    None,
+                    None,
+                ));
             }
-            if let Some((glyph, label)) = self.closing_activity(transitioning, Some(agent)) {
-                transcript.push(self.closing_row(glyph, label, None, Some(agent)));
+            if let Some((glyph, label)) = self.closing_activity(transitioning, Some(agent))
+                && let Some(row) = self.closing_row(glyph, label, None, Some(agent))
+            {
+                transcript.push_line(row);
             }
         } else if show_transcript {
             main_transcript = Some(self.main_transcript_descriptors(
@@ -8106,9 +8285,26 @@ impl Runtime {
             TurnPart::Steps if steps_shown => turn
                 .steps
                 .iter()
+                .filter(|placed| {
+                    self.snapshot
+                        .items
+                        .get(placed.index)
+                        .is_some_and(|item| !turn::is_carded_edit(item))
+                })
                 .map(|placed| (placed.index, placed.slot))
                 .collect(),
-            TurnPart::Steps | TurnPart::Edits => Vec::new(),
+            TurnPart::Edits => turn
+                .steps
+                .iter()
+                .filter(|placed| {
+                    self.snapshot
+                        .items
+                        .get(placed.index)
+                        .is_some_and(|item| turn::is_carded_edit(item))
+                })
+                .map(|placed| (placed.index, placed.slot))
+                .collect(),
+            TurnPart::Steps => Vec::new(),
         }
     }
 
@@ -8128,10 +8324,9 @@ impl Runtime {
                 .steps
                 .iter()
                 .filter(|placed| {
-                    self.snapshot
-                        .items
-                        .get(placed.index)
-                        .is_some_and(|item| self.failure_ui.item(&item.id).is_none())
+                    self.snapshot.items.get(placed.index).is_some_and(|item| {
+                        !turn::is_carded_edit(item) && self.failure_ui.item(&item.id).is_none()
+                    })
                 })
                 .map(|placed| placed.index)
                 .min()
@@ -8272,11 +8467,21 @@ impl Runtime {
                         turn.steps
                             .iter()
                             .filter_map(|placed| items.get(placed.index))
+                            .filter(|item| !turn::is_carded_edit(item))
                             .map(|item| scroll::item_id(&item.id)),
                     );
                     (None, 0.0)
                 }
-                TurnPart::Edits => (None, 0.0),
+                TurnPart::Edits => {
+                    aliases.extend(
+                        turn.steps
+                            .iter()
+                            .filter_map(|placed| items.get(placed.index))
+                            .filter(|item| turn::is_carded_edit(item))
+                            .map(|item| scroll::item_id(&item.id)),
+                    );
+                    (None, 0.0)
+                }
                 TurnPart::Prompt(index) => {
                     let item = &items[index];
                     aliases.push(scroll::item_id(&item.id));
@@ -8313,11 +8518,16 @@ impl Runtime {
             // across the groups it is folded into.
             let rhythm = match part {
                 // What another agent or a background task sent is a line
-                // of the timeline, like the steps that started it.
+                // of the timeline, like the steps that started it; a compaction
+                // divider keeps block breathing room as a structural boundary.
                 TurnPart::Prompt(index)
                     if matches!(items[index].content, ItemContent::Delivery { .. }) =>
                 {
-                    Rhythm::Line
+                    if step::is_compaction_notice(&items[index].content) {
+                        Rhythm::Block
+                    } else {
+                        Rhythm::Line
+                    }
                 }
                 _ if rows == 0 && !turn.prompt.is_empty() => Rhythm::Opening,
                 TurnPart::Prompt(_) => Rhythm::Block,
@@ -8420,8 +8630,10 @@ impl Runtime {
         }
         // The preview is a picture of the chat, so it carries no failure
         // control to press.
-        if let Some((glyph, label)) = self.timeline_activity(false, None) {
-            transcript.push(self.closing_row(glyph, label, None, None));
+        if let Some((glyph, label)) = self.timeline_activity(false, None)
+            && let Some(row) = self.closing_row(glyph, label, None, None)
+        {
+            transcript.push_line(row);
         }
         Some(self.observe_page_cards(transcript.children, Default::default()))
     }
@@ -8549,13 +8761,30 @@ impl Runtime {
                 .filter_map(|placed| items.get(placed.index))
         };
         // A step shown as a failure is drawn as one rather than on the
-        // strip, which is drawn while it has other work to show; the
-        // thoughts among the steps are not work of their own.
-        let work = || turn.work().filter_map(|placed| items.get(placed.index));
-        if work().any(|item| self.failure_ui.item(&item.id).is_none()) {
+        // strip, and succeeded file edits are always drawn once via
+        // `TurnPart::Edits` directly beneath the strip (never duplicated
+        // inside the tool group). The strip is drawn while it has other work
+        // to show, or when an edit-only turn carries thinking rows so those
+        // thoughts and their live spinner are never lost.
+        let work = || {
+            turn.work()
+                .filter_map(|placed| items.get(placed.index))
+                .filter(|item| !turn::is_carded_edit(item))
+        };
+        let has_strip_work = work().any(|item| self.failure_ui.item(&item.id).is_none());
+        let has_carded_edit = steps().any(|item| turn::is_carded_edit(item));
+        let has_strip_thoughts = turn.steps.iter().any(|placed| {
+            placed.slot == turn::Slot::Thinking
+                && items
+                    .get(placed.index)
+                    .is_some_and(|item| self.failure_ui.item(&item.id).is_none())
+        });
+        if has_strip_work || (has_carded_edit && has_strip_thoughts) {
             visit(Placement::Row(TurnPart::Steps, None));
         } else {
-            steps().for_each(|item| visit(Placement::Unplaced(item)));
+            steps()
+                .filter(|item| !turn::is_carded_edit(item))
+                .for_each(|item| visit(Placement::Unplaced(item)));
         }
         if self.turn_has_edits(turn) {
             visit(Placement::Row(TurnPart::Edits, None));
@@ -8826,8 +9055,6 @@ impl Runtime {
         self.row_copy_feedback(item)
             .map(|feedback| (&feedback.key, feedback.refusal.as_deref()))
             .hash(hasher);
-        // The answer that closes a settled transcript says when it finished.
-        self.closing_footer(item).hash(hasher);
         cached
             .map(|cached| {
                 (
@@ -8966,6 +9193,47 @@ impl Runtime {
                 scroll::item(&item.id, body)
             }
             TurnPart::Steps => {
+                // When an edit-only turn has thinking rows among its steps,
+                // draw those thoughts directly without wrapping them in a
+                // collapsible tool-group strip (which would have an empty title)
+                // or routing them through `step_row`.
+                if self.strip_work(turn).is_empty() {
+                    let visible = self.strip_steps(turn);
+                    let mut first_id: Option<&str> = None;
+                    let mut thoughts: Vec<Element<'static, Message>> =
+                        Vec::with_capacity(visible.len());
+                    for placed_step in visible {
+                        let Some((item, cached)) = placed(placed_step.index) else {
+                            continue;
+                        };
+                        if self.failure_ui.item(&item.id).is_some() {
+                            continue;
+                        }
+                        if first_id.is_none() {
+                            first_id = Some(item.id.as_str());
+                        }
+                        let row = self.text_view(
+                            placed_step.index,
+                            item,
+                            cached,
+                            turn::Slot::Thinking,
+                            settings,
+                        );
+                        thoughts.push(scroll::item(&item.id, row));
+                    }
+                    let body: Element<'static, Message> = match thoughts.len() {
+                        0 => return widget::Space::new().into(),
+                        1 => thoughts.pop().unwrap(),
+                        _ => widget::column::with_children(thoughts)
+                            .spacing(step::GAP_XS)
+                            .width(Length::Fill)
+                            .into(),
+                    };
+                    return match first_id {
+                        Some(id) => widget::container(body).id(scroll::steps_id(id)).into(),
+                        None => body,
+                    };
+                }
                 // A group of one step is that step. `for_each_turn_part`
                 // places the strip only when a step is not drawn as a
                 // failure, so a lone one here is drawn as a row.
@@ -9010,7 +9278,7 @@ impl Runtime {
                         let Some((item, cached)) = placed(placed_step.index) else {
                             continue;
                         };
-                        if self.failure_ui.item(&item.id).is_some() {
+                        if turn::is_carded_edit(item) || self.failure_ui.item(&item.id).is_some() {
                             continue;
                         }
                         let key = if self.colliding_row_ids.contains(&item.id) {
@@ -9083,7 +9351,11 @@ impl Runtime {
                 // One measured strip supplies aliases for folded steps;
                 // expanded rows below it supply their own, more precise item
                 // bounds.
-                match turn.steps.first().and_then(|step| items.get(step.index)) {
+                match self
+                    .strip_steps(turn)
+                    .first()
+                    .and_then(|step| items.get(step.index))
+                {
                     Some(item) => widget::container(strip)
                         .id(scroll::steps_id(&item.id))
                         .into(),
@@ -9612,15 +9884,6 @@ impl Runtime {
         // the timestamp until it lapses.
         if let Some(said) = state.said() {
             controls.push(said);
-        } else if let Some((caption, full)) = self.closing_footer(item) {
-            controls.push(
-                widget::tooltip(
-                    design::caption(caption).class(cosmic::theme::Text::Custom(design::muted_text)),
-                    design::caption(full),
-                    widget::tooltip::Position::Top,
-                )
-                .into(),
-            );
         } else if let Some((at, stamp, full)) = self
             .presentation_cache()
             .get(self.cache_key(item))
@@ -9629,8 +9892,8 @@ impl Runtime {
         {
             controls.push(
                 widget::tooltip(
-                    design::caption(stamp.clone())
-                        .class(cosmic::theme::Text::Custom(design::muted_text)),
+                    design::body(stamp.clone())
+                        .class(cosmic::theme::Text::Custom(design::timeline_text)),
                     design::caption(full.clone()),
                     widget::tooltip::Position::Top,
                 )
@@ -10211,6 +10474,9 @@ impl Runtime {
         else {
             return self.prompt_view(item);
         };
+        if step::is_compaction_notice(&item.content) {
+            return self.compaction_divider_view(item, cached, settings);
+        }
         let expanded = self.row_expanded(item);
         let notice = if *kind == chat::DeliveryKind::Notice {
             let Some(notice) = self
@@ -10347,16 +10613,33 @@ impl Runtime {
             notice.is_some_and(|notice| notice.body.long),
             expanded,
         ) {
-            heading_row
+            step::expanded_row_container(heading_row, false)
         } else {
-            rows.insert(0, heading_row);
-            message_actions(
-                widget::column::with_children(rows)
-                    .spacing(step::GAP_XS)
+            let show_surface = expanded && has_body;
+            let mut column_rows = vec![heading_row];
+            if show_surface {
+                column_rows.push(step::hairline_divider());
+                column_rows.push(
+                    widget::container(
+                        widget::column::with_children(rows)
+                            .spacing(step::GAP_XS)
+                            .width(Length::Fill),
+                    )
+                    .padding(iced::Padding::from([step::GAP_S, 0.0]).bottom(step::GAP_M))
+                    .width(Length::Fill)
                     .into(),
-                self.message_copy(item),
-                Alignment::Start,
-                self.row_copy_note_shown(item),
+                );
+            } else {
+                column_rows.extend(rows);
+            }
+            step::expanded_row_container(
+                message_actions(
+                    widget::column::with_children(column_rows).into(),
+                    self.message_copy(item),
+                    Alignment::Start,
+                    self.row_copy_note_shown(item),
+                ),
+                show_surface,
             )
         };
         widget::container(body)
@@ -10443,13 +10726,13 @@ impl Runtime {
             } else {
                 (body, Alignment::Start)
             };
-            // The answer a settled transcript ends on keeps its footer in
-            // view, since that footer says how and when the turn finished.
+            // Hovering reveals the copy and timestamp overlay cleanly without
+            // keeping a persistent always-on copy icon or reserving dead air.
             message_actions(
                 body,
                 self.message_copy(item),
                 alignment,
-                self.row_copy_note_shown(item) || self.closing_footer(item).is_some(),
+                self.row_copy_note_shown(item),
             )
         };
         if slot == turn::Slot::Commentary {
@@ -10531,6 +10814,7 @@ impl Runtime {
             );
             let mut rows = vec![header];
             if expanded {
+                rows.push(step::hairline_divider());
                 rows.push(
                     widget::container(message_actions(
                         prose::view(cached, settings, target, self.find.as_deref()),
@@ -10538,30 +10822,30 @@ impl Runtime {
                         Alignment::Start,
                         self.row_copy_note_shown(item),
                     ))
-                    .padding([step::GAP_S, step::GAP_M])
+                    .padding(iced::Padding::from([step::GAP_S, step::GAP_M]).bottom(step::GAP_M))
                     .max_width(design::READABLE_MEASURE)
                     .into(),
                 );
             }
-            let message =
-                widget::container(widget::column::with_children(rows).spacing(step::GAP_S))
-                    .width(Length::Fill)
-                    .class(cosmic::theme::Container::custom(move |theme| {
-                        widget::container::Style {
-                            background: expanded.then(|| design::sunken(theme).into()),
-                            text_color: Some(design::timeline_color(theme)),
-                            border: iced::Border {
-                                radius: if expanded {
-                                    design::RADIUS_M.into()
-                                } else {
-                                    Default::default()
-                                },
-                                ..Default::default()
-                            },
-                            ..Default::default()
-                        }
-                    }))
-                    .into();
+            let message = widget::container(widget::column::with_children(rows))
+                .width(Length::Fill)
+                .class(cosmic::theme::Container::custom(move |theme| {
+                    widget::container::Style {
+                        background: expanded.then(|| design::raised(theme).into()),
+                        text_color: Some(design::timeline_color(theme)),
+                        border: if expanded {
+                            iced::Border {
+                                color: design::hairline(theme),
+                                width: design::BORDER_WIDTH,
+                                radius: design::RADIUS_M.into(),
+                            }
+                        } else {
+                            iced::Border::default()
+                        },
+                        ..Default::default()
+                    }
+                }))
+                .into();
             return message;
         }
         // The answer is bare prose on the pane's own surface. Wrapping it in
