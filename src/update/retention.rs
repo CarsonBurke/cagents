@@ -1,9 +1,16 @@
 //! Retains recent verified update jobs and the exact inputs of unfinished jobs.
 use super::*;
 use crate::fs_safety::{self, Root};
-use std::{collections::BTreeSet, ffi::OsStr, time::SystemTime};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ffi::OsStr,
+    time::SystemTime,
+};
 
 const KEEP: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+/// Keep at most this many historical non-current jobs (completed, failed,
+/// cancelled, or legacy unmarked) in `.update/` for diagnostics.
+const MAX_RETAINED_JOBS: usize = 8;
 const COMPLETE: &str = ".complete";
 #[cfg(any(target_os = "macos", test))]
 pub(super) const RELEASE_STAGE_PREFIX: &str = ".release-stage-";
@@ -252,7 +259,8 @@ fn collect(root: &Root, current: Option<&str>, now: SystemTime) -> Result<(), Up
     let names = fs_safety::directory_entries_beneath(root, Path::new(""), usize::MAX)
         .map_err(|error| io::Error::other(error.to_string()))?;
     let names: Vec<_> = names.iter().filter_map(|name| name.to_str()).collect();
-    let mut expired = BTreeSet::new();
+    let mut complete_markers: BTreeMap<&str, SystemTime> = BTreeMap::new();
+    let mut historical_jobs: BTreeMap<&str, SystemTime> = BTreeMap::new();
     for name in &names {
         #[cfg(any(target_os = "macos", test))]
         if let Some(stage) = extraction_stage_name(name)
@@ -265,12 +273,54 @@ fn collect(root: &Root, current: Option<&str>, now: SystemTime) -> Result<(), Up
             && canonical_id(job)
             && let Some(metadata) = private_metadata(root, name)?
             && metadata.len() == 0
-            && metadata
-                .modified()
-                .ok()
-                .and_then(|time| now.duration_since(time).ok())
-                .is_some_and(|age| age >= KEEP)
         {
+            let modified = metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+            complete_markers.insert(job, modified);
+            historical_jobs
+                .entry(job)
+                .and_modify(|latest| {
+                    if modified > *latest {
+                        *latest = modified;
+                    }
+                })
+                .or_insert(modified);
+        } else if let Some(job) = job_artifact(name)
+            && Some(job) != current
+            && canonical_id(job)
+            && let Some(metadata) = private_metadata(root, name)?
+        {
+            let modified = metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+            historical_jobs
+                .entry(job)
+                .and_modify(|latest| {
+                    if modified > *latest {
+                        *latest = modified;
+                    }
+                })
+                .or_insert(modified);
+        }
+    }
+    let mut expired = BTreeSet::new();
+    for (&job, &modified) in &complete_markers {
+        if now
+            .duration_since(modified)
+            .ok()
+            .is_some_and(|age| age >= KEEP)
+        {
+            expired.insert(job);
+        }
+    }
+    let mut remaining: Vec<(&str, SystemTime)> = historical_jobs
+        .into_iter()
+        .filter(|(job, _)| !expired.contains(job))
+        .collect();
+    if remaining.len() > MAX_RETAINED_JOBS {
+        remaining.sort_by(|(left_job, left_time), (right_job, right_time)| {
+            right_time
+                .cmp(left_time)
+                .then_with(|| right_job.cmp(left_job))
+        });
+        for (job, _) in remaining.into_iter().skip(MAX_RETAINED_JOBS) {
             expired.insert(job);
         }
     }
@@ -281,16 +331,24 @@ fn collect(root: &Root, current: Option<&str>, now: SystemTime) -> Result<(), Up
         if job_artifact(name).is_some_and(|job| expired.contains(job))
             && private_metadata(root, name)?.is_some()
         {
-            fs_safety::unlink_within(root, OsStr::new(name))
-                .map_err(|error| invalid(error.to_string()))?;
+            match fs_safety::unlink_within(root, OsStr::new(name)) {
+                Ok(()) => {}
+                Err(error) if error.is_not_found() => {}
+                Err(error) => return Err(invalid(error.to_string())),
+            }
         }
     }
     // Make artifact removal durable before removing the proof needed to
     // retry it after a crash.
     fs_safety::sync_directory(root)?;
     for job in &expired {
-        fs_safety::unlink_within(root, OsStr::new(&format!("{job}{COMPLETE}")))
-            .map_err(|error| invalid(error.to_string()))?;
+        if complete_markers.contains_key(job) {
+            match fs_safety::unlink_within(root, OsStr::new(&format!("{job}{COMPLETE}"))) {
+                Ok(()) => {}
+                Err(error) if error.is_not_found() => {}
+                Err(error) => return Err(invalid(error.to_string())),
+            }
+        }
     }
     fs_safety::sync_directory(root)?;
     Ok(())
@@ -447,5 +505,92 @@ mod tests {
                 assert!(state.join(format!("{job}.{artifact}")).exists());
             }
         }
+    }
+
+    #[test]
+    fn bounds_historical_completed_failed_and_cancelled_jobs_to_recent_window() {
+        let directory = crate::test_fixture::tempdir().unwrap();
+        let state = directory.path();
+        let root = Root::open(state).unwrap();
+        let current = uuid::Uuid::new_v4().to_string();
+        let nonce = uuid::Uuid::new_v4().to_string();
+        let artifacts = [
+            "log",
+            "request",
+            "census.json",
+            "recovery.json",
+            "saved-windows.json",
+            "cancel-nonce",
+            "decisions.lock",
+        ];
+        let now = SystemTime::now();
+        let total_history = MAX_RETAINED_JOBS + 6;
+        let mut history = Vec::with_capacity(total_history);
+        for index in 0..total_history {
+            let job = uuid::Uuid::new_v4().to_string();
+            let modified = now - Duration::from_secs(((total_history - index) as u64) * 60);
+            for artifact in artifacts {
+                let file = private_create(&state.join(format!("{job}.{artifact}"))).unwrap();
+                file.set_modified(modified).unwrap();
+            }
+            let decision = private_create(&state.join(format!("{job}.{nonce}.decision"))).unwrap();
+            decision.set_modified(modified).unwrap();
+            // Mix completed (with .complete marker), failed, and cancelled jobs.
+            if index % 3 == 0 {
+                remember_success(state, &job, &UpdatePhase::Complete);
+                let marker = fs::OpenOptions::new()
+                    .write(true)
+                    .open(state.join(format!("{job}{COMPLETE}")))
+                    .unwrap();
+                marker.set_modified(modified).unwrap();
+            } else if index % 3 == 1 {
+                remember_success(state, &job, &UpdatePhase::Failed);
+            } else {
+                remember_success(state, &job, &UpdatePhase::Cancelled);
+            }
+            history.push(job);
+        }
+        // Current job must never be collected even if its files are older.
+        let current_modified = now - Duration::from_secs(7 * 24 * 60 * 60);
+        for artifact in artifacts {
+            let file = private_create(&state.join(format!("{current}.{artifact}"))).unwrap();
+            file.set_modified(current_modified).unwrap();
+        }
+        // Unknown files and symlinks on an expired failed job stay untouched.
+        let expired_failed = &history[1];
+        let unknown_file = state.join(format!("{expired_failed}.notes"));
+        private_create(&unknown_file).unwrap();
+        let linked = state.join(format!("{expired_failed}.{nonce}.cancel"));
+        std::os::unix::fs::symlink(&unknown_file, &linked).unwrap();
+
+        for _ in 0..2 {
+            collect(&root, Some(&current), now).unwrap();
+        }
+
+        let pruned_count = total_history - MAX_RETAINED_JOBS;
+        for job in &history[..pruned_count] {
+            assert!(!state.join(format!("{job}{COMPLETE}")).exists());
+            assert!(!state.join(format!("{job}.{nonce}.decision")).exists());
+            for artifact in artifacts {
+                assert!(
+                    !state.join(format!("{job}.{artifact}")).exists(),
+                    "expired job {job} artifact {artifact} was not pruned"
+                );
+            }
+        }
+        for job in &history[pruned_count..] {
+            assert!(state.join(format!("{job}.{nonce}.decision")).exists());
+            for artifact in artifacts {
+                assert!(
+                    state.join(format!("{job}.{artifact}")).exists(),
+                    "recent job {job} artifact {artifact} must be retained"
+                );
+            }
+        }
+        for artifact in artifacts {
+            assert!(state.join(format!("{current}.{artifact}")).exists());
+        }
+        assert!(unknown_file.exists());
+        assert!(linked.is_symlink());
     }
 }
