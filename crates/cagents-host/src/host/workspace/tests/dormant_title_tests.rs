@@ -119,6 +119,20 @@ impl Workspace {
             },
         )
         .unwrap();
+        // A channel seeded with its first conversation takes an empty
+        // inferred name; clearing it again leaves the empty given name a
+        // person, or schema 61, leaves.
+        if title.is_empty() && source == Manual {
+            edit_delta(
+                &self.host,
+                1,
+                ModelEdit::RetitleChannel {
+                    id,
+                    title: String::new(),
+                },
+            )
+            .unwrap();
+        }
         if !title.is_empty() {
             let edit = match source {
                 Manual => ModelEdit::RetitleChannel {
@@ -389,4 +403,56 @@ fn snapshot_view(
         .view_snapshot(&Scope::Channel(id))
         .unwrap();
     (view.unwrap(), sequence)
+}
+
+/// A conversation replaced in a channel whose empty name is a given one turns
+/// that name into an inferred one, so the title the pane kept from the
+/// previous conversation does not name it.
+#[test]
+fn a_replaced_conversation_in_a_cleared_channel_keeps_no_previous_title() {
+    let workspace = Workspace::new();
+    let first = workspace.chat("Fix the flaky parser test");
+    let id = workspace.channel("", Manual, vec![first.clone()]);
+    assert_eq!(workspace.name(id), (String::new(), Manual));
+    let (view, _) = snapshot_view(&workspace.host, id);
+    edit_delta(
+        &workspace.host,
+        1,
+        ModelEdit::ChangeView {
+            scope: Scope::Channel(id),
+            expected_revision: view.revision,
+            operation: uuid::Uuid::new_v4(),
+            change: crate::workspace_model::views::Change::Insert {
+                pane: workspace.chat("Fix the flaky parser test"),
+                before: Some(first.id),
+            },
+        },
+    )
+    .unwrap();
+    assert_eq!(workspace.name(id), (String::new(), Prompt));
+    workspace.start_titler();
+    assert_eq!(workspace.name(id), (String::new(), Prompt));
+}
+
+/// A managed agent's pane is titled after its agent, not its conversation.
+#[test]
+fn an_agent_pane_names_no_channel() {
+    let workspace = Workspace::new();
+    let chat = workspace.chat("Review the release branch");
+    // A closed agent the workspace no longer lists still owns its pane's
+    // title, and its record is never read here.
+    writer(&workspace.host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .fixture_connection()
+        .execute(
+            "INSERT INTO agents(id, origin, record, session_id, closed, workspace_visible)
+             VALUES (?1, '{}', '{}', NULL, 1, 0)",
+            [chat.id.to_string()],
+        )
+        .unwrap();
+    let id = workspace.channel("", Manual, vec![chat]);
+    workspace.start_titler();
+    assert_eq!(workspace.name(id), (String::new(), Manual));
 }
