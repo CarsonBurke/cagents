@@ -81,7 +81,7 @@ raw = true
 run = "scripts/run-development --browserless"
 
 [tasks."dev:browser"]
-description = "Run the development UI with the embedded CEF browser (pass -- --servo for Servo, -- --dictation for speech recognition)"
+description = "Run the development UI with the embedded CEF browser (pass -- --dictation for speech recognition)"
 raw = true
 run = "scripts/run-development"
 

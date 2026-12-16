@@ -142,7 +142,7 @@ case $VARIANT in
         DEB_NAME=cagents-browserless_${VERSION}_${DEB_ARCH}.deb
         PACKAGE_NAME=cagents-browserless
         PACKAGE_SUMMARY='browserless coding-agent workspace for Wayland'
-        PACKAGE_DESCRIPTION=' cagents without the integrated Servo browser; saved browser cards
+        PACKAGE_DESCRIPTION=' cagents without the integrated browser; saved browser cards
  remain available for opening in the system browser.'
         COMMAND_NAME=cagents-browserless
         DESKTOP_ID=dev.cagents.Cagents.Browserless

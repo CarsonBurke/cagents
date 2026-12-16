@@ -607,7 +607,7 @@ Above its title, the card shows the top of the page: a snapshot, laid out
 the card comes near the view, which the card says while it waits, and kept
 in the instance's cache. The page runs
 only in the CEF host's sandboxed snapshot role (see
-[CEF browser panes](browser-cef.md#page-snapshots)), never in the
+[CEF browser panes](browser.md#page-snapshots)), never in the
 application, and only once its kept copy still matches the record. Where that
 host isn't installed beside the application, the card shows a snapshot drawn
 before, if there is one, and otherwise none; a page that couldn't be drawn

@@ -1630,18 +1630,6 @@ class Evidence(unittest.TestCase):
         self.assertTrue((self.logs / "ui-ran").exists(), "the runner did not start the recorded UI")
         self.assertEqual((self.logs / "cargo").read_text(), built)
         self.run_tool("stop")
-        # A servo build omits the CEF browser host and starts the runner with --servo.
-        self.run_tool("build", "after", str(checkout), "--servo")
-        servo_built = (self.logs / "cargo").read_text().removeprefix(built)
-        self.assertIn("-p cagents-ui --features development,integrated-browser --bin cagents-ui", servo_built)
-        self.assertNotIn("cagents-browser", servo_built)
-        self.assertIn("lane servo", (self.task / "target-after" / "evidence-source").read_text())
-        (self.logs / "ui-ran").unlink()
-        started = self.run_tool("start", "after", "--instance", "native-review", check=False)
-        self.assertEqual(started.returncode, 0, (self.logs / "app-output").read_text())
-        self.wait_for(lambda: (self.logs / "ui-ran").exists(), '(self.logs / "ui-ran").exists()')
-        self.assertEqual((self.logs / "cargo").read_text(), built + servo_built)
-        self.run_tool("stop")
         # A browserless build of the same side goes back to that lane.
         self.run_tool("build", "after", str(checkout))
         self.assertIn("lane browserless", (self.task / "target-after" / "evidence-source").read_text())

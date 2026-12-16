@@ -1,10 +1,7 @@
-# CEF browser panes
+# Embedded browser panes (CEF)
 
-Browser panes run on Chromium, embedded through CEF (issue #5557). CEF is
-the default engine for integrated builds; `CAGENTS_BROWSER_ENGINE=servo`
-keeps Servo available until Servo is removed. In development, `mise run
-dev:browser` builds the CEF browser host and uses CEF by default (pass `--
---servo` to run Servo instead).
+Browser panes run on Chromium, embedded through CEF (issue #5557). In
+development, `mise run dev:browser` builds the CEF browser host beside the UI.
 
 CEF works on Linux only so far. CEF panes render pages, resize, follow
 navigation and history, and report their address, title and loading state.
@@ -77,8 +74,8 @@ Chromium's subprocesses.
   Settings → About displays as **Browser frames**.
 - In the UI, one client thread serves every CEF pane. It imports the
   buffers through `zwp_linux_dmabuf_v1` on a Wayland queue of its own and
-  attaches them to the pane's child surface, which is placed and clipped as
-  a Servo pane's is. It returns each buffer to the host when the compositor
+  attaches them to the pane's child surface, placed and clipped through
+  `wp_viewport`. It returns each buffer to the host when the compositor
   releases it.
 - That thread never waits on the host. It polls the host's socket, the
   compositor's connection and a wake the panes' mailboxes signal, and it
@@ -108,7 +105,7 @@ Chromium's subprocesses.
   `CAGENTS_BROWSER_SANDBOX=off` turns the pane host's sandbox off, for tests
   and native evidence of that notice.
 - Each cagents instance has its own CEF profile, `browser-cef` in its data
-  directory, apart from Servo's.
+  directory.
 - Chromium encrypts the profile's cookies with a key it keeps in the
   desktop keyring when the host names one (#7813). Before CEF starts, the
   host asks the session bus, within two seconds and without asking anything
@@ -344,7 +341,7 @@ that tries every way out and reaches nothing. The UI's side is
 ## Building
 
 The `cef` lane builds the host: `mise run check:cef` and `mise run
-test:cef`. It resolves no UI, Servo or daemon package, and every other lane
+test:cef`. It resolves no UI or daemon package, and every other lane
 must not resolve `cef-dll-sys`; `mise run check:isolation` checks both.
 
 `scripts/cef-dist ensure` prepares the pinned CEF distribution once per host
@@ -395,5 +392,5 @@ sharded release builds the host in the `browserless-ui` shard, beside the
 editor; the assembling job prepares the same pinned distribution and verifies
 it before packaging.
 
-The macOS bundle, the per-pane DevTools bridge for agents and removing
-Servo follow in later phases of #5557.
+The macOS bundle and merging the browserless and integrated builds follow in
+later phases of #5557.

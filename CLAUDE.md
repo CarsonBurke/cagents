@@ -50,7 +50,7 @@ You are a senior app developer tasked with creating a great Agent Development En
 - The default `full` feature selects production identity only. `ui`, `host`, and
   `integrated-browser` select implementation graphs; never reunify `ui` and
   `host` in one Cargo invocation just to shorten a command.
-- Before finishing a feature or dependency change, run every affected isolated boundary. UI-only builds must not resolve Ghostty; host-only builds must not resolve libcosmic, Servo, WebRender, or SpiderMonkey.
+- Before finishing a feature or dependency change, run every affected isolated boundary. UI-only builds must not resolve Ghostty or CEF; host-only builds must not resolve libcosmic or CEF.
 
 ## Run the application through the development runner
 
@@ -65,7 +65,7 @@ You are a senior app developer tasked with creating a great Agent Development En
 
 ## Preserve cross-feature behavior
 
-- Browserless mode must preserve saved browser descriptors and open their URLs in the system browser. It must not discard or rewrite browser session state merely because Servo is absent.
+- Browserless mode must preserve saved browser descriptors and open their URLs in the system browser. It must not discard or rewrite browser session state merely because the embedded browser is absent.
 - `cagents`, `cagents-ui`, and `cagentsd` are a matched set. Build and exercise them together when their shared behavior changes.
 
 ## Verify the changed surface

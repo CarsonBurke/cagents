@@ -67,7 +67,7 @@ done
 # scripts/release-metadata runs on the system Python.
 [[ -x /usr/bin/python3 ]] || fail 'required command not found: /usr/bin/python3'
 if [[ -z ${CARGO_BUILD_JOBS:-} ]]; then
-    # Servo, SpiderMonkey and the final links each need gigabytes; leave every
+    # Release LTO and the final links each need gigabytes; leave every
     # job about 2 GiB of what is available now.
     available_gib=$(awk '/^MemAvailable:/ { print int($2 / 1048576) }' /proc/meminfo)
     [[ $available_gib =~ ^[0-9]+$ ]] || fail 'cannot read MemAvailable; set CARGO_BUILD_JOBS'

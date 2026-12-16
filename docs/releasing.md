@@ -32,7 +32,7 @@ the publisher require the helper and its notices for sources that include it.
 
 The full archive, Debian package and AppImage also ship the CEF browser host
 with the Chromium runtime it loads; see
-[CEF browser panes](browser-cef.md#packaging). The builder keeps the pinned
+[CEF browser panes](browser.md#packaging). The builder keeps the pinned
 CEF distribution in the cache's `cef/` directory, so only the first build
 downloads it.
 

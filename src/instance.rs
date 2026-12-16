@@ -6185,13 +6185,12 @@ mod tests {
             .with(Observe(seen.clone()));
         crate::test_tracing::with_thread_subscriber(subscriber, || {
             tracing::debug!(target: "net::cookie", "fixture bearer cookie must be filtered");
-            // Pinned Servo emits the complete Cookie header at INFO, including
-            // when a site reads document.cookie, not just during extraction.
+            // Upstream network crates can emit complete Cookie headers at INFO.
             tracing::info!(target: "net::cookie_storage", " === COOKIES SENT: session=fixture-bearer");
             tracing::debug!(target: "net::http_loader", "fixture cookie headers must be filtered");
             tracing::trace!(target: "zbus::message", "fixture secret-store reply must be filtered");
-            // Servo uses `log`, whose events have different callsites from
-            // native tracing events. Exercise the production bridge too.
+            // Dependencies using `log` have different callsites from native
+            // tracing events. Exercise the production bridge too.
             for level in [
                 tracing_log::log::Level::Info,
                 tracing_log::log::Level::Debug,

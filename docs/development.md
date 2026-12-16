@@ -17,9 +17,8 @@ The README's [Run from source](../README.md#run-from-source) section is the
 quick start; this page is the full reference. Repository tooling uses shell
 (POSIX `sh`, plus Bash for the release and benchmark scripts), Python 3, and
 Rust. Python supports build-gate orchestration, script contract tests, offline
-provider fixtures, and native validation tools. The full Servo dependency graph
-also requires Python during its build. Native accessibility probes additionally
-use the system's Python GObject/AT-SPI bindings.
+provider fixtures, and native validation tools. Native accessibility probes
+additionally use the system's Python GObject/AT-SPI bindings.
 
 The Python build tools share `scripts/cargo_artifacts.py` for Cargo JSON and
 binary executable selection. It preserves configured target/output paths,
@@ -56,7 +55,7 @@ dependencies and compiles. Run tasks from anywhere in the checkout.
 | `check:macos:cli`, `check:macos:host`, `check:macos:ui` | Type-check and lint one lane for Apple Silicon macOS on the build host, without a Mac; see [macOS](#macos) |
 | `check:browser-import`, `test:browser-import` | Type-check and lint, or test, the browser's profile import with its desktop keyring, without the browser |
 | `check:dictate`, `test:dictate` | Type-check and lint, or test, the [dictation helper](#feature-boundaries) |
-| `check:cef`, `test:cef` | Type-check and lint, or test, the [CEF browser host](browser-cef.md) |
+| `check:cef`, `test:cef` | Type-check and lint, or test, the [CEF browser host](browser.md) |
 | `check` | `check:isolation`, then `check:cli`, `check:host` and `check:ui`, each admitted to the build host on its own |
 | `check:isolation` | Check, without compiling, that each lane resolves only its own dependency graph ([feature boundaries](#feature-boundaries)) |
 | `check:protocol` | The [IPC source contract](#testing) and its companion checks, against the merge base with `origin/main` or `--base REF` |
@@ -272,16 +271,16 @@ naming `Message`, and an `impl Cagents` block that glues it to the application
 stays behind in `chat_ui`. Start with the boundary that owns your change:
 
 ```sh
-# Control CLI: no UI, Ghostty, SQLite, or Servo graph.
+# Control CLI: no UI, Ghostty, SQLite, or CEF graph.
 mise run check:cli -- --bin cagents
 
-# Terminal daemon: Ghostty/PTY host, no UI or Servo graph.
+# Terminal daemon: Ghostty/PTY host, no UI or CEF graph.
 mise run check:host -- --bin cagentsd
 
-# Browserless UI client: libcosmic, no Ghostty or Servo graph.
+# Browserless UI client: libcosmic, no Ghostty or CEF graph.
 mise run check:ui -- --bin cagents-ui
 
-# Integrated UI client: libcosmic and Servo, no Ghostty graph.
+# Integrated UI client: libcosmic and browser host client, no Ghostty or CEF graph.
 mise run check:browser
 
 # Standalone editor: separate package using the browserless UI graph.
@@ -297,7 +296,7 @@ mise run check:cef
 `mise run check:isolation` checks the rule these comments state without
 compiling anything: it resolves each lane's selection from `mise.toml` with
 `cargo tree` and fails, naming the dependency path, when a lane resolves
-another's graph, such as Ghostty in a UI lane or libcosmic or Servo in the
+another's graph, such as Ghostty in a UI lane or libcosmic or CEF in the
 daemon's, or the application in ceditor or in the transcript crate's lane
 (a dev-dependency back on `cagents-ui` would compile the application for the
 transcript's tests). It first fetches,
@@ -497,7 +496,7 @@ Launch the native UI with `mise run dev`, which runs `scripts/run-development`,
 not a direct `cargo run`:
 
 ```sh
-mise run dev                            # no Servo; saved browser URLs open externally
+mise run dev                            # browserless; saved browser URLs open externally
 mise run dev:browser                    # with the embedded browser
 mise run dev -- --debug --fresh-daemon  # runner options after --
 ```
@@ -509,8 +508,7 @@ directly.
 | --- | --- |
 | `--browserless` | Build without the embedded browser and open saved browser URLs in the system browser |
 | `--dictation` | Build the speech recognition helper beside the UI. A launch without this option can still use a helper already built there. Hot reload does not support this option. |
-| `--cef` | Build the [CEF browser host](browser-cef.md) beside the UI and render browser panes with CEF. This is the default for the integrated browser (`mise run dev:browser`); prepares the pinned CEF distribution on this computer, where the host loads it from. Not with `--browserless` or hot reload. |
-| `--servo` | Render browser panes with Servo instead of CEF, without building the CEF browser host. Not with `--browserless` or hot reload. |
+| `--cef` | Build the [CEF browser host](browser.md) beside the UI and render browser panes with CEF. This is the default for the integrated browser (`mise run dev:browser`); prepares the pinned CEF distribution on this computer, where the host loads it from. Not with `--browserless` or hot reload. |
 | `--hot` | Experimental browserless Linux body-only UI hot reload; requires the exact recorded cargo-hot installation and bubblewrap |
 | `--hot-integrated` | Explicitly select embedded-browser hot reload instead |
 | `--debug` | Opt into local raw stderr tracing/panic output and Rust backtraces (`CAGENTS_LOCAL_DEBUG=1`, `cagents=debug,cagentsd=debug,warn`); an explicit `RUST_LOG` or `RUST_BACKTRACE` takes precedence |
@@ -548,8 +546,8 @@ How the runner works:
   slot of the [build gate](#sharing-a-host-between-several-checkouts), then
   runs them from the target directory Cargo reports, so configured target
   directories are honored.
-  UI-only compilation never builds Ghostty; daemon-only compilation never
-  builds libcosmic or Servo.
+  UI-only compilation never builds Ghostty or CEF; daemon-only compilation never
+  builds libcosmic or CEF.
 - A launch with nothing to build skips the gate and starts at once, printing
   `The matched set is already built for this checkout; skipping the build.`
   See [Up-to-date launches](#up-to-date-launches).
@@ -787,7 +785,7 @@ once; building them does. Each checkout compiles its own matched set through
 gate and start in seconds; see [Up-to-date launches](#up-to-date-launches).
 
 The browserless UI keeps saved browser descriptors and opens their URLs through
-the system browser instead of compiling Servo.
+the system browser without building the CEF browser host.
 
 ### Experimental hot reload
 
@@ -1956,8 +1954,7 @@ the reported test count before relying on a green run.
 The jobs setting is not a hard process or memory limit. In the pinned
 dependencies, parallel `cc` builds share Cargo's jobserver; CMake uses it for
 supported Makefile builds and otherwise may start a separate pool based on
-`NUM_JOBS`. SpiderMonkey's Make 4.4 compatibility path also starts a separate
-pool sized by `NUM_JOBS`, potentially approaching twice the Cargo job count.
+`NUM_JOBS`.
 Zig has no jobserver client, so `ghostty-vt-sys` bounds `zig build -j` by the
 jobserver tokens free when it starts; it builds once per cache key. A single compiler or
 linker can still need substantial RAM. The reduced dependency debug information
@@ -1966,7 +1963,7 @@ and optimized `dev-runtime` dependencies are intentional.
 Rust, C/C++, Zig, and linker allocations consume **system RAM**, not GPU VRAM.
 Lowering Cargo concurrency does not reclaim memory held by other workloads or
 guarantee a build fits when RAM and swap are already under pressure. Browserless
-lanes avoid the large Servo/SpiderMonkey graph when embedded-browser behavior is
+lanes skip building the CEF browser host when embedded-browser behavior is
 not being changed.
 
 ### Memory limits
@@ -1980,10 +1977,9 @@ command and its children in a systemd scope limited to 16 GiB of memory
 137. The swap limit matters as much as the memory one, because without it a
 runaway just moves into swap. For scale, the whole UI lib test binary peaks at
 about 3 GiB and the host one at about 1 GiB. A native evidence session with 8 busy
-chats and 6 long terminals peaked at about 800 MiB, and the integrated app at about
-8 GiB after ten loads of deliberately heavy pages, apparently because Servo kept
-pages it had navigated away from. A long integrated session on heavy sites can reach
-the limit. The notice names the app and how to raise it.
+chats and 6 long terminals peaked at about 800 MiB. A long integrated session
+with many heavy sites can still reach the limit. The notice names the app and
+how to raise it.
 
 `scripts/cargo-gate test` and `bench` run under it, inside a held slot too, as do
 `scripts/test-lib`, the app in `scripts/run-development`, `--instance` included,
@@ -3119,8 +3115,7 @@ plain SSH. It runs headless: KWin's virtual backend hosts a nested niri session,
 driven by `niri-harness`, running `scripts/run-development --browserless`.
 `build SIDE CHECKOUT --integrated` (or `pair --integrated`) builds that side's UI
 with the embedded browser and the CEF browser host (when present in the
-checkout), and its sessions run the runner without `--browserless` (using CEF by
-default; `--servo` selects Servo without building the CEF host, and `--cef`
+checkout), and its sessions run the runner without `--browserless` (`--cef`
 passes `--cef` explicitly). The fixture records web
 links handed to the desktop portal or `xdg-open` in `state/opened-urls`.
 Add `start SIDE --instance NAME` to opt a new task into a named instance.

@@ -211,7 +211,7 @@ also installs `/etc/apparmor.d/cagents-browser` (from
 unprivileged user namespaces without shipping a SUID `chrome-sandbox`;
 site-local additions belong in `/etc/apparmor.d/local/cagents-browser`.
 
-A separately named **browserless** package, without the embedded Servo browser,
+A separately named **browserless** package, without the embedded browser,
 can be installed alongside the full package. It uses
 `/usr/libexec/cagents-browserless`, exposes `/usr/bin/cagents-browserless`, and
 installs separately identified desktop and AppStream metadata:

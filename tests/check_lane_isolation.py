@@ -11,7 +11,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts/check-lane-isolation"
 # Stand-ins named like the real graphs' marker packages.
-MARKERS = ("libcosmic", "ghostty-vt-sys", "servo", "rusqlite", "cef-dll-sys", "iced_renderer")
+MARKERS = ("libcosmic", "ghostty-vt-sys", "rusqlite", "cef-dll-sys", "iced_renderer")
 VARS = {
     "cli": "--no-default-features --package cagents --package cagents-cli",
     "host": "--no-default-features --package cagents --package cagents-host --features cagents/host",
@@ -58,10 +58,9 @@ class LaneIsolationTests(unittest.TestCase):
         }, workspace=True)
         # The application talks to the CEF browser host through its crate
         # without the engine.
-        self.package("crates/cagents-ui", "cagents-ui", features={"browser": ["dep:servo", "dep:browser-host"]},
+        self.package("crates/cagents-ui", "cagents-ui", features={"browser": ["dep:browser-host"]},
                      dependencies={
             "cagents": '{ path = "../..", default-features = false, features = ["ui"] }',
-            "servo": '{ path = "../../markers/servo", optional = true }',
             "browser-host": '{ path = "../browser-host", default-features = false, optional = true }',
         })
         self.package("crates/cagents-cli", "cagents-cli", dependencies={
@@ -174,11 +173,11 @@ class LaneIsolationTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn("the host lane resolves libcosmic (libcosmic)", result.stderr)
 
-    def test_the_browserless_editor_must_not_resolve_servo(self):
-        self.write_vars(dict(VARS, editor="--package editor --package cagents-ui --features cagents-ui/browser"))
+    def test_the_browserless_editor_must_not_resolve_cef(self):
+        self.write_vars(dict(VARS, editor="--package editor --package browser-host --features browser-host/engine"))
         result = self.run_check()
         self.assertEqual(result.returncode, 1)
-        self.assertIn("the editor lane resolves Servo (servo)", result.stderr)
+        self.assertIn("the editor lane resolves CEF (cef-dll-sys)", result.stderr)
 
     def test_a_dev_dependency_counts_because_the_lane_compiles_tests(self):
         manifest = self.root / "crates/dictate/Cargo.toml"
