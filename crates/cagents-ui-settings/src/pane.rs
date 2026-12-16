@@ -362,6 +362,8 @@ pub struct SettingsContext<'a> {
     /// Every provider, in the order the app lists them, and how it stands.
     pub providers: Vec<(agent::Provider, Cow<'a, str>)>,
     pub updates: UpdateSummary,
+    /// How CEF browser frames are currently drawn, if a CEF host has reported it.
+    pub browser_frames: Option<Cow<'a, str>>,
     pub testing_notification: bool,
     pub dictation: DictationSettings<'a>,
     /// How wide the workspace's panes are laid out, for saying how many fit
@@ -517,56 +519,70 @@ fn settings_category_controls<'a>(
                         .into(),
                 );
             }
+            let mut fields = vec![setting_field(
+                "Window version",
+                "The application build running in this window.",
+                design::body(version).into(),
+            )];
+            if let Some(browser_frames) = &context.browser_frames {
+                fields.push(
+                    setting_field(
+                        "Browser frames",
+                        "How in-app browser pages are drawn.",
+                        design::body(browser_frames.as_ref().to_owned())
+                            .wrapping(iced::widget::text::Wrapping::Word)
+                            .width(Length::Fill)
+                            .into(),
+                    )
+                    .keywords("cef software gpu rendering"),
+                );
+            }
+            fields.push(setting_field(
+                "Updates",
+                match updates.apply_blocker {
+                    Some(reason) => format!("{} {reason}", updates.detail),
+                    None => updates.detail.clone(),
+                },
+                {
+                    let row = widget::row::with_children(update_row)
+                        .align_y(Alignment::Center)
+                        .spacing(space::S)
+                        .width(Length::Fill);
+                    // The command is shown, across the whole field,
+                    // as well as copied: the person sees what they
+                    // will run.
+                    match &updates.installer {
+                        Some((_, command)) => widget::column::with_children(vec![
+                            row.into(),
+                            design::body(command.clone())
+                                .font(iced::Font::MONOSPACE)
+                                .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+                                .width(Length::Fill)
+                                .into(),
+                        ])
+                        .spacing(space::S)
+                        .width(Length::Fill)
+                        .into(),
+                        None => row.into(),
+                    }
+                },
+            ));
+            fields.push(
+                settings_widgets::toggle(
+                    "Check for updates automatically",
+                    "Look for a new release at startup and every six hours. A check that cannot reach the server is retried quietly; only one you ask for reports a failure.",
+                    draft.check_for_updates,
+                    |enabled| Action::SettingsChanged {
+                        field: SettingsField::CheckForUpdates,
+                        value: enabled.to_string(),
+                    },
+                )
+                .keywords("check_for_updates"),
+            );
             vec![settings_group(
                 "cagents",
                 "The build you are running and how it stays current.",
-                vec![
-                    setting_field(
-                        "Window version",
-                        "The application build running in this window.",
-                        design::body(version).into(),
-                    ),
-                    setting_field(
-                        "Updates",
-                        match updates.apply_blocker {
-                            Some(reason) => format!("{} {reason}", updates.detail),
-                            None => updates.detail.clone(),
-                        },
-                        {
-                            let row = widget::row::with_children(update_row)
-                                .align_y(Alignment::Center)
-                                .spacing(space::S)
-                                .width(Length::Fill);
-                            // The command is shown, across the whole field,
-                            // as well as copied: the person sees what they
-                            // will run.
-                            match &updates.installer {
-                                Some((_, command)) => widget::column::with_children(vec![
-                                    row.into(),
-                                    design::body(command.clone())
-                                        .font(iced::Font::MONOSPACE)
-                                        .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
-                                        .width(Length::Fill)
-                                        .into(),
-                                ])
-                                .spacing(space::S)
-                                .width(Length::Fill)
-                                .into(),
-                                None => row.into(),
-                            }
-                        },
-                    ),
-                    settings_widgets::toggle(
-                        "Check for updates automatically",
-                        "Look for a new release at startup and every six hours. A check that cannot reach the server is retried quietly; only one you ask for reports a failure.",
-                        draft.check_for_updates,
-                        |enabled| Action::SettingsChanged {
-                            field: SettingsField::CheckForUpdates,
-                            value: enabled.to_string(),
-                        },
-                    )
-                    .keywords("check_for_updates"),
-                ],
+                fields,
             )]
         }
         SettingsCategory::Accounts => {
@@ -2802,6 +2818,7 @@ mod keyboard_table_tests {
                 apply_blocker: None,
                 detail: String::new(),
             },
+            browser_frames: None,
             testing_notification: false,
             dictation,
             workspace_width: 0.0,
@@ -3375,6 +3392,61 @@ mod keyboard_table_tests {
             .len(),
             2,
             "filter controls and fixed Reset font size remain visible"
+        );
+    }
+
+    #[test]
+    fn about_shows_browser_frames_diagnostic_only_when_reported() {
+        use iced::advanced::{Layout, layout, mouse, widget::Tree};
+
+        let render_labels = |query: &str, browser_frames: Option<&str>| -> Vec<String> {
+            let renderer = ui_controls::accessibility_probe::headless_renderer();
+            let draft = SettingsDraft::from_settings(&AppSettings::default());
+            let invalid = HashMap::new();
+            let mut context = test_context(&invalid, DictationSettings::default());
+            context.browser_frames = browser_frames.map(Cow::Borrowed);
+            let mut element =
+                settings_layout(SettingsCategory::About, &draft, query, &context, 900.0);
+            let mut tree = Tree::new(element.as_widget());
+            let node = element.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(iced::Size::ZERO, iced::Size::new(900.0, 4000.0)),
+            );
+            let nodes = element.as_widget().a11y_nodes(
+                Layout::new(&node),
+                &tree,
+                mouse::Cursor::Unavailable,
+            );
+            nodes
+                .root()
+                .iter()
+                .chain(nodes.children())
+                .filter_map(|node| node.node().label().map(ToOwned::to_owned))
+                .collect()
+        };
+
+        let without = render_labels("", None);
+        assert!(
+            !without.iter().any(|label| label.contains("Browser frames")),
+            "{without:#?}"
+        );
+
+        let diagnostic = "software (Chromium drew no frame on the GPU)";
+        let with = render_labels("", Some(diagnostic));
+        assert!(
+            with.iter().any(|label| label.contains("Browser frames")),
+            "{with:#?}"
+        );
+        assert!(
+            with.iter().any(|label| label.contains(diagnostic)),
+            "{with:#?}"
+        );
+
+        let searched = render_labels("software", Some(diagnostic));
+        assert!(
+            searched.iter().any(|label| label.contains(diagnostic)),
+            "{searched:#?}"
         );
     }
 }

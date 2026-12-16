@@ -70,7 +70,11 @@ Chromium's subprocesses.
   a GPU pane in software, as it does with its GPU compositing off, the
   pane goes on in shared memory without reopening. Setting
   `CAGENTS_BROWSER_FRAMES=software` forces software frames, without the
-  check, for tests and native evidence of that path.
+  check, for tests and native evidence of that path. Once the host
+  decides whether frames are drawn on the GPU or in software (and if
+  Chromium or a pane later falls back to software), it reports the active
+  mode and reason (`Event::Ready.frames` / `Event::FrameMode`), which
+  Settings → About displays as **Browser frames**.
 - In the UI, one client thread serves every CEF pane. It imports the
   buffers through `zwp_linux_dmabuf_v1` on a Wayland queue of its own and
   attaches them to the pane's child surface, which is placed and clipped as

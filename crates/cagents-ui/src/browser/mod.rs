@@ -60,6 +60,12 @@ pub struct AgentPane {
 /// such as Servo, which is also integrated.
 pub const AGENT_ENGINE_NEEDED: &str = "This browser engine can't open agents' pages";
 
+/// How CEF browser frames are currently drawn, if the CEF host has reported it,
+/// for Settings → About diagnostics (#8090).
+pub(crate) fn frame_mode_diagnostic() -> Option<String> {
+    cef::frame_mode_diagnostic()
+}
+
 /// Whether this process's engine runs each agent's pages in a profile of its
 /// own. Servo has one profile for every page, so it opens no agent's pane.
 pub fn separates_profiles() -> bool {

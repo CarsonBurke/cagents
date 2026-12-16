@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 
 /// Bumped with every incompatible change. The UI and host are built together,
 /// so a mismatch means a stale executable, which the UI refuses.
-pub const PROTOCOL_VERSION: u32 = 15;
+pub const PROTOCOL_VERSION: u32 = 16;
 
 /// The environment variable naming the host's end of the socket pair, as a
 /// file descriptor number the host inherits.
@@ -758,6 +758,26 @@ impl Unsandboxed {
     }
 }
 
+/// How the pane host draws browser frames, for the UI's About/diagnostics
+/// surface (issue #8090).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum FrameMode {
+    /// Frames are drawn on the GPU and copied into DMA-BUFs on `device`.
+    Gpu { device: String },
+    /// Frames are drawn in software and shared in memory, for `reason`.
+    Software { reason: String },
+}
+
+impl FrameMode {
+    fn bound(&mut self) {
+        match self {
+            Self::Gpu { device } => clip(device, MAX_TEXT),
+            Self::Software { reason } => clip(reason, MAX_TEXT),
+        }
+    }
+}
+
 /// What the host tells the UI.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -771,6 +791,14 @@ pub enum Event {
         /// from a host of another version, which the UI refuses anyway.
         #[serde(default)]
         sandbox: Sandbox,
+        /// How frames are drawn, if already decided at connect time.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        frames: Option<FrameMode>,
+    },
+    /// How the pane host draws frames, sent once decided after the startup
+    /// GPU check or if Chromium switches to software frames in place.
+    FrameMode {
+        mode: FrameMode,
     },
     /// One buffer of a pane's pool, with its descriptors attached. The
     /// pool's buffers all precede its first [`Event::Frame`].
@@ -1077,8 +1105,14 @@ impl Event {
     /// The event with its text cut to fit one message.
     pub fn bounded(mut self) -> Self {
         match &mut self {
-            Self::Ready { engine: text, .. }
-            | Self::Title {
+            Self::Ready { engine, frames, .. } => {
+                clip(engine, MAX_TEXT);
+                if let Some(mode) = frames {
+                    mode.bound();
+                }
+            }
+            Self::FrameMode { mode } => mode.bound(),
+            Self::Title {
                 title: Some(text), ..
             }
             | Self::Terminated { reason: text, .. }
@@ -1165,6 +1199,7 @@ impl Event {
             | Self::Closed { pane } => Some(*pane),
             Self::Failed { pane, .. } => *pane,
             Self::Ready { .. }
+            | Self::FrameMode { .. }
             | Self::FrameCheck { .. }
             | Self::Pong { .. }
             | Self::Snapshot { .. }
@@ -1187,6 +1222,7 @@ mod tests {
                 why: Unsandboxed::AppArmor,
                 notify: true,
             },
+            frames: None,
         };
         let text = serde_json::to_string(&ready).unwrap();
         assert!(
@@ -1203,6 +1239,7 @@ mod tests {
                 protocol: 3,
                 engine: "CEF".into(),
                 sandbox: Sandbox::On,
+                frames: None,
             }
         );
     }
@@ -1953,5 +1990,52 @@ mod tests {
             let text = serde_json::to_string(&reply).unwrap();
             assert_eq!(serde_json::from_str::<Request>(&text).unwrap(), reply);
         }
+    }
+
+    #[test]
+    fn frame_mode_round_trips_and_is_bounded() {
+        let gpu = Event::FrameMode {
+            mode: FrameMode::Gpu {
+                device: "AMD Radeon RX 7700S".into(),
+            },
+        };
+        let software = Event::FrameMode {
+            mode: FrameMode::Software {
+                reason: "Chromium drew no frame on the GPU".into(),
+            },
+        };
+        let ready = Event::Ready {
+            protocol: PROTOCOL_VERSION,
+            engine: "CEF 158".into(),
+            sandbox: Sandbox::On,
+            frames: Some(FrameMode::Software {
+                reason: "x".repeat(MAX_TEXT * 2),
+            }),
+        };
+        for event in [gpu, software] {
+            let text = serde_json::to_string(&event).unwrap();
+            assert_eq!(serde_json::from_str::<Event>(&text).unwrap(), event);
+            assert_eq!(event.pane(), None);
+        }
+        let Event::Ready {
+            frames: Some(FrameMode::Software { reason }),
+            ..
+        } = ready.bounded()
+        else {
+            unreachable!()
+        };
+        assert!(reason.len() <= MAX_TEXT);
+        let Event::FrameMode {
+            mode: FrameMode::Gpu { device },
+        } = (Event::FrameMode {
+            mode: FrameMode::Gpu {
+                device: "g".repeat(MAX_TEXT * 2),
+            },
+        })
+        .bounded()
+        else {
+            unreachable!()
+        };
+        assert!(device.len() <= MAX_TEXT);
     }
 }
