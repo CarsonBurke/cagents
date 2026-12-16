@@ -1092,8 +1092,11 @@ html:has(.screenshot-viewer[open]) {
 
 /* The window starts within a laptop's first screen, so the page opens on
    the app as well as the headline. */
+/* Each hero is its own stack, so the stage's glow paints beneath the copy
+   above it as well as beneath the window. */
 .hero {
   display: grid;
+  isolation: isolate;
   gap: clamp(2.5rem, 4vw, 3.5rem);
   padding-top: clamp(3rem, 5vw, 4.5rem);
 }
@@ -1175,7 +1178,6 @@ html:has(.screenshot-viewer[open]) {
   --edge: rgb(255 133 73 / 0.23);
   --dot: rgb(255 176 142 / 0.22);
   position: relative;
-  isolation: isolate;
   padding: 0 max(var(--gutter), (100% - 1240px) / 2) clamp(3.5rem, 8vw, 6rem);
 }
 
@@ -1324,6 +1326,7 @@ main > .section:has(+ .closing) {
 
 .page-hero {
   display: grid;
+  isolation: isolate;
   gap: clamp(2.5rem, 5vw, 4rem);
   padding-top: clamp(2.5rem, 6vw, 4.5rem);
 }
@@ -1348,8 +1351,9 @@ main > .section:has(+ .closing) {
   padding-bottom: clamp(0.5rem, 2vw, 1.5rem);
 }
 
-/* A square or tall capture sits beside the copy on wide screens; a wide one
-   stays below it, on the band the home page's hero uses. */
+/* A square or tall capture sits beside the copy on wide screens, on a card
+   of its own rather than the glow; a wide one stays below it, in the glow the
+   home page's hero uses. */
 @media (min-width: 960px) {
   .page-hero:not(.wide, .hub-hero) {
     grid-template-columns: minmax(0, 5fr) minmax(0, 6fr);
@@ -1368,6 +1372,11 @@ main > .section:has(+ .closing) {
     border: 1px solid var(--stage-line);
     border-radius: 20px;
     background: var(--stage);
+  }
+
+  .page-hero:not(.wide, .hub-hero) .hero-stage::before,
+  .page-hero:not(.wide, .hub-hero) .hero-stage::after {
+    content: none;
   }
 }
 

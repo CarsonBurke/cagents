@@ -12,7 +12,7 @@ const download = (label, page) =>
 // A page's install action for the visitor's system: their download, named by
 // its platform, or the download page. Phones and tablets get none.
 export function installButtons() {
-  return `<a class="button primary" data-for="other" href="/${DOWNLOAD_PATH}">Download cagents</a>
+  return `<a class="button primary" data-for="other" href="/${DOWNLOAD_PATH}">${icon("download")}Download cagents</a>
             <a class="button primary" data-for="linux" href="%%linux.href%%" aria-label="%%linux.button%%">${icon("download")}Linux</a>
             <a class="button primary" data-for="mac" href="%%mac.href%%" aria-label="%%mac.button%%">${icon("download")}macOS</a>`;
 }
