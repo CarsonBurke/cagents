@@ -417,7 +417,7 @@ UNSHIPPED = re.compile(
 # forbids deleting or moving them, so notes for the next release must not start
 # there. v0.2.5's Linux build ran Ghostty code compiled for the build host's CPU
 # and crashed with SIGILL on the draft job's runner.
-ABANDONED_TAGS = frozenset({"v0.2.5", "v0.2.7", "v0.2.10", "v0.2.11", "v0.2.13", "v0.2.14", "v0.2.16"})
+ABANDONED_TAGS = frozenset({"v0.2.5", "v0.2.7", "v0.2.10", "v0.2.11", "v0.2.13", "v0.2.14", "v0.2.16", "v0.2.17"})
 # The curated summaries, read from the released source itself: its metadata is
 # signed before main could be consulted.
 RELEASES_PATH = "website/releases.json"
