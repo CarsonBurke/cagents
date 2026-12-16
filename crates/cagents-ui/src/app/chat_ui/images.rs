@@ -1311,6 +1311,8 @@ struct Entry {
     preview: Option<iced::widget::image::Handle>,
     /// Every pixel, read while the entry is shown.
     full: Option<iced::widget::image::Handle>,
+    /// GPU-safe tile grid when `full` exceeds one atlas tile (`> IMAGE_TILE_SIZE`).
+    full_tiled: Option<cagents_ui_kit::image_surface::TiledImage>,
     /// Why the whole picture could not be read.
     error: Option<String>,
     /// Why the app's stored copy of it couldn't be read, as its last whole
@@ -1338,6 +1340,8 @@ impl Entry {
         let cached = runtime.presentation_cache().get(runtime.cache_key(item));
         let preview = cached.and_then(|cached| cached.image.clone());
         let whole = preview.is_some() && cached.is_some_and(|cached| cached.image_whole);
+        let full = preview.clone().filter(|_| whole);
+        let full_tiled = full.as_ref().and_then(tiled_if_large);
         Some(Self {
             id: runtime.cache_key(item).to_owned(),
             row: Some(runtime.row_target(item)),
@@ -1355,7 +1359,8 @@ impl Entry {
                     .into_owned()
             },
             label: tiles::label(&item.content, position + 1),
-            full: preview.clone().filter(|_| whole),
+            full,
+            full_tiled,
             preview,
             error: None,
             unreadable: None,
@@ -1374,6 +1379,17 @@ impl Entry {
     fn shown(&self) -> Option<&iced::widget::image::Handle> {
         self.full.as_ref().or(self.preview.as_ref())
     }
+
+    fn set_full(&mut self, full: Option<iced::widget::image::Handle>) {
+        self.full_tiled = full.as_ref().and_then(tiled_if_large);
+        self.full = full;
+    }
+}
+
+fn tiled_if_large(
+    handle: &iced::widget::image::Handle,
+) -> Option<cagents_ui_kit::image_surface::TiledImage> {
+    cagents_ui_kit::image_surface::TiledImage::from_handle(handle).filter(|tiled| tiled.is_tiled())
 }
 #[derive(Clone)]
 enum ViewerSource {
@@ -1468,6 +1484,7 @@ impl Gallery {
                     .unwrap_or_default(),
                 label: format!("{} · {}", device.unwrap_or("This device"), path.display()),
                 preview: None,
+                full_tiled: tiled_if_large(&handle),
                 full: Some(handle),
                 error: None,
                 unreadable: None,
@@ -1516,6 +1533,7 @@ impl Gallery {
                 path: String::new(),
                 label: attachment.label(),
                 preview: None,
+                full_tiled: tiled_if_large(&handle),
                 full: Some(handle),
                 error: None,
                 unreadable: None,
@@ -1674,7 +1692,9 @@ impl Gallery {
                         && let Some(fresh) = Entry::of(runtime, item, position)
                     {
                         entry.preview = fresh.preview;
-                        entry.full = entry.full.take().or(fresh.full);
+                        if entry.full.is_none() {
+                            entry.set_full(fresh.full);
+                        }
                     }
                     entries.extend(entry);
                 } else {
@@ -1713,7 +1733,7 @@ impl Gallery {
         self.reading = None;
         for entry in &mut self.entries {
             entry.preview = None;
-            entry.full = None;
+            entry.set_full(None);
             entry.error = None;
         }
     }
@@ -1791,7 +1811,7 @@ impl Gallery {
     #[cfg(test)]
     pub(in crate::app) fn read_again_here(&mut self) {
         let entry = &mut self.entries[self.selected];
-        entry.full = None;
+        entry.set_full(None);
         entry.error = None;
         let viewed = self.source().expect("a picture to read").read();
         self.serial = next_viewer_serial();
@@ -1825,7 +1845,7 @@ impl Gallery {
                     entry.unreadable = None;
                 }
                 match loaded {
-                    Loaded::Ready(handle) => entry.full = Some(handle),
+                    Loaded::Ready(handle) => entry.set_full(Some(handle)),
                     Loaded::Failed(error) => entry.error = Some(error),
                     Loaded::Unavailable | Loaded::Deferred(_) => {
                         entry.error = Some("This image could not be read at full size.".into());
@@ -1859,7 +1879,7 @@ impl Gallery {
         // Only the shown picture is held whole, unless it is all there is.
         let entry = &mut self.entries[self.selected];
         if entry.source.is_some() {
-            entry.full = None;
+            entry.set_full(None);
         }
         self.reading = None;
         self.serial = 0;
@@ -1874,6 +1894,7 @@ impl Gallery {
         self.read(host)
     }
     fn reset_view(&mut self) {
+        self.geometry.tiled_offset.set(iced::Vector::default());
         self.set_view(Default::default());
     }
     /// Draws the picture with `state`'s zoom and pan from the next frame.
@@ -1891,7 +1912,17 @@ impl Gallery {
         let state = self.geometry.state.get();
         // Unmeasured, nothing has panned yet, so recentering loses nothing.
         let (fitted, bounds) = self.geometry.measure.get().unwrap_or_default();
-        self.set_view(state.zoomed(factor, MIN_ZOOM, MAX_ZOOM, fitted, bounds));
+        let next = state.zoomed(factor, MIN_ZOOM, MAX_ZOOM, fitted, bounds);
+        let ratio = next.scale() / state.scale().max(f32::EPSILON);
+        let offset = self.geometry.tiled_offset.get();
+        let axis = |o: f32, f: f32, b: f32| {
+            if f * next.scale() > b { o * ratio } else { 0.0 }
+        };
+        self.geometry.tiled_offset.set(iced::Vector::new(
+            axis(offset.x, fitted.width, bounds.width),
+            axis(offset.y, fitted.height, bounds.height),
+        ));
+        self.set_view(next);
     }
     /// The zoom relative to the fitted picture.
     pub(in crate::app) fn zoom_scale(&self) -> f32 {
@@ -2166,21 +2197,34 @@ impl Gallery {
         );
         let canvas: Element<'_, Message> = match (entry.shown(), image) {
             (Some(handle), Some(image)) => {
-                let viewer: Element<'_, Message> = iced::widget::image::Viewer::new(handle.clone())
-                    .width(Length::Fill)
-                    .height(Length::Fill)
-                    .content_fit(canvas::CONTENT_FIT)
-                    .min_scale(MIN_ZOOM)
-                    .max_scale(MAX_ZOOM)
-                    .into();
-                crate::interaction::context_menu(
+                let surface: Element<'_, Message> = if let Some(tiled) = &entry.full_tiled {
+                    canvas::resettable_tiled(
+                        self.reset,
+                        self.geometry.clone(),
+                        host,
+                        tiled.clone(),
+                        MIN_ZOOM,
+                        MAX_ZOOM,
+                    )
+                } else {
+                    let viewer: Element<'_, Message> =
+                        iced::widget::image::Viewer::new(handle.clone())
+                            .width(Length::Fill)
+                            .height(Length::Fill)
+                            .content_fit(canvas::CONTENT_FIT)
+                            .min_scale(MIN_ZOOM)
+                            .max_scale(MAX_ZOOM)
+                            .into();
                     canvas::resettable(
                         self.reset,
                         self.geometry.clone(),
                         host,
                         handle.clone(),
                         viewer,
-                    ),
+                    )
+                };
+                crate::interaction::context_menu(
+                    surface,
                     clipboard::menu(
                         image,
                         entry.file_path().is_some(),
@@ -3459,6 +3503,7 @@ mod tests {
                 1,
                 vec![0, 0, 0, 255],
             )),
+            full_tiled: None,
             error: None,
             unreadable: None,
             source: None,
@@ -3611,6 +3656,7 @@ mod tests {
             label: id.into(),
             preview: Some(pixels()),
             full: None,
+            full_tiled: None,
             error: None,
             unreadable: None,
             source: Some(Arc::new(chat::Item {
@@ -3761,6 +3807,7 @@ mod tests {
             label: "Image 1".into(),
             preview,
             full: None,
+            full_tiled: None,
             error: None,
             unreadable: None,
             source: Some(Arc::new(chat::Item {
@@ -3836,6 +3883,7 @@ mod tests {
             label: id.into(),
             preview: Some(pixels()),
             full: None,
+            full_tiled: None,
             error: None,
             unreadable: None,
             source: Some(Arc::new(chat::Item {

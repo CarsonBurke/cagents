@@ -1,10 +1,14 @@
 //! Format checks for limits the image reader cannot apply at construction.
-use super::{MAX_DECODE_BYTES, MAX_PIXELS};
+use super::{MAX_DECODE_BYTES, MAX_PIXELS, MAX_SIDE};
 use image::{ColorType, ImageDecoder, ImageFormat, metadata::Orientation};
 use std::io::Cursor;
 
 pub(super) fn fits(width: u32, height: u32) -> bool {
-    width > 0 && height > 0 && u64::from(width) * u64::from(height) <= MAX_PIXELS
+    width > 0
+        && height > 0
+        && width <= MAX_SIDE
+        && height <= MAX_SIDE
+        && u64::from(width) * u64::from(height) <= MAX_PIXELS
 }
 
 pub(super) fn decoder(bytes: &[u8]) -> Option<(impl ImageDecoder + '_, Option<Orientation>)> {
@@ -40,8 +44,8 @@ pub(super) fn decoder(bytes: &[u8]) -> Option<(impl ImageDecoder + '_, Option<Or
     let mut reader = image::ImageReader::with_format(Cursor::new(bytes), format);
     let mut limits = image::Limits::default();
     limits.max_alloc = Some(MAX_DECODE_BYTES);
-    limits.max_image_width = Some(MAX_PIXELS as u32);
-    limits.max_image_height = Some(MAX_PIXELS as u32);
+    limits.max_image_width = Some(MAX_SIDE);
+    limits.max_image_height = Some(MAX_SIDE);
     reader.limits(limits);
     let decoder = reader.into_decoder().ok()?;
     if let Some((width, height)) = ico_size {

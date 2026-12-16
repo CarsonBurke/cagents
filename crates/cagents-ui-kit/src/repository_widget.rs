@@ -725,6 +725,11 @@ pub enum RepositoryAction {
         card: CardId,
         zoom: crate::editor::PdfZoom,
     },
+    /// The reader changed how an image is sized in the native file viewer.
+    ImageZoom {
+        card: CardId,
+        zoom: crate::editor::ImageZoom,
+    },
     PdfPageRendered {
         card: CardId,
         request: u64,
@@ -1117,6 +1122,7 @@ impl RepositoryAction {
             | Self::PdfPage { card, .. }
             | Self::PdfTone { card, .. }
             | Self::PdfZoom { card, .. }
+            | Self::ImageZoom { card, .. }
             | Self::PdfPageRendered { card, .. } => *card,
             Self::ReviewLine { identity, .. }
             | Self::DiffAnnotations { identity, .. }
@@ -3024,9 +3030,9 @@ enum DocumentState {
         /// selected row when that row is a symbolic link. See
         /// [`LoadedFile::source`].
         source: PathBuf,
-        handle: iced::widget::image::Handle,
-        width: u32,
-        height: u32,
+        image: crate::image_surface::TiledImage,
+        file_bytes: u64,
+        zoom: crate::editor::ImageZoom,
     },
     /// A paged document. `path` is the file the pages are read from, because
     /// no document bytes are kept in this process: each page is rendered by a
@@ -9284,18 +9290,31 @@ impl RepositoryRuntime {
                             FileContent::Image {
                                 width,
                                 height,
-                                rgba,
+                                file_bytes,
+                                has_transparency,
+                                tiles,
                             },
-                    }) => DocumentState::Image {
-                        source,
-                        handle: iced::widget::image::Handle::from_rgba(
-                            width,
-                            height,
-                            iced::advanced::graphics::core::Bytes::from_owner(rgba),
-                        ),
-                        width,
-                        height,
-                    },
+                    }) => {
+                        let zoom = match &self.document {
+                            DocumentState::Image {
+                                source: existing,
+                                zoom,
+                                ..
+                            } if existing == &source => *zoom,
+                            _ => crate::editor::ImageZoom::default_for(width, height),
+                        };
+                        DocumentState::Image {
+                            source,
+                            image: crate::image_surface::TiledImage::from_tiles(
+                                width,
+                                height,
+                                has_transparency,
+                                tiles,
+                            ),
+                            file_bytes,
+                            zoom,
+                        }
+                    }
                     Ok(LoadedFile {
                         source,
                         content: FileContent::Pdf { pages, page, copy },
@@ -9447,6 +9466,12 @@ impl RepositoryRuntime {
                     tone,
                     zoom,
                 })
+            }
+            RepositoryAction::ImageZoom { card: _, zoom } => {
+                if let DocumentState::Image { zoom: current, .. } = &mut self.document {
+                    *current = zoom;
+                }
+                Task::none()
             }
             RepositoryAction::PdfPage {
                 card,
@@ -13676,22 +13701,11 @@ fn editor_surface(card: CardId, runtime: &RepositoryRuntime) -> Element<'_, Repo
         DocumentState::ReadOnly { path, reason } => read_only_state(path, reason),
         DocumentState::Editable(document) => editable_document_view(card, runtime, document),
         DocumentState::Image {
-            handle,
-            width,
-            height,
+            image,
+            file_bytes,
+            zoom,
             source: _,
-        } => crate::interaction::tooltip(
-            widget::container(
-                iced::widget::image(handle.clone())
-                    .content_fit(iced::ContentFit::Contain)
-                    .width(Length::Fill)
-                    .height(Length::Fill),
-            )
-            .padding(space::M)
-            .width(Length::Fill)
-            .height(Length::Fill),
-            format!("{width} × {height} pixels"),
-        ),
+        } => image_document_view(card, image, *file_bytes, *zoom),
         DocumentState::Pdf {
             source: _,
             path: _,
@@ -13746,6 +13760,158 @@ fn editor_surface(card: CardId, runtime: &RepositoryRuntime) -> Element<'_, Repo
         .width(Length::Fill)
         .height(Length::Fill)
         .into()
+}
+
+/// A raster or SVG image with fit/zoom controls, visible dimensions, and
+/// seamless GPU-safe tiled rendering.
+fn image_document_view<'a>(
+    card: CardId,
+    image: &'a crate::image_surface::TiledImage,
+    file_bytes: u64,
+    zoom: crate::editor::ImageZoom,
+) -> Element<'a, RepositoryAction> {
+    let metadata = if file_bytes > 0 {
+        format!(
+            "{} × {} · {}",
+            image.width,
+            image.height,
+            crate::image_surface::format_byte_size(file_bytes)
+        )
+    } else {
+        format!("{} × {}", image.width, image.height)
+    };
+
+    let mode_button = |label: &'static str,
+                       tip: &'static str,
+                       target: crate::editor::ImageZoom|
+     -> Element<'a, RepositoryAction> {
+        let selected = zoom == target;
+        crate::interaction::tooltip(
+            widget::button::custom(
+                widget::container(
+                    crate::design::caption(label).wrapping(iced::widget::text::Wrapping::None),
+                )
+                .height(Length::Fill)
+                .align_y(Alignment::Center),
+            )
+            .padding([0.0, space::S])
+            .height(crate::design::COMPACT_CONTROL_SIZE)
+            .class(crate::ui_controls::control_style(selected, None))
+            .on_press(RepositoryAction::ImageZoom { card, zoom: target }),
+            tip,
+        )
+    };
+
+    let modes = crate::ui_controls::segmented_controls(vec![
+        mode_button(
+            "Fit",
+            "Fit entire image in view",
+            crate::editor::ImageZoom::Fit,
+        ),
+        mode_button(
+            "Fit width",
+            "Fit image width to the pane and scroll vertically",
+            crate::editor::ImageZoom::FitWidth,
+        ),
+        mode_button(
+            "100%",
+            "View at actual pixel size (100%)",
+            crate::editor::ImageZoom::actual(),
+        ),
+    ]);
+
+    let step = |to: Option<crate::editor::ImageZoom>, glyph: Icon, label: &'static str| {
+        icon_button(glyph, label)
+            .on_press_maybe(to.map(|zoom| RepositoryAction::ImageZoom { card, zoom }))
+    };
+
+    let controls: Vec<Element<'a, RepositoryAction>> = vec![
+        crate::design::caption(metadata)
+            .width(Length::Fill)
+            .wrapping(iced::widget::text::Wrapping::None)
+            .into(),
+        modes,
+        step(zoom.smaller(), Icon::ZoomOut, "Zoom out").into(),
+        crate::interaction::tooltip(
+            widget::container(
+                crate::design::body(zoom.label())
+                    .width(Length::Fill)
+                    .center(),
+            )
+            .width(Length::Fixed(ZOOM_LABEL_WIDTH)),
+            "Current image zoom",
+        ),
+        step(zoom.larger(), Icon::ZoomIn, "Zoom in").into(),
+    ];
+
+    widget::column::with_children(vec![
+        widget::container(
+            widget::row::with_children(controls)
+                .spacing(space::XS)
+                .align_y(Alignment::Center)
+                .width(Length::Fill),
+        )
+        .padding([0.0, space::M])
+        .height(crate::design::DENSE_ROW_HEIGHT)
+        .align_y(Alignment::Center)
+        .width(Length::Fill)
+        .into(),
+        image_surface_view(image.clone(), zoom),
+    ])
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .into()
+}
+
+fn image_surface_view(
+    image: crate::image_surface::TiledImage,
+    zoom: crate::editor::ImageZoom,
+) -> Element<'static, RepositoryAction> {
+    let surface = crate::image_surface::TiledImageSurface::new(image, zoom);
+    match zoom {
+        crate::editor::ImageZoom::Fit => widget::container(surface)
+            .padding(space::M)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into(),
+        crate::editor::ImageZoom::FitWidth => {
+            let sheet = widget::container(surface)
+                .padding(crate::design::with_vertical_rail(iced::Padding::from(
+                    crate::design::BORDER_WIDTH,
+                )))
+                .width(Length::Fill);
+            widget::container(
+                widget::scrollable(sheet)
+                    .direction(iced::widget::scrollable::Direction::Vertical(
+                        crate::design::scrollbar(),
+                    ))
+                    .width(Length::Fill)
+                    .height(Length::Fill),
+            )
+            .padding(space::M)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
+        }
+        crate::editor::ImageZoom::Scaled(_) => {
+            let sheet = widget::container(surface).padding(crate::design::with_both_rails(
+                iced::Padding::from(crate::design::BORDER_WIDTH),
+            ));
+            widget::container(
+                widget::scrollable(sheet)
+                    .direction(iced::widget::scrollable::Direction::Both {
+                        vertical: crate::design::scrollbar(),
+                        horizontal: crate::design::scrollbar(),
+                    })
+                    .width(Length::Fill)
+                    .height(Length::Fill),
+            )
+            .padding(space::M)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
+        }
+    }
 }
 
 /// A paged document: the page, and the controls for moving through it.
@@ -16809,6 +16975,7 @@ fn read_only_detail(path: &Path, reason: &ReadOnlyReason) -> String {
             path.display(),
             match kind {
                 OversizeKind::Editable => "editable files",
+                OversizeKind::Image => "images",
                 OversizeKind::Document => "documents",
             }
         ),
@@ -16820,7 +16987,11 @@ fn read_only_state(path: &Path, reason: &ReadOnlyReason) -> Element<'static, Rep
     let detail = read_only_detail(path, reason);
     information_state(
         match reason {
-            ReadOnlyReason::Image(_) => "Image preview unavailable",
+            ReadOnlyReason::Image(_)
+            | ReadOnlyReason::Oversize {
+                kind: OversizeKind::Image,
+                ..
+            } => "Image preview unavailable",
             ReadOnlyReason::Document(_)
             | ReadOnlyReason::Oversize {
                 kind: OversizeKind::Document,

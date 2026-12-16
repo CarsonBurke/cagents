@@ -2,7 +2,7 @@
 
 use std::{
     fs::{self, File, Permissions},
-    io::{self, Cursor, Read, Seek, Write},
+    io::{self, Read, Seek, Write},
     path::{Component, Path, PathBuf},
 };
 
@@ -10,6 +10,7 @@ use thiserror::Error;
 
 use crate::fs_safety::{self, ResolveError, Root};
 
+mod image_load;
 pub mod language;
 pub mod retained_save;
 
@@ -20,11 +21,36 @@ pub use crate::document_render::{DocumentPage, PageSize, render_document_page};
 
 pub use crate::repository::editor_file::MAX_EDITABLE_FILE_BYTES;
 
-/// Bound both decoder working memory and the final GPU upload.
-pub(crate) const MAX_IMAGE_DIMENSION: u32 = 4096;
-const MAX_IMAGE_PIXELS: u64 = 16 * 1024 * 1024;
-const MAX_IMAGE_DECODE_BYTES: u64 = 128 * 1024 * 1024;
-const MAX_SVG_BYTES: usize = 256 * 1024;
+/// Raster images above this encoded file size are refused rather than decoded.
+///
+/// Separate from [`MAX_EDITABLE_FILE_BYTES`] because high-resolution PNGs,
+/// camera photos, and full-page screenshots routinely exceed 8 MiB and never
+/// become an editable text buffer.
+pub const MAX_IMAGE_FILE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Maximum per-axis dimension for a single rasterized PDF page.
+pub(crate) const MAX_PDF_PAGE_DIMENSION: u32 = 4096;
+
+/// Maximum pixel extent on either axis for a previewed image.
+///
+/// Generous enough for tall full-page screenshots, wide panoramas, and
+/// high-resolution camera captures while rejecting absurd dimensions up front.
+pub const MAX_IMAGE_SIDE: u32 = 32_768;
+
+/// Maximum total pixel count (`width * height`) for a previewed image (64 MP).
+pub const MAX_IMAGE_PIXELS: u64 = 64 * 1024 * 1024;
+
+/// Transient decoder memory bound for raster images and SVG layers.
+pub(crate) const MAX_IMAGE_DECODE_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Maximum SVG source size accepted by the safe native previewer.
+const MAX_SVG_BYTES: usize = 2 * 1024 * 1024;
+
+/// Tile edge length used to partition large images into GPU-safe textures.
+///
+/// Every tile is at most `IMAGE_TILE_SIZE × IMAGE_TILE_SIZE`, which fits in a
+/// single `iced_wgpu` atlas layer and respects conservative GPU texture limits.
+pub const IMAGE_TILE_SIZE: u32 = 2048;
 
 /// A PDF page is rasterized at this many device pixels per PostScript point.
 ///
@@ -77,14 +103,104 @@ pub enum ReadOnlyReason {
 
 pub use crate::repository::editor_file::LinkRefusal;
 
-/// Which of the two size limits a file was held to.
+/// Which of the file size limits a file was held to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OversizeKind {
     /// The file would have been loaded into an editable text buffer.
     Editable,
+    /// The file is a raster image, which never becomes editable and is held
+    /// to [`MAX_IMAGE_FILE_BYTES`] instead.
+    Image,
     /// The file is a paged document, which never becomes editable and is held
-    /// to the document limit instead.
+    /// to [`MAX_DOCUMENT_BYTES`] instead.
     Document,
+}
+
+/// One GPU-safe RGBA tile of a decoded image, at most [`IMAGE_TILE_SIZE`]
+/// pixels on either side.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImageTile {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+    pub rgba: std::sync::Arc<[u8]>,
+}
+
+/// How an image is sized in the native file viewer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImageZoom {
+    /// Fit the entire image inside the viewport, preserving aspect ratio.
+    Fit,
+    /// Fill the viewport's width and scroll vertically.
+    FitWidth,
+    /// Explicit pixel scale, indexed into [`ImageZoom::STEPS`].
+    Scaled(u8),
+}
+
+impl ImageZoom {
+    /// Discrete zoom percentages, smallest first.
+    const STEPS: [f32; 11] = [0.1, 0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0, 4.0, 8.0];
+    /// Index of 100% (actual pixel size) in [`Self::STEPS`].
+    const ACTUAL: u8 = 4;
+
+    /// Chooses the default view mode for an image of `width × height` pixels.
+    ///
+    /// Tall images (aspect ratio > 2:1, such as full-page web screenshots)
+    /// open in [`Self::FitWidth`] so the top of the page is immediately crisp
+    /// and scrollable; standard images open in [`Self::Fit`].
+    pub fn default_for(width: u32, height: u32) -> Self {
+        if width > 0 && u64::from(height) > u64::from(width) * 2 {
+            Self::FitWidth
+        } else {
+            Self::Fit
+        }
+    }
+
+    /// Actual pixel size (100%).
+    pub const fn actual() -> Self {
+        Self::Scaled(Self::ACTUAL)
+    }
+
+    /// Scale factor relative to the image's natural pixel dimensions.
+    pub fn factor(self) -> f32 {
+        match self {
+            Self::Fit | Self::FitWidth => 1.0,
+            Self::Scaled(step) => Self::STEPS.get(usize::from(step)).copied().unwrap_or(1.0),
+        }
+    }
+
+    /// Explicit zoom percentage, or `None` for automatic fit modes.
+    pub fn percent(self) -> Option<u32> {
+        match self {
+            Self::Fit | Self::FitWidth => None,
+            Self::Scaled(_) => Some((self.factor() * 100.0).round() as u32),
+        }
+    }
+
+    /// Short readout label for the viewer toolbar.
+    pub fn label(self) -> String {
+        match self {
+            Self::Fit => "Fit".to_owned(),
+            Self::FitWidth => "Width".to_owned(),
+            Self::Scaled(_) => format!("{}%", (self.factor() * 100.0).round() as u32),
+        }
+    }
+
+    pub fn larger(self) -> Option<Self> {
+        let step = match self {
+            Self::Fit | Self::FitWidth => Self::ACTUAL + 1,
+            Self::Scaled(step) => step.checked_add(1)?,
+        };
+        (usize::from(step) < Self::STEPS.len()).then_some(Self::Scaled(step))
+    }
+
+    pub fn smaller(self) -> Option<Self> {
+        match self {
+            Self::Fit | Self::FitWidth => Some(Self::Scaled(Self::ACTUAL - 1)),
+            Self::Scaled(step) => step.checked_sub(1).map(Self::Scaled),
+        }
+    }
 }
 
 /// One file as the view will present it, with the path its bytes came from.
@@ -113,7 +229,12 @@ pub enum FileContent {
     Image {
         width: u32,
         height: u32,
-        rgba: std::sync::Arc<[u8]>,
+        /// Encoded file size in bytes (0 when synthesized).
+        file_bytes: u64,
+        /// Whether any pixel has alpha `< 255`.
+        has_transparency: bool,
+        /// GPU-safe RGBA tiles, each at most [`IMAGE_TILE_SIZE`] per axis.
+        tiles: Vec<ImageTile>,
     },
     /// A paged document, rasterized one page at a time in a helper process.
     ///
@@ -429,18 +550,12 @@ fn load_regular_file(
     if !info.regular {
         return Ok((FileContent::ReadOnly(ReadOnlyReason::NotRegularFile), None));
     }
-    // A document has its own larger limit. Probe the signature on the
-    // same open descriptor without reading a whole document into the editor.
-    let document = file.prefix(5).map_err(io_error)? == b"%PDF-";
-    let kind = if document {
-        OversizeKind::Document
-    } else {
-        OversizeKind::Editable
-    };
-    let limit = match kind {
-        OversizeKind::Document => MAX_DOCUMENT_BYTES,
-        OversizeKind::Editable => MAX_EDITABLE_FILE_BYTES,
-    };
+    // Documents and images each have their own larger file size limits. Probe
+    // the file header on the same open descriptor without reading the whole
+    // file into memory first.
+    let prefix = file.prefix(32).map_err(io_error)?;
+    let (limit, kind) = file_size_limit(relative_path, &prefix);
+    let document = kind == OversizeKind::Document;
     if info.bytes > limit {
         return Ok((
             FileContent::ReadOnly(ReadOnlyReason::Oversize {
@@ -493,10 +608,28 @@ fn load_regular_file(
     Ok((classify_contents(relative_path, bytes), Some(revision)))
 }
 
+/// Decides which file size limit applies to `relative_path` given its leading
+/// bytes `prefix` (at least 32 bytes when the file is that long).
+pub(crate) fn file_size_limit(relative_path: &Path, prefix: &[u8]) -> (u64, OversizeKind) {
+    if prefix.starts_with(b"%PDF-") {
+        return (MAX_DOCUMENT_BYTES, OversizeKind::Document);
+    }
+    if is_image_prefix(relative_path, prefix) {
+        return (MAX_IMAGE_FILE_BYTES, OversizeKind::Image);
+    }
+    (MAX_EDITABLE_FILE_BYTES, OversizeKind::Editable)
+}
+
+fn is_image_prefix(relative_path: &Path, prefix: &[u8]) -> bool {
+    image::guess_format(prefix).is_ok_and(|format| {
+        !weak_signature(format) || image::ImageFormat::from_path(relative_path).is_ok()
+    })
+}
+
 /// What the whole contents `bytes` of the file at `relative_path` are, as
 /// the view will present them: an SVG or another image, editable text, or
-/// read-only bytes with the reason. The caller has held them to
-/// [`MAX_EDITABLE_FILE_BYTES`].
+/// read-only bytes with the reason. The caller has held them to the limit
+/// chosen by [`file_size_limit`].
 pub(crate) fn classify_contents(relative_path: &Path, bytes: Vec<u8>) -> FileContent {
     if relative_path
         .extension()
@@ -510,7 +643,7 @@ pub(crate) fn classify_contents(relative_path: &Path, bytes: Vec<u8>) -> FileCon
     let mut failure = None;
     if let Ok(named) = image::ImageFormat::from_path(relative_path) {
         let format = image::guess_format(&bytes).unwrap_or(named);
-        match decode_raster(&bytes, format) {
+        match image_load::decode_raster(&bytes, format) {
             Ok(image) => return image,
             Err(reason) => failure = Some(reason),
         }
@@ -519,13 +652,33 @@ pub(crate) fn classify_contents(relative_path: &Path, bytes: Vec<u8>) -> FileCon
     // first bytes claim: a Git LFS pointer named `logo.png`, an error page
     // saved as `.jpg`, or prose that begins with one of the printable
     // signatures ("BM", "P1" to "P7", "DDS ", "qoif", "GIF89a").
+    // Never admit a >MAX_EDITABLE_FILE_BYTES file into an editable buffer even
+    // if it carried an image-like prefix (e.g. a huge text file starting with
+    // "GIF89a" or "BM").
     let (bytes, reason) = if bytes.contains(&0) {
         (bytes, ReadOnlyReason::Binary)
+    } else if bytes.len() as u64 > MAX_EDITABLE_FILE_BYTES {
+        (
+            bytes,
+            ReadOnlyReason::Oversize {
+                bytes: 0,
+                limit: MAX_EDITABLE_FILE_BYTES,
+                kind: OversizeKind::Editable,
+            },
+        )
     } else {
         match String::from_utf8(bytes) {
             Ok(text) => return editable_text(relative_path, text),
             Err(error) => (error.into_bytes(), ReadOnlyReason::InvalidUtf8),
         }
+    };
+    let reason = match reason {
+        ReadOnlyReason::Oversize { limit, kind, .. } => ReadOnlyReason::Oversize {
+            bytes: bytes.len() as u64,
+            limit,
+            kind,
+        },
+        other => other,
     };
     // Bytes that are not text but that a name or a signature says are an
     // image get the decoder's reason, which says more than "binary data"
@@ -535,7 +688,7 @@ pub(crate) fn classify_contents(relative_path: &Path, bytes: Vec<u8>) -> FileCon
         return FileContent::ReadOnly(ReadOnlyReason::Image(reason));
     }
     if let Ok(format) = image::guess_format(&bytes) {
-        match decode_raster(&bytes, format) {
+        match image_load::decode_raster(&bytes, format) {
             Ok(image) => return image,
             // A weak signature is no evidence on its own, so a file it fails
             // to decode is classified by its bytes.
@@ -573,39 +726,38 @@ fn editable_text(relative_path: &Path, text: String) -> FileContent {
 }
 
 pub(crate) fn check_image_dimensions(width: u32, height: u32) -> Result<(), String> {
-    if width == 0
-        || height == 0
-        || width > MAX_IMAGE_DIMENSION
-        || height > MAX_IMAGE_DIMENSION
-        || u64::from(width) * u64::from(height) > MAX_IMAGE_PIXELS
-    {
+    if width == 0 || height == 0 {
         return Err(format!(
-            "Image exceeds the preview limit of {MAX_IMAGE_DIMENSION} × {MAX_IMAGE_DIMENSION} pixels."
+            "Image has empty dimensions ({width} × {height} pixels)."
+        ));
+    }
+    if width > MAX_IMAGE_SIDE || height > MAX_IMAGE_SIDE {
+        return Err(format!(
+            "Image dimensions ({width} × {height} pixels) exceed the maximum {MAX_IMAGE_SIDE} px per side."
+        ));
+    }
+    let pixels = u64::from(width) * u64::from(height);
+    if pixels > MAX_IMAGE_PIXELS {
+        let mp = pixels as f64 / (1024.0 * 1024.0);
+        let max_mp = MAX_IMAGE_PIXELS / (1024 * 1024);
+        return Err(format!(
+            "Image ({width} × {height} pixels, {mp:.1} MP) exceeds the {max_mp} MP preview limit."
         ));
     }
     Ok(())
 }
 
-fn decode_raster(bytes: &[u8], format: image::ImageFormat) -> Result<FileContent, String> {
-    use image::ImageDecoder;
-    let mut reader = image::ImageReader::with_format(Cursor::new(bytes), format);
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(MAX_IMAGE_DIMENSION);
-    limits.max_image_height = Some(MAX_IMAGE_DIMENSION);
-    limits.max_alloc = Some(MAX_IMAGE_DECODE_BYTES);
-    reader.limits(limits);
-    let decoder = reader.into_decoder().map_err(|error| error.to_string())?;
-    let (width, height) = decoder.dimensions();
-    check_image_dimensions(width, height)?;
-    let rgba = image::DynamicImage::from_decoder(decoder)
-        .map_err(|error| error.to_string())?
-        .into_rgba8()
-        .into_raw();
-    Ok(FileContent::Image {
-        width,
-        height,
-        rgba: rgba.into(),
-    })
+pub(crate) fn check_pdf_page_dimensions(width: u32, height: u32) -> Result<(), String> {
+    if width == 0
+        || height == 0
+        || width > MAX_PDF_PAGE_DIMENSION
+        || height > MAX_PDF_PAGE_DIMENSION
+    {
+        return Err(format!(
+            "Page exceeds the preview limit of {MAX_PDF_PAGE_DIMENSION} × {MAX_PDF_PAGE_DIMENSION} pixels."
+        ));
+    }
+    Ok(())
 }
 
 fn cached_svg_fontdb<V: Copy + PartialOrd>(
@@ -650,9 +802,9 @@ fn svg_fontdb() -> std::sync::Arc<resvg::usvg::fontdb::Database> {
     cached_svg_fontdb(&CACHE, version, || system.db().clone())
 }
 
-pub(crate) fn decode_svg(bytes: &[u8]) -> Result<FileContent, String> {
+pub(crate) fn decode_svg_rgba(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
     if bytes.len() > MAX_SVG_BYTES {
-        return Err("SVG exceeds the 256 KiB safe preview limit.".into());
+        return Err("SVG exceeds the 2 MiB safe preview limit.".into());
     }
     let text = std::str::from_utf8(bytes).map_err(|error| error.to_string())?;
     // Parse with DTDs disabled before usvg. Bound reference expansion before
@@ -716,10 +868,19 @@ pub(crate) fn decode_svg(bytes: &[u8]) -> Result<FileContent, String> {
             }
         }
     }
+    Ok((size.width(), size.height(), pixmap.take()))
+}
+
+pub(crate) fn decode_svg(bytes: &[u8]) -> Result<FileContent, String> {
+    let (width, height, rgba) = decode_svg_rgba(bytes)?;
+    let has_transparency = image_load::rgba_has_transparency(&rgba);
+    let tiles = image_load::tile_rgba(width, height, rgba);
     Ok(FileContent::Image {
-        width: size.width(),
-        height: size.height(),
-        rgba: pixmap.take().into(),
+        width,
+        height,
+        file_bytes: bytes.len() as u64,
+        has_transparency,
+        tiles,
     })
 }
 
@@ -1293,6 +1454,7 @@ mod tests {
     use tempfile::tempdir;
 
     use super::*;
+    use std::io::Cursor;
 
     #[test]
     fn raster_file_load_preserves_pixels_without_creating_editable_text() {
@@ -1306,13 +1468,17 @@ mod tests {
         let FileContent::Image {
             width,
             height,
-            rgba,
+            has_transparency,
+            tiles,
+            ..
         } = content(root.path(), "opaque.dat")
         else {
             panic!("image magic must win over the filename extension");
         };
         assert_eq!((width, height), (2, 1));
-        assert_eq!(&*rgba, &[31, 127, 220, 128, 31, 127, 220, 128]);
+        assert!(has_transparency);
+        assert_eq!(tiles.len(), 1);
+        assert_eq!(&*tiles[0].rgba, &[31, 127, 220, 128, 31, 127, 220, 128]);
         assert_eq!(fs::read(&path).unwrap(), original);
     }
 
@@ -1320,13 +1486,17 @@ mod tests {
     fn image_headers_cannot_bypass_pixel_or_file_limits() {
         let root = tempdir().unwrap();
         let path = root.path().join("wide.png");
-        image::RgbaImage::new(MAX_IMAGE_DIMENSION + 1, 1)
+        image::RgbaImage::new(MAX_IMAGE_SIDE + 1, 1)
             .save_with_format(&path, image::ImageFormat::Png)
             .unwrap();
-        assert!(matches!(
-            content(root.path(), "wide.png"),
-            FileContent::ReadOnly(ReadOnlyReason::Image(_))
-        ));
+        let wide = content(root.path(), "wide.png");
+        let FileContent::ReadOnly(ReadOnlyReason::Image(message)) = wide else {
+            panic!("over-side PNG must be refused as an image, got {wide:?}");
+        };
+        assert!(
+            message.contains(&MAX_IMAGE_SIDE.to_string()),
+            "refusal should explain the dimension limit clearly: {message}"
+        );
         let file = File::create(root.path().join("huge.png")).unwrap();
         file.set_len(MAX_EDITABLE_FILE_BYTES + 1).unwrap();
         assert!(matches!(
@@ -1395,13 +1565,15 @@ mod tests {
             let FileContent::Image {
                 width,
                 height,
-                rgba,
+                tiles,
+                ..
             } = content(root.path(), name)
             else {
                 panic!("{name} must render as an image");
             };
             assert_eq!((width, height), (2, 1));
-            assert_eq!(&*rgba, &[200, 10, 30, 255, 5, 90, 250, 255]);
+            assert_eq!(tiles.len(), 1);
+            assert_eq!(&*tiles[0].rgba, &[200, 10, 30, 255, 5, 90, 250, 255]);
         }
     }
 
@@ -1439,7 +1611,7 @@ mod tests {
         let mut invalid = b"\x89PNG\r\n\x1a\n".to_vec();
         invalid.extend_from_slice(b"\xff\xfe no NUL here");
         let mut wide = Vec::new();
-        image::RgbaImage::new(MAX_IMAGE_DIMENSION + 1, 1)
+        image::RgbaImage::new(MAX_IMAGE_SIDE + 1, 1)
             .write_to(&mut Cursor::new(&mut wide), image::ImageFormat::Png)
             .unwrap();
         // Bytes that are not text, under any name, with a strong signature:
@@ -1510,13 +1682,17 @@ mod tests {
         let FileContent::Image {
             width,
             height,
-            rgba,
+            has_transparency,
+            tiles,
+            ..
         } = decode_svg(svg).unwrap()
         else {
             panic!("safe vector SVG should render");
         };
         assert_eq!((width, height), (2, 2));
-        assert_eq!(&rgba[..4], &[255, 0, 0, 128]);
+        assert!(has_transparency);
+        assert_eq!(tiles.len(), 1);
+        assert_eq!(&tiles[0].rgba[..4], &[255, 0, 0, 128]);
     }
 
     /// A PDF header and nothing else.
@@ -1591,7 +1767,7 @@ mod tests {
             })
         ));
         // A text file that size is still refused, because the larger bound
-        // belongs to documents alone.
+        // belongs to documents and images alone.
         fs::write(
             root.path().join("big.txt"),
             "x".repeat(MAX_EDITABLE_FILE_BYTES as usize + 1),
@@ -1605,6 +1781,196 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn tall_full_page_screenshot_and_panoramas_decode_into_gpu_safe_tiles() {
+        let root = tempdir().unwrap();
+
+        // 1440 × 6000 full-page screenshot (vertical strip tiling: 1 × 3 tiles)
+        let mut tall = image::RgbaImage::from_pixel(1440, 6000, image::Rgba([24, 32, 48, 255]));
+        tall.put_pixel(10, 0, image::Rgba([255, 0, 0, 255]));
+        tall.put_pixel(10, IMAGE_TILE_SIZE, image::Rgba([0, 255, 0, 255]));
+        tall.put_pixel(10, IMAGE_TILE_SIZE * 2, image::Rgba([0, 0, 255, 255]));
+        tall.save_with_format(root.path().join("index1440.png"), image::ImageFormat::Png)
+            .unwrap();
+
+        let FileContent::Image {
+            width,
+            height,
+            file_bytes,
+            has_transparency,
+            tiles,
+        } = content(root.path(), "index1440.png")
+        else {
+            panic!("tall 1440x6000 PNG must decode cleanly");
+        };
+        assert_eq!((width, height), (1440, 6000));
+        assert!(file_bytes > 0);
+        assert!(!has_transparency);
+        assert_eq!(tiles.len(), 3);
+        assert!(
+            tiles
+                .iter()
+                .all(|t| t.width <= IMAGE_TILE_SIZE && t.height <= IMAGE_TILE_SIZE)
+        );
+        assert_eq!((tiles[0].x, tiles[0].y, tiles[0].height), (0, 0, 2048));
+        assert_eq!((tiles[1].x, tiles[1].y, tiles[1].height), (0, 2048, 2048));
+        assert_eq!((tiles[2].x, tiles[2].y, tiles[2].height), (0, 4096, 1904));
+        // Verify exact pixels at the top of each tile boundary.
+        assert_eq!(&tiles[0].rgba[10 * 4..10 * 4 + 4], &[255, 0, 0, 255]);
+        assert_eq!(&tiles[1].rgba[10 * 4..10 * 4 + 4], &[0, 255, 0, 255]);
+        assert_eq!(&tiles[2].rgba[10 * 4..10 * 4 + 4], &[0, 0, 255, 255]);
+        assert_eq!(ImageZoom::default_for(width, height), ImageZoom::FitWidth);
+
+        // Multi-column panorama/photo (4500 × 2500 -> 3 × 2 = 6 tiles)
+        let mut wide = image::RgbaImage::from_pixel(4500, 2500, image::Rgba([10, 20, 30, 255]));
+        wide.put_pixel(4499, 2499, image::Rgba([12, 34, 56, 255]));
+        wide.save_with_format(root.path().join("panorama.png"), image::ImageFormat::Png)
+            .unwrap();
+        let FileContent::Image {
+            width,
+            height,
+            tiles,
+            ..
+        } = content(root.path(), "panorama.png")
+        else {
+            panic!("4500x2500 PNG must decode cleanly");
+        };
+        assert_eq!((width, height), (4500, 2500));
+        assert_eq!(tiles.len(), 6);
+        assert!(
+            tiles
+                .iter()
+                .all(|t| t.width <= IMAGE_TILE_SIZE && t.height <= IMAGE_TILE_SIZE)
+        );
+        let last = tiles.last().unwrap();
+        assert_eq!(
+            (last.x, last.y, last.width, last.height),
+            (4096, 2048, 404, 452)
+        );
+        let last_px =
+            ((last.height - 1) as usize * last.width as usize + (last.width - 1) as usize) * 4;
+        assert_eq!(&last.rgba[last_px..last_px + 4], &[12, 34, 56, 255]);
+        assert_eq!(ImageZoom::default_for(width, height), ImageZoom::Fit);
+    }
+
+    #[test]
+    fn images_use_dedicated_file_size_limit_and_never_enter_text_buffers_over_8mib() {
+        let root = tempdir().unwrap();
+
+        // A valid PNG larger than MAX_EDITABLE_FILE_BYTES (padded with a
+        // benign ancillary PNG chunk) loads cleanly under MAX_IMAGE_FILE_BYTES.
+        let mut png = Vec::new();
+        image::RgbaImage::from_pixel(4, 4, image::Rgba([90, 120, 150, 255]))
+            .write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        // Insert a harmless PNG tEXt-like custom chunk (lowercase private
+        // ancillary chunk `tESt`) right before IEND so the PNG exceeds 8 MiB.
+        let iend_offset = png.len() - 12;
+        let pad_len = (MAX_EDITABLE_FILE_BYTES as usize) + 1024;
+        let mut big_png = Vec::with_capacity(png.len() + pad_len + 12);
+        big_png.extend_from_slice(&png[..iend_offset]);
+        big_png.extend_from_slice(&(pad_len as u32).to_be_bytes());
+        big_png.extend_from_slice(b"tESt");
+        big_png.extend(std::iter::repeat_n(b'a', pad_len));
+        big_png.extend_from_slice(&0u32.to_be_bytes()); // ancillary chunk CRC ignored by decoder
+        big_png.extend_from_slice(&png[iend_offset..]);
+        assert!(big_png.len() as u64 > MAX_EDITABLE_FILE_BYTES);
+        fs::write(root.path().join("photo.png"), &big_png).unwrap();
+        let loaded = content(root.path(), "photo.png");
+        assert!(
+            matches!(
+                loaded,
+                FileContent::Image {
+                    width: 4,
+                    height: 4,
+                    ..
+                }
+            ),
+            "valid >8 MiB PNG must load under MAX_IMAGE_FILE_BYTES, got {loaded:?}"
+        );
+
+        // A PNG file exceeding MAX_IMAGE_FILE_BYTES is refused as OversizeKind::Image.
+        let huge = File::create(root.path().join("massive.png")).unwrap();
+        (&huge).write_all(b"\x89PNG\r\n\x1a\n").unwrap();
+        huge.set_len(MAX_IMAGE_FILE_BYTES + 1).unwrap();
+        assert!(matches!(
+            content(root.path(), "massive.png"),
+            FileContent::ReadOnly(ReadOnlyReason::Oversize {
+                limit: MAX_IMAGE_FILE_BYTES,
+                kind: OversizeKind::Image,
+                ..
+            })
+        ));
+
+        // A >8 MiB UTF-8 text file starting with a printable image signature
+        // ("GIF89a") must never become an editable text buffer.
+        let mut fake_gif = b"GIF89a".to_vec();
+        fake_gif.extend(std::iter::repeat_n(
+            b'x',
+            MAX_EDITABLE_FILE_BYTES as usize + 64,
+        ));
+        fs::write(root.path().join("giant.txt"), &fake_gif).unwrap();
+        assert!(
+            !matches!(
+                content(root.path(), "giant.txt"),
+                FileContent::Editable { .. }
+            ),
+            ">8 MiB text starting with GIF89a must never open as Editable"
+        );
+    }
+
+    #[test]
+    fn raster_decode_applies_exif_orientation() {
+        let root = tempdir().unwrap();
+        let mut jpeg = Vec::new();
+        image::write_buffer_with_format(
+            &mut Cursor::new(&mut jpeg),
+            &[
+                255, 0, 0, 0, 0, 255, 0, 255, 0, 255, 255, 0, 0, 255, 255, 255, 0, 255,
+            ],
+            2,
+            3,
+            image::ExtendedColorType::Rgb8,
+            image::ImageFormat::Jpeg,
+        )
+        .unwrap();
+        // Orientation 6 = Rotate90 CW -> 2x3 image becomes 3x2 upright.
+        let exif = *b"Exif\0\0II\x2a\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0";
+        let mut oriented = jpeg[..2].to_vec();
+        oriented.extend_from_slice(&[0xff, 0xe1]);
+        oriented.extend_from_slice(&((exif.len() + 2) as u16).to_be_bytes());
+        oriented.extend_from_slice(&exif);
+        oriented.extend_from_slice(&jpeg[2..]);
+        fs::write(root.path().join("rotated.jpg"), &oriented).unwrap();
+
+        let FileContent::Image { width, height, .. } = content(root.path(), "rotated.jpg") else {
+            panic!("oriented JPEG must decode cleanly");
+        };
+        assert_eq!((width, height), (3, 2));
+    }
+
+    #[test]
+    fn decompression_bombs_are_rejected_from_header_with_clear_message() {
+        let root = tempdir().unwrap();
+        // Craft a tiny PNG file whose IHDR claims 8192 × 8193 (67.1 MP > 64 MP).
+        let mut bomb = Vec::new();
+        image::RgbaImage::from_pixel(1, 1, image::Rgba([0, 0, 0, 255]))
+            .write_to(&mut Cursor::new(&mut bomb), image::ImageFormat::Png)
+            .unwrap();
+        bomb[16..33].copy_from_slice(&[
+            0, 0, 32, 0, 0, 0, 32, 1, 8, 6, 0, 0, 0, 0xb9, 0xf6, 0x19, 0xfc,
+        ]);
+        fs::write(root.path().join("bomb.png"), &bomb).unwrap();
+        let loaded = content(root.path(), "bomb.png");
+        let FileContent::ReadOnly(ReadOnlyReason::Image(message)) = loaded else {
+            panic!("67 MP bomb must be rejected, got {loaded:?}");
+        };
+        assert!(
+            message.contains("8192 × 8193") && message.contains("64 MP"),
+            "unexpected bomb message: {message}"
+        );
     }
 
     #[test]

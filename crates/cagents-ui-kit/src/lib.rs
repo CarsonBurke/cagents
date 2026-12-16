@@ -48,6 +48,7 @@ pub mod file_icon;
 pub mod file_manager;
 #[doc(hidden)]
 pub mod fingerprint;
+pub mod image_surface;
 pub mod inspector;
 pub mod interaction;
 #[cfg(feature = "latency-harness")]

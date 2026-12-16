@@ -32,8 +32,8 @@ use cosmic::iced::advanced::graphics::core::Bytes;
 use hayro::{hayro_interpret::hayro_syntax::Pdf, vello_cpu::Pixmap};
 
 use crate::editor::{
-    MAX_DOCUMENT_BYTES, MAX_IMAGE_DIMENSION, MAX_PDF_PAGES, PDF_PAGE_SCALE, PdfPage, PdfTone,
-    PdfZoom, check_image_dimensions,
+    MAX_DOCUMENT_BYTES, MAX_PDF_PAGE_DIMENSION, MAX_PDF_PAGES, PDF_PAGE_SCALE, PdfPage, PdfTone,
+    PdfZoom, check_pdf_page_dimensions,
 };
 
 mod session;
@@ -112,11 +112,10 @@ const PAGE_SIZE_BYTES: usize = 8;
 /// width would otherwise ask the layout for a sheet of absurd size.
 const MAX_PAGE_POINTS: f32 = 14_400.0;
 
-/// The largest raster the parent will accept, which is the ceiling the image
-/// preview already enforces. Kept independent of the header's own length
-/// field, because a rogue helper's word is exactly what must not decide how
-/// much the parent allocates.
-const MAX_RGBA_BYTES: u64 = MAX_IMAGE_DIMENSION as u64 * MAX_IMAGE_DIMENSION as u64 * 4;
+/// The largest raster the parent will accept for a single PDF page. Kept
+/// independent of the header's own length field, because a rogue helper's word
+/// is exactly what must not decide how much the parent allocates.
+const MAX_RGBA_BYTES: u64 = MAX_PDF_PAGE_DIMENSION as u64 * MAX_PDF_PAGE_DIMENSION as u64 * 4;
 
 /// Enough of the helper's stderr for a sentence or a runtime's dying words,
 /// and not enough for a wedged helper to fill the parent's memory.
@@ -609,7 +608,7 @@ fn render_scale(points_wide: f32, points_high: f32, wanted: f32) -> Option<f32> 
     {
         return None;
     }
-    let most = MAX_IMAGE_DIMENSION as f32 / points_wide.max(points_high);
+    let most = MAX_PDF_PAGE_DIMENSION as f32 / points_wide.max(points_high);
     // A shade over one pixel, because the pixmap's dimensions are floored and
     // `points * (1.0 / points)` is not always exactly one in `f32`.
     let least = 1.000_01 / points_wide.min(points_high);
@@ -756,7 +755,7 @@ impl PageHeader {
         if pages == 0 || pages > MAX_PDF_PAGES as u64 {
             return Err(format!("the document claimed {pages} pages"));
         }
-        check_image_dimensions(width, height).map_err(|_| {
+        check_pdf_page_dimensions(width, height).map_err(|_| {
             format!("the page measured {width} by {height} pixels, past the preview limit")
         })?;
         if declared != u64::from(width) * u64::from(height) * 4 {
@@ -1014,7 +1013,7 @@ mod tests {
         let poster = render_scale(2400.0, 3600.0, PDF_PAGE_SCALE * 3.0).unwrap();
         let (width, height) = (2400.0 * poster, 3600.0 * poster);
         assert!(
-            width <= MAX_IMAGE_DIMENSION as f32 && height <= MAX_IMAGE_DIMENSION as f32,
+            width <= MAX_PDF_PAGE_DIMENSION as f32 && height <= MAX_PDF_PAGE_DIMENSION as f32,
             "{width} by {height} is past the per-axis limit the parent enforces"
         );
         // A page under a point tall is scaled up instead, because hayro floors
@@ -1026,7 +1025,7 @@ mod tests {
             "a {}-pixel axis would be refused as oversize",
             0.4 * sliver
         );
-        assert!(600.0 * sliver <= MAX_IMAGE_DIMENSION as f32);
+        assert!(600.0 * sliver <= MAX_PDF_PAGE_DIMENSION as f32);
         assert_eq!(render_scale(0.0, 10.0, 1.0), None);
         assert_eq!(render_scale(10.0, 10.0, f32::INFINITY), None);
         assert_eq!(
@@ -1116,7 +1115,7 @@ mod tests {
         enormous[40..48].copy_from_slice(&(MAX_RGBA_BYTES + 1).to_le_bytes());
         assert!(decode(&enormous, 1).unwrap_err().contains("past the"));
         let mut wide = whole.clone();
-        wide[28..32].copy_from_slice(&(MAX_IMAGE_DIMENSION + 1).to_le_bytes());
+        wide[28..32].copy_from_slice(&(MAX_PDF_PAGE_DIMENSION + 1).to_le_bytes());
         assert!(decode(&wide, 1).is_err());
 
         // A printed width is what every zoom step is a fraction of, so a

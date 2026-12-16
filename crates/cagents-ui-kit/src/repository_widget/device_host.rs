@@ -20,8 +20,8 @@ use crate::{
     device_service::FileSaveFailure,
     diff_view::RenderedDiff,
     editor::{
-        FileContent, FileIoError, LoadedFile, MAX_DOCUMENT_BYTES, MAX_EDITABLE_FILE_BYTES,
-        OversizeKind, PdfTone, PdfZoom, ReadOnlyReason, SaveDurability, SaveOutcome,
+        FileContent, FileIoError, LoadedFile, MAX_EDITABLE_FILE_BYTES, OversizeKind, PdfTone,
+        PdfZoom, ReadOnlyReason, SaveDurability, SaveOutcome,
     },
     fs_safety::FileRevision,
     repository::{
@@ -183,12 +183,8 @@ pub(super) fn read(
         if bytes.len() as u64 > total {
             continue;
         }
-        let document = bytes.starts_with(b"%PDF-");
-        let (limit, kind) = if document {
-            (MAX_DOCUMENT_BYTES, OversizeKind::Document)
-        } else {
-            (MAX_EDITABLE_FILE_BYTES, OversizeKind::Editable)
-        };
+        let (limit, kind) = crate::editor::file_size_limit(&source, &bytes);
+        let document = kind == OversizeKind::Document;
         if total > limit {
             return Ok((
                 LoadedFile {
