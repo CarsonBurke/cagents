@@ -1941,6 +1941,18 @@ impl Registry {
         tx.commit().map_err(|e| e.to_string())
     }
 
+    /// Whether the pane `card` is a managed agent's, whose pane shares its
+    /// agent's ID and is titled after the agent rather than its conversation.
+    pub(crate) fn is_agent_card(&self, card: crate::model::CardId) -> Result<bool, String> {
+        self.db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM agents WHERE id = ?1)",
+                [card.to_string()],
+                |row| row.get(0),
+            )
+            .map_err(|error| error.to_string())
+    }
+
     pub(crate) fn has_agent_launch_for_session(
         &self,
         id: crate::model::TerminalId,

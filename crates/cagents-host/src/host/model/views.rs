@@ -1877,13 +1877,16 @@ pub(super) fn write_from(
         if !continued {
             // A new primary conversation starts a new automatic naming choice.
             // Manual/legacy names describe the channel and survive all moves.
+            // An empty given name describes nothing, so it becomes an empty
+            // inferred one: what its panes kept names only the conversation
+            // they held before.
             // The first pane realizes the task that already named an accepted
             // agent's channel; keep that prompt fallback until useful metadata
             // improves it.
             let first_adoption = previous.is_none() && current.is_some();
             if db
                 .execute(
-                    "UPDATE channels SET title='', title_source=0 WHERE id=?1 AND title_source<>2 AND (?2=0 OR title_source<>0)",
+                    "UPDATE channels SET title='', title_source=0 WHERE id=?1 AND (title_source<>2 OR title='') AND (?2=0 OR title_source<>0)",
                     params![id.to_string(), first_adoption],
                 )
                 .map_err(|error| error.to_string())?
