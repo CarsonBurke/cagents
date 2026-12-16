@@ -14,8 +14,8 @@
           <nav class="breadcrumb" aria-label="Breadcrumb"><ol><li><a href="/">cagents</a></li></ol></nav>
           <h1 id="page-title">Native Rust, drawn on the GPU</h1>
           <p class="lede">
-            cagents is written in Rust from the window to the background
-            process. Its interface is built with iced and drawn on your
+            cagents is written in Rust: the window, the background process
+            and the command line. Its interface is built with iced and drawn on your
             graphics card, not in a web page, and the agents it shows run in
             a separate background process.
           </p>
@@ -26,38 +26,39 @@
         <h2 class="visually-hidden" id="numbers-title">Measured</h2>
         <dl class="stats">
           <div>
-            <dt>Median time from a change of focus to the redraw it requests. 99% arrive within 20&nbsp;ms.</dt>
-            <dd>16<span>&nbsp;ms</span></dd>
-          </div>
-          <div>
             <dt>From a keypress to its character on screen in a terminal, for 95% of keys, with three busy terminals beside it.</dt>
             <dd>39<span>&nbsp;ms</span></dd>
           </div>
           <div>
-            <dt>Extra draws and measurable interface CPU from a settled, idle terminal.</dt>
-            <dd>0</dd>
+            <dt>To search 7,000 rows of live terminal history for text that isn't there, checking every row.</dt>
+            <dd>4.3<span>&nbsp;ms</span></dd>
           </div>
           <div>
-            <dt>Search through 40,000 rows of terminal history that don't contain what you're looking for.</dt>
-            <dd>5.3<span>&nbsp;ms</span></dd>
+            <dt>Wakeups a second, in total, from 45 idle Claude agents, each kept in its own process between turns.</dt>
+            <dd>6</dd>
+          </div>
+          <div>
+            <dt><code>git status</code> runs while a project with 800 worktrees sits idle.</dt>
+            <dd>0</dd>
           </div>
         </dl>
-        <p class="stats-note">Release builds on the reference machine. <a class="arrow-link" href="#method">How we measure</a></p>
+        <p class="stats-note">Latency and search: release builds. Wakeups and Git: development builds; both are counts that barely depend on the machine. <a class="arrow-link" href="#method">How we measure</a></p>
       </section>
 
       <section class="section" aria-labelledby="native-title">
         <header class="section-head">
           <h2 id="native-title">Native from the window down</h2>
           <p class="section-lede">
-            No Electron and no JavaScript runtime. The window, the background
-            process and the command line are all Rust programs.
+            No Electron and no JavaScript runtime. The parts that aren't Rust
+            are libraries chosen for the job: Ghostty's terminal engine is Zig,
+            and the optional browser is Chromium.
           </p>
         </header>
         <ul class="points">
-          <li><h3>iced, through COSMIC</h3><p>The interface is built with iced, using System76's libcosmic toolkit, and rendered with wgpu: Vulkan on Linux, Metal on a Mac.</p></li>
+          <li><h3>iced, through COSMIC</h3><p>The interface is built with iced, using System76's libcosmic toolkit, and rendered on the GPU with wgpu, through Vulkan on Linux and Metal on a Mac.</p></li>
           <li><h3>Ghostty's terminal engine</h3><p>Terminals parse their output with libghostty-vt, the engine inside the Ghostty terminal.</p></li>
-          <li><h3>A background process for the work</h3><p>Terminals and chats live in a separate process, so the window only draws. Closing it, or updating the app, doesn't stop an agent.</p></li>
-          <li><h3>One web engine, only where you want it</h3><p>The optional browser pane uses Chromium. Nothing else in the app is a web page.</p></li>
+          <li><h3>A background process for the work</h3><p>Terminals and chats live in a separate process, so the window doesn't run them. Closing it doesn't stop an agent, and an update carries terminals across and resumes chats.</p></li>
+          <li><h3>One web engine, only where you want it</h3><p>The optional browser pane on Linux uses Chromium. Nothing else in the app is a web page.</p></li>
         </ul>
       </section>
 
@@ -70,10 +71,10 @@
           </p>
         </header>
         <ul class="points">
-          <li><h3>Quiet terminals don't draw</h3><p>A terminal with nothing new to show asks for no frames, and one scrolled out of view isn't drawn at all while its program keeps running.</p></li>
-          <li><h3>Cursors rest</h3><p>A text cursor stops blinking ten seconds after your last keystroke, as GTK's do, and then asks for no frames.</p></li>
-          <li><h3>Spinners without redraws</h3><p>A working agent's spinner turns the last drawn frame instead of drawing the window again: about 0.7&nbsp;ms of work a frame.</p></li>
-          <li><h3>Idle agents and projects</h3><p>45 idle agent conversations wake the background process about six times a second in all. A project with 800 idle worktrees runs no <code>git status</code> at all.</p></li>
+          <li><h3>Quiet terminals don't draw</h3><p>A settled terminal made no extra draws and no measurable interface CPU over a three-second observation. One scrolled out of view isn't drawn at all, while its program keeps running.</p></li>
+          <li><h3>Cursors rest</h3><p>A text cursor stops blinking ten seconds after your last input, as GTK's do, or as your desktop's own setting says, and then asks for no frames.</p></li>
+          <li><h3>Spinners without redraws</h3><p>A working agent's spinner reuses what's already laid out instead of rebuilding the window: about 0.7&nbsp;ms of work a frame.</p></li>
+          <li><h3>Idle agents and projects</h3><p>Idle agents went from 235 wakeups a second to 6 for 45 of them, and an idle project with 800 worktrees from 4.5 <code>git status</code> runs a second to none.</p></li>
         </ul>
       </section>
 
@@ -87,8 +88,8 @@
         </header>
         <ul class="points">
           <li><h3>Only nearby rows exist</h3><p>A conversation keeps its messages as cheap descriptions. Shaped text and editors exist only for rows near the viewport, and are dropped as you scroll away.</p></li>
-          <li><h3>Heavy work off the drawing thread</h3><p>Markdown parsing, syntax highlighting, text shaping and Find run on worker threads, and the window shows the result when it's ready.</p></li>
-          <li><h3>Large reviews stay quick</h3><p>A pull request review draws only the rows on screen, however many files changed.</p></li>
+          <li><h3>Heavy work off the drawing thread</h3><p>Markdown parsing, syntax highlighting, most text shaping and Find run on worker threads, and the window shows the result when it's ready.</p></li>
+          <li><h3>Large reviews stay quick</h3><p>A pull request review's file list draws only the rows on screen, however many files changed.</p></li>
         </ul>
       </section>
 
@@ -103,18 +104,22 @@
         </header>
         <div class="prose">
           <p>
-            The latency and search figures are from release builds on a Ryzen&nbsp;9
-            9900X with an RTX&nbsp;5090 on Vulkan, under a headless Sway compositor at
-            1280×800. Redraw timing pools 1,280 focus changes across five fresh
-            processes. Keypress timing is 100 keys per scenario, measured to the
-            compositor's copy of the screen rather than to the display, so it is
-            an upper bound that includes the observer's own overhead.
+            Keypress timing is from a release build on a Ryzen&nbsp;9 9900X with an
+            RTX&nbsp;5090 on Vulkan, under a headless Sway compositor at 1280×800:
+            100 keys per scenario, measured to the compositor's copy of the
+            screen rather than to the display. It's an upper bound that
+            includes the observer's own overhead.
           </p>
           <p>
-            The idle figures (spinner frames, wakeups, the 800-worktree project)
-            are from development builds with optimized dependencies on a Ryzen&nbsp;7
-            7840HS laptop that was running other work, so read them as
-            indications rather than benchmarks.
+            Search timing is a separate release-build run on the same processor,
+            pooled medians over 7,132 rows of retained live history.
+          </p>
+          <p>
+            The idle figures are from development builds on a Ryzen&nbsp;7 7840HS
+            laptop that was running other work. Wakeups and Git runs are
+            counts set by timers and watchers, so they hardly move with load;
+            the spinner's 0.7&nbsp;ms and CPU shares are indications rather than
+            benchmarks.
           </p>
           <p>
             There are no comparisons with other apps on this page because we
