@@ -11915,6 +11915,17 @@ impl Cagents {
                 };
                 (task, Projection::Full)
             }
+            Some(
+                command @ (workspace_widget::GlobalShortcut::CommandPalette
+                | workspace_widget::GlobalShortcut::RunSavedCommand),
+            ) => {
+                let modifiers = match event {
+                    keyboard::Event::KeyPressed { modifiers, .. } => modifiers,
+                    _ => keyboard::Modifiers::empty(),
+                };
+                let projection = self.palette_projection();
+                (self.run_workspace_command(command, modifiers), projection)
+            }
             Some(command) => {
                 let modifiers = match event {
                     keyboard::Event::KeyPressed { modifiers, .. } => modifiers,
@@ -20081,21 +20092,40 @@ impl Cagents {
             Message::DeviceUpdate(action) => self.update_device_update(action),
             Message::Phone(action) => self.update_phone(action),
             Message::Palette(action) => {
-                // Typing a query narrows the palette's own list, which only
-                // its view reads; Enter in its field only marks the press.
+                // Opening, closing, dismissing, switching modes, recording,
+                // typing a query, or scrolling updates only `self.palette`
+                // (and closes any chrome popup) and refreshes the palette
+                // directly without touching other projected workspace state.
                 if matches!(
                     action,
-                    palette_ui::Action::Query(_)
+                    palette_ui::Action::Open
+                        | palette_ui::Action::OpenCommands
+                        | palette_ui::Action::MovePane(_)
+                        | palette_ui::Action::MovePaneElsewhere(_)
+                        | palette_ui::Action::PickSlotPane(_)
+                        | palette_ui::Action::Close
+                        | palette_ui::Action::Dismiss
+                        | palette_ui::Action::KeyboardLeft
+                        | palette_ui::Action::Record(_)
+                        | palette_ui::Action::FilterKey
+                        | palette_ui::Action::Query(_)
                         | palette_ui::Action::QueryEntered
                         | palette_ui::Action::Scrolled { .. }
-                )
-                    && !self.update_tail_may_close_or_commit()
+                ) && !self.update_tail_may_close_or_commit()
                 {
                     projection = Projection::Unchanged;
                 }
                 self.update_palette(action)
             }
             Message::RunCommand(command) => {
+                if matches!(
+                    command,
+                    workspace_widget::GlobalShortcut::CommandPalette
+                        | workspace_widget::GlobalShortcut::RunSavedCommand
+                ) && !self.update_tail_may_close_or_commit()
+                {
+                    projection = Projection::Unchanged;
+                }
                 self.run_workspace_command(command, keyboard::Modifiers::empty())
             }
             Message::NewTerminal => self.add_terminal(

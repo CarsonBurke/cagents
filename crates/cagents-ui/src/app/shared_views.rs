@@ -3288,16 +3288,30 @@ impl Cagents {
         crosses: bool,
         destination: &crate::workspace_model::ModelChannel,
     ) -> bool {
+        self.workspace_model
+            .projects
+            .iter()
+            .any(|project| project.repository == destination.repository)
+            && self.pane_move_destination_allowed_for_open_project(
+                source,
+                shown_in,
+                crosses,
+                destination,
+            )
+    }
+
+    fn pane_move_destination_allowed_for_open_project(
+        &self,
+        source: &Scope,
+        shown_in: &Path,
+        crosses: bool,
+        destination: &crate::workspace_model::ModelChannel,
+    ) -> bool {
         // An internal channel holds an automation's own sessions; nothing
         // the person works on moves there.
         !destination.internal
             && *source != Scope::Channel(destination.id)
             && (crosses || destination.repository == shown_in)
-            && self
-                .workspace_model
-                .projects
-                .iter()
-                .any(|project| project.repository == destination.repository)
             && !self.project_ui.closed.contains(&destination.repository)
             && !self
                 .workspace_model
@@ -3342,18 +3356,24 @@ impl Cagents {
             .is_some_and(|card| card.kind.moves_across_projects())
     }
 
-    /// Authoritative channel metadata includes destinations this window has
-    /// never opened. The pane can originate in either kind of shared view,
-    /// and go to any project's channel (#6630): first those of the project
-    /// it is shown in, then of the project it works in, so moving it back is
-    /// near the top, then the others in Projects' order.
-    pub(super) fn pane_move_destinations(
-        &self,
+    fn open_project_names(&self) -> HashMap<&Path, &str> {
+        let mut names = HashMap::with_capacity(self.workspace_model.projects.len());
+        for project in &self.workspace_model.projects {
+            names
+                .entry(project.repository.as_path())
+                .or_insert(project.name.as_str());
+        }
+        names
+    }
+
+    fn pane_move_destinations_with_projects<'a>(
+        &'a self,
         card: CardId,
-    ) -> Vec<&crate::workspace_model::ModelChannel> {
-        let Some((source, shown_in)) = self.pane_transfer_source(card) else {
-            return Vec::new();
-        };
+        source: &Scope,
+        shown_in: &Path,
+        elsewhere: bool,
+        open_projects: &HashMap<&Path, &str>,
+    ) -> Vec<&'a crate::workspace_model::ModelChannel> {
         let crosses = self.pane_moves_across_projects(card);
         let works_in = self
             .card_state(card)
@@ -3361,17 +3381,19 @@ impl Cagents {
             .and_then(|directory| self.worktree_paths.project_of(directory))
             .and_then(|project| self.sidebar_model.project(project))
             .map(|project| project.repository.as_path());
+        let mut sidebar_order = HashMap::with_capacity(self.sidebar_model.projects.len());
+        for (index, project) in self.sidebar_model.projects.iter().enumerate() {
+            sidebar_order
+                .entry(project.repository.as_path())
+                .or_insert(index);
+        }
         let rank = |repository: &Path| {
             if repository == shown_in {
                 (0, 0)
             } else if Some(repository) == works_in {
                 (1, 0)
             } else {
-                let order = self
-                    .sidebar_model
-                    .projects
-                    .iter()
-                    .position(|project| project.repository == repository);
+                let order = sidebar_order.get(repository).copied();
                 (2, order.unwrap_or(usize::MAX))
             }
         };
@@ -3380,13 +3402,110 @@ impl Cagents {
             .channels
             .iter()
             .filter(|channel| {
-                self.pane_move_destination_allowed(&source.scope, shown_in, crosses, channel)
+                (!elsewhere || channel.repository.as_path() != shown_in)
+                    && open_projects.contains_key(channel.repository.as_path())
+                    && self.pane_move_destination_allowed_for_open_project(
+                        source, shown_in, crosses, channel,
+                    )
             })
             .map(|channel| (rank(&channel.repository), channel))
             .collect();
         channels
             .sort_by_key(|(rank, channel)| (*rank, std::cmp::Reverse(channel.ordinal), channel.id));
         channels.into_iter().map(|(_, channel)| channel).collect()
+    }
+
+    /// Authoritative channel metadata includes destinations this window has
+    /// never opened. The pane can originate in either kind of shared view,
+    /// and go to any project's channel (#6630): first those of the project
+    /// it is shown in, then of the project it works in, so moving it back is
+    /// near the top, then the others in Projects' order.
+    #[cfg(test)]
+    pub(super) fn pane_move_destinations(
+        &self,
+        card: CardId,
+    ) -> Vec<&crate::workspace_model::ModelChannel> {
+        let Some((source, shown_in)) = self.pane_transfer_source(card) else {
+            return Vec::new();
+        };
+        let open_projects = self.open_project_names();
+        self.pane_move_destinations_with_projects(
+            card,
+            &source.scope,
+            shown_in,
+            false,
+            &open_projects,
+        )
+    }
+
+    /// Batch version of `pane_move_destinations` paired with each
+    /// destination's `pane_move_destination_label`, resolving the
+    /// source view, open project map, and duplicate channel titles once instead
+    /// of scanning them for every channel.
+    pub(super) fn pane_move_labeled_destinations(
+        &self,
+        card: CardId,
+        elsewhere: bool,
+    ) -> Vec<(&crate::workspace_model::ModelChannel, Cow<'_, str>)> {
+        #[derive(Clone, Copy)]
+        enum TitleSight {
+            One(crate::model::ChannelId),
+            Many,
+        }
+
+        let Some((source, shown_in)) = self.pane_transfer_source(card) else {
+            return Vec::new();
+        };
+        let open_projects = self.open_project_names();
+        let destinations = self.pane_move_destinations_with_projects(
+            card,
+            &source.scope,
+            shown_in,
+            elsewhere,
+            &open_projects,
+        );
+        if destinations.is_empty() {
+            return Vec::new();
+        }
+        let mut title_sights: HashMap<(&Path, &str), TitleSight> =
+            HashMap::with_capacity(self.workspace_model.channels.len());
+        for channel in &self.workspace_model.channels {
+            title_sights
+                .entry((channel.repository.as_path(), channel.title.as_str()))
+                .and_modify(|sight| {
+                    if let TitleSight::One(existing) = *sight
+                        && existing != channel.id
+                    {
+                        *sight = TitleSight::Many;
+                    }
+                })
+                .or_insert(TitleSight::One(channel.id));
+        }
+        destinations
+            .into_iter()
+            .map(|channel| {
+                let title = if channel.title.is_empty() {
+                    "New channel"
+                } else {
+                    &channel.title
+                };
+                let duplicate = matches!(
+                    title_sights.get(&(channel.repository.as_path(), channel.title.as_str())),
+                    Some(TitleSight::Many)
+                );
+                let mut label = if duplicate {
+                    Cow::Owned(format!("{title} · {}", channel.ordinal))
+                } else {
+                    Cow::Borrowed(title)
+                };
+                if shown_in != channel.repository.as_path()
+                    && let Some(project_name) = open_projects.get(channel.repository.as_path())
+                {
+                    label = Cow::Owned(format!("{label} in {project_name}"));
+                }
+                (channel, label)
+            })
+            .collect()
     }
 
     /// The project a movable pane is shown in: its destinations there are
@@ -3399,6 +3518,7 @@ impl Cagents {
     /// A destination's name in a move menu or picker: its title, numbered
     /// when another channel of its project shares it, and "in" its project
     /// when that is another than the one the pane is shown in.
+    #[cfg(test)]
     pub(super) fn pane_move_destination_label<'a>(
         &self,
         card: CardId,

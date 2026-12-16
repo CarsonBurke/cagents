@@ -426,7 +426,25 @@ impl Cagents {
                     | Message::Viewport { .. }
                     | Message::Lsp(_)
                     | Message::ContextInspector(inspector::InspectorAction::Resize { .. })
-                    | Message::Palette(palette_ui::Action::Query(_))
+                    | Message::Palette(
+                        palette_ui::Action::Open
+                            | palette_ui::Action::OpenCommands
+                            | palette_ui::Action::MovePane(_)
+                            | palette_ui::Action::MovePaneElsewhere(_)
+                            | palette_ui::Action::PickSlotPane(_)
+                            | palette_ui::Action::Close
+                            | palette_ui::Action::Dismiss
+                            | palette_ui::Action::KeyboardLeft
+                            | palette_ui::Action::Record(_)
+                            | palette_ui::Action::FilterKey
+                            | palette_ui::Action::Query(_)
+                            | palette_ui::Action::QueryEntered
+                            | palette_ui::Action::Scrolled { .. }
+                    )
+                    | Message::RunCommand(
+                        workspace_widget::GlobalShortcut::CommandPalette
+                            | workspace_widget::GlobalShortcut::RunSavedCommand
+                    )
                     | Message::ResumeConversation(
                         resume_ui::Action::Query(_)
                             | resume_ui::Action::Reach(_)
