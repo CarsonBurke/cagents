@@ -63,6 +63,8 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.Role as SemanticsRole
+import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
@@ -87,9 +89,12 @@ import dev.cagents.mobile.protocol.ItemBody
 import dev.cagents.mobile.protocol.StepTally
 import dev.cagents.mobile.protocol.ToolStatus
 import dev.cagents.mobile.protocol.TurnOutcome
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.time.format.FormatStyle
+import java.time.temporal.ChronoUnit
 import kotlinx.coroutines.delay
-import java.text.DateFormat
-import java.util.Date
 
 /**
  * What a timeline row can open and how it reads: [onDetail] opens saved
@@ -151,8 +156,14 @@ private fun WorkLine(
     Row(
         modifier
             .fillMaxWidth()
-            .heightIn(min = 40.dp)
-            .then(if (expandable) Modifier.clickable(role = SemanticsRole.Button, onClick = onToggle) else Modifier)
+            .heightIn(min = 48.dp)
+            .then(
+                if (expandable) {
+                    Modifier
+                        .clickable(role = SemanticsRole.Button, onClick = onToggle)
+                        .semantics { stateDescription = if (open) "Expanded" else "Collapsed" }
+                } else Modifier,
+            )
             .padding(start = TIMELINE_EDGE, end = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -181,7 +192,7 @@ private fun WorkLine(
             Spacer(Modifier.width(4.dp))
             Icon(
                 Icons.Outlined.ChevronRight,
-                if (open) "Close" else "Open",
+                null,
                 Modifier.size(18.dp).rotate(if (LocalLayoutDirection.current == LayoutDirection.Rtl) -turn else turn),
                 tint = timelineInk(),
             )
@@ -249,11 +260,14 @@ private fun stepText(item: Item): Pair<androidx.compose.ui.text.AnnotatedString,
     } to line.path
 }
 
-/** The time a step took: a command's own, else from when it started to when it was last heard of. */
-private fun stepTime(item: Item): String? {
+/**
+ * The time a step took: a command's own, else from when it started to when
+ * it was last heard of; while it runs, to [now].
+ */
+private fun stepTime(item: Item, running: Boolean, now: Long): String? {
     (item.body as? ItemBody.Command)?.durationMs?.let { return elapsed(it) }
     val start = item.startedAt ?: return null
-    val end = item.at ?: return null
+    val end = if (running) maxOf(now, item.at ?: start) else item.at ?: return null
     return elapsed(end - start)
 }
 
@@ -263,6 +277,7 @@ internal fun StepRow(item: Item, context: TimelineContext) {
     var open by rememberSaveable(item.id) { mutableStateOf(false) }
     val body = item.body
     val glyph = if (body is ItemBody.Text) StepGlyph.None else stepStatus(body).glyph()
+    val now = rememberTicking(glyph == StepGlyph.Running)
     val (text, path) = stepText(item)
     val hint = context.updateOn?.takeIf { context.onDetail == null }?.let { updateHint(body, it) }
     Column(Modifier.fillMaxWidth().animateContentSize()) {
@@ -270,7 +285,7 @@ internal fun StepRow(item: Item, context: TimelineContext) {
             icon = iconOf(item),
             text = text,
             glyph = glyph,
-            time = stepTime(item),
+            time = stepTime(item, glyph == StepGlyph.Running, now),
             open = open,
             expandable = true,
             onToggle = { open = !open },
@@ -382,7 +397,7 @@ private fun EditCard(file: EditedFile, context: TimelineContext) {
     ) {
         Column {
             Row(
-                Modifier.fillMaxWidth().heightIn(min = 40.dp).padding(horizontal = 10.dp),
+                Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(horizontal = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Icon(
@@ -406,7 +421,7 @@ private fun EditCard(file: EditedFile, context: TimelineContext) {
                         overflow = TextOverflow.StartEllipsis,
                         modifier = Modifier.weight(1f, fill = false),
                     )
-                    editNote(change.change, change.from)?.let { note ->
+                    (if (file.discarded) "Added and deleted" else editNote(change.change, change.from))?.let { note ->
                         Spacer(Modifier.width(8.dp))
                         Text(note, style = MaterialTheme.typography.labelSmall, color = timelineInk(), maxLines = 1)
                     }
@@ -426,7 +441,8 @@ private fun EditCard(file: EditedFile, context: TimelineContext) {
             val more = change.addedLines + change.removedLines - change.preview.count { it.isNotEmpty() }
             val footer = when {
                 hint != null -> diffHintText(hint)
-                more > 0 -> if (more == 1L) "1 more line" else "$more more lines"
+                // Beneath a preview, what it leaves out; with none, the counts say it.
+                change.preview.isNotEmpty() && more > 0 -> if (more == 1L) "1 more line" else "$more more lines"
                 else -> null
             }
             footer?.let {
@@ -538,8 +554,9 @@ private fun FailureRow(message: String) {
     Row(
         Modifier
             .fillMaxWidth()
-            .clickable { open = !open }
-            .padding(horizontal = TIMELINE_EDGE, vertical = 8.dp)
+            .heightIn(min = 48.dp)
+            .clickable(role = SemanticsRole.Button) { open = !open }
+            .padding(horizontal = TIMELINE_EDGE, vertical = 12.dp)
             .animateContentSize(),
     ) {
         Icon(Icons.Outlined.WarningAmber, null, Modifier.padding(top = 2.dp).size(ICON), tint = colors.error)
@@ -554,15 +571,32 @@ private fun FailureRow(message: String) {
     }
 }
 
+/**
+ * A moment past twelve hours, as the desktop's closing row says it inside a
+ * sentence: "today at 09:41", "yesterday at 23:42", "on Monday at 14:05",
+ * "on Dec 7 at 23:42", and "on Dec 7, 2025" from another year.
+ */
+private fun dayAndClock(at: Long, now: Long): String {
+    val zone = ZoneId.systemDefault()
+    val then = Instant.ofEpochMilli(at).atZone(zone)
+    val today = Instant.ofEpochMilli(now).atZone(zone).toLocalDate()
+    val clock = then.format(DateTimeFormatter.ofLocalizedTime(FormatStyle.SHORT))
+    val days = ChronoUnit.DAYS.between(then.toLocalDate(), today)
+    return when {
+        days <= 0L -> "today at $clock"
+        days == 1L -> "yesterday at $clock"
+        days < 7L -> "on ${then.format(DateTimeFormatter.ofPattern("EEEE"))} at $clock"
+        then.year == today.year -> "on ${then.format(DateTimeFormatter.ofPattern("MMM d"))} at $clock"
+        else -> "on ${then.format(DateTimeFormatter.ofPattern("MMM d, yyyy"))}"
+    }
+}
+
 /** How the last turn ended and when: "Finished 5 min ago". */
 @Composable
 private fun EndedRow(row: TimelineRow.Ended) {
     val colors = MaterialTheme.colorScheme
     val now = rememberMinute()
-    val format = remember { DateFormat.getTimeInstance(DateFormat.SHORT) }
-    val dates = remember { DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT) }
-    val dayStart = remember(now) { java.util.Calendar.getInstance().apply { timeInMillis = now; set(java.util.Calendar.HOUR_OF_DAY, 0); set(java.util.Calendar.MINUTE, 0); set(java.util.Calendar.SECOND, 0); set(java.util.Calendar.MILLISECOND, 0) }.timeInMillis }
-    val `when` = ago(row.at, now) { at -> if (at >= dayStart) "today at ${format.format(Date(at))}" else "on ${dates.format(Date(at))}" }
+    val `when` = ago(row.at, now) { at -> dayAndClock(at, now) }
     val (icon, tint, label) = when (row.outcome) {
         TurnOutcome.Finished -> Triple(Icons.Outlined.Check, LocalStatusColors.current.success, "Finished $`when`")
         TurnOutcome.FinishedWithError -> Triple(Icons.Outlined.ErrorOutline, colors.error, "Finished with error $`when`")

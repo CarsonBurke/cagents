@@ -210,7 +210,7 @@ private class BlockReader private constructor(
         }
         fenceOf(trimmed)?.let { (fence, length) ->
             close(out)
-            val language = trimmed.substring(length).trim().substringBefore(' ').substringBefore('{').trim()
+            val language = trimmed.substring(length).trim().substringBefore(' ').substringBefore('{').substringBefore(',').trim()
             leaf = Leaf.Code(keepLevelsFor(indent), fence, length, indent, language = language)
             return
         }

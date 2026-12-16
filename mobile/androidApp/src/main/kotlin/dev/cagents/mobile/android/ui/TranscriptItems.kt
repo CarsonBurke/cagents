@@ -14,6 +14,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -127,7 +128,7 @@ private fun ImageRow(id: String, body: ItemBody.Image, onDetail: ((TranscriptDet
         Modifier
             .fillMaxWidth()
             .then(if (open != null) Modifier.clickable { open(TranscriptDetail(id, DetailKind.Image, body.description.ifBlank { "Image" })) } else Modifier)
-            .heightIn(min = 40.dp)
+            .heightIn(min = 48.dp)
             .padding(horizontal = 16.dp, vertical = 10.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -264,7 +265,8 @@ private fun UpdateHint(text: String) {
 @Composable
 private fun UserMessage(id: String, text: String) {
     var whole by rememberSaveable(id) { mutableStateOf(false) }
-    val long = remember(text) { text.length > USER_FOLD_CHARS || text.lineSequence().take(USER_FOLD_LINES + 1).count() > USER_FOLD_LINES }
+    // Folded where it runs past twelve lines as laid out, as the desktop folds a long message.
+    var overflows by remember(text) { mutableStateOf(false) }
     Box(Modifier.fillMaxWidth().padding(start = 48.dp, end = 12.dp, top = 12.dp, bottom = 6.dp), contentAlignment = Alignment.CenterEnd) {
         Surface(
             color = MaterialTheme.colorScheme.primaryContainer,
@@ -276,19 +278,18 @@ private fun UserMessage(id: String, text: String) {
                     Text(
                         text,
                         style = MaterialTheme.typography.bodyLarge,
-                        maxLines = if (long && !whole) USER_FOLD_LINES else Int.MAX_VALUE,
+                        maxLines = if (whole) Int.MAX_VALUE else USER_FOLD_LINES,
                         overflow = TextOverflow.Ellipsis,
+                        onTextLayout = { if (!whole) overflows = it.hasVisualOverflow },
                     )
                 }
-                if (long) {
-                    Text(
-                        if (whole) "Show less" else "Show more",
-                        style = MaterialTheme.typography.labelLarge,
-                        color = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier
-                            .clickable { whole = !whole }
-                            .padding(top = 6.dp, bottom = 2.dp),
-                    )
+                if (whole || overflows) {
+                    TextButton(
+                        onClick = { whole = !whole },
+                        contentPadding = PaddingValues(horizontal = 0.dp),
+                    ) {
+                        Text(if (whole) "Show less" else "Show more", style = MaterialTheme.typography.labelLarge)
+                    }
                 }
             }
         }
@@ -296,7 +297,6 @@ private fun UserMessage(id: String, text: String) {
 }
 
 private const val USER_FOLD_LINES = 12
-private const val USER_FOLD_CHARS = 2000
 
 @Composable
 private fun AssistantText(body: ItemBody.Text, finished: Boolean) {

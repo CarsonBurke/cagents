@@ -25,17 +25,20 @@ sealed interface TimelineRow {
 
     /** The person's message. */
     data class Prompt(val item: Item) : TimelineRow {
-        override val key: String get() = item.id
+        override val key: String get() = "item/${item.id}"
     }
 
     /** Anything read in full: an answer, narration, a thought, a system line, a delivery, an image. */
     data class Prose(val item: Item) : TimelineRow {
-        override val key: String get() = item.id
+        override val key: String get() = "item/${item.id}"
     }
 
-    /** A group's one step, shown as its own row. */
+    /**
+     * A group's one step, shown as its own row. Keyed as the strip it
+     * becomes once a second step joins it, so an open row stays open.
+     */
     data class Step(val item: Item) : TimelineRow {
-        override val key: String get() = item.id
+        override val key: String get() = "steps/${item.id}"
     }
 
     /**
@@ -88,26 +91,35 @@ sealed interface TimelineRow {
 fun conversationTimeline(rows: List<TranscriptRow>, state: ConversationState): List<TimelineRow> {
     val out = timeline(rows, planShown = state.plan.isNotEmpty()).toMutableList()
     if (state.busy && state.requests.isEmpty()) {
-        working(out.lastOrNull(), rows.lastOrNull())?.let { out += TimelineRow.Working(it) }
+        working(out, rows.lastOrNull())?.let { out += TimelineRow.Working(it) }
     }
-    state.error?.takeIf { it.isNotBlank() }?.let { out += TimelineRow.Failure(it) }
+    val error = state.error?.takeIf { it.isNotBlank() }
+    error?.let { out += TimelineRow.Failure(it) }
     val finished = state.finished
-    if (!state.busy && finished?.at != null) out += TimelineRow.Ended(finished.outcome, finished.at)
+    if (!state.busy && finished?.at != null) {
+        // A turn that finished with an error standing says so, as the desktop's does.
+        val outcome = if (error != null && finished.outcome == TurnOutcome.Finished) TurnOutcome.FinishedWithError else finished.outcome
+        out += TimelineRow.Ended(outcome, finished.at)
+    }
     return out
 }
 
 /**
  * What the closing row says while a turn works, as the desktop's
- * `activity_label` does; null when the [newest] row is a step at work,
+ * `activity_label` does; null when a step of the newest group is at work,
  * which carries the indicator itself.
  */
-private fun working(newest: TimelineRow?, last: TranscriptRow?): String? {
-    when (newest) {
-        is TimelineRow.Steps -> if (newest.running) return null
-        is TimelineRow.Step -> if (stepStatus(newest.item.body) == ToolStatus.Running) return null
-        else -> Unit
+private fun working(rows: List<TimelineRow>, last: TranscriptRow?): String? {
+    for (row in rows.asReversed()) {
+        when (row) {
+            is TimelineRow.Steps -> if (row.running) return null
+            is TimelineRow.Step -> if (stepStatus(row.item.body) == ToolStatus.Running) return null
+            is TimelineRow.Prompt, is TimelineRow.Settled -> break
+            else -> continue
+        }
+        break
     }
-    val item = (last as? TranscriptRow.Of)?.item ?: return "Working"
+    val item = (last as? TranscriptRow.Of)?.item?.takeIf { it.role == Role.Assistant } ?: return "Working"
     val text = item.body as? ItemBody.Text
     return when {
         text != null && text.thinking -> "Thinking"
@@ -116,8 +128,12 @@ private fun working(newest: TimelineRow?, last: TranscriptRow?): String? {
     }
 }
 
-/** One file a group's edits changed, with the [item] whose patch it opens. */
-data class EditedFile(val item: String, val change: FileChange)
+/**
+ * One file a group's edits changed, with the [item] whose patch it opens: the
+ * one that first changed it. [discarded] says the group added the file and
+ * then deleted it.
+ */
+data class EditedFile(val item: String, val change: FileChange, val discarded: Boolean = false)
 
 /** The mark a group of steps carries: how it stands, as the desktop's `glyph` says. */
 enum class StepGlyph { Running, PartlyFailed, Failed, Denied, Stopped, Ended, Waiting, Succeeded, None }
@@ -159,19 +175,26 @@ private class GroupBuilder(private val out: MutableList<TimelineRow>) {
     fun add(item: Item, planShown: Boolean) {
         val body = item.body
         when {
-            item.role == Role.User && body !is ItemBody.Delivery -> {
+            // Anything from the person that isn't a step is a new instruction.
+            item.role == Role.User && !isStep(body) -> {
                 close()
                 out += TimelineRow.Prompt(item)
             }
-            item.isBlankThinking -> span(item) // Its time is the group's; it has nothing to read.
+            // Nothing to read: its time is the group's.
+            item.isBlankThinking || (body is ItemBody.Text && body.text.isBlank()) -> span(item)
             isStep(body) -> {
                 if (keepsPlan(body) && planShown) return
+                // The thoughts that led to this step, after anything said,
+                // go with it: into the next group when this step starts one,
+                // else among this group's steps, ahead of it.
+                val led = trailingThoughts()
                 if (spoke) close()
+                for (thought in led) steps += thought
                 span(item)
                 if (isCardedEdit(body)) edits += item else steps += item
             }
             // A thought among steps is one of them; after prose, it is prose.
-            body is ItemBody.Text && body.thinking && item.role != Role.System && (steps.isNotEmpty() || edits.isNotEmpty()) && prose.isEmpty() -> {
+            isThought(item) && (steps.isNotEmpty() || edits.isNotEmpty()) && prose.isEmpty() -> {
                 span(item)
                 steps += item
             }
@@ -180,6 +203,15 @@ private class GroupBuilder(private val out: MutableList<TimelineRow>) {
                 if (!(body is ItemBody.Text && body.thinking) && body !is ItemBody.Image) spoke = true
             }
         }
+    }
+
+    /** The thoughts drawn last, after anything else this group drew, taken out of its prose. */
+    private fun trailingThoughts(): List<Item> {
+        val from = prose.indexOfLast { !(it is TimelineRow.Prose && isThought(it.item)) } + 1
+        if (from >= prose.size) return emptyList()
+        val led = prose.subList(from, prose.size).map { (it as TimelineRow.Prose).item }
+        prose.subList(from, prose.size).clear()
+        return led
     }
 
     private fun span(item: Item) {
@@ -193,8 +225,10 @@ private class GroupBuilder(private val out: MutableList<TimelineRow>) {
         val work = steps.filter { isStep(it.body) }
         when {
             steps.isEmpty() -> Unit
+            // Thoughts beside nothing but edit cards fold into no line; they read as prose.
+            work.isEmpty() -> steps.forEach { out += TimelineRow.Prose(it) }
             // One step, and no thought beside it, is its own row.
-            steps.size == 1 && work.size == 1 -> out += TimelineRow.Step(steps.single())
+            steps.size == 1 -> out += TimelineRow.Step(steps.single())
             else -> {
                 val glyph = glyph(work)
                 out += TimelineRow.Steps(
@@ -217,6 +251,9 @@ private class GroupBuilder(private val out: MutableList<TimelineRow>) {
     }
 }
 
+private fun isThought(item: Item): Boolean =
+    item.role != Role.System && (item.body as? ItemBody.Text)?.thinking == true
+
 /** Whether [body] is a step of work: a command, an edit, a web search or a tool call. */
 fun isStep(body: ItemBody): Boolean =
     body is ItemBody.Command || body is ItemBody.Changes || body is ItemBody.WebSearch || body is ItemBody.Tool
@@ -231,31 +268,45 @@ private fun keepsPlan(body: ItemBody): Boolean =
 
 private val PLAN_TOOLS = setOf("TodoWrite", "TaskCreate", "TaskUpdate")
 
-/** Each file once, in the order first edited: a file edited twice sums its lines and keeps its first preview. */
+/**
+ * Each file once, in the order first edited, as the desktop's edit cards
+ * tally them: its lines summed, its first preview, the edit that first
+ * changed it to open, and how it changed told from its first change and its
+ * last: deleted if it ends deleted, added if it began added.
+ */
 private fun editedFiles(edits: List<Item>): List<EditedFile> {
-    val byPath = LinkedHashMap<String, EditedFile>()
+    class Tally(val item: String, var change: FileChange, val first: ChangeKind, var last: ChangeKind)
+    val byPath = LinkedHashMap<String, Tally>()
     for (item in edits) {
         val changes = item.body as? ItemBody.Changes ?: continue
         for (file in changes.files) {
             val held = byPath[file.path]
-            byPath[file.path] = if (held == null) {
-                EditedFile(item.id, file)
+            if (held == null) {
+                byPath[file.path] = Tally(item.id, file, file.change, file.change)
             } else {
-                // The newest edit's patch is the one to open; the lines add up.
                 val change = held.change
-                EditedFile(
-                    item.id,
-                    change.copy(
-                        change = if (change.change == ChangeKind.Added && file.change == ChangeKind.Deleted) ChangeKind.Unknown else change.change,
-                        addedLines = change.addedLines + file.addedLines,
-                        removedLines = change.removedLines + file.removedLines,
-                        preview = change.preview.ifEmpty { file.preview },
-                    ),
+                held.change = change.copy(
+                    addedLines = change.addedLines + file.addedLines,
+                    removedLines = change.removedLines + file.removedLines,
+                    from = change.from ?: file.from,
+                    preview = change.preview.ifEmpty { file.preview },
                 )
+                held.last = file.change
             }
         }
     }
-    return byPath.values.toList()
+    return byPath.values.map { tally ->
+        val kind = when {
+            tally.last == ChangeKind.Deleted -> ChangeKind.Deleted
+            tally.first == ChangeKind.Added -> ChangeKind.Added
+            else -> tally.change.change
+        }
+        EditedFile(
+            tally.item,
+            tally.change.copy(change = kind),
+            discarded = tally.first == ChangeKind.Added && tally.last == ChangeKind.Deleted,
+        )
+    }
 }
 
 /** A step's status, or null for one that has none. */
@@ -268,24 +319,25 @@ fun stepStatus(body: ItemBody): ToolStatus? = when (body) {
 
 /** What a group of [steps] shows as its mark, the first that holds of: working, partly failed, refused, how it ended. */
 internal fun glyph(steps: List<Item>): StepGlyph {
-    val statuses = steps.map { stepStatus(it.body) ?: ToolStatus.Succeeded }
+    val statuses = statuses(steps)
     if (statuses.any { it == ToolStatus.Running }) return StepGlyph.Running
     val failed = statuses.count { it == ToolStatus.Failed }
     val denied = statuses.count { it == ToolStatus.Denied }
     val outcome = outcome(statuses)
     return when {
-        failed > 0 && failed + denied < statuses.size -> StepGlyph.PartlyFailed
+        failed > 0 && failed + denied < steps.size -> StepGlyph.PartlyFailed
         denied > 0 && failed == 0 && outcome != ToolStatus.Waiting -> StepGlyph.Denied
-        else -> outcome.glyph()
+        else -> outcome?.glyph() ?: StepGlyph.None
     }
 }
 
-/** How a group ended: a failure stays, then background work still waited on, then its last step's end. */
-private fun outcome(statuses: List<ToolStatus>): ToolStatus = when {
-    ToolStatus.Failed in statuses -> ToolStatus.Failed
-    ToolStatus.Waiting in statuses -> ToolStatus.Waiting
-    else -> statuses.lastOrNull { it != ToolStatus.Unknown } ?: ToolStatus.Unknown
-}
+/** The statuses [steps] report; a web search reports none. */
+private fun statuses(steps: List<Item>): List<ToolStatus> =
+    steps.mapNotNull { stepStatus(it.body)?.takeIf { status -> status != ToolStatus.Unknown } }
+
+/** How a group ended, as the desktop's `observe` follows it: a failure stays, else its last step's end. */
+private fun outcome(statuses: List<ToolStatus>): ToolStatus? =
+    if (ToolStatus.Failed in statuses) ToolStatus.Failed else statuses.lastOrNull { it != ToolStatus.Running }
 
 private fun ToolStatus.glyph(): StepGlyph = when (this) {
     ToolStatus.Running -> StepGlyph.Running
@@ -304,15 +356,17 @@ private fun ToolStatus.glyph(): StepGlyph = when (this) {
  * and used, then how many failed or were refused.
  */
 internal fun summary(steps: List<Item>, glyph: StepGlyph): String {
-    val statuses = steps.map { stepStatus(it.body) ?: ToolStatus.Succeeded }
+    val statuses = statuses(steps)
     val failed = statuses.count { it == ToolStatus.Failed }
     val denied = statuses.count { it == ToolStatus.Denied }
-    val line = tally(steps, countsSteps = failed + denied > 0, tried = denied >= steps.size && steps.isNotEmpty())
+    // A single step names itself: "Ran cargo test", not "Ran a command".
+    val line = steps.singleOrNull()?.let { stepLine(it).line.replaceFirstChar { c -> c.uppercaseChar() } }
+        ?: tally(steps, countsSteps = failed + denied > 0, tried = denied >= steps.size && steps.isNotEmpty())
         ?: "${steps.size} steps"
     if (glyph == StepGlyph.Running) return line
     val outcome = outcome(statuses)
     val ending = when {
-        outcome.glyph() == glyph -> ""
+        outcome == null || outcome.glyph() == glyph -> ""
         outcome == ToolStatus.Stopped -> " · stopped"
         outcome == ToolStatus.Ended -> " · ended"
         outcome == ToolStatus.Waiting -> " · waiting on background work"
@@ -510,5 +564,21 @@ fun ago(at: Long, now: Long, clock: (Long) -> String): String {
         seconds < 2 * 3600 -> "1 hour ago"
         seconds < 12 * 3600 -> "${seconds / 3600} hours ago"
         else -> clock(at)
+    }
+}
+
+/**
+ * Keeps the rows a regrouping left as they were, so a list drawing them
+ * redraws only the rows that changed: while an answer streams, the timeline
+ * is grouped again on every update, but only its newest rows differ.
+ */
+class TimelineMemo {
+    private var held: Map<String, TimelineRow> = emptyMap()
+
+    fun keep(rows: List<TimelineRow>): List<TimelineRow> {
+        val previous = held
+        val kept = rows.map { row -> previous[row.key]?.takeIf { it == row } ?: row }
+        held = kept.associateBy { it.key }
+        return kept
     }
 }

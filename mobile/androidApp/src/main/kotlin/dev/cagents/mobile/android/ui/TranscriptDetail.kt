@@ -184,12 +184,21 @@ internal fun TranscriptDetailDialog(
  * only the lines on screen are laid out. A patch's lines take its colours.
  */
 @Composable
-private fun DetailLines(lines: List<String>, patch: Boolean) {
+private fun DetailLines(text: List<String>, patch: Boolean) {
+    // Tabs as four columns, and a line past what a layout can be as wide as
+    // split over several, so every line's width is its length in advances.
+    val lines = remember(text) {
+        text.flatMap { raw ->
+            val line = raw.replace("\t", "    ")
+            if (line.length <= DETAIL_LINE_MAX) listOf(line) else line.chunked(DETAIL_LINE_MAX)
+        }
+    }
     val colors = MaterialTheme.colorScheme
     val status = LocalStatusColors.current
     val horizontal = rememberScrollState()
     // Monospace, so the widest line's width is its length in advances: every
     // line, and a patch line's wash, spans it, whichever lines are laid out.
+    // (Wide characters, as CJK's, take two advances and may be cut short.)
     val measurer = rememberTextMeasurer()
     val density = LocalDensity.current
     val advance = remember(measurer) {
@@ -231,6 +240,9 @@ private fun DetailLines(lines: List<String>, patch: Boolean) {
         }
     }
 }
+
+/** The longest line the detail lays out as one; longer ones continue on the next. */
+private const val DETAIL_LINE_MAX = 2000
 
 private suspend fun loadTranscriptImage(vm: MainViewModel, request: Call.ReadDetail): Bitmap =
     withContext(Dispatchers.IO) {

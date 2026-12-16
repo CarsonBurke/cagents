@@ -1,6 +1,7 @@
 package dev.cagents.mobile
 
 import dev.cagents.mobile.client.StepGlyph
+import dev.cagents.mobile.client.TimelineMemo
 import dev.cagents.mobile.client.TimelineRow
 import dev.cagents.mobile.client.TranscriptRow
 import dev.cagents.mobile.client.ago
@@ -25,6 +26,8 @@ import dev.cagents.mobile.protocol.TurnOutcome
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertIs
+import kotlin.test.assertNotSame
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 class TimelineTest {
@@ -169,5 +172,76 @@ class TimelineTest {
         assertEquals("5 min ago", ago(now - 300_000, now, clock))
         assertEquals("1 hour ago", ago(now - 4_000_000, now, clock))
         assertEquals("09:41", ago(0, 100_000_000, clock))
+    }
+
+    @Test
+    fun theThoughtThatLedToAStepGoesWithIt() {
+        // Before the first step: drawn in the strip, ahead of it.
+        val first = group(user("Go"), thought("Start with the tests"), run("cargo test"))
+        val strip = assertIs<TimelineRow.Steps>(first[1])
+        assertEquals(listOf("Prompt", "Steps"), first.map { it::class.simpleName })
+        assertIs<ItemBody.Text>(strip.steps.first().body)
+        assertEquals("Ran cargo test", strip.summary)
+        // After narration: it opens the next group rather than trailing the words.
+        val next = group(run("a"), said("Now the build.", commentary = true), thought("Release mode"), run("b"))
+        assertEquals(listOf("Step", "Prose", "Steps"), next.map { it::class.simpleName })
+    }
+
+    @Test
+    fun emptyTextNeitherShowsNorSplitsAGroup() {
+        val rows = group(run("a"), said(""), run("b"))
+        assertEquals(listOf("Steps"), rows.map { it::class.simpleName })
+    }
+
+    @Test
+    fun thoughtsBesideOnlyEditCardsReadAsProse() {
+        val rows = group(edit("a.rs"), thought("And the other"), edit("b.rs"))
+        assertTrue(summaries(rows).isEmpty())
+        assertEquals(listOf("Prose", "Edits"), rows.map { it::class.simpleName })
+    }
+
+    @Test
+    fun aGroupStandsAsItsLastStepEndedUnlessOneFailed() {
+        val waitedThenDone = group(run("a", ToolStatus.Waiting), run("b")).single() as TimelineRow.Steps
+        assertEquals(StepGlyph.Succeeded, waitedThenDone.glyph)
+        val stoppedThenSearched = group(run("a", ToolStatus.Stopped), Item(id(), Role.Assistant, ItemBody.WebSearch("drift"))).single() as TimelineRow.Steps
+        assertEquals(StepGlyph.Stopped, stoppedThenSearched.glyph)
+        val searches = group(Item(id(), Role.Assistant, ItemBody.WebSearch("a")), Item(id(), Role.Assistant, ItemBody.WebSearch("b"))).single() as TimelineRow.Steps
+        assertEquals(StepGlyph.None, searches.glyph)
+        assertEquals("Searched the web 2 times", searches.summary)
+    }
+
+    @Test
+    fun aFileAddedThenDeletedSaysSoAndOpensItsFirstEdit() {
+        val added = Item(id(), Role.Assistant, ItemBody.Changes(listOf(FileChange("n.rs", ChangeKind.Added, addedLines = 3)), ToolStatus.Succeeded))
+        val deleted = Item(id(), Role.Assistant, ItemBody.Changes(listOf(FileChange("n.rs", ChangeKind.Deleted, removedLines = 3)), ToolStatus.Succeeded))
+        val file = (group(added, deleted).single() as TimelineRow.Edits).files.single()
+        assertTrue(file.discarded)
+        assertEquals(ChangeKind.Deleted, file.change.change)
+        assertEquals(added.id, file.item)
+    }
+
+    @Test
+    fun aTurnThatFinishedWithAnErrorStandingSaysSo() {
+        val rows = conversationTimeline(rows(user("Go")), ConversationState(error = "Overloaded", finished = TurnEnd(TurnOutcome.Finished, 1)))
+        assertEquals(TimelineRow.Ended(TurnOutcome.FinishedWithError, 1), rows.last())
+    }
+
+    @Test
+    fun theMemoKeepsRowsThatDidNotChange() {
+        val memo = TimelineMemo()
+        val prompt = user("Go")
+        val step = run("a")
+        val first = memo.keep(group(prompt, step, said("So")))
+        val second = memo.keep(group(prompt, step, said("So far")))
+        assertSame(first[0], second[0])
+        assertSame(first[1], second[1])
+        assertNotSame(first[2], second[2])
+    }
+
+    @Test
+    fun aStepAfterAnUnansweredRunningGroupKeepsTheOneSpinner() {
+        val rows = conversationTimeline(rows(user("Go"), run("a", ToolStatus.Running), edit("a.rs")), ConversationState(busy = true))
+        assertTrue(rows.none { it is TimelineRow.Working })
     }
 }

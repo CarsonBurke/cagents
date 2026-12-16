@@ -72,6 +72,7 @@ import dev.cagents.mobile.client.ConnectionState
 import dev.cagents.mobile.client.Conversation
 import dev.cagents.mobile.client.Decision
 import dev.cagents.mobile.client.SettledRequest
+import dev.cagents.mobile.client.TimelineMemo
 import dev.cagents.mobile.client.TimelineRow
 import dev.cagents.mobile.client.conversationTimeline
 import dev.cagents.mobile.client.transcriptRows
@@ -352,10 +353,14 @@ private fun Transcript(
     val allSettled by vm.settled.collectAsStateWithLifecycle()
     val settled = remember(allSettled, session) { allSettled.filter { it.session == session } }
     val pending = remember(conversation.state.requests) { conversation.state.requests.mapTo(HashSet()) { it.id } }
+    val memo = remember { TimelineMemo() }
     val reversed = remember(conversation.items, conversation.state, settled, pending) {
-        conversationTimeline(
-            transcriptRows(conversation.items, settled, pending, now = System.currentTimeMillis()),
-            conversation.state,
+        // Rows a regrouping left as they were stay the same objects, so only the changed ones redraw.
+        memo.keep(
+            conversationTimeline(
+                transcriptRows(conversation.items, settled, pending, now = System.currentTimeMillis()),
+                conversation.state,
+            ),
         ).asReversed()
     }
     val rowContext = remember(details, updateOn, conversation.streamingTextId) {
