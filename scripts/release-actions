@@ -68,8 +68,14 @@ FW16_TESTS_CONTEXT=cagents/fw16-tests
 MANIFESTS=(Cargo.toml crates/cagents-cli/Cargo.toml crates/cagents-host/Cargo.toml crates/cagents-ui/Cargo.toml crates/ceditor/Cargo.toml
     crates/cagents-dictate/Cargo.toml crates/cagents-browser/Cargo.toml)
 # Manifests that carry the product version only from a release on: earlier
-# tags still declare the package's own version there.
-declare -A MANIFEST_SINCE=([crates/cagents-browser/Cargo.toml]=0.2.16)
+# tags still declare the package's own version there. Kept as a case helper
+# rather than an associative array because macOS runners invoke this script
+# with Bash 3.2.
+manifest_since() {
+    case $1 in
+        crates/cagents-browser/Cargo.toml) printf '0.2.16\n' ;;
+    esac
+}
 export LC_ALL=C
 SCRATCH=
 DELETE_KEYGEN_TOKEN=false
@@ -169,7 +175,7 @@ require_update_sources() {
         reads_updates "$earlier_commit" || continue
         sources+=("$earlier" "$earlier_commit")
     done <<< "$published"
-    require_published_update_sources "$commit" "v$version" "${sources[@]}"
+    require_published_update_sources "$commit" "v$version" ${sources[@]+"${sources[@]}"}
 }
 
 # Every published release must stay a live-update source of main, whatever
@@ -177,42 +183,53 @@ require_update_sources() {
 # declares the published version. Tag commits come from one ls-remote of
 # origin rather than an API request each.
 require_live_sources() {
-    local commit=$1 published remote tag peeled name sources=() missing=()
-    local -A commits=()
+    local commit=$1 published remote tag tag_commits tag_commit sources=() missing=()
     [[ $commit =~ ^[0-9a-f]{40}$ ]] || fail 'require-live-sources needs COMMIT'
     published=$(published_releases) || exit 1
     remote=$(repository_git ls-remote --tags origin 'refs/tags/v*') || fail 'cannot list the tags on origin'
-    while read -r peeled name; do
-        [[ -n $name ]] || continue
-        name=${name#refs/tags/}
-        # An annotated tag's peeled line names its commit and comes after it.
-        if [[ $name == *'^{}' ]]; then commits[${name%'^{}'}]=$peeled; else commits[$name]=${commits[$name]:-$peeled}; fi
-    done <<< "$remote"
+    # An annotated tag's peeled line names its commit and takes precedence over
+    # the tag object line.
+    tag_commits=$(awk '
+        NF >= 2 {
+            name = $2
+            sub(/^refs\/tags\//, "", name)
+            if (sub(/\^\{\}$/, "", name)) {
+                peeled[name] = $1
+            } else if (!(name in plain)) {
+                plain[name] = $1
+            }
+        }
+        END {
+            for (name in plain) print name "\t" (name in peeled ? peeled[name] : plain[name])
+            for (name in peeled) if (!(name in plain)) print name "\t" peeled[name]
+        }
+    ' <<< "$remote")
     while IFS= read -r tag; do
         [[ $tag =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || continue
-        [[ -n ${commits[$tag]:-} ]] || fail "origin has no tag $tag for the published release"
-        repository_git cat-file -e "${commits[$tag]}^{commit}" 2>/dev/null || missing+=("${commits[$tag]}")
+        tag_commit=$(awk -F '\t' -v tag="$tag" '$1 == tag { print $2; exit }' <<< "$tag_commits")
+        [[ -n $tag_commit ]] || fail "origin has no tag $tag for the published release"
+        repository_git cat-file -e "$tag_commit^{commit}" 2>/dev/null || missing+=("$tag_commit")
     done <<< "$published"
     if ((${#missing[@]})); then
         # A shallow checkout, as CI's, needs only each commit; a full one
         # must not become shallow.
         local depth=()
         [[ $(repository_git rev-parse --is-shallow-repository) != true ]] || depth=(--depth=1)
-        repository_git fetch --quiet "${depth[@]}" --no-tags --no-write-fetch-head --refmap= origin "${missing[@]}" \
+        repository_git fetch --quiet ${depth[@]+"${depth[@]}"} --no-tags --no-write-fetch-head --refmap= origin "${missing[@]}" \
             || fail 'cannot fetch the published releases from origin'
     fi
     while IFS= read -r tag; do
         [[ $tag =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || continue
-        reads_updates "${commits[$tag]}" || continue
-        sources+=("$tag" "${commits[$tag]}")
+        tag_commit=$(awk -F '\t' -v tag="$tag" '$1 == tag { print $2; exit }' <<< "$tag_commits")
+        reads_updates "$tag_commit" || continue
+        sources+=("$tag" "$tag_commit")
     done <<< "$published"
-    require_published_update_sources "$commit" "this source" "${sources[@]}"
+    require_published_update_sources "$commit" "this source" ${sources[@]+"${sources[@]}"}
 }
 
 admit() {
-    local tag=$1 version sha manifest declared published newest actions trusted at_commit generation earlier earlier_commit
-    local sources=()
-    local -A readers=()
+    local tag=$1 version sha manifest since declared published newest actions trusted at_commit generation earlier earlier_commit
+    local sources=() reader_tags=() reader_commits=() i
     [[ $tag =~ ^v(.*)$ && ${BASH_REMATCH[1]} =~ $VERSION_PATTERN ]] || fail "$tag is not a release tag"
     version=${tag#v}
     sha=$(repository_git rev-parse --verify --quiet "refs/tags/$tag^{commit}") || fail "this checkout has no tag $tag"
@@ -221,7 +238,8 @@ admit() {
     fi
     for manifest in "${MANIFESTS[@]}"; do
         repository_git cat-file -e "$sha:$manifest" 2>/dev/null || continue
-        if [[ -n ${MANIFEST_SINCE[$manifest]:-} ]] && version_after "${MANIFEST_SINCE[$manifest]}" "$version"; then
+        since=$(manifest_since "$manifest")
+        if [[ -n $since ]] && version_after "$since" "$version"; then
             continue
         fi
         declared=$(repository_git show "$sha:$manifest" | sed -n '/^\[package\]/,/^\[/{s/^version = "\([^"]*\)"$/\1/p;}')
@@ -252,9 +270,12 @@ admit() {
         check_published_tag_commit "$earlier" "$earlier_commit"
         reads_updates "$earlier_commit" || continue
         sources+=("$earlier" "$earlier_commit")
-        if [[ $(generation_at "$earlier_commit") == "$generation" ]]; then readers[$earlier]=$earlier_commit; fi
+        if [[ $(generation_at "$earlier_commit") == "$generation" ]]; then
+            reader_tags+=("$earlier")
+            reader_commits+=("$earlier_commit")
+        fi
     done <<< "$published"
-    require_published_update_sources "$sha" "$tag" "${sources[@]}"
+    require_published_update_sources "$sha" "$tag" ${sources[@]+"${sources[@]}"}
     output "version=$version" "commit=$sha"
 
     actions=$(keys_of "${RELEASE_SIGNING_PUBLIC_KEY:-}")
@@ -266,13 +287,14 @@ admit() {
     [[ $(wc -l <<< "$actions") == 1 ]] || fail 'RELEASE_SIGNING_PUBLIC_KEY must be one key'
     # A release that begins a generation is signed with a key the previous
     # generation's builds trust, locally.
-    if ((${#readers[@]} == 0)); then
+    if ((${#reader_tags[@]} == 0)); then
         notice "$tag begins trust generation $generation, so it is signed locally with a key every build of the generation before trusts."
         output sign=false
         return
     fi
-    for earlier in "${!readers[@]}"; do
-        if ! grep -qxF -- "$actions" <(keys_at "${readers[$earlier]}"); then
+    for ((i = 0; i < ${#reader_tags[@]}; i++)); do
+        earlier=${reader_tags[i]}
+        if ! grep -qxF -- "$actions" <(keys_at "${reader_commits[i]}"); then
             notice "$earlier does not trust the Actions key, so its builds could not verify $tag: it is signed locally with a key they trust."
             output sign=false
             return
@@ -416,7 +438,7 @@ qualified_commits() {
     local repository_id=${GITHUB_REPOSITORY_ID:-} runs run sha status conclusion lists=0
     local artifacts linux_attempts macos_attempts attempt span both_ready=0 candidate
     local -a order=()
-    local -A linux_ready=() macos_ready=() seen=()
+    local linux_ready=$'\n' macos_ready=$'\n' seen=$'\n'
     if [[ -z $repository_id || ( -n ${GITHUB_REPOSITORY:-} && $GITHUB_REPOSITORY != "$REPOSITORY" ) ]]; then
         repository_id=$(gh api --method GET "repos/$REPOSITORY" --jq '.id') \
             || fail "cannot read repository metadata for $REPOSITORY"
@@ -456,54 +478,58 @@ qualified_commits() {
         [[ $linux_attempts == - ]] && linux_attempts=''
         [[ $macos_attempts == - ]] && macos_attempts=''
         [[ -n $linux_attempts || -n $macos_attempts ]] || continue
-        if [[ -z ${seen[$sha]:-} ]]; then
-            seen[$sha]=1
+        if [[ $seen != *$'\n'"$sha"$'\n'* ]]; then
+            seen+="$sha"$'\n'
             order+=("$sha")
         fi
         # A completed+success run proves every non-skipped job succeeded; for
         # in-progress, failed or cancelled runs, verify each attempt's job
         # succeeded just as prepared-bundle does.
-        if [[ -n $linux_attempts && ${linux_ready[$sha]:-} != true ]]; then
+        if [[ -n $linux_attempts && $linux_ready != *$'\n'"$sha"$'\n'* ]]; then
             if [[ $status == completed && $conclusion == success ]]; then
-                linux_ready[$sha]=true
+                linux_ready+="$sha"$'\n'
             else
                 for attempt in ${linux_attempts//,/ }; do
                     span=$(qualified_job_span "$run" "$attempt" 'Qualify the Linux bundle' "$sha") \
                         || fail "cannot list the jobs of prepared release run $run attempt $attempt"
                     if [[ -n $span ]]; then
-                        linux_ready[$sha]=true
+                        linux_ready+="$sha"$'\n'
                         break
                     fi
                 done
             fi
         fi
-        if [[ -n $macos_attempts && ${macos_ready[$sha]:-} != true ]]; then
+        if [[ -n $macos_attempts && $macos_ready != *$'\n'"$sha"$'\n'* ]]; then
             if [[ $status == completed && $conclusion == success ]]; then
-                macos_ready[$sha]=true
+                macos_ready+="$sha"$'\n'
             else
                 for attempt in ${macos_attempts//,/ }; do
                     span=$(qualified_job_span "$run" "$attempt" 'Qualify the Apple Silicon bundle' "$sha" \
                         'Qualify the Apple Silicon bundle (fallback)') \
                         || fail "cannot list the jobs of prepared release run $run attempt $attempt"
                     if [[ -n $span ]]; then
-                        macos_ready[$sha]=true
+                        macos_ready+="$sha"$'\n'
                         break
                     fi
                 done
             fi
         fi
-        if [[ ${linux_ready[$sha]:-} == true && ${macos_ready[$sha]:-} == true ]]; then
+        if [[ $linux_ready == *$'\n'"$sha"$'\n'* && $macos_ready == *$'\n'"$sha"$'\n'* ]]; then
             both_ready=0
             for candidate in "${order[@]}"; do
-                [[ ${linux_ready[$candidate]:-} == true && ${macos_ready[$candidate]:-} == true ]] \
+                [[ $linux_ready == *$'\n'"$candidate"$'\n'* && $macos_ready == *$'\n'"$candidate"$'\n'* ]] \
                     && both_ready=$((both_ready + 1))
             done
             ((both_ready < QUALIFIED_READY_LIMIT)) || break
         fi
     done <<< "$runs"
-    for sha in "${order[@]}"; do
-        [[ ${linux_ready[$sha]:-} == true ]] || continue
-        printf '%s\t%s\n' "$sha" "${macos_ready[$sha]:-false}"
+    for sha in ${order[@]+"${order[@]}"}; do
+        [[ $linux_ready == *$'\n'"$sha"$'\n'* ]] || continue
+        if [[ $macos_ready == *$'\n'"$sha"$'\n'* ]]; then
+            printf '%s\ttrue\n' "$sha"
+        else
+            printf '%s\tfalse\n' "$sha"
+        fi
     done
 }
 

@@ -1570,6 +1570,21 @@ class ReleaseActions(unittest.TestCase):
         self.assertFalse((self.root / "secrets/RELEASE_KEYGEN_TOKEN").exists())
         self.assertIn("secret delete RELEASE_KEYGEN_TOKEN --env release-keygen", (self.root / "gh.log").read_text())
 
+    def test_release_actions_avoids_bash4_features_for_macos_bash32(self):
+        # macOS runners invoke scripts/release-actions with system Bash 3.2,
+        # which rejects Bash 4+ features like associative arrays (-A), namerefs
+        # (-n), case attributes (-l/-u), mapfile, and readarray.
+        pattern = re.compile(
+            r"^\s*(?:(?:declare|local|typeset)\s+(?:-[A-Za-z]+\s+)*-[A-Za-z]*[Anlu]\b|(?:mapfile|readarray)\b)",
+            re.MULTILINE,
+        )
+        for relpath in ("scripts/release-actions", "scripts/release-github-tags.sh"):
+            text = (ROOT / relpath).read_text(encoding="utf-8")
+            self.assertIsNone(
+                pattern.search(text),
+                f"{relpath} must stay compatible with macOS Bash 3.2",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
