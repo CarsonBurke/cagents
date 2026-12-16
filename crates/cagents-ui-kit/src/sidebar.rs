@@ -18637,10 +18637,17 @@ mod row_interaction {
                 if state.dragging {
                     if let Some(position) = cursor.position() {
                         state.drop = hovered.then(|| self.drop_at(layout, position));
+                        // Scroll only toward an edge the pointer has moved
+                        // toward: a row picked up inside an edge zone must not
+                        // carry the list away before the user moves it.
                         let margin = 32.0;
-                        let direction = if position.y < viewport.y + margin {
+                        let moved = state
+                            .origin
+                            .map_or(0.0, |(_, origin)| position.y - origin.y);
+                        let direction = if position.y < viewport.y + margin && moved < 0.0 {
                             -1.0
-                        } else if position.y > viewport.y + viewport.height - margin {
+                        } else if position.y > viewport.y + viewport.height - margin && moved > 0.0
+                        {
                             1.0
                         } else {
                             0.0
@@ -18665,8 +18672,13 @@ mod row_interaction {
                 .next()
                 .unwrap()
                 .bounds();
-            // Members cannot receive pointer/touch events under the pinned header.
-            let members_viewport = if group {
+            // Members cannot receive pointer/touch events under the pinned
+            // header. A header in its own place covers no members, and its
+            // bottom is not an edge of the list: a members drag scrolls the
+            // list when it nears that edge, so clipping there would scroll
+            // the list away from a drag just below an unpinned header.
+            let pinned = header_bounds.y > layout.bounds().y + 0.5;
+            let members_viewport = if group && pinned {
                 let bottom = header_bounds.y + header_bounds.height;
                 Rectangle {
                     y: viewport.y.max(bottom),
