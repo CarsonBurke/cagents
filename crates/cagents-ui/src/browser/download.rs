@@ -13,15 +13,10 @@
 //! recognizable name.
 
 use std::{
-    fs::{self, File, Permissions},
-    io,
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
+    fs, io,
+    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, Instant},
 };
 
 use cagents_ui_kit::editor::MAX_DOCUMENT_BYTES;
@@ -35,10 +30,11 @@ use hyper::{
 use tokio::{io::AsyncWriteExt, sync::oneshot};
 use url::Url;
 
-use super::content::{CookieRequest, UnrenderableDocument, is_pdf_type};
-#[cfg(test)]
-use crate::browser_cache::{CACHE_LIFETIME, prune};
-use crate::browser_cache::{maintain, private_directory};
+use super::{
+    content::{CookieRequest, UnrenderableDocument, is_pdf_type},
+    file::{CacheDirectory, PDF_SIGNATURE_WINDOW, ReceivedFile, is_pdf, sanitize},
+};
+use crate::browser_cache::maintain;
 
 /// A server may redirect this many times before the fetch stops following.
 const MAX_REDIRECTS: usize = 10;
@@ -50,12 +46,6 @@ const STALL_TIMEOUT: Duration = Duration::from_secs(30);
 /// How often a running fetch reports how far it has got.
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 
-/// The longest file name a fetch writes, in bytes; most file systems allow 255.
-const MAX_FILE_NAME: usize = 200;
-
-/// How far into a file a PDF's signature may start.
-const PDF_SIGNATURE_WINDOW: u16 = 1024;
-
 /// How a fetch is getting on.
 #[derive(Debug, Clone)]
 pub enum FetchProgress {
@@ -64,7 +54,7 @@ pub enum FetchProgress {
         received: u64,
         total: Option<u64>,
     },
-    Finished(Result<Fetched, FetchFailure>),
+    Finished(Result<ReceivedFile, FetchFailure>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -90,123 +80,6 @@ impl From<&str> for FetchFailure {
 pub enum FetchMode {
     Preview,
     Download,
-}
-
-/// A page fetched as a file.
-#[derive(Debug, Clone)]
-pub struct Fetched {
-    pub path: PathBuf,
-    pub bytes: u64,
-    /// Whether the file starts like a PDF, whatever its server called it.
-    pub is_pdf: bool,
-    cache: Option<Arc<CachedDownload>>,
-}
-
-/// Holds the cache lock through removal or expiry renewal.
-#[derive(Debug)]
-struct CacheDirectory {
-    tempdir: tempfile::TempDir,
-    lock: File,
-    handed_out: AtomicBool,
-}
-
-impl CacheDirectory {
-    fn create(cache: &Path) -> io::Result<Self> {
-        if let Some(parent) = cache.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        match fs::DirBuilder::new().mode(0o700).create(cache) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(error),
-        }
-        private_directory(cache)?;
-        let tempdir = tempfile::Builder::new()
-            .permissions(Permissions::from_mode(0o700))
-            .tempdir_in(cache)?;
-        let lock = File::open(tempdir.path())?;
-        lock.lock_shared()?;
-        Ok(Self {
-            tempdir,
-            lock,
-            handed_out: AtomicBool::new(false),
-        })
-    }
-}
-
-impl Drop for CacheDirectory {
-    fn drop(&mut self) {
-        // The desktop may outlive us. Renew before releasing the lock even
-        // when runtime shutdown cancels the queued cleanup.
-        if *self.handed_out.get_mut() {
-            self.tempdir.disable_cleanup(true);
-            let _ = self.lock.set_modified(SystemTime::now());
-        }
-    }
-}
-
-/// A completed download is shared by the preview and any outstanding work.
-#[derive(Debug)]
-struct CachedDownload {
-    directory: Option<CacheDirectory>,
-    runtime: tokio::runtime::Handle,
-}
-
-impl Drop for CachedDownload {
-    fn drop(&mut self) {
-        if let Some(directory) = self.directory.take() {
-            // Unlinking a large file can block the UI.
-            self.runtime.spawn_blocking(move || drop(directory));
-        }
-    }
-}
-
-impl Fetched {
-    pub fn file_name(&self) -> String {
-        self.path
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_default()
-    }
-
-    pub fn begin_external_open(self) -> ExternalOpen {
-        ExternalOpen {
-            fetched: self,
-            may_have_opened: true,
-        }
-    }
-
-    /// Release this consumer's cache lease after saving when the preview
-    /// can use the user's saved copy.
-    pub fn use_saved_copy(&mut self, path: &Path) {
-        if self.cache.take().is_some() {
-            self.path = path.to_owned();
-        }
-    }
-}
-
-/// Owns the file while the request runs. Losing the result can leave a
-/// desktop application with the path, just like an acknowledged handoff.
-pub struct ExternalOpen {
-    fetched: Fetched,
-    may_have_opened: bool,
-}
-
-impl ExternalOpen {
-    pub fn finish(mut self, may_have_opened: bool) {
-        self.may_have_opened = may_have_opened;
-    }
-}
-
-impl Drop for ExternalOpen {
-    fn drop(&mut self) {
-        if self.may_have_opened
-            && let Some(cache) = &self.fetched.cache
-            && let Some(directory) = &cache.directory
-        {
-            directory.handed_out.store(true, Ordering::Relaxed);
-        }
-    }
 }
 
 /// Fetches `document` into a new directory under `cache`, reporting progress.
@@ -240,7 +113,7 @@ async fn fetch(
     cache: &Path,
     limit: Option<u64>,
     output: &mut Sender<FetchProgress>,
-) -> Result<Fetched, FetchFailure> {
+) -> Result<ReceivedFile, FetchFailure> {
     if document.url.scheme() == "file" {
         return local_file(&document.url, limit).await;
     }
@@ -325,7 +198,7 @@ async fn fetch(
         // The directory owns the file from creation. Once it is open, only
         // the descriptor is written and the path is published after flush.
         let directory = CacheDirectory::create(&cache)?;
-        let path = directory.tempdir.path().join(name);
+        let path = directory.path().join(name);
         let file = fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -380,15 +253,7 @@ async fn fetch(
     }
     file.flush().await.map_err(|error| write_failure(&error))?;
     drop(file);
-    Ok(Fetched {
-        path,
-        bytes: received,
-        is_pdf,
-        cache: Some(Arc::new(CachedDownload {
-            directory: Some(directory),
-            runtime: tokio::runtime::Handle::current(),
-        })),
-    })
+    Ok(ReceivedFile::cached(path, received, is_pdf, directory))
 }
 
 fn check_preview_size(bytes: u64, limit: Option<u64>) -> Result<(), FetchFailure> {
@@ -451,7 +316,7 @@ fn http_client() -> Result<
 }
 
 /// A `file:` page is already a file, so it is used where it is.
-async fn local_file(url: &Url, limit: Option<u64>) -> Result<Fetched, FetchFailure> {
+async fn local_file(url: &Url, limit: Option<u64>) -> Result<ReceivedFile, FetchFailure> {
     let path = url
         .to_file_path()
         .map_err(|()| "This file's location can't be read.".to_owned())?;
@@ -462,59 +327,10 @@ async fn local_file(url: &Url, limit: Option<u64>) -> Result<Fetched, FetchFailu
         let bytes = file.info.bytes;
         check_preview_size(bytes, limit)?;
         let head = file.read_once(PDF_SIGNATURE_WINDOW).map_err(missing)?;
-        Ok(Fetched {
-            path,
-            bytes,
-            is_pdf: is_pdf(&head),
-            cache: None,
-        })
+        Ok(ReceivedFile::local(path, bytes, is_pdf(&head)))
     })
     .await
     .map_err(|error| error.to_string())?
-}
-
-/// Copies a fetched file into `directory` under its own name or the first
-/// free variant. Other readers can keep using the source during and after
-/// the save, even if the saved copy is edited.
-pub fn save_into(fetched: &Fetched, directory: &Path) -> io::Result<PathBuf> {
-    fs::create_dir_all(directory)?;
-    let name = fetched.file_name();
-    let (stem, extension) = split_extension(&name);
-    let source = crate::file_read::Reader::open(&fetched.path)?;
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    if fetched.cache.is_some() {
-        options.mode(0o600);
-    }
-    for attempt in 0..1000 {
-        let candidate = directory.join(if attempt == 0 {
-            name.clone()
-        } else {
-            format!("{stem} ({attempt}){extension}")
-        });
-        let target = match options.open(&candidate) {
-            Ok(target) => target,
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error),
-        };
-        if let Err(error) = source.copy_to(&target) {
-            drop(target);
-            let _ = fs::remove_file(&candidate);
-            return Err(error);
-        }
-        return Ok(candidate);
-    }
-    Err(io::Error::new(
-        io::ErrorKind::AlreadyExists,
-        "every name for this file is taken",
-    ))
-}
-
-fn split_extension(name: &str) -> (&str, &str) {
-    match name.rfind('.') {
-        Some(dot) if dot > 0 => name.split_at(dot),
-        _ => (name, ""),
-    }
 }
 
 fn redirect_target(from: &Url, headers: &HeaderMap) -> Option<Url> {
@@ -542,11 +358,6 @@ fn root_cause(error: &(dyn std::error::Error + 'static)) -> String {
         cause = source;
     }
     cause.to_string()
-}
-
-/// Whether `head`, the start of a file, is the start of a PDF.
-fn is_pdf(head: &[u8]) -> bool {
-    head.windows(5).any(|window| window == b"%PDF-")
 }
 
 /// The name a fetched file is saved under: the server's, the URL's last path
@@ -664,38 +475,15 @@ fn percent_decode(text: &str) -> String {
     String::from_utf8_lossy(&decoded).into_owned()
 }
 
-/// Whether `character` changes the order text is shown in, which would let a
-/// name such as `invoice\u{202E}fdp.exe` display as `invoiceexe.pdf`.
-fn reorders(character: char) -> bool {
-    matches!(
-        character,
-        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
-    )
-}
-
-/// Keeps a name to one path component a file system and a file manager both
-/// show plainly: no separators, control characters or leading dots, and no
-/// more than [`MAX_FILE_NAME`] bytes.
-fn sanitize(name: &str) -> String {
-    let cleaned: String = name
-        .chars()
-        .map(|character| match character {
-            '/' | '\\' | ':' => '_',
-            character if character.is_control() || reorders(character) => '_',
-            character => character,
-        })
-        .collect();
-    let trimmed = cleaned.trim().trim_start_matches('.').trim();
-    let mut end = trimmed.len().min(MAX_FILE_NAME);
-    while !trimmed.is_char_boundary(end) {
-        end -= 1;
-    }
-    trimmed[..end].trim_end().to_owned()
-}
-
 #[cfg(test)]
 pub(super) mod tests {
+    use std::{fs::File, os::unix::fs::PermissionsExt, time::SystemTime};
+
     use super::*;
+    use crate::{
+        browser::file::{Placement, save_into},
+        browser_cache::{CACHE_LIFETIME, prune},
+    };
 
     fn url(text: &str) -> Url {
         Url::parse(text).unwrap()
@@ -786,30 +574,6 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn a_name_cannot_reorder_how_it_reads() {
-        assert_eq!(sanitize("invoice\u{202E}fdp.exe"), "invoice_fdp.exe");
-    }
-
-    #[test]
-    fn a_long_name_is_cut_on_a_character_boundary() {
-        let long = "é".repeat(MAX_FILE_NAME);
-        let name = sanitize(&long);
-        assert!(name.len() <= MAX_FILE_NAME);
-        assert!(name.chars().all(|character| character == 'é'));
-    }
-
-    #[test]
-    fn a_pdf_is_known_by_its_signature_near_the_start() {
-        assert!(is_pdf(b"%PDF-1.7\n"));
-        assert!(
-            is_pdf(b"\xef\xbb\xbf%PDF-1.4"),
-            "a prefix before the signature is allowed"
-        );
-        assert!(!is_pdf(b"<html>"));
-        assert!(!is_pdf(b""));
-    }
-
-    #[test]
     fn a_redirect_resolves_against_the_page_and_stays_on_the_web() {
         let mut headers = HeaderMap::new();
         headers.insert(header::LOCATION, "/pdf/2605.30154v2".parse().unwrap());
@@ -840,7 +604,7 @@ pub(super) mod tests {
         drop(preview);
         let saved = runtime
             .block_on(async move {
-                tokio::task::spawn_blocking(move || save_into(&worker, &downloads))
+                tokio::task::spawn_blocking(move || save_into(&worker, &downloads, Placement::Copy))
                     .await
                     .unwrap()
             })
@@ -873,7 +637,7 @@ pub(super) mod tests {
             .set_modified(now - CACHE_LIFETIME * 2)
             .unwrap();
 
-        let saved = save_into(&worker, &root.path().join("Downloads")).unwrap();
+        let saved = save_into(&worker, &root.path().join("Downloads"), Placement::Copy).unwrap();
         preview.use_saved_copy(&saved);
         assert_eq!(preview.path, saved);
         drop(preview);
@@ -936,8 +700,8 @@ pub(super) mod tests {
         assert_eq!(fetched.bytes, 5);
 
         let downloads = root.path().join("Downloads");
-        let first = save_into(&fetched, &downloads).unwrap();
-        let second = save_into(&fetched, &downloads).unwrap();
+        let first = save_into(&fetched, &downloads, Placement::Copy).unwrap();
+        let second = save_into(&fetched, &downloads, Placement::Copy).unwrap();
         assert_eq!(first, downloads.join("own.pdf"));
         assert_eq!(second, downloads.join("own (1).pdf"));
         for path in [own, first, second] {
@@ -952,7 +716,9 @@ pub(super) mod tests {
             .unwrap()
     }
 
-    pub(crate) async fn fetch_preview_fixture(cache: &Path) -> (UnrenderableDocument, Fetched) {
+    pub(crate) async fn fetch_preview_fixture(
+        cache: &Path,
+    ) -> (UnrenderableDocument, ReceivedFile) {
         let (base, served) = serve(vec![
             "HTTP/1.1 200 OK\r\nContent-Type: application/pdf\r\nContent-Length: 5\r\nConnection: close\r\n\r\n%PDF-",
         ])
@@ -1032,7 +798,9 @@ pub(super) mod tests {
         }
     }
 
-    async fn finish(stream: impl Stream<Item = FetchProgress>) -> Result<Fetched, FetchFailure> {
+    async fn finish(
+        stream: impl Stream<Item = FetchProgress>,
+    ) -> Result<ReceivedFile, FetchFailure> {
         use cosmic::iced::futures::StreamExt;
         let mut stream = std::pin::pin!(stream);
         while let Some(progress) = stream.next().await {
@@ -1070,7 +838,7 @@ pub(super) mod tests {
 
         assert_eq!(fetched.file_name(), "a;b.pdf");
         assert!(fetched.is_pdf);
-        assert!(fetched.cache.is_some());
+        assert!(fetched.is_cached());
         assert!(fetched.path.starts_with(cache.path()));
         assert_private(&fetched.path, 0o600);
         assert_eq!(std::fs::read_to_string(&fetched.path).unwrap(), body);
@@ -1402,7 +1170,7 @@ pub(super) mod tests {
     fn pruning_passes_by_a_fetch_still_in_use() {
         let root = tempfile::tempdir().unwrap();
         let lease = CacheDirectory::create(root.path()).unwrap();
-        let open = lease.tempdir.path().to_owned();
+        let open = lease.path().to_owned();
         fs::write(open.join("paper.pdf"), b"%PDF-").unwrap();
         let later = SystemTime::now() + CACHE_LIFETIME * 2;
         prune(root.path(), later);

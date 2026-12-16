@@ -704,6 +704,8 @@ impl Card {
             }
             // Servo raises no context menu of its own, so it has none to act on.
             Command::ContextMenu { .. } => {}
+            // Nor does it download.
+            Command::Download { .. } | Command::RetryDownload { .. } => {}
         }
         CardRequest::None
     }

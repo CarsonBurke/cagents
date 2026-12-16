@@ -47,8 +47,8 @@ use crate::{browser_agent::devtools::Notice, model::BrowserId};
 use super::{
     AgentPane, BackendSelection, BrowserBackend, BrowserError, BrowserEvent, BrowserLifecycle,
     BrowserRestoreState, ContextMenuCommand, DelegateRequest, DelegateRequestId, DocumentArrival,
-    ImportOffer, ImportReport, ImportRequest, InputMethodState, PhysicalViewport, SurfacePlacement,
-    UnrenderableDocument,
+    DownloadDecision, DownloadId, DownloadUpdate, ImportOffer, ImportReport, ImportRequest,
+    InputMethodState, PhysicalViewport, SurfacePlacement, UnrenderableDocument,
     engine::Registration,
     fallback::{SharedWayland, WaylandSubsurfaceFactory},
     handle::{CoalescedCommands, Command, CommandMailbox, EventBus, Waker},
@@ -111,6 +111,18 @@ impl Import {
     }
 }
 
+/// Why a download under way stopped with its page's browser: the pane
+/// closed it, the page closed itself, the page was reopened to draw its
+/// frames in software, the page stopped, or the host did.
+const DOWNLOAD_CLOSED: &str = "The download stopped when its page closed.";
+const DOWNLOAD_CLOSED_BY_PAGE: &str = "The page closed itself, which stopped the download.";
+const DOWNLOAD_REOPENED: &str =
+    "The page was reopened to show it another way, which stopped the download.";
+const DOWNLOAD_PAGE_STOPPED: &str = "The page stopped, and the download with it.";
+const DOWNLOAD_HOST_GONE: &str = "The browser stopped unexpectedly, and the download with it.";
+
+/// The last [`DownloadId`] given out.
+static DOWNLOADS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 struct ClientThread {
     registrations: Sender<(Registration, Option<AgentPane>)>,
     wake: Arc<Wake>,
@@ -326,6 +338,10 @@ struct Card {
     /// Its pane's frames are drawn in software.
     software: bool,
     loading: LoadingIndicator,
+    /// The person's downloads under way, each with the pane and the host's
+    /// id for it. The pane doesn't hibernate while it has any, since its
+    /// browser takes them with it.
+    downloads: Vec<(DownloadId, PaneId, u32)>,
     /// Dropped with the card, after its surface: see `BrowserHandle::shutdown`.
     _teardown: Sender<()>,
     closed: bool,
@@ -361,6 +377,92 @@ impl Card {
             self.events.semantic(BrowserEvent::AgentConnected(now));
         }
         changed
+    }
+
+    /// Tells the UI how download `id` is getting on. A start or an end
+    /// always reaches it; progress the UI hasn't caught up with is replaced.
+    fn download_update(&self, id: DownloadId, update: DownloadUpdate) {
+        if !self.events.semantic(BrowserEvent::Download { id, update }) {
+            tracing::debug!(?id, "a download's progress waits for the next");
+        }
+    }
+
+    /// Its downloads under way end, `reason` being why: the host cancels
+    /// them as their browser closes, or they went with it.
+    fn downloads_lost(&mut self, reason: &str) {
+        for (id, ..) in std::mem::take(&mut self.downloads) {
+            self.download_update(
+                id,
+                DownloadUpdate::Failed {
+                    reason: reason.to_owned(),
+                },
+            );
+        }
+    }
+
+    /// Passes on how download `host_id` of `pane` is getting on, returning
+    /// whether its end left the card with none under way.
+    fn download_event(&mut self, pane: PaneId, host_id: u32, state: wire::DownloadState) -> bool {
+        let known = self
+            .downloads
+            .iter()
+            .position(|&(_, of, id)| of == pane && id == host_id);
+        let fresh = || DownloadId(DOWNLOADS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1);
+        let (id, update) = match (state, known) {
+            (
+                wire::DownloadState::Started {
+                    name,
+                    url,
+                    total,
+                    unasked,
+                    ..
+                },
+                None,
+            ) => {
+                let id = fresh();
+                self.downloads.push((id, pane, host_id));
+                (
+                    id,
+                    DownloadUpdate::Started {
+                        name,
+                        url,
+                        total,
+                        unasked,
+                    },
+                )
+            }
+            // It never began, so nothing waits on it.
+            (wire::DownloadState::Refused { name }, None) => {
+                (fresh(), DownloadUpdate::Refused { name })
+            }
+            (wire::DownloadState::Progress { received, total }, Some(index)) => (
+                self.downloads[index].0,
+                DownloadUpdate::Progress { received, total },
+            ),
+            (wire::DownloadState::Interrupted { reason }, Some(index)) => (
+                self.downloads[index].0,
+                DownloadUpdate::Interrupted { reason },
+            ),
+            (wire::DownloadState::Done { path, bytes }, Some(index)) => (
+                self.downloads.remove(index).0,
+                DownloadUpdate::Finished {
+                    path: path.into(),
+                    bytes,
+                },
+            ),
+            (wire::DownloadState::Failed { reason }, Some(index)) => (
+                self.downloads.remove(index).0,
+                DownloadUpdate::Failed { reason },
+            ),
+            // One the UI cancelled, or a repeat.
+            _ => return false,
+        };
+        let ended = matches!(
+            update,
+            DownloadUpdate::Finished { .. } | DownloadUpdate::Failed { .. }
+        );
+        self.download_update(id, update);
+        ended && self.downloads.is_empty()
     }
 
     fn lifecycle_changed(&self) {
@@ -539,6 +641,7 @@ impl Client {
             connected: false,
             driven,
             hibernation_deferred: false,
+            downloads: Vec::new(),
             pane: None,
             history: navigation::PaneHistory::default(),
             requests: HashMap::new(),
@@ -660,12 +763,13 @@ impl Client {
         Ok(shared)
     }
 
-    /// Closes card `index`'s browser. The host's confirmation is not awaited.
-    fn close_browser(&mut self, index: usize) {
-        self.close_browser_inner(index, true);
+    /// Closes card `index`'s browser; its downloads under way stop, as
+    /// `downloads` says why. The host's confirmation is not awaited.
+    fn close_browser(&mut self, index: usize, downloads: &str) {
+        self.close_browser_inner(index, true, downloads);
     }
 
-    fn close_browser_inner(&mut self, index: usize, emit_loading: bool) {
+    fn close_browser_inner(&mut self, index: usize, emit_loading: bool, downloads: &str) {
         let card = &mut self.cards[index];
         card.history.close(&mut card.restore);
         if let Some(pane) = card.pane.take() {
@@ -673,6 +777,7 @@ impl Client {
                 host.send(Request::Close { pane });
             }
             gone(self.relay.as_ref(), card);
+            card.downloads_lost(downloads);
             // A closed browser has no text field for an input method, and
             // its pointer shape goes with it.
             card.events.semantic(BrowserEvent::InputMethod(None));
@@ -769,6 +874,12 @@ impl Client {
             }
             // Chromium shows a page's file dialogs itself.
             Command::FilePickerResult { .. } => {}
+            Command::Download { id, decision } => self.decide_download(index, id, decision),
+            Command::RetryDownload { url } => {
+                if let (Some(pane), Some(host)) = (self.cards[index].pane, &mut self.host) {
+                    host.send(Request::StartDownload { pane, url });
+                }
+            }
             Command::ContextMenu { id, command } => {
                 let command = match command {
                     ContextMenuCommand::Copy => wire::MenuCommand::Copy,
@@ -813,6 +924,61 @@ impl Client {
             Some(navigation::Step::Stop) => self.send(index, |pane| Request::Stop { pane }),
             Some(navigation::Step::Load(url)) => self.load(index, &url, false),
             None => {}
+        }
+    }
+
+    /// Passes the UI's decision on download `id` to the host. One cancelled
+    /// is the UI's no longer, whatever the host says of it after.
+    fn decide_download(&mut self, index: usize, id: DownloadId, decision: DownloadDecision) {
+        let card = &mut self.cards[index];
+        let Some(position) = card.downloads.iter().position(|(known, ..)| *known == id) else {
+            return;
+        };
+        let (_, pane, host_id) = card.downloads[position];
+        let decision = match decision {
+            DownloadDecision::Accept(path) => match path.to_str() {
+                Some(path) => wire::DownloadDecision::Accept {
+                    path: path.to_owned(),
+                },
+                None => {
+                    card.downloads.remove(position);
+                    card.download_update(
+                        id,
+                        DownloadUpdate::Failed {
+                            reason: "The browser can't write to the app's cache folder.".to_owned(),
+                        },
+                    );
+                    wire::DownloadDecision::Cancel
+                }
+            },
+            DownloadDecision::Resume => wire::DownloadDecision::Resume,
+            DownloadDecision::Cancel => {
+                card.downloads.remove(position);
+                wire::DownloadDecision::Cancel
+            }
+        };
+        if card.pane == Some(pane)
+            && let Some(host) = &mut self.host
+        {
+            host.send(Request::DownloadDecision {
+                pane,
+                id: host_id,
+                decision,
+            });
+        }
+        self.hibernate_when_idle(index);
+    }
+
+    /// Hibernates card `index` once nothing holds it open, if the window let
+    /// it hibernate meanwhile.
+    fn hibernate_when_idle(&mut self, index: usize) {
+        let card = &mut self.cards[index];
+        if card.downloads.is_empty()
+            && !card.driven
+            && !card.visible
+            && std::mem::take(&mut card.hibernation_deferred)
+        {
+            self.hibernate(index);
         }
     }
 
@@ -971,14 +1137,14 @@ impl Client {
         if self.cards[index].pane.is_none() {
             return;
         }
-        if self.cards[index].driven {
+        if self.cards[index].driven || !self.cards[index].downloads.is_empty() {
             self.cards[index].hibernation_deferred = true;
             return;
         }
         if self.cards[index].lifecycle.begin_hibernation().is_ok() {
             self.cards[index].lifecycle_changed();
         }
-        self.close_browser(index);
+        self.close_browser(index, DOWNLOAD_CLOSED);
         if self.cards[index].lifecycle.resources_destroyed().is_ok() {
             self.cards[index].lifecycle_changed();
         }
@@ -1175,6 +1341,7 @@ impl Client {
         for card in &mut self.cards {
             if card.pane.take().is_some() {
                 card.surface = None;
+                card.downloads_lost(DOWNLOAD_HOST_GONE);
                 card.fault(reason.clone());
             }
         }
@@ -1304,6 +1471,8 @@ impl Client {
         // A page the card's history held back until the browser's last
         // load committed.
         let mut waiting = None;
+        // Its last download ended while its hibernation waited for it.
+        let mut rehibernate = false;
         match event {
             Event::Buffer {
                 pane,
@@ -1335,6 +1504,7 @@ impl Client {
                         close = card.pane.take();
                         gone(self.relay.as_ref(), card);
                         card.surface = None;
+                        card.downloads_lost(DOWNLOAD_PAGE_STOPPED);
                         card.fault("The desktop can't show this browser's frames.".to_owned());
                     }
                 }
@@ -1511,6 +1681,7 @@ impl Client {
                 card.history.close(&mut card.restore);
                 gone(self.relay.as_ref(), card);
                 card.surface = None;
+                card.downloads_lost(DOWNLOAD_PAGE_STOPPED);
                 card.fault(reason);
             }
             Event::Closed { .. } => {
@@ -1522,6 +1693,7 @@ impl Client {
                 card.surface = None;
                 let change = card.loading.closed();
                 card.emit_loading(change);
+                card.downloads_lost(DOWNLOAD_CLOSED_BY_PAGE);
                 card.events.semantic(BrowserEvent::InputMethod(None));
                 card.events
                     .semantic(BrowserEvent::CursorChanged(Interaction::Idle));
@@ -1548,6 +1720,9 @@ impl Client {
                 }
                 None => tracing::debug!(bytes = url.len(), "ignored a PDF not the page shown"),
             },
+            Event::Download { pane, id, state } => {
+                rehibernate = card.download_event(pane, id, state);
+            }
             Event::Ready { .. }
             | Event::FrameCheck { .. }
             | Event::Pong { .. }
@@ -1574,6 +1749,9 @@ impl Client {
         if let Some(reason) = reopen {
             self.reopen_in_software(index, &reason);
         }
+        if rehibernate {
+            self.hibernate_when_idle(index);
+        }
     }
 
     /// Opens card `index`'s browser again with frames drawn in software, as
@@ -1584,7 +1762,7 @@ impl Client {
             "a browser pane's GPU frames failed; drawing its frames in software"
         );
         self.software = true;
-        self.close_browser_inner(index, false);
+        self.close_browser_inner(index, false, DOWNLOAD_REOPENED);
         if self.cards[index].wants_browser() {
             self.open(index);
         } else {
@@ -1682,7 +1860,7 @@ impl Client {
                 self.cards[index].closed = true;
             }
             if self.cards[index].closed {
-                self.close_browser(index);
+                self.close_browser(index, DOWNLOAD_CLOSED);
                 let card = &mut self.cards[index];
                 card.lifecycle.close();
                 card.mailbox.mark_engine_gone();

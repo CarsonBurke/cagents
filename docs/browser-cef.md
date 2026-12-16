@@ -227,6 +227,35 @@ Chromium's subprocesses.
   window opens where the field was clicked, or else at the field's start.
 - Chromium opens a page's file dialog itself, through the desktop's file
   chooser portal.
+- Chromium downloads a file in the person's pane itself, so the page's
+  cookies, redirects and form posts apply. The host tells the UI the file's
+  suggested name and size, then waits. The UI makes a private directory in
+  the browser cache for the file and tells the host to write the file
+  there; nothing is written until then. The host reports progress at most
+  every 250 ms, and the UI keeps only a download's latest progress when its
+  event queue is full, never dropping a download's start or end. When the
+  download finishes, the UI checks that the file is the one it named, at the
+  size reported, and moves it into the Downloads folder. A strip under the
+  page lists the pane's downloads, newest first, keeping the last eight that
+  ended. A running download offers Cancel; a saved one offers Open and Show
+  in folder; a failed one offers Try again, which downloads its address
+  again in the same pane.
+  - A page's first download goes ahead, and so does one after the person
+    presses a key or button in the pane. One the page starts by itself
+    after another waits, nothing written, until the person allows or blocks
+    it, as Chrome asks. The host decides this itself rather than rely on
+    Chrome's download limiter, which belongs to Chrome's own browser
+    windows, not to the Alloy-style windowless browsers the panes use.
+  - An interrupted download stays in the host, since Chromium resumes one
+    interrupted for a transient reason by itself. Its row says why it
+    stopped and offers Resume until it goes on or is cancelled.
+  - A pane runs at most 16 downloads at once; the host refuses any more,
+    and the UI says which file wasn't downloaded.
+  - A pane hibernates only once its downloads end. Closing a pane, its page
+    closing itself, its host stopping and the pane reopening without GPU
+    acceleration each stop its downloads and remove their partial files;
+    each row says which.
+  - An agent's pane saves its downloads into Downloads/cagents as before.
 - A page's drop-down list paints into an image of its own. The host keeps
   it and copies it over the page in each frame, so it shows inside the
   pane's surface.

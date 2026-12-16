@@ -13,6 +13,7 @@ mod content;
 mod download;
 mod engine;
 mod fallback;
+mod file;
 mod handle;
 mod history;
 mod import;
@@ -25,9 +26,10 @@ mod widget;
 pub use content::{UnrenderableDocument, is_pdf_type};
 #[cfg(test)]
 pub(crate) use download::tests::fetch_preview_fixture;
-pub use download::{FetchFailure, FetchMode, FetchProgress, Fetched, fetch_document, save_into};
+pub use download::{FetchFailure, FetchMode, FetchProgress, fetch_document};
 pub use engine::ProcessShutdown;
 pub use fallback::{CapabilityProbe, RawWaylandSubsurfaceFactory, WaylandSubsurfaceFactory};
+pub use file::{Placement, ReceivedFile, Reserved, display_name, save_into};
 pub use handle::BrowserHandle;
 pub use import::{ImportOffer, ImportReport, ImportRequest};
 pub(crate) use types::InitialCookieSite;
@@ -35,8 +37,8 @@ pub use types::{
     BackendSelection, BrowserBackend, BrowserError, BrowserEvent, BrowserInput, BrowserKeyLocation,
     BrowserLifecycle, BrowserModifiers, BrowserMouseButton, BrowserRestoreState, ButtonState,
     ContextMenu, ContextMenuCommand, DelegateRequest, DelegateRequestId, DevicePoint,
-    DocumentArrival, EditingAction, ImeInput, InputMethodState, PhysicalViewport, SurfacePlacement,
-    TouchState, WheelUnit,
+    DocumentArrival, DownloadDecision, DownloadId, DownloadUpdate, EditingAction, ImeInput,
+    InputMethodState, PhysicalViewport, SurfacePlacement, TouchState, WheelUnit,
 };
 pub use widget::BrowserWidget;
 

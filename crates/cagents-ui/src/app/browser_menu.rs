@@ -761,6 +761,7 @@ pub(super) mod tests {
                 cursor: None,
                 load_state: None,
                 document: None,
+                downloads: Default::default(),
                 profile: None,
                 driven: false,
                 agent_connected: false,
