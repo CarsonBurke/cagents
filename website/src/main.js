@@ -19,13 +19,20 @@ function setUpViewer(viewer) {
       event.preventDefault();
 
       const thumbnail = link.querySelector("img");
-      const source = thumbnail.currentSrc || link.href;
-      expandedImage.src = source;
+      // The preview can be a crop. On a phone, open the whole window at
+      // the same pane, with room to pan to the rest of the workspace.
+      const [left, top] = link.querySelector("picture").dataset.origin?.split(" ") ?? [0, 0];
+      expandedImage.onload = () => {
+        const scale = imageRegion.scrollWidth > imageRegion.clientWidth
+          ? expandedImage.clientWidth / expandedImage.naturalWidth
+          : 0;
+        imageRegion.scrollTo(left * scale, top * scale);
+      };
+      expandedImage.src = link.href;
       expandedImage.alt = thumbnail.alt;
-      fullSizeLink.href = source;
+      fullSizeLink.href = link.href;
       trigger = link;
       viewer.showModal();
-      imageRegion.scrollTop = 0;
     });
   }
 
@@ -38,11 +45,12 @@ function setUpViewer(viewer) {
 
 setUpViewer(document.querySelector(".screenshot-viewer"));
 
-// A comparison shows one view at a time once its switch works. The other is
-// inert, so its expand link leaves the tab order.
-for (const figure of document.querySelectorAll(".compare")) {
-  const buttons = figure.querySelectorAll(".compare-switch button");
-  const views = figure.querySelectorAll(".compare-view");
+// Without a working switch all views are readable. Once enhanced, only
+// the selected view exposes links to keyboard and screen reader users.
+for (const group of document.querySelectorAll(".compare, .workflow")) {
+  const controls = group.querySelector(".compare-switch, .workflow-switch");
+  const buttons = controls.querySelectorAll("button");
+  const views = group.querySelectorAll(".compare-view, .workflow-view");
   const show = (name) => {
     for (const button of buttons) button.setAttribute("aria-pressed", String(button.dataset.view === name));
     for (const view of views) {
@@ -52,9 +60,9 @@ for (const figure of document.querySelectorAll(".compare")) {
     }
   };
   for (const button of buttons) button.addEventListener("click", () => show(button.dataset.view));
-  figure.querySelector(".compare-switch").hidden = false;
-  figure.classList.add("switchable");
   show(buttons[0].dataset.view);
+  group.classList.add("switchable");
+  controls.hidden = false;
 }
 
 // The sticky navigation gains its bottom border once the page scrolls under it.
@@ -116,85 +124,12 @@ if (navigator.clipboard?.writeText) {
 }
 
 
-// The theme showcase (lib/themes.js). Its rows slide with the page's scroll
-// in CSS (styles.css); where the browser can't tie an animation to
-// scrolling, this drives the slide while the showcase is on screen.
-function setUpThemeShowcase(showcase) {
-  if (!showcase) return;
-  const cards = [...showcase.querySelectorAll(".theme-card")];
-
-  // Where typed calc() division is missing, each window's scale comes from here.
-  if (!CSS.supports("transform", "scale(calc(1px / 1px))")) {
-    const resize = new ResizeObserver((entries) => {
-      for (const { target, contentRect } of entries) {
-        target.querySelector(".a-window").style.setProperty("--scale", contentRect.width / 1360);
-      }
-    });
-    for (const card of cards) resize.observe(card.querySelector(".theme-frame"));
-  }
-
-  if (CSS.supports("animation-timeline: view()")) return;
-
-  // Each card's progress across the screen, as view() measures it: 0 as its
-  // top meets the bottom of the screen, 1 as its bottom passes under the
-  // navigation (the page's scroll padding). The cards' places on the page are
-  // read once per layout, so a scrolled frame reads only the scroll offset
-  // and writes only the animations' times.
-  let places = [];
-  let padding = 0;
-  const measure = () => {
-    padding = parseFloat(getComputedStyle(document.documentElement).scrollPaddingTop) || 0;
-    places = cards.map((card) => {
-      const animations = card.getAnimations({ subtree: true }).filter(({ animationName }) => animationName?.startsWith("theme-"));
-      let top = 0;
-      for (let node = card; node; node = node.offsetParent) top += node.offsetTop;
-      return { animations, top, height: card.offsetHeight };
-    });
-  };
-  let frame = 0;
-  const place = () => {
-    frame = 0;
-    const bottom = window.scrollY + window.innerHeight;
-    for (const { animations, top, height } of places) {
-      const progress = Math.min(Math.max((bottom - top) / (window.innerHeight - padding + height), 0), 1);
-      for (const animation of animations) {
-        // The paused default's negative delay counts toward the time.
-        const { duration, delay } = animation.effect.getTiming();
-        animation.currentTime = progress * duration + delay;
-      }
-    }
-  };
-  const schedule = () => {
-    frame ||= requestAnimationFrame(place);
-  };
-  const relayout = () => {
-    measure();
-    schedule();
-  };
-  // Only while the showcase is on screen and motion is welcome.
-  const motion = window.matchMedia("(prefers-reduced-motion: no-preference)");
-  const layout = new ResizeObserver(relayout);
-  let visible = false;
-  const update = () => {
-    if (visible && motion.matches) {
-      window.addEventListener("scroll", schedule, { passive: true });
-      layout.observe(document.body);
-      relayout();
-    } else {
-      window.removeEventListener("scroll", schedule);
-      layout.disconnect();
-      cancelAnimationFrame(frame);
-      frame = 0;
-    }
-  };
-  new IntersectionObserver(([entry]) => {
-    visible = entry.isIntersecting;
-    update();
-  }).observe(showcase);
-  motion.addEventListener("change", update);
+// Scale the theme preview in browsers without typed division in calc().
+const preview = document.querySelector(".theme-showcase .theme-frame");
+if (preview && !CSS.supports("transform", "scale(calc(1px / 1px))")) {
+  const win = preview.querySelector(".a-window");
+  new ResizeObserver(([{ contentRect }]) => win.style.setProperty("--scale", contentRect.width / 1360)).observe(preview);
 }
-
-setUpThemeShowcase(document.querySelector(".theme-showcase"));
 
 // The hero's window: its channels, tabs, pickers and account allowances
 // answer clicks and keys as the app's do. The window is one tab stop; the

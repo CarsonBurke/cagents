@@ -47,13 +47,17 @@ test("every gauge sweeps in the accent and every footer names its account", () =
   }
 });
 
-test("each window is described once, named once on screen, and offers nothing to tab to", () => {
+test("one window previews every palette in settings order, with one initial choice", () => {
   const html = renderThemeShowcase("<header></header>");
-  const described = [...html.matchAll(/role="img" aria-label="cagents in the ([^"]+) theme"/g)].map(([, name]) => name);
-  const shown = [...html.matchAll(/<p class="theme-card-name" aria-hidden="true">(?:<[^>]*>)*([^<]+)<\/p>/g)].map(([, name]) => name);
-  assert.deepEqual(described, themes().map(({ name }) => name));
-  assert.deepEqual(shown, described);
-  // The showcase is pictures the page's scroll moves: no controls, no live region.
+  const choices = [...html.matchAll(/type="radio" name="preview-theme" value="([^"]+)"( checked)?/g)];
+  assert.deepEqual(choices.map(([, key]) => key), themes().map(({ key }) => key));
+  assert.deepEqual(choices.filter(([, , checked]) => checked).map(([, key]) => key), ["catppuccin_mocha"]);
+  assert.equal(html.match(/class="a-window"/g).length, 1);
+  assert.match(html, /<legend[^>]*>Preview an app theme<\/legend>/);
+  for (const { key, name, colours } of themes()) {
+    assert.ok(html.includes(`<span class="theme-palette"></span>${name}</span>`));
+    assert.ok(html.includes(`.theme-showcase:has(input[value="${key}"]:checked) .theme-frame {--t-bg:${colours.bg};`));
+  }
   assert.doesNotMatch(html, /<button|tabindex|aria-live/);
   // The hero carries the sprite both windows draw from.
   const sprite = renderHeroWindow();

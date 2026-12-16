@@ -60,10 +60,10 @@ restart the UI while your agents keep working.
 
 | | |
 | --- | --- |
-| ![Three Claude Code accounts and a Codex account, each with its own usage allowances](website/src/screens/accounts-dark.webp) | ![A native chat with a command expanded to show its output](website/src/screens/agents-dark.webp) |
-| Every account and its allowance | Inspect a command in native chat |
-| ![Source control for a worktree next to a unified diff](website/src/screens/review-dark.webp) | ![Active branches and agent status in the Work board](website/src/screens/worktrees-dark.webp) |
-| Review the diff beside source control | Check active work across projects |
+| ![Three Claude Code accounts and a weekly usage forecast](website/src/screens/accounts-dark.webp) | ![A token refresh fix and its diff in native chat](website/src/screens/agents-dark.webp) |
+| Compare allowances and forecasts | See an edit in native chat |
+| ![A conversation about an empty cart beside the working-tree diff](website/src/screens/review-dark.webp) | ![Active branches and agent status in the Work board](website/src/screens/worktrees-dark.webp) |
+| Review the diff beside the conversation | Check active work across projects |
 
 ## Install
 

@@ -66,16 +66,38 @@ test("images are sized, described and lazy below the fold", () => {
   for (const tag of shots) assert.match(tag, /loading="lazy"/, tag);
 });
 
-test("each screenshot links directly to its fallback image", () => {
-  const linked = new Set();
+test("previews open the complete window, including from a mobile detail", () => {
+  const links = new Map();
   for (const html of [page, ...otherPages]) {
     for (const [, path, content] of html.matchAll(/<a class="shot-expand" href="([^"]+)">([\s\S]*?)<\/a>/g)) {
-      assert.ok(existsSync(new URL(path.slice(1), root)), `${path} is missing`);
-      assert.ok(content.includes(`<img src="${path}"`), `${path} is not the preview's fallback image`);
-      linked.add(path);
+      const [, thumbnail] = content.match(/<img src="([^"]+)"/);
+      links.set(thumbnail, path);
     }
   }
-  assert.equal(linked.size, Object.keys(screens).length);
+  for (const [name, screen] of Object.entries(screens)) {
+    const preview = `/${screen.files.dark}.webp`;
+    const full = screen.full ? `/src/screens/${screen.full}` : preview;
+    assert.equal(links.get(preview), full, name);
+    const bytes = readFileSync(new URL(full.slice(1), root));
+    assert.ok(bytes.length < 400_000, full);
+    const { width, height } = webpSize(bytes);
+    const [x, y] = screen.origin;
+    const detail = screen.mobile ?? screen;
+    assert.ok(x >= 0 && x + detail.width <= width, name);
+    assert.ok(y >= 0 && y + detail.height <= height, name);
+  }
+});
+
+test("each workflow control has a matching readable panel and feature link", () => {
+  const section = page.match(/<section[^>]+id="worktrees"[\s\S]*?<\/section>/)[0];
+  const controls = [...section.matchAll(/<button[^>]+data-view="([^"]+)" aria-controls="([^"]+)" aria-pressed="([^"]+)"/g)];
+  assert.deepEqual(controls.map(([, key]) => key), ["worktrees", "editor", "review"]);
+  for (const [, key, id, pressed] of controls) {
+    assert.equal(pressed, String(key === "worktrees"));
+    const panel = section.split(`id="${id}" data-view="${key}">`)[1].split("</article>")[0];
+    assert.ok(panel.includes(`href="/${key === "editor" ? "ceditor" : key}/"`));
+    assert.ok(panel.includes(`src="/src/screens/${key}-dark.webp"`));
+  }
 });
 
 // GitHub's anchor for a Markdown heading.

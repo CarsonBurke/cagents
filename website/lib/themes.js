@@ -1,5 +1,5 @@
-// The home page's theme showcase: the same cagents window, drawn in HTML once
-// per app theme, coloured the way the app colours itself.
+// The home page's theme showcase: one cagents window, drawn in HTML and
+// coloured the way the app colours itself.
 //
 // - Icons are the app's own, from crates/cagents-ui-kit/src/icons.
 // - Palettes are read from src/terminal/theme.rs at build time, so the page
@@ -193,25 +193,32 @@ export function iconSprite(names) {
 
 const style = (colours) => Object.entries(colours).map(([name, value]) => `--t-${name}:${value}`).join(";");
 
-// Every theme's window at once, three to a row, each named beside a strip
-// of its palette. The page supplies the section heading. As the page
-// scrolls, styles.css slides the rows past one another; without motion they
-// are a still grid.
+// Render the scene once. A palette colours both its swatch and, when
+// selected, the window. Native radios handle the arrow keys without scripts.
 export function renderThemeShowcase(head, list = themes()) {
-  const window = windowHtml(SHOWCASE);
-  const cards = list.map((theme) => `
-            <li class="theme-card${theme.light ? " is-light" : ""}" data-theme="${theme.key}" style="${style(theme.colours)}">
-              <div class="theme-frame" role="img" aria-label="cagents in the ${escapeHtml(theme.name)} theme">${window}</div>
-              <p class="theme-card-name" aria-hidden="true"><span class="theme-palette"></span>${escapeHtml(theme.name)}</p>
-            </li>`).join("");
+  const initial = list.find(({ key }) => key === "catppuccin_mocha") ?? list[0];
+  const choices = list.map(({ key, name }) => `
+            <label>
+              <input class="visually-hidden" type="radio" name="preview-theme" value="${key}"${key === initial.key ? " checked" : ""} />
+              <span class="theme-option"><span class="theme-palette"></span>${escapeHtml(name)}</span>
+            </label>`).join("");
+  const rules = list.map(({ key, colours, light }) => {
+    const selected = `input[value="${key}"]`;
+    const code = light && !colours.code ? ";--t-code:color-mix(in srgb, var(--t-fg) 7%, var(--t-bg))" : "";
+    return `.theme-showcase ${selected} + .theme-option,
+            .theme-showcase:has(${selected}:checked) .theme-frame {${style(colours)}${code}}`;
+  }).join("\n");
   return `
         <div class="theme-showcase">
 ${head}
-          <div class="theme-stage" role="group" aria-label="Themes">
-            <ol class="theme-wall">${cards}
-            </ol>
-          </div>
-          <p class="theme-hint" aria-hidden="true">Scroll sideways for all nine themes</p>
+          <style>
+            .theme-showcase .theme-frame {${style(initial.colours)}}
+            ${rules}
+          </style>
+          <fieldset class="theme-picker">
+            <legend class="visually-hidden">Preview an app theme</legend>${choices}
+          </fieldset>
+          <div class="theme-frame" role="img" aria-label="cagents workspace in the selected theme">${windowHtml(SHOWCASE)}</div>
         </div>`;
 }
 
