@@ -266,6 +266,15 @@ kbd {
   white-space: nowrap;
 }
 
+/* A hyphenated word in inline code stays whole while it fits the line, and
+   wraps inside itself only when it is wider than the line on its own. */
+code .nowrap {
+  display: inline-block;
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
 kbd + kbd {
   margin-left: 0.15em;
 }
@@ -2041,6 +2050,10 @@ pre {
 /* Running text in a section, at a readable measure. */
 .prose {
   display: grid;
+  /* One column no wider than the text's box, so a long line of code
+     scrolls in its block rather than widening every paragraph past the
+     screen. */
+  grid-template-columns: minmax(0, 1fr);
   gap: 1rem;
   max-width: 40rem;
   color: var(--muted);
@@ -4307,6 +4320,7 @@ main:has(> .closing:last-child) + .footer {
 /* The sidebar: search, then every page by group. */
 .docs-sidebar {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   align-content: start;
   gap: 1rem;
   min-width: 0;
@@ -4549,6 +4563,9 @@ main:has(> .closing:last-child) + .footer {
   margin-top: 1.5rem;
   font-size: 1rem;
   line-height: 1.7;
+  /* A long path or command in running text breaks rather than pushing the
+     page sideways on a phone; code blocks keep their lines and scroll. */
+  overflow-wrap: break-word;
 }
 
 .prose > * + * {
