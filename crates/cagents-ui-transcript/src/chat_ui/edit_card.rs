@@ -41,6 +41,19 @@ const CODE_SIZE: f32 = design::TEXT_BODY;
 const LINE_HEIGHT: f32 = 20.0;
 /// The column the `+` and `−` markers sit in.
 const MARKER_WIDTH: f32 = 16.0;
+/// Uniform path elision edge shared across every transcript tool row and
+/// edit card: keeps both the leading prefix (`~/`, `/`, `.worktrees/...`)
+/// and the trailing filename, eliding the middle at whole glyphs with `…`
+/// rather than fading a half-letter at the start.
+pub const PATH_FADE_EDGE: FadeEdge = FadeEdge::Middle;
+
+/// A path label styled with the transcript's uniform middle-elision rule.
+pub fn path_label<'a>(
+    path: impl Into<std::borrow::Cow<'a, str>> + 'a,
+) -> ui_controls::FadeText<'a> {
+    ui_controls::fade_text(path).edge(PATH_FADE_EDGE)
+}
+
 /// The card's heading: its icon, the path and the counts.
 const HEAD_HEIGHT: f32 = 28.0;
 /// The room above and below the hairline between two hunks' lines.
@@ -474,7 +487,7 @@ impl File {
     /// The card, opening the full patch with `open` when pressed, as the
     /// control `id`.
     pub fn view<M: Clone + 'static>(&self, open: Option<M>, id: widget::Id) -> Element<'static, M> {
-        let path = ui_controls::fade_text(self.path.clone()).edge(FadeEdge::Start);
+        let path = path_label(self.path.clone());
         // A long note, such as the directory a file moved from, gives way
         // to the path rather than crowding it out.
         let named: Element<'static, M> = match self.change.label(&self.path) {

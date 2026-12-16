@@ -12,7 +12,7 @@
 
 use super::coordination::Coordinated;
 use super::*;
-use crate::chat::{ChangeKind, FileChange, ToolStatus};
+use crate::chat::{ChangeKind, ToolStatus};
 
 /// The surface's spacing rhythm.
 ///
@@ -38,6 +38,67 @@ pub(super) fn on_timeline_edge(content: Element<'static, Message>) -> Element<'s
         .padding(iced::Padding::from([0.0, TIMELINE_EDGE]))
         .width(Length::Fill)
         .into()
+}
+
+/// A subtle 1px hairline horizontal rule spanning its container.
+pub(super) fn hairline_divider<'a>() -> Element<'a, Message> {
+    widget::container(
+        widget::Space::new()
+            .width(Length::Fill)
+            .height(design::BORDER_WIDTH),
+    )
+    .width(Length::Fill)
+    .height(design::BORDER_WIDTH)
+    .class(cosmic::theme::Container::custom(|theme| {
+        widget::container::Style {
+            background: Some(iced::Background::Color(design::hairline(theme))),
+            ..Default::default()
+        }
+    }))
+    .into()
+}
+
+/// Consistent subtle background surface for every expanded transcript row
+/// (commands, tools, thinking, deliveries, compaction summaries).
+///
+/// Transparent when closed and framed on `design::raised` with a `hairline`
+/// border and `RADIUS_M` when expanded, keeping the widget tree shape
+/// unchanged across toggles so keyboard focus on the header button is never
+/// reset.
+pub(super) fn expanded_row_container<'a>(
+    content: impl Into<Element<'a, Message>>,
+    open: bool,
+) -> Element<'a, Message> {
+    widget::container(content)
+        .width(Length::Fill)
+        .class(cosmic::theme::Container::custom(move |theme| {
+            if !open {
+                return widget::container::Style::default();
+            }
+            widget::container::Style {
+                background: Some(iced::Background::Color(design::raised(theme))),
+                border: iced::Border {
+                    color: design::hairline(theme),
+                    width: design::BORDER_WIDTH,
+                    radius: design::RADIUS_M.into(),
+                },
+                ..Default::default()
+            }
+        }))
+        .into()
+}
+
+/// Whether `content` is a `"Context compacted"` boundary notice rather than
+/// an ordinary tool or delivery row.
+pub(super) fn is_compaction_notice(content: &ItemContent) -> bool {
+    matches!(
+        content,
+        ItemContent::Delivery {
+            kind: chat::DeliveryKind::Notice,
+            summary,
+            ..
+        } if summary.trim() == "Context compacted"
+    )
 }
 
 /// The rail a turn's steps hang from, and the space between it and them.
@@ -151,6 +212,11 @@ const ALSO_WIDTH: f32 = 112.0;
 
 /// [`code_frame`] with `also` shown beside its Copy while it is hovered,
 /// and kept shown while it says what it did.
+///
+/// Renders one unified rounded `sunken` frame with an integrated top header
+/// strip (caption on the left, copy controls cleanly on the right) separated
+/// from the monospaced body by a subtle hairline — avoiding floating labels
+/// above double-bordered boxes.
 fn code_frame_with<'a>(
     body: Element<'a, Message>,
     caption: Option<String>,
@@ -170,19 +236,12 @@ fn code_frame_with<'a>(
             .width(Length::Fill)
             .into();
     };
-    let body = widget::container(body)
-        .class(design::surface(
-            Some(design::sunken),
-            [design::RADIUS_S; 4],
-            true,
-        ))
-        .width(Length::Fill)
-        .into();
-    // What the last copy said is in the header, after its caption and clear
-    // of the Copy over its end, so a long refusal gives way to both: it is
-    // laid out last and ends in an ellipsis rather than taking the Copy's
-    // room or drawing over the caption.
-    let mut header = vec![design::caption(caption).into()];
+    let mut header = vec![
+        design::caption(caption)
+            .font(design::heading_font())
+            .class(cosmic::theme::Text::Custom(design::timeline_text))
+            .into(),
+    ];
     if copy.is_some()
         && let Some(said) = state.said()
     {
@@ -193,27 +252,31 @@ fn code_frame_with<'a>(
                 .into(),
         );
     }
-    let block = widget::column::with_children(vec![
-        widget::container(
-            widget::row::with_children(header)
-                .spacing(GAP_S)
-                .align_y(Alignment::Center),
-        )
-        .padding(
-            iced::Padding::ZERO
-                .right(24.0 + GAP_XS + if also.is_some() { ALSO_WIDTH } else { 0.0 }),
-        )
-        .width(Length::Fill)
-        .height(24)
-        .align_y(Alignment::Center)
-        .into(),
-        body,
-    ])
-    .spacing(GAP_XS)
+    let header_bar = widget::container(
+        widget::row::with_children(header)
+            .spacing(GAP_S)
+            .align_y(Alignment::Center),
+    )
+    .padding(
+        iced::Padding::from([0.0, GAP_M])
+            .right(GAP_S + 24.0 + GAP_XS + if also.is_some() { ALSO_WIDTH } else { 0.0 }),
+    )
+    .width(Length::Fill)
+    .height(28)
+    .align_y(Alignment::Center);
+    let framed = widget::container(
+        widget::column::with_children(vec![header_bar.into(), hairline_divider(), body])
+            .width(Length::Fill),
+    )
+    .class(design::surface(
+        Some(design::sunken),
+        [design::RADIUS_S; 4],
+        true,
+    ))
     .width(Length::Fill);
     match copy {
         Some(copy) => super::hover::over_pinned(
-            block,
+            framed,
             widget::container(
                 widget::row::with_children(also.into_iter().chain([small_icon(
                     state.icon(),
@@ -223,22 +286,14 @@ fn code_frame_with<'a>(
                 .spacing(GAP_XS)
                 .align_y(Alignment::Center),
             )
+            .padding(iced::Padding::from([4.0, GAP_S]))
             .width(Length::Fill)
             .height(Length::Fill)
             .align_x(Alignment::End)
             .align_y(Alignment::Start),
             telling,
         ),
-        None => block.into(),
-    }
-}
-
-fn change_verb(kind: &ChangeKind) -> &'static str {
-    match kind {
-        ChangeKind::Added => "Added",
-        ChangeKind::Deleted => "Deleted",
-        ChangeKind::Updated => "Edited",
-        ChangeKind::Renamed { .. } => "Renamed",
+        None => framed.into(),
     }
 }
 
@@ -254,28 +309,6 @@ pub(super) fn excerpt_note(part: &CopyPart, copies_whole: bool) -> &'static str 
             "Only the start and end of this output are shown. Copy includes only what is shown."
         }
     }
-}
-
-fn change_view(change: &FileChange) -> Element<'static, Message> {
-    let mut rows: Vec<Element<'_, Message>> = vec![
-        widget::row::with_children(vec![
-            design::caption(change_verb(&change.kind)).into(),
-            design::body(change.path.clone())
-                .font(iced::Font::MONOSPACE)
-                .width(Length::Fill)
-                .into(),
-        ])
-        .spacing(GAP_S)
-        .align_y(Alignment::Center)
-        .into(),
-    ];
-    if let ChangeKind::Renamed { from } = &change.kind {
-        rows.push(design::caption(format!("from {from}")).into());
-    }
-    widget::column::with_children(rows)
-        .spacing(GAP_XS)
-        .width(Length::Fill)
-        .into()
 }
 
 /// Claude's call that starts planning, which Claude Code allows unasked.
@@ -306,7 +339,6 @@ impl Runtime {
     ) -> Element<'static, Message> {
         let block = match part {
             CopyPart::Input => cached.tool_input.as_ref(),
-            CopyPart::Change(index) => cached.patches.get(index),
             _ => cached.tool_output.as_ref(),
         };
         let Some(block) = block else {
@@ -419,12 +451,54 @@ impl Runtime {
         self.strip_headline(turn).plain()
     }
 
+    /// The steps of `turn` drawn inside its strip, excluding succeeded file
+    /// edits that already appear directly beneath the strip as canonical
+    /// `TurnPart::Edits` diff cards.
+    pub(super) fn strip_steps(&self, turn: &turn::Turn) -> Vec<turn::Placed> {
+        let items = self.step_items();
+        turn.steps
+            .iter()
+            .copied()
+            .filter(|placed| {
+                items
+                    .get(placed.index)
+                    .is_some_and(|item| !turn::is_carded_edit(item))
+            })
+            .collect()
+    }
+
+    /// The work steps of `turn` (excluding thinking and carded edits).
+    fn strip_work(&self, turn: &turn::Turn) -> Vec<turn::Placed> {
+        let items = self.step_items();
+        turn.work()
+            .copied()
+            .filter(|placed| {
+                items
+                    .get(placed.index)
+                    .is_some_and(|item| !turn::is_carded_edit(item))
+            })
+            .collect()
+    }
+
     /// A collapsed strip's line as it is drawn. A lone step on one file
     /// names it as its open row does, so the two never disagree.
     fn strip_headline(&self, turn: &turn::Turn) -> disclosure::Headline {
-        let mut work = turn.work();
-        let (Some(only), None) = (work.next(), work.next()) else {
-            return disclosure::Headline::Text(turn.summary.clone());
+        let work = self.strip_work(turn);
+        let [only] = work.as_slice() else {
+            // If carded edits were excluded from the strip, summarize only the
+            // remaining steps inside the strip so the header never claims an
+            // edit that is already drawn as its own diff card beneath it.
+            let has_carded = work.len() != turn.work().count();
+            let summary = if has_carded {
+                turn.summarize_work(
+                    &work,
+                    self.step_items(),
+                    &super::Presentations(self.presentation_cache()),
+                )
+            } else {
+                turn.summary.clone()
+            };
+            return disclosure::Headline::Text(summary);
         };
         let Some(item) = self.step_items().get(only.index) else {
             return disclosure::Headline::Text(turn.summary.clone());
@@ -462,7 +536,18 @@ impl Runtime {
                 verb: verb.to_owned(),
                 path: format!("{path}{}", turn.state_suffix()),
             },
-            None => disclosure::Headline::Text(turn.summary.clone()),
+            None => {
+                let summary = if work.len() != turn.work().count() {
+                    turn.summarize_work(
+                        &work,
+                        self.step_items(),
+                        &super::Presentations(self.presentation_cache()),
+                    )
+                } else {
+                    turn.summary.clone()
+                };
+                disclosure::Headline::Text(summary)
+            }
         }
     }
 
@@ -505,20 +590,21 @@ impl Runtime {
     /// group is its closed strip instead, of the row's height and at its
     /// place, whose time counts on as the agent works; opening it opens the
     /// row, as the strip stands for that step.
-    pub(super) fn lone_step<'t>(&self, turn: &'t turn::Turn) -> Option<&'t turn::Placed> {
+    pub(super) fn lone_step(&self, turn: &turn::Turn) -> Option<turn::Placed> {
         // Messages one command sent together are a run of them all the same.
-        let [only] = turn.steps.as_slice() else {
-            return None;
-        };
         if turn.messages {
             return None;
         }
+        let visible = self.strip_steps(turn);
+        let [only] = visible.as_slice() else {
+            return None;
+        };
         let open = || {
             self.step_items()
                 .get(only.index)
                 .is_some_and(|item| self.row_expanded(item))
         };
-        (!turn.thinking || open()).then_some(only)
+        (!turn.thinking || open()).then_some(*only)
     }
 
     /// The thinking with nothing to read that follows a group drawn as its
@@ -537,7 +623,7 @@ impl Runtime {
     /// Whether a group's strip stands for its only step, as it does while
     /// the agent thinks after that step with the step's row closed.
     pub(super) fn strip_stands_for_step(&self, turn: &turn::Turn) -> bool {
-        turn.steps.len() == 1 && !turn.messages && self.lone_step(turn).is_none()
+        !turn.messages && self.strip_steps(turn).len() == 1 && self.lone_step(turn).is_none()
     }
 
     /// Whether a group's steps are on screen: a lone step always is, as its
@@ -584,7 +670,8 @@ impl Runtime {
             None => {
                 let text = self.strip_headline(turn);
                 let name = text.plain();
-                let mut kinds = turn.work().filter_map(|step| {
+                let work = self.strip_work(turn);
+                let mut kinds = work.iter().filter_map(|step| {
                     self.step_items().get(step.index).map(|item| {
                         let cached = self.presentation_cache().get(self.cache_key(item));
                         cached
@@ -697,6 +784,166 @@ impl Runtime {
         })
     }
 
+    /// Renders a `"Context compacted"` notice as a structural horizontal-rule
+    /// boundary divider rather than as another tool row. If the provider
+    /// attached a compaction summary body, clicking the centred label discloses
+    /// it in the standard expanded-row surface.
+    pub(super) fn compaction_divider_view(
+        &self,
+        item: &chat::Item,
+        cached: &CachedItem,
+        settings: markdown::Settings,
+    ) -> Element<'static, Message> {
+        let has_body = matches!(
+            &item.content,
+            ItemContent::Delivery { body, .. } if !body.trim().is_empty()
+        );
+        let open = has_body && self.row_expanded(item);
+        let label = design::description("Context compacted")
+            .width(Length::Shrink)
+            .wrapping(iced::widget::text::Wrapping::None)
+            .class(cosmic::theme::Text::Custom(design::timeline_text));
+        let center: Element<'static, Message> = if has_body {
+            let face = widget::row::with_children(vec![
+                label.into(),
+                crate::ui_controls::passive_icon(
+                    if open {
+                        Icon::ChevronDown
+                    } else {
+                        Icon::ChevronRight
+                    },
+                    design::COMPACT_ICON_SIZE,
+                ),
+            ])
+            .spacing(GAP_XS)
+            .align_y(Alignment::Center);
+            let control = crate::interaction::a11y_target(
+                widget::button::custom(face)
+                    .name(if open {
+                        "Hide compaction summary: Context compacted"
+                    } else {
+                        "Show compaction summary: Context compacted"
+                    })
+                    .class(crate::ui_controls::control_style(false, None))
+                    .padding([GAP_XS as u16, GAP_S as u16])
+                    .on_press(action(Action::Toggle(self.target, self.row_target(item)))),
+            );
+            crate::ui_controls::owned((self.row_target(item), None::<CopyPart>), control)
+        } else {
+            widget::container(label)
+                .padding([GAP_XS as u16, GAP_XS as u16])
+                .into()
+        };
+        let divider_bar = widget::container(
+            widget::row::with_children(vec![hairline_divider(), center, hairline_divider()])
+                .spacing(GAP_M)
+                .align_y(Alignment::Center)
+                .width(Length::Fill),
+        )
+        .padding([GAP_XS as u16, TIMELINE_EDGE as u16])
+        .width(Length::Fill);
+        let mut rows: Vec<Element<'static, Message>> = vec![divider_bar.into()];
+        if open {
+            rows.push(expanded_row_container(
+                widget::container(super::view::message_actions(
+                    literal_content::notice_body(
+                        self,
+                        item,
+                        cached,
+                        settings,
+                        Some(Self::OUTPUT_HEIGHT),
+                    ),
+                    self.message_copy(item),
+                    Alignment::Start,
+                    self.row_copy_note_shown(item),
+                ))
+                .padding([GAP_S, GAP_M])
+                .width(Length::Fill),
+                true,
+            ));
+        }
+        widget::column::with_children(rows)
+            .spacing(GAP_S)
+            .width(Length::Fill)
+            .into()
+    }
+
+    /// Renders an `ItemContent::Changes` item using the ONE canonical
+    /// `edit_card::File::view` diff card component (replacing the deleted
+    /// plain-code-block `"Patch"` renderer everywhere in the transcript).
+    pub(super) fn changes_cards_view(
+        &self,
+        item: &chat::Item,
+        cached: &CachedItem,
+    ) -> Element<'static, Message> {
+        let ItemContent::Changes { changes, status } = &item.content else {
+            return widget::Space::new().into();
+        };
+        if changes.is_empty() {
+            return design::caption(if *status == ToolStatus::Running {
+                "The edit is still being written."
+            } else {
+                "No file changes were reported."
+            })
+            .into();
+        }
+        let target = self.target;
+        let directory = self.working_directory();
+        let source = match &self.selected_subagent {
+            Some(id) => chat::FileChangeSource::Subagent { id: id.clone() },
+            None => chat::FileChangeSource::Conversation,
+        };
+        let cards: Vec<Element<'static, Message>> = changes
+            .iter()
+            .enumerate()
+            .map(|(index, change)| {
+                let preview = cached
+                    .edits
+                    .get(index)
+                    .and_then(|slot| slot.get().cloned())
+                    .unwrap_or_else(|| super::edit_card::Preview::read(&change.diff));
+                let mut lines = preview.lines.clone();
+                super::edit_card::dedent(&mut lines);
+                let hidden = preview.hidden();
+                let kind = match &change.kind {
+                    ChangeKind::Added => super::edit_card::Change::Added,
+                    ChangeKind::Deleted => super::edit_card::Change::Deleted,
+                    ChangeKind::Updated => super::edit_card::Change::Edited,
+                    ChangeKind::Renamed { from } => super::edit_card::Change::Renamed(
+                        turn::shown_path(from, directory).into_owned(),
+                    ),
+                };
+                let file = super::edit_card::File {
+                    path: turn::shown_path(&change.path, directory).into_owned(),
+                    change: kind,
+                    counts: preview.counts,
+                    lines,
+                    hidden,
+                    pending: false,
+                };
+                let control = format!("step-edit-card.{}.{index}", item.id);
+                let id = card_control_id(target.card, &control);
+                let key = chat::FileChangeKey {
+                    source: source.clone(),
+                    path: change.path.clone(),
+                };
+                file.view(
+                    Some(action(Action::OpenEdit(
+                        target,
+                        key,
+                        item.id.clone(),
+                        control,
+                    ))),
+                    id,
+                )
+            })
+            .collect();
+        widget::column::with_children(cards)
+            .spacing(GAP_S)
+            .width(Length::Fill)
+            .into()
+    }
+
     fn step_row(
         &self,
         item: &chat::Item,
@@ -704,6 +951,9 @@ impl Runtime {
         settings: markdown::Settings,
         status: Option<disclosure::Status>,
     ) -> Element<'static, Message> {
+        if is_compaction_notice(&item.content) {
+            return self.compaction_divider_view(item, cached, settings);
+        }
         // Where the turn was stopped: a marker with nothing to disclose and
         // no time of its own.
         if let Some(label) = self.stopped_turn_caption(item) {
@@ -720,6 +970,7 @@ impl Runtime {
         let open = self.row_expanded(item);
         let mut rows = vec![self.step_button(item, cached, open, status)];
         if open {
+            rows.push(hairline_divider());
             rows.push(
                 widget::container(super::view::message_actions(
                     self.step_detail(item, cached, settings),
@@ -727,15 +978,15 @@ impl Runtime {
                     Alignment::Start,
                     self.row_copy_note_shown(item),
                 ))
-                .padding(iced::Padding::from([0.0, GAP_S]).bottom(GAP_S))
+                .padding(iced::Padding::from([GAP_S, GAP_M]).bottom(GAP_M))
                 .width(Length::Fill)
                 .into(),
             );
         }
-        widget::column::with_children(rows)
-            .spacing(GAP_XS)
-            .width(Length::Fill)
-            .into()
+        expanded_row_container(
+            widget::column::with_children(rows).width(Length::Fill),
+            open,
+        )
     }
 
     /// The header occupies the whole row; copy and time-stamp controls remain
@@ -1010,7 +1261,11 @@ impl Runtime {
                 // The provider's own account of what the command is for: the
                 // closed row names the command, so this is where it is read.
                 if let Some(description) = turn::command_description(&item.content) {
-                    rows.push(design::body(description.to_owned()).into());
+                    rows.push(
+                        design::body(description.to_owned())
+                            .class(cosmic::theme::Text::Custom(design::timeline_text))
+                            .into(),
+                    );
                 }
                 rows.push(self.tool_code_surface(
                     item,
@@ -1035,29 +1290,8 @@ impl Runtime {
                     rows.extend(self.excerpt_note(item, CopyPart::Output));
                 }
             }
-            ItemContent::Changes { changes, status } => {
-                if changes.is_empty() {
-                    rows.push(
-                        design::caption(if *status == ToolStatus::Running {
-                            "The edit is still being written."
-                        } else {
-                            "No file changes were reported."
-                        })
-                        .into(),
-                    );
-                }
-                for (index, change) in changes.iter().enumerate() {
-                    rows.push(change_view(change));
-                    if !change.diff.is_empty() {
-                        rows.push(self.tool_code_surface(
-                            item,
-                            cached,
-                            CopyPart::Change(index),
-                            "Patch",
-                            Some(Self::OUTPUT_HEIGHT),
-                        ));
-                    }
-                }
+            ItemContent::Changes { .. } => {
+                rows.push(self.changes_cards_view(item, cached));
             }
             ItemContent::WebSearch { .. } => {
                 rows.push(literal_content::search_view(self, item, cached, settings))
@@ -1178,7 +1412,7 @@ impl Runtime {
         // Commands, output and tool inputs keep their own copy controls;
         // the expanded step adds whole-message actions beneath this detail.
         widget::column::with_children(rows)
-            .spacing(space::XS)
+            .spacing(space::S)
             .width(Length::Fill)
             .into()
     }

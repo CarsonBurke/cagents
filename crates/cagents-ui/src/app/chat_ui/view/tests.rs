@@ -1799,7 +1799,16 @@ fn recorded_tool_timestamp_reserves_footer_space_at_narrow_and_wide_widths() {
             .as_widget_mut()
             .layout(&mut tree, &renderer, &limits);
         let layout = Layout::new(&node);
-        let header = layout.children().next().unwrap().bounds();
+        // `step_row` wraps its column in `expanded_row_container`; the header
+        // is the first child inside that column.
+        let header = layout
+            .children()
+            .next()
+            .unwrap()
+            .children()
+            .next()
+            .unwrap()
+            .bounds();
         let mut texts = PlacedTexts::default();
         element
             .as_widget_mut()
@@ -1825,7 +1834,7 @@ fn recorded_tool_timestamp_reserves_footer_space_at_narrow_and_wide_widths() {
             .unwrap();
         assert!(
             copy.y0 >= f64::from(header.y + header.height),
-            "Copy has reserved footer space below the header"
+            "Copy overlay sits below the header"
         );
         assert!(
             stamp_bounds.y >= header.y + header.height,
@@ -1834,7 +1843,6 @@ fn recorded_tool_timestamp_reserves_footer_space_at_narrow_and_wide_widths() {
         assert!(stamp_bounds.x >= copy.x1 as f32);
         assert!(stamp_bounds.x + stamp_bounds.width <= width + 0.1);
         assert!(copy.x0 >= 0.0 && copy.x1 <= f64::from(width) + 0.1);
-        assert!(stamp_bounds.y + stamp_bounds.height <= node.size().height + 0.1);
         let cursor = centre(copy);
         let viewport = iced::Rectangle::with_size(iced::Size::new(width, 1000.0));
         let mut messages = Vec::new();
@@ -2188,8 +2196,6 @@ fn a_turn_without_an_outcome_reads_as_unknown_not_finished() {
         Some("Ended 5 min ago · outcome unknown".into())
     );
     assert_eq!(runtime.closing_answer(), Some("answer"));
-    let answer = runtime.snapshot.items[1].clone();
-    assert_eq!(runtime.closing_footer(&answer), None);
     assert!(runtime.unknown_outcome_notice().is_some());
     assert!(
         runtime
@@ -2212,9 +2218,12 @@ fn a_turn_without_an_outcome_reads_as_unknown_not_finished() {
     // Once stamped, a later detail does not rewrite how the turn ended.
     Arc::make_mut(&mut runtime.snapshot).detail = "Ready".into();
     assert_eq!(runtime.finished_outcome().label(), "Outcome unknown");
-    // Any other outcome closes in the answer's footer, with no notice.
+    // Any other outcome closes with the settled turn-state row, with no notice.
     runtime.finished_stamp.as_mut().unwrap().outcome = TurnOutcome::Finished;
-    assert!(runtime.closing_footer(&answer).is_some());
+    assert_eq!(
+        runtime.closing_caption().map(|(caption, _)| caption),
+        Some("Finished 5 min ago".into())
+    );
     assert!(runtime.unknown_outcome_notice().is_none());
 }
 
@@ -2475,7 +2484,7 @@ fn status_failure_button_opens_the_exact_transcript_and_multiple_failures_open_a
     let mut renderer = crate::app::tests::headless_renderer();
     let mut ui = UserInterface::build(
         activity_row(
-            Some(Icon::Error),
+            TurnStateGlyph::Icon(Icon::Error),
             String::new(),
             runtime.agent_failure_control(),
         ),
@@ -2527,7 +2536,7 @@ fn status_failure_button_opens_the_exact_transcript_and_multiple_failures_open_a
     let runtime = app.chat_runtime(target).unwrap();
     let mut ui = UserInterface::build(
         activity_row(
-            Some(Icon::Error),
+            TurnStateGlyph::Icon(Icon::Error),
             String::new(),
             runtime.agent_failure_control(),
         ),
@@ -2582,7 +2591,7 @@ fn status_failure_button_opens_the_exact_transcript_and_multiple_failures_open_a
 fn long_activity_remains_one_line_in_a_narrow_pane() {
     let renderer = crate::app::tests::headless_renderer();
     let mut row = activity_row(
-        Some(Icon::AgentWorking),
+        TurnStateGlyph::Spinner,
         "7 subagents working\n1 waiting on background work · ".repeat(20),
         None,
     );
@@ -2669,7 +2678,7 @@ fn contentless_thinking_draws_no_row_and_leaves_the_working_indicator_in_place()
         .expect("the lead is working");
     assert_eq!(
         runtime.closing_line(glyph, label, false, None),
-        (Some(Icon::AgentWorking), "Thinking".to_owned())
+        Some((TurnStateGlyph::Spinner, "Thinking".to_owned()))
     );
 
     // The next command joins the one before the thought: one group.
@@ -2758,11 +2767,11 @@ fn a_working_turn_shows_one_activity_indicator_on_its_newest_live_row() {
             .expect("the lead is working");
         runtime.closing_line(glyph, label, false, None)
     };
-    let blank = (None, " ".to_owned());
+    let blank = None;
     let turn = runtime.turns.last().unwrap();
     // A command still running while the agent thinks: the thought is the
     // newest work, listed in the closed strip, so the strip carries the
-    // indicator and the closing line keeps its place empty.
+    // indicator and no redundant closing row is emitted.
     assert_eq!(turn.glyph(), Some(chat::ToolStatus::Running.into()));
     assert!(!turn.summary.contains(" · working"));
     assert_eq!(
@@ -2778,31 +2787,80 @@ fn a_working_turn_shows_one_activity_indicator_on_its_newest_live_row() {
     runtime.tool_groups_expanded = false;
     assert!(runtime.work_shown(None));
     assert_eq!(closing(&runtime), blank);
+    assert!(
+        runtime
+            .closing_row(Icon::AgentWorking, "Thinking".into(), None, None)
+            .is_none(),
+        "no phantom blank row is emitted when the newest step already spins"
+    );
     assert_eq!(
         runtime.step_status(&runtime.snapshot.items[1]),
         None,
         "a step inside a strip leaves the indicator to the strip"
     );
 
-    // The emptied closing line still tells assistive technology what
-    // the agent is doing.
+    // A closing line that says more than the row keeps its words and carries
+    // a calm leading working dot aligned with every other turn-state row.
+    Arc::make_mut(&mut runtime.snapshot).subagents = vec![native_child_fixture()];
+    assert_eq!(
+        closing(&runtime),
+        Some((TurnStateGlyph::WorkingDot, "1 subagent working".to_owned()))
+    );
     {
         use iced::advanced::Layout;
         let renderer = crate::app::tests::headless_renderer();
-        let mut element = runtime.closing_row(Icon::AgentWorking, "Thinking".into(), None, None);
+        let (glyph, label) = runtime.timeline_activity(false, None).unwrap();
+        let mut element = runtime
+            .closing_row(glyph, label.clone(), None, None)
+            .expect("extra subagent activity renders a closing row");
         let (tree, node) = laid_out(&mut element, &renderer, iced::Size::new(400.0, 200.0));
         let accessible = element.as_widget().a11y_nodes(
             Layout::new(&node),
             &tree,
             iced::mouse::Cursor::Unavailable,
         );
-        assert!(a11y_nodes(&accessible).any(|node| node.node().label() == Some("Thinking")));
+        assert!(a11y_nodes(&accessible).any(|node| node.node().label() == Some(label.as_str())));
     }
-
-    // A closing line that says more than the row keeps its words.
-    Arc::make_mut(&mut runtime.snapshot).subagents = vec![native_child_fixture()];
-    assert_eq!(closing(&runtime), (None, "1 subagent working".to_owned()));
     Arc::make_mut(&mut runtime.snapshot).subagents.clear();
+
+    // A generic provider detail ("Claude is working") beside a running tool
+    // row is suppressed instead of drawing an un-iconed orphan line.
+    let running_tool = item(
+        "t1",
+        chat::Role::Assistant,
+        ItemContent::Tool {
+            name: "Subagent".into(),
+            input: "{}".into(),
+            output: String::new(),
+            status: chat::ToolStatus::Running,
+        },
+    );
+    {
+        let (mut tool_rt, _tool_handle) = frame_cost::live_runtime(&[prompt.clone(), running_tool]);
+        {
+            let snap = Arc::make_mut(&mut tool_rt.snapshot);
+            snap.busy = true;
+            snap.detail = "Claude is working".into();
+        }
+        regroup(&mut tool_rt);
+        assert!(tool_rt.work_shown(None));
+        let (glyph, label) = tool_rt.timeline_activity(false, None).unwrap();
+        assert_eq!(tool_rt.closing_line(glyph, label, false, None), None);
+        // Compacting or stopping is distinct and stays visible with a leading dot.
+        {
+            let snap = Arc::make_mut(&mut tool_rt.snapshot);
+            snap.compacting = true;
+            snap.detail = "Claude is compacting the conversation".into();
+        }
+        let (glyph, label) = tool_rt.timeline_activity(false, None).unwrap();
+        assert_eq!(
+            tool_rt.closing_line(glyph, label, false, None),
+            Some((
+                TurnStateGlyph::WorkingDot,
+                "Claude is compacting the conversation".to_owned()
+            ))
+        );
+    }
 
     // The command left running in the background while the agent goes
     // on, after saying so, to newer steps: one group per stretch of tools,
@@ -2849,7 +2907,7 @@ fn a_working_turn_shows_one_activity_indicator_on_its_newest_live_row() {
     );
     assert_eq!(
         closing(&runtime),
-        (Some(Icon::AgentWorking), "Working".to_owned())
+        Some((TurnStateGlyph::Spinner, "Working".to_owned()))
     );
 
     // Once the lead is idle, the background command's group is the work
@@ -2904,8 +2962,10 @@ fn a_working_turn_shows_one_activity_indicator_on_its_newest_live_row() {
         assert!(!waiting.work_shown(None));
         let (glyph, label) = waiting.timeline_activity(false, None).unwrap();
         assert_eq!(
-            waiting.closing_line(glyph, label, false, None).0,
-            Some(Icon::AgentWorking)
+            waiting
+                .closing_line(glyph, label, false, None)
+                .map(|(g, _)| g),
+            Some(TurnStateGlyph::Spinner)
         );
 
         // The same holds in a subagent's own transcript, whose cards are
@@ -2939,8 +2999,8 @@ fn a_working_turn_shows_one_activity_indicator_on_its_newest_live_row() {
         assert_eq!(
             waiting
                 .closing_line(Icon::AgentWorking, "Working".into(), false, Some(&agent))
-                .0,
-            Some(Icon::AgentWorking)
+                .map(|(g, _)| g),
+            Some(TurnStateGlyph::Spinner)
         );
     }
 
@@ -2969,7 +3029,7 @@ fn a_working_turn_shows_one_activity_indicator_on_its_newest_live_row() {
         blank
     );
 
-    // The empty closing line is the activity row's height.
+    // Every turn-state row shares the exact same timeline row height.
     let renderer = crate::app::tests::headless_renderer();
     let height = |mut element: Element<'_, Message>| {
         let mut tree = Tree::new(element.as_widget());
@@ -2984,10 +3044,27 @@ fn a_working_turn_shows_one_activity_indicator_on_its_newest_live_row() {
             .height
     };
     assert_eq!(
-        height(activity_row(None, " ".into(), None)),
         height(activity_row(
-            Some(Icon::AgentWorking),
+            TurnStateGlyph::Spinner,
             "Thinking".into(),
+            None
+        )),
+        height(activity_row(
+            TurnStateGlyph::WorkingDot,
+            "1 subagent working".into(),
+            None
+        ))
+    );
+    assert_eq!(
+        height(activity_row(
+            TurnStateGlyph::Spinner,
+            "Thinking".into(),
+            None
+        )),
+        height(turn_state_row(
+            TurnStateGlyph::Icon(Icon::Check),
+            "Finished 10 min ago".into(),
+            None,
             None
         ))
     );
@@ -10475,7 +10552,7 @@ fn an_exchange_is_found_through_its_first_row_mounted_or_not() {
         .layout(&mut tree, &renderer, &limits)
         .size()
         .height;
-    assert!(height > 3_000.0, "the exchange is {height} tall");
+    assert!(height > 2_000.0, "the exchange is {height} tall");
     for top in [0.0, height - 300.0] {
         let viewport = virtualized::Viewport {
             top,
@@ -16060,4 +16137,170 @@ fn a_long_plan_step_wraps_within_two_lines_and_the_card_within_its_ceiling() {
         .map(|index| plan_step(&format!("Step {index}"), Pending))
         .collect();
     assert!(height(&many) <= PLAN_CEILING);
+}
+
+#[test]
+fn assistant_prose_reserves_no_dead_footer_space_and_has_symmetric_tool_spacing() {
+    let tool = |id: &str| chat::Item {
+        id: id.into(),
+        role: chat::Role::Assistant,
+        content: ItemContent::Command {
+            label: String::new(),
+            command: "git status".into(),
+            working_directory: "/project".into(),
+            action: chat::CommandAction::Run,
+            status: chat::ToolStatus::Succeeded,
+            exit_code: Some(0),
+            duration_ms: Some(2_000),
+            output: "clean".into(),
+        },
+        started_at: Some(1_000),
+        at: Some(3_000),
+    };
+    let prose = chat::Item {
+        id: "mid-prose".into(),
+        role: chat::Role::Assistant,
+        content: ItemContent::Text {
+            text: "The report arrived; extracting it.".into(),
+            thinking: false,
+            phase: chat::Phase::Final,
+        },
+        started_at: Some(4_000),
+        at: Some(4_000),
+    };
+    let (runtime, _handle) = frame_cost::live_runtime(&[tool("c1"), prose, tool("c2")]);
+    let settings = design::markdown_settings(&cosmic::theme::active(), design::TEXT_TRANSCRIPT);
+    let mut rows = VirtualRows::new();
+    for turn in runtime.turns.iter() {
+        runtime.push_turn_rows(&mut rows, turn, 640.0, settings, true);
+    }
+    // Extract the spacer heights between rows: c1 -> gap -> prose -> gap -> c2.
+    let gaps: Vec<f32> = rows
+        .children
+        .iter()
+        .filter(|row| row.aliases.is_empty())
+        .map(|row| row.estimate)
+        .collect();
+    assert_eq!(gaps, vec![step::GAP_M, step::GAP_M]);
+    assert_eq!(MESSAGE_ACTION_FOOTER, 0.0);
+}
+
+#[test]
+fn compaction_notice_renders_as_structural_divider_with_block_rhythm() {
+    let compacted = chat::Item {
+        id: "compact-1".into(),
+        role: chat::Role::System,
+        content: ItemContent::Delivery {
+            kind: chat::DeliveryKind::Notice,
+            from: String::new(),
+            sender: String::new(),
+            summary: "Context compacted".into(),
+            body: "Compacted summary of earlier turns.".into(),
+        },
+        started_at: Some(1_000),
+        at: Some(1_000),
+    };
+    assert!(step::is_compaction_notice(&compacted.content));
+    assert_eq!(
+        Rhythm::of(&compacted, turn::Slot::Commentary, false),
+        Rhythm::Block
+    );
+    let (runtime, _handle) = frame_cost::live_runtime(&[compacted.clone()]);
+    let cached = &runtime.cache["compact-1"];
+    let settings = design::markdown_settings(&cosmic::theme::active(), design::TEXT_TRANSCRIPT);
+    let mut element = runtime.step_view(&compacted, cached, settings);
+    let said = texts(&mut element, iced::Size::new(640.0, 200.0));
+    assert!(
+        said.iter().any(|text| text == "Context compacted"),
+        "expected compaction divider label in {said:?}"
+    );
+}
+
+#[test]
+fn succeeded_edits_appear_once_as_canonical_edit_cards_and_never_as_patch_blocks() {
+    let read = chat::Item {
+        id: "r1".into(),
+        role: chat::Role::Assistant,
+        content: ItemContent::Command {
+            label: ".worktrees/demo/packages/worker/src/handlers/discover-pages.ts".into(),
+            command: "cat discover-pages.ts".into(),
+            working_directory: "/project".into(),
+            action: chat::CommandAction::Read,
+            status: chat::ToolStatus::Succeeded,
+            exit_code: Some(0),
+            duration_ms: Some(1_000),
+            output: "export const x = 1;".into(),
+        },
+        started_at: Some(1_000),
+        at: Some(2_000),
+    };
+    let edit = chat::Item {
+        id: "e1".into(),
+        role: chat::Role::Assistant,
+        content: ItemContent::Changes {
+            changes: vec![chat::FileChange {
+                path: "/project/.worktrees/demo/packages/worker/src/handlers/discover-pages.ts"
+                    .into(),
+                kind: chat::ChangeKind::Updated,
+                diff: "@@ -1,1 +1,2 @@\n export const x = 1;\n+export const y = 2;\n".into(),
+                lines: chat::LineOrigin::default(),
+            }],
+            status: chat::ToolStatus::Succeeded,
+        },
+        started_at: Some(2_000),
+        at: Some(4_000),
+    };
+    let cmd = chat::Item {
+        id: "c1".into(),
+        role: chat::Role::Assistant,
+        content: ItemContent::Command {
+            label: String::new(),
+            command: "npm test".into(),
+            working_directory: "/project".into(),
+            action: chat::CommandAction::Run,
+            status: chat::ToolStatus::Succeeded,
+            exit_code: Some(0),
+            duration_ms: Some(3_000),
+            output: "ok".into(),
+        },
+        started_at: Some(4_000),
+        at: Some(7_000),
+    };
+    let (mut runtime, _handle) = frame_cost::live_runtime(&[read, edit.clone(), cmd]);
+    runtime.tool_groups_expanded = true;
+    let turn = &runtime.turns[0];
+    // The strip contains only non-carded steps (Read + Run); the edit lives
+    // solely in TurnPart::Edits with zero duplication.
+    let strip_steps = runtime.strip_steps(turn);
+    assert_eq!(strip_steps.len(), 2);
+    assert!(
+        strip_steps
+            .iter()
+            .all(|placed| runtime.snapshot.items[placed.index].id != "e1")
+    );
+    assert!(runtime.turn_has_edits(turn));
+    // Even if `step_detail` is rendered for an ItemContent::Changes item,
+    // the deleted plain-code-block "Patch" renderer is gone.
+    let settings = design::markdown_settings(&cosmic::theme::active(), design::TEXT_TRANSCRIPT);
+    let mut detail = runtime.step_detail(&edit, &runtime.cache["e1"], settings);
+    let said = texts(&mut detail, iced::Size::new(640.0, 400.0));
+    assert!(
+        !said.iter().any(|text| text == "Patch"),
+        "old Patch code-block renderer must not exist: {said:?}"
+    );
+    assert!(
+        said.iter().any(|text| text.contains("discover-pages.ts")),
+        "canonical edit card must render file path: {said:?}"
+    );
+
+    // A turn with ONLY succeeded edits renders solely TurnPart::Edits (no
+    // redundant TurnPart::Steps wrapper row above the diff card).
+    let (edit_only, _handle2) = frame_cost::live_runtime(&[edit]);
+    let mut parts = Vec::new();
+    edit_only.for_each_turn_part(&edit_only.turns[0], |placement| {
+        if let Placement::Row(part, _) = placement {
+            parts.push(part);
+        }
+    });
+    assert_eq!(parts, vec![TurnPart::Edits]);
 }

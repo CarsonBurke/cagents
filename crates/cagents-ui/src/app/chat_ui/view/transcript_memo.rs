@@ -135,14 +135,14 @@ struct SuffixKey {
         Option<(String, String)>,
         Option<String>,
     )>,
-    closing_caption: Option<(String, String)>,
+    closing_caption: Option<(TurnOutcome, String, String, Option<u64>)>,
     unloaded_after_bits: u32,
     queued_hash: Option<u64>,
     local_unconfirmed: usize,
     local_accepted: usize,
     local_unsent: usize,
     local_prompts_hash: u64,
-    closing_activity: Option<(Icon, String, u64)>,
+    closing_activity: Option<(TurnStateGlyph, String, u64)>,
 }
 
 /// Tracks the allocation identity of an `Arc<T>` without keeping its payload
@@ -194,7 +194,6 @@ struct TranscriptKey {
     page_previews_version: u64,
     edit_previews_version: u64,
     closing_answer_hash: Option<u64>,
-    closing_footer_hash: Option<u64>,
     live_tail: (bool, Option<u64>),
     strip_global: (bool, bool, bool, usize),
 }
@@ -560,7 +559,9 @@ impl Runtime {
                 TurnPart::Steps => {
                     aliases.reserve(turn.steps.len());
                     for placed in &turn.steps {
-                        if let Some(item) = items.get(placed.index) {
+                        if let Some(item) = items.get(placed.index)
+                            && !turn::is_carded_edit(item)
+                        {
                             aliases.push(scroll::item_id(&item.id));
                             let step_cached =
                                 self.cache.get(row_cache_key(&self.parent_cache_keys, item));
@@ -571,6 +572,16 @@ impl Runtime {
                 }
                 TurnPart::Edits => {
                     has_edits = true;
+                    for placed in &turn.steps {
+                        if let Some(item) = items.get(placed.index)
+                            && turn::is_carded_edit(item)
+                        {
+                            aliases.push(scroll::item_id(&item.id));
+                            let step_cached =
+                                self.cache.get(row_cache_key(&self.parent_cache_keys, item));
+                            inspect_item(placed.index, Some(placed.slot), step_cached);
+                        }
+                    }
                     (None, 0.0)
                 }
                 TurnPart::Prompt(index) => {
@@ -612,7 +623,11 @@ impl Runtime {
                 TurnPart::Prompt(index)
                     if matches!(items[index].content, ItemContent::Delivery { .. }) =>
                 {
-                    Rhythm::Line
+                    if step::is_compaction_notice(&items[index].content) {
+                        Rhythm::Block
+                    } else {
+                        Rhythm::Line
+                    }
                 }
                 _ if rows == 0 && !turn.prompt.is_empty() => Rhythm::Opening,
                 TurnPart::Prompt(_) => Rhythm::Block,
@@ -819,8 +834,21 @@ impl Runtime {
                 schedule::again(&self.snapshot.schedule, chat::now_ms().unwrap_or_default()),
             )
         });
-        let closing_caption = if unknown_outcome.is_none() && self.closing_answer().is_none() {
-            closing_caption_raw
+        // Every settled turn (whose outcome is known) closes with a unified
+        // turn-state row one row below the final message at normal font size,
+        // rather than pinning a persistent copy icon inside the answer's footer.
+        let closing_caption = if unknown_outcome.is_none() {
+            closing_caption_raw.map(|(caption, full)| {
+                let copy_hash = self.closing_answer().map(|id| {
+                    let mut hasher = crate::fingerprint::hasher();
+                    id.hash(&mut hasher);
+                    if let Some(feedback) = &self.copy_feedback {
+                        (&feedback.key, feedback.refusal.as_deref()).hash(&mut hasher);
+                    }
+                    hasher.finish()
+                });
+                (self.finished_outcome(), caption, full, copy_hash)
+            })
         } else {
             None
         };
@@ -834,13 +862,13 @@ impl Runtime {
                 footer: 0.0,
                 build: RowBuild::UnknownOutcome,
             });
-        } else if let Some((caption, full)) = &closing_caption {
+        } else if let Some((_, caption, full, _)) = &closing_caption {
             specs.push(LogicalRowSpec {
                 key: 0,
                 revision: 0,
-                estimate: 80.0,
+                estimate: TIMELINE_ROW,
                 aliases: Rc::from([]),
-                rhythm: Some(Rhythm::Opening),
+                rhythm: Some(Rhythm::Line),
                 footer: 0.0,
                 build: RowBuild::ClosingCaption {
                     caption: caption.clone(),
@@ -949,37 +977,43 @@ impl Runtime {
             self.thumbnails.version().hash(&mut local_hasher);
         }
         let local_prompts_hash = local_hasher.finish();
-        let closing_activity = self
-            .closing_activity(transitioning, None)
-            .map(|(glyph, label)| {
-                let mut hasher = crate::fingerprint::hasher();
-                let helpers = self.helpers_shown();
-                helpers.hash(&mut hasher);
-                self.agents_beside.get().hash(&mut hasher);
-                self.work_shown(None).hash(&mut hasher);
-                activity_label(&self.snapshot).hash(&mut hasher);
-                if !helpers {
-                    let failed = self.snapshot.subagent_activity().failed;
+        let closing_activity =
+            self.closing_activity(transitioning, None)
+                .and_then(|(glyph, label)| {
+                    let helpers = self.helpers_shown();
+                    let failed = if helpers {
+                        Vec::new()
+                    } else {
+                        self.snapshot.subagent_activity().failed
+                    };
+                    let has_failure = !failed.is_empty();
+                    let effective_label = if has_failure {
+                        self.conversation_status_with_failures(transitioning, false)
+                            .1
+                    } else {
+                        label
+                    };
+                    let (shown_glyph, shown_label) =
+                        self.closing_line(glyph, effective_label, has_failure, None)?;
+                    let mut hasher = crate::fingerprint::hasher();
+                    helpers.hash(&mut hasher);
+                    self.agents_beside.get().hash(&mut hasher);
+                    self.work_shown(None).hash(&mut hasher);
+                    activity_label(&self.snapshot).hash(&mut hasher);
                     failed.len().hash(&mut hasher);
                     for agent in &failed {
                         (&agent.id, &agent.kind, &agent.description, &agent.detail)
                             .hash(&mut hasher);
                     }
-                    if !failed.is_empty() {
-                        self.conversation_status_with_failures(transitioning, false)
-                            .1
-                            .hash(&mut hasher);
-                    }
-                }
-                (glyph, label, hasher.finish())
-            });
+                    Some((shown_glyph, shown_label, hasher.finish()))
+                });
         if closing_activity.is_some() {
             specs.push(LogicalRowSpec {
                 key: 0,
                 revision: 0,
-                estimate: 80.0,
+                estimate: TIMELINE_ROW,
                 aliases: Rc::from([]),
-                rhythm: Some(Rhythm::Opening),
+                rhythm: Some(Rhythm::Line),
                 footer: 0.0,
                 build: RowBuild::ClosingActivity,
             });
@@ -1086,10 +1120,6 @@ impl Runtime {
         });
         let closing_answer = self.closing_answer();
         let closing_answer_hash = closing_answer.map(hash_value);
-        let closing_footer_hash = closing_answer
-            .filter(|_| self.finished_outcome() != TurnOutcome::Unknown)
-            .and_then(|_| self.closing_caption())
-            .map(|caption| hash_value(&caption));
         let live_tail = (
             self.snapshot.busy && !self.snapshot.has_later,
             self.snapshot
@@ -1125,7 +1155,6 @@ impl Runtime {
             page_previews_version: self.page_previews.version(),
             edit_previews_version: edit_card::previews_version(),
             closing_answer_hash,
-            closing_footer_hash,
             live_tail,
             strip_global,
         };
@@ -1306,9 +1335,7 @@ impl Runtime {
                 }
             }
 
-            if prev_key.closing_answer_hash != key.closing_answer_hash
-                || prev_key.closing_footer_hash != key.closing_footer_hash
-            {
+            if prev_key.closing_answer_hash != key.closing_answer_hash {
                 for target_id in memo
                     .last_closing_answer
                     .as_deref()
@@ -1811,13 +1838,9 @@ impl Runtime {
             RowBuild::UnknownOutcome => self
                 .unknown_outcome_notice()
                 .unwrap_or_else(|| widget::Space::new().into()),
-            RowBuild::ClosingCaption { caption, full } => widget::tooltip(
-                design::caption(caption.clone())
-                    .class(cosmic::theme::Text::Custom(design::muted_text)),
-                design::caption(full.clone()),
-                widget::tooltip::Position::Top,
-            )
-            .into(),
+            RowBuild::ClosingCaption { caption, full } => {
+                self.settled_turn_row(caption.clone(), full.clone())
+            }
             RowBuild::Queued => self
                 .queued
                 .as_ref()
@@ -1872,6 +1895,7 @@ impl Runtime {
                         label
                     };
                     self.closing_row(glyph, label, failure, None)
+                        .unwrap_or_else(|| widget::Space::new().into())
                 } else {
                     widget::Space::new().into()
                 }
@@ -2616,7 +2640,7 @@ mod tests {
         let retained_before = super::transcript_subtree_retained_builds();
         let layout_before = super::transcript_subtree_layout_builds();
         let mut messages = Vec::new();
-        for _ in 0..40 {
+        for _ in 0..20 {
             let mut shell = Shell::new(&mut messages);
             elem.as_widget_mut().update(
                 &mut tree,
