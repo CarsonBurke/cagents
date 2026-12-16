@@ -5,6 +5,7 @@ import { readFileSync } from "node:fs";
 import { SITE } from "./downloads.js";
 import { escapeHtml } from "./html.js";
 import { renderArrowLinks } from "./links.js";
+import { androidDownload, compareTags, STABLE_TAG } from "./release.js";
 import { pageMetadata } from "./seo.js";
 
 const repository = "https://github.com/CarsonBurke/cagents";
@@ -19,8 +20,6 @@ const page = {
   description: "What's new and fixed in each cagents release, in a few lines each, with links to the full notes on GitHub.",
 };
 
-// The stable vMAJOR.MINOR.PATCH tags the release publisher uses.
-const STABLE_TAG = /^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/;
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
 
 export const releaseUrl = (tag) => `${repository}/releases/tag/${tag}`;
@@ -56,16 +55,6 @@ export function loadCurated(root) {
   return validateCurated(JSON.parse(readFileSync(new URL("releases.json", root), "utf8")));
 }
 
-// Newest version first.
-function compareVersions(a, b) {
-  const [, ...left] = STABLE_TAG.exec(a).map(Number);
-  const [, ...right] = STABLE_TAG.exec(b).map(Number);
-  for (let index = 0; index < 3; index += 1) {
-    if (left[index] !== right[index]) return right[index] - left[index];
-  }
-  return 0;
-}
-
 // The published stable releases from GitHub's list: no drafts, prereleases or
 // tags outside vX.Y.Z.
 export function publishedReleases(list) {
@@ -76,6 +65,15 @@ export function publishedReleases(list) {
   );
 }
 
+// The release the Android app's page links: the newest published release
+// that carries the APK (androidDownload). Building the APK is costly, so only
+// some releases do. `published` is GitHub's list, or null when it couldn't be
+// read, when only `latest`, the latest release, is known to carry it or not.
+export function androidRelease(published, latest) {
+  const candidates = published === null ? [latest] : publishedReleases([latest, ...published]);
+  return candidates.filter(androidDownload).sort((a, b) => compareTags(a.tag_name, b.tag_name))[0] ?? null;
+}
+
 // The releases the page lists, newest first. `published` is GitHub's list, or
 // null when it couldn't be read. A summary can land before its release, so
 // once the list is read, a curated release newer than every published one
@@ -84,8 +82,8 @@ export function publishedReleases(list) {
 // over the curated one, which was written before publishing.
 export function releaseNotes(curated, published) {
   const live = published === null ? null : new Map(publishedReleases(published).map((release) => [release.tag_name, release]));
-  const newest = live && [...live.keys()].sort(compareVersions)[0];
-  const upcoming = (tag) => live !== null && !live.has(tag) && (newest === undefined || compareVersions(tag, newest) < 0);
+  const newest = live && [...live.keys()].sort(compareTags)[0];
+  const upcoming = (tag) => live !== null && !live.has(tag) && (newest === undefined || compareTags(tag, newest) < 0);
   const entries = curated
     .filter(({ tag }) => !upcoming(tag))
     .map((entry) => {
@@ -97,7 +95,7 @@ export function releaseNotes(curated, published) {
     if (known.has(release.tag_name)) continue;
     entries.push({ tag: release.tag_name, date: release.published_at.slice(0, 10), publishedAt: release.published_at });
   }
-  return entries.sort((a, b) => compareVersions(a.tag, b.tag));
+  return entries.sort((a, b) => compareTags(a.tag, b.tag));
 }
 
 // GitHub's list of releases, or null if it doesn't answer in time. One

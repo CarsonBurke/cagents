@@ -172,7 +172,7 @@ test("the built home page has a canonical preview and structured data matching i
       // offers the app rather than cagents.
       assert.match(hero, /<div class="phone-frame" role="img" aria-label="[^"]+">/);
       assert.equal([...hero.matchAll(/class="button primary/g)].length, 1);
-      assert.ok(hero.includes(`<a class="button primary" href="${features[key].action(null).href}">`));
+      assert.ok(hero.includes(`<a class="button primary" href="${features[key].action({ release: null, android: null }).href}">`));
     } else {
       assert.match(feature, /<img src="\/assets\/[^\"]+\.webp" width="\d+" height="\d+" alt="[^\"]+"/);
       // The hero offers each visitor one download.

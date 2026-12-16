@@ -277,9 +277,16 @@ while waiting for the Linux bundle.
 ## Android
 
 The Android companion ships with local releases that include `--android-assets`.
-Once the public download is enabled, include the APKs in every new latest release
-so the [stable download link](https://github.com/CarsonBurke/cagents/releases/latest/download/cagents-android.apk)
-keeps working. Use the local release path for Android.
+Building it is slow, so the APKs are optional: attach them to the releases you
+choose. The [Android app page](https://cagents.carsonburke.com/mobile/#install)
+links the newest published release that carries `cagents-android-VERSION.apk`
+and `SHA256SUMS-android`, and names its version when a later release has none.
+The site reads the release list when it builds, and publishing a release
+rebuilds it. Assets attached to an already published release appear at the
+next site deploy: run the **Deploy website to GitHub Pages** workflow on
+`main` to show them sooner. Because the latest release may lack the APK, don't
+link `releases/latest/download/cagents-android.apk`. Use the local release path
+for Android.
 
 ### Set up Android signing on fw16
 

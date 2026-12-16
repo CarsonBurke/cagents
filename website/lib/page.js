@@ -33,12 +33,13 @@ const renderers = {
 };
 
 // `page` names the page as lib/pages.js does; `releases` lists the release
-// notes page's entries (see releases.js).
-export function renderSitePage(html, { root, screens, release, releases, page = "home" }) {
+// notes page's entries and `android` is the release carrying the Android app
+// (see releases.js).
+export function renderSitePage(html, { root, screens, release, releases, android = null, page = "home" }) {
   const feature = features[page] ? page : undefined;
   const layout = renderLayout(html, root, { feature, page, home: page === "home" });
   const doc = pages[page]?.doc;
-  const rendered = feature ? renderFeature(layout, feature, { screens, release })
+  const rendered = feature ? renderFeature(layout, feature, { screens, release, android })
     : doc ? renderDoc(layout, docsFor(root)[doc])
     : renderers[page](layout, { root, screens, release, releases });
   return keepFlagsWhole(renderArrowLinks(renderLogos(renderDownloads(rendered, { release }))));
