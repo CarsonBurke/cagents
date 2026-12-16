@@ -6325,7 +6325,7 @@ fn a_native_codex_thread_converts_to_the_cli_view_the_daemon_opened_for_it() {
 }
 
 #[test]
-fn durable_native_adoption_persists_exact_pair_and_refuses_capability_loss() {
+fn durable_native_adoption_persists_exact_pair_and_allows_continuity_transitions() {
     let directory = tempdir().unwrap();
     let store =
         StateStore::open(directory.path().join("native.sqlite3"), boot("chat-boot")).unwrap();
@@ -6366,21 +6366,26 @@ fn durable_native_adoption_persists_exact_pair_and_refuses_capability_loss() {
             .kind,
         CardKind::Chat(successor.clone())
     );
+    let mut current = successor.clone();
     for continuity in [
-        crate::chat::NativeContinuity::ReconnectOnly,
         crate::chat::NativeContinuity::Durable {
             provider_version: "0.158.0".into(),
         },
+        crate::chat::NativeContinuity::ReconnectOnly,
     ] {
-        let mut wrong = successor.clone();
-        wrong.native_continuity = continuity;
-        workspace.cards[0].kind = CardKind::Chat(wrong);
-        assert!(matches!(
-            card_refusal(lane.save(&store, &workspace), workspace.cards[0].id),
-            StoreError::InvalidState(_)
-        ));
+        current.native_continuity = continuity;
+        workspace.cards[0].kind = CardKind::Chat(current.clone());
+        lane.save(&store, &workspace).unwrap();
+        assert_eq!(
+            store
+                .load_card(workspace.cards[0].id, Some(&next_proof))
+                .unwrap()
+                .unwrap()
+                .kind,
+            CardKind::Chat(current.clone())
+        );
     }
-    let mut wrong = successor.clone();
+    let mut wrong = current.clone();
     wrong
         .terminal
         .as_mut()
@@ -6399,7 +6404,7 @@ fn durable_native_adoption_persists_exact_pair_and_refuses_capability_loss() {
             .unwrap()
             .unwrap()
             .kind,
-        CardKind::Chat(successor)
+        CardKind::Chat(current)
     );
 }
 
@@ -10299,7 +10304,7 @@ fn pruning_budgets_only_nonresident_transcripts_but_reports_all_retained_bytes()
 }
 
 #[test]
-fn retained_live_reset_keeps_same_host_snapshot_contract_and_rejects_downgrade() {
+fn retained_live_reset_keeps_same_host_snapshot_contract_and_allows_continuity_downgrade() {
     let directory = tempdir().unwrap();
     let store =
         StateStore::open(directory.path().join("reset.sqlite3"), boot("chat-boot")).unwrap();
@@ -10315,19 +10320,54 @@ fn retained_live_reset_keeps_same_host_snapshot_contract_and_rejects_downgrade()
     reset.launch.session_id = Some(uuid::Uuid::new_v4().to_string());
     workspace.cards[0].kind = CardKind::Chat(reset.clone());
     lane.save(&store, &workspace).unwrap();
+
+    // Legitimate continuity downgrades (e.g., RetainedClaudeActor -> ReconnectOnly
+    // across a daemon upgrade) must persist instead of looping storage_refused.
     let mut downgraded = reset.clone();
     downgraded.native_continuity = crate::chat::NativeContinuity::ReconnectOnly;
-    workspace.cards[0].kind = CardKind::Chat(downgraded);
-    assert!(matches!(
-        card_refusal(lane.save(&store, &workspace), workspace.cards[0].id),
-        StoreError::InvalidState(_)
-    ));
-    let mut unproved = source.clone();
-    unproved.proof.as_mut().unwrap().host_incarnation = "another-daemon".into();
-    assert!(store.rebind_chat_upgrade(card, &reset, &unproved).is_err());
+    workspace.cards[0].kind = CardKind::Chat(downgraded.clone());
+    lane.save(&store, &workspace).unwrap();
     assert_eq!(
         store.load_card(card, None).unwrap().unwrap().kind,
-        CardKind::Chat(reset)
+        CardKind::Chat(downgraded.clone())
+    );
+
+    // Core conversation identity fields remain strictly protected.
+    let mut wrong_id = downgraded.clone();
+    wrong_id.id = TerminalId::new();
+    workspace.cards[0].kind = CardKind::Chat(wrong_id);
+    assert!(matches!(
+        card_refusal(lane.save(&store, &workspace), card),
+        StoreError::InvalidState(_)
+    ));
+
+    let mut wrong_provider = downgraded.clone();
+    wrong_provider.launch.provider = crate::agent::Provider::Codex;
+    workspace.cards[0].kind = CardKind::Chat(wrong_provider);
+    assert!(matches!(
+        card_refusal(lane.save(&store, &workspace), card),
+        StoreError::InvalidState(_)
+    ));
+
+    let mut wrong_session = downgraded.clone();
+    wrong_session.launch.session_id = Some(uuid::Uuid::new_v4().to_string());
+    wrong_session.proof.as_mut().unwrap().host_incarnation = "another-daemon".into();
+    workspace.cards[0].kind = CardKind::Chat(wrong_session);
+    assert!(matches!(
+        card_refusal(lane.save(&store, &workspace), card),
+        StoreError::InvalidState(_)
+    ));
+
+    let mut unproved = source.clone();
+    unproved.proof.as_mut().unwrap().host_incarnation = "another-daemon".into();
+    assert!(
+        store
+            .rebind_chat_upgrade(card, &downgraded, &unproved)
+            .is_err()
+    );
+    assert_eq!(
+        store.load_card(card, None).unwrap().unwrap().kind,
+        CardKind::Chat(downgraded)
     );
 }
 

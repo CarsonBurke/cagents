@@ -640,7 +640,13 @@ impl Cagents {
         // Distinct cards seen this pass: when that is every one kept, none
         // is gone.
         let mut seen = 0;
-        for card in self.durable.cards.iter() {
+        // Closed historical tombstones never discover or hold a live view scope.
+        for card in self
+            .durable
+            .cards
+            .iter()
+            .filter(|card| card.existence.is_open())
+        {
             let listed = channel_cards.contains(&card.id);
             if listed {
                 channeled.insert(card.id, card);
