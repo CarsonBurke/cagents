@@ -1585,6 +1585,20 @@ class ReleaseActions(unittest.TestCase):
                 f"{relpath} must stay compatible with macOS Bash 3.2",
             )
 
+    def test_publish_job_uses_explicit_if_past_skipped_fallback_ancestor(self):
+        # When sign depends on an optional fallback job that is skipped, a
+        # downstream publish job without an explicit if: gets skipped by GitHub
+        # Actions' implicit success() even after both admit and sign succeed.
+        workflow = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
+        match = re.search(r"(?ms)^  publish:\n(.*?)(?=^  \S|\Z)", workflow)
+        self.assertIsNotNone(match, "publish job not found in .github/workflows/release.yml")
+        block = match.group(1)
+        self.assertRegex(block, r"(?m)^    needs:\s*\[admit,\s*sign\]")
+        self.assertRegex(block, r"(?m)^    if:")
+        self.assertIn("!cancelled()", block)
+        self.assertIn("needs.admit.result == 'success'", block)
+        self.assertIn("needs.sign.result == 'success'", block)
+
 
 if __name__ == "__main__":
     unittest.main()

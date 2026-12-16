@@ -1081,6 +1081,11 @@ jobs:
   publish:
     name: Leave the release as a draft
     needs: [admit, sign]
+    # Without an explicit if:, GitHub Actions' implicit success() skips publish
+    # when an upstream branch of sign (such as build-macos-fallback) was skipped
+    # or cancelled in an earlier attempt even though both admit and sign succeeded.
+    if: >-
+      !cancelled() && needs.admit.result == 'success' && needs.sign.result == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions:
