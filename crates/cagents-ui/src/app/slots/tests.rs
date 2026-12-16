@@ -1643,13 +1643,15 @@ fn slot_picker_deduplicates_matching_channel_names_and_empty_workspace_offers_qu
     );
     let shown = buttons(&app);
     assert!(
-        shown.iter().any(|label| label == "Add Second to workspace"),
+        shown
+            .iter()
+            .any(|label| label == "Add Second (alpha) to workspace"),
         "expected quick-add row in {shown:?}"
     );
     assert!(
         shown
             .iter()
-            .any(|label| label == "Add Build shell to workspace"),
+            .any(|label| label == "Add Build shell (First / alpha) to workspace"),
         "expected quick-add row in {shown:?}"
     );
 }

@@ -396,16 +396,17 @@ fn slot_origin_label<'a>(props: &SlotFrameProps) -> Element<'a, Message> {
     } else if let Some(project) = props.project.as_deref() {
         let combined = format!("{} \u{b7} {project}", props.origin);
         let project_start = props.origin.len();
-        crate::ui_controls::FadeText::caption(combined)
+        let end = combined.len();
+        crate::ui_controls::fade_text(combined)
             .class(cosmic::theme::Text::Default)
             .tint(
-                project_start..(props.origin.len() + " \u{b7} ".len() + project.len()),
-                cosmic::theme::Text::Custom(design::muted_text),
+                project_start..end,
+                cosmic::theme::Text::Custom(design::secondary_text),
             )
             .width(Length::Fill)
             .into()
     } else {
-        crate::ui_controls::FadeText::caption(props.origin.clone())
+        crate::ui_controls::fade_text(props.origin.clone())
             .class(cosmic::theme::Text::Default)
             .width(Length::Fill)
             .into()
@@ -452,14 +453,11 @@ pub(super) fn slot_frame_view<'a>(
         );
     }
     trailing.push(
-        crate::ui_controls::icon_button(
-            Icon::Close,
-            "Remove from workspace (keeps pane open in its channel)",
-        )
-        .dense()
-        .name(format!("Remove slot {} from workspace", slot + 1))
-        .on_press_maybe(enabled.then_some(Message::Slots(Action::Remove(card))))
-        .into(),
+        crate::ui_controls::icon_button(Icon::Close, "Remove from workspace (keeps pane open)")
+            .dense()
+            .name(format!("Remove slot {} from workspace", slot + 1))
+            .on_press_maybe(enabled.then_some(Message::Slots(Action::Remove(card))))
+            .into(),
     );
 
     let band_row = widget::row::with_children(vec![
@@ -1326,10 +1324,11 @@ impl Cagents {
                     if let Some(origin) = origin.as_deref() {
                         let line = format!("{title} \u{b7} {origin}");
                         let origin_start = title.len();
+                        let end = line.len();
                         crate::ui_controls::fade_text(line)
                             .tint(
-                                origin_start..(title.len() + " \u{b7} ".len() + origin.len()),
-                                cosmic::theme::Text::Custom(design::muted_text),
+                                origin_start..end,
+                                cosmic::theme::Text::Custom(design::secondary_text),
                             )
                             .width(Length::Fill)
                             .into()
@@ -1346,6 +1345,10 @@ impl Cagents {
                     Icon::Plus,
                     design::LEADING_ICON_SIZE,
                 ));
+                let accessible_name = match origin.as_deref() {
+                    Some(origin) => format!("Add {title} ({origin}) to workspace"),
+                    None => format!("Add {title} to workspace"),
+                };
                 let row = widget::button::custom(
                     widget::row::with_children(cells)
                         .spacing(space::S)
@@ -1353,7 +1356,7 @@ impl Cagents {
                         .height(Length::Fill)
                         .width(Length::Fill),
                 )
-                .name(format!("Add {title} to workspace"))
+                .name(accessible_name)
                 .class(sidebar::highlighted_row_style(false))
                 .padding([0.0, space::S])
                 .height(Length::Fixed(40.0))
@@ -1406,7 +1409,7 @@ impl Cagents {
         } else {
             content.push(
                 design::caption(
-                    "No panes are open yet. Leave workspace or open a channel from Projects to start one.",
+                    "No panes are open yet. Leave workspace, then open a channel from Projects to start one.",
                 )
                 .into(),
             );
@@ -1513,51 +1516,75 @@ impl Cagents {
     /// Owned props for [`slot_frame_view`].
     pub(super) fn slot_frame_props(&self, card: CardId) -> SlotFrameProps {
         let (slot, target) = self.slots_tab_slot(card).unwrap_or_default();
-        let (origin, project) = self.slot_origin_parts(card);
+        let (origin, project, place, home_label) = self.slot_frame_origin(card);
         let has_trailing_rule = slot + 1 < self.slots.cards().len();
         SlotFrameProps {
             slot,
             target,
             origin,
             project,
-            place: self.slot_place(card).unwrap_or_default(),
-            home_label: self.slot_home_label(card),
+            place,
+            home_label,
             has_trailing_rule,
         }
     }
 
-    /// The origin parts for a slot header: primary origin (channel title,
-    /// worktree branch, or folder) and optional secondary project name.
-    fn slot_origin_parts(&self, card: CardId) -> (String, Option<String>) {
+    /// Resolves a slot's origin, secondary project, full tooltip place, and
+    /// home-navigation label in a single lookup of its home place.
+    fn slot_frame_origin(
+        &self,
+        card: CardId,
+    ) -> (String, Option<String>, String, Option<&'static str>) {
         match self.slot_home_place(card) {
             Some(HomePlace::Channel(channel)) => {
                 let project = self.sidebar_model.project(channel.project_id);
                 let title = channel_ui::channel_display_title(channel, project).into_owned();
-                let project_name = project
-                    .map(|project| project.name.clone())
-                    .filter(|name| name != &title);
-                (title, project_name)
+                let (project_name, place) = match project {
+                    Some(project) => {
+                        let place = format!("{} \u{b7} {title}", project.name);
+                        let secondary = (project.name != title).then(|| project.name.clone());
+                        (secondary, place)
+                    }
+                    None => (None, title.clone()),
+                };
+                (title, project_name, place, Some("Open in its channel"))
             }
             Some(HomePlace::Checkout(path)) => {
                 let Some(folder) = path.file_name().map(|name| name.to_string_lossy()) else {
-                    return (String::new(), None);
+                    return (String::new(), None, String::new(), None);
                 };
                 match self.checkout_project(path) {
-                    Some((project, None)) => (project.name.clone(), None),
+                    Some((project, None)) => (
+                        project.name.clone(),
+                        None,
+                        project.name.clone(),
+                        Some("Open in its folder"),
+                    ),
                     Some((project, Some(worktree))) => {
                         let branch = worktree
                             .branch
                             .as_deref()
                             .map(|branch| branch.strip_prefix("refs/heads/").unwrap_or(branch));
                         let origin = branch.unwrap_or(&folder).to_owned();
+                        let place = format!("{} \u{b7} {origin}", project.name);
                         let project_name = (project.name != origin).then(|| project.name.clone());
-                        (origin, project_name)
+                        (origin, project_name, place, Some("Open in its worktree"))
                     }
-                    None => (folder.into_owned(), None),
+                    None => {
+                        let name = folder.into_owned();
+                        (name.clone(), None, name, None)
+                    }
                 }
             }
-            None => (String::new(), None),
+            None => (String::new(), None, String::new(), None),
         }
+    }
+
+    /// The origin parts for a slot header: primary origin (channel title,
+    /// worktree branch, or folder) and optional secondary project name.
+    fn slot_origin_parts(&self, card: CardId) -> (String, Option<String>) {
+        let (origin, project, _, _) = self.slot_frame_origin(card);
+        (origin, project)
     }
 
     /// The title to display for `card` in workspace lists (empty-state quick
@@ -1665,31 +1692,10 @@ impl Cagents {
 
     /// Where a slot's pane lives, as its band names it: the project and the
     /// channel, or the project and the worktree's branch.
+    #[cfg(test)]
     fn slot_place(&self, card: CardId) -> Option<String> {
-        match self.slot_home_place(card)? {
-            HomePlace::Channel(channel) => {
-                let project = self.sidebar_model.project(channel.project_id);
-                let title = channel_ui::channel_display_title(channel, project);
-                Some(match project {
-                    Some(project) => format!("{} \u{b7} {title}", project.name),
-                    None => title.into_owned(),
-                })
-            }
-            HomePlace::Checkout(path) => {
-                let folder = path.file_name()?.to_string_lossy();
-                Some(match self.checkout_project(path) {
-                    Some((project, None)) => project.name.clone(),
-                    Some((project, Some(worktree))) => {
-                        let branch = worktree
-                            .branch
-                            .as_deref()
-                            .map(|branch| branch.strip_prefix("refs/heads/").unwrap_or(branch));
-                        format!("{} \u{b7} {}", project.name, branch.unwrap_or(&folder))
-                    }
-                    None => folder.into_owned(),
-                })
-            }
-        }
+        let (_, _, place, _) = self.slot_frame_origin(card);
+        (!place.is_empty()).then_some(place)
     }
 }
 

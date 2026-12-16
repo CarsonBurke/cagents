@@ -2146,7 +2146,7 @@ impl Cagents {
     /// the workspace slot picker, so the target slot and capacity stay clear
     /// even after typing into the filter box.
     fn slot_picker_header(&self, pick: slots::Pick) -> Element<'_, Message> {
-        let mut cells: Vec<Element<'_, Message>> = Vec::with_capacity(3);
+        let mut cells: Vec<Element<'_, Message>> = Vec::with_capacity(4);
         match pick {
             slots::Pick::Add => {
                 cells.push(
