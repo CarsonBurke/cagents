@@ -47,8 +47,8 @@ const EMPTY_HEIGHT: f32 = 3.0 * 52.0;
 /// The header above the list: the title and the search, then the places to
 /// look when there is a choice of them. Each line an agent adds, saying why
 /// it listed nothing, adds one [`NOTICE_HEIGHT`].
-const HEADER_HEIGHT: f32 = 113.0;
-const PLACES_HEIGHT: f32 = 34.0;
+const HEADER_HEIGHT: f32 = 115.0;
+const PLACES_HEIGHT: f32 = 36.0;
 const NOTICE_HEIGHT: f32 = design::LINE_CAPTION + space::S;
 
 /// How tall the header is laid out, with or without the places to look.
