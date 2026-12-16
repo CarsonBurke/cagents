@@ -360,10 +360,143 @@ fn check_cancellation(state: &Path, job: &str, nonce: &str) -> Result<(), Update
     }
 }
 
+/// Pre-approved explicit consent to park a specific set of idle, non-live
+/// conversations from the update review without stopping live terminals or
+/// active turns. Bound to the exact candidate, source proof and session owners.
+#[derive(Clone, Debug)]
+struct ParkIdleApproval {
+    reviewed: impact::Preview,
+}
+
+impl ParkIdleApproval {
+    fn from_preview(preview: &impact::Preview, items_digest: &str) -> Option<Self> {
+        let daemon = preview.daemon.as_ref()?;
+        if !daemon.parkable_idle_only()
+            || daemon.parkable_idle_digest().as_deref() != Some(items_digest)
+        {
+            return None;
+        }
+        Some(Self {
+            reviewed: preview.clone(),
+        })
+    }
+
+    fn covers_review(&self, preview: &impact::Preview) -> bool {
+        self.reviewed.covers(preview)
+            && preview
+                .daemon
+                .as_ref()
+                .is_some_and(impact::DaemonImpact::parkable_idle_only)
+    }
+
+    fn authorizes_stop(&self, preview: &impact::Preview, list: &floor_display::StopList) -> bool {
+        if !self.covers_review(preview)
+            || list.background_tasks != 0
+            || !list.interrupted_turns.is_empty()
+            || list.items.is_empty()
+        {
+            return false;
+        }
+        let Some(daemon) = &preview.daemon else {
+            return false;
+        };
+        // Mirror `floor_prediction::needs_service_stop`: an unresolved or
+        // unreadable checkpoint would promote the floor to a full service stop,
+        // which a window park-idle approval must never authorize.
+        let checkpoint_conflicts = crate::upgrade::handoff::Store::existing()
+            .and_then(|store| {
+                store.map_or(Ok(false), |store| {
+                    store.conflicts_with_source(&daemon.capability.proof)
+                })
+            })
+            .unwrap_or(true);
+        if checkpoint_conflicts {
+            return false;
+        }
+        let expected: std::collections::BTreeSet<_> = daemon
+            .parkable_idle_sessions()
+            .into_iter()
+            .map(|session| session.id)
+            .collect();
+        let mut listed = std::collections::BTreeSet::new();
+        for item in &list.items {
+            if item.kind != impact::SessionKind::NativeChat || !listed.insert(item.id) {
+                return false;
+            }
+        }
+        listed == expected
+    }
+}
+
+fn park_idle_approvals()
+-> &'static std::sync::Mutex<std::collections::BTreeMap<(PathBuf, String), ParkIdleApproval>> {
+    static APPROVALS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::BTreeMap<(PathBuf, String), ParkIdleApproval>>,
+    > = std::sync::OnceLock::new();
+    APPROVALS.get_or_init(Default::default)
+}
+
+fn store_park_idle_approval(state: &Path, job: &str, approval: ParkIdleApproval) {
+    park_idle_approvals()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert((state.to_path_buf(), job.to_owned()), approval);
+}
+
+fn peek_park_idle_approval(state: &Path, job: &str) -> Option<ParkIdleApproval> {
+    park_idle_approvals()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&(state.to_path_buf(), job.to_owned()))
+        .cloned()
+}
+
+fn take_park_idle_approval(state: &Path, job: &str) -> Option<ParkIdleApproval> {
+    park_idle_approvals()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .remove(&(state.to_path_buf(), job.to_owned()))
+}
+
+fn clear_park_idle_approval(state: &Path, job: &str) {
+    let _ = take_park_idle_approval(state, job);
+}
+
+/// Ensures any park-idle pre-approval for `job` is cleared on early error or
+/// cancellation unless explicitly preserved for the upcoming `wait_stop`.
+struct ParkIdleGuard<'a> {
+    state: &'a Path,
+    job: String,
+    clear_on_drop: bool,
+}
+
+impl<'a> ParkIdleGuard<'a> {
+    fn new(state: &'a Path, job: String) -> Self {
+        Self {
+            state,
+            job,
+            clear_on_drop: true,
+        }
+    }
+
+    fn preserve(mut self) {
+        self.clear_on_drop = false;
+    }
+}
+
+impl Drop for ParkIdleGuard<'_> {
+    fn drop(&mut self) {
+        if self.clear_on_drop {
+            clear_park_idle_approval(self.state, &self.job);
+        }
+    }
+}
+
 /// Close cancellation admission immediately before requesting preparation.
 /// Once this boundary is crossed the worker must restore service even if its
 /// observing CLI goes away. A cancellation already acknowledged always wins.
 pub(super) fn prepared(state: &Path, job: &mut UpdateJob) -> Result<(), UpdateError> {
+    clear_park_idle_approval(state, &job.id);
     let _decisions = DecisionLease::acquire(state, &job.id)?;
     check_cancelled(state, job)?;
     job.confirmation = None;
@@ -758,6 +891,7 @@ fn wait_for(
     mut observe: impl FnMut(impact::Policy) -> Result<impact::Preview, UpdateError>,
 ) -> Result<(impact::Preview, Drain), UpdateError> {
     let initial_review = matches!(opening, Opening::Review(_));
+    let approved_opening = matches!(opening, Opening::Approved(_));
     let settling = matches!(opening, Opening::Settling(_));
     let mut expiry = Lifetime::from_now(lifetime);
     let mut review = match opening {
@@ -773,6 +907,15 @@ fn wait_for(
     let mut handoff = None;
     let mut answered = None;
     let mut observed = None;
+    let park_idle_guard = ParkIdleGuard::new(state, job.id.clone());
+    // When `wait_approved` waits out settling terminal input after a confirmed
+    // park-idle review, retain that exact approval across the wait.
+    let mut park_idle_approved: Option<ParkIdleApproval> = if approved_opening {
+        peek_park_idle_approval(state, &job.id)
+            .filter(|approved| approved.covers_review(&review.preview))
+    } else {
+        None
+    };
     // From the confirmation until the review returns or needs answering
     // again, the lock that holds new turns meanwhile.
     let mut draining: Option<Drain> = None;
@@ -793,11 +936,14 @@ fn wait_for(
             }
             (Approval::Required, true) => {
                 draining = None;
+                park_idle_approved = None;
+                clear_park_idle_approval(state, &job.id);
                 expiry = Lifetime::from_now(lifetime);
             }
             _ => {}
         }
         if Instant::now() >= expiry.deadline {
+            clear_park_idle_approval(state, &job.id);
             if let Some(refused) = refused(&review.preview, true) {
                 return Err(refused);
             }
@@ -830,9 +976,18 @@ fn wait_for(
                                 .as_ref()
                                 .is_some_and(impact::DaemonImpact::settling_terminal_input))
                     {
+                        park_idle_guard.preserve();
                         return Ok((current, draining.unwrap_or_default()));
                     }
                     review.observe(current);
+                    if park_idle_approved
+                        .as_ref()
+                        .is_some_and(|approved| !approved.covers_review(&review.preview))
+                    {
+                        park_idle_approved = None;
+                        clear_park_idle_approval(state, &job.id);
+                        review = Review::new(review.policy, review.preview, Approval::Required);
+                    }
                     true
                 } else {
                     false
@@ -844,6 +999,14 @@ fn wait_for(
                 check_window_checkpoint(terminal, &review.preview)?;
             }
             if refreshed && review.can_finish_review(&review.preview) {
+                if let Some(approved) = park_idle_approved.take() {
+                    if approved.covers_review(&review.preview) {
+                        store_park_idle_approval(state, &job.id, approved);
+                        park_idle_guard.preserve();
+                        return Ok((review.preview, draining.unwrap_or_default()));
+                    }
+                    clear_park_idle_approval(state, &job.id);
+                }
                 if !terminal && let Some(refused) = refused(&review.preview, false) {
                     return Err(refused);
                 }
@@ -891,13 +1054,23 @@ fn wait_for(
                         "update decision does not match the current preview",
                     ));
                 }
-                if matches!(decision.choice, Choice::StopListed { .. }) {
+                let park_idle_match = match &decision.choice {
+                    Choice::StopListed { items_digest } if !settling => {
+                        ParkIdleApproval::from_preview(&review.preview, items_digest)
+                    }
+                    _ => None,
+                };
+                if matches!(decision.choice, Choice::StopListed { .. }) && park_idle_match.is_none()
+                {
                     fs::remove_file(path)?;
                 } else {
                     answered = Some(path);
                 }
                 match decision.choice {
-                    Choice::Cancel => return Err(closed(&review.preview)),
+                    Choice::Cancel => {
+                        clear_park_idle_approval(state, &job.id);
+                        return Err(closed(&review.preview));
+                    }
                     _ if settling => (),
                     Choice::Confirm => {
                         // A window cannot confirm stopping blocked work:
@@ -909,8 +1082,17 @@ fn wait_for(
                         // Hold new turns from now, not after the next look.
                         continue;
                     }
-                    Choice::StopListed { .. } => (),
+                    Choice::StopListed { .. } => {
+                        if let Some(approved) = park_idle_match {
+                            park_idle_approved = Some(approved);
+                            review.approval = Approval::Granted;
+                            // Hold new turns from now, not after the next look.
+                            continue;
+                        }
+                    }
                     Choice::Policy(next) => {
+                        park_idle_approved = None;
+                        clear_park_idle_approval(state, &job.id);
                         let current = observe(next)?;
                         // Only a terminal can confirm the service stop
                         // this choice advances to.
@@ -931,6 +1113,8 @@ fn wait_for(
                         continue;
                     }
                     Choice::InterruptNow => {
+                        park_idle_approved = None;
+                        clear_park_idle_approval(state, &job.id);
                         let policy = impact::Policy::Interrupt;
                         let current = observe(policy)?;
                         let approval = Approval::covering(interruption_preserves_review(
@@ -1077,8 +1261,18 @@ pub(super) fn wait_stop(
     let (mut preview, initial_list) = observe()?;
     check_review_closed(state, job)?;
     let Some(mut list) = initial_list else {
+        clear_park_idle_approval(state, &job.id);
         return Ok(None);
     };
+    if let Some(approved) = take_park_idle_approval(state, &job.id)
+        && approved.authorizes_stop(&preview, &list)
+    {
+        return Ok(Some(ApprovedStop {
+            preview,
+            list,
+            renewed: false,
+        }));
+    }
     if !terminal {
         return Err(invalid(format!(
             "{} Details: {}",
@@ -3321,5 +3515,278 @@ mod tests {
                 .unwrap()
                 .kind = impact::SessionKind::Terminal;
         });
+    }
+
+    fn parkable_idle_preview() -> impact::Preview {
+        let mut preview = impact::tests::blocked_preview();
+        let daemon = preview.daemon.as_mut().unwrap();
+        daemon.blockers.clear();
+        daemon.sessions[0].disposition = impact::Disposition::Blocked;
+        daemon.sessions[0].reason =
+            impact::SessionCause::idle_cannot_carry("Upgrade native source recipe is inconsistent");
+        daemon.sessions[1].disposition = impact::Disposition::Continues;
+        preview
+    }
+
+    fn stop_list_for_parkable(preview: &impact::Preview) -> floor_display::StopList {
+        let daemon = preview.daemon.as_ref().unwrap();
+        floor_display::StopList {
+            from_version: "0.2.15".into(),
+            background_tasks: 0,
+            background_identity: String::new(),
+            items: daemon
+                .parkable_idle_sessions()
+                .into_iter()
+                .map(|session| floor_display::StopItem {
+                    id: session.id,
+                    kind: impact::SessionKind::NativeChat,
+                    label: session.title.clone(),
+                    identity: format!("stop-item:{}", session.identity),
+                    running: "Claude chat, idle".into(),
+                    recovery: "press Resume in the pane".into(),
+                })
+                .collect(),
+            interrupted_turns: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn window_update_can_park_idle_blocked_sessions_via_stop_listed_and_authorize_wait_stop() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().to_owned();
+        let preview = parkable_idle_preview();
+        let daemon = preview.daemon.as_ref().unwrap();
+        assert!(daemon.parkable_idle_only());
+        let digest = daemon.parkable_idle_digest().unwrap();
+        let expected_list = stop_list_for_parkable(&preview);
+        let worker_preview = preview.clone();
+        let worker_list = expected_list.clone();
+
+        let worker = thread::spawn(move || {
+            let mut job = job(&path);
+            let confirmed = wait(&path, &mut job, false, |_| Ok(worker_preview.clone()))?;
+            let stopped = wait_stop(&path, &mut job, false, || {
+                Ok((confirmed.clone(), Some(worker_list.clone())))
+            })?;
+            Ok::<_, UpdateError>((confirmed, stopped))
+        });
+
+        let current = published(directory.path(), None);
+        let review = current.confirmation.as_ref().unwrap();
+        decide_at(
+            directory.path(),
+            &current.id,
+            &review.nonce,
+            Choice::StopListed {
+                items_digest: digest,
+            },
+        )
+        .unwrap();
+
+        let (confirmed, stopped) = worker.join().unwrap().unwrap();
+        assert_eq!(confirmed, preview);
+        let stopped = stopped.expect("pre-approved park-idle stop must be authorized");
+        assert_eq!(stopped.list, expected_list);
+        assert!(!stopped.renewed);
+    }
+
+    #[test]
+    fn window_update_rejects_park_idle_when_live_blocker_or_changed_inventory_appears() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().to_owned();
+        let preview = parkable_idle_preview();
+        let digest = preview
+            .daemon
+            .as_ref()
+            .unwrap()
+            .parkable_idle_digest()
+            .unwrap();
+
+        // Wrong digest must not approve parking.
+        let mut wrong_preview = preview.clone();
+        let initial_wrong_preview = wrong_preview.clone();
+        let worker_path = path.clone();
+        let observations = Arc::new(AtomicUsize::new(0));
+        let worker_observations = observations.clone();
+        let worker = thread::spawn(move || {
+            let mut job = job(&worker_path);
+            wait(&worker_path, &mut job, false, |_| {
+                worker_observations.fetch_add(1, Ordering::Release);
+                Ok(initial_wrong_preview.clone())
+            })
+        });
+        let current = published(directory.path(), None);
+        publish_decision(
+            directory.path(),
+            &current.id,
+            &current.confirmation.as_ref().unwrap().nonce,
+            Choice::StopListed {
+                items_digest: "stale-digest".into(),
+            },
+        )
+        .unwrap();
+        still_waiting(directory.path(), &current, &observations, &worker);
+        publish_decision(
+            directory.path(),
+            &current.id,
+            &current.confirmation.as_ref().unwrap().nonce,
+            Choice::Cancel,
+        )
+        .unwrap();
+        assert!(matches!(
+            worker.join().unwrap(),
+            Err(UpdateError::Refused(_))
+        ));
+
+        // If the stop list later adds a live terminal or changes owner identity,
+        // wait_stop must refuse instead of silently stopping the changed inventory.
+        let second_directory = tempfile::tempdir().unwrap();
+        wrong_preview.daemon.as_mut().unwrap().sessions[0]
+            .identity
+            .push_str("-replaced");
+        let changed_list = stop_list_for_parkable(&wrong_preview);
+        let worker_path = second_directory.path().to_owned();
+        let worker_preview = preview.clone();
+        let worker = thread::spawn(move || {
+            let mut job = job(&worker_path);
+            let _confirmed = wait(
+                &worker_path,
+                &mut job,
+                false,
+                |_| Ok(worker_preview.clone()),
+            )?;
+            wait_stop(&worker_path, &mut job, false, || {
+                Ok((wrong_preview.clone(), Some(changed_list.clone())))
+            })
+        });
+        let current = published(second_directory.path(), None);
+        decide_at(
+            second_directory.path(),
+            &current.id,
+            &current.confirmation.as_ref().unwrap().nonce,
+            Choice::StopListed {
+                items_digest: digest,
+            },
+        )
+        .unwrap();
+        let error = worker
+            .join()
+            .unwrap()
+            .expect_err("changed owner must not reuse park-idle consent");
+        assert!(
+            error
+                .to_string()
+                .contains("system terminal outside cagents"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn window_park_idle_survives_wait_approved_for_terminal_input_settling() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().to_owned();
+        let mut preview = parkable_idle_preview();
+        preview.daemon.as_mut().unwrap().sessions[1].kind = impact::SessionKind::Terminal;
+        let digest = preview
+            .daemon
+            .as_ref()
+            .unwrap()
+            .parkable_idle_digest()
+            .unwrap();
+        let mut settling = preview.clone();
+        settling.daemon.as_mut().unwrap().sessions[1].disposition =
+            impact::Disposition::WaitsForIdle;
+        settling.daemon.as_mut().unwrap().sessions[1].reason =
+            impact::SessionCause::TerminalInputSettling;
+        let expected_list = stop_list_for_parkable(&preview);
+        let worker_preview = preview.clone();
+        let worker_settling = settling.clone();
+        let worker_list = expected_list.clone();
+
+        let worker = thread::spawn(move || {
+            let mut job = job(&path);
+            let confirmed = wait(&path, &mut job, false, |_| Ok(worker_preview.clone()))?;
+            let mut polls = 0usize;
+            let settled = wait_approved(&path, &mut job, false, worker_settling.clone(), |_| {
+                polls += 1;
+                if polls == 1 {
+                    Ok(worker_settling.clone())
+                } else {
+                    Ok(confirmed.clone())
+                }
+            })?;
+            let stopped = wait_stop(&path, &mut job, false, || {
+                Ok((settled.clone(), Some(worker_list.clone())))
+            })?;
+            Ok::<_, UpdateError>((settled, stopped))
+        });
+
+        let current = published(directory.path(), None);
+        decide_at(
+            directory.path(),
+            &current.id,
+            &current.confirmation.as_ref().unwrap().nonce,
+            Choice::StopListed {
+                items_digest: digest,
+            },
+        )
+        .unwrap();
+
+        let (settled, stopped) = worker.join().unwrap().unwrap();
+        assert_eq!(settled, preview);
+        assert_eq!(stopped.unwrap().list, expected_list);
+    }
+
+    #[test]
+    fn park_idle_approval_refuses_interrupted_turns_and_service_stops() {
+        let preview = parkable_idle_preview();
+        let digest = preview
+            .daemon
+            .as_ref()
+            .unwrap()
+            .parkable_idle_digest()
+            .unwrap();
+        let approval = ParkIdleApproval::from_preview(&preview, &digest).unwrap();
+
+        // Any interrupted turn in the stop list must be rejected.
+        let mut with_interrupted = stop_list_for_parkable(&preview);
+        with_interrupted
+            .interrupted_turns
+            .push("Active conversation".into());
+        assert!(!approval.authorizes_stop(&preview, &with_interrupted));
+
+        // Any background task count must be rejected.
+        let mut with_background = stop_list_for_parkable(&preview);
+        with_background.background_tasks = 1;
+        assert!(!approval.authorizes_stop(&preview, &with_background));
+
+        // A service stop that includes a non-parkable session/terminal in the
+        // stop list must be rejected.
+        let mut with_terminal = stop_list_for_parkable(&preview);
+        with_terminal.items.push(floor_display::StopItem {
+            id: preview.daemon.as_ref().unwrap().sessions[1].id,
+            kind: impact::SessionKind::Terminal,
+            label: "Shell".into(),
+            identity: "shell".into(),
+            running: "zsh".into(),
+            recovery: "restart".into(),
+        });
+        assert!(!approval.authorizes_stop(&preview, &with_terminal));
+
+        // A preview where another session is Interrupted cannot create a
+        // ParkIdleApproval at all.
+        let mut interrupted_preview = preview.clone();
+        interrupted_preview.daemon.as_mut().unwrap().policy = impact::Policy::Interrupt;
+        interrupted_preview.daemon.as_mut().unwrap().sessions[1].disposition =
+            impact::Disposition::Interrupted;
+        assert!(
+            interrupted_preview
+                .daemon
+                .as_ref()
+                .unwrap()
+                .parkable_idle_digest()
+                .is_none()
+        );
+        assert!(ParkIdleApproval::from_preview(&interrupted_preview, &digest).is_none());
     }
 }

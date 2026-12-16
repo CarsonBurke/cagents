@@ -2020,14 +2020,21 @@ fn process_wire_request(
                 .unwrap_or_else(|p| p.into_inner())
                 .ordinary_exit_cleanup_failed());
     let inspect_upgrade = matches!(&request, ClientRequest::UpgradeImpact { .. });
-    if shutdown_admission
+    if (shutdown_admission
         || inspect_upgrade
         || matches!(
             &request,
             ClientRequest::PrepareUpgrade { .. } | ClientRequest::PrepareConfirmedUpgrade { .. }
-        )
+        ))
+        && ensure_upgrade_cleanup_reconciled(
+            host,
+            &gate,
+            &mut shared,
+            _exclusive.is_some(),
+            shutdown_admission || inspect_upgrade,
+        )?
     {
-        ensure_upgrade_cleanup(host, shutdown_admission || inspect_upgrade)?;
+        admit_shared_request(host, client_id, &request)?;
     }
     if matches!(request, ClientRequest::ChatCloseRetained { .. })
         && stream.is_some_and(|stream| request_abandoned(stream, true))
@@ -2066,6 +2073,63 @@ fn process_wire_request(
     Ok((response.into(), extras, shutdown))
 }
 
+/// Reconciles stale/unreferenced terminal retirements before checking upgrade
+/// custody. Returns `true` when shared control admission was temporarily
+/// released and re-acquired.
+fn ensure_upgrade_cleanup_reconciled<'gate>(
+    host: &SharedHost,
+    gate: &'gate ControlGate,
+    shared: &mut Option<Shared<'gate>>,
+    holds_exclusive: bool,
+    check_retained: bool,
+) -> Result<bool, ProtocolError> {
+    if check_retained && crate::daemon::child_reaper::has_retained_ownership() {
+        return Err(ProtocolError::new(
+            ProtocolErrorCode::TerminalUnavailable,
+            super::state::RETAINED_CHILD_CLEANUP_MESSAGE,
+            true,
+        ));
+    }
+    let has_reconcilable = {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        if state.has_local_startup_cleanup() {
+            return Err(ProtocolError::new(
+                ProtocolErrorCode::TerminalUnavailable,
+                super::state::LOCAL_STARTUP_CLEANUP_MESSAGE,
+                true,
+            ));
+        }
+        if state.terminal_retirements.is_empty() {
+            return Ok(false);
+        }
+        state.terminal_retirements.iter().any(|(id, entry)| {
+            entry.failure.is_some()
+                || (!entry.explicit_close
+                    && !state
+                        .terminals
+                        .get(id)
+                        .is_some_and(|record| record.handle.same_worker(&entry.handle)))
+        })
+    };
+    let mut reacquired_shared = false;
+    if has_reconcilable {
+        if holds_exclusive {
+            super::lifecycle::reconcile_terminal_retirements_exclusive(host);
+        } else {
+            drop(shared.take());
+            if let Some(_admission) =
+                gate.exclusive_until(Instant::now() + Duration::from_millis(250))
+            {
+                super::lifecycle::reconcile_terminal_retirements_exclusive(host);
+            }
+            *shared = Some(gate.shared());
+            reacquired_shared = true;
+        }
+    }
+    ensure_upgrade_cleanup(host, check_retained)?;
+    Ok(reacquired_shared)
+}
+
 /// The same outstanding custody refuses a review before it can interrupt work.
 fn ensure_upgrade_cleanup(host: &SharedHost, check_retained: bool) -> Result<(), ProtocolError> {
     if check_retained && crate::daemon::child_reaper::has_retained_ownership() {
@@ -2084,17 +2148,30 @@ fn ensure_upgrade_cleanup(host: &SharedHost, check_retained: bool) -> Result<(),
         ));
     }
     if !state.terminal_retirements.is_empty() {
-        let failed = state
-            .terminal_retirements
-            .values()
-            .any(|entry| entry.failure.is_some());
+        let mut failed_items = Vec::new();
+        let mut pending_items = Vec::new();
+        for (&id, entry) in &state.terminal_retirements {
+            let label = state.terminal_retirement_label(id);
+            if let Some(failure) = &entry.failure {
+                failed_items.push(format!("{label}: {failure}"));
+            } else {
+                pending_items.push(label);
+            }
+        }
+        let message = if !failed_items.is_empty() {
+            format!(
+                "Terminal retirement is unconfirmed for {}; explicitly close the retained result before shutdown or upgrade",
+                failed_items.join("; ")
+            )
+        } else {
+            format!(
+                "Terminal retirement is pending for {}; retry shutdown or upgrade after cleanup settles",
+                pending_items.join(", ")
+            )
+        };
         return Err(ProtocolError::new(
             ProtocolErrorCode::TerminalUnavailable,
-            if failed {
-                "Terminal retirement is unconfirmed; explicitly close the retained result before shutdown or upgrade"
-            } else {
-                "Terminal retirement is pending; retry shutdown or upgrade after cleanup settles"
-            },
+            message,
             true,
         ));
     }
