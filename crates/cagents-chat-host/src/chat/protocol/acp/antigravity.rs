@@ -39,6 +39,14 @@ pub static PROFILE: Profile = Profile {
     // Gemini through Antigravity sends no raw reasoning, only short
     // first-person summaries of its progress between tool calls.
     thoughts_narrate: true,
+    // What 1.5.30 lists before the skills. Its `/swarm`,
+    // `/agy-customizations` and `/antigravity-guide` are skills.
+    commands: &[
+        "goal", "compact", "schedule", "browser", "plan", "grill-me", "teamwork", "learn", "boost",
+    ],
+    // As recorded from 1.5.30: the agent reads the `SKILL.md` of every
+    // `/name` a message names, wherever it is, the first and the rest alike.
+    skill_reach: chat::SkillReach::Anywhere,
 };
 
 /// What `agy acp` takes as `agy` does, with a value.

@@ -761,6 +761,11 @@ mod tests {
         );
         // Mid-message a command would be sent as words; a skill still works.
         assert_eq!(insertions(&snapshot, "then /|"), ["/commits", "/pr-review"]);
+        // A second skill after a leading one, as in `/commits /pr-review`.
+        assert_eq!(
+            insertions(&snapshot, "/commits /|"),
+            ["/commits", "/pr-review"]
+        );
         // A name the query opens ranks above one that merely contains it.
         assert_eq!(insertions(&snapshot, "/REV|"), ["/review", "/pr-review"]);
         // A name spelled out ranks above longer ones it opens, so Enter on it
