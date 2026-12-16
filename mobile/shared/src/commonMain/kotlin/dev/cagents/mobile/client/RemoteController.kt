@@ -446,8 +446,20 @@ class RemoteController(
         syncs?.trySend(Sync(session, kind))
     }
 
-    suspend fun send(session: String, text: String, mode: SendMode, image: ImageAttachment? = null) =
-        call(if (image == null) Call.Send(session, text, mode) else Call.SendImage(session, text, mode, image))
+    /**
+     * Sends [text] with [images]. One photo goes as `conversation.send_image`,
+     * which every computer serving [Feature.ConversationDetails] takes; more
+     * need [Feature.MultipleImages], and a computer without it refuses them
+     * with [ErrorCode.UnknownOp] rather than dropping any.
+     */
+    suspend fun send(session: String, text: String, mode: SendMode, images: List<ImageAttachment> = emptyList()) =
+        call(
+            when (images.size) {
+                0 -> Call.Send(session, text, mode)
+                1 -> Call.SendImage(session, text, mode, images.single())
+                else -> Call.SendImages(session, text, mode, images)
+            },
+        )
 
     suspend fun readDetail(request: Call.ReadDetail): DetailPage {
         // Reads can end with their watch when the app goes to the background.

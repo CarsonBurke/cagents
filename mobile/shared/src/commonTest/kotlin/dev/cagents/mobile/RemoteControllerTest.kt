@@ -235,13 +235,49 @@ class RemoteControllerTest {
         assertEquals("Second", second.await().text)
 
         val sending = async {
-            runCatching { controller.send(S, "Look here", SendMode.Queue, ImageAttachment("image.png", "aW1hZ2U=")) }
+            runCatching { controller.send(S, "Look here", SendMode.Queue, listOf(ImageAttachment("image.png", "aW1hZ2U="))) }
         }
         val image = connection.expect("conversation.send_image")
         assertEquals("aW1hZ2U=", image.params["png_base64"]!!.jsonPrimitive.content)
         assertEquals("queue", image.params["mode"]!!.jsonPrimitive.content)
         connection.error(image, "unknown_op", "Update cagents.")
         assertEquals(ErrorCode.UnknownOp, assertIs<RequestFailed>(sending.await().exceptionOrNull()).code)
+        assertTrue(connection.isQuiet())
+    }
+
+    @Test
+    fun sendsOnePhotoAsOlderComputersTakeItAndSeveralTogether() = runTest {
+        val controller = controller()
+        controller.start()
+        val connection = bridge.acceptWelcomed("conversation_details", "multiple_images")
+        controller.open(S)
+        connection.ok(connection.expect("conversation.watch"))
+        runCurrent()
+
+        val words = async { controller.send(S, "Hello", SendMode.Send) }
+        val plain = connection.expect("conversation.send")
+        assertNull(plain.params["images"])
+        connection.ok(plain)
+        words.await()
+
+        val before = ImageAttachment("before.png", "YmVmb3Jl")
+        val after = ImageAttachment("after.png", "YWZ0ZXI=")
+        val one = async { controller.send(S, "Look", SendMode.Send, listOf(before)) }
+        val single = connection.expect("conversation.send_image")
+        assertEquals("before.png", single.params["name"]!!.jsonPrimitive.content)
+        assertNull(single.params["images"])
+        connection.ok(single)
+        one.await()
+
+        val two = async { controller.send(S, "Which?", SendMode.Steer, listOf(before, after)) }
+        val several = connection.expect("conversation.send_images")
+        assertEquals("Which?", several.params["text"]!!.jsonPrimitive.content)
+        assertEquals("steer", several.params["mode"]!!.jsonPrimitive.content)
+        val images = several.params["images"]!!.jsonArray.map { it.jsonObject }
+        assertEquals(listOf("before.png", "after.png"), images.map { it["name"]!!.jsonPrimitive.content })
+        assertEquals(listOf("YmVmb3Jl", "YWZ0ZXI="), images.map { it["png_base64"]!!.jsonPrimitive.content })
+        connection.ok(several)
+        two.await()
         assertTrue(connection.isQuiet())
     }
 

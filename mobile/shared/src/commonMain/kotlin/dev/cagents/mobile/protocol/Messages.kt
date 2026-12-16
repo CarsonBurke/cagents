@@ -71,6 +71,9 @@ enum class Feature(override val wire: String) : WireEnum {
 
     /** Starting work: a new channel in an open project, and a new agent in a channel; see [WorkOptions]. */
     StartWork("start_work"),
+
+    /** Sending up to [MAX_UPLOAD_IMAGES] photos with one message, where [ConversationDetails] sends one. */
+    MultipleImages("multiple_images"),
 }
 
 /**
@@ -496,7 +499,23 @@ data class Choice(
     val note: Boolean = false,
 )
 
+/**
+ * The longest line the app may send a computer serving [Feature.MultipleImages],
+ * newline excluded; one from before it takes 1 MiB, enough for one photo.
+ */
+const val MAX_CLIENT_LINE_BYTES = 4 * 1024 * 1024
+
+/** The largest PNG the app may send. */
 const val MAX_UPLOAD_IMAGE_BYTES = 512 * 1024
+
+/** The most photos one message may carry, under [Feature.MultipleImages]; one without it. */
+const val MAX_UPLOAD_IMAGES = 5
+
+/** The longest text a message with photos may carry, in UTF-8 bytes. */
+const val MAX_IMAGE_TEXT_BYTES = 64 * 1024
+
+/** The longest photo name the app may send, in UTF-8 bytes. */
+const val MAX_IMAGE_NAME_BYTES = 256
 const val MAX_DOWNLOAD_IMAGE_BYTES = 8 * 1024 * 1024
 
 @Serializable(with = DetailKind.Serializer::class)

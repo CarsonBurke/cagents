@@ -593,8 +593,10 @@ fn a_stopped_conversation_lookup_closes_its_socket_and_answers_pending_commands(
     assert!(watch.send(Command::ImagePrompt {
         id: 4,
         text: String::new(),
-        name: "photo.png".into(),
-        png_base64: String::new(),
+        images: vec![api::ImageUpload {
+            name: "photo.png".into(),
+            png_base64: String::new(),
+        }],
         mode: api::SendMode::Send,
         slot: upload_slot.clone(),
     }));

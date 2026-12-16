@@ -309,6 +309,32 @@ sealed class Call(val op: String) {
         }
     }
 
+    /**
+     * A message with 1 to [MAX_UPLOAD_IMAGES] PNGs, under [Feature.MultipleImages].
+     * [dev.cagents.mobile.client.RemoteController.send] sends a single one as
+     * [SendImage], which every computer serving [Feature.ConversationDetails] takes.
+     */
+    data class SendImages(
+        override val session: String,
+        val text: String,
+        val mode: SendMode,
+        val images: List<ImageAttachment>,
+    ) : OnSession("conversation.send_images") {
+        override fun params() = buildJsonObject {
+            put("session", session)
+            put("text", text)
+            put("mode", mode.wire)
+            put("images", buildJsonArray {
+                images.forEach { image ->
+                    add(buildJsonObject {
+                        put("name", image.name)
+                        put("png_base64", image.pngBase64)
+                    })
+                }
+            })
+        }
+    }
+
     data class Send(override val session: String, val text: String, val mode: SendMode) :
         OnSession("conversation.send") {
         override fun params() = buildJsonObject {

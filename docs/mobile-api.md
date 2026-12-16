@@ -19,7 +19,8 @@ API version 1 covers:
 Further capabilities are optional, and a computer lists those it serves in
 its [features](#features). On computers with `conversation_details`, a client
 can also read saved command and tool output, reported file diffs and stored
-images, and send an image with a message.
+images, and send an image with a message; with `multiple_images`, several
+images with one message.
 
 ## Connecting
 
@@ -143,7 +144,8 @@ withdraws the request. The definitions are in
 ## Framing
 
 Each message is one UTF-8 JSON object on one line, ending with `\n`. A client
-line may be at most 1 MiB; a longer one ends the connection. Blank lines are
+line may be at most 4 MiB (1 MiB on a computer without
+[`multiple_images`](#features)); a longer one ends the connection. Blank lines are
 ignored.
 
 Every message has a `type`. The client sends `hello` and `request`; the server
@@ -189,6 +191,7 @@ Decide by features, never by comparing `server_version`.
 | `slash_commands` | The catalog's `commands` and `skills`, and `conversation.send` running a message that names a command, as the desktop does. See [Composing](#composing). |
 | `push_wake` | The welcome's `push`, and `notifications.register` and `notifications.unregister`. See [Push wake](#push-wake). |
 | `answer_unwatched` | A session `request`'s `id`, `token` and `quick` answers, and `request.answer`, which answers it without watching the conversation, with its `outcome_unknown` error. See [Answering from the session list](#answering-from-the-session-list). |
+| `multiple_images` | `conversation.send_images`: up to 5 images with one message. See [Transcript details and images](#transcript-details-and-images). |
 | `start_work` | `work.options`, `worktree.create`, `channel.create` and `session.start`: a new channel in an open project, and a new agent in a channel with its first message. Only for a phone paired to allow it; see [Starting work](#starting-work). |
 
 - An absent `features` means the computer predates the list and has no
@@ -276,6 +279,7 @@ Detail requests return one page in the request's `ok` reply.
 | `conversation.diff` | `session`, `item`, `path`, `cursor` | Reads the conversation's saved patches for a file listed in that edit item. |
 | `conversation.image` | `session`, `item`, `cursor` | Reads a stored image when the item has `available` set. |
 | `conversation.send_image` | `session`, `text`, `mode`, `name`, `png_base64` | Sends one PNG with a message when the conversation has `can_attach_image` set. |
+| `conversation.send_images` | `session`, `text`, `mode`, `images` | Sends 1 to 5 PNGs, each `{name, png_base64}`, with a message when the conversation has `can_attach_image` set. Needs `multiple_images`. |
 | `conversation.interrupt` | `session` | Stops the running turn. |
 | `conversation.remove_queued` | `session`, `id` | Takes a queued message back before it is sent. |
 | `conversation.send_queued_now` | `session` | Hands every queued message to the running turn now, or starts a turn with a queue held after a stop. |
@@ -700,13 +704,25 @@ per connection. Item IDs, paths and cursors may be at most 64 KiB, 4 KiB and
 For `conversation.send_image`, encode a non-animated PNG up to 512 KiB and
 2048 pixels per side in standard padded base64. `name` is a display name of
 up to 256 UTF-8 bytes, and `text` is up to 64 KiB of UTF-8 text or empty.
-The ordinary client line limit still applies. The image is stored on the
-conversation's computer and goes through the same send or queue as a desktop
-attachment. The computer numbers the stored image and appends its reference,
-such as `[Image 12]`, to `text`, even an empty one, unless `text` already
-contains it, so the phone need not know the number. Use
-`conversation.send_image` so an older server refuses the whole request with
-`unknown_op`.
+The image is stored on the conversation's computer and goes through the same
+send or queue as a desktop attachment. The computer numbers the stored image
+and appends its reference, such as `[Image 12]`, to `text`, even an empty
+one, unless `text` already contains it, so the phone need not know the
+number. `conversation.send_image` is an op of its own so that a server
+without it refuses the whole request with `unknown_op`.
+
+With `multiple_images`, `conversation.send_images` sends 1 to 5 images, in
+order, with one message. Each entry of `images` has the `name` and
+`png_base64` that `conversation.send_image` takes, on the same rules, and
+the computer appends each image's reference in turn, skipping one `text`
+already contains. A conversation that can take images refuses the message
+with `bad_request` for no images, more than 5, or one that isn't a valid PNG,
+before any is stored. Five
+images at their largest fit in the client line limit with the longest text.
+Send a single image with `conversation.send_image`, which every computer
+with `conversation_details` takes; a computer without `multiple_images`
+refuses `conversation.send_images` with `unknown_op` rather than sending the
+message without its images.
 
 ### Terminal screens
 
