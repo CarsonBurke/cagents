@@ -1117,7 +1117,10 @@ fn stale_managed_chat_is_fenced_alone_while_its_sibling_attaches() {
         stale.kind,
         "the fenced pane keeps its saved descriptor"
     );
-    // Startup qualification names the fenced pane instead of waiting on it.
+    // Offscreen fenced panes do not block startup readiness; when the channel
+    // is active, startup qualification names the fenced pane instead of waiting.
+    assert_eq!(app.startup_pending(), Ok(None));
+    Arc::make_mut(&mut app.durable).active_channel = Some(hidden);
     let report = app.startup_pending().unwrap_err();
     assert!(report.contains("can't confirm"), "{report}");
     assert!(report.contains("Close it"), "{report}");
@@ -1411,15 +1414,23 @@ fn startup_gate_waits_for_shared_authority_and_requires_offscreen_attachment() {
         "a refused attachment must retain its saved source"
     );
     assert_eq!(app.durable.active_channel, Some(active));
+    // Offscreen panes reconnect asynchronously without blocking `ready`.
+    assert_eq!(
+        app.startup_pane_check(),
+        Ok(true),
+        "a refused offscreen attachment does not block ready for the active scope"
+    );
+    // When the pane's own channel is active, startup qualification reports it.
+    Arc::make_mut(&mut app.durable).active_channel = Some(hidden);
     assert!(
         app.startup_pane_check().is_err(),
-        "a refused offscreen attachment cannot qualify"
+        "a refused visible attachment cannot qualify"
     );
     app.cards.remove(&pane.id);
     assert_eq!(
         app.startup_pane_check(),
         Ok(false),
-        "a missing required runtime cannot qualify"
+        "a missing visible runtime cannot qualify"
     );
 }
 
@@ -1466,6 +1477,8 @@ fn exact_retained_saved_text_is_data_after_scope_admission_not_a_hosted_waiver()
         CardKind::Chat(source.clone())
     );
     assert!(visible_text(&app, pane.id).contains("Saved data only  "));
+    Arc::make_mut(&mut app.durable).active_channel = Some(hidden);
+    assert_eq!(app.startup_pane_check(), Ok(true));
     Arc::make_mut(&mut app.durable)
         .local_only_cards
         .remove(&pane.id);
@@ -1724,9 +1737,15 @@ fn exercise_canonical_upgrade(refuse_lineage: bool, retire_before_ready: bool) {
             app.cards.get(&pane.id),
             Some(CardRuntime::Failed(_))
         ));
+        assert_eq!(
+            app.startup_pane_check(),
+            Ok(true),
+            "offscreen failure does not block ready"
+        );
+        Arc::make_mut(&mut app.durable).active_channel = Some(hidden);
         assert!(
             app.startup_pane_check().is_err(),
-            "required canonical recovery remains incomplete"
+            "required visible canonical recovery remains incomplete"
         );
     } else {
         assert!(

@@ -481,26 +481,40 @@ pub(super) fn quarantined_managed_panes(
         .collect()
 }
 
-/// Why one of `scopes` is not admitted by the registry yet.
-fn view_scope_hold<'a>(
+/// Why one of `scopes` is not admitted by the registry yet, with the held scope.
+fn view_scope_hold_detail<'a>(
     state: &State,
     mut scopes: impl Iterator<Item = &'a Scope>,
-) -> Option<&'static str> {
+) -> Option<(&'a Scope, &'static str)> {
     scopes.find_map(|scope| {
         if state.refused_saved_checkouts.contains_key(scope) {
-            Some("its saved checkout could not be verified")
-        } else if !state.initialized.contains(scope) {
-            Some("the shared workspace has not admitted its view")
-        } else if state.seed_failures.contains_key(scope) {
-            Some("the shared workspace refused its saved view")
+            Some((scope, "its saved checkout could not be verified"))
         } else if state.seeding.contains(scope) {
-            Some("its view is still being restored into the shared workspace")
+            Some((
+                scope,
+                "its view is still being restored into the shared workspace",
+            ))
+        } else if state.seed_failures.contains_key(scope) {
+            Some((scope, "the shared workspace refused its saved view"))
         } else if state.blocked.contains(scope) {
-            Some("its view holds a managed agent this window may not show yet")
+            Some((
+                scope,
+                "its view holds a managed agent this window may not show yet",
+            ))
+        } else if !state.initialized.contains(scope) {
+            Some((scope, "the shared workspace has not admitted its view"))
         } else {
             None
         }
     })
+}
+
+/// Why one of `scopes` is not admitted by the registry yet.
+fn view_scope_hold<'a>(
+    state: &State,
+    scopes: impl Iterator<Item = &'a Scope>,
+) -> Option<&'static str> {
+    view_scope_hold_detail(state, scopes).map(|(_, reason)| reason)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -675,6 +689,9 @@ pub(super) struct State {
     seeded_alias_layouts: HashMap<Scope, SeededAliasLayout>,
     /// Definitive failures stay held until an explicit retry or a new registry.
     pub(super) seed_failures: HashMap<Scope, String>,
+    /// Subset of `seed_failures` caused by transient transport/connection outages
+    /// (e.g., daemon swap) that should retry automatically upon reconnect.
+    pub(super) transient_seed_failures: HashSet<Scope>,
     pub(super) pending: Vec<(uuid::Uuid, Scope, Change)>,
     /// Immutable logical-source identity captured when each Update is queued.
     /// A later watcher snapshot must not redefine the origin of a stale edit.
@@ -1068,6 +1085,7 @@ impl State {
             deferred_seed_publications,
             seeded_alias_layouts,
             seed_failures,
+            transient_seed_failures,
             pending,
             source_bases,
             requested_transfers,
@@ -1137,6 +1155,7 @@ impl State {
             deferred_seed_publications: deferred_seed_publications.clone(),
             seeded_alias_layouts: seeded_alias_layouts.clone(),
             seed_failures: seed_failures.clone(),
+            transient_seed_failures: transient_seed_failures.clone(),
             pending: pending.clone(),
             source_bases: source_bases.clone(),
             requested_transfers: requested_transfers.clone(),
@@ -1895,7 +1914,7 @@ impl Cagents {
     /// settles.
     fn held_chat_decisions(
         &self,
-        views_admitted: &dyn Fn() -> bool,
+        scope_admitted: &mut dyn FnMut(CardId) -> bool,
         listed_in_registry: &dyn Fn(CardId) -> bool,
     ) -> (Vec<CardId>, Vec<CardId>) {
         let mut released = Vec::new();
@@ -1906,14 +1925,14 @@ impl Cagents {
             // never be revived as this window's own.
             match self.held_chat_source(card) {
                 None => settled.push(card),
-                Some(_) if views_admitted() && listed_in_registry(card) => settled.push(card),
+                Some(_) if scope_admitted(card) && listed_in_registry(card) => settled.push(card),
                 // A daemon with no shared model to give has not answered
                 // whether another window shows it. Attaching or resuming it
                 // could run its conversation twice, so it stays as it is,
                 // saying it reopens once cagents reconnects.
                 Some(session)
                     if !self.shared_views.registry_unavailable
-                        && views_admitted()
+                        && scope_admitted(card)
                         && self.held_chat_unshared(card, &session) =>
                 {
                     released.push(card);
@@ -1950,19 +1969,17 @@ impl Cagents {
         if self.shared_views.held_chats.is_empty() || self.shared_registry_connecting() {
             return Task::none();
         }
-        let admitted = std::cell::OnceCell::new();
-        let views_admitted = || {
-            *admitted.get_or_init(|| {
-                self.shared_views.registry_unavailable || self.shared_views_startup_hold().is_none()
-            })
-        };
+        let mut all_views_admitted = None;
+        let mut scope_admitted =
+            |card: CardId| self.card_scope_admitted(card, &mut all_views_admitted);
         let listed = std::cell::OnceCell::new();
         let listed_in_registry = |card: CardId| {
             listed
                 .get_or_init(|| self.registry_listed_panes())
                 .contains(&card)
         };
-        let (released, settled) = self.held_chat_decisions(&views_admitted, &listed_in_registry);
+        let (released, settled) =
+            self.held_chat_decisions(&mut scope_admitted, &listed_in_registry);
         self.apply_held_chat_decisions(released, settled)
     }
 
@@ -2025,18 +2042,13 @@ impl Cagents {
                 .get_or_init(|| self.registry_listed_panes())
                 .contains(&card)
         };
-        // Whether every view this window shows is admitted, resolved at most
-        // once and only when a release needs it.
-        let admitted = std::cell::OnceCell::new();
-        let views_admitted = || {
-            *admitted.get_or_init(|| {
-                self.shared_views.registry_unavailable
-                    || self
-                        .shared_views_startup_hold_with_topology(topology)
-                        .is_none()
-            })
+        // Per-scope admission lets every healthy admitted scope release its
+        // panes independently without stalling on an unrelated stuck scope.
+        let mut all_views_admitted = None;
+        let mut scope_admitted = |card: CardId| {
+            self.card_scope_admitted_with_topology(card, topology, &mut all_views_admitted)
         };
-        // An ended terminal still held waits for the views to settle, then
+        // An ended terminal still held waits for its view to settle, then
         // leaves the set: shared if a view lists it, released if none does
         // and nothing sent about it is still on its way.
         let mut ended_released = Vec::new();
@@ -2044,15 +2056,15 @@ impl Cagents {
         for &card in &self.shared_views.held_ended {
             let held = self.shared_views.attached.contains(&card)
                 && self.card_state(card).is_some_and(open_ended_terminal);
-            if !held || (views_admitted() && listed_in_registry(card)) {
+            if !held || (scope_admitted(card) && listed_in_registry(card)) {
                 ended_settled.push(card);
-            } else if views_admitted() && self.ended_terminal_unshared(card) {
+            } else if scope_admitted(card) && self.ended_terminal_unshared(card) {
                 ended_released.push(card);
             }
         }
         // A held chat settles the same way.
         let (chats_released, chats_settled) =
-            self.held_chat_decisions(&views_admitted, &listed_in_registry);
+            self.held_chat_decisions(&mut scope_admitted, &listed_in_registry);
         let held = self
             .durable
             .cards
@@ -2074,6 +2086,11 @@ impl Cagents {
                     if !opening && !unlisted {
                         return None;
                     }
+                    // An unopened unlisted terminal waits only for its own
+                    // scope's admission rather than every scope in the window.
+                    if !opening && !scope_admitted(card.id) {
+                        return None;
+                    }
                     #[cfg(test)]
                     self.shared_views
                         .held_descriptor_clones
@@ -2089,14 +2106,6 @@ impl Cagents {
                 _ => None,
             })
             .collect::<Vec<_>>();
-        // Only an unlisted unopened candidate can release its custody after
-        // global admission. Listed passive panes perform no release work, and
-        // opening panes already bypass this barrier. Resolve the proof before
-        // any release mutates attached custody.
-        let needs_scope_admission = held
-            .iter()
-            .any(|&(_, _, opening, unlisted, _)| !opening && unlisted);
-        let views_settled = !needs_scope_admission || views_admitted();
         for card in ended_released {
             self.shared_views.attached.remove(&card);
             self.shared_views.held_ended.remove(&card);
@@ -2111,11 +2120,6 @@ impl Cagents {
         let confirmed = self.workspace_model.identity != crate::workspace_model::NO_REGISTRY;
         let mut hydrate = false;
         for (card, exposure, opening, unlisted, session) in held {
-            // An unopened terminal waits until the view that may yet list it
-            // has been admitted, exactly as before candidate collection.
-            if !views_settled && !opening {
-                continue;
-            }
             if unlisted {
                 self.shared_views.attached.remove(&card);
                 if self.prepare_saved_terminal(card, &session) {
@@ -2185,8 +2189,163 @@ impl Cagents {
             && self.workspace_model.identity != crate::workspace_model::NO_REGISTRY
     }
 
+    /// The scope currently shown in this window's strip, if any.
+    pub(super) fn active_view_scope(&self) -> Option<Scope> {
+        if let Some(channel) = self.durable.active_channel
+            && !self.channel_ui.was_deleted(channel)
+            && !self.channel_ui.is_deleting(channel)
+            && let Some(item) = self.durable.channels.iter().find(|item| item.id == channel)
+            && !self.project_ui.channel_is_parked(item)
+        {
+            return Some(Scope::Channel(channel));
+        }
+        self.active_workspace
+            .as_deref()
+            .and_then(|path| self.worktree_view_scope(path))
+    }
+
+    /// Diagnostic description of a view hold naming the held scope and any
+    /// recorded seed refusal error.
+    pub(super) fn scope_hold_diagnostic(
+        &self,
+        scope: Option<&Scope>,
+        reason: &'static str,
+    ) -> String {
+        let Some(scope) = scope else {
+            return reason.to_owned();
+        };
+        let label = match scope {
+            Scope::Channel(id) => self
+                .durable
+                .channels
+                .iter()
+                .find(|channel| channel.id == *id)
+                .map(|channel| {
+                    super::channel_ui::channel_display_title(
+                        channel,
+                        self.sidebar_model.project(channel.project_id),
+                    )
+                    .into_owned()
+                })
+                .unwrap_or_else(|| format!("channel {id}")),
+            Scope::Worktree { path, .. } => path.display().to_string(),
+        };
+        match self.shared_views.seed_failures.get(scope) {
+            Some(error) if !self.shared_views.seeding.contains(scope) => {
+                format!("{reason} ({label}: {error})")
+            }
+            _ => format!("{reason} ({label})"),
+        }
+    }
+
+    /// Why this window's active/visible scope is not admitted by the registry
+    /// yet, ignoring background or historical scopes.
+    pub(super) fn shared_views_active_scope_hold(&self) -> Option<&'static str> {
+        self.shared_views_active_scope_hold_detail()
+            .map(|(_, reason)| reason)
+    }
+
+    pub(super) fn shared_views_active_scope_hold_detail(
+        &self,
+    ) -> Option<(Option<Scope>, &'static str)> {
+        if self.durable.workspace_model_identity.is_none() && self.shared_views.attached.is_empty()
+        {
+            return None;
+        }
+        if self.workspace_model.identity == crate::workspace_model::NO_REGISTRY {
+            return Some((None, "the shared workspace has not answered this window"));
+        }
+        let scope = self.active_view_scope()?;
+        if self
+            .shared_views
+            .refused_saved_checkouts
+            .contains_key(&scope)
+            || self.shared_views.awaiting_saved_checkouts.get(&scope)
+                == Some(&SavedCheckoutWait::Project)
+        {
+            return None;
+        }
+        view_scope_hold_detail(&self.shared_views, std::iter::once(&scope))
+            .map(|(held, reason)| (Some(held.clone()), reason))
+    }
+
+    /// Whether the specific scope that owns `card` has been admitted by the
+    /// registry, allowing `card` to release or attach independently of other
+    /// scopes that may still be seeding or stuck.
+    pub(super) fn card_scope_admitted(
+        &self,
+        card: CardId,
+        all_views_admitted: &mut Option<bool>,
+    ) -> bool {
+        self.card_scope_admitted_with_topology(card, None, all_views_admitted)
+    }
+
+    fn card_scope_admitted_with_topology(
+        &self,
+        card: CardId,
+        topology: Option<&ViewScopeTopology<'_>>,
+        all_views_admitted: &mut Option<bool>,
+    ) -> bool {
+        if self.shared_views.registry_unavailable {
+            return true;
+        }
+        if self.workspace_model.identity == crate::workspace_model::NO_REGISTRY {
+            return false;
+        }
+        if let Some(view) = self
+            .workspace_model
+            .views
+            .iter()
+            .find(|view| view.panes.iter().any(|pane| pane.id == card))
+        {
+            return view_scope_hold(&self.shared_views, std::iter::once(&view.scope)).is_none();
+        }
+        if let Some(channel) = self
+            .durable
+            .channels
+            .iter()
+            .find(|channel| channel.cards.contains(&card))
+        {
+            if self.project_ui.channel_is_parked(channel) {
+                return true;
+            }
+            let scope = Scope::Channel(channel.id);
+            return self
+                .shared_views
+                .refused_saved_checkouts
+                .contains_key(&scope)
+                || self.shared_views.awaiting_saved_checkouts.get(&scope)
+                    == Some(&SavedCheckoutWait::Project)
+                || view_scope_hold(&self.shared_views, std::iter::once(&scope)).is_none();
+        }
+        if let Some(state) = self.card_state(card) {
+            let scope = if let Some(topology) = topology {
+                self.unchanneled_card_worktree_indexed(state, &topology.roots)
+                    .and_then(|path| {
+                        topology.authorities.repository_for(path).map(|repository| {
+                            Scope::Worktree {
+                                repository: repository.to_owned(),
+                                path: path.to_owned(),
+                            }
+                        })
+                    })
+            } else {
+                self.card_worktree(state)
+                    .and_then(|path| self.worktree_view_scope(path))
+            };
+            if let Some(scope) = scope {
+                return view_scope_hold(&self.shared_views, std::iter::once(&scope)).is_none();
+            }
+        }
+        *all_views_admitted.get_or_insert_with(|| {
+            self.shared_views_startup_hold_with_topology(topology)
+                .is_none()
+        })
+    }
+
     /// Whether every view this window shows has been admitted by the
     /// registry, so its panes' records are the shared ones.
+    #[cfg(test)]
     pub(super) fn shared_views_ready_for_startup(&self) -> bool {
         self.shared_views_startup_hold().is_none()
     }
@@ -2277,9 +2436,10 @@ impl Cagents {
                 .map(move |pane| (view, pane))
         });
         let Some((view, pane)) = owners.next() else {
-            // Once every view is admitted, no view will list it: it is this
-            // window's own and attaches from its descriptor.
-            return (!*views_ready.get_or_insert_with(|| self.shared_views_ready_for_startup()))
+            // Once this pane's own scope is admitted, no view will list it: it
+            // is this window's own and attaches from its descriptor without
+            // waiting on unrelated background scopes.
+            return (!self.card_scope_admitted(card, views_ready))
                 .then_some("the shared workspace does not list its pane");
         };
         if owners.next().is_some() {
@@ -2393,7 +2553,13 @@ impl Cagents {
         self.shared_views
             .scope_discovery_count
             .set(self.shared_views.scope_discovery_count.get() + 1);
-        let cards = self.classify_scope_cards(&topology.roots, self.durable.cards.iter());
+        let cards = self.classify_scope_cards(
+            &topology.roots,
+            self.durable
+                .cards
+                .iter()
+                .filter(|card| card.existence.is_open()),
+        );
         let mut channels = HashSet::new();
         let mut scopes = self
             .durable
@@ -2448,6 +2614,9 @@ impl Cagents {
         let mut channeled = HashMap::with_capacity(channel_cards.len());
         let mut worktree_cards = Vec::new();
         for card in cards {
+            if !card.existence.is_open() {
+                continue;
+            }
             if channel_cards.contains(&card.id) {
                 channeled.insert(card.id, card);
             } else if let Some(path) = self.unchanneled_card_worktree_indexed(card, roots) {
@@ -4042,6 +4211,16 @@ impl Cagents {
         }
         phase.mark("publish_transfers");
         self.publish_detached_closes();
+        // Prioritize the active/visible scope so its SeedView and edits are
+        // queued ahead of background or historical scopes.
+        let mut scopes = scopes;
+        if let Some(active) = self.active_view_scope()
+            && let Some(index) = scopes.iter().position(|scope| *scope == active)
+            && index > 0
+        {
+            let active_scope = scopes.remove(index);
+            scopes.insert(0, active_scope);
+        }
         for scope in scopes {
             if self.shared_views.blocked.contains(&scope)
                 || self.shared_views.seed_failures.contains_key(&scope)
@@ -4263,6 +4442,7 @@ impl Cagents {
             self.shared_views.seeding.remove(&scope);
             self.shared_views.seed_attempts.remove(&scope);
             self.shared_views.seed_failures.remove(&scope);
+            self.shared_views.transient_seed_failures.remove(&scope);
             self.shared_views.initialized.insert(scope.clone());
             if let Some(admission) = self.workspace_write_admission() {
                 self.publish_seeded_view_changes(&admission, scope, &HashSet::new());
@@ -5146,6 +5326,11 @@ impl Cagents {
             self.shared_views.reopening = status;
             self.shared_views.reopening_chats.clear();
             self.forget_reopening_chat_starts();
+            // Reopening holds workspace writes, so pause/reset the view-unready
+            // timer and clear any cached settled publication so ending reopening
+            // immediately runs publish_reconciled_views().
+            self.startup_gate.reset_views_unready();
+            self.shared_views.settled_publication = None;
         }
     }
 
@@ -6015,14 +6200,12 @@ impl Cagents {
             .iter()
             .find(|channel| channel.cards.contains(&card))?;
         let scope = Scope::Channel(channel.id);
-        if !self.shared_views.initialized.contains(&scope) {
-            None
+        if self.shared_views.seeding.contains(&scope) {
+            Some("This pane opens once cagents finishes restoring its channel.")
         } else if self.shared_views.seed_failures.contains_key(&scope) {
             Some(
                 "cagents couldn't restore this channel into the shared workspace, so this pane can't open yet.",
             )
-        } else if self.shared_views.seeding.contains(&scope) {
-            Some("This pane opens once cagents finishes restoring its channel.")
         } else if self.shared_views.blocked.contains(&scope) {
             Some(
                 "This pane opens once cagents finishes restoring another view that shares a conversation with this channel.",

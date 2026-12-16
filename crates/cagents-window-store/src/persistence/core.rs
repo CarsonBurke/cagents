@@ -5999,10 +5999,6 @@ pub fn chat_identity_change(
         Some("chat card {card} changed conversation identity (identity)")
     } else if stored.launch.provider != session.launch.provider {
         Some("chat card {card} changed conversation identity (provider)")
-    } else if stored.native_continuity.retains_provider()
-        && stored.native_continuity != session.native_continuity
-    {
-        Some("chat card {card} changed conversation identity (native continuity)")
     } else if stored.owned_codex_listener != session.owned_codex_listener
         && !(stored.owned_codex_listener.is_none()
             && session.owns_codex_listener()

@@ -5518,8 +5518,8 @@ fn a_structural_pass_releases_held_terminals_through_its_own_topology() {
 }
 
 #[test]
-fn presentation_listed_passive_terminal_does_not_bypass_an_unlisted_cold_barrier() {
-    let (mut app, channel, other, listed) = listed_passive_release_fixture();
+fn presentation_listed_passive_terminal_does_not_block_an_admitted_scope_release() {
+    let (mut app, _channel, other, listed) = listed_passive_release_fixture();
     let mut unlisted = listed.clone();
     unlisted.id = CardId::new();
     unlisted.kind = moving_terminal_kind();
@@ -5543,16 +5543,8 @@ fn presentation_listed_passive_terminal_does_not_bypass_an_unlisted_cold_barrier
     app.shared_views.attached.insert(unlisted.id);
     let listed_runtime = app.cards.get(&listed.id).unwrap() as *const CardRuntime;
     app.shared_views.scope_discovery_count.set(0);
-    drop(app.release_held_terminals());
-    assert_eq!(app.shared_views.scope_discovery_count.get(), 1);
-    assert!(app.shared_views.attached.contains(&listed.id));
-    assert!(app.shared_views.attached.contains(&unlisted.id));
-    assert!(app.saved_terminals.entries.is_empty());
-    assert!(!app.terminal_start_in_flight(listed.id));
-    assert!(!app.terminal_start_in_flight(unlisted.id));
-
-    app.shared_views.initialized.insert(Scope::Channel(channel));
-    app.shared_views.scope_discovery_count.set(0);
+    // `other` is already admitted, so `unlisted` releases immediately without
+    // waiting on unrelated unadmitted `channel` or running full scope discovery.
     drop(app.release_held_terminals());
     assert_eq!(app.shared_views.scope_discovery_count.get(), 0);
     assert!(app.shared_views.attached.contains(&listed.id));
@@ -5598,7 +5590,7 @@ fn presentation_release_of_a_held_terminal_still_requires_scope_admission() {
         .remove(&Scope::Channel(channel));
     app.shared_views.scope_discovery_count.set(0);
     drop(app.release_held_terminals());
-    assert_eq!(app.shared_views.scope_discovery_count.get(), 1);
+    assert_eq!(app.shared_views.scope_discovery_count.get(), 0);
     assert!(app.shared_views.attached.contains(&pane.id));
     assert!(!app.saved_terminals.entries.contains_key(&pane.id));
     assert!(!app.terminal_start_in_flight(pane.id));
@@ -6378,6 +6370,7 @@ fn reference_view_scopes(app: &Cagents) -> Vec<Scope> {
             app.durable
                 .cards
                 .iter()
+                .filter(|card| card.existence.is_open())
                 .filter_map(|card| app.card_worktree(card)),
         );
     scopes.extend(paths.filter_map(|path| app.worktree_view_scope(path)));
@@ -13292,4 +13285,191 @@ fn an_agents_pane_name_from_the_registry_titles_the_pane_and_survives_republishi
         app.card_display_title(app.card_state(pane.id).unwrap()),
         "Mine"
     );
+}
+
+#[test]
+fn view_scope_hold_checks_seeding_failures_and_blocked_before_uninitialized() {
+    let (mut app, channel, _, _) = fixture();
+    let scope = Scope::Channel(channel);
+    app.shared_views.initialized.remove(&scope);
+
+    // Uninitialized alone falls through to the generic uninitialized reason.
+    assert_eq!(
+        view_scope_hold(&app.shared_views, std::iter::once(&scope)),
+        Some("the shared workspace has not admitted its view")
+    );
+
+    // Specific uninitialized states must take precedence over `!initialized`.
+    app.shared_views.blocked.insert(scope.clone());
+    assert_eq!(
+        view_scope_hold(&app.shared_views, std::iter::once(&scope)),
+        Some("its view holds a managed agent this window may not show yet")
+    );
+
+    app.shared_views
+        .seed_failures
+        .insert(scope.clone(), "disk full".into());
+    assert_eq!(
+        view_scope_hold(&app.shared_views, std::iter::once(&scope)),
+        Some("the shared workspace refused its saved view")
+    );
+    let diagnostic = app.scope_hold_diagnostic(
+        Some(&scope),
+        view_scope_hold(&app.shared_views, std::iter::once(&scope)).unwrap(),
+    );
+    assert!(diagnostic.contains("disk full"), "{diagnostic}");
+
+    // An in-flight retry keeps the previous refusal error until receipt, but
+    // reports itself as restoring rather than refused.
+    app.shared_views.seeding.insert(scope.clone());
+    assert_eq!(
+        view_scope_hold(&app.shared_views, std::iter::once(&scope)),
+        Some("its view is still being restored into the shared workspace")
+    );
+}
+
+#[test]
+fn closed_historical_tombstones_do_not_pollute_view_scope_discovery() {
+    let (mut app, _, _, pane) = fixture();
+    let repository = PathBuf::from("/repo/.git");
+    let open_wt = PathBuf::from("/repo/wt-open");
+    let closed_wt = PathBuf::from("/repo/wt-closed-historical");
+    app.sidebar_model.projects.push(SidebarProject::new(
+        ProjectId::new(),
+        RepositoryId::new(),
+        "repo".into(),
+        repository.clone(),
+        vec![
+            crate::sidebar::SidebarWorktree::from_durable(
+                crate::model::WorktreeId::new(),
+                open_wt.clone(),
+                None,
+            ),
+            crate::sidebar::SidebarWorktree::from_durable(
+                crate::model::WorktreeId::new(),
+                closed_wt.clone(),
+                None,
+            ),
+        ],
+        vec![],
+    ));
+    let open_id = CardId::new();
+    let closed_id = CardId::new();
+    let durable = Arc::make_mut(&mut app.durable);
+    durable.cards.push(CardState {
+        id: open_id,
+        generation: 0,
+        title: "open".into(),
+        width_fraction: 0.5,
+        existence: Existence::Open,
+        kind: pane.kind.clone(),
+    });
+    durable.card_scopes.insert(open_id, open_wt.clone());
+    durable.cards.push(CardState {
+        id: closed_id,
+        generation: 0,
+        title: "historical tombstone".into(),
+        width_fraction: 0.5,
+        existence: Existence::Closed {
+            tombstone: crate::model::Tombstone {
+                operation_id: None,
+                closed_at_unix_ms: 1,
+                reason: Some("closed long ago".into()),
+            },
+        },
+        kind: pane.kind,
+    });
+    durable.card_scopes.insert(closed_id, closed_wt.clone());
+
+    let scopes = app.local_view_scopes();
+    assert!(scopes.contains(&Scope::Worktree {
+        repository: repository.clone(),
+        path: open_wt,
+    }));
+    assert!(
+        !scopes.contains(&Scope::Worktree {
+            repository,
+            path: closed_wt,
+        }),
+        "closed historical tombstones must not add worktree scopes: {scopes:?}"
+    );
+}
+
+#[test]
+fn active_scope_seed_is_prioritized_ahead_of_background_scopes() {
+    let (mut app, first, second, _) = fixture();
+    // Make `second` active while `first` appears earlier in `durable.channels`.
+    Arc::make_mut(&mut app.durable).active_channel = Some(second);
+    app.shared_views.initialized.clear();
+    app.workspace_model.views.clear();
+    let (tx, rx) = test_model_channel();
+    app.workspace_model_tx = tx;
+    app.publish_view_changes();
+    let seeded_order = std::iter::from_fn(|| rx.try_recv().ok())
+        .filter_map(|edit| match edit {
+            ModelEdit::SeedView { scope, .. } => Some(scope),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        seeded_order.first(),
+        Some(&Scope::Channel(second)),
+        "active scope must be seeded first: {seeded_order:?}"
+    );
+    assert!(seeded_order.contains(&Scope::Channel(first)));
+}
+
+#[test]
+fn stale_deleted_and_parked_active_channels_do_not_hold_startup_admission() {
+    let (mut app, channel, _, pane) = fixture();
+    let scope = Scope::Channel(channel);
+    Arc::make_mut(&mut app.durable).workspace_model_identity = Some(app.workspace_model.identity);
+    app.shared_views.initialized.remove(&scope);
+
+    // A stale active_channel ID that no longer exists in durable.channels must
+    // not produce an unseedable Scope::Channel hold.
+    Arc::make_mut(&mut app.durable).active_channel = Some(ChannelId::new());
+    assert_eq!(app.active_view_scope(), None);
+    assert_eq!(app.shared_views_active_scope_hold(), None);
+
+    // A parked channel falls through instead of holding active startup.
+    Arc::make_mut(&mut app.durable).active_channel = Some(channel);
+    let project_id = app.durable.channels[0].project_id;
+    app.project_ui
+        .parked_channels
+        .insert(project_id, PathBuf::from("/parked/.git"));
+    assert_eq!(app.active_view_scope(), None);
+    assert_eq!(app.shared_views_active_scope_hold(), None);
+    app.project_ui.parked_channels.remove(&project_id);
+
+    // Also verify neighboring `channel_pane_view_hold` reports seeding/refused
+    // /blocked states on an uninitialized channel instead of returning None.
+    Arc::make_mut(&mut app.durable).channels[0]
+        .cards
+        .push(pane.id);
+    app.shared_views.blocked.insert(scope.clone());
+    assert!(app.channel_pane_view_hold(pane.id).is_some());
+    app.shared_views
+        .seed_failures
+        .insert(scope.clone(), "refused".into());
+    assert!(
+        app.channel_pane_view_hold(pane.id)
+            .unwrap()
+            .contains("couldn't restore this channel")
+    );
+    app.shared_views.seeding.insert(scope);
+    assert!(
+        app.channel_pane_view_hold(pane.id)
+            .unwrap()
+            .contains("finishes restoring its channel")
+    );
+
+    // A deleted channel also falls through instead of holding active startup.
+    let saved_channel = app.durable.channels[0].clone();
+    drop(app.finish_delete_channel(channel));
+    assert!(app.channel_ui.was_deleted(channel));
+    Arc::make_mut(&mut app.durable).channels.push(saved_channel);
+    Arc::make_mut(&mut app.durable).active_channel = Some(channel);
+    assert_eq!(app.active_view_scope(), None);
+    assert_eq!(app.shared_views_active_scope_hold(), None);
 }

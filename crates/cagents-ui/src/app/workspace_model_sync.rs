@@ -3195,6 +3195,9 @@ impl Cagents {
                 let chats = self.resume_workspace_chat_transitions();
                 self.sweep_empty_channels();
                 self.retire_settled_empty_channels();
+                // Publish any view changes unlocked by the resumed writes now
+                // that reopening has finished and writes are admitted.
+                self.publish_view_changes();
                 Task::batch([reconciled, channels, projects, chats])
             }
             ModelUpdate::ConnectedReopening {
@@ -3548,6 +3551,12 @@ impl Cagents {
         self.shared_views.registry_unavailable = false;
         self.browser_agents.reconnected();
         let old_seed_refusals = self.join_workspace_model(model.identity);
+        if !self.workspace_write_held() {
+            // Transient seed failures (such as a connection drop during a
+            // daemon swap) should retry automatically once reconnected and
+            // writable, rather than permanently poisoning the scope.
+            self.clear_transient_seed_failures();
+        }
         self.install_workspace_model_snapshot(model);
         let device_pick = self.check_device_project_pick_registry();
         self.shared_views.closed.extend(closed);
@@ -3559,10 +3568,13 @@ impl Cagents {
         let reconciled = self.reconcile_workspace_model_in(None, None, opened);
         if let Some(old_seed_refusals) = old_seed_refusals {
             // Reconciliation offered unsettled seeds once against the new
-            // registry. Keep the previous notice only where a view still
-            // needs admitting, and keep any newer refusal that already won.
+            // registry. Keep the previous notice only where a definitive
+            // refusal still needs admitting, and keep any newer refusal that
+            // already won.
             for (scope, error) in old_seed_refusals {
-                if !self.shared_views.scope_settled(&scope) {
+                if !super::shared_views::seed_refusal::is_transient_seed_failure(&error)
+                    && !self.shared_views.scope_settled(&scope)
+                {
                     self.shared_views
                         .seed_failures
                         .entry(scope)

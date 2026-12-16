@@ -1633,9 +1633,10 @@ fn a_saved_chat_that_never_gets_a_runtime_is_named_once_the_daemon_is_ready() {
     let reason = reported(&app).expect("a stalled chat answers the launcher");
     assert_readable(reason);
     assert!(
-        reason.starts_with(
-            "1 saved pane made no progress reconnecting for 90 seconds: \u{201c}Relaunched Codex\u{201d}. It stays"
-        ),
+        reason.starts_with(&format!(
+            "1 saved pane made no progress reconnecting for {} seconds: \u{201c}Relaunched Codex\u{201d}. It stays",
+            NO_PROGRESS.as_secs()
+        )),
         "{reason}"
     );
 }
@@ -2018,4 +2019,60 @@ fn a_failed_update_reads_without_window_slots_or_the_handshake_prefix() {
         other.summary,
         "installed daemon startup failed; see the log"
     );
+}
+
+#[test]
+fn connected_reopening_pauses_no_progress_even_when_daemon_is_ready() {
+    let (mut app, _) = waiting(3);
+    app.set_workspace_reopening(Some(
+        crate::app::shared_views::WorkspaceReopening::Unverified,
+    ));
+    drop(deliver(&mut app, Ok(StartupState::Ready)));
+    elapse(&mut app, NO_PROGRESS + Duration::from_secs(5));
+    drop(app.verify_startup_gate());
+    assert_eq!(
+        reported(&app),
+        None,
+        "NO_PROGRESS must not fire while ConnectedReopening holds workspace writes"
+    );
+
+    // Once reopening ends, the progress timer starts fresh rather than
+    // tripping immediately from elapsed reopening time, and still fires if
+    // panes remain genuinely stalled after reopening completes.
+    app.set_workspace_reopening(None);
+    drop(app.verify_startup_gate());
+    assert_eq!(reported(&app), None);
+    assert!(app.startup_gate.progressed.is_some());
+
+    elapse(&mut app, NO_PROGRESS + Duration::from_secs(1));
+    drop(app.verify_startup_gate());
+    assert!(
+        reported(&app).is_some_and(|reason| reason.contains("made no progress")),
+        "stalled visible panes must still report after reopening finishes"
+    );
+}
+
+#[test]
+fn admission_only_wait_is_not_cut_short_by_no_progress_before_retry_window() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    Arc::make_mut(&mut app.durable).workspace_model_identity = Some(uuid::Uuid::new_v4());
+    app.startup_gate = State::fixture_opened();
+    app.startup_gate.budget = Some(Duration::from_secs(60));
+    app.startup_gate.inspected = Some(Instant::now());
+    drop(app.verify_startup_gate());
+    app.startup_gate.inspected = None;
+    assert_eq!(
+        app.startup_gate.pending,
+        Some(Pending {
+            admission: true,
+            panes: Vec::new(),
+        })
+    );
+
+    drop(deliver(&mut app, Ok(StartupState::Ready)));
+    // Past NO_PROGRESS (15s) but still inside RETRY_WINDOW (30s): must keep
+    // waiting instead of emitting a premature recovery-incomplete.
+    elapse(&mut app, NO_PROGRESS + Duration::from_secs(2));
+    drop(app.verify_startup_gate());
+    assert_eq!(reported(&app), None);
 }

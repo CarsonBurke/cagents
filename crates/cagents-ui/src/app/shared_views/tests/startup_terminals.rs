@@ -254,6 +254,12 @@ fn reopened_window_for_policy(
     }
 }
 
+/// Select the channel holding the fixture's terminal so startup gate checks
+/// evaluate it as part of the visible/active scope.
+fn focus_channel(window: &mut Window) {
+    Arc::make_mut(&mut window.app.durable).active_channel = Some(window.hidden);
+}
+
 /// Drive the actual initial-model and SeedView acknowledgement reducers.
 fn admit(window: &mut Window) -> crate::workspace_model::WorkspaceModel {
     let pane = |card: &CardState| Pane::from_card(card, None).unwrap();
@@ -503,6 +509,7 @@ fn reopened_shared_window_reports_a_refused_offscreen_attach() {
     let directory = tempfile::tempdir().unwrap();
     let mut window = reopened_window(true);
     admit(&mut window);
+    focus_channel(&mut window);
     run_gate(&mut window, directory.path(), true);
     let app = &window.app;
     assert_eq!(app.terminal_starts_in_flight(), 0);
@@ -558,6 +565,7 @@ fn shared_offscreen_terminal_waits_for_registry_admission_before_attaching() {
 fn a_replaced_shared_session_is_qualified_again() {
     let directory = tempfile::tempdir().unwrap();
     let mut window = reopened_window(true);
+    focus_channel(&mut window);
     admit(&mut window);
     // Spend the cached pane's retries before a gate check reports them.
     for _ in 0..2 {
@@ -601,6 +609,7 @@ fn a_replaced_shared_session_is_qualified_again() {
 fn an_unchanged_refusal_is_retried_through_its_window_and_then_reported() {
     let mut window = reopened_window(false);
     admit(&mut window);
+    focus_channel(&mut window);
     assert!(refused_attempt(&mut window, REFUSAL));
     assert_eq!(window.app.startup_pane_check(), Ok(false));
     assert!(
@@ -631,6 +640,7 @@ fn an_unchanged_refusal_is_retried_through_its_window_and_then_reported() {
 fn a_changing_refusal_is_reported_within_its_window() {
     let mut window = reopened_window(false);
     admit(&mut window);
+    focus_channel(&mut window);
     let reasons = [
         crate::app::SHARED_TERMINAL_DISCONNECTED,
         "could not connect to the daemon: Connection refused (os error 111)",
@@ -685,10 +695,13 @@ fn title_churn_on_the_same_pane_neither_restarts_nor_hurries_its_retries() {
             !refused_attempt(&mut window, REFUSAL),
             "no retry before its pause"
         );
+        focus_channel(&mut window);
         assert_eq!(window.app.startup_pane_check(), Ok(false));
+        Arc::make_mut(&mut window.app.durable).active_channel = Some(window.active);
         window.app.startup_gate.retries.expire_delay();
         assert!(refused_attempt(&mut window, REFUSAL));
     }
+    focus_channel(&mut window);
     window.app.startup_gate.retries.expire_window();
     let report = window.app.startup_pane_check().unwrap_err();
     assert!(report.contains(REFUSAL), "{report}");
@@ -699,6 +712,7 @@ fn title_churn_on_the_same_pane_neither_restarts_nor_hurries_its_retries() {
 fn an_edit_to_a_neighbouring_pane_does_not_restart_the_retry_window() {
     let mut window = reopened_window(true);
     admit(&mut window);
+    focus_channel(&mut window);
     for _ in 0..2 {
         window.app.startup_gate.retries.expire_window();
         drop(window.app.update(Message::VerifyStartupPanes));
@@ -757,6 +771,7 @@ fn daemon_in(
 fn a_shared_attach_refusal_is_retried_and_then_reported() {
     let mut window = reopened_window(false);
     admit(&mut window);
+    focus_channel(&mut window);
     let shared = window.app.attaches_as_shared(window.cached.id);
     assert!(shared);
     let saved = session(&window.cached);
@@ -796,6 +811,7 @@ fn a_shared_attach_refusal_is_retried_and_then_reported() {
 #[test]
 fn a_shared_terminal_a_restored_daemon_does_not_host_is_reported_at_once() {
     let mut window = reopened_window(false);
+    focus_channel(&mut window);
     admit(&mut window);
     let shared = window.app.attaches_as_shared(window.cached.id);
     assert!(shared);
@@ -841,6 +857,7 @@ fn an_existing_only_restore_reports_an_offscreen_terminal_missing_from_a_ready_d
             crate::instance::WindowRestorePolicy::ExistingOnly,
         );
         admit(&mut window);
+        focus_channel(&mut window);
         let card = window.cached.id;
         let source = session(&window.cached);
         assert!(
@@ -888,6 +905,7 @@ fn an_existing_only_restore_reports_an_offscreen_terminal_missing_from_a_ready_d
 fn a_daemon_restoring_again_reopens_an_unhosted_terminal_window() {
     let mut window = reopened_window(false);
     admit(&mut window);
+    focus_channel(&mut window);
     let source = Box::new(session(&window.cached));
     let reason = crate::app::terminal_failure::TERMINAL_NOT_HOSTED;
     assert!(attempt(&mut window, || Ok(
@@ -907,6 +925,7 @@ fn a_daemon_restoring_again_reopens_an_unhosted_terminal_window() {
 fn an_unhosted_result_does_not_settle_an_updated_terminal_descriptor() {
     for update_before_attempt in [true, false] {
         let mut window = reopened_window(false);
+        focus_channel(&mut window);
         admit(&mut window);
         let card = window.cached.id;
         let source = session(window.app.card_state(card).unwrap());
@@ -1093,6 +1112,7 @@ fn a_detached_offscreen_attach_is_reported_rather_than_awaited() {
     let directory = tempfile::tempdir().unwrap();
     let mut window = reopened_window(false);
     admit(&mut window);
+    focus_channel(&mut window);
     run_gate(&mut window, directory.path(), true);
     assert_eq!(window.app.terminal_starts_in_flight(), 0);
     assert!(window.app.restored_agent_attaches.is_empty());
@@ -1600,6 +1620,7 @@ fn a_woken_terminal_qualifies_before_its_first_frame() {
 fn a_lost_connection_waits_for_its_reconnect_and_a_stopped_one_is_reported() {
     let directory = tempfile::tempdir().unwrap();
     let mut window = reopened_window(false);
+    focus_channel(&mut window);
     admit(&mut window);
     let connection = attach_cached(&mut window, directory.path());
     assert_eq!(window.app.startup_pane_check(), Ok(true));
@@ -1727,6 +1748,7 @@ fn an_attachment_edit_conflict_settles_on_the_record_that_won() {
     for (other, qualifies) in [(None, true), (Some("another-host"), false)] {
         let directory = tempfile::tempdir().unwrap();
         let mut window = reopened_window(false);
+        focus_channel(&mut window);
         admit(&mut window);
         let (_connection, request) = attach_cached_publishing(&mut window, directory.path());
         let mut won = rehosted(&session(&window.cached));
@@ -1789,6 +1811,7 @@ fn a_held_restored_pane_is_reported_with_its_hold() {
     let mut window = reopened_window(false);
     admit(&mut window);
     edit_registry_pane(&mut window, |pane| pane.pending_terminal_start = true);
+    focus_channel(&mut window);
     for _ in 0..2 {
         drop(window.app.update(Message::VerifyStartupPanes));
         assert!(!window.app.terminal_start_in_flight(window.cached.id));
@@ -1834,6 +1857,7 @@ fn a_view_that_is_never_admitted_is_reported() {
 #[test]
 fn the_budget_report_names_each_waiting_pane_and_why() {
     let mut window = reopened_window(false);
+    focus_channel(&mut window);
     admit(&mut window);
     drop(window.app.update(Message::VerifyStartupPanes));
     assert!(window.app.terminal_start_in_flight(window.cached.id));
@@ -1934,6 +1958,7 @@ fn a_restored_agent_without_a_hosted_terminal_is_an_ordinary_saved_pane() {
 #[test]
 fn confirmed_absence_settles_an_active_startup_gate_without_retrying_the_terminal() {
     let mut window = reopened_window(false);
+    focus_channel(&mut window);
     let card = window.cached.id;
     let source = session(&window.cached);
     admit(&mut window);
@@ -2389,6 +2414,7 @@ fn an_opened_held_terminal_reconnects_when_the_registry_answers() {
 fn a_view_held_for_a_managed_agent_promises_nothing_about_clearing() {
     let directory = tempfile::tempdir().unwrap();
     let mut window = reopened_window(false);
+    focus_channel(&mut window);
     admit(&mut window);
     run_gate(&mut window, directory.path(), false);
     assert_eq!(window.app.startup_pane_check(), Ok(true));
@@ -2471,4 +2497,86 @@ fn a_failure_once_the_registry_has_answered_outlives_later_model_updates() {
         window.app.startup_terminal_tab_status(card),
         Some(Some(("Reconnect unavailable", false)))
     );
+}
+
+#[test]
+fn connected_reopening_pauses_views_unready_until_writes_resume() {
+    let mut window = reopened_window(false);
+    focus_channel(&mut window);
+    let mut model = observed_window_model(&window);
+    model.views.clear();
+    let proof = replacement_proof();
+    drop(
+        window
+            .app
+            .apply_workspace_model_update(ModelUpdate::ConnectedReopening {
+                model: model.clone(),
+                closed: Vec::new(),
+                proof: proof.clone(),
+            }),
+    );
+    assert!(window.app.workspace_write_held());
+    drop(window.app.update(Message::VerifyStartupPanes));
+    window.app.startup_gate.expire_views_unready();
+    // While ConnectedReopening holds workspace writes, the 30s views_unready
+    // window must stay paused/reset instead of tripping recovery-incomplete.
+    assert_eq!(window.app.startup_pane_check(), Ok(false));
+
+    let (publisher, requests) = test_model_channel();
+    window.app.workspace_model_tx = publisher;
+    drop(
+        window
+            .app
+            .apply_workspace_model_update(ModelUpdate::ConnectedClosed {
+                model,
+                closed: Vec::new(),
+                proof: Some(proof),
+            }),
+    );
+    assert!(!window.app.workspace_write_held());
+    assert!(
+        !emitted_seeds(&requests).is_empty(),
+        "ending ConnectedReopening publishes deferred view seeds immediately"
+    );
+}
+
+#[test]
+fn background_unadmitted_scope_and_offscreen_panes_do_not_hold_ready() {
+    let mut window = reopened_window(false);
+    let (publisher, requests) = test_model_channel();
+    window.app.workspace_model_tx = publisher;
+    let mut model = observed_window_model(&window);
+    drop(
+        window
+            .app
+            .apply_workspace_model_update(test_server::connected(model.clone())),
+    );
+    let mut seeds = emitted_seeds(&requests);
+    // Admit ONLY the active/visible scope (`window.active`), leaving the
+    // background scope (`window.hidden`) unadmitted and refused, with its
+    // offscreen terminal still in Loading.
+    let active_scope = Scope::Channel(window.active);
+    let hidden_scope = Scope::Channel(window.hidden);
+    if seeds.contains_key(&active_scope) {
+        let receipt = seed_reply(&mut model, &mut seeds, active_scope);
+        drop(window.app.apply_workspace_model_update(receipt));
+    }
+    window
+        .app
+        .shared_views
+        .seed_failures
+        .insert(hidden_scope.clone(), "background refusal".into());
+    window.app.shared_views.seeding.remove(&hidden_scope);
+    assert!(
+        !window.app.shared_views_ready_for_startup(),
+        "background scope is still unready globally"
+    );
+    assert_eq!(window.app.shared_views_active_scope_hold(), None);
+
+    // Even if views_unready expires, the active scope is up so startup emits
+    // `ready` immediately rather than holding on offscreen panes or emitting
+    // `recovery-incomplete:`.
+    drop(window.app.update(Message::VerifyStartupPanes));
+    window.app.startup_gate.expire_views_unready();
+    assert_eq!(window.app.startup_pane_check(), Ok(true));
 }
