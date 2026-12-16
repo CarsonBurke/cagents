@@ -180,6 +180,7 @@ impl Host {
                     profile: None,
                     driven: false,
                     software: true,
+                    scroll: None,
                 },
                 &[],
             )
