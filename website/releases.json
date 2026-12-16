@@ -1,6 +1,6 @@
 [
   {
-    "tag": "v0.2.17",
+    "tag": "v0.2.18",
     "date": "2026-12-16",
     "headline": "Embedded Linux browser panes now run on Chromium, updates unpack ahead of restart and reopen your windows together, and pickers, transcripts and Workspace have a cleaner look.",
     "new": [
