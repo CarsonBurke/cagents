@@ -148,6 +148,10 @@ export const DOC_GROUPS = [
       daemon: {
         title: "Background service",
         file: "daemon.md",
+        sections: [
+          "How the daemon runs", "Control CLI", "Full daemon upgrades",
+          "Recovering after a daemon change", "Debian packages",
+        ],
         summary: "The daemon that owns your sessions: starting at boot, its control commands and upgrades.",
       },
       diagnostics: {
@@ -447,7 +451,7 @@ function renderPager(slug) {
 }
 
 // The sidebar's search box. Search needs the script, which shows the box
-// and loads the index the first time it's used (see src/docs-search.js).
+// and loads the index the first time it's used (see src/docs.js).
 const SEARCH = `<search class="docs-search" hidden>
             <label class="visually-hidden" for="docs-search-input">Search the docs</label>
             <input id="docs-search-input" type="search" placeholder="Search the docs" autocomplete="off" spellcheck="false" aria-controls="docs-search-results" aria-describedby="docs-search-status" />

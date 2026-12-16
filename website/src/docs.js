@@ -83,10 +83,11 @@ if (search) {
       const title = page.meta.title;
       const sections = [...(page.sub_results ?? [])].sort((a, b) => score(b) - score(a)).slice(0, 2);
       if (!sections.length) return [{ url: page.url, title, excerpt: page.excerpt }];
-      return sections.map((sub) => (sub.url === page.url || !sub.url.includes("#")
+      // The page's own heading (#page-title) is the page, not a section of it.
+      return sections.map((sub) => (sub.url === page.url || !sub.url.includes("#") || sub.url.endsWith("#page-title")
         ? { url: page.url, title, excerpt: sub.excerpt }
         : { url: sub.url, title: sub.title, page: title, excerpt: sub.excerpt }));
-    }).slice(0, 8);
+    }).filter((item, at, all) => all.findIndex((other) => other.url === item.url) === at).slice(0, 8);
     show(items.length ? items.map(result).join("") : `<li class="result-empty">Nothing matches “${escape(term)}”.</li>`,
       items.length ? `${items.length} results` : "No results");
   };
