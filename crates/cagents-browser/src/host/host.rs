@@ -299,6 +299,30 @@ struct Host {
     last_request: u64,
     /// The UI closed its end: close every browser, then quit the loop.
     quitting: bool,
+    /// Checking, before any pane opens, whether GPU frames work here.
+    check: Option<FrameCheck>,
+    /// The browser that checks GPU frames, until it has closed.
+    checker: Option<Checker>,
+}
+
+/// While the host checks, before any pane opens, whether GPU frames work
+/// here: Chromium draws a frame of a blank page on the GPU, the host copies
+/// it as it would a pane's, and the compositor imports the copy. The UI's
+/// requests wait meanwhile, so each pane opens with the frames that work,
+/// rather than reopening once its GPU frames have failed (issue #8089).
+#[derive(Default)]
+struct FrameCheck {
+    /// The UI's requests since the check began, handled once it ends.
+    held: Vec<Request>,
+    /// The checking page loaded.
+    loaded: bool,
+    /// The copy of Chromium's frame the UI was asked to import.
+    target: Option<vk::Target>,
+}
+
+enum Checker {
+    Creating,
+    Created(Browser),
 }
 
 thread_local! {
@@ -380,6 +404,12 @@ pub fn stop() {
         for (_, mut pane) in panes {
             release_targets(&mut host, &mut pane);
         }
+        if let Some(check) = host.check.take()
+            && let (Some(target), Some(blitter)) = (check.target, host.blitter.as_mut())
+        {
+            blitter.destroy_target(target);
+        }
+        host.checker = None;
         host.blitter = None;
         // CEF must not outlive a context reference into its shutdown.
         host.contexts.clear();
@@ -403,6 +433,9 @@ pub fn browser(pane: PaneId) -> Option<Browser> {
 pub fn handle(request: Option<Request>) {
     let Some(request) = request else {
         quit();
+        return;
+    };
+    let Some(request) = hold_while_checking(request) else {
         return;
     };
     let Some(request) = hold_during_paste(request) else {
@@ -455,6 +488,7 @@ pub fn handle(request: Option<Request>) {
             if let Some(reason) = &software {
                 eprintln!("cagents-browser: drawing frames in software: {reason}");
             }
+            let check = software.is_none();
             with_host(|host| host.software = software);
             send(
                 Event::Ready {
@@ -464,6 +498,9 @@ pub fn handle(request: Option<Request>) {
                 Vec::new(),
             );
             crate::import::offer();
+            if check {
+                check_frames_here();
+            }
         }
         Request::Open {
             pane,
@@ -607,6 +644,7 @@ pub fn handle(request: Option<Request>) {
         Request::Close { pane } => close(pane),
         Request::ReleaseProfile { profile } => release_profile(&profile),
         Request::Ping { serial } => send(Event::Pong { serial }, Vec::new()),
+        Request::FrameChecked { imported } => frame_checked(imported),
         Request::Pointer { pane, x, y, action } => pointer(pane, x, y, action),
         Request::Wheel { pane, x, y, dx, dy } => wheel(pane, x, y, dx, dy),
         Request::Key {
@@ -1589,13 +1627,27 @@ fn close(pane: PaneId) {
 }
 
 fn quit() {
-    let open: Vec<PaneId> = with_host(|host| {
+    let (open, checker) = with_host(|host| {
         host.quitting = true;
-        host.panes.keys().copied().collect()
+        if let Some(check) = host.check.take()
+            && let (Some(target), Some(blitter)) = (check.target, host.blitter.as_mut())
+        {
+            blitter.destroy_target(target);
+        }
+        let checker = match &host.checker {
+            None => None,
+            Some(Checker::Creating) => Some(None),
+            Some(Checker::Created(browser)) => Some(browser.host()),
+        };
+        (host.panes.keys().copied().collect::<Vec<_>>(), checker)
     });
-    if open.is_empty() {
+    if open.is_empty() && checker.is_none() {
         quit_message_loop();
         return;
+    }
+    // A checking browser still being created closes once it is.
+    if let Some(Some(browser)) = checker {
+        browser.close_browser(1);
     }
     for pane in open {
         close(pane);
@@ -2265,7 +2317,10 @@ pub fn closed(pane: PaneId) {
             .panes
             .remove(&pane)
             .and_then(|mut state| release_targets(host, &mut state));
-        (host.quitting && host.panes.is_empty(), retired)
+        (
+            host.quitting && host.panes.is_empty() && host.checker.is_none(),
+            retired,
+        )
     });
     if let Some(pool) = retired {
         send(Event::PoolRetired { pane, pool }, Vec::new());
@@ -2274,6 +2329,32 @@ pub fn closed(pane: PaneId) {
     if last {
         quit_message_loop();
     }
+}
+
+/// The size of the frame Chromium drew on the GPU, its planes' offsets and
+/// strides, and the DMA-BUF they lie in, or `None` for a frame without one.
+fn accelerated_frame(
+    info: &AcceleratedPaintInfo,
+) -> Option<(wire::Size, Vec<(u64, u32)>, std::os::fd::BorrowedFd<'_>)> {
+    let coded = wire::Size::new(
+        info.extra.coded_size.width.max(0) as u32,
+        info.extra.coded_size.height.max(0) as u32,
+    );
+    if coded.width == 0 || coded.height == 0 {
+        return None;
+    }
+    let plane_count = (info.plane_count.max(0) as usize).min(info.planes.len());
+    let planes: Vec<(u64, u32)> = info.planes[..plane_count]
+        .iter()
+        .map(|plane| (plane.offset, plane.stride))
+        .collect();
+    if planes.is_empty() || info.planes[0].fd < 0 {
+        return None;
+    }
+    // SAFETY: CEF keeps the descriptor open for the length of the callback,
+    // which `info`'s borrow spans.
+    let fd = unsafe { std::os::fd::BorrowedFd::borrow_raw(info.planes[0].fd) };
+    Some((coded, planes, fd))
 }
 
 /// Copies a painted frame into a free buffer of the pane's pool and tells
@@ -2288,13 +2369,9 @@ pub fn painted(pane: PaneId, popup: bool, dirty: &[Rect], info: &AcceleratedPain
     if software != Some(false) {
         return;
     }
-    let coded = wire::Size::new(
-        info.extra.coded_size.width.max(0) as u32,
-        info.extra.coded_size.height.max(0) as u32,
-    );
-    if coded.width == 0 || coded.height == 0 {
+    let Some((coded, planes, fd)) = accelerated_frame(info) else {
         return;
-    }
+    };
     let dirty: Vec<wire::Rect> = dirty
         .iter()
         .map(|rect| wire::Rect {
@@ -2304,16 +2381,6 @@ pub fn painted(pane: PaneId, popup: bool, dirty: &[Rect], info: &AcceleratedPain
             height: rect.height.max(0) as u32,
         })
         .collect();
-    let plane_count = (info.plane_count.max(0) as usize).min(info.planes.len());
-    let planes: Vec<(u64, u32)> = info.planes[..plane_count]
-        .iter()
-        .map(|plane| (plane.offset, plane.stride))
-        .collect();
-    if planes.is_empty() || info.planes[0].fd < 0 {
-        return;
-    }
-    // SAFETY: CEF keeps the descriptor open for the length of the callback.
-    let fd = unsafe { std::os::fd::BorrowedFd::borrow_raw(info.planes[0].fd) };
     let source = vk::Source {
         fd,
         planes: &planes,
@@ -2461,13 +2528,7 @@ fn paint(
     };
 
     if let Some(size) = state.frames.needs_pool(coded) {
-        let compositor: Vec<u64> = display
-            .formats
-            .iter()
-            .filter(|format| format.fourcc == wire::DRM_FORMAT_ARGB8888)
-            .map(|format| format.modifier)
-            .collect();
-        let modifiers = blitter.shared_modifiers(&compositor);
+        let modifiers = shared_modifiers(display, blitter);
         let mut targets = Vec::with_capacity(POOL_BUFFERS);
         for _ in 0..POOL_BUFFERS {
             match blitter.create_target(size.width, size.height, &modifiers) {
@@ -2698,13 +2759,7 @@ fn choose_frames(display: Option<wire::Display>) -> Option<String> {
         Ok(blitter) => blitter,
         Err(message) => return Some(format!("can't copy frames on the GPU: {message}")),
     };
-    let compositor: Vec<u64> = display
-        .formats
-        .iter()
-        .filter(|format| format.fourcc == wire::DRM_FORMAT_ARGB8888)
-        .map(|format| format.modifier)
-        .collect();
-    if blitter.shared_modifiers(&compositor).is_empty() {
+    if shared_modifiers(&display, &blitter).is_empty() {
         return Some(format!(
             "the desktop imports no frame layout {} writes",
             blitter.name
@@ -2716,6 +2771,254 @@ fn choose_frames(display: Option<wire::Display>) -> Option<String> {
         host.blitter = Some(blitter);
     });
     None
+}
+
+/// The layouts the blitter writes that the compositor imports, for frames
+/// it shares.
+fn shared_modifiers(display: &wire::Display, blitter: &vk::Blitter) -> Vec<u64> {
+    let compositor: Vec<u64> = display
+        .formats
+        .iter()
+        .filter(|format| format.fourcc == wire::DRM_FORMAT_ARGB8888)
+        .map(|format| format.modifier)
+        .collect();
+    blitter.shared_modifiers(&compositor)
+}
+
+/// How long the check of GPU frames may take in all, for a page that
+/// never loads.
+const CHECK_MS: i64 = 8000;
+
+/// How long after its blank page loads the check waits for Chromium's
+/// first GPU frame. One that works draws it within a few frames' time.
+const CHECK_LOADED_MS: i64 = 2000;
+
+/// Begins the check of GPU frames: see [`FrameCheck`].
+fn check_frames_here() {
+    with_host(|host| {
+        host.check = Some(FrameCheck::default());
+        host.checker = Some(Checker::Creating);
+    });
+    let window = WindowInfo {
+        windowless_rendering_enabled: 1,
+        shared_texture_enabled: 1,
+        ..Default::default()
+    };
+    let settings = BrowserSettings {
+        windowless_frame_rate: 60,
+        background_color: 0xffff_ffff,
+        ..Default::default()
+    };
+    let mut client = client::check_client();
+    let created = browser_host_create_browser(
+        Some(&window),
+        Some(&mut client),
+        Some(&CefString::from("about:blank")),
+        Some(&settings),
+        None,
+        None,
+    );
+    if created != 1 {
+        with_host(|host| host.checker = None);
+        end_check(Some(
+            "CEF could not create the browser that checks GPU frames".into(),
+        ));
+        return;
+    }
+    let mut task = client::check_task();
+    post_delayed_task(ThreadId::UI, Some(&mut task), CHECK_MS);
+}
+
+/// Keeps a request for after the check of GPU frames, while it runs, except
+/// the answer it waits for and cookie imports that open no pane.
+fn hold_while_checking(request: Request) -> Option<Request> {
+    with_host(|host| match &mut host.check {
+        Some(check)
+            if !matches!(
+                request,
+                Request::FrameChecked { .. }
+                    | Request::ImportCookies { .. }
+                    | Request::CancelImport { .. }
+                    | Request::ImportOffered
+            ) =>
+        {
+            check.held.push(request);
+            None
+        }
+        Some(_) | None => Some(request),
+    })
+}
+
+pub fn check_created(browser: Browser) {
+    let ended = with_host(|host| {
+        host.checker = Some(Checker::Created(browser.clone()));
+        host.check.is_none()
+    });
+    // Over, or the host is quitting: it has nothing more to check.
+    if ended && let Some(browser) = browser.host() {
+        browser.close_browser(1);
+    }
+}
+
+pub fn check_closed() {
+    let last = with_host(|host| {
+        host.checker = None;
+        host.quitting && host.panes.is_empty()
+    });
+    if last {
+        quit_message_loop();
+    }
+}
+
+pub fn check_loaded() {
+    let first = with_host(|host| {
+        host.check
+            .as_mut()
+            .is_some_and(|check| !std::mem::replace(&mut check.loaded, true))
+    });
+    if first {
+        let mut task = client::check_task();
+        post_delayed_task(ThreadId::UI, Some(&mut task), CHECK_LOADED_MS);
+    }
+}
+
+/// Chromium drew the checking page on the GPU: the host copies the frame
+/// and asks the UI whether the compositor imports the copy.
+pub fn check_drew(info: &AcceleratedPaintInfo) {
+    let Some((coded, planes, fd)) = accelerated_frame(info) else {
+        return;
+    };
+    let source = vk::Source {
+        fd,
+        planes: &planes,
+        modifier: info.modifier,
+        width: coded.width,
+        height: coded.height,
+    };
+    let checked = with_host(|host| {
+        let check = host.check.as_mut().filter(|check| check.target.is_none())?;
+        let (Some(display), Some(blitter)) = (host.display.as_ref(), host.blitter.as_mut()) else {
+            return Some(Err("the host has no GPU to copy frames on".to_owned()));
+        };
+        let modifiers = shared_modifiers(display, blitter);
+        let mut target = match blitter.create_target(coded.width, coded.height, &modifiers) {
+            Ok(target) => target,
+            Err(message) => return Some(Err(format!("can't allocate a frame buffer: {message}"))),
+        };
+        let whole = [wire::Rect {
+            x: 0,
+            y: 0,
+            width: coded.width,
+            height: coded.height,
+        }];
+        let shared = blitter
+            .copy(&source, &mut target, &whole, None)
+            .map_err(|message| format!("can't copy Chromium's frames: {message}"))
+            .and_then(|()| {
+                target
+                    .planes
+                    .iter()
+                    .map(|_| target.fd.try_clone())
+                    .collect::<Result<Vec<OwnedFd>, _>>()
+                    .map_err(|error| format!("can't share a frame buffer: {error}"))
+            });
+        let fds = match shared {
+            Ok(fds) => fds,
+            Err(message) => {
+                blitter.destroy_target(target);
+                return Some(Err(message));
+            }
+        };
+        let event = Event::FrameCheck {
+            size: coded,
+            fourcc: wire::DRM_FORMAT_ARGB8888,
+            memory: wire::Memory::Dmabuf {
+                modifier: target.modifier,
+                planes: target.planes.clone(),
+            },
+        };
+        check.target = Some(target);
+        Some(Ok((event, fds)))
+    });
+    match checked {
+        Some(Ok((event, fds))) => send(event, fds),
+        Some(Err(reason)) => end_check(Some(reason)),
+        None => {}
+    }
+}
+
+/// Chromium drew the checking page in software, though it asked for GPU
+/// frames: its GPU compositing is off here.
+pub fn check_drew_in_memory() {
+    if with_host(|host| host.check.is_some()) {
+        end_check(Some("Chromium composites without the GPU here".into()));
+    }
+}
+
+/// The UI said whether the compositor imported the checking frame.
+fn frame_checked(imported: bool) {
+    if !with_host(|host| {
+        host.check
+            .as_ref()
+            .is_some_and(|check| check.target.is_some())
+    }) {
+        return;
+    }
+    end_check((!imported).then(|| "the desktop refused the GPU's frames".to_owned()));
+}
+
+/// The check of GPU frames took too long: the frames that would come too
+/// late, or not at all, are drawn in software instead.
+pub fn check_overdue() {
+    let reason = with_host(|host| {
+        let check = host.check.as_ref()?;
+        Some(if check.target.is_some() {
+            "the desktop didn't say whether it imports the GPU's frames"
+        } else if check.loaded {
+            "Chromium drew no frame on the GPU"
+        } else {
+            "the page that checks GPU frames didn't load"
+        })
+    });
+    if let Some(reason) = reason {
+        end_check(Some(reason.into()));
+    }
+}
+
+/// Ends the check of GPU frames with every pane's frames drawn on the GPU,
+/// or in software for `software`'s reason, then handles the requests it
+/// held.
+fn end_check(software: Option<String>) {
+    let ended = with_host(|host| {
+        let check = host.check.take()?;
+        if let (Some(target), Some(blitter)) = (check.target, host.blitter.as_mut()) {
+            blitter.destroy_target(target);
+        }
+        if software.is_some() {
+            host.software.clone_from(&software);
+            // Nothing will be copied on the GPU.
+            host.blitter = None;
+            host.display = None;
+        }
+        let checker = match &host.checker {
+            Some(Checker::Created(browser)) => browser.host(),
+            _ => None,
+        };
+        Some((check.held, checker))
+    });
+    let Some((held, checker)) = ended else {
+        return;
+    };
+    match &software {
+        Some(reason) => eprintln!("cagents-browser: drawing frames in software: {reason}"),
+        None => eprintln!("cagents-browser: the desktop shows Chromium's GPU frames"),
+    }
+    if let Some(checker) = checker {
+        checker.close_browser(1);
+    }
+    for request in held {
+        handle(Some(request));
+    }
 }
 
 /// How long after a pane's page loads its first GPU frame may take before

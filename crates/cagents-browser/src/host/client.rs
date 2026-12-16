@@ -117,6 +117,8 @@ struct HostTask {
     forget: Option<(agent::Profile, u64)>,
     /// Checks that a pane's GPU frames arrived.
     frames: Option<PaneId>,
+    /// Ends the check of GPU frames, if it is still waiting.
+    check: bool,
 }
 
 wrap_task! {
@@ -134,6 +136,8 @@ wrap_task! {
                 host::forget_profile(profile, *generation);
             } else if let Some(pane) = self.task.frames {
                 host::check_frames(pane);
+            } else if self.task.check {
+                host::check_overdue();
             } else {
                 host::handle(self.task.request.clone());
             }
@@ -149,6 +153,7 @@ pub fn task(request: Option<Request>) -> Task {
         release: None,
         forget: None,
         frames: None,
+        check: false,
     })
 }
 
@@ -160,6 +165,7 @@ pub fn release_task(pane: PaneId, generation: u64) -> Task {
         release: Some((pane, generation)),
         forget: None,
         frames: None,
+        check: false,
     })
 }
 
@@ -172,6 +178,7 @@ pub fn forget_task(profile: agent::Profile, generation: u64) -> Task {
         release: None,
         forget: Some((profile, generation)),
         frames: None,
+        check: false,
     })
 }
 
@@ -183,6 +190,20 @@ pub fn frames_task(pane: PaneId) -> Task {
         release: None,
         forget: None,
         frames: Some(pane),
+        check: false,
+    })
+}
+
+/// Ends the check of GPU frames, if it is still waiting: see
+/// [`host::check_overdue`].
+pub fn check_task() -> Task {
+    TaskBuilder::new(HostTask {
+        request: None,
+        quit: false,
+        release: None,
+        forget: None,
+        frames: None,
+        check: true,
     })
 }
 
@@ -194,6 +215,7 @@ pub fn quit_task() -> Task {
         release: None,
         forget: None,
         frames: None,
+        check: false,
     })
 }
 
@@ -1106,5 +1128,116 @@ pub fn client(pane: PaneId, agent: bool) -> Client {
         PermissionBuilder::new(pane),
         ContextMenuBuilder::new(pane),
         DownloadBuilder::new(pane),
+    )
+}
+
+/// The size of the page that checks GPU frames, in pixels.
+pub const CHECK_SIZE: i32 = 64;
+
+wrap_render_handler! {
+    struct CheckRenderBuilder {}
+
+    impl RenderHandler {
+        fn view_rect(&self, _browser: Option<&mut Browser>, rect: Option<&mut Rect>) {
+            if let Some(rect) = rect {
+                *rect = Rect { x: 0, y: 0, width: CHECK_SIZE, height: CHECK_SIZE };
+            }
+        }
+
+        fn screen_info(
+            &self,
+            _browser: Option<&mut Browser>,
+            screen_info: Option<&mut ScreenInfo>,
+        ) -> ::std::os::raw::c_int {
+            let Some(screen_info) = screen_info else { return 0 };
+            screen_info.device_scale_factor = 1.0;
+            screen_info.rect = Rect { x: 0, y: 0, width: CHECK_SIZE, height: CHECK_SIZE };
+            screen_info.available_rect = screen_info.rect.clone();
+            1
+        }
+
+        fn on_paint(
+            &self,
+            _browser: Option<&mut Browser>,
+            type_: PaintElementType,
+            _dirty_rects: Option<&[Rect]>,
+            _buffer: *const u8,
+            _width: ::std::os::raw::c_int,
+            _height: ::std::os::raw::c_int,
+        ) {
+            if type_ == PaintElementType::VIEW {
+                host::check_drew_in_memory();
+            }
+        }
+
+        fn on_accelerated_paint(
+            &self,
+            _browser: Option<&mut Browser>,
+            type_: PaintElementType,
+            _dirty_rects: Option<&[Rect]>,
+            info: Option<&AcceleratedPaintInfo>,
+        ) {
+            if let Some(info) = info.filter(|_| type_ == PaintElementType::VIEW) {
+                host::check_drew(info);
+            }
+        }
+    }
+}
+
+wrap_life_span_handler! {
+    struct CheckLifeSpanBuilder {}
+
+    impl LifeSpanHandler {
+        fn on_after_created(&self, browser: Option<&mut Browser>) {
+            if let Some(browser) = browser {
+                host::check_created(browser.clone());
+            }
+        }
+
+        fn on_before_close(&self, _browser: Option<&mut Browser>) {
+            host::check_closed();
+        }
+    }
+}
+
+wrap_load_handler! {
+    struct CheckLoadBuilder {}
+
+    impl LoadHandler {
+        fn on_loading_state_change(
+            &self,
+            _browser: Option<&mut Browser>,
+            is_loading: ::std::os::raw::c_int,
+            _can_go_back: ::std::os::raw::c_int,
+            _can_go_forward: ::std::os::raw::c_int,
+        ) {
+            if is_loading == 0 {
+                host::check_loaded();
+            }
+        }
+    }
+}
+
+wrap_client! {
+    struct CheckClientBuilder {
+        render: RenderHandler,
+        life_span: LifeSpanHandler,
+        load: LoadHandler,
+    }
+
+    impl Client {
+        fn render_handler(&self) -> Option<RenderHandler> { Some(self.render.clone()) }
+        fn life_span_handler(&self) -> Option<LifeSpanHandler> { Some(self.life_span.clone()) }
+        fn load_handler(&self) -> Option<LoadHandler> { Some(self.load.clone()) }
+    }
+}
+
+/// The client of the browser that checks, before any pane opens, whether
+/// Chromium draws GPU frames here: see [`host::check_frames_here`].
+pub fn check_client() -> Client {
+    CheckClientBuilder::new(
+        CheckRenderBuilder::new(),
+        CheckLifeSpanBuilder::new(),
+        CheckLoadBuilder::new(),
     )
 }
