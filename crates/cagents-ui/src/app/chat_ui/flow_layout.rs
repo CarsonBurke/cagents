@@ -1621,10 +1621,7 @@ impl Prepared {
             }
             let mut left = f32::INFINITY;
             let mut right = f32::NEG_INFINITY;
-            if let Some(glyphs) = self
-                .snapshot
-                .glyphs_in_x(row, f32::NEG_INFINITY, f32::INFINITY)
-            {
+            if let Some(glyphs) = self.snapshot.glyphs(row) {
                 for (_, glyph) in glyphs {
                     if spans.contains(&glyph.metadata) {
                         left = left.min(glyph.x.min(glyph.x + glyph.w));
@@ -1969,6 +1966,52 @@ fn flow_hits_links_and_find_bounds_use_the_original_full_context_source() {
             assert_eq!(bounds.x.to_bits(), glyph.x.min(glyph.x + glyph.w).to_bits());
         }
     }
+}
+
+#[test]
+fn flow_link_bounds_spans_full_multi_span_link_on_visual_line() {
+    let url: markdown::Uri = Arc::from("https://github.com/acme/widgets/pull/17539");
+    let spans: Arc<[Span<'static, markdown::Uri>]> = vec![
+        Span::new("See "),
+        Span::new("\u{2007}\u{2007}").link(url.clone()),
+        Span::new("#17539").link(url),
+        Span::new(", the job that lists accounts."),
+    ]
+    .into();
+    let prepared = Prepared::new(
+        &spans,
+        iced::Pixels(16.0),
+        iced::Font::DEFAULT,
+        400.0,
+        iced::widget::text::Wrapping::WordOrGlyph,
+    );
+    let line_top = prepared.snapshot.line_top(0).unwrap();
+    let line_height = prepared.snapshot.line_height(0).unwrap();
+    let glyphs: Vec<_> = prepared.snapshot.glyphs(0).unwrap().collect();
+    let glyph_span = glyphs.iter().find(|(_, g)| g.metadata == 1).unwrap().1;
+    let label_span = glyphs.iter().find(|(_, g)| g.metadata == 2).unwrap().1;
+
+    let from_glyph = prepared
+        .link_bounds(
+            1..3,
+            iced::Point::new(glyph_span.x + glyph_span.w * 0.5, line_top + 2.0),
+        )
+        .expect("glyph span yields link bounds");
+    let from_label = prepared
+        .link_bounds(
+            1..3,
+            iced::Point::new(label_span.x + label_span.w * 0.5, line_top + 2.0),
+        )
+        .expect("label span yields link bounds");
+
+    assert_eq!(from_glyph, from_label);
+    assert_eq!(from_glyph.y, line_top);
+    assert_eq!(from_glyph.height, line_height);
+    assert!(
+        from_glyph.width > label_span.w,
+        "anchor must span both glyph and label spans, got width {}",
+        from_glyph.width
+    );
 }
 
 #[test]

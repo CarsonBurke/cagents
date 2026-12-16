@@ -49,11 +49,20 @@ pub(super) fn view(card: &Card, now_ms: u64) -> Element<'static, Message> {
         .into()
 }
 
+fn card_title(card: &Card) -> Option<&str> {
+    card.title
+        .as_deref()
+        .map(str::trim)
+        .filter(|title| !title.is_empty())
+}
+
 /// Title-first header with bare state glyph and compact icon actions, followed
 /// by muted repository/number/updated metadata and author/branches byline.
 fn summary(card: &Card, now_ms: u64) -> Element<'static, Message> {
     let reference = format!("{} #{}", card.repository, card.number);
-    let heading_text = card.title.clone().unwrap_or_else(|| reference.clone());
+    let heading_text = card_title(card)
+        .map(str::to_owned)
+        .unwrap_or_else(|| reference.clone());
 
     let state_icon = widget::container(crate::ui_controls::named_reference_state_glyph(
         card.kind,
@@ -103,7 +112,7 @@ fn summary(card: &Card, now_ms: u64) -> Element<'static, Message> {
 /// plus a disambiguating word only for issue states that share a glyph.
 fn meta_line(card: &Card, now_ms: u64) -> Option<String> {
     let mut parts = Vec::with_capacity(3);
-    if card.title.is_some() {
+    if card_title(card).is_some() {
         parts.push(format!("{} #{}", card.repository, card.number));
     }
     if let Some(state @ ReferenceState::Issue(IssueState::NotPlanned | IssueState::Duplicate)) =
@@ -638,6 +647,16 @@ mod tests {
         card.relation = None;
         card.places = Arc::from([]);
 
+        assert_eq!(meta_line(&card, 10_000), None);
+        let texts = accessible_texts(&card, 10_000);
+        let ref_count = texts
+            .iter()
+            .filter(|text| *text == "acme/widgets #17539")
+            .count();
+        assert_eq!(ref_count, 1);
+
+        // Blank/whitespace titles also fall back cleanly to the reference.
+        card.title = Some("   ".into());
         assert_eq!(meta_line(&card, 10_000), None);
         let texts = accessible_texts(&card, 10_000);
         let ref_count = texts

@@ -176,8 +176,8 @@ pub fn place_for_anchor(anchor: Rectangle, size: Size, bounds: Size) -> Point {
 
     let above = anchor.y - GAP - size.height;
     let below = anchor.y + anchor.height + GAP;
-    let fits_above = above >= MARGIN;
-    let fits_below = below + size.height <= bounds.height - MARGIN;
+    let fits_above = above >= MARGIN && above <= max_y;
+    let fits_below = below >= MARGIN && below <= max_y;
 
     if fits_above {
         return Point::new(clamp_x(anchor.x), above);
@@ -404,6 +404,13 @@ mod tests {
         let left = place_for_anchor(right_anchor, card, short_window);
         assert_eq!(left.x, right_anchor.x - GAP - card.width);
         assert!(left.x + card.width <= right_anchor.x);
+
+        // An anchor that scrolled past the viewport edge during leave grace
+        // still keeps the card inside the window margins.
+        let off_bottom = place_for_anchor(at(100.0, 900.0), card, Size::new(1000.0, 600.0));
+        assert!(off_bottom.y >= MARGIN && off_bottom.y + card.height <= 600.0 - MARGIN);
+        let off_top = place_for_anchor(at(100.0, -200.0), card, Size::new(1000.0, 600.0));
+        assert!(off_top.y >= MARGIN && off_top.y + card.height <= 600.0 - MARGIN);
     }
 
     #[test]
