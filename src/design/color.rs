@@ -146,6 +146,176 @@ pub fn component_rule(theme: &Theme) -> Color {
     component_rule_on(theme, theme.current_container().component.base.into())
 }
 
+/// The crisp 1px border of a floating [`elevated`](crate::design::elevated)
+/// surface (popover, select menu). Defined directly off [`floating_fill`] so
+/// dark popovers do not melt into the dark pane beneath them.
+pub fn elevated_border(theme: &Theme) -> Color {
+    if theme.cosmic().is_high_contrast {
+        return component_rule(theme);
+    }
+    let surface = super::floating_fill(theme);
+    let on: Color = theme.current_container().component.on.into();
+    let strength = if theme.cosmic().is_dark { 0.14 } else { 0.13 };
+    mix(surface, on, strength)
+}
+
+/// Resting background of a selected option row in a picker, menu, or select
+/// dropdown: a subtle accent-tinted wash blended with ink so the chosen item
+/// reads unmistakably at rest without shouting, across both dark and light
+/// themes.
+pub fn selected_option_fill(theme: &Theme) -> Color {
+    let accent = accent_color(theme);
+    let on: Color = theme.current_container().on.into();
+    let (accent_alpha, ink_alpha) = if theme.cosmic().is_dark {
+        (0.14, 0.04)
+    } else {
+        (0.10, 0.03)
+    };
+    let alpha = 1.0 - (1.0 - ink_alpha) * (1.0 - accent_alpha);
+    let blend = |u: f32, o: f32| (u * ink_alpha * (1.0 - accent_alpha) + o * accent_alpha) / alpha;
+    Color {
+        r: blend(on.r, accent.r),
+        g: blend(on.g, accent.g),
+        b: blend(on.b, accent.b),
+        a: alpha,
+    }
+}
+
+/// Hover background over an already-selected option row.
+pub fn selected_option_hover_fill(theme: &Theme) -> Color {
+    let accent = accent_color(theme);
+    let on: Color = theme.current_container().on.into();
+    let (accent_alpha, ink_alpha) = if theme.cosmic().is_dark {
+        (0.20, 0.06)
+    } else {
+        (0.15, 0.05)
+    };
+    let alpha = 1.0 - (1.0 - ink_alpha) * (1.0 - accent_alpha);
+    let blend = |u: f32, o: f32| (u * ink_alpha * (1.0 - accent_alpha) + o * accent_alpha) / alpha;
+    Color {
+        r: blend(on.r, accent.r),
+        g: blend(on.g, accent.g),
+        b: blend(on.b, accent.b),
+        a: alpha,
+    }
+}
+
+/// Hover background for an unselected option row.
+pub fn option_hover_fill(theme: &Theme) -> Color {
+    ink_tint(theme, if theme.cosmic().is_dark { 0.075 } else { 0.055 })
+}
+
+/// Recessed track behind a segmented control or segmented filter strip.
+/// Darkens cleanly on dark surfaces (including popovers) and steps into a
+/// soft cool recess on light surfaces.
+pub fn segment_well_fill(theme: &Theme) -> Color {
+    if theme.cosmic().is_dark {
+        Color::from_rgba(0.0, 0.0, 0.0, 0.30)
+    } else {
+        Color::from_rgba(0.0, 0.0, 0.0, 0.065)
+    }
+}
+
+/// Subtle 1px edge framing a segmented control's recessed track.
+pub fn segment_well_border(theme: &Theme) -> Color {
+    ink_tint(theme, 0.08)
+}
+
+/// Elevated thumb fill of the active segment in a segmented control or filter
+/// tab bar. Opaque and crisply lifted off [`segment_well_fill`] so the active
+/// choice reads immediately without loud neon fills.
+pub fn segment_thumb_fill(theme: &Theme) -> Color {
+    let on: Color = theme.current_container().on.into();
+    if theme.cosmic().is_dark {
+        mix(super::floating_fill(theme), on, 0.11)
+    } else {
+        Color::WHITE
+    }
+}
+
+/// Subtle 1px highlight edge around the elevated active segment thumb.
+pub fn segment_thumb_border(theme: &Theme) -> Color {
+    if theme.cosmic().is_dark {
+        ink_tint(theme, 0.15)
+    } else {
+        ink_tint(theme, 0.11)
+    }
+}
+
+/// Tactile resting surface of a bordered form trigger (e.g. a Select control).
+pub fn control_surface_fill(theme: &Theme) -> Color {
+    let on: Color = theme.current_container().on.into();
+    if theme.cosmic().is_dark {
+        mix(base(theme), on, 0.055)
+    } else {
+        mix(Color::WHITE, base(theme), 0.12)
+    }
+}
+
+/// Hover fill of a bordered form trigger.
+pub fn control_surface_hover_fill(theme: &Theme) -> Color {
+    let on: Color = theme.current_container().on.into();
+    if theme.cosmic().is_dark {
+        mix(base(theme), on, 0.10)
+    } else {
+        mix(base(theme), on, 0.045)
+    }
+}
+
+/// Resting 1px border of a bordered form trigger.
+pub fn control_surface_border(theme: &Theme) -> Color {
+    let on: Color = theme.current_container().on.into();
+    mix(
+        base(theme),
+        on,
+        if theme.cosmic().is_dark { 0.15 } else { 0.16 },
+    )
+}
+
+/// Accent-tinted wash for a count pill or inline tag inside a selected tab or
+/// option row (e.g. `All 11` or `Default`), giving crisp separation instead of
+/// grey-on-grey mud.
+pub fn selected_badge_fill(theme: &Theme) -> Color {
+    let mut color = accent_color(theme);
+    color.a *= if theme.cosmic().is_dark { 0.19 } else { 0.13 };
+    color
+}
+
+/// Accessible text color inside [`selected_badge_fill`], guaranteed WCAG AA
+/// (≥ 4.5:1) against pane, popover, and elevated [`segment_thumb_fill`]
+/// surfaces.
+pub fn selected_badge_text(theme: &Theme) -> Color {
+    let tone = accent_color(theme);
+    let wash = if theme.cosmic().is_dark { 0.19 } else { 0.13 };
+    let container = theme.current_container();
+    let grounds = [
+        container.base.into(),
+        container.component.base.into(),
+        segment_thumb_fill(theme),
+    ]
+    .map(|surface: Color| luminance(mix(surface, tone, wash)));
+    let legible = |color: Color| {
+        let l = luminance(color);
+        grounds
+            .iter()
+            .all(|&ground| luminance_contrast(l, ground) >= TEXT_CONTRAST)
+    };
+    if legible(tone) {
+        return tone;
+    }
+    let ink: Color = container.on.into();
+    let (mut short, mut enough) = (0.0, 1.0);
+    for _ in 0..10 {
+        let share = (short + enough) / 2.0;
+        if legible(mix(tone, ink, share)) {
+            enough = share;
+        } else {
+            short = share;
+        }
+    }
+    mix(tone, ink, enough)
+}
+
 /// [`component_rule`] for an edge drawn over `surface` on a component, such
 /// as a selected row's tint, so it stands off that surface as far as it would
 /// off the component's own.
@@ -739,6 +909,50 @@ mod tests {
             close(translucent, Color::from_rgb(0.4, 0.4, 0.4)),
             "{translucent:?}"
         );
+    }
+
+    /// Every upgraded selection and segmented-control token preserves WCAG AA
+    /// text contrast (4.5:1) and clear surface separation in both dark and
+    /// light themes.
+    #[test]
+    fn upgraded_selection_and_segment_tokens_keep_wcag_aa_contrast() {
+        for theme in [Theme::dark(), Theme::light()] {
+            let ink: Color = theme.current_container().on.into();
+            let floating = crate::design::floating_fill(&theme);
+            let sel_opt = selected_option_fill(&theme);
+            let sel_ground = mix(floating, Color { a: 1.0, ..sel_opt }, sel_opt.a);
+            assert!(
+                contrast(ink, sel_ground) >= 4.5,
+                "primary text on selected_option_fill: {}",
+                contrast(ink, sel_ground)
+            );
+            let thumb = segment_thumb_fill(&theme);
+            assert!(
+                contrast(ink, thumb) >= 4.5,
+                "primary text on segment_thumb_fill: {}",
+                contrast(ink, thumb)
+            );
+            let badge_fill = selected_badge_fill(&theme);
+            let badge_ground = mix(
+                thumb,
+                Color {
+                    a: 1.0,
+                    ..badge_fill
+                },
+                badge_fill.a,
+            );
+            assert!(
+                contrast(selected_badge_text(&theme), badge_ground) >= 4.5,
+                "selected_badge_text on badge wash: {}",
+                contrast(selected_badge_text(&theme), badge_ground)
+            );
+            let trigger = control_surface_fill(&theme);
+            assert!(
+                contrast(ink, trigger) >= 4.5,
+                "primary text on control_surface_fill: {}",
+                contrast(ink, trigger)
+            );
+        }
     }
 
     /// Detailed budget bars share these thresholds, so a budget that has

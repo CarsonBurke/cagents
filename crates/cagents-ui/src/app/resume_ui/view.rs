@@ -903,17 +903,23 @@ pub(super) fn resume_reaches<'a>(scope: &Scope, counts: &[usize; 3]) -> Element<
         scope
             .reaches()
             .map(|reach| {
+                let selected = reach == scope.reach;
                 let count = counts[reach.index()].to_string();
                 // As a scan finds conversations, the counts climb; each
                 // segment keeps room for three digits, so the others don't
                 // shuffle along the bar while it does.
                 let room = "0".repeat(count.len().max(3));
                 let counted = |count: String| -> Element<'a, Message> {
+                    let label = if selected {
+                        design::heading(scope.label(reach))
+                    } else {
+                        design::body(scope.label(reach))
+                    };
                     widget::row::with_children(vec![
-                        design::body(scope.label(reach)).into(),
-                        crate::ui_controls::count_badge(count, Default::default()),
+                        label.into(),
+                        crate::ui_controls::filter_count_badge(count, selected),
                     ])
-                    .spacing(space::XS)
+                    .spacing(space::XS + space::XXS)
                     .align_y(Alignment::Center)
                     .into()
                 };
@@ -938,15 +944,13 @@ pub(super) fn resume_reaches<'a>(scope: &Scope, counts: &[usize; 3]) -> Element<
                 ));
                 widget::button::custom(
                     widget::row::with_children(contents)
-                        .spacing(space::XXS)
+                        .spacing(space::XS)
                         .align_y(Alignment::Center),
                 )
                 .name(format!("Show conversations from {}", scope.label(reach)))
-                .padding([space::XXS, space::S])
-                .class(crate::ui_controls::control_style(
-                    reach == scope.reach,
-                    None,
-                ))
+                .selected(selected)
+                .padding([space::XXS + 1.0, space::S + space::XXS])
+                .class(crate::ui_controls::segment_button_style(selected))
                 .on_press(Message::ResumeConversation(Action::Reach(reach)))
                 .into()
             })

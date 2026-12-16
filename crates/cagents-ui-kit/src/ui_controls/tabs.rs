@@ -304,7 +304,14 @@ fn tab_button<'a, Message: Clone + 'a>(
         .spacing(space::S)
         .align_y(iced::Alignment::Center);
     let label = if compact {
-        design::caption(label)
+        let caption = design::caption(label);
+        if selected {
+            caption.font(design::heading_font())
+        } else {
+            caption
+        }
+    } else if selected {
+        design::heading(label)
     } else {
         design::body(label)
     };
@@ -315,6 +322,11 @@ fn tab_button<'a, Message: Clone + 'a>(
         None => description,
     };
     if let Some((count, tone)) = count {
+        let tone = if selected && tone == crate::ui_controls::CountTone::Neutral {
+            crate::ui_controls::CountTone::Selected
+        } else {
+            tone
+        };
         content = content.push(crate::ui_controls::count_badge(count, tone));
     }
     let mut button = widget::button::custom(widget::container(content).center_y(Length::Fill))

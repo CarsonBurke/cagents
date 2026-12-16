@@ -100,6 +100,10 @@ pub enum CountTone {
     /// find in a column of names. The projects rail's unread pill wears the
     /// same fill and ink.
     Accent,
+    /// Inside an active filter tab or selected chip (`All 11`), where a soft
+    /// accent wash keeps the pill crisp on top of an elevated thumb instead
+    /// of grey-on-grey mud.
+    Selected,
 }
 
 /// The ink of a count or figure drawn on the theme's accent fill.
@@ -153,6 +157,32 @@ pub fn count_badge<'a, Message: 'a>(
             text_size: design::TEXT_CAPTION - 0.5,
             font: cosmic::font::semibold(),
             inset: COUNT_BADGE_PADDING,
+            ring: None,
+        },
+        move |theme| count_badge_paint(theme, tone),
+    )
+}
+
+/// A breathable count pill for filter tabs and segmented strips (`All 11`,
+/// `Claude Code 7`). Uses 18px height, balanced horizontal padding, and upgrades
+/// to [`CountTone::Selected`] on the active segment so active vs. inactive
+/// hierarchy stays razor-sharp in both dark and light themes.
+pub fn filter_count_badge<'a, Message: 'a>(
+    count: impl Into<Cow<'a, str>> + 'a,
+    selected: bool,
+) -> Element<'a, Message> {
+    let tone = if selected {
+        CountTone::Selected
+    } else {
+        CountTone::Neutral
+    };
+    count_pill(
+        count,
+        CountShape {
+            height: 18.0,
+            text_size: design::TEXT_CAPTION,
+            font: cosmic::font::semibold(),
+            inset: 5.5,
             ring: None,
         },
         move |theme| count_badge_paint(theme, tone),
@@ -247,6 +277,10 @@ fn count_badge_paint(theme: &Theme, tone: CountTone) -> (iced::Color, Option<ice
         // The control's own label colour carries through.
         CountTone::OnAccent => (iced::Color::from_rgba(0.0, 0.0, 0.0, 0.2), None),
         CountTone::Accent => (design::accent_color(theme), Some(on_accent_color(theme))),
+        CountTone::Selected => (
+            design::selected_badge_fill(theme),
+            Some(design::selected_badge_text(theme)),
+        ),
     }
 }
 

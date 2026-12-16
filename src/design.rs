@@ -196,9 +196,20 @@ pub fn with_both_rails(padding: Padding) -> Padding {
 /// than a ceiling because a popup's content is free to fill the space it is
 /// given, and a panel that hugged its widest row would change width with
 /// every keystroke of the query.
-pub const MODEL_POPUP_WIDTH: f32 = 280.0;
+pub const MODEL_POPUP_WIDTH: f32 = 296.0;
 /// How tall the model list is allowed to grow before it scrolls.
 pub const MODEL_POPUP_CEILING: f32 = 280.0;
+/// How wide the permissions popover grows before capping.
+pub const PERMISSIONS_POPOVER_WIDTH: f32 = 380.0;
+
+/// Canonical layout rhythm shared by structured popovers (pickers, menus,
+/// option lists) so headers, search fields, tabs, section labels, rows and
+/// footers snap to one alignment grid and keep concentric corner radii
+/// (`RADIUS_M - POPOVER_INSET == RADIUS_S`).
+pub const POPOVER_INSET: f32 = space::XS;
+pub const POPOVER_ROW_INSET_X: f32 = space::S;
+pub const POPOVER_ROW_GAP: f32 = space::XXS;
+pub const POPOVER_SECTION_GAP: f32 = space::S;
 
 /// The leading and trailing inset of a header toolbar, and the gap between the
 /// control groups inside it.
@@ -251,23 +262,43 @@ pub fn elevated() -> cosmic::theme::Container<'static> {
             text_color: Some(component.on.into()),
             icon_color: Some(component.on.into()),
             border: iced::Border {
-                color: component_rule(theme),
+                color: elevated_border(theme),
                 width: BORDER_WIDTH,
                 radius: RADIUS_M.into(),
             },
-            shadow: ELEVATION,
+            shadow: elevation_shadow(theme),
             ..Default::default()
         }
     })
 }
 
-/// The shadow under an [`elevated`] surface. Black at this strength reads as
-/// depth on a dark theme and stays a soft edge on a light one.
+/// The shadow under an [`elevated`] surface. Kept as a constant for callers
+/// without a theme handle; prefer [`elevation_shadow`] so dark and light
+/// surfaces get appropriately calibrated depth.
 pub const ELEVATION: iced::Shadow = iced::Shadow {
-    color: Color::from_rgba(0.0, 0.0, 0.0, 0.24),
-    offset: iced::Vector::new(0.0, 4.0),
-    blur_radius: 16.0,
+    color: Color::from_rgba(0.0, 0.0, 0.0, 0.36),
+    offset: iced::Vector::new(0.0, 6.0),
+    blur_radius: 20.0,
 };
+
+/// Theme-calibrated elevation shadow for floating surfaces (popovers, select
+/// menus, floating panels). Dark themes need deeper alpha to separate a dark
+/// elevated card from a dark pane; light themes stay crisp and airy.
+pub fn elevation_shadow(theme: &Theme) -> iced::Shadow {
+    if theme.cosmic().is_dark {
+        iced::Shadow {
+            color: Color::from_rgba(0.0, 0.0, 0.0, 0.48),
+            offset: iced::Vector::new(0.0, 8.0),
+            blur_radius: 24.0,
+        }
+    } else {
+        iced::Shadow {
+            color: Color::from_rgba(0.0, 0.0, 0.0, 0.14),
+            offset: iced::Vector::new(0.0, 6.0),
+            blur_radius: 20.0,
+        }
+    }
+}
 
 /// A pane docked against the window's leading edge, on COSMIC's Primary
 /// layer.
@@ -331,7 +362,7 @@ pub fn floating_primary_layer<'a, Message: 'static>(
                     radius: RADIUS_M.into(),
                     ..iced::Border::default()
                 },
-                shadow: ELEVATION,
+                shadow: elevation_shadow(theme),
                 ..cosmic::theme::Container::primary(theme.cosmic(), theme.transparent)
             }
         }))

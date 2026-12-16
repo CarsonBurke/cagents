@@ -6433,13 +6433,18 @@ fn footer_picker_rows_center_single_lines_and_subtitled_blocks() {
     }
 
     let renderer = crate::app::tests::headless_renderer();
+    let two_line_height = design::LINE_BODY
+        + space::XXS
+        + design::LINE_OPTION_DESCRIPTION
+        + 2.0 * (space::XS + space::XXS);
     for (detail, height, text_lines) in [
         (None, design::DENSE_ROW_HEIGHT, 1),
-        (Some("model-id"), design::list::TWO_LINE_HEIGHT, 2),
+        (Some("model-id"), two_line_height, 2),
     ] {
         let mut row = picker_choice_row(
             "High".into(),
             detail.map(Cow::Borrowed),
+            None,
             false,
             "High".into(),
             widget::Id::unique(),
@@ -6456,18 +6461,21 @@ fn footer_picker_rows_center_single_lines_and_subtitled_blocks() {
         let icon = parts
             .iter()
             .find(|part| {
-                part.width == f32::from(design::ROW_ICON_SIZE)
-                    && part.height == f32::from(design::ROW_ICON_SIZE)
+                part.width == f32::from(design::LEADING_ICON_SIZE)
+                    && part.height == f32::from(design::LEADING_ICON_SIZE)
             })
             .expect("selected check mark");
-        assert_eq!(icon.x + icon.width, width - step::GAP_S);
+        assert_eq!(icon.x + icon.width, width - design::POPOVER_ROW_INSET_X);
         assert!((icon.center_y() - height / 2.0).abs() <= 0.5);
         let text: Vec<_> = parts
             .iter()
             .filter(|part| part.x + part.width <= icon.x)
             .collect();
         assert_eq!(text.len(), text_lines);
-        assert!(text.iter().all(|part| part.x == step::GAP_S));
+        assert!(
+            text.iter()
+                .all(|part| part.x == design::POPOVER_ROW_INSET_X)
+        );
         let top = text.iter().map(|part| part.y).fold(f32::INFINITY, f32::min);
         let bottom = text
             .iter()
@@ -6534,16 +6542,11 @@ fn footer_model_picker_bounds_reasoning_with_and_without_fast_mode() {
             );
             let mut menu = runtime.model_search(Vec::new()).expect("open model picker");
             let (mut tree, node) = laid_out(&mut menu, &renderer, iced::Size::new(width, 900.0));
-            // The rail, its rule, and the list beside it at the list's own
-            // width, whatever room the window leaves.
+            // A single-provider started conversation omits the provider rail
+            // and renders at the list's own width plus the inner inset.
             assert_eq!(
                 node.size().width,
-                MODEL_RAIL_BAR
-                    + space::XXS
-                    + MODEL_RAIL_TILE
-                    + 2.0 * step::GAP_XS
-                    + design::BORDER_WIDTH
-                    + design::MODEL_POPUP_WIDTH
+                design::MODEL_POPUP_WIDTH + 2.0 * space::XXS
             );
             let choices = operated(
                 &mut menu,
@@ -6573,7 +6576,11 @@ fn footer_model_picker_bounds_reasoning_with_and_without_fast_mode() {
                     .1
             };
             let model = bounds(&selected);
-            assert_eq!(model.height, design::list::TWO_LINE_HEIGHT);
+            assert_eq!(
+                model.height,
+                design::DENSE_ROW_HEIGHT,
+                "redundant slugs like claude-sonnet-4-5 under Claude Sonnet 4.5 stay single-line"
+            );
             assert_eq!(
                 bounds(&plain).height,
                 design::DENSE_ROW_HEIGHT,
@@ -6599,7 +6606,10 @@ fn footer_model_picker_bounds_reasoning_with_and_without_fast_mode() {
                     (next.y, next.height),
                     "segments share one row"
                 );
-                assert_eq!(previous.x + previous.width, next.x, "segments abut");
+                assert!(
+                    ((previous.x + previous.width + space::XXS) - next.x).abs() < 0.01,
+                    "segments are spaced by space::XXS"
+                );
                 assert!(next.width > 0.0);
             }
         }
@@ -12621,19 +12631,11 @@ fn every_providers_default_names_the_model_it_resolves_to() {
         let at = texts.iter().position(|text| text == heading).unwrap();
         texts[at + 1..].iter().take(2).cloned().collect::<Vec<_>>()
     };
-    assert_eq!(
-        after("ChatGPT"),
-        ["Default (GPT-5.5)", "GPT-5.4"],
-        "{texts:?}"
-    );
-    assert_eq!(
-        after("Claude"),
-        ["Default (Opus 5.5)", "Opus 5.5"],
-        "{texts:?}"
-    );
+    assert_eq!(after("ChatGPT"), ["GPT-5.5", "Default"], "{texts:?}");
+    assert_eq!(after("Claude"), ["Opus 5.5", "Default"], "{texts:?}");
     assert_eq!(
         after("Antigravity"),
-        ["Default (Gemini 4 Neon)", "Gemini 4 Neon"],
+        ["Gemini 4 Neon", "Default"],
         "{texts:?}"
     );
     assert_eq!(
@@ -14856,8 +14858,6 @@ fn a_new_accent_builds_the_transcript_rows_again() {
 /// bounds, and the accessible name and description of everything named.
 struct PickerLayout {
     controls: Vec<(widget::Id, iced::Rectangle)>,
-    /// The controls Tab stops at.
-    stops: Vec<widget::Id>,
     names: Vec<(String, Option<String>)>,
 }
 
@@ -14877,7 +14877,7 @@ impl PickerLayout {
             widget::{Operation, Tree, operation::Focusable},
         };
         #[derive(Default)]
-        struct Controls(Vec<(widget::Id, iced::Rectangle)>, Vec<widget::Id>);
+        struct Controls(Vec<(widget::Id, iced::Rectangle)>);
         impl Operation for Controls {
             fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
                 visit(self);
@@ -14886,13 +14886,10 @@ impl PickerLayout {
                 &mut self,
                 id: Option<&widget::Id>,
                 bounds: iced::Rectangle,
-                state: &mut dyn Focusable,
+                _state: &mut dyn Focusable,
             ) {
                 if let Some(id) = id {
                     self.0.push((id.clone(), bounds));
-                    if state.is_focus_stop() {
-                        self.1.push(id.clone());
-                    }
                 }
             }
         }
@@ -14944,7 +14941,6 @@ impl PickerLayout {
         (
             Self {
                 controls: controls.0,
-                stops: controls.1,
                 names,
             },
             messages,
@@ -15253,7 +15249,7 @@ fn repeated_completions_are_distinct_options() {
 }
 
 /// A started conversation can switch only among its own provider's models,
-/// so its rail holds that provider alone, selected.
+/// so it omits the redundant provider rail and lists only its own models.
 #[test]
 fn a_started_conversations_rail_holds_only_its_provider() {
     let codex = [model("gpt-5.5", "GPT-5.5")];
@@ -15270,17 +15266,34 @@ fn a_started_conversations_rail_holds_only_its_provider() {
         .model_search(picker_offers(&codex, &claude).into())
         .expect("open model picker");
     let laid = PickerLayout::of(&mut menu);
-    // It has nothing to switch to, so it names whose models these are
-    // without being a control to press.
-    assert_eq!(laid.description("Claude"), Some("Showing its models"));
     assert!(!laid.names.iter().any(|(name, _)| name == "ChatGPT"));
     let tile = card_control_id(card, "chat-model-rail-Claude");
-    assert!(laid.mounts(&tile));
-    assert!(!laid.stops.contains(&tile));
+    assert!(
+        !laid.mounts(&tile),
+        "a single-provider picker omits the redundant provider rail"
+    );
     assert!(laid.mounts(&card_control_id(
         card,
         "chat-model-choice-Claude-named-claude-sonnet-4-5"
     )));
+}
+
+#[test]
+fn redundant_model_ids_are_suppressed_while_informative_ids_stay() {
+    assert!(redundant_model_id("Opus 5.5", "opus"));
+    assert!(redundant_model_id("Fable 5.2", "fable"));
+    assert!(redundant_model_id("Sonnet 5.5", "sonnet"));
+    assert!(redundant_model_id("Haiku 5.5", "haiku"));
+    assert!(redundant_model_id("Fable 5.1", "claude-fable-5-1"));
+    assert!(!redundant_model_id(
+        "Haiku 4.5",
+        "claude-haiku-4-5-20251001"
+    ));
+    assert_eq!(
+        default_display_parts("Default (Opus 5.5)"),
+        Some("Opus 5.5")
+    );
+    assert_eq!(default_display_parts("Default model"), None);
 }
 
 /// Reasoning effort is one segmented control: each level a segment named in

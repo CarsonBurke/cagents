@@ -145,6 +145,31 @@ pub fn section_heading<'a>(text: impl Into<Cow<'a, str>> + 'a) -> ShellText<'a> 
         .class(cosmic::theme::Text::Custom(muted_text))
 }
 
+/// The compact line box of an option row's secondary description.
+pub const LINE_OPTION_DESCRIPTION: f32 = 15.0;
+
+/// A concise secondary line under a selectable option's title (permission
+/// mode explanation, model identifier). Uses [`secondary_text`](super::secondary_text)
+/// so titles and descriptions have clear typographic hierarchy while keeping
+/// WCAG AA contrast.
+pub fn option_description<'a>(text: impl Into<Cow<'a, str>> + 'a) -> ShellText<'a> {
+    cosmic::widget::text::body(text)
+        .size(11.5)
+        .line_height(LineHeight::Absolute(LINE_OPTION_DESCRIPTION.into()))
+        .class(cosmic::theme::Text::Custom(super::secondary_text))
+}
+
+/// A compact section label inside a popover or dropdown (`Permission mode`,
+/// `Reasoning effort`): medium weight in [`secondary_text`](super::secondary_text)
+/// so it groups controls cleanly without competing with option titles.
+pub fn popover_section_label<'a>(text: impl Into<Cow<'a, str>> + 'a) -> ShellText<'a> {
+    cosmic::widget::text::body(text)
+        .size(11.5)
+        .line_height(LineHeight::Absolute(LINE_OPTION_DESCRIPTION.into()))
+        .font(heading_font())
+        .class(cosmic::theme::Text::Custom(super::secondary_text))
+}
+
 /// The name of a dialog, a form or a section of a page.
 pub fn title<'a>(text: impl Into<Cow<'a, str>> + 'a) -> ShellText<'a> {
     cosmic::widget::text::body(text)

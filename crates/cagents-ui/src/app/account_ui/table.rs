@@ -778,23 +778,10 @@ fn provider_chips<'a>(
     shown: Option<Provider>,
 ) -> Element<'a, Message> {
     let chip = |label: &'static str, count: usize, choice: Option<Provider>, name: String| {
-        let selected = shown == choice;
-        widget::button::custom(
-            widget::row::with_children(vec![
-                design::body(label)
-                    .wrapping(cosmic::iced::widget::text::Wrapping::None)
-                    .into(),
-                crate::ui_controls::count_badge(count.to_string(), Default::default()),
-            ])
-            .spacing(space::XS)
-            .align_y(Alignment::Center),
-        )
-        .name(name)
-        .selected(selected)
-        .padding([space::XXS, space::S])
-        .class(crate::ui_controls::control_style(selected, None))
-        .on_press(Message::AccountUi(Action::Filter(choice)))
-        .into()
+        crate::ui_controls::Segment::new(label, shown == choice)
+            .count(count.to_string())
+            .name(name)
+            .on_press(Message::AccountUi(Action::Filter(choice)))
     };
     let total = counts.iter().map(|(_, count)| count).sum();
     let mut chips = vec![chip(
@@ -811,7 +798,7 @@ fn provider_chips<'a>(
             format!("Show only {} accounts ({count})", provider.label()),
         )
     }));
-    crate::ui_controls::segmented_controls(chips)
+    crate::ui_controls::segmented_tabs(chips)
 }
 
 /// Which account the selected project uses for each provider it chose one
@@ -2004,21 +1991,13 @@ fn pool_summary<'a>(app: &'a Cagents, provider: Provider) -> Option<Element<'a, 
 
 /// How far back and ahead the pooled charts reach, to pick from.
 fn chart_range<'a>(range: forecast::ChartRange) -> Element<'a, Message> {
-    crate::ui_controls::segmented_controls(
+    crate::ui_controls::segmented_compact(
         forecast::ChartRange::ALL
             .into_iter()
             .map(|choice| {
-                let selected = choice == range;
-                widget::button::custom(
-                    design::caption(choice.label())
-                        .wrapping(cosmic::iced::widget::text::Wrapping::None),
-                )
-                .name(format!("Chart {} back and ahead", choice.label()))
-                .selected(selected)
-                .padding([space::XXS, space::S])
-                .class(crate::ui_controls::control_style(selected, None))
-                .on_press(Message::AccountUi(Action::ChartRange(choice)))
-                .into()
+                crate::ui_controls::Segment::new(choice.label(), choice == range)
+                    .name(format!("Chart {} back and ahead", choice.label()))
+                    .on_press(Message::AccountUi(Action::ChartRange(choice)))
             })
             .collect(),
     )

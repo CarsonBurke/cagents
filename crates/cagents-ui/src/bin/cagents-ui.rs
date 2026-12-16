@@ -21,6 +21,9 @@ const DEFAULT_LOG_FILTER: &str = "cagents=info,warn";
 const MAX_REPORTED_ERROR_BYTES: usize = 2048;
 /// Marks a startup error dialog for a daemon that had not finished starting.
 const STILL_STARTING: &str = "--still-starting";
+/// Opens the standalone native component gallery window for design-system
+/// visual checks (`cagents-ui --component-gallery [--theme <key>]`).
+const COMPONENT_GALLERY: &str = "--component-gallery";
 /// A daemon admission this long is worth explaining. Shorter ones pass for
 /// ordinary startup, as when this window starts the daemon itself.
 const STARTUP_WAIT_NOTICE_DELAY: std::time::Duration = std::time::Duration::from_secs(2);
@@ -72,6 +75,7 @@ pub(crate) fn main_with_before_start(
             || argument == STARTUP_ERROR
             || argument == STARTUP_UPDATE
             || argument == STARTUP_WAIT
+            || argument == COMPONENT_GALLERY
     });
     if standalone {
         cagents::instance::install_panic_hook(PRODUCT);
@@ -472,6 +476,9 @@ fn spawn_startup_update_dialog(
 /// The standalone modes cagents spawns for itself. They must not touch the
 /// window lease, the session store, or the launcher handshake.
 fn run_internal(arguments: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    if arguments.first().map(String::as_str) == Some(COMPONENT_GALLERY) {
+        return run_component_gallery(&arguments[1..]);
+    }
     let mut arguments = arguments.iter().map(String::as_str).peekable();
     if arguments.peek() == Some(&STARTUP_UPDATE) {
         arguments.next();
@@ -1108,6 +1115,112 @@ fn run_startup_error_dialog(
     )
     .subscription(Shell::subscription)
     .title(|_: &Shell, _| "cagents".to_owned())
+    .style(cagents_ui::window_system::style)
+    .theme(Shell::theme)
+    .settings(iced::Settings {
+        is_daemon: false,
+        ..iced::Settings::default()
+    })
+    .run()?;
+    Ok(())
+}
+
+struct ComponentGalleryApp {
+    core: Core,
+    state: cagents_ui::ui_controls::gallery::GalleryState,
+    system: cosmic::Theme,
+}
+
+#[derive(Debug, Clone)]
+enum ComponentGalleryMsg {
+    Gallery(cagents_ui::ui_controls::gallery::GalleryMessage),
+    Close,
+}
+
+impl cosmic::Application for ComponentGalleryApp {
+    type Executor = cosmic::executor::Default;
+    type Flags = cagents::settings::AppTheme;
+    type Message = ComponentGalleryMsg;
+    const APP_ID: &'static str = "dev.cagents.Cagents.ComponentGallery";
+
+    fn init(
+        core: Core,
+        initial_theme: cagents::settings::AppTheme,
+    ) -> (Self, cosmic::app::Task<ComponentGalleryMsg>) {
+        let system = cosmic::theme::system_preference();
+        let resolved = initial_theme.resolve(&system);
+        (
+            Self {
+                core,
+                state: cagents_ui::ui_controls::gallery::GalleryState::with_theme(initial_theme),
+                system,
+            },
+            cosmic::command::set_theme(resolved),
+        )
+    }
+
+    fn core(&self) -> &Core {
+        &self.core
+    }
+
+    fn core_mut(&mut self) -> &mut Core {
+        &mut self.core
+    }
+
+    fn on_close_requested(&self, _: iced::window::Id) -> Option<ComponentGalleryMsg> {
+        Some(ComponentGalleryMsg::Close)
+    }
+
+    fn update(&mut self, message: ComponentGalleryMsg) -> cosmic::app::Task<ComponentGalleryMsg> {
+        match message {
+            ComponentGalleryMsg::Gallery(msg) => {
+                let prev = self.state.theme;
+                self.state.update(msg);
+                if self.state.theme != prev {
+                    return cosmic::command::set_theme(self.state.theme.resolve(&self.system));
+                }
+                cosmic::app::Task::none()
+            }
+            ComponentGalleryMsg::Close => iced::exit().map(cosmic::Action::App),
+        }
+    }
+
+    fn view(&self) -> cosmic::Element<'_, ComponentGalleryMsg> {
+        self.state.view().map(ComponentGalleryMsg::Gallery)
+    }
+}
+
+fn run_component_gallery(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let mut initial = cagents::settings::AppTheme::CatppuccinMocha;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--theme"
+            && let Some(key) = iter.next()
+            && let Some(theme) = cagents::settings::AppTheme::from_key(key)
+        {
+            initial = theme;
+        }
+    }
+    type Shell = Cosmic<ComponentGalleryApp>;
+    cosmic::icon_theme::set_default(cosmic::config::icon_theme());
+    iced::daemon(
+        move || {
+            let (window, open) = iced::window::open(iced::window::Settings {
+                size: iced::Size::new(1320.0, 820.0),
+                exit_on_close_request: false,
+                icon: Some(cagents_ui::app::application_window_icon()),
+                ..iced::window::Settings::default()
+            });
+            let mut core = Core::default();
+            core.set_main_window_id(Some(window));
+            let (shell, task) = Shell::init((core, initial));
+            (shell, iced::Task::batch([open.discard(), task]))
+        },
+        Shell::update,
+        Shell::view,
+    )
+    .subscription(Shell::subscription)
+    .title(|_: &Shell, _| "cagents — Component Gallery".to_owned())
     .style(cagents_ui::window_system::style)
     .theme(Shell::theme)
     .settings(iced::Settings {

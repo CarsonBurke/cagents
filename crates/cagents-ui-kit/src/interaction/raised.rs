@@ -69,6 +69,9 @@ impl Operation for CloseRaised {
             // itself, as it does when its control loses the keyboard.
             widget::dropdown::operation::Dropdown::close(dropdown);
             self.asked += 1;
+        } else if let Some(select) = state.downcast_mut::<crate::ui_controls::select::State>() {
+            select.close();
+            self.asked += 1;
         }
     }
 }
