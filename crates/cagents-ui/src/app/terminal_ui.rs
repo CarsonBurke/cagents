@@ -888,6 +888,154 @@ fn input_id(card: CardId) -> iced::widget::Id {
     iced::widget::Id::from(format!("terminal-find-{card}"))
 }
 
+/// Owned `Arc<[SearchMatch]>` prop comparing by allocation identity (`Arc::ptr_eq`)
+/// rather than scanning match vectors on every unchanged frame.
+#[derive(Clone, Debug)]
+pub(super) struct FindMatchesProp(pub(super) Arc<[crate::terminal::SearchMatch]>);
+
+impl PartialEq for FindMatchesProp {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for FindMatchesProp {}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct TerminalFindProps {
+    pub(super) query: String,
+    pub(super) case_sensitive: bool,
+    pub(super) focused: bool,
+    pub(super) selected: usize,
+    pub(super) truncated: bool,
+    pub(super) request: u64,
+    pub(super) matches: FindMatchesProp,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct TerminalContextMenuProps {
+    pub(super) point_x_bits: u32,
+    pub(super) point_y_bits: u32,
+    pub(super) selection: Option<crate::terminal::SearchMatch>,
+    pub(super) link: Option<Url>,
+}
+
+impl TerminalContextMenuProps {
+    pub(super) fn point(&self) -> iced::Point {
+        iced::Point::new(
+            f32::from_bits(self.point_x_bits),
+            f32::from_bits(self.point_y_bits),
+        )
+    }
+}
+
+pub(super) fn terminal_find_strip_view(
+    card: CardId,
+    find: &TerminalFindProps,
+    can_step: bool,
+) -> Element<'static, Message> {
+    let message = |action| Message::TerminalFind(action);
+    let input = crate::interaction::focused_key(
+        crate::ui_controls::field::search("Find in terminal scrollback", find.query.clone())
+            .id(input_id(card))
+            .on_input(move |query| Message::TerminalFind(Action::Query(card, query)))
+            .on_focus(message(Action::Focus(card, true)))
+            .on_unfocus(message(Action::Focus(card, false)))
+            .width(Length::Fill),
+        move |event| match event {
+            keyboard::Event::KeyPressed {
+                key: keyboard::Key::Named(keyboard::key::Named::Escape),
+                ..
+            } => Some(Message::TerminalFind(Action::Close(card))),
+            keyboard::Event::KeyPressed {
+                key: keyboard::Key::Named(keyboard::key::Named::Enter),
+                modifiers,
+                ..
+            } if can_step => Some(Message::TerminalFind(Action::Next(card, modifiers.shift()))),
+            _ => None,
+        },
+    );
+    let count = if find.query.is_empty() {
+        String::new()
+    } else if find.matches.0.is_empty() {
+        "No matches".into()
+    } else {
+        format!(
+            "{} of {}{}",
+            find.selected + 1,
+            find.matches.0.len(),
+            if find.truncated { "+" } else { "" }
+        )
+    };
+    widget::row::with_children(vec![
+        input,
+        widget::text(count).into(),
+        // The match-case option the editor's find bar and worktree
+        // search draw.
+        crate::interaction::tooltip(
+            crate::ui_controls::field::checkbox(find.case_sensitive)
+                .label("Aa")
+                .name("Match case")
+                .on_toggle(move |_| message(Action::Case(card))),
+            "Match case",
+        ),
+        crate::ui_controls::icon_button(Icon::ChevronUp, crate::interaction::find_tips::previous())
+            .on_press(message(Action::Next(card, true)))
+            .into(),
+        crate::ui_controls::icon_button(Icon::ChevronDown, crate::interaction::find_tips::next())
+            .on_press(message(Action::Next(card, false)))
+            .into(),
+        crate::ui_controls::icon_button(Icon::Close, crate::interaction::find_tips::close())
+            .on_press(message(Action::Close(card)))
+            .into(),
+    ])
+    .spacing(space::XS)
+    .align_y(Alignment::Center)
+    .padding(space::XS)
+    .into()
+}
+
+pub(super) fn terminal_menu_view(
+    card: CardId,
+    context: &TerminalContextMenuProps,
+) -> Vec<crate::ui_controls::MenuItem<'static, Message>> {
+    use crate::ui_controls::{menu_divider, menu_item};
+    let command = |label, action| menu_item(label, None, Some(Message::TerminalFind(action)));
+    let mut items = vec![
+        menu_item("Copy", None, context.selection)
+            .map(move |selection| copy_selection(card, selection)),
+        command("Paste", Action::PasteClipboard(card)),
+        command("Select all", Action::SelectAll(card)),
+        command("Clear scrollback", Action::Clear(card)),
+        command("Find…", Action::Open(card)),
+    ];
+    if let Some(link) = &context.link {
+        items.push(menu_divider());
+        items.push(menu_item(
+            if link.scheme() == "file" {
+                "Open file"
+            } else {
+                "Open link"
+            },
+            Some(if cfg!(target_os = "macos") {
+                "Cmd+click"
+            } else {
+                "Ctrl+click"
+            }),
+            Some(Message::OpenLink(
+                card,
+                link.clone(),
+                settings::LinkOpenGesture::ControlClick,
+            )),
+        ));
+        items.push(command(
+            "Copy link",
+            Action::Copy(card, link.as_str().to_owned()),
+        ));
+    }
+    items
+}
+
 impl Cagents {
     pub(super) fn paste_terminal_text(
         &mut self,
@@ -1270,127 +1418,44 @@ impl Cagents {
         })
     }
 
-    pub(super) fn hash_terminal_find(&self, card: CardId, hasher: &mut impl std::hash::Hasher) {
-        use std::hash::Hash as _;
-        if let Some(find) = self.terminal_find.get(&card) {
-            true.hash(hasher);
-            find.selection_reset.hash(hasher);
-            find.select_all_request.hash(hasher);
-            find.open.hash(hasher);
-            if find.open {
-                find.query.hash(hasher);
-                find.case_sensitive.hash(hasher);
-                find.focused.hash(hasher);
-                find.selected.hash(hasher);
-                find.truncated.hash(hasher);
-                find.request.hash(hasher);
-                (Arc::as_ptr(&find.matches) as *const () as usize).hash(hasher);
-                find.matches.len().hash(hasher);
-            }
-        } else {
-            false.hash(hasher);
-        }
+    pub(super) fn terminal_find_props(&self, card: CardId) -> Option<TerminalFindProps> {
+        let find = self.terminal_find.get(&card).filter(|find| find.open)?;
+        Some(TerminalFindProps {
+            query: find.query.clone(),
+            case_sensitive: find.case_sensitive,
+            focused: find.focused,
+            selected: find.selected,
+            truncated: find.truncated,
+            request: find.request,
+            matches: FindMatchesProp(find.matches.clone()),
+        })
     }
 
-    pub(super) fn hash_terminal_context(&self, card: CardId, hasher: &mut impl std::hash::Hasher) {
-        use std::hash::Hash as _;
-        if let Some(context) = self
+    pub(super) fn terminal_context_menu_props(
+        &self,
+        card: CardId,
+    ) -> Option<TerminalContextMenuProps> {
+        let context = self
             .terminal_context
             .as_ref()
-            .filter(|context| context.card == card)
-        {
-            true.hash(hasher);
-            context.point.x.to_bits().hash(hasher);
-            context.point.y.to_bits().hash(hasher);
-            if let Some(selection) = context.selection {
-                true.hash(hasher);
-                selection.start_row.hash(hasher);
-                selection.start_column.hash(hasher);
-                selection.end_row.hash(hasher);
-                selection.end_column.hash(hasher);
-            } else {
-                false.hash(hasher);
-            }
-            context.link.as_ref().map(Url::as_str).hash(hasher);
-        } else {
-            false.hash(hasher);
-        }
+            .filter(|context| context.card == card)?;
+        Some(TerminalContextMenuProps {
+            point_x_bits: context.point.x.to_bits(),
+            point_y_bits: context.point.y.to_bits(),
+            selection: context.selection,
+            link: context.link.clone(),
+        })
     }
 
+    #[cfg(test)]
     pub(super) fn terminal_find_view(&self, card: CardId) -> Option<Element<'static, Message>> {
-        let find = self.terminal_find.get(&card).filter(|find| find.open)?;
-        let message = |action| Message::TerminalFind(action);
+        let props = self.terminal_find_props(card)?;
         // A foreground surface owns Enter even if a click refocuses find.
-        let can_step = !self.workspace_inputs_blocked();
-        let input = crate::interaction::focused_key(
-            crate::ui_controls::field::search("Find in terminal scrollback", find.query.clone())
-                .id(input_id(card))
-                .on_input(move |query| Message::TerminalFind(Action::Query(card, query)))
-                .on_focus(message(Action::Focus(card, true)))
-                .on_unfocus(message(Action::Focus(card, false)))
-                .width(Length::Fill),
-            move |event| match event {
-                keyboard::Event::KeyPressed {
-                    key: keyboard::Key::Named(keyboard::key::Named::Escape),
-                    ..
-                } => Some(Message::TerminalFind(Action::Close(card))),
-                keyboard::Event::KeyPressed {
-                    key: keyboard::Key::Named(keyboard::key::Named::Enter),
-                    modifiers,
-                    ..
-                } if can_step => Some(Message::TerminalFind(Action::Next(card, modifiers.shift()))),
-                _ => None,
-            },
-        );
-        let count = if find.query.is_empty() {
-            String::new()
-        } else if find.matches.is_empty() {
-            "No matches".into()
-        } else {
-            format!(
-                "{} of {}{}",
-                find.selected + 1,
-                find.matches.len(),
-                if find.truncated { "+" } else { "" }
-            )
-        };
-        Some(
-            widget::row::with_children(vec![
-                input,
-                widget::text(count).into(),
-                // The match-case option the editor's find bar and worktree
-                // search draw.
-                crate::interaction::tooltip(
-                    crate::ui_controls::field::checkbox(find.case_sensitive)
-                        .label("Aa")
-                        .name("Match case")
-                        .on_toggle(move |_| message(Action::Case(card))),
-                    "Match case",
-                ),
-                crate::ui_controls::icon_button(
-                    Icon::ChevronUp,
-                    crate::interaction::find_tips::previous(),
-                )
-                .on_press(message(Action::Next(card, true)))
-                .into(),
-                crate::ui_controls::icon_button(
-                    Icon::ChevronDown,
-                    crate::interaction::find_tips::next(),
-                )
-                .on_press(message(Action::Next(card, false)))
-                .into(),
-                crate::ui_controls::icon_button(
-                    Icon::Close,
-                    crate::interaction::find_tips::close(),
-                )
-                .on_press(message(Action::Close(card)))
-                .into(),
-            ])
-            .spacing(space::XS)
-            .align_y(Alignment::Center)
-            .padding(space::XS)
-            .into(),
-        )
+        Some(terminal_find_strip_view(
+            card,
+            &props,
+            !self.workspace_inputs_blocked(),
+        ))
     }
 
     /// Closes `card`'s context menu, when the open one is its own.
@@ -1402,49 +1467,13 @@ impl Cagents {
     /// The terminal's context menu, open where the terminal took a right
     /// click as its own: the clipboard and find, then the link under the
     /// pointer. Copy waits for a selection.
+    #[cfg(test)]
     pub(super) fn terminal_menu(
         &self,
         card: CardId,
     ) -> Option<Vec<crate::ui_controls::MenuItem<'static, Message>>> {
-        use crate::ui_controls::{menu_divider, menu_item};
-        let context = self
-            .terminal_context
-            .as_ref()
-            .filter(|context| context.card == card)?;
-        let command = |label, action| menu_item(label, None, Some(Message::TerminalFind(action)));
-        let mut items = vec![
-            menu_item("Copy", None, context.selection)
-                .map(move |selection| copy_selection(card, selection)),
-            command("Paste", Action::PasteClipboard(card)),
-            command("Select all", Action::SelectAll(card)),
-            command("Clear scrollback", Action::Clear(card)),
-            command("Find…", Action::Open(card)),
-        ];
-        if let Some(link) = &context.link {
-            items.push(menu_divider());
-            items.push(menu_item(
-                if link.scheme() == "file" {
-                    "Open file"
-                } else {
-                    "Open link"
-                },
-                Some(if cfg!(target_os = "macos") {
-                    "Cmd+click"
-                } else {
-                    "Ctrl+click"
-                }),
-                Some(Message::OpenLink(
-                    card,
-                    link.clone(),
-                    settings::LinkOpenGesture::ControlClick,
-                )),
-            ));
-            items.push(command(
-                "Copy link",
-                Action::Copy(card, link.as_str().to_owned()),
-            ));
-        }
-        Some(items)
+        let props = self.terminal_context_menu_props(card)?;
+        Some(terminal_menu_view(card, &props))
     }
 
     pub(super) fn terminal_paste_dialog(&self) -> Option<Element<'_, Message>> {

@@ -77,6 +77,77 @@ impl State {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct TerminalSaveNoticeProps {
+    pub(super) terminal: TerminalId,
+    pub(super) retrying: bool,
+    pub(super) reason: String,
+    pub(super) wait_reason: Option<&'static str>,
+}
+
+pub(super) fn terminal_save_notice_view(
+    card: CardId,
+    props: &TerminalSaveNoticeProps,
+    popup_title: Option<&str>,
+) -> Element<'static, Message> {
+    let terminal = props.terminal;
+    let suffix = if popup_title.is_some() {
+        "popup"
+    } else {
+        "pane"
+    };
+    let severity = NoticeSeverity::Error;
+    // While it works, Retry stays, busy, so Copy beside it stays put.
+    let retry = props.wait_reason.is_none().then(|| {
+        notice_surface_busy_action(
+            severity,
+            "Retry save",
+            "Retrying save…",
+            props.retrying,
+            "Retry saving this terminal",
+            card_control_id(card, &format!("terminal-save.retry.{suffix}")),
+            Message::TerminalSave(Action::Retry(card, terminal)),
+        )
+    });
+    let copy = crate::interaction::tooltip(
+        widget::button::icon(Icon::Copy)
+            .id(card_control_id(
+                card,
+                &format!("terminal-save.copy.{suffix}"),
+            ))
+            .name("Copy terminal save details")
+            .width(ICON_CONTROL_SIZE)
+            .height(ICON_CONTROL_SIZE)
+            .class(notice_surface_button(severity))
+            .on_press(Message::TerminalSave(Action::CopyDetails(card, terminal))),
+        "Copy details",
+    );
+    let mut details = vec![
+        notice_body(match popup_title {
+            Some(title) => format!("{title}: {TITLE}"),
+            None => TITLE.into(),
+        }),
+        notice_surface_details(severity, props.reason.clone()),
+    ];
+    if let Some(reason) = props.wait_reason {
+        details.push(notice_surface_details(severity, reason.to_owned()));
+    }
+    notice_surface(
+        severity,
+        widget::column::with_children(details)
+            .spacing(space::XS)
+            .width(Length::Fill)
+            .into(),
+        Some(
+            widget::row::with_children(retry.into_iter().chain([copy]))
+                .spacing(space::XS)
+                .align_y(Alignment::Center)
+                .into(),
+        ),
+        false,
+    )
+}
+
 /// A storage or revision failure is a partial success only after the same
 /// daemon proves it still hosts this exact launch and the accepted pane is
 /// unchanged. Inventory never grants permission to save a changed source.
@@ -347,20 +418,22 @@ impl Cagents {
         !self.terminal_save.entries.is_empty()
     }
 
-    pub(super) fn hash_terminal_save_notice(
+    pub(super) fn terminal_save_notice_props(
         &self,
         card: CardId,
-        hasher: &mut impl std::hash::Hasher,
-    ) {
-        use std::hash::Hash as _;
-        if let Some(entry) = self.terminal_save.entries.get(&card) {
-            true.hash(hasher);
-            self.terminal_save.revision().hash(hasher);
-            entry.retry.is_some().hash(hasher);
-            entry.failure.error.reason.hash(hasher);
-        } else {
-            false.hash(hasher);
-        }
+    ) -> Option<TerminalSaveNoticeProps> {
+        let entry = self.terminal_save.entries.get(&card)?;
+        let CardKind::Terminal(session) = &entry.failure.reservation.pane.kind else {
+            return None;
+        };
+        let retrying = entry.retry.is_some();
+        let wait_reason = self.workspace_write_hold_reason().filter(|_| !retrying);
+        Some(TerminalSaveNoticeProps {
+            terminal: session.id,
+            retrying,
+            reason: entry.failure.error.reason.clone(),
+            wait_reason,
+        })
     }
 
     pub(super) fn terminal_save_notice(
@@ -368,69 +441,15 @@ impl Cagents {
         card: CardId,
         popup: bool,
     ) -> Option<Element<'static, Message>> {
-        let entry = self.terminal_save.entries.get(&card)?;
-        let CardKind::Terminal(session) = &entry.failure.reservation.pane.kind else {
-            return None;
-        };
-        let terminal = session.id;
-        let suffix = if popup { "popup" } else { "pane" };
-        let severity = NoticeSeverity::Error;
-        let wait_reason = self
-            .workspace_write_hold_reason()
-            .filter(|_| entry.retry.is_none());
-        // While it works, Retry stays, busy, so Copy beside it stays put.
-        let retry = wait_reason.is_none().then(|| {
-            notice_surface_busy_action(
-                severity,
-                "Retry save",
-                "Retrying save…",
-                entry.retry.is_some(),
-                "Retry saving this terminal",
-                card_control_id(card, &format!("terminal-save.retry.{suffix}")),
-                Message::TerminalSave(Action::Retry(card, terminal)),
-            )
+        let props = self.terminal_save_notice_props(card)?;
+        let popup_title = popup.then(|| {
+            self.notice_pane_name(card)
+                .unwrap_or_else(|| "Terminal".into())
         });
-        let copy = crate::interaction::tooltip(
-            widget::button::icon(Icon::Copy)
-                .id(card_control_id(
-                    card,
-                    &format!("terminal-save.copy.{suffix}"),
-                ))
-                .name("Copy terminal save details")
-                .width(ICON_CONTROL_SIZE)
-                .height(ICON_CONTROL_SIZE)
-                .class(notice_surface_button(severity))
-                .on_press(Message::TerminalSave(Action::CopyDetails(card, terminal))),
-            "Copy details",
-        );
-        let mut details = vec![
-            notice_body(if popup {
-                format!(
-                    "{}: {TITLE}",
-                    self.notice_pane_name(card)
-                        .unwrap_or_else(|| "Terminal".into())
-                )
-            } else {
-                TITLE.into()
-            }),
-            notice_surface_details(severity, entry.failure.error.reason.clone()),
-        ];
-        if let Some(reason) = wait_reason {
-            details.push(notice_surface_details(severity, reason.to_owned()));
-        }
-        Some(notice_surface(
-            severity,
-            widget::column::with_children(details)
-                .spacing(space::XS)
-                .width(Length::Fill)
-                .into(),
-            Some(
-                widget::row::with_children(retry.into_iter().chain([copy]))
-                    .spacing(space::XS)
-                    .align_y(Alignment::Center)
-                    .into(),
-            ),
-            false,
+        Some(terminal_save_notice_view(
+            card,
+            &props,
+            popup_title.as_deref(),
         ))
     }
 
