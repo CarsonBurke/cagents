@@ -13,7 +13,7 @@ workspace = true
 # The terminal and conversation daemon, `cagentsd`, and the host it runs. A
 # crate of its own so that editing the daemon recompiles only it, and so its
 # tests build beside the shared library's rather than inside one harness.
-# Never libcosmic or Servo.
+# Never libcosmic or CEF.
 [features]
 default = ["full"]
 # Product identity, as the shared library's `full` feature.

@@ -13,10 +13,10 @@ workspace = true
 # The UI's widgets and views below the application: the sidebar, editor,
 # repository and review views, controls and the session runtime. A crate of its
 # own so that editing the application (`cagents-ui`) does not recompile them,
-# and so ceditor builds without the application. Never Ghostty or Servo.
+# and so ceditor builds without the application. Never Ghostty or CEF.
 [features]
 default = []
-# Reports the embedded browser as compiled in; Servo itself stays in cagents-ui.
+# Reports the embedded browser as compiled in; browser integration stays in cagents-ui.
 integrated-browser = ["cagents/integrated-browser"]
 # Opt-in local redraw-scheduling fixture; ordinary builds use a zero-state recorder.
 latency-harness = ["cagents/latency-harness"]

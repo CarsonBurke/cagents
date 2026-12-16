@@ -66,7 +66,7 @@ HOST may also come from CAGENTS_EVIDENCE_REMOTE, and DIR from
 CAGENTS_EVIDENCE_TASK. DIR's name, at most 18 letters, digits, dots, hyphens
 or underscores, names the task on HOST: ~/.local/state/cev/NAME there.
 
-  pair --before SOURCE --after SOURCE --steps FILE [--integrated | --cef | --servo] [--keep-on-failure SECONDS] [START OPTIONS]
+  pair --before SOURCE --after SOURCE --steps FILE [--integrated | --cef] [--keep-on-failure SECONDS] [START OPTIONS]
                   The whole comparison in one command: for each side, build
                   it, start a session, run FILE, stop it, and bring back its
                   shots. The after side goes first, so FILE failing there ends
@@ -93,7 +93,7 @@ or underscores, names the task on HOST: ~/.local/state/cev/NAME there.
                   Follow the task's pair again, from its last lines, and exit
                   with its status; 75 if SECONDS pass while it still runs.
   cancel          End the task's running pair, its builds and its session.
-  build SIDE SOURCE [--integrated | --cef | --servo]
+  build SIDE SOURCE [--integrated | --cef]
                   Copy SOURCE to HOST and give HOST its executables. SOURCE is
                   a checkout directory, whose uncommitted and untracked files
                   are included, or a revision such as origin/main. A main
@@ -103,8 +103,7 @@ or underscores, names the task on HOST: ~/.local/state/cev/NAME there.
                   executables go to HOST; a revision builds on HOST.
                   --integrated builds the UI with the embedded browser and its
                   CEF browser host on HOST, as it does for both sides of a
-                  pair. --cef passes --cef explicitly; --servo builds the
-                  embedded browser without the CEF host and runs Servo panes.
+                  pair. --cef passes --cef explicitly.
   shot NAME [--lossless] [--notification]
                   Capture on HOST and bring back shots/SIDE-NAME.webp;
                   --lossless keeps every pixel, and --notification draws the
@@ -694,7 +693,7 @@ cmd_build() {
     shift 2
     while [ "$#" -gt 0 ]; do
         case $1 in
-            --integrated | --cef | --servo) build_options+=("$1"); shift ;;
+            --integrated | --cef) build_options+=("$1"); shift ;;
             *) die "unknown build option: $1" 2 ;;
         esac
     done
@@ -917,7 +916,7 @@ cmd_pair() {
                 ;;
             --keep-state | --acp | --omp | --ui-trace | --workspace-trace | --projection-oracle | --ui-scoped-fixture | --wayland-debug | \
                 --restore-existing-only | --launch-handshake) options+=("$1"); shift ;;
-            --integrated | --cef | --servo) build_options+=("$1"); shift ;;
+            --integrated | --cef) build_options+=("$1"); shift ;;
             --codex-executable)
                 [ "$#" -ge 2 ] || die "$1 needs a value" 2
                 options+=("$1" "$2")

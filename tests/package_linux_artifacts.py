@@ -610,7 +610,7 @@ with Path(os.environ['MOCK_CALLS']).open('a') as output:
             cwd=self.checkout, env=env, capture_output=True, text=True, timeout=HANG_GUARD,
         )
         self.assertEqual(assemble.returncode, 0, assemble.stdout + assemble.stderr)
-        # Assembly must not invoke Cargo (no cold Servo git clone on empty CARGO_HOME).
+        # Assembly must not invoke Cargo (no cold git fetch on empty CARGO_HOME).
         self.assertEqual(sum(1 for args in self.events("cargo") if args[0] == "tree"), 2)
 
         def archive_bytes(product, prefix, names):

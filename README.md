@@ -46,7 +46,7 @@ restart the UI while your agents keep working.
 - **Built-in editor.** Edit files and working-tree diffs with syntax highlighting,
   autosave, and optional language servers. The full Linux release includes the
   standalone `ceditor` app and updates it alongside Cagents.
-- **Browser panes.** Open pages in the optional Servo browser. Browserless
+- **Browser panes.** Open pages in the embedded Chromium (CEF) browser. Browserless
   builds open links in your system browser.
 - **Remote workspaces.** Connect to another machine's daemon over SSH for
   terminals, native chats, files, Git, and worktrees. See [device windows](docs/devices.md).

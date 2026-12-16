@@ -13,7 +13,7 @@ workspace = true
 # The daemon's terminals: their workers, Ghostty emulators, pseudo-terminals
 # and holders. A crate of its own so that editing them recompiles only it and
 # the daemon, not the shared library, and so only the daemon resolves Ghostty.
-# Never libcosmic or Servo.
+# Never libcosmic or CEF.
 [features]
 default = ["full"]
 # Product identity, as the shared library's `full` feature.
