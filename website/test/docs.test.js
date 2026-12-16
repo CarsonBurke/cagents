@@ -116,3 +116,11 @@ test("code is highlighted by class from the page's palette, with no inline style
   assert.match(html, /<pre tabindex="0" role="region" aria-label="settings"><code>[^<]*<span class="t-/);
   assert.doesNotMatch(Object.values(docs).map(({ html: page }) => page).join(""), /style="/);
 });
+
+test("GitHub's alerts become named panels", () => {
+  const read = (file) => (file === "notifications.md"
+    ? guide(file).replace(/\n## /, "\n> [!WARNING]\n> Previews may show on a **locked** screen.\n> Turn them off there.\n\n## ")
+    : guide(file));
+  const { html } = renderDocs(root, read).notifications;
+  assert.match(html, /<aside class="alert alert-warning"><p class="alert-title">Warning<\/p>\s*<p>Previews may show on a <strong>locked<\/strong> screen.\nTurn them off there.<\/p>\s*<\/aside>/);
+});

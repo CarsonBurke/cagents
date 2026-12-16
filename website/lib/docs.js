@@ -254,7 +254,8 @@ function alerts(tokens) {
     inline.content = inline.content.slice(match[0].length);
     const first = inline.children[0];
     if (first?.type === "text") first.content = first.content.replace(/^\[![A-Z]+\]\s*/, "");
-    if (inline.children[1]?.type === "softbreak") inline.children.splice(first.content ? 1 : 0, first.content ? 1 : 2);
+    // "[!NOTE]" alone on its line leaves an empty text and a line break.
+    if (first?.type === "text" && !first.content) inline.children.splice(0, inline.children[1]?.type === "softbreak" ? 2 : 1);
     let depth = 0;
     for (let close = index + 1; close < tokens.length; close++) {
       if (tokens[close].type === "blockquote_open") depth++;
@@ -306,6 +307,13 @@ function loadGuides(root, read) {
     [file, parseGuide(file, read ? read(file) : readFileSync(new URL(`../docs/${file}`, root), "utf8"))]));
 }
 
+// A token the page may change (its tag, or its links) without changing the
+// guide's.
+const copyToken = (token) => Object.assign(Object.create(Object.getPrototypeOf(token)), token, {
+  attrs: token.attrs?.map((attr) => [...attr]) ?? null,
+  children: token.children?.map(copyToken) ?? null,
+});
+
 // The tokens a page shows, with the guide's headings in it. A page of one
 // section is that section: its heading is the page's title, so the
 // section's own headings move up a level.
@@ -318,7 +326,7 @@ function pageTokens(page, guide) {
   });
   const promote = sections.length === 1 && !page.intro && page.sections;
   const tokens = [...(page.intro || !page.sections ? guide.intro : []), ...sections.flatMap((section) => (promote ? section.tokens.slice(3) : section.tokens))]
-    .map((token) => Object.assign(Object.create(Object.getPrototypeOf(token)), token, { attrs: token.attrs?.map((attr) => [...attr]) ?? null }));
+    .map(copyToken);
   if (promote) {
     for (const token of tokens) {
       if ((token.type === "heading_open" || token.type === "heading_close") && token.level === 0) {
