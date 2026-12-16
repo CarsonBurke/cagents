@@ -216,8 +216,8 @@ export function renderFeature(html, name, { screens, release }) {
       throw new Error(`the ${name} page must lead with <!--screenshot:${page.screenshot}:eager--> and load no other capture eagerly`);
     }
   }
-  const hero = `<nav class="breadcrumb" aria-label="Breadcrumb"><ol><li><a href="/">cagents</a></li><li><a href="/${HUB.path}">${HUB.name}</a></li></ol></nav>
-          <p class="eyebrow">${icon(page.icon, "eyebrow-icon")}${escapeHtml(page.name)}</p>`;
+  // The trail ends at the page itself, marked by its feature's icon.
+  const hero = `<nav class="breadcrumb" aria-label="Breadcrumb"><ol><li><a href="/">cagents</a></li><li><a href="/${HUB.path}">${HUB.name}</a></li><li class="breadcrumb-here" aria-current="page">${icon(page.icon, "breadcrumb-icon")}${escapeHtml(page.name)}</li></ol></nav>`;
   const action = page.action?.(release);
   const primary = action ? `<a class="button primary" href="${escapeHtml(action.href)}">${escapeHtml(action.label)}</a>` : installButtons();
   const actions = `<div class="actions">${primary}

@@ -1387,6 +1387,7 @@ main > .section:has(+ .closing) {
   display: flex;
   flex-wrap: wrap;
   gap: 0.25rem 0.5rem;
+  align-items: center;
   margin: 0 0 1.25rem;
   padding: 0;
   list-style: none;
@@ -1394,9 +1395,11 @@ main > .section:has(+ .closing) {
   font-size: 0.875rem;
 }
 
-.breadcrumb li + li::before {
+/* Each separator ends the item before it, so a trail that wraps starts its
+   next row with a page rather than a slash. */
+.breadcrumb li:not(:last-child)::after {
   content: "/";
-  margin-right: 0.5rem;
+  margin-left: 0.5rem;
   color: var(--line-strong);
 }
 
@@ -1408,19 +1411,18 @@ main > .section:has(+ .closing) {
   color: var(--text);
 }
 
-.eyebrow {
+/* The page a trail ends at, in the accent and led by its icon. */
+.breadcrumb-here {
   display: inline-flex;
   align-items: center;
-  gap: 0.5rem;
-  margin-bottom: 1rem;
   color: var(--accent-text);
-  font-size: 0.9375rem;
   font-weight: 600;
 }
 
-.eyebrow-icon {
-  width: 1.25rem;
-  height: 1.25rem;
+.breadcrumb-icon {
+  width: 1.0625rem;
+  height: 1.0625rem;
+  margin-right: 0.375rem;
 }
 
 /* Facts in a grid of small cards. */
