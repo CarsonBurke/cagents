@@ -221,8 +221,10 @@ pub enum Call {
         mode: SendMode,
     },
     /// Send a message with 1 to [`MAX_UPLOAD_IMAGES`] PNGs, in order. Under
-    /// [`Feature::MultipleImages`]; a distinct op keeps a server from before
-    /// it refusing the message rather than sending it without its images.
+    /// [`Feature::MultipleImages`], which a client checks first: a server
+    /// from before it refuses a small request as an unknown op rather than
+    /// sending it without its images, but closes the connection on a line
+    /// over its 1 MiB limit.
     #[serde(rename = "conversation.send_images")]
     SendImages {
         session: String,

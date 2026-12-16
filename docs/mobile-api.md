@@ -716,13 +716,15 @@ order, with one message. Each entry of `images` has the `name` and
 `png_base64` that `conversation.send_image` takes, on the same rules, and
 the computer appends each image's reference in turn, skipping one `text`
 already contains. A conversation that can take images refuses the message
-with `bad_request` for no images, more than 5, or one that isn't a valid PNG,
-before any is stored. Five
+with `bad_request` for no images, more than 5, one that isn't a valid PNG,
+a name over 256 bytes or text over 64 KiB, before any is stored. Five
 images at their largest fit in the client line limit with the longest text.
 Send a single image with `conversation.send_image`, which every computer
-with `conversation_details` takes; a computer without `multiple_images`
-refuses `conversation.send_images` with `unknown_op` rather than sending the
-message without its images.
+with `conversation_details` takes, and send `conversation.send_images` only
+to a computer that advertises `multiple_images`. One from before it refuses
+a small request with `unknown_op` rather than sending the message without
+its images, but closes the connection on a line over its 1 MiB limit, which
+two large images exceed.
 
 ### Terminal screens
 

@@ -282,6 +282,22 @@ class RemoteControllerTest {
     }
 
     @Test
+    fun severalPhotosAreRefusedHereWhereTheComputerTakesOne() = runTest {
+        val controller = controller()
+        controller.start()
+        val connection = bridge.acceptWelcomed("conversation_details")
+        controller.open(S)
+        connection.ok(connection.expect("conversation.watch"))
+        runCurrent()
+
+        val photos = listOf(ImageAttachment("a.png", "YQ=="), ImageAttachment("b.png", "Yg=="))
+        val refused = runCatching { controller.send(S, "Which?", SendMode.Send, photos) }
+        assertEquals(ErrorCode.UnknownOp, assertIs<RequestFailed>(refused.exceptionOrNull()).code)
+        // Nothing went to a computer that might drop the connection over it.
+        assertTrue(connection.isQuiet())
+    }
+
+    @Test
     fun backgroundDetachesWhileADetailReadIsWaiting() = runTest {
         val controller = controller()
         controller.start()
