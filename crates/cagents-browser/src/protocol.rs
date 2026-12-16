@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 
 /// Bumped with every incompatible change. The UI and host are built together,
 /// so a mismatch means a stale executable, which the UI refuses.
-pub const PROTOCOL_VERSION: u32 = 16;
+pub const PROTOCOL_VERSION: u32 = 17;
 
 /// The environment variable naming the host's end of the socket pair, as a
 /// file descriptor number the host inherits.
@@ -248,6 +248,18 @@ pub enum Pointer {
     },
 }
 
+/// What one finger on a touchscreen did, at a request's position. A finger
+/// goes down once, may move, and ends lifted or cancelled, as when the
+/// compositor took the touch for a gesture of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Touch {
+    Press,
+    Move,
+    Release,
+    Cancel,
+}
+
 /// Which of a pair of keys, such as the left or right Shift, or the numeric
 /// keypad's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -425,6 +437,16 @@ pub enum Request {
         x: f32,
         y: f32,
         action: Pointer,
+    },
+    /// Finger `id` on a touchscreen at `x`, `y` physical pixels from the
+    /// pane's top left. `id` names the finger from its press to its release
+    /// or cancel, and may name another finger after that.
+    Touch {
+        pane: PaneId,
+        id: i32,
+        x: f32,
+        y: f32,
+        action: Touch,
     },
     /// A scroll of `dx`, `dy` physical pixels with the pointer at `x`, `y`.
     /// Positive values scroll up and to the left, the way the wheel turned.
@@ -1687,6 +1709,13 @@ mod tests {
                 action: Pointer::Press {
                     button: MouseButton::Back,
                 },
+            },
+            Request::Touch {
+                pane: PaneId(3),
+                id: 4,
+                x: 12.25,
+                y: 30.0,
+                action: Touch::Cancel,
             },
             Request::Wheel {
                 pane: PaneId(3),

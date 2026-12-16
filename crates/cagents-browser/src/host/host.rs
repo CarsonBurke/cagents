@@ -21,7 +21,8 @@ use cagents_browser::{
     drag::{self, Drag},
     frames::{Frames, POOL_BUFFERS, Pixels},
     keys::{self, KeyKind},
-    protocol::{self as wire, Event, MenuCommand, MouseButton, PaneId, Pointer, Request},
+    protocol::{self as wire, Event, MenuCommand, MouseButton, PaneId, Pointer, Request, Touch},
+    touch::{Finger, Fingers, Heard},
     transport::{self, Channel},
 };
 use cef::*;
@@ -243,6 +244,8 @@ pub struct Field {
 struct Input {
     modifiers: wire::Modifiers,
     buttons: Vec<MouseButton>,
+    /// The fingers on the pane now.
+    fingers: Fingers,
     click: Option<Click>,
     /// Where the pointer last went down, in DIPs: about where a text field's
     /// caret is, until the page says.
@@ -476,6 +479,7 @@ pub fn handle(request: Option<Request>) {
             ..
         } => {}
         Request::Pointer { pane, .. }
+        | Request::Touch { pane, .. }
         | Request::Wheel { pane, .. }
         | Request::Key { pane, .. }
         | Request::Ime { pane, .. }
@@ -644,6 +648,7 @@ pub fn handle(request: Option<Request>) {
         Request::SetHidden { pane, hidden } => {
             if hidden {
                 cancel_drag(pane, false);
+                cancel_touches(pane);
             }
             set_hidden(pane, hidden);
         }
@@ -651,6 +656,7 @@ pub fn handle(request: Option<Request>) {
             // The button that holds a drag is released elsewhere.
             if !focused {
                 cancel_drag(pane, false);
+                cancel_touches(pane);
             }
             with_host(|host| {
                 if let Some(state) = host.panes.get_mut(&pane) {
@@ -680,6 +686,13 @@ pub fn handle(request: Option<Request>) {
         Request::Ping { serial } => send(Event::Pong { serial }, Vec::new()),
         Request::FrameChecked { imported } => frame_checked(imported),
         Request::Pointer { pane, x, y, action } => pointer(pane, x, y, action),
+        Request::Touch {
+            pane,
+            id,
+            x,
+            y,
+            action,
+        } => touch(pane, id, x, y, action),
         Request::Wheel { pane, x, y, dx, dy } => wheel(pane, x, y, dx, dy),
         Request::Key {
             pane,
@@ -1160,6 +1173,7 @@ fn hold_during_paste(request: Request) -> Option<Request> {
     let (Request::Key { pane, .. }
     | Request::Ime { pane, .. }
     | Request::Pointer { pane, .. }
+    | Request::Touch { pane, .. }
     | Request::Wheel { pane, .. }) = &request
     else {
         return Some(request);
@@ -1376,6 +1390,85 @@ fn pointer(pane: PaneId, x: f32, y: f32, action: Pointer) {
     };
     if let Some(browser) = browser_host(pane) {
         browser.send_mouse_event(Some(&event));
+    }
+}
+
+/// A finger's press, move, lift or cancel. A press is the person's
+/// gesture, as a click is: it lets the page's copy reach the clipboard and
+/// places the input method's window until the page says where its field is.
+fn touch(pane: PaneId, id: i32, x: f32, y: f32, action: Touch) {
+    let Some(events) = with_host(|host| {
+        let state = host.panes.get_mut(&pane)?;
+        let (x, y) = view_point(state, x, y);
+        let modifiers = keys::flags(state.input.modifiers, &[]);
+        let forgotten = match state.input.fingers.apply(id, x, y, action) {
+            Heard::Nothing => return None,
+            Heard::Event => None,
+            Heard::AfterCancelling(Finger { id, x, y }) => {
+                Some(touch_event(id, x, y, TouchEventType::CANCELLED, modifiers))
+            }
+        };
+        if action == Touch::Press {
+            state.input.pressed_at = Some((x, y));
+            state.last_press = Some(Instant::now());
+            state.last_focus_input = state.last_press;
+        }
+        let event = touch_event(
+            id,
+            x,
+            y,
+            match action {
+                Touch::Press => TouchEventType::PRESSED,
+                Touch::Move => TouchEventType::MOVED,
+                Touch::Release => TouchEventType::RELEASED,
+                Touch::Cancel => TouchEventType::CANCELLED,
+            },
+            modifiers,
+        );
+        Some(forgotten.into_iter().chain([event]))
+    }) else {
+        return;
+    };
+    if let Some(browser) = browser_host(pane) {
+        for event in events {
+            browser.send_touch_event(Some(&event));
+        }
+    }
+}
+
+/// Ends every finger on the pane for the page, as the compositor does when
+/// it takes a touch: they lift elsewhere once the pane loses focus or is
+/// hidden.
+fn cancel_touches(pane: PaneId) {
+    let Some((fingers, modifiers)) = with_host(|host| {
+        let input = &mut host.panes.get_mut(&pane)?.input;
+        Some((input.fingers.take(), keys::flags(input.modifiers, &[])))
+    }) else {
+        return;
+    };
+    let Some(browser) = browser_host(pane).filter(|_| !fingers.is_empty()) else {
+        return;
+    };
+    for Finger { id, x, y } in fingers {
+        let event = touch_event(id, x, y, TouchEventType::CANCELLED, modifiers);
+        browser.send_touch_event(Some(&event));
+    }
+}
+
+fn touch_event(id: i32, x: f32, y: f32, type_: TouchEventType, modifiers: u32) -> TouchEvent {
+    TouchEvent {
+        id,
+        x,
+        y,
+        // Zero radii and pressure: the compositor reports neither, and
+        // Chromium gives such a contact its default size.
+        radius_x: 0.0,
+        radius_y: 0.0,
+        rotation_angle: 0.0,
+        pressure: 0.0,
+        type_,
+        modifiers,
+        pointer_type: PointerType::TOUCH,
     }
 }
 

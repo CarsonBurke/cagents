@@ -594,6 +594,15 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for BrowserWidget<'_, Mess
                     touch::Event::FingerPressed { id, position }
                         if bounds.contains(in_layout(*position)) =>
                     {
+                        // A tap focuses the page as a click does, so a
+                        // field it tapped takes typing.
+                        if !self.model_focused
+                            && !state.focus_requested
+                            && let Some(message) = self.on_focus.clone()
+                        {
+                            state.focus_requested = true;
+                            shell.publish(message);
+                        }
                         self.publish_direct_input(shell);
                         state.touch_capture.insert(id.0);
                         (TouchState::Down, id.0, *position)
@@ -1107,6 +1116,55 @@ mod tests {
         assert_eq!(update(&mut widget, &typed), ["direct"]);
         let pressed = Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
         assert!(update(&mut widget, &pressed).contains(&"direct"));
+    }
+
+    #[test]
+    fn a_tap_focuses_the_page_once_as_a_click_does() {
+        let renderer = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(Renderer::new(
+                cosmic::iced::Font::default(),
+                cosmic::iced::Pixels(14.0),
+                Some("tiny-skia"),
+            ))
+            .unwrap();
+        let handle = BrowserHandle::fixture();
+        let mut widget = BrowserWidget::<&'static str>::new(&handle)
+            .on_focus("focus")
+            .on_direct_input(Some("direct"));
+        let mut tree = Tree::new(&widget as &dyn Widget<&'static str, Theme, Renderer>);
+        let node = layout::Node::new(Size::new(200.0, 200.0));
+        let bounds = Rectangle::new(Point::ORIGIN, Size::new(200.0, 200.0));
+        let mut update = |widget: &mut BrowserWidget<&'static str>, event: &Event| {
+            let mut messages = Vec::new();
+            widget.update(
+                &mut tree,
+                event,
+                Layout::new(&node),
+                mouse::Cursor::Unavailable,
+                &renderer,
+                &mut cosmic::iced::advanced::clipboard::Null,
+                &mut Shell::new(&mut messages),
+                &bounds,
+            );
+            messages
+        };
+        let finger = |id| {
+            Event::Touch(touch::Event::FingerPressed {
+                id: touch::Finger(id),
+                position: Point::new(20.0, 20.0),
+            })
+        };
+        assert_eq!(update(&mut widget, &finger(1)), ["focus", "direct"]);
+        // The request is pending: a second finger asks no more.
+        assert_eq!(update(&mut widget, &finger(2)), ["direct"]);
+        let outside = Event::Touch(touch::Event::FingerPressed {
+            id: touch::Finger(3),
+            position: Point::new(300.0, 20.0),
+        });
+        assert!(update(&mut widget, &outside).is_empty());
     }
 
     #[test]
