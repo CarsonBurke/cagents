@@ -84,6 +84,9 @@ function select(css, wanted) {
   });
 }
 
+// The rules a selector pattern names, as select keeps them.
+export const rulesMatching = (css, pattern) => select(css, (prelude) => !prelude.startsWith("@") && matches(prelude, pattern));
+
 const variables = (text) => new Set([...text.matchAll(/var\((--[\w-]+)/g)].map(([, name]) => name));
 
 export function windowRules(css) {

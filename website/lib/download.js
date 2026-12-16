@@ -82,7 +82,7 @@ export function commandsFromGuide(guide, release) {
 
 // A command keeps its lines, so its box scrolls sideways; it takes keyboard
 // focus so it can, and the page's script adds a copy button beside it.
-const code = (text, label) =>
+export const code = (text, label) =>
   `<div class="code-block"><pre tabindex="0" role="region" aria-label="${escapeHtml(label)}"><code>${escapeHtml(text)}</code></pre></div>`;
 
 function fileRow(file) {

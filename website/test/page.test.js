@@ -307,8 +307,27 @@ test("no page markets a platform cagents doesn't release", () => {
     // What visitors and search engines read: the page without its scripts,
     // apart from its structured data.
     const read = html.replace(/<script>[\s\S]*?<\/script>|<script type="module"[\s\S]*?<\/script>/g, "");
-    assert.doesNotMatch(read, /Android|APK|Not released|isn't released|iPhone app|Windows (?:build|app|download)/i);
+    assert.doesNotMatch(read, /Not released|isn't released|iPhone app|Windows (?:build|app|download)/i);
+    // The Android app is offered as a release's APK, which no release has yet.
+    assert.doesNotMatch(read, /href="[^"]*\.apk"/);
   }
+});
+
+test("the Android app's page links its APK only from a release that carries it", () => {
+  const mobile = (assets) => renderSitePage(pageSource("mobile", root), {
+    root, screens, page: "mobile", release: assets && { tag_name: releaseTag, assets: assets.map((name) => ({ name })) },
+  });
+  const desktop = Object.values(PLATFORMS).map(({ asset }) => asset);
+  for (const html of [mobile(null), mobile(desktop), mobile([...desktop, "cagents-android-0.2.5.apk"])]) {
+    assert.match(html, /No cagents release includes the app yet/);
+    assert.match(html, /\.\/gradlew :androidApp:assemblePreview/);
+    assert.doesNotMatch(html, /\.apk"/);
+  }
+  const html = mobile([...desktop, "cagents-android-0.2.5.apk", "SHA256SUMS-android"]);
+  const download = `https://github.com/CarsonBurke/cagents/releases/download/${releaseTag}/`;
+  assert.ok(html.includes(`<a class="button primary" href="${download}cagents-android-0.2.5.apk">`));
+  assert.ok(html.includes(`curl -fsSLO ${download}SHA256SUMS-android`));
+  assert.doesNotMatch(html, /No cagents release includes|gradlew/);
 });
 
 test("every platform the page shows content for is one the visitor can have", () => {
@@ -333,7 +352,7 @@ test("every platform the page shows content for is one the visitor can have", ()
 
 test("every text link is an arrow link, with the arrow drawn rather than typed", () => {
   // Links that aren't arrow links each have a role of their own.
-  const roles = new Set(["arrow-link", "button", "shot-expand", "brand", "nav-github", "platform-link", "card-link"]);
+  const roles = new Set(["arrow-link", "button", "shot-expand", "brand", "nav-github", "platform-link", "card-link", "hero-phone"]);
   for (const html of [page, released, ...otherPages]) {
     // A breadcrumb is navigation, styled as a trail rather than a link.
     const main = html.slice(html.indexOf("<main"), html.indexOf("</main>")).replace(/<nav class="breadcrumb"[\s\S]*?<\/nav>/, "");

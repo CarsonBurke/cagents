@@ -2,6 +2,7 @@ import { escapeHtml, plainText } from "./html.js";
 import { icon } from "./icons.js";
 import { installButtons } from "./layout.js";
 import { ARROW } from "./links.js";
+import { PHONE_ALT, renderAndroidInstall, renderPhoneFigure } from "./phone.js";
 import { renderPage } from "./screens.js";
 import { featureImage, featureMetadata, hubMetadata } from "./seo.js";
 
@@ -9,7 +10,9 @@ import { featureImage, featureMetadata, hubMetadata } from "./seo.js";
 // menu, the footer and the features page list a page, under its `group`,
 // beside its `icon` (lib/icons.js). `highlights` are the three things the
 // features page says about it. `screenshot` (named as in screens.json) leads
-// the page and its link preview. `docs` is where to read more.
+// the page and its link preview, unless `phone` puts the Android app's screen
+// there instead. `docs` is where to read more. `action` replaces the install
+// buttons with a link of the page's own.
 //
 // The page's own source (NAME/index.html) holds its copy; the build adds the
 // breadcrumb, install actions, related pages and structured data.
@@ -81,6 +84,25 @@ export const features = {
       "The device's CPU, memory and disk in the status bar",
     ],
     docs: { href: `${DOCS}devices/`, label: "Set up a device" },
+  },
+  mobile: {
+    path: "mobile/",
+    name: "Android app",
+    summary: "Follow, answer and steer your agents from your phone",
+    group: "Agents",
+    icon: "phone",
+    title: "Answer your coding agents from your phone · cagents for Android",
+    description: "The cagents Android app connects to your computer over SSH: follow your agents' conversations, approve commands, answer questions, and steer or queue messages, with alerts that carry none of your work.",
+    // The page leads with the app's own screen (lib/phone.js) rather than a
+    // capture of the desktop app, and its action is the app, not cagents.
+    phone: true,
+    action: { href: "#install", label: "Get the app" },
+    highlights: [
+      "Approve, answer and steer agents away from your desk",
+      "A direct SSH connection to your computer, with no relay",
+      "Alerts that wake the phone without carrying your work",
+    ],
+    docs: { href: `${DOCS}notifications/#phone-alerts-through-the-cagents-app`, label: "How phone alerts work" },
   },
   cli: {
     path: "cli/",
@@ -179,17 +201,25 @@ function questions(html) {
     .map(([, question, answer]) => [plainText(question), plainText(answer)]);
 }
 
-export function renderFeature(html, name, screens) {
+export function renderFeature(html, name, { screens, release }) {
   const page = features[name];
-  if (!screens[page.screenshot]) throw new Error(`the ${name} page leads with screenshot ${page.screenshot}, which screens.json does not list`);
-  // The lead capture is the page's first and its only eager one.
+  // The lead picture is the page's first and its only eager one.
   const markers = [...html.matchAll(/<!--screenshot:([a-z0-9-]+?(?::eager)?)-->/g)].map(([, marker]) => marker);
-  if (markers[0] !== `${page.screenshot}:eager` || markers.filter((marker) => marker.endsWith(":eager")).length !== 1) {
-    throw new Error(`the ${name} page must lead with <!--screenshot:${page.screenshot}:eager--> and load no other capture eagerly`);
+  const eager = markers.filter((marker) => marker.endsWith(":eager")).length;
+  if (page.phone) {
+    if (!html.includes("<!--phone-figure-->") || eager) {
+      throw new Error(`the ${name} page must lead with <!--phone-figure--> and load no capture eagerly`);
+    }
+  } else {
+    if (!screens[page.screenshot]) throw new Error(`the ${name} page leads with screenshot ${page.screenshot}, which screens.json does not list`);
+    if (markers[0] !== `${page.screenshot}:eager` || eager !== 1) {
+      throw new Error(`the ${name} page must lead with <!--screenshot:${page.screenshot}:eager--> and load no other capture eagerly`);
+    }
   }
   const hero = `<nav class="breadcrumb" aria-label="Breadcrumb"><ol><li><a href="/">cagents</a></li><li><a href="/${HUB.path}">${HUB.name}</a></li></ol></nav>
           <p class="eyebrow">${icon(page.icon, "eyebrow-icon")}${escapeHtml(page.name)}</p>`;
-  const actions = `<div class="actions">${installButtons()}
+  const primary = page.action ? `<a class="button primary" href="${escapeHtml(page.action.href)}">${escapeHtml(page.action.label)}</a>` : installButtons();
+  const actions = `<div class="actions">${primary}
             <a class="arrow-link" href="${escapeHtml(page.docs.href)}">${escapeHtml(page.docs.label)}</a>
           </div>`;
   const more = `<section class="section related" aria-labelledby="related-title">
@@ -197,10 +227,12 @@ export function renderFeature(html, name, screens) {
         <ul class="feature-cards">${related(name).map(([, other]) => featureCard(other)).join("")}</ul>
       </section>`;
   const rendered = renderPage(html, { screens })
+    .replace("<!--phone-figure-->", () => renderPhoneFigure())
+    .replace("<!--android-install-->", () => renderAndroidInstall(release))
     .replace("<!--feature-hero-->", () => hero)
     .replace("<!--feature-actions-->", () => actions)
     .replace("<!--related-features-->", () => more);
-  const image = featureImage(name, `${page.name} in cagents: ${screens[page.screenshot].alt}`);
+  const image = featureImage(name, page.phone ? PHONE_ALT : `${page.name} in cagents: ${screens[page.screenshot].alt}`);
   return rendered.replace("<!--page-metadata-->", () => featureMetadata({ ...page, image, questions: questions(rendered) }, HUB));
 }
 
