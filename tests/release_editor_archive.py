@@ -2,6 +2,7 @@
 """Exercise the publisher's actual archive validator without publication."""
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tarfile
 import tempfile
@@ -140,7 +141,7 @@ class CagentsArchive(unittest.TestCase):
         self.validator = self.work / "validate"
         self.validator.write_text(
             '#!/usr/bin/env bash\nset -euo pipefail\nexport LC_ALL=C\n'
-            'VERSION=$1\nWORK_DIR=$2\nDICTATE=$5\nBUNDLED_EDITOR=$6\n'
+            'VERSION=$1\nWORK_DIR=$2\nDICTATE=$5\nBUNDLED_EDITOR=$6\nBROWSER_HOST=$7\n'
             'fail() { printf "%s\\n" "$*" >&2; exit 1; }\n'
             'check_archive() {' + ARCHIVE_VALIDATOR + '\n}\n'
             'check_archive "$3" "$4" cagents dev.cagents.Cagents\n'
@@ -167,13 +168,13 @@ class CagentsArchive(unittest.TestCase):
         path.write_text(text)
         path.chmod(mode)
 
-    def validate(self, dictate, bundled_editor=True):
+    def validate(self, dictate, bundled_editor=True, browser_host=False):
         archive = self.work / "cagents.tar.gz"
         with tarfile.open(archive, "w:gz", format=tarfile.GNU_FORMAT) as output:
             output.add(self.root, arcname=self.root.name)
         return subprocess.run(
             ["bash", str(self.validator), VERSION, str(self.work), str(self.work), archive.name,
-             str(int(dictate)), str(int(bundled_editor))],
+             str(int(dictate)), str(int(bundled_editor)), str(int(browser_host))],
             capture_output=True, text=True, timeout=HANG_GUARD,
         )
 
@@ -217,6 +218,63 @@ class CagentsArchive(unittest.TestCase):
         editor.unlink()
         self.write("bin/ceditor", 0o644)
         self.assertIn("missing executable permissions", self.validate(dictate=True).stderr)
+
+    browser_runtime = (
+        "libcef.so", "icudtl.dat", "v8_context_snapshot.bin", "resources.pak",
+        "chrome_100_percent.pak", "chrome_200_percent.pak", "locales/en-US.pak",
+    )
+
+    def write_browser_tree(self):
+        self.write("bin/browser/cagents-browser", 0o755)
+        for name in (*self.browser_runtime, "libvulkan.so.1", "vk_swiftshader_icd.json",
+                     "locales/de.pak"):
+            self.write(f"bin/browser/{name}", 0o644)
+        self.write("share/doc/cagents/CEF-CREDITS.html", 0o644)
+
+    def test_a_release_with_the_browser_host_ships_its_runtime_by_plain_names(self):
+        self.write_browser_tree()
+        result = self.validate(dictate=True, browser_host=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        # A release from before the host must not carry it.
+        self.assertIn("unexpected", self.validate(dictate=True).stderr)
+        for relative in ("bin/browser/cagents-browser", "share/doc/cagents/CEF-CREDITS.html",
+                         *(f"bin/browser/{name}" for name in self.browser_runtime)):
+            with self.subTest(missing=relative):
+                path = self.root / relative
+                text, mode = path.read_text(), path.stat().st_mode & 0o777
+                path.unlink()
+                self.assertIn("missing", self.validate(dictate=True, browser_host=True).stderr)
+                self.write(relative, mode, text)
+        self.assertEqual(self.validate(dictate=True, browser_host=True).returncode, 0)
+
+    def test_the_browser_tree_admits_only_plain_files_with_their_modes(self):
+        self.write_browser_tree()
+        for change, message in (
+            (lambda: self.write("bin/browser/.hidden", 0o644), "unexpected"),
+            (lambda: self.write("bin/browser/swiftshader/libvk.so", 0o644), "unexpected"),
+            (lambda: self.write("bin/browser/locales/fr/x.pak", 0o644), "unexpected"),
+            (lambda: self.write("bin/browser/chrome-sandbox", 0o644), "must not ship chrome-sandbox"),
+            (lambda: self.write("bin/browser/CREDITS.html", 0o644), "must not ship CREDITS.html"),
+            (lambda: self.write("bin/browser/archive.json", 0o644), "must not ship archive.json"),
+            (lambda: self.write("bin/browser/include/cef_app.h", 0o644), "unexpected"),
+            (lambda: (self.root / "bin/browser/cagents-browser").chmod(0o644), "invalid browser host"),
+            (lambda: (self.root / "bin/browser/libcef.so").chmod(0o755), "invalid browser runtime member"),
+            (lambda: (self.root / "bin/browser/libextra.so").symlink_to("libcef.so"),
+             "invalid browser runtime member"),
+        ):
+            with self.subTest(message=message):
+                saved = self.work / "saved"
+                shutil.copytree(self.root, saved, symlinks=True)
+                try:
+                    change()
+                    result = self.validate(dictate=True, browser_host=True)
+                finally:
+                    shutil.rmtree(self.root)
+                    saved.rename(self.root)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(message, result.stderr)
+        self.assertEqual(self.validate(dictate=True, browser_host=True).returncode, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

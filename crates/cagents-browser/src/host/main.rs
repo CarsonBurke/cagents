@@ -246,16 +246,22 @@ fn version() -> &'static str {
 include!("../../../../build/stated_version.rs");
 
 /// Where CEF's resources and locales are: beside the executable in a package,
-/// or the distribution directory the build linked.
+/// or, for a development build, the distribution directory it linked.
 fn runtime_directory() -> PathBuf {
     if let Some(directory) = std::env::var_os("CAGENTS_CEF_RUNTIME") {
         return PathBuf::from(directory);
     }
-    std::env::current_exe()
+    let beside = std::env::current_exe()
         .ok()
-        .and_then(|executable| executable.parent().map(Path::to_path_buf))
-        .filter(|directory| directory.join("libcef.so").is_file())
-        .unwrap_or_else(|| PathBuf::from(env!("CAGENTS_CEF_DIR")))
+        .and_then(|executable| executable.parent().map(Path::to_path_buf));
+    match option_env!("CAGENTS_CEF_DIR") {
+        Some(linked) => beside
+            .filter(|directory| directory.join("libcef.so").is_file())
+            .unwrap_or_else(|| PathBuf::from(linked)),
+        // A release build records no build-host directory (see build.rs):
+        // its loader found libcef only beside it, so the rest is there too.
+        None => beside.unwrap_or_default(),
+    }
 }
 
 /// The request with the text it carries in a memfd, if it does, or with

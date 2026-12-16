@@ -37,10 +37,11 @@ can still be removed on older glibc systems.
 The `.deb` declares `git (>= 2.36)`, `libc6 (>= 2.35)`, Fontconfig, FreeType,
 GCC/libstdc++, Wayland client, xkbcommon, ALSA (`libasound2`, which dictation's
 microphone capture uses, through PipeWire or PulseAudio where they run) and zlib
-runtime dependencies. The
-full package also requires `libegl1` for the integrated browser; the browserless
-package does not add this dependency. The portable archive needs equivalent
-libraries. Git 2.36 or newer is required for
+runtime dependencies. The full package also requires `libegl1` and the desktop
+libraries Chromium's CEF runtime loads (`packaging/cef-runtime-depends`,
+including NSS/NSPR, ATK/AT-SPI, Cairo, Pango, CUPS, D-Bus, GBM, udev, and
+X11/XCB); the browserless package does not add these dependencies. The portable
+archive needs equivalent libraries. Git 2.36 or newer is required for
 NUL-delimited worktree discovery, so Ubuntu 22.04's default Git 2.34 must be
 upgraded separately. Hosted terminals need a shell, PTY support, and Linux
 `/proc`.
@@ -199,9 +200,12 @@ sha256sum --ignore-missing --strict --check SHA256SUMS
 sudo apt install git "./cagents_${VERSION}_amd64.deb"
 ```
 
-The package installs the three executables together under
-`/usr/libexec/cagents`, exposes `/usr/bin/cagents`, and installs the desktop
-entry, icon, and AppStream metadata system-wide.
+The package installs the executables together under `/usr/libexec/cagents`
+(including the CEF browser host and its Chromium runtime under
+`/usr/libexec/cagents/browser/`), exposes `/usr/bin/cagents` and
+`/usr/bin/ceditor`, and installs the desktop entry, icon, AppStream metadata,
+and license notices (including `/usr/share/doc/cagents/CEF-CREDITS.html`)
+system-wide.
 
 A separately named **browserless** package, without the embedded Servo browser,
 can be installed alongside the full package. It uses
@@ -230,10 +234,12 @@ How Debian upgrades treat a running daemon is described in
 ## Portable archive
 
 The archive uses a self-contained directory layout. Keep its `bin` directory
-intact so `cagents`, `cagents-ui`, `cagentsd`, `ceditor`, and the dictation helper
-`cagents-dictate` can find companions from the same release.
-`share/doc/cagents/THIRD-PARTY-NOTICES` lists the open-source libraries the
-helper includes and their licenses.
+intact (including `bin/browser/`, which holds `cagents-browser` and its CEF
+runtime) so `cagents`, `cagents-ui`, `cagentsd`, `ceditor`, `cagents-dictate`,
+and `cagents-browser` can find companions from the same release.
+`share/doc/cagents/THIRD-PARTY-NOTICES` and
+`share/doc/cagents/CEF-CREDITS.html` list the open-source libraries included in
+the release and their licenses.
 
 ```sh
 VERSION='0.1.2'
