@@ -15,6 +15,7 @@ mod fade_text;
 pub use fade_text::{FadeEdge, FadeText, fade_text, file_label};
 pub mod field;
 mod find_options;
+pub mod gallery;
 pub mod search_toggle;
 pub use find_options::{FindOption, find_options};
 mod gauge;
@@ -29,6 +30,7 @@ mod list_row;
 mod menu_focus;
 pub use menu_focus::pointer_moves_focus;
 pub mod listbox;
+pub mod option_row;
 mod owned;
 mod pane_toolbar;
 mod placeholder;
@@ -40,6 +42,8 @@ mod reserved;
 mod responsive;
 mod row_end;
 pub use row_end::{RowEnd, RowFill, row_end};
+pub mod segmented;
+pub mod select;
 mod shrinkable;
 mod split_line;
 pub use split_line::{SplitLine, split_line};
@@ -55,8 +59,8 @@ pub use moment::{Calendar, Recent, recorded_ms, timestamp_ms};
 
 pub use display::{
     COUNT_BADGE_HEIGHT, CountShape, CountTone, badge, bounded_badge, change_counts, comment_card,
-    count_badge, count_badge_width_bound, count_pill, display_path, home_folder, on_accent_color,
-    path_from_home, sentence, time_caption,
+    count_badge, count_badge_width_bound, count_pill, display_path, filter_count_badge,
+    home_folder, on_accent_color, path_from_home, sentence, time_caption,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use gauge::activity_animates;
@@ -77,6 +81,7 @@ pub use labeled_controls::labeled_controls;
 pub use labelled::labelled;
 pub use leading::{empty_icon_slot, icon_slot, leading, leading_first_line, on_label_column};
 pub use list_row::{ListRow, list_row, row_label};
+pub use option_row::{OptionRow, inline_tag, option_check, option_row, option_row_style};
 pub use owned::owned;
 pub use pane_toolbar::{PaneToolbar, pane_toolbar};
 pub use placeholder::{Placeholder, placeholder};
@@ -101,6 +106,11 @@ pub use pull_request_state::{
 };
 pub use reserved::{reserved, reserving};
 pub use responsive::responsive;
+pub use segmented::{
+    Segment, segment_button_style, segmented_compact, segmented_full_width, segmented_tabs,
+    segmented_track_style,
+};
+pub use select::Select;
 pub use shrinkable::shrinkable;
 pub use tabs::{
     QUIET_TAB_UNDERLINE, QuietTab, TAB_END, TabEnd, ViewTab, nested_view_tabs, pill_tabs,

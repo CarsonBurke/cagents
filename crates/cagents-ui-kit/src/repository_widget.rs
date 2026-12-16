@@ -13242,23 +13242,18 @@ fn language_choice(
         .into_iter()
         .map(|(language, label, tooltip)| {
             let selected = chosen == language;
-            crate::interaction::tooltip(
-                widget::button::custom(crate::design::caption(label))
-                    .name(format!("Language: {label}"))
-                    .selected(selected)
-                    .class(crate::ui_controls::control_style(selected, None))
-                    .padding([space::XS, space::S])
-                    .on_press_maybe(
-                        enabled.then_some(RepositoryAction::ChooseLanguage { card, language }),
-                    ),
-                tooltip,
-            )
+            crate::ui_controls::Segment::new(label, selected)
+                .name(format!("Language: {label}"))
+                .tooltip(tooltip)
+                .on_press_maybe(
+                    enabled.then_some(RepositoryAction::ChooseLanguage { card, language }),
+                )
         })
         .collect();
     Some(
         widget::row::with_children(vec![
             crate::design::caption("Language").into(),
-            crate::ui_controls::segmented_controls(buttons),
+            crate::ui_controls::segmented_compact(buttons),
         ])
         .spacing(space::S)
         .align_y(Alignment::Center)

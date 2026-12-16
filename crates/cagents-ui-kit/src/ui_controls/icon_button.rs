@@ -295,21 +295,14 @@ pub fn toolbar_actions<'a, Message: 'a>(
 pub fn segmented_controls<'a, Message: 'a>(
     controls: Vec<Element<'a, Message>>,
 ) -> Element<'a, Message> {
-    widget::container(widget::row::with_children(controls).align_y(iced::Alignment::Center))
-        .padding(space::XXS)
-        .class(cosmic::theme::Container::custom(|theme| {
-            widget::container::Style {
-                background: Some(iced::Background::Color(segment_track_fill(theme))),
-                border: iced::Border {
-                    // Concentric with the controls it wraps: their radius plus
-                    // the inset between the two edges.
-                    radius: (design::RADIUS_S + space::XXS).into(),
-                    ..Default::default()
-                },
-                ..Default::default()
-            }
-        }))
-        .into()
+    widget::container(
+        widget::row::with_children(controls)
+            .spacing(space::XXS)
+            .align_y(iced::Alignment::Center),
+    )
+    .padding(space::XXS)
+    .class(super::segmented_track_style(space::XXS))
+    .into()
 }
 
 /// The shell's flat control surface: no border, no fill until hovered.
@@ -495,6 +488,7 @@ pub fn hover_fill(theme: &cosmic::Theme) -> iced::Color {
 /// chosen one is the strongest of the group on a light pane as on a dark
 /// one. The component fill it used to be is lighter than a light pane, and a
 /// selected segment's ink tint brought it back to the pane's own shade.
+#[cfg(test)]
 pub fn segment_track_fill(theme: &cosmic::Theme) -> iced::Color {
     design::ink_tint(theme, design::HOVERED_TINT)
 }

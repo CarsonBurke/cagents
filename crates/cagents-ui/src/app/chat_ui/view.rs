@@ -8188,12 +8188,15 @@ impl Runtime {
             browsing,
         );
         let searching = !query.trim().is_empty();
-        let rail = model_rail(
-            self.target,
-            &offers,
-            browsing,
-            searching.then_some(matches.as_slice()),
-        );
+        let show_rail = offers.len() > 1;
+        let rail = show_rail.then(|| {
+            model_rail(
+                self.target,
+                &offers,
+                browsing,
+                searching.then_some(matches.as_slice()),
+            )
+        });
         let mut settings: Vec<Element<'a, Message>> = Vec::new();
         // The effort and fast mode belong to the conversation's model. Under
         // another provider's models they would read as that provider's, and a
@@ -8206,12 +8209,9 @@ impl Runtime {
         {
             let default_effort = reasoning_default(&self.snapshot, model, catalog);
             settings.push(
-                widget::container(
-                    design::caption("Reasoning effort")
-                        .class(cosmic::theme::Text::Custom(design::muted_text)),
-                )
-                .padding([0.0, step::GAP_S])
-                .into(),
+                widget::container(design::popover_section_label("Reasoning effort"))
+                    .padding([0.0, design::POPOVER_ROW_INSET_X])
+                    .into(),
             );
             settings.push(reasoning_control(
                 self.target,
@@ -8236,16 +8236,15 @@ impl Runtime {
             };
             settings.push(crate::interaction::tooltip(
                 widget::container(
-                    crate::ui_controls::field::toggle(enabled)
+                    crate::ui_controls::field::compact_toggle(enabled)
                         .label(label.to_owned())
-                        .text_size(design::TEXT_CAPTION)
                         .width(Length::Fill)
                         .id(card_control_id(target.card, "chat-fast-mode"))
                         .on_toggle_maybe(available.then_some(move |enabled| {
                             action(Action::Command(target, Command::SetFastMode { enabled }))
                         })),
                 )
-                .padding([space::XXS, step::GAP_S]),
+                .padding([space::XXS, design::POPOVER_ROW_INSET_X]),
                 fast_mode_tooltip(mode),
             ));
         }
@@ -8254,32 +8253,34 @@ impl Runtime {
             pane.push(design::horizontal_rule());
             pane.push(
                 widget::column::with_children(settings)
-                    .spacing(step::GAP_XS)
-                    // The effort's edges line up with the model rows above,
-                    // which leave room for the list's scrollbar.
-                    .padding(design::with_vertical_rail(iced::Padding::ZERO))
+                    .spacing(space::S)
+                    // Align the footer's trailing edge with the model rows above,
+                    // which reserve the vertical scrollbar gutter.
+                    .padding(design::with_vertical_rail(iced::Padding::from([
+                        space::XXS,
+                        0.0,
+                    ])))
                     .into(),
             );
         }
-        Some(
-            widget::row::with_children(vec![
-                rail,
-                design::vertical_rule(),
-                widget::column::with_children(pane)
-                    .spacing(step::GAP_S)
-                    // The width is stated rather than left to the content:
-                    // without it the panel spanned the pane and the list
-                    // became a wall of slugs, and a panel that hugged its
-                    // widest row would change width with every keystroke.
-                    .width(design::MODEL_POPUP_WIDTH)
-                    .into(),
-            ])
-            .spacing(step::GAP_XS)
-            // The rule takes the height of the rail or the pane, whichever
-            // is taller, rather than every pixel the popover could have.
-            .height(Length::Shrink)
-            .into(),
-        )
+        let content: Element<'a, Message> = widget::column::with_children(pane)
+            .spacing(space::S)
+            // The width is stated rather than left to the content:
+            // without it the panel spanned the pane and the list
+            // became a wall of slugs, and a panel that hugged its
+            // widest row would change width with every keystroke.
+            .width(design::MODEL_POPUP_WIDTH)
+            .into();
+        let body: Element<'a, Message> = match rail {
+            Some(rail) => widget::row::with_children(vec![rail, design::vertical_rule(), content])
+                .spacing(space::XS)
+                // The rule takes the height of the rail or the pane, whichever
+                // is taller, rather than every pixel the popover could have.
+                .height(Length::Shrink)
+                .into(),
+            None => content,
+        };
+        Some(widget::container(body).padding(space::XXS).into())
     }
 
     /// One exchange's rows in a virtual transcript: each prompt, the step
@@ -12248,61 +12249,61 @@ fn picker_section_header<'a>(content: Element<'a, Message>, top: f32) -> Element
 fn picker_choice_row<'a>(
     title: Cow<'a, str>,
     detail: Option<Cow<'a, str>>,
+    tag: Option<Cow<'a, str>>,
     submits: bool,
     name: Cow<'a, str>,
     id: widget::Id,
     selected: bool,
     message: Message,
 ) -> Element<'a, Message> {
-    let height = if detail.is_some() {
-        design::list::TWO_LINE_HEIGHT
-    } else {
-        design::DENSE_ROW_HEIGHT
-    };
-    let mut label = vec![
-        design::body(title)
-            .wrapping(iced::widget::text::Wrapping::None)
-            .into(),
-    ];
-    if let Some(detail) = detail {
-        label.push(
-            design::caption(detail)
-                .class(cosmic::theme::Text::Custom(design::muted_text))
-                .wrapping(iced::widget::text::Wrapping::None)
-                .into(),
-        );
-    }
-    let control = widget::button::custom(
-        widget::row::with_children(vec![
-            widget::column::with_children(label)
-                .width(Length::Fill)
-                .into(),
-        ])
-        .push_maybe(
+    crate::ui_controls::option_row(title)
+        .description_maybe(detail)
+        .tag_maybe(tag)
+        .trailing_maybe(
             submits
                 .then(|| crate::interaction::key_caps(&crate::interaction::KeyChord::new("Enter"))),
         )
-        // The current model is checked at the end, as every picker marks its
-        // choice.
-        .push(crate::ui_controls::choice_mark(selected))
-        .spacing(step::GAP_S)
-        .align_y(Alignment::Center)
-        .height(Length::Fill),
-    )
-    .name(name)
-    .id(id)
-    // Filled where the keyboard and the pointer are.
-    .class(crate::sidebar::menu_row_style())
-    .selected(selected)
-    .padding([0.0, step::GAP_S])
-    .height(Length::Fixed(height))
-    .width(Length::Fill)
-    .on_press(message);
-    if selected {
-        control.description("Selected").into()
-    } else {
-        control.into()
+        .name(name)
+        .id(id)
+        .selected(selected)
+        .on_press(message)
+        .into()
+}
+
+/// Whether a model's raw identifier repeats information already obvious from its
+/// human-readable title (for example, `opus` under `Opus 5.5` or
+/// `claude-fable-5-1` under `Fable 5.1`), so printing it as a subtitle would
+/// add visual clutter without helping disambiguate the model.
+fn redundant_model_id(title: &str, id: &str) -> bool {
+    if id == "default" || id.eq_ignore_ascii_case(title) {
+        return true;
     }
+    let tokenize = |text: &str| -> Vec<String> {
+        text.split(|ch: char| !ch.is_ascii_alphanumeric())
+            .filter(|part| !part.is_empty())
+            .map(|part| part.to_ascii_lowercase())
+            .collect()
+    };
+    let title_parts = tokenize(title);
+    let id_parts: Vec<String> = tokenize(id)
+        .into_iter()
+        .filter(|part| !matches!(part.as_str(), "claude" | "anthropic" | "openai"))
+        .collect();
+    !id_parts.is_empty()
+        && id_parts
+            .iter()
+            .all(|part| title_parts.iter().any(|t| t == part))
+}
+
+/// Splits `"Default (Opus 5.5)"` into `("Opus 5.5", Some("Default"))` so the
+/// default model renders cleanly with a subtle inline `Default` tag instead of
+/// repeating `Default (Opus 5.5)` above `Opus 5.5`.
+fn default_display_parts(title: &str) -> Option<&str> {
+    title
+        .strip_prefix("Default (")
+        .and_then(|rest| rest.strip_suffix(')'))
+        .map(str::trim)
+        .filter(|inner| !inner.is_empty())
 }
 
 /// The model picker's scrolling list, which starts at its top whenever what
@@ -12312,8 +12313,6 @@ pub(super) const MODEL_LIST: &str = "chat-model-list";
 const MODEL_OPTIONS: &str = "chat-model-options";
 /// How wide a provider's tile on the model picker's rail is, and tall.
 const MODEL_RAIL_TILE: f32 = design::ROW_HEIGHT;
-/// The mark beside the provider the rail shows.
-const MODEL_RAIL_BAR: f32 = 3.0;
 /// The dot on a provider with models matching a search.
 const MODEL_RAIL_DOT: f32 = 6.0;
 /// How far a provider without matches recedes while searching.
@@ -12396,10 +12395,7 @@ fn model_rail<'a>(
                 &format!("chat-model-rail-{provider:?}"),
             ))
             .selected(selected)
-            // The bar beside a tile marks the provider listed, as a check
-            // marks a picker's choice; the fill is where the keyboard and
-            // the pointer are.
-            .class(crate::sidebar::menu_row_style())
+            .class(crate::ui_controls::option_row_style(selected))
             .padding(0)
             .width(MODEL_RAIL_TILE)
             .height(MODEL_RAIL_TILE)
@@ -12410,28 +12406,7 @@ fn model_rail<'a>(
             None if selected => tile.description("Showing its models"),
             None => tile,
         };
-        let bar = widget::container(
-            iced::widget::Space::new()
-                .width(MODEL_RAIL_BAR)
-                .height(space::L),
-        )
-        .class(cosmic::theme::Container::custom(move |theme| {
-            widget::container::Style {
-                background: selected.then(|| iced::Background::Color(design::accent_color(theme))),
-                border: iced::Border {
-                    radius: (MODEL_RAIL_BAR / 2.0).into(),
-                    ..Default::default()
-                },
-                ..Default::default()
-            }
-        }));
-        widget::row::with_children(vec![
-            bar.into(),
-            crate::interaction::tooltip_beside(tile, label),
-        ])
-        .spacing(space::XXS)
-        .align_y(Alignment::Center)
-        .into()
+        crate::interaction::tooltip_beside(tile, label)
     });
     crate::ui_controls::pointer_moves_focus(
         widget::column::with_children(tiles.collect::<Vec<_>>()).spacing(space::XS),
@@ -12466,77 +12441,31 @@ fn reasoning_control<'a>(
         .map(|(index, (effort, title))| {
             let selected = effort == chosen;
             let label = effort.map_or(Cow::Borrowed("Default"), effort_segment_label);
-            let segment = widget::button::custom(
-                widget::container(
-                    design::caption(label)
-                        .class(if selected {
-                            cosmic::theme::Text::Custom(|theme| iced::widget::text::Style {
-                                color: Some(crate::ui_controls::on_accent_color(theme)),
-                                ..Default::default()
-                            })
-                        } else {
-                            cosmic::theme::Text::Default
-                        })
-                        .wrapping(iced::widget::text::Wrapping::None),
-                )
-                .center_x(Length::Fill),
-            )
-            .name(title.clone())
-            .id(card_control_id(
-                target.card,
-                &match effort {
-                    None => "chat-reasoning-choice-default".into(),
-                    Some(_) => format!("chat-reasoning-choice-{}", index - 1),
-                },
-            ))
-            .selected(selected)
-            .class(if selected {
-                effort_selected_style()
-            } else {
-                crate::ui_controls::control_style(false, None)
-            })
-            .padding([space::XS, 0.0])
-            .width(Length::Fill)
-            .on_press(action(Action::Reasoning(
-                target,
-                model.id.clone(),
-                effort.map(str::to_owned),
-            )));
-            let segment = if selected {
-                segment.description("Selected")
-            } else {
-                segment
-            };
-            // The default's segment is too narrow to say which level it is.
-            match (effort, default) {
-                (None, Some(_)) => crate::interaction::tooltip(segment, title),
-                _ => segment.into(),
+            let mut segment = crate::ui_controls::Segment::new(label, selected)
+                .name(title.clone())
+                .id(card_control_id(
+                    target.card,
+                    &match effort {
+                        None => "chat-reasoning-choice-default".into(),
+                        Some(_) => format!("chat-reasoning-choice-{}", index - 1),
+                    },
+                ))
+                .on_press(action(Action::Reasoning(
+                    target,
+                    model.id.clone(),
+                    effort.map(str::to_owned),
+                )));
+            if selected {
+                segment = segment.description("Selected");
             }
+            // The default's segment is too narrow to say which level it is.
+            if effort.is_none() && default.is_some() {
+                segment = segment.tooltip(title);
+            }
+            segment
         })
         .collect();
-    crate::ui_controls::segmented_controls(segments)
-}
-
-/// The chosen effort's segment: filled with the accent, so the level the
-/// next turn runs at reads at a glance among its peers.
-fn effort_selected_style() -> cosmic::theme::Button {
-    let appearance = |focused: bool, theme: &cosmic::Theme| {
-        crate::ui_controls::focus_ring(
-            widget::button::Style {
-                background: Some(iced::Background::Color(design::accent_color(theme))),
-                text_color: Some(crate::ui_controls::on_accent_color(theme)),
-                ..design::button_style()
-            },
-            focused,
-            theme,
-        )
-    };
-    cosmic::theme::Button::Custom {
-        active: Box::new(appearance),
-        disabled: Box::new(move |theme| appearance(false, theme)),
-        hovered: Box::new(appearance),
-        pressed: Box::new(appearance),
-    }
+    crate::ui_controls::segmented_full_width(segments, true)
 }
 
 /// The search field and the models `query` names among `offers`, under a
@@ -12611,10 +12540,38 @@ fn model_list<'a>(
         let offer = offers.iter().find(|offer| offer.provider == provider);
         let advertised = offer.and_then(|offer| advertised_default(offer.models, offer.catalog));
         let listed = offer.is_some_and(|offer| !offer.models.is_empty());
+        // Track the model label already represented by a `Default (Opus 5.5)`
+        // row so we do not immediately print a duplicate `Opus 5.5` row below
+        // it while browsing (unless the conversation is explicitly pinned to
+        // that non-default id or the user is actively searching).
+        let default_resolved_label: Option<String> = (!searching)
+            .then(|| {
+                models.iter().find_map(|row| match row.model {
+                    Some(model) if model.id == "default" => {
+                        default_display_parts(model_choice_label(model).as_ref()).map(str::to_owned)
+                    }
+                    None => advertised.map(|model| model.label.clone()),
+                    _ => None,
+                })
+            })
+            .flatten();
+        let explicit_default_selected = default_resolved_label.as_deref().is_some_and(|resolved| {
+            models.iter().any(|row| {
+                let row_selected =
+                    provider == current.0 && row.model.map(|model| model.id.as_str()) == current.1;
+                row_selected
+                    && row.model.is_some_and(|model| {
+                        model.id != "default"
+                            && model_choice_label(model)
+                                .as_ref()
+                                .eq_ignore_ascii_case(resolved)
+                    })
+            })
+        });
         for row in models {
             let selected =
                 provider == current.0 && row.model.map(|model| model.id.as_str()) == current.1;
-            let (title, id) = match row.model {
+            let (raw_title, id) = match row.model {
                 Some(model) => (model_choice_label(model), Some(model.id.as_str())),
                 None => (
                     default_choice_label(
@@ -12624,22 +12581,48 @@ fn model_list<'a>(
                     None,
                 ),
             };
+            let is_default_alias = matches!(id, None | Some("default"));
+            if explicit_default_selected && is_default_alias && !selected {
+                continue;
+            }
+            if !selected
+                && !is_default_alias
+                && default_resolved_label
+                    .as_deref()
+                    .is_some_and(|resolved| resolved.eq_ignore_ascii_case(raw_title.as_ref()))
+            {
+                continue;
+            }
+            let (title, tag) = match (is_default_alias, default_display_parts(raw_title.as_ref())) {
+                (true, Some(resolved)) => (
+                    Cow::Owned(resolved.to_owned()),
+                    Some(Cow::Borrowed("Default")),
+                ),
+                (false, _)
+                    if explicit_default_selected
+                        && selected
+                        && default_resolved_label.as_deref().is_some_and(|resolved| {
+                            resolved.eq_ignore_ascii_case(raw_title.as_ref())
+                        }) =>
+                {
+                    (raw_title.clone(), Some(Cow::Borrowed("Default")))
+                }
+                _ => (raw_title.clone(), None),
+            };
             // Under a heading for each provider the default's own name
             // doesn't say whose it is; a model's name does.
             let name = match id {
                 None | Some("default") if headed => {
-                    Cow::Owned(format!("{} {title}", family_label(provider)))
+                    Cow::Owned(format!("{} {raw_title}", family_label(provider)))
                 }
-                _ => title.clone(),
+                _ => raw_title.clone(),
             };
-            // The identifier is shown only where it is not already the
-            // label, because most providers use one string for both and a
-            // row that prints it twice is half a list of duplicates. A
-            // default named for what it resolves to needs no second line
-            // either: "default" is already its title.
+            // Show the raw model identifier only when it adds genuinely useful
+            // disambiguation beyond the display title (e.g. a dated snapshot),
+            // never redundant slugs like `opus` under `Opus 5.5`.
             let detail = match id {
                 Some("default") => None,
-                Some(id) if id != title.as_ref() => Some(Cow::Borrowed(id)),
+                Some(id) if !redundant_model_id(title.as_ref(), id) => Some(Cow::Borrowed(id)),
                 Some(_) => None,
                 None if advertised.is_some() => None,
                 // The agent's own settings decide, and haven't said.
@@ -12675,6 +12658,7 @@ fn model_list<'a>(
                 picker_choice_row(
                     title,
                     detail,
+                    tag,
                     submits,
                     name,
                     control,
@@ -12706,14 +12690,18 @@ fn model_list<'a>(
         // The popover owns dismissal. Unfocusing on mouse-down inside a
         // model row must not remove that row before its mouse-up selects it.
         .into(),
-        // The popover's own frame inset stays; a model passing it fades into
-        // the popover rather than being cut at the inset.
+        // Fade into the actual opaque `floating_fill` surface so scrolling
+        // items disappear cleanly instead of clipping mid-glyph into the
+        // footer divider.
         widget::container(crate::interaction::overflow_fade_y(
             widget::scrollable(crate::interaction::type_to_search(
                 crate::ui_controls::listbox::listbox(
                     crate::ui_controls::pointer_moves_focus(
                         widget::column::with_children(rows)
-                            .padding(design::with_vertical_rail(iced::Padding::ZERO)),
+                            .spacing(design::POPOVER_ROW_GAP)
+                            .padding(design::with_vertical_rail(
+                                iced::Padding::ZERO.bottom(space::XS),
+                            )),
                     ),
                     card_option_id(target.card, MODEL_OPTIONS),
                     "Models",
@@ -12725,12 +12713,13 @@ fn model_list<'a>(
                 design::scrollbar(),
             ))
             .height(Length::Shrink),
-            design::component_base,
+            design::floating_fill,
         ))
         .max_height(design::MODEL_POPUP_CEILING)
+        .clip(true)
         .into(),
     ])
-    .spacing(step::GAP_XS)
+    .spacing(space::XS + space::XXS)
     .width(Length::Fill)
     .into();
     (list, matches)
