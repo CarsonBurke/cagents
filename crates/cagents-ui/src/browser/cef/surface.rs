@@ -52,6 +52,16 @@ pub(super) enum Presentation {
     Imported(BufferKey, wl_buffer::WlBuffer),
     Refused(BufferKey),
     Released(BufferKey),
+    /// Whether it imported the browser host's check of GPU frames.
+    Checked(bool),
+}
+
+/// What a DMA-BUF is imported for.
+#[derive(Debug, Clone, Copy)]
+enum Import {
+    Pane(BufferKey),
+    /// The browser host's check of GPU frames, which nothing shows.
+    Check,
 }
 
 /// A buffer learns its key once the compositor has created it.
@@ -204,7 +214,7 @@ impl Presenter {
     ) -> Result<Option<wl_buffer::WlBuffer>, String> {
         match memory {
             wire::Memory::Dmabuf { modifier, planes } => self
-                .import_dmabuf(key, size, fourcc, *modifier, planes, fds)
+                .import_dmabuf(Import::Pane(key), size, fourcc, *modifier, planes, fds)
                 .map(|()| None),
             wire::Memory::Shm { stride } => self.shared(key, size, fourcc, *stride, fds).map(Some),
         }
@@ -263,9 +273,25 @@ impl Presenter {
         Ok(buffer)
     }
 
+    /// Asks the compositor to import a DMA-BUF the browser host copied a GPU
+    /// frame into, as it would a pane's, answered later as
+    /// [`Presentation::Checked`].
+    pub(super) fn check(
+        &mut self,
+        size: wire::Size,
+        fourcc: u32,
+        memory: &wire::Memory,
+        fds: &[OwnedFd],
+    ) -> Result<(), String> {
+        let wire::Memory::Dmabuf { modifier, planes } = memory else {
+            return Err("the browser host's check of GPU frames isn't a DMA-BUF".into());
+        };
+        self.import_dmabuf(Import::Check, size, fourcc, *modifier, planes, fds)
+    }
+
     fn import_dmabuf(
         &mut self,
-        key: BufferKey,
+        import: Import,
         size: wire::Size,
         fourcc: u32,
         modifier: u64,
@@ -286,7 +312,7 @@ impl Presenter {
         else {
             return Err("a buffer is too large to import".into());
         };
-        let parameters = dmabuf.create_params(&self.queue.handle(), key);
+        let parameters = dmabuf.create_params(&self.queue.handle(), import);
         for (index, (plane, fd)) in planes.iter().zip(fds).enumerate() {
             parameters.add(
                 fd.as_fd(),
@@ -349,6 +375,7 @@ impl Presenter {
             latched_destination: None,
             latched_source: None,
             visible,
+            presented: false,
             _shared: shared,
         };
         pane.position.attach(pane.subsurface.clone());
@@ -446,10 +473,17 @@ pub(super) struct PaneSurface {
     latched_destination: Option<(i32, i32)>,
     latched_source: Option<(u32, u32, u32, u32)>,
     visible: bool,
+    /// At least one imported buffer has been committed to this subsurface.
+    presented: bool,
     _shared: SharedWayland,
 }
 
 impl PaneSurface {
+    /// Whether this surface has committed at least one frame to the compositor.
+    pub(super) fn presented(&self) -> bool {
+        self.presented
+    }
+
     /// A buffer the host shared, which the presenter is importing.
     pub(super) fn buffer_added(&mut self, pool: u32, index: u32) {
         self.slots.insert(
@@ -556,6 +590,7 @@ impl PaneSurface {
         }
         self.surface.commit();
         self.shown = Some((frame.pool, frame.index));
+        self.presented = true;
     }
 
     /// The compositor let go of a buffer. Returns it if the host may paint
@@ -771,28 +806,32 @@ fn parse_format_table(bytes: &[u8]) -> Vec<wire::Format> {
         .collect()
 }
 
-impl Dispatch<params::ZwpLinuxBufferParamsV1, BufferKey> for State {
+impl Dispatch<params::ZwpLinuxBufferParamsV1, Import> for State {
     fn event(
         state: &mut Self,
         parameters: &params::ZwpLinuxBufferParamsV1,
         event: params::Event,
-        key: &BufferKey,
+        import: &Import,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
         state.importing = state.importing.saturating_sub(1);
-        match event {
-            params::Event::Created { buffer } => {
+        let presentation = match (event, *import) {
+            (params::Event::Created { buffer }, Import::Pane(key)) => {
                 if let Some(data) = buffer.data::<BufferData>() {
-                    let _ = data.0.set(*key);
+                    let _ = data.0.set(key);
                 }
-                state
-                    .presentations
-                    .push(Presentation::Imported(*key, buffer));
+                Presentation::Imported(key, buffer)
             }
-            params::Event::Failed => state.presentations.push(Presentation::Refused(*key)),
+            (params::Event::Created { buffer }, Import::Check) => {
+                buffer.destroy();
+                Presentation::Checked(true)
+            }
+            (params::Event::Failed, Import::Pane(key)) => Presentation::Refused(key),
+            (params::Event::Failed, Import::Check) => Presentation::Checked(false),
             _ => return,
-        }
+        };
+        state.presentations.push(presentation);
         parameters.destroy();
     }
 

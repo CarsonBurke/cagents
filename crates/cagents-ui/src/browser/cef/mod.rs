@@ -219,6 +219,73 @@ impl Wake {
     }
 }
 
+/// Tracks whether a CEF pane should show the normal loading indicator: while
+/// Chromium reports it is loading, and—while visible—until its current browser
+/// has presented its first frame. Keeping the indicator up while waiting on
+/// the first frame and across a software-frame reopen avoids a blank idle pane
+/// and lets a reopen read as one load (issue #8089).
+#[derive(Default)]
+struct LoadingIndicator {
+    browser_loading: bool,
+    painted: bool,
+    has_pane: bool,
+    visible: bool,
+    reported: bool,
+}
+
+impl LoadingIndicator {
+    fn active(&self) -> bool {
+        self.browser_loading || (self.has_pane && self.visible && !self.painted)
+    }
+
+    fn sync(&mut self) -> Option<&'static str> {
+        let next = self.active();
+        if next == self.reported {
+            return None;
+        }
+        self.reported = next;
+        Some(if next { "Started" } else { "Complete" })
+    }
+
+    fn opened(&mut self, visible: bool) -> Option<&'static str> {
+        self.has_pane = true;
+        self.visible = visible;
+        self.browser_loading = false;
+        self.painted = false;
+        self.sync()
+    }
+
+    /// Resets browser state ahead of an immediate reopen without emitting
+    /// `"Complete"` in between, so the two loads read as one.
+    fn reopening(&mut self) {
+        self.has_pane = false;
+        self.browser_loading = false;
+        self.painted = false;
+    }
+
+    fn closed(&mut self) -> Option<&'static str> {
+        self.has_pane = false;
+        self.browser_loading = false;
+        self.painted = false;
+        self.sync()
+    }
+
+    fn set_loading(&mut self, loading: bool) -> Option<&'static str> {
+        self.browser_loading = loading;
+        self.sync()
+    }
+
+    fn set_painted(&mut self) -> Option<&'static str> {
+        self.painted = true;
+        self.sync()
+    }
+
+    fn set_visible(&mut self, visible: bool) -> Option<&'static str> {
+        self.visible = visible;
+        self.sync()
+    }
+}
+
 struct Card {
     mailbox: Arc<CommandMailbox>,
     events: Arc<EventBus>,
@@ -253,13 +320,22 @@ struct Card {
     surface: Option<surface::PaneSurface>,
     /// Its pane's frames are drawn in software.
     software: bool,
+    loading: LoadingIndicator,
     /// Dropped with the card, after its surface: see `BrowserHandle::shutdown`.
     _teardown: Sender<()>,
     closed: bool,
 }
 
 impl Card {
+    fn emit_loading(&self, state: Option<&'static str>) {
+        if let Some(state) = state {
+            self.events
+                .semantic(BrowserEvent::LoadStateChanged(state.to_owned()));
+        }
+    }
+
     fn fault(&mut self, reason: String) {
+        let _ = self.loading.closed();
         self.events.semantic(BrowserEvent::Crashed {
             reason,
             backtrace: None,
@@ -320,6 +396,9 @@ struct Client {
     /// The panes an agent is connected to.
     connected: HashSet<BrowserId>,
     presenter: Option<surface::Presenter>,
+    /// A GPU-frame check DMA-BUF is in flight with the compositor, so the
+    /// presenter must stay alive until the compositor answers.
+    checking_frames: bool,
     panes: u64,
     /// Panes open with frames drawn in software, in shared memory, from
     /// when the desktop refused a pane's DMA-BUFs or the host said a pane's
@@ -344,6 +423,7 @@ impl Client {
             reported: Arc::default(),
             connected: HashSet::new(),
             presenter: None,
+            checking_frames: false,
             panes: 0,
             software: false,
             import: None,
@@ -428,6 +508,7 @@ impl Client {
             requests: HashMap::new(),
             surface: None,
             software: false,
+            loading: LoadingIndicator::default(),
             _teardown: teardown,
             closed: false,
         });
@@ -494,6 +575,8 @@ impl Client {
             },
         });
         card.lifecycle_changed();
+        let change = card.loading.opened(card.visible);
+        card.emit_loading(change);
         Ok(())
     }
 
@@ -535,6 +618,10 @@ impl Client {
 
     /// Closes card `index`'s browser. The host's confirmation is not awaited.
     fn close_browser(&mut self, index: usize) {
+        self.close_browser_inner(index, true);
+    }
+
+    fn close_browser_inner(&mut self, index: usize, emit_loading: bool) {
         let card = &mut self.cards[index];
         if let Some(pane) = card.pane.take() {
             if let Some(host) = &mut self.host {
@@ -548,6 +635,12 @@ impl Client {
                 .semantic(BrowserEvent::CursorChanged(Interaction::Idle));
         }
         card.surface = None;
+        if emit_loading {
+            let change = card.loading.closed();
+            card.emit_loading(change);
+        } else {
+            card.loading.reopening();
+        }
     }
 
     fn serve_cards(&mut self) {
@@ -752,6 +845,8 @@ impl Client {
                     if card.lifecycle.set_visible(visible).is_ok() {
                         card.lifecycle_changed();
                     }
+                    let change = card.loading.set_visible(visible);
+                    card.emit_loading(change);
                     if let Some((pool, index_in_pool)) = released {
                         self.send(index, |pane| Request::Released {
                             pane,
@@ -990,6 +1085,7 @@ impl Client {
         }
         // The next host chooses its frames afresh.
         self.software = false;
+        self.checking_frames = false;
         // The daemon sees the relay end, and every target with it.
         self.relay = None;
         self.reported = Arc::default();
@@ -1046,6 +1142,47 @@ impl Client {
             }
             Event::OfferImport { reason } => {
                 self.offer = Some(*reason);
+                return;
+            }
+            Event::FrameCheck {
+                size,
+                fourcc,
+                memory,
+            } => {
+                // The host may have started for an import while every tab was
+                // hibernated, after which `reap` dropped the presenter.
+                if self.presenter.is_none()
+                    && let Some(shared) = self.cards.iter().find_map(|card| {
+                        card.factory
+                            .as_ref()
+                            .and_then(|factory| factory.shared().ok())
+                    })
+                {
+                    match surface::Presenter::new(&shared) {
+                        Ok(presenter) => self.presenter = Some(presenter),
+                        Err(error) => {
+                            tracing::warn!(
+                                error,
+                                "could not reopen presenter to check the browser's GPU frames"
+                            );
+                        }
+                    }
+                }
+                let checking = self
+                    .presenter
+                    .as_mut()
+                    .ok_or_else(|| "no presenter".to_owned())
+                    .and_then(|presenter| presenter.check(*size, *fourcc, memory, &fds));
+                // Answered once the compositor has.
+                match checking {
+                    Ok(()) => self.checking_frames = true,
+                    Err(error) => {
+                        tracing::warn!(error, "could not check the browser's GPU frames");
+                        if let Some(host) = &mut self.host {
+                            host.send(Request::FrameChecked { imported: false });
+                        }
+                    }
+                }
                 return;
             }
             // Only a snapshot host draws snapshots, and panes never ask one.
@@ -1128,7 +1265,13 @@ impl Client {
                 damage,
                 ..
             } => match &mut card.surface {
-                Some(surface) => released = surface.frame(pool, buffer, content, damage),
+                Some(surface) => {
+                    released = surface.frame(pool, buffer, content, damage);
+                    if surface.presented() {
+                        let change = card.loading.set_painted();
+                        card.emit_loading(change);
+                    }
+                }
                 None => released.push((pool, buffer)),
             },
             // A page's address the host had to cut short isn't one to show,
@@ -1155,9 +1298,8 @@ impl Client {
                 card.events.semantic(BrowserEvent::DocumentStarted(arrival));
             }
             Event::Loading { loading, .. } => {
-                let state = if loading { "Started" } else { "Complete" };
-                card.events
-                    .semantic(BrowserEvent::LoadStateChanged(state.to_owned()));
+                let change = card.loading.set_loading(loading);
+                card.emit_loading(change);
             }
             Event::History {
                 entries, current, ..
@@ -1309,6 +1451,8 @@ impl Client {
                 card.pane = None;
                 gone(self.relay.as_ref(), card);
                 card.surface = None;
+                let change = card.loading.closed();
+                card.emit_loading(change);
                 card.events.semantic(BrowserEvent::InputMethod(None));
                 card.events
                     .semantic(BrowserEvent::CursorChanged(Interaction::Idle));
@@ -1336,6 +1480,7 @@ impl Client {
                 None => tracing::debug!(bytes = url.len(), "ignored a PDF not the page shown"),
             },
             Event::Ready { .. }
+            | Event::FrameCheck { .. }
             | Event::Pong { .. }
             | Event::Snapshot { .. }
             | Event::CookiesImported { .. }
@@ -1367,9 +1512,12 @@ impl Client {
             "a browser pane's GPU frames failed; drawing its frames in software"
         );
         self.software = true;
-        self.close_browser(index);
+        self.close_browser_inner(index, false);
         if self.cards[index].wants_browser() {
             self.open(index);
+        } else {
+            let change = self.cards[index].loading.sync();
+            self.cards[index].emit_loading(change);
         }
     }
 
@@ -1382,6 +1530,7 @@ impl Client {
             Err(error) => {
                 tracing::error!(error, "the CEF presenter lost the compositor");
                 self.presenter = None;
+                self.checking_frames = false;
                 for card in &mut self.cards {
                     if card.surface.take().is_some() {
                         card.fault(format!("The browser lost the compositor: {error}"));
@@ -1392,8 +1541,21 @@ impl Client {
         };
         for presentation in presentations {
             let (key, released) = match presentation {
-                surface::Presentation::Imported(key, buffer) => match self.card_surface(key.pane) {
-                    Some(surface) => (key, surface.imported(key.pool, key.index, buffer)),
+                surface::Presentation::Imported(key, buffer) => match self.card_for(key.pane) {
+                    Some(index) => match self.cards[index].surface.as_mut() {
+                        Some(surface) => {
+                            let released = surface.imported(key.pool, key.index, buffer);
+                            if surface.presented() {
+                                let change = self.cards[index].loading.set_painted();
+                                self.cards[index].emit_loading(change);
+                            }
+                            (key, released)
+                        }
+                        None => {
+                            buffer.destroy();
+                            continue;
+                        }
+                    },
                     None => {
                         buffer.destroy();
                         continue;
@@ -1405,6 +1567,16 @@ impl Client {
                     // frames in shared memory it takes.
                     if let Some(index) = self.card_for(key.pane) {
                         self.reopen_in_software(index, "the desktop refused its DMA-BUFs");
+                    }
+                    continue;
+                }
+                surface::Presentation::Checked(imported) => {
+                    self.checking_frames = false;
+                    if !imported {
+                        tracing::warn!("the desktop refused the browser's GPU frames");
+                    }
+                    if let Some(host) = &mut self.host {
+                        host.send(Request::FrameChecked { imported });
                     }
                     continue;
                 }
@@ -1450,7 +1622,11 @@ impl Client {
         // pane may be in another window. It goes before the closed cards'
         // barriers do: once they are released, the window and its display
         // may close.
-        if self.cards.iter().all(|card| card.surface.is_none()) {
+        let has_open_cards = self.cards.iter().any(|card| !card.closed);
+        if self.cards.iter().all(|card| card.surface.is_none())
+            && (!self.checking_frames || !has_open_cards)
+        {
+            self.checking_frames = false;
             self.presenter = None;
         } else if let Some(presenter) = &self.presenter {
             let _ = presenter.flush();
@@ -1838,6 +2014,7 @@ mod tests {
             reported: Arc::default(),
             connected: HashSet::new(),
             presenter: None,
+            checking_frames: false,
             panes: 0,
             software: false,
             import: None,
@@ -1868,5 +2045,60 @@ mod tests {
         );
         assert!(answer.try_recv().is_err());
         assert!(client.import.is_some());
+    }
+
+    #[test]
+    fn visible_pane_keeps_loading_indicator_until_loaded_and_painted() {
+        let mut indicator = LoadingIndicator::default();
+        // Opening a visible pane turns the indicator on immediately, including
+        // while the host's startup GPU-frame check holds Request::Open.
+        assert_eq!(indicator.opened(true), Some("Started"));
+        // Chromium starts and finishes loading before any frame arrives: the
+        // indicator stays up instead of showing an idle blank pane.
+        assert_eq!(indicator.set_loading(true), None);
+        assert_eq!(indicator.set_loading(false), None);
+        // First presented frame completes the load.
+        assert_eq!(indicator.set_painted(), Some("Complete"));
+        // Subsequent navigations follow Chromium's loading state directly.
+        assert_eq!(indicator.set_loading(true), Some("Started"));
+        assert_eq!(indicator.set_loading(false), Some("Complete"));
+    }
+
+    #[test]
+    fn software_reopen_keeps_loading_indicator_continuous() {
+        let mut indicator = LoadingIndicator::default();
+        assert_eq!(indicator.opened(true), Some("Started"));
+        assert_eq!(indicator.set_loading(true), None);
+        assert_eq!(indicator.set_loading(false), None);
+        // Watchdog or compositor refusal reopens the pane in software: no
+        // "Complete" flicker between the two loads.
+        indicator.reopening();
+        assert_eq!(indicator.opened(true), None);
+        assert_eq!(indicator.set_loading(true), None);
+        assert_eq!(indicator.set_painted(), None);
+        assert_eq!(indicator.set_loading(false), Some("Complete"));
+    }
+
+    #[test]
+    fn normal_paint_before_load_end_completes_on_load_end() {
+        let mut indicator = LoadingIndicator::default();
+        assert_eq!(indicator.opened(true), Some("Started"));
+        assert_eq!(indicator.set_loading(true), None);
+        assert_eq!(indicator.set_painted(), None);
+        assert_eq!(indicator.set_loading(false), Some("Complete"));
+    }
+
+    #[test]
+    fn hidden_pane_never_waits_on_frames_and_already_painted_pane_does_not_reflash() {
+        let mut indicator = LoadingIndicator::default();
+        assert_eq!(indicator.opened(false), None);
+        assert_eq!(indicator.set_loading(true), Some("Started"));
+        assert_eq!(indicator.set_loading(false), Some("Complete"));
+        // Showing an unpainted pane shows loading until its first frame lands.
+        assert_eq!(indicator.set_visible(true), Some("Started"));
+        assert_eq!(indicator.set_painted(), Some("Complete"));
+        // Hiding and showing an already-painted pane does not flash loading.
+        assert_eq!(indicator.set_visible(false), None);
+        assert_eq!(indicator.set_visible(true), None);
     }
 }

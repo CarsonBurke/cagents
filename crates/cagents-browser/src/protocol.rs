@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 
 /// Bumped with every incompatible change. The UI and host are built together,
 /// so a mismatch means a stale executable, which the UI refuses.
-pub const PROTOCOL_VERSION: u32 = 13;
+pub const PROTOCOL_VERSION: u32 = 14;
 
 /// The environment variable naming the host's end of the socket pair, as a
 /// file descriptor number the host inherits.
@@ -338,6 +338,10 @@ pub enum Request {
         pane: PaneId,
         focused: bool,
     },
+    /// Whether the compositor imported the buffer of [`Event::FrameCheck`].
+    FrameChecked {
+        imported: bool,
+    },
     /// The compositor released a buffer, so the host may paint into it again.
     Released {
         pane: PaneId,
@@ -594,6 +598,16 @@ pub enum Event {
         pane: PaneId,
         pool: u32,
         index: u32,
+        size: Size,
+        fourcc: u32,
+        memory: Memory,
+    },
+    /// A frame Chromium drew on the GPU and the host copied, as it would a
+    /// pane's, with its descriptors attached, for the UI to import once and
+    /// answer with [`Request::FrameChecked`]. Until the host has its answer,
+    /// and knows whether Chromium draws such frames at all, it opens no
+    /// pane: each opens with the frames that work here.
+    FrameCheck {
         size: Size,
         fourcc: u32,
         memory: Memory,
@@ -923,6 +937,7 @@ impl Event {
             | Self::Closed { pane } => Some(*pane),
             Self::Failed { pane, .. } => *pane,
             Self::Ready { .. }
+            | Self::FrameCheck { .. }
             | Self::Pong { .. }
             | Self::Snapshot { .. }
             | Self::CookiesImported { .. }
@@ -1510,5 +1525,29 @@ mod tests {
                 page: false
             }
         );
+    }
+
+    #[test]
+    fn frame_check_is_asked_and_answered_outside_any_pane() {
+        let check = Event::FrameCheck {
+            size: Size::new(64, 64),
+            fourcc: DRM_FORMAT_ARGB8888,
+            memory: Memory::Dmabuf {
+                modifier: 0,
+                planes: vec![Plane {
+                    offset: 0,
+                    stride: 256,
+                }],
+            },
+        };
+        let text = serde_json::to_string(&check).unwrap();
+        assert_eq!(serde_json::from_str::<Event>(&text).unwrap(), check);
+        assert_eq!(check.pane(), None);
+
+        for imported in [true, false] {
+            let reply = Request::FrameChecked { imported };
+            let text = serde_json::to_string(&reply).unwrap();
+            assert_eq!(serde_json::from_str::<Request>(&text).unwrap(), reply);
+        }
     }
 }

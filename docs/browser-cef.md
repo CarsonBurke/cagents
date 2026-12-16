@@ -37,18 +37,36 @@ Chromium's subprocesses.
   three buffers in shared memory, sealed memfds the UI's compositor maps
   through `wl_shm`. The host chooses this for every pane when the desktop
   imports no DMA-BUFs, no Vulkan device matches the compositor's, or that
-  device writes no layout the compositor imports. A pane opened on the GPU
-  path is reopened at its address with software frames, as every pane
+  device writes no layout the compositor imports.
+- Otherwise the host checks the whole GPU path once, before any pane
+  opens. A hidden 64-pixel browser loads a blank page with shared
+  textures, the host copies its first GPU frame into a DMA-BUF as it would
+  a pane's, and the UI asks the compositor to import that buffer
+  (`Event::FrameCheck`, answered by `Request::FrameChecked`). Pane
+  requests wait meanwhile (cookie imports do not), so every pane opens
+  with the frames that work and none reloads. The host chooses software
+  frames when Chromium paints the blank page in software, draws no GPU
+  frame within two seconds of it loading (as in a nested session on
+  Wayland, where Chromium can't allocate the buffers it shares; issue
+  #7844), the copy fails, or the compositor refuses it. The check takes
+  as long as Chromium's first frame where the GPU path works, and at most
+  eight seconds.
+- Failures after the check remain possible but rare. A pane opened on the
+  GPU path is reopened at its address with software frames, as every pane
   opened after it is, when the desktop refuses its buffers, the host can't
   copy its frames, or no frame arrives from Chromium's GPU process within
   three seconds of its page loading, or ten of its document appearing,
-  before any pane has had one. That last happens in a nested session on
-  Wayland, where Chromium can't allocate the buffers it shares (issue
-  #7844). A new host chooses afresh. When Chromium itself paints a GPU
-  pane in software, as it does with its GPU compositing off, the pane goes
-  on in shared memory without reopening. Setting
-  `CAGENTS_BROWSER_FRAMES=software` forces software frames, for tests and
-  native evidence of that path.
+  before any pane has had one. The reopened pane keeps its address but not
+  its back and forward history, which CEF can't restore into a new
+  browser. While a visible pane has not yet presented its first frame—
+  including during the startup check, after load completes without a
+  paint, and across a software-frame reopen—the UI keeps the pane's normal
+  loading indicator up so the pane never sits blank and idle, and a reopen
+  reads as one load. A new host checks afresh. When Chromium itself paints
+  a GPU pane in software, as it does with its GPU compositing off, the
+  pane goes on in shared memory without reopening. Setting
+  `CAGENTS_BROWSER_FRAMES=software` forces software frames, without the
+  check, for tests and native evidence of that path.
 - In the UI, one client thread serves every CEF pane. It imports the
   buffers through `zwp_linux_dmabuf_v1` on a Wayland queue of its own and
   attaches them to the pane's child surface, which is placed and clipped as
