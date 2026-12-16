@@ -426,6 +426,11 @@ test("inline code wraps between words, never inside a hyphenated one", () => {
     '<code>cagents device link NAME <span class="nowrap">--allow-agents</span></code> and <code>wait</code>',
   );
   assert.equal(keepFlagsWhole('<code class="x">git switch feat-a</code>'), '<code class="x">git switch <span class="nowrap">feat-a</span></code>');
+  // Only a word too long for a phone's line may wrap inside itself.
+  assert.equal(
+    keepFlagsWhole("<code>${XDG_CONFIG_HOME:-$HOME/.config}/cagents/settings.toml</code>"),
+    '<code><span class="nowrap long">${XDG_CONFIG_HOME:-$HOME/.config}/cagents/settings.toml</span></code>',
+  );
   assert.equal(keepFlagsWhole('<pre><code><span class="prompt">$</span> a --b</code></pre>'), '<pre><code><span class="prompt">$</span> a --b</code></pre>');
 });
 

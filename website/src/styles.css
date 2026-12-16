@@ -266,13 +266,14 @@ kbd {
   white-space: nowrap;
 }
 
-/* A hyphenated word in inline code stays whole while it fits the line, and
-   wraps inside itself only when it is wider than the line on its own. */
-code .nowrap {
+/* A hyphenated word in inline code too long for a phone's line (lib/html.js)
+   stays whole while it fits the line, and wraps inside itself only when it
+   is wider than the line on its own. */
+code .nowrap.long {
   display: inline-block;
   max-width: 100%;
   white-space: normal;
-  overflow-wrap: anywhere;
+  overflow-wrap: break-word;
 }
 
 kbd + kbd {
