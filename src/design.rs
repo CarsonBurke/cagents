@@ -225,24 +225,28 @@ pub const TOOLBAR_GROUP_SPACING: f32 = TOOLBAR_INSET;
 /// hold, so the control after it does not move as the count changes.
 pub const STEPPER_LABEL_WIDTH: f32 = GRID_UNIT * 12.0;
 
-/// The fill of a surface that floats above the workbench: the container's
-/// component colour laid over the window's background. COSMIC's component
-/// colours are translucent, made to tint the container they sit on, so used
-/// as they are a popover shows the text beneath it through itself.
+/// The fill of a surface that floats above the workbench: in dark themes, the
+/// container's component colour laid over the window's background; in light
+/// themes, a crisp lifted near-white tinted gently by the theme's canvas so
+/// floating popovers and menus always read as elevated *above* the page rather
+/// than dropping darker than it.
 pub fn floating_fill(theme: &Theme) -> Color {
-    let top: Color = theme.current_container().component.base.into();
     let bottom: Color = theme.cosmic().background(false).base.into();
+    if !theme.cosmic().is_dark {
+        return mix(Color::WHITE, bottom, 0.12);
+    }
+    let top: Color = theme.current_container().component.base.into();
     let alpha = top.a + bottom.a * (1.0 - top.a);
     if alpha <= f32::EPSILON {
         return bottom;
     }
-    let mix = |top_channel: f32, bottom_channel: f32| {
+    let mix_channel = |top_channel: f32, bottom_channel: f32| {
         (top_channel * top.a + bottom_channel * bottom.a * (1.0 - top.a)) / alpha
     };
     Color {
-        r: mix(top.r, bottom.r),
-        g: mix(top.g, bottom.g),
-        b: mix(top.b, bottom.b),
+        r: mix_channel(top.r, bottom.r),
+        g: mix_channel(top.g, bottom.g),
+        b: mix_channel(top.b, bottom.b),
         a: alpha,
     }
 }

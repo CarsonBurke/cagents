@@ -162,7 +162,8 @@ pub fn elevated_border(theme: &Theme) -> Color {
 /// Resting background of a selected option row in a picker, menu, or select
 /// dropdown: a subtle accent-tinted wash blended with ink so the chosen item
 /// reads unmistakably at rest without shouting, across both dark and light
-/// themes.
+/// themes. Automatically dials back its opacity on low-headroom palettes (such
+/// as Nord) so primary text over the selected row always meets WCAG AA (4.5:1).
 pub fn selected_option_fill(theme: &Theme) -> Color {
     let accent = accent_color(theme);
     let on: Color = theme.current_container().on.into();
@@ -173,11 +174,31 @@ pub fn selected_option_fill(theme: &Theme) -> Color {
     };
     let alpha = 1.0 - (1.0 - ink_alpha) * (1.0 - accent_alpha);
     let blend = |u: f32, o: f32| (u * ink_alpha * (1.0 - accent_alpha) + o * accent_alpha) / alpha;
-    Color {
+    let rgb = Color {
         r: blend(on.r, accent.r),
         g: blend(on.g, accent.g),
         b: blend(on.b, accent.b),
-        a: alpha,
+        a: 1.0,
+    };
+    let floating = super::floating_fill(theme);
+    let legible = |a: f32| contrast(on, mix(floating, rgb, a)) >= TEXT_CONTRAST;
+    let safe_alpha = if legible(alpha) {
+        alpha
+    } else {
+        let (mut lo, mut hi) = (0.0_f32, alpha);
+        for _ in 0..10 {
+            let mid = (lo + hi) / 2.0;
+            if legible(mid) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    };
+    Color {
+        a: safe_alpha,
+        ..rgb
     }
 }
 
@@ -223,11 +244,26 @@ pub fn segment_well_border(theme: &Theme) -> Color {
 
 /// Elevated thumb fill of the active segment in a segmented control or filter
 /// tab bar. Opaque and crisply lifted off [`segment_well_fill`] so the active
-/// choice reads immediately without loud neon fills.
+/// choice reads immediately without loud neon fills, while staying within WCAG
+/// AA text contrast on lower-headroom themes.
 pub fn segment_thumb_fill(theme: &Theme) -> Color {
     let on: Color = theme.current_container().on.into();
     if theme.cosmic().is_dark {
-        mix(super::floating_fill(theme), on, 0.11)
+        let floating = super::floating_fill(theme);
+        let desired = 0.11_f32;
+        if contrast(on, mix(floating, on, desired)) >= TEXT_CONTRAST {
+            return mix(floating, on, desired);
+        }
+        let (mut lo, mut hi) = (0.0_f32, desired);
+        for _ in 0..10 {
+            let mid = (lo + hi) / 2.0;
+            if contrast(on, mix(floating, on, mid)) >= TEXT_CONTRAST {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        mix(floating, on, lo)
     } else {
         Color::WHITE
     }
@@ -274,11 +310,39 @@ pub fn control_surface_border(theme: &Theme) -> Color {
 
 /// Accent-tinted wash for a count pill or inline tag inside a selected tab or
 /// option row (e.g. `All 11` or `Default`), giving crisp separation instead of
-/// grey-on-grey mud.
+/// grey-on-grey mud while staying within WCAG AA headroom on every theme.
 pub fn selected_badge_fill(theme: &Theme) -> Color {
-    let mut color = accent_color(theme);
-    color.a *= if theme.cosmic().is_dark { 0.19 } else { 0.13 };
-    color
+    let tone = accent_color(theme);
+    let desired = if theme.cosmic().is_dark { 0.19 } else { 0.13 };
+    let extreme = if theme.cosmic().is_dark {
+        Color::WHITE
+    } else {
+        Color::BLACK
+    };
+    let thumb = segment_thumb_fill(theme);
+    let floating = super::floating_fill(theme);
+    let legible = |a: f32| {
+        contrast(extreme, mix(thumb, tone, a)) >= TEXT_CONTRAST
+            && contrast(extreme, mix(floating, tone, a)) >= TEXT_CONTRAST
+    };
+    let safe_alpha = if legible(desired) {
+        desired
+    } else {
+        let (mut lo, mut hi) = (0.0_f32, desired);
+        for _ in 0..10 {
+            let mid = (lo + hi) / 2.0;
+            if legible(mid) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    };
+    Color {
+        a: tone.a * safe_alpha,
+        ..tone
+    }
 }
 
 /// Accessible text color inside [`selected_badge_fill`], guaranteed WCAG AA
@@ -286,11 +350,12 @@ pub fn selected_badge_fill(theme: &Theme) -> Color {
 /// surfaces.
 pub fn selected_badge_text(theme: &Theme) -> Color {
     let tone = accent_color(theme);
-    let wash = if theme.cosmic().is_dark { 0.19 } else { 0.13 };
+    let wash = selected_badge_fill(theme).a;
     let container = theme.current_container();
     let grounds = [
         container.base.into(),
         container.component.base.into(),
+        super::floating_fill(theme),
         segment_thumb_fill(theme),
     ]
     .map(|surface: Color| luminance(mix(surface, tone, wash)));
@@ -304,16 +369,23 @@ pub fn selected_badge_text(theme: &Theme) -> Color {
         return tone;
     }
     let ink: Color = container.on.into();
+    let target = if legible(ink) {
+        ink
+    } else if theme.cosmic().is_dark {
+        Color::WHITE
+    } else {
+        Color::BLACK
+    };
     let (mut short, mut enough) = (0.0, 1.0);
     for _ in 0..10 {
         let share = (short + enough) / 2.0;
-        if legible(mix(tone, ink, share)) {
+        if legible(mix(tone, target, share)) {
             enough = share;
         } else {
             short = share;
         }
     }
-    mix(tone, ink, enough)
+    mix(tone, target, enough)
 }
 
 /// [`component_rule`] for an edge drawn over `surface` on a component, such
@@ -912,44 +984,71 @@ mod tests {
     }
 
     /// Every upgraded selection and segmented-control token preserves WCAG AA
-    /// text contrast (4.5:1) and clear surface separation in both dark and
-    /// light themes.
+    /// text contrast (4.5:1) and clear surface separation across every bundled
+    /// theme (dark, light, and high-contrast), and floating surfaces lift above
+    /// the page canvas on light themes.
     #[test]
     fn upgraded_selection_and_segment_tokens_keep_wcag_aa_contrast() {
-        for theme in [Theme::dark(), Theme::light()] {
+        let mut themes = vec![
+            ("cosmic-dark".to_owned(), Theme::dark()),
+            ("cosmic-light".to_owned(), Theme::light()),
+            ("cosmic-dark-hc".to_owned(), Theme::dark_hc()),
+            ("cosmic-light-hc".to_owned(), Theme::light_hc()),
+        ];
+        let system_dark = Theme::dark();
+        let system_light = Theme::light();
+        for app_theme in crate::settings::AppTheme::ALL {
+            themes.push((
+                format!("{} (dark sys)", app_theme.label()),
+                app_theme.resolve(&system_dark),
+            ));
+            themes.push((
+                format!("{} (light sys)", app_theme.label()),
+                app_theme.resolve(&system_light),
+            ));
+        }
+        for (name, theme) in themes {
             let ink: Color = theme.current_container().on.into();
             let floating = crate::design::floating_fill(&theme);
+            if !theme.cosmic().is_dark {
+                assert!(
+                    luminance(floating) >= luminance(base(&theme)),
+                    "{name}: light floating_fill should lift above base canvas"
+                );
+            }
             let sel_opt = selected_option_fill(&theme);
             let sel_ground = mix(floating, Color { a: 1.0, ..sel_opt }, sel_opt.a);
             assert!(
                 contrast(ink, sel_ground) >= 4.5,
-                "primary text on selected_option_fill: {}",
+                "{name}: primary text on selected_option_fill: {}",
                 contrast(ink, sel_ground)
             );
             let thumb = segment_thumb_fill(&theme);
             assert!(
                 contrast(ink, thumb) >= 4.5,
-                "primary text on segment_thumb_fill: {}",
+                "{name}: primary text on segment_thumb_fill: {}",
                 contrast(ink, thumb)
             );
             let badge_fill = selected_badge_fill(&theme);
-            let badge_ground = mix(
-                thumb,
-                Color {
-                    a: 1.0,
-                    ..badge_fill
-                },
-                badge_fill.a,
-            );
-            assert!(
-                contrast(selected_badge_text(&theme), badge_ground) >= 4.5,
-                "selected_badge_text on badge wash: {}",
-                contrast(selected_badge_text(&theme), badge_ground)
-            );
+            for surface in [thumb, floating] {
+                let badge_ground = mix(
+                    surface,
+                    Color {
+                        a: 1.0,
+                        ..badge_fill
+                    },
+                    badge_fill.a,
+                );
+                assert!(
+                    contrast(selected_badge_text(&theme), badge_ground) >= 4.5,
+                    "{name}: selected_badge_text on badge wash: {}",
+                    contrast(selected_badge_text(&theme), badge_ground)
+                );
+            }
             let trigger = control_surface_fill(&theme);
             assert!(
                 contrast(ink, trigger) >= 4.5,
-                "primary text on control_surface_fill: {}",
+                "{name}: primary text on control_surface_fill: {}",
                 contrast(ink, trigger)
             );
         }

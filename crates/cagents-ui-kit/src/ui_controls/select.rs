@@ -58,7 +58,7 @@ where
     S: AsRef<str> + Clone + 'static,
     [S]: ToOwned,
 {
-    id: Id,
+    id: Option<Id>,
     options: Cow<'a, [S]>,
     selected: Option<usize>,
     on_select: Box<dyn Fn(usize) -> Message + 'static>,
@@ -79,7 +79,7 @@ where
     Message: Clone + 'static,
 {
     Select {
-        id: Id::unique(),
+        id: None,
         options: options.into(),
         selected,
         on_select: Box::new(on_select),
@@ -105,7 +105,7 @@ where
     }
 
     pub fn id(mut self, id: Id) -> Self {
-        self.id = id;
+        self.id = Some(id);
         self
     }
 
@@ -118,13 +118,15 @@ where
 /// Local widget state for [`Select`]. Exposed as `pub(crate)` so
 /// [`crate::interaction::raised::CloseRaised`] can close an open select menu
 /// when a modal or command palette opens above it.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct State {
+    default_id: Id,
     is_open: bool,
     focused: bool,
     focus_visible: bool,
     highlighted: Option<usize>,
     scroll_y: f32,
+    scroll_to_highlighted: bool,
     source: Vec<String>,
     selected: Option<usize>,
     measured_widths: Vec<f32>,
@@ -132,11 +134,31 @@ pub(crate) struct State {
     text_size: f32,
 }
 
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            default_id: Id::unique(),
+            is_open: false,
+            focused: false,
+            focus_visible: false,
+            highlighted: None,
+            scroll_y: 0.0,
+            scroll_to_highlighted: false,
+            source: Vec::new(),
+            selected: None,
+            measured_widths: Vec::new(),
+            max_option_width: 0.0,
+            text_size: 0.0,
+        }
+    }
+}
+
 impl State {
     pub(crate) fn close(&mut self) {
         self.is_open = false;
         self.highlighted = None;
         self.scroll_y = 0.0;
+        self.scroll_to_highlighted = false;
     }
 
     fn open(&mut self, len: usize, selected: Option<usize>) {
@@ -146,6 +168,7 @@ impl State {
         self.is_open = true;
         self.highlighted = selected.filter(|&i| i < len).or(Some(0));
         self.scroll_y = 0.0;
+        self.scroll_to_highlighted = true;
     }
 
     fn ensure_visible(&mut self, index: usize, viewport_height: f32) {
@@ -305,9 +328,10 @@ where
         operation: &mut dyn Operation,
     ) {
         let state = tree.state.downcast_mut::<State>();
-        operation.focusable(Some(&self.id), layout.bounds(), state);
+        let id = self.id.clone().unwrap_or_else(|| state.default_id.clone());
+        operation.focusable(Some(&id), layout.bounds(), state);
         if state.is_open {
-            operation.custom(Some(&self.id), layout.bounds(), state);
+            operation.custom(Some(&id), layout.bounds(), state);
         }
     }
 
@@ -325,48 +349,55 @@ where
         let state = tree.state.downcast_mut::<State>();
         let bounds = layout.bounds();
 
-        match event {
-            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
-            | Event::Touch(touch::Event::FingerPressed { .. }) => {
-                state.focus_visible = false;
-                if cursor.is_over(bounds) {
-                    if state.is_open {
-                        state.close();
-                    } else {
-                        state.focused = !self.options.is_empty();
-                        state.open(self.options.len(), self.selected);
-                    }
-                    shell.request_redraw();
-                    shell.capture_event();
+        let press_pos = match event {
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => cursor.position(),
+            Event::Touch(touch::Event::FingerPressed { position, .. }) => Some(*position),
+            _ => None,
+        };
+        if let Some(pos) = press_pos {
+            state.focus_visible = false;
+            if bounds.contains(pos) {
+                if state.is_open {
+                    state.close();
                 } else {
-                    state.focused = false;
-                    if state.is_open {
-                        state.close();
-                        shell.request_redraw();
-                    }
-                }
-            }
-            Event::Keyboard(keyboard::Event::KeyPressed {
-                key,
-                modifiers,
-                repeat,
-                ..
-            }) if state.focused && modifiers.is_empty() && !state.is_open => {
-                let opens = activation_key(key)
-                    || matches!(
-                        key,
-                        keyboard::Key::Named(
-                            keyboard::key::Named::ArrowDown | keyboard::key::Named::ArrowUp
-                        )
-                    );
-                if opens && !repeat {
-                    state.focus_visible = true;
+                    state.focused = !self.options.is_empty();
                     state.open(self.options.len(), self.selected);
+                }
+                shell.request_redraw();
+                shell.capture_event();
+            } else {
+                state.focused = false;
+                if state.is_open {
+                    state.close();
                     shell.request_redraw();
-                    shell.capture_event();
                 }
             }
-            _ => {}
+            return;
+        }
+
+        if let Event::Keyboard(keyboard::Event::KeyPressed {
+            key,
+            modifiers,
+            repeat,
+            ..
+        }) = event
+            && state.focused
+            && modifiers.is_empty()
+            && !state.is_open
+        {
+            let opens = activation_key(key)
+                || matches!(
+                    key,
+                    keyboard::Key::Named(
+                        keyboard::key::Named::ArrowDown | keyboard::key::Named::ArrowUp
+                    )
+                );
+            if opens && !repeat {
+                state.focus_visible = true;
+                state.open(self.options.len(), self.selected);
+                shell.request_redraw();
+                shell.capture_event();
+            }
         }
     }
 
@@ -514,12 +545,24 @@ where
             return None;
         }
         let trigger = layout.bounds() + translation;
+        let count = self.options.len();
+        let content_height = if count == 0 {
+            0.0
+        } else {
+            count as f32 * MENU_ROW_HEIGHT + (count - 1) as f32 * MENU_ROW_GAP
+        };
+        let scrollbar_reserve = if content_height > MENU_MAX_HEIGHT - design::POPOVER_INSET * 2.0 {
+            design::SCROLLBAR_GUTTER
+        } else {
+            0.0
+        };
         let menu_width = trigger.width.max(
             design::POPOVER_INSET * 2.0
                 + MENU_ROW_PAD_X * 2.0
                 + state.max_option_width
                 + MENU_CHECK_GAP
-                + MENU_CHECK_SIZE,
+                + MENU_CHECK_SIZE
+                + scrollbar_reserve,
         );
         Some(overlay::Element::new(Box::new(MenuOverlay {
             state,
@@ -558,7 +601,8 @@ where
             f64::from(bounds.x + bounds.width),
             f64::from(bounds.y + bounds.height),
         ));
-        A11yTree::leaf(node, self.id.clone())
+        let id = self.id.clone().unwrap_or_else(|| state.default_id.clone());
+        A11yTree::leaf(node, id)
     }
 }
 
@@ -581,9 +625,21 @@ impl<S: AsRef<str>, Message> MenuOverlay<'_, S, Message> {
         count as f32 * MENU_ROW_HEIGHT + (count - 1) as f32 * MENU_ROW_GAP
     }
 
+    fn is_scrollable(&self, inner_height: f32) -> bool {
+        self.content_height() > inner_height + 0.5
+    }
+
+    fn row_width(&self, inner: Rectangle) -> f32 {
+        if self.is_scrollable(inner.height) {
+            (inner.width - design::SCROLLBAR_GUTTER).max(0.0)
+        } else {
+            inner.width
+        }
+    }
+
     fn row_at(&self, bounds: Rectangle, position: Point) -> Option<usize> {
         let inner = inner_rect(bounds);
-        if !inner.contains(position) {
+        if !inner.contains(position) || position.x >= inner.x + self.row_width(inner) {
             return None;
         }
         let y = position.y - inner.y + self.state.scroll_y;
@@ -644,7 +700,16 @@ impl<S: AsRef<str>, Message: Clone> overlay::Overlay<Message, Theme, Renderer>
         } else {
             (self.trigger.y - MENU_GAP - height).max(space::S)
         };
-        let max_scroll = (self.content_height() - (height - padding.y())).max(0.0);
+        let inner_height = (height - padding.y()).max(0.0);
+        let max_scroll = (self.content_height() - inner_height).max(0.0);
+        if self.state.scroll_to_highlighted {
+            self.state.scroll_to_highlighted = false;
+            if let Some(index) = self.state.highlighted {
+                let pitch = MENU_ROW_HEIGHT + MENU_ROW_GAP;
+                let row_center = index as f32 * pitch + MENU_ROW_HEIGHT / 2.0;
+                self.state.scroll_y = (row_center - inner_height / 2.0).max(0.0);
+            }
+        }
         self.state.scroll_y = self.state.scroll_y.clamp(0.0, max_scroll);
         layout::Node::new(Size::new(width, height)).move_to(Point::new(x, y))
     }
@@ -664,9 +729,10 @@ impl<S: AsRef<str>, Message: Clone> overlay::Overlay<Message, Theme, Renderer>
 
         match event {
             Event::Mouse(mouse::Event::CursorMoved { .. }) => {
-                let next = cursor.position().and_then(|pos| self.row_at(bounds, pos));
-                if next != self.state.highlighted && cursor.is_over(bounds) {
-                    self.state.highlighted = next;
+                if let Some(next) = cursor.position().and_then(|pos| self.row_at(bounds, pos))
+                    && self.state.highlighted != Some(next)
+                {
+                    self.state.highlighted = Some(next);
                     shell.request_redraw();
                 }
             }
@@ -686,7 +752,11 @@ impl<S: AsRef<str>, Message: Clone> overlay::Overlay<Message, Theme, Renderer>
             }
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
             | Event::Touch(touch::Event::FingerPressed { .. }) => {
-                if let Some(pos) = cursor.position() {
+                let pos = match event {
+                    Event::Touch(touch::Event::FingerPressed { position, .. }) => Some(*position),
+                    _ => cursor.position(),
+                };
+                if let Some(pos) = pos {
                     if let Some(index) = self.row_at(bounds, pos) {
                         self.state.close();
                         shell.publish((self.on_select)(index));
@@ -827,6 +897,11 @@ impl<S: AsRef<str>, Message: Clone> overlay::Overlay<Message, Theme, Renderer>
             design::floating_fill(theme),
         );
 
+        let content_height = self.content_height();
+        let scrollable = self.is_scrollable(inner.height);
+        let row_width = self.row_width(inner);
+        let high_contrast = theme.cosmic().is_high_contrast;
+
         let pitch = MENU_ROW_HEIGHT + MENU_ROW_GAP;
         renderer.with_layer(inner, |renderer| {
             for (index, option) in self.options.iter().enumerate() {
@@ -837,7 +912,7 @@ impl<S: AsRef<str>, Message: Clone> overlay::Overlay<Message, Theme, Renderer>
                 let row = Rectangle {
                     x: inner.x,
                     y: row_y,
-                    width: inner.width,
+                    width: row_width,
                     height: MENU_ROW_HEIGHT,
                 };
                 let is_selected = self.selected == Some(index);
@@ -850,13 +925,22 @@ impl<S: AsRef<str>, Message: Clone> overlay::Overlay<Message, Theme, Renderer>
                     (false, false) => None,
                 };
                 if let Some(fill) = fill {
+                    let border = if is_highlighted && high_contrast {
+                        Border {
+                            color: design::accent_color(theme),
+                            width: design::BORDER_WIDTH * 1.5,
+                            radius: design::RADIUS_S.into(),
+                        }
+                    } else {
+                        Border {
+                            radius: design::RADIUS_S.into(),
+                            ..Default::default()
+                        }
+                    };
                     renderer.fill_quad(
                         renderer::Quad {
                             bounds: row,
-                            border: Border {
-                                radius: design::RADIUS_S.into(),
-                                ..Default::default()
-                            },
+                            border,
                             shadow: Shadow::default(),
                             snap: true,
                         },
@@ -902,6 +986,34 @@ impl<S: AsRef<str>, Message: Clone> overlay::Overlay<Message, Theme, Renderer>
                     Point::new(row.x + MENU_ROW_PAD_X, row.center_y()),
                     on,
                     inner,
+                );
+            }
+
+            if scrollable {
+                let thumb_w = 4.0;
+                let track_h = inner.height;
+                let visible_ratio = (track_h / content_height).clamp(0.0, 1.0);
+                let thumb_h = (track_h * visible_ratio).clamp(24.0, track_h);
+                let max_scroll = (content_height - track_h).max(1.0);
+                let progress = (self.state.scroll_y / max_scroll).clamp(0.0, 1.0);
+                let thumb_y = inner.y + progress * (track_h - thumb_h);
+                let thumb_x = inner.x + inner.width - thumb_w - 2.0;
+                renderer.fill_quad(
+                    renderer::Quad {
+                        bounds: Rectangle {
+                            x: thumb_x,
+                            y: thumb_y,
+                            width: thumb_w,
+                            height: thumb_h,
+                        },
+                        border: Border {
+                            radius: (thumb_w / 2.0).into(),
+                            ..Default::default()
+                        },
+                        shadow: Shadow::default(),
+                        snap: true,
+                    },
+                    design::ink_tint(theme, if theme.cosmic().is_dark { 0.24 } else { 0.22 }),
                 );
             }
         });
@@ -1017,6 +1129,245 @@ mod tests {
                 )
                 .is_none(),
             "menu closed after selection"
+        );
+    }
+
+    #[test]
+    fn select_keeps_stable_a11y_id_across_rebuilds() {
+        let renderer = headless_renderer();
+        let viewport = Rectangle::new(Point::ORIGIN, Size::new(400.0, 300.0));
+        let mut first: Element<'_, usize> = select(&["Alpha", "Beta"][..], Some(0), |i| i).into();
+        let mut tree = Tree::new(first.as_widget());
+        let node = first.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, viewport.size()),
+        );
+        let id_before = first
+            .as_widget()
+            .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable)
+            .root()
+            .first()
+            .expect("a11y root")
+            .id()
+            .clone();
+
+        let mut second: Element<'_, usize> = select(&["Alpha", "Beta"][..], Some(1), |i| i).into();
+        tree.diff(second.as_widget_mut());
+        let node2 = second.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, viewport.size()),
+        );
+        let id_after = second
+            .as_widget()
+            .a11y_nodes(Layout::new(&node2), &tree, mouse::Cursor::Unavailable)
+            .root()
+            .first()
+            .expect("a11y root")
+            .id()
+            .clone();
+        assert_eq!(id_before, id_after);
+    }
+
+    #[test]
+    fn select_hovering_row_gap_preserves_highlight_for_keyboard_commit() {
+        let renderer = headless_renderer();
+        let viewport = Rectangle::new(Point::ORIGIN, Size::new(400.0, 300.0));
+        let mut element: Element<'_, usize> =
+            select(&["First", "Second", "Third"][..], Some(0), |i| i).into();
+        let mut tree = Tree::new(element.as_widget());
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, viewport.size()),
+        );
+        let mut messages = Vec::new();
+        element.as_widget_mut().update(
+            &mut tree,
+            &Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            Layout::new(&node),
+            mouse::Cursor::Available(node.bounds().center()),
+            &renderer,
+            &mut cosmic::iced::advanced::clipboard::Null,
+            &mut Shell::new(&mut messages),
+            &viewport,
+        );
+
+        let mut overlay = element
+            .as_widget_mut()
+            .overlay(
+                &mut tree,
+                Layout::new(&node),
+                &renderer,
+                &viewport,
+                Vector::ZERO,
+            )
+            .expect("open");
+        let menu_node = overlay.as_overlay_mut().layout(&renderer, viewport.size());
+        // Move cursor right into the 2px gap between row 0 and row 1.
+        let gap_point = Point::new(
+            menu_node.bounds().center_x(),
+            menu_node.bounds().y + design::POPOVER_INSET + MENU_ROW_HEIGHT + MENU_ROW_GAP / 2.0,
+        );
+        overlay.as_overlay_mut().update(
+            &Event::Mouse(mouse::Event::CursorMoved {
+                position: gap_point,
+            }),
+            Layout::new(&menu_node),
+            mouse::Cursor::Available(gap_point),
+            &renderer,
+            &mut cosmic::iced::advanced::clipboard::Null,
+            &mut Shell::new(&mut messages),
+        );
+        // Pressing Enter must still commit the preserved highlight (index 0).
+        overlay.as_overlay_mut().update(
+            &Event::Keyboard(keyboard::Event::KeyPressed {
+                key: keyboard::Key::Named(keyboard::key::Named::Enter),
+                modified_key: keyboard::Key::Named(keyboard::key::Named::Enter),
+                physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Enter),
+                location: keyboard::Location::Standard,
+                modifiers: keyboard::Modifiers::empty(),
+                text: None,
+                repeat: false,
+            }),
+            Layout::new(&menu_node),
+            mouse::Cursor::Available(gap_point),
+            &renderer,
+            &mut cosmic::iced::advanced::clipboard::Null,
+            &mut Shell::new(&mut messages),
+        );
+        assert_eq!(messages, vec![0]);
+    }
+
+    #[test]
+    fn select_scrolls_selected_option_into_view_on_open_and_navigates_with_keyboard() {
+        let renderer = headless_renderer();
+        let viewport = Rectangle::new(Point::ORIGIN, Size::new(400.0, 500.0));
+        let options: Vec<String> = (0..50).map(|i| format!("Option {i:02}")).collect();
+        let mut element: Element<'_, usize> = select(options, Some(40), |i| i).into();
+        let mut tree = Tree::new(element.as_widget());
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, viewport.size()),
+        );
+        let mut messages = Vec::new();
+        element.as_widget_mut().update(
+            &mut tree,
+            &Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            Layout::new(&node),
+            mouse::Cursor::Available(node.bounds().center()),
+            &renderer,
+            &mut cosmic::iced::advanced::clipboard::Null,
+            &mut Shell::new(&mut messages),
+            &viewport,
+        );
+
+        let mut overlay = element
+            .as_widget_mut()
+            .overlay(
+                &mut tree,
+                Layout::new(&node),
+                &renderer,
+                &viewport,
+                Vector::ZERO,
+            )
+            .expect("open");
+        let menu_node = overlay.as_overlay_mut().layout(&renderer, viewport.size());
+        drop(overlay);
+        let state = tree.state.downcast_ref::<State>();
+        let inner_h = menu_node.bounds().height - design::POPOVER_INSET * 2.0;
+        let row40_top = 40.0 * (MENU_ROW_HEIGHT + MENU_ROW_GAP);
+        assert!(
+            state.scroll_y > 0.0
+                && row40_top >= state.scroll_y
+                && row40_top + MENU_ROW_HEIGHT <= state.scroll_y + inner_h,
+            "selected row 40 must be scrolled into view on open (scroll_y={}, inner_h={inner_h})",
+            state.scroll_y
+        );
+
+        // Home jumps to 0, ArrowDown to 1, Escape closes without emitting.
+        let key_press = |named: keyboard::key::Named| {
+            Event::Keyboard(keyboard::Event::KeyPressed {
+                key: keyboard::Key::Named(named),
+                modified_key: keyboard::Key::Named(named),
+                physical_key: keyboard::key::Physical::Code(keyboard::key::Code::ArrowDown),
+                location: keyboard::Location::Standard,
+                modifiers: keyboard::Modifiers::empty(),
+                text: None,
+                repeat: false,
+            })
+        };
+        let mut overlay = element
+            .as_widget_mut()
+            .overlay(
+                &mut tree,
+                Layout::new(&node),
+                &renderer,
+                &viewport,
+                Vector::ZERO,
+            )
+            .expect("open");
+        for named in [
+            keyboard::key::Named::Home,
+            keyboard::key::Named::ArrowDown,
+            keyboard::key::Named::Escape,
+        ] {
+            overlay.as_overlay_mut().update(
+                &key_press(named),
+                Layout::new(&menu_node),
+                mouse::Cursor::Unavailable,
+                &renderer,
+                &mut cosmic::iced::advanced::clipboard::Null,
+                &mut Shell::new(&mut messages),
+            );
+        }
+        drop(overlay);
+        assert!(messages.is_empty());
+        assert!(!tree.state.downcast_ref::<State>().is_open);
+    }
+
+    #[test]
+    fn select_flips_above_trigger_when_near_bottom_edge() {
+        let renderer = headless_renderer();
+        let viewport = Rectangle::new(Point::ORIGIN, Size::new(400.0, 220.0));
+        let mut element: Element<'_, usize> =
+            select(&["One", "Two", "Three", "Four"][..], Some(0), |i| i).into();
+        let mut tree = Tree::new(element.as_widget());
+        let node = element
+            .as_widget_mut()
+            .layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(Size::ZERO, viewport.size()),
+            )
+            .move_to(Point::new(16.0, 180.0));
+        let mut messages = Vec::new();
+        element.as_widget_mut().update(
+            &mut tree,
+            &Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            Layout::new(&node),
+            mouse::Cursor::Available(node.bounds().center()),
+            &renderer,
+            &mut cosmic::iced::advanced::clipboard::Null,
+            &mut Shell::new(&mut messages),
+            &viewport,
+        );
+        let mut overlay = element
+            .as_widget_mut()
+            .overlay(
+                &mut tree,
+                Layout::new(&node),
+                &renderer,
+                &viewport,
+                Vector::ZERO,
+            )
+            .expect("open");
+        let menu_node = overlay.as_overlay_mut().layout(&renderer, viewport.size());
+        assert!(
+            menu_node.bounds().y + menu_node.bounds().height <= node.bounds().y,
+            "menu flips above trigger near viewport bottom"
         );
     }
 }

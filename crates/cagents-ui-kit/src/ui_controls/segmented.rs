@@ -292,6 +292,17 @@ fn build_segment<'a, Message: Clone + 'a>(
         design::body(label.clone()).wrapping(iced::widget::text::Wrapping::None)
     };
 
+    let accessible_name: Cow<'a, str> = match (name, &count) {
+        (Some(name), _) => name,
+        (None, Some(count)) => Cow::Owned(format!("{label}, {count}")),
+        (None, None) => label.clone(),
+    };
+    let accessible_description: Option<Cow<'a, str>> = match description {
+        Some(desc) => Some(desc),
+        None if selected => Some(Cow::Borrowed("Selected")),
+        None => None,
+    };
+
     let inner: Element<'a, Message> = if let Some(count) = count {
         widget::row::with_children(vec![
             text_widget.into(),
@@ -333,7 +344,7 @@ fn build_segment<'a, Message: Clone + 'a>(
         .center_y(Length::Fill);
 
     let mut button = widget::button::custom(content)
-        .name(name.unwrap_or(label))
+        .name(accessible_name)
         .selected(selected)
         .class(segment_button_style(selected))
         .padding([0.0, horizontal_pad])
@@ -344,7 +355,7 @@ fn build_segment<'a, Message: Clone + 'a>(
     if let Some(id) = id {
         button = button.id(id);
     }
-    if let Some(desc) = description {
+    if let Some(desc) = accessible_description {
         button = button.description(desc);
     }
     match tip {
