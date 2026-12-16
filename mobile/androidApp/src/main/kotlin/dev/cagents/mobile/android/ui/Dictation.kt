@@ -6,6 +6,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
@@ -61,15 +62,26 @@ internal fun dictationError(code: Int): String? = when (code) {
     else -> "Dictation stopped. Try again."
 }
 
-/** How many times in a row it may hear no words before it stops listening. */
-private const val SILENCES_BEFORE_STOPPING = 3
+/**
+ * How long it listens without hearing a word before it lets the microphone
+ * go. The desktop listens until Done; a phone left listening in a pocket
+ * would hold its microphone, so a long quiet ends it here.
+ */
+private const val QUIET_BEFORE_STOPPING_MS = 120_000L
+
+/** How long to wait for the last words after Done before stopping without them. */
+private const val FINISHING_MS = 3_000L
+
+/** A recognizer asked to listen again too soon after the last utterance may say it is busy; it gets this long, this many times. */
+private const val RETRY_MS = 300L
+private const val RETRIES = 3
 
 /**
  * Speaking a message into the composer through the phone's speech
  * recognition, on the phone itself where it can. As on the desktop, the
- * words go in at the caret as they are heard, it listens until the person is
- * done rather than stopping at a pause, typing stops it, and Discard takes
- * back what it wrote. [field] and [write] are the composer's field.
+ * words go in at the caret as they are heard, it listens through pauses
+ * until the person is done, typing stops it, and Discard takes back what it
+ * wrote. [field] and [write] are the composer's field.
  */
 @Stable
 internal class Dictation(
@@ -101,7 +113,8 @@ internal class Dictation(
     private var written: TextFieldValue? = null
     private val finished = mutableListOf<String>()
     private var partial = ""
-    private var silences = 0
+    private var heardAt = 0L
+    private var retries = 0
 
     val on: Boolean get() = phase != Phase.Off
 
@@ -115,7 +128,8 @@ internal class Dictation(
         written = now
         finished.clear()
         partial = ""
-        silences = 0
+        heardAt = SystemClock.elapsedRealtime()
+        retries = 0
         phase = Phase.Opening
         open(onDevice(context))
     }
@@ -126,6 +140,8 @@ internal class Dictation(
         if (phase == Phase.Opening) return stop()
         phase = Phase.Finishing
         recognizer?.stopListening()
+        // A recognizer that sends neither the last words nor an error mustn't leave it finishing.
+        main.postDelayed({ if (phase == Phase.Finishing) stop() }, FINISHING_MS)
     }
 
     /** Stops listening and takes back what it wrote. */
@@ -199,6 +215,7 @@ internal class Dictation(
 
     private val listener = object : RecognitionListener {
         override fun onReadyForSpeech(params: Bundle?) {
+            retries = 0
             if (phase == Phase.Opening) phase = Phase.Listening
         }
 
@@ -217,6 +234,7 @@ internal class Dictation(
 
         override fun onPartialResults(partialResults: Bundle?) {
             partial = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull().orEmpty()
+            if (partial.isNotBlank()) heardAt = SystemClock.elapsedRealtime()
             show()
         }
 
@@ -225,7 +243,7 @@ internal class Dictation(
             partial = ""
             if (heard.isNotBlank()) {
                 finished += heard
-                silences = 0
+                heardAt = SystemClock.elapsedRealtime()
             }
             show()
             if (phase == Phase.Finishing) stop() else again()
@@ -239,15 +257,23 @@ internal class Dictation(
             ) {
                 return open(onPhone = false)
             }
+            // Asked to listen again before it had let go of the last utterance: a fresh
+            // recognizer, a moment later, rather than giving up on the person.
+            if ((error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY || error == SpeechRecognizer.ERROR_CLIENT) && retries < RETRIES) {
+                retries++
+                partial = ""
+                main.postDelayed({ if (on && phase != Phase.Finishing) open(local) }, RETRY_MS * retries)
+                return
+            }
             val message = dictationError(error)
             when {
                 message != null -> {
                     stop()
                     note = message
                 }
-                ++silences >= SILENCES_BEFORE_STOPPING -> {
+                SystemClock.elapsedRealtime() - heardAt >= QUIET_BEFORE_STOPPING_MS -> {
                     stop()
-                    note = "Stopped listening: no words were heard."
+                    note = "Stopped listening after two minutes without words."
                 }
                 else -> {
                     partial = ""

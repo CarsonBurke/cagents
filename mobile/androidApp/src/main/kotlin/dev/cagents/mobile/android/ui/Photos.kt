@@ -2,6 +2,7 @@ package dev.cagents.mobile.android.ui
 
 import android.Manifest
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.BitmapFactory
 import android.net.Uri
@@ -92,12 +93,19 @@ internal fun rememberPhotoSources(watch: ConversationWatch, limit: Int, tell: (S
     // The app holds the camera permission for scanning pairing codes, so
     // Android has the camera app ask for it too.
     val cameraAllowed = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        if (granted) openCamera() else tell("Taking a photo needs the camera. Allow it in the app’s settings.")
+        when {
+            granted -> openCamera()
+            // Android asks again only while it would show why; after that, only Settings can allow it.
+            context.findActivity()?.shouldShowRequestPermissionRationale(Manifest.permission.CAMERA) == true ->
+                tell("Taking a photo needs the camera.")
+            else -> tell("Taking a photo needs the camera. Allow it in the app’s settings.")
+        }
     }
     val one = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
         if (uri != null) watch.attach(context, listOf(uri), latestLimit)
     }
-    val several = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(MAX_UPLOAD_IMAGES)) { uris ->
+    val pickUpTo = remember { PickUpTo() }
+    val several = rememberLauncherForActivityResult(pickUpTo) { uris ->
         watch.attach(context, uris, latestLimit)
     }
     return remember(watch) {
@@ -112,10 +120,34 @@ internal fun rememberPhotoSources(watch: ConversationWatch, limit: Int, tell: (S
             choosePhotos = {
                 val request = PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
                 val room = latestLimit - watch.images.size - watch.preparing
-                if (room >= 2) several.launch(request) else one.launch(request)
+                when {
+                    room <= 0 -> tell(photoLimitNote(latestLimit))
+                    room == 1 -> one.launch(request)
+                    else -> {
+                        pickUpTo.max = room
+                        several.launch(request)
+                    }
+                }
             },
         )
     }
+}
+
+/**
+ * The photo picker for several photos, offering only as many as there is
+ * room for in the message, rather than the most one can take, so none
+ * chosen is left out afterwards.
+ */
+private class PickUpTo : ActivityResultContracts.PickMultipleVisualMedia(MAX_UPLOAD_IMAGES) {
+    var max = MAX_UPLOAD_IMAGES
+
+    override fun createIntent(context: Context, input: PickVisualMediaRequest): Intent =
+        super.createIntent(context, input).apply {
+            // The system picker's key, and the one Google Play's backport of it reads.
+            for (key in listOf("android.provider.extra.PICK_IMAGES_MAX", "androidx.activity.result.contract.extra.PICK_IMAGES_MAX")) {
+                if (hasExtra(key)) putExtra(key, max)
+            }
+        }
 }
 
 /** A new file in the app's cache for the camera to write a photo to; it goes once the photo is read. */

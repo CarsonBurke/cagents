@@ -401,11 +401,13 @@ private fun Tabs(
                 plan = conversation?.state?.plan.orEmpty(),
                 onSettings = { asks.settingsFor = showing.id }.takeIf { conversation != null && showingView.settingsOpen },
                 tabs = TabsBadge(
-                    count = tabs.size,
+                    // A tab still starting counts, as the strip of tabs showed it.
+                    count = tabs.size + (if (pending?.takeIf { !it.late && tabs.none(it::isOf) } != null) 1 else 0),
                     othersNeedYou = tabs.any { it.id != showing.id && RowMark.stateOf(it, dismissed).needsYou() },
                 ),
                 onTabs = { showingTabs = true }.takeIf { switchable },
                 short = frame.short,
+                place = place.channel?.let { placeTitle(place) },
             )
         },
     ) { chrome ->
@@ -593,7 +595,7 @@ private fun TabsSheet(
                         leadingContent = {
                             Box(Modifier.size(24.dp), Alignment.Center) {
                                 when {
-                                    hasProviderMark(session.provider) -> ProviderMark(session.provider, 20.dp)
+                                    hasProviderMark(session.provider) -> ProviderMark(session.provider, 20.dp, description = session.providerLabel ?: session.provider)
                                     else -> Icon(
                                         if (session.provider.isNullOrBlank()) DesktopMark.Terminal else DesktopMark.Agent,
                                         null,

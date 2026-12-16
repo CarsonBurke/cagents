@@ -63,6 +63,8 @@ import dev.cagents.mobile.protocol.ToolStatus
 internal data class SessionHeading(
     val title: String,
     val provider: String?,
+    /** The provider's name, which its mark says to the eye and this to TalkBack. */
+    val providerName: String? = null,
     val activity: Activity,
     val exited: Boolean,
     /** It waits for the person's permission, which the desktop marks with its shield. */
@@ -81,6 +83,7 @@ internal data class SessionHeading(
             return SessionHeading(
                 title = state.title ?: view.listedName?.text ?: "Conversation",
                 provider = provider,
+                providerName = view.providerLabel ?: provider,
                 activity = state.activity,
                 exited = state.exited,
                 asksPermission = asksPermission(state.exited, state.requests),
@@ -102,6 +105,7 @@ internal data class SessionHeading(
             return SessionHeading(
                 title = name.text,
                 provider = session.provider,
+                providerName = session.providerLabel ?: session.provider,
                 activity = session.activity,
                 exited = session.exited,
                 asksPermission = false,
@@ -171,6 +175,8 @@ internal fun SessionBar(
     tabs: TabsBadge? = null,
     onTabs: (() -> Unit)? = null,
     short: Boolean = false,
+    /** The channel it is in, named at the end of the status line, where it gives way first. */
+    place: String? = null,
 ) {
     val oneLine = short || WindowInsets.isImeVisible
     TopAppBar(
@@ -184,15 +190,16 @@ internal fun SessionBar(
         },
         title = {
             CompositionLocalProvider(LocalLive provides live) {
-                HeadingTitle(heading, fallbackTitle, oneLine, tabs, onTabs)
+                HeadingTitle(heading, fallbackTitle, oneLine, tabs, onTabs, place)
             }
         },
     )
 }
 
 @Composable
-private fun HeadingTitle(heading: SessionHeading?, fallbackTitle: String, oneLine: Boolean, tabs: TabsBadge?, onTabs: (() -> Unit)?) {
+private fun HeadingTitle(heading: SessionHeading?, fallbackTitle: String, oneLine: Boolean, tabs: TabsBadge?, onTabs: (() -> Unit)?, place: String?) {
     val title = heading?.title ?: fallbackTitle
+    val where = place?.takeIf { it.isNotBlank() && !it.equals(title, ignoreCase = true) }
     val tabsLabel = tabs?.takeIf { it.count > 1 }?.let { "${it.count} tabs" + if (it.othersNeedYou) ", another needs you" else "" }
     Column(
         Modifier
@@ -215,7 +222,7 @@ private fun HeadingTitle(heading: SessionHeading?, fallbackTitle: String, oneLin
                     Spacer(Modifier.width(6.dp))
                 }
                 hasProviderMark(heading.provider) -> {
-                    ProviderMark(heading.provider, 16.dp)
+                    ProviderMark(heading.provider, 16.dp, description = heading.providerName)
                     Spacer(Modifier.width(6.dp))
                 }
             }
@@ -236,7 +243,7 @@ private fun HeadingTitle(heading: SessionHeading?, fallbackTitle: String, oneLin
                 StatusMark(heading)
                 Spacer(Modifier.width(4.dp))
                 Text(
-                    heading.status,
+                    listOfNotNull(heading.status, where).joinToString(" · "),
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,

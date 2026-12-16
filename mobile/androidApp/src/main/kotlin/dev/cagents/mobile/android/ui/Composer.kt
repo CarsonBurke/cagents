@@ -332,7 +332,8 @@ private fun sendIcon(mode: SendMode): ImageVector =
 @Composable
 private fun SendButton(mode: SendMode, enabled: Boolean, others: List<SendMode>, onStop: (() -> Unit)?, onSend: (SendMode) -> Unit) {
     var open by remember { mutableStateOf(false) }
-    val choices = others.isNotEmpty()
+    // Stop is offered here too, so a turn can be stopped without clearing what is written.
+    val choices = others.isNotEmpty() || onStop != null
     val container = if (enabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.12f)
     val content = if (enabled) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f)
     Box {
@@ -358,14 +359,15 @@ private fun SendButton(mode: SendMode, enabled: Boolean, others: List<SendMode>,
                     Modifier
                         .height(48.dp)
                         .width(28.dp)
-                        .clickable(enabled = enabled, role = Role.Button, onClickLabel = "More ways to send") { open = true },
+                        .clickable(role = Role.Button, onClickLabel = "More ways to send") { open = true },
                     contentAlignment = Alignment.CenterStart,
-                ) { Icon(Icons.Outlined.ArrowDropUp, "More ways to send", tint = content) }
+                ) { Icon(Icons.Outlined.ArrowDropUp, "More ways to send", tint = if (enabled) content else MaterialTheme.colorScheme.onSurfaceVariant) }
             }
         }
         DropdownMenu(expanded = open && choices, onDismissRequest = { open = false }) {
             (listOf(mode) + others).forEach { choice ->
                 DropdownMenuItem(
+                    enabled = enabled,
                     leadingIcon = { Icon(sendIcon(choice), null) },
                     text = {
                         Column {
@@ -467,7 +469,7 @@ private fun Note(text: String, error: Boolean = false, action: String? = null, o
     }
 }
 
-private tailrec fun Context.findActivity(): Activity? = when (this) {
+internal tailrec fun Context.findActivity(): Activity? = when (this) {
     is Activity -> this
     is ContextWrapper -> baseContext.findActivity()
     else -> null

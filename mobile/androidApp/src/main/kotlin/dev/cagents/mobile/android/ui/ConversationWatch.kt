@@ -16,6 +16,7 @@ import dev.cagents.mobile.android.data.DraftKeeper
 import dev.cagents.mobile.protocol.ImageAttachment
 import dev.cagents.mobile.protocol.SendMode
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
 /**
@@ -83,14 +84,17 @@ internal class ConversationWatch(private val vm: MainViewModel, private val sess
         if (uris.isEmpty()) return
         val app = context.applicationContext
         imageError = null
-        val replacing = limit == 1
-        val room = if (replacing) 1 else (limit - images.size - preparing).coerceAtLeast(0)
-        val taken = uris.take(room)
-        uris.drop(room).forEach(done)
-        if (taken.size < uris.size) imageError = photoLimitNote(limit)
-        if (taken.isEmpty()) return
-        preparing += taken.size
+        // Held as being made ready until the kept draft is back, which a photo
+        // from a camera that outlived the app can arrive before.
+        preparing += uris.size
         viewModelScope.launch {
+            snapshotFlow { restored }.first { it }
+            val replacing = limit == 1
+            val room = if (replacing) 1 else (limit - images.size - (preparing - uris.size)).coerceAtLeast(0)
+            val taken = uris.take(room)
+            preparing -= uris.size - taken.size
+            uris.drop(room).forEach(done)
+            if (taken.size < uris.size) imageError = photoLimitNote(limit)
             // One at a time: each decodes a photo of up to 24 MB.
             for (uri in taken) {
                 try {
