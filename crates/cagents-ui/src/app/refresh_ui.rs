@@ -607,13 +607,19 @@ impl Cagents {
     fn source_reload_fired(&mut self, deadline: Instant) -> Task<Message> {
         // A queued wake may be superseded by focus, a new binding, or a
         // read in flight. Only the still-pending wake can start a read.
-        if self.refresh_ui.source_reload.due() != Some(deadline)
-            || self.refresh_ui.source_cancel.is_some()
-        {
+        if self.refresh_ui.source_reload.due() != Some(deadline) {
             return Task::none();
         }
         let remote = crate::device::is_remote();
         let shown = self.workspace_view_shown();
+        let secondary = if shown.is_some() {
+            self.reload_dirty_secondary_sources()
+        } else {
+            Task::none()
+        };
+        if self.refresh_ui.source_cancel.is_some() {
+            return secondary;
+        }
         let key = self
             .sidebar_model
             .source_control
@@ -622,11 +628,6 @@ impl Cagents {
             .filter(|source| !source.busy())
             .map(|source| source.key.clone())
             .filter(|_| shown.is_some());
-        let secondary = if shown.is_some() {
-            self.reload_dirty_secondary_sources()
-        } else {
-            Task::none()
-        };
         let primary = match key {
             // A background read: the rows stay as they are, without the
             // "Refreshing…" state or its stand-down of row actions, which a

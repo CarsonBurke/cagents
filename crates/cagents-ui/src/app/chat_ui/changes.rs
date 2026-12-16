@@ -1213,6 +1213,9 @@ impl Cagents {
         }
         match result {
             Ok(path) => {
+                if self.refuse_in_deleting_worktree(&path) {
+                    return Task::none();
+                }
                 if let Some(task) = self.try_open_worktree_diff(target.card, &path) {
                     return task;
                 }

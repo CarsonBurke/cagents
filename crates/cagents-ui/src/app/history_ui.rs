@@ -7,6 +7,7 @@ use crate::sidebar::CommitChanges;
 pub(super) struct State {
     generation: u64,
     page_generation: u64,
+    secondary_page_generations: HashMap<ActiveWorktreeKey, u64>,
     cancellation: Option<CancellationToken>,
 }
 
@@ -28,8 +29,24 @@ impl State {
         self.page_generation
     }
 
+    pub(super) fn next_page_request_for(&mut self, key: &ActiveWorktreeKey) -> u64 {
+        let next = self
+            .secondary_page_generations
+            .get(key)
+            .copied()
+            .unwrap_or(0)
+            .wrapping_add(1);
+        self.secondary_page_generations.insert(key.clone(), next);
+        next
+    }
+
     pub(super) fn accepts_page(&self, generation: u64) -> bool {
         self.page_generation == generation
+    }
+
+    pub(super) fn accepts_page_for(&self, key: &ActiveWorktreeKey, generation: u64) -> bool {
+        self.accepts_page(generation)
+            || self.secondary_page_generations.get(key) == Some(&generation)
     }
 
     pub(super) fn cancel(&mut self) {
@@ -62,10 +79,10 @@ impl Cagents {
         key: ActiveWorktreeKey,
         oid: Oid,
     ) -> Task<Message> {
-        if self.modal_is_open() || !self.source_control_is_bound(&key) {
+        if self.modal_is_open() || !self.source_control_is_active(&key) {
             return Task::none();
         }
-        let Some(source) = self.sidebar_model.source_control.as_mut() else {
+        let Some(source) = self.source_control_model_mut(&key) else {
             return Task::none();
         };
         let Some(commit) = source
@@ -126,14 +143,12 @@ impl Cagents {
             generation,
             result,
         } = action;
-        if generation != self.history_ui.generation || !self.source_control_is_bound(&key) {
+        if generation != self.history_ui.generation || !self.source_control_is_active(&key) {
             return Task::none();
         }
         self.history_ui.cancellation = None;
         if let Some(changes) = self
-            .sidebar_model
-            .source_control
-            .as_mut()
+            .source_control_model_mut(&key)
             .and_then(|source| source.commit_changes.as_mut())
             && changes.commit.oid == oid
         {
@@ -148,13 +163,11 @@ impl Cagents {
         oid: Oid,
         path: RepoPath,
     ) -> Task<Message> {
-        if self.modal_is_open() || !self.source_control_is_bound(&key) {
+        if self.modal_is_open() || !self.source_control_is_active(&key) {
             return Task::none();
         }
         let Some(changes) = self
-            .sidebar_model
-            .source_control
-            .as_ref()
+            .source_control_model(&key)
             .and_then(|source| source.commit_changes.as_ref())
             .filter(|changes| changes.commit.oid == oid)
         else {

@@ -930,4 +930,62 @@ mod tests {
             "behind-only branch should not show push clutter in inspector header"
         );
     }
+
+    #[test]
+    fn commit_drafts_and_confirmations_isolate_primary_and_secondary_worktrees() {
+        let model = panel_model();
+        let mut state = panel_state(&model);
+        let primary = state.active_worktree().unwrap().clone();
+        let secondary = ActiveWorktreeKey {
+            project_id: primary.project_id,
+            worktree_id: WorktreeId::new(),
+            canonical_path: PathBuf::from("/repo/other-worktree"),
+        };
+        state.set_secondary_worktrees(HashSet::from([secondary.clone()]));
+
+        // Typing in the secondary worktree's commit box does not overwrite the
+        // primary worktree's draft, and each settles its own submitted revision.
+        state.apply(&SidebarAction::CommitMessageChanged {
+            key: primary.clone(),
+            message: "Primary commit".into(),
+        });
+        state.apply(&SidebarAction::CommitMessageChanged {
+            key: secondary.clone(),
+            message: "Secondary commit".into(),
+        });
+        assert_eq!(state.commit_message_for(&primary), "Primary commit");
+        assert_eq!(state.commit_message_for(&secondary), "Secondary commit");
+
+        let rev = state
+            .submitted_commit_revision(&secondary, "Secondary commit", false)
+            .expect("secondary worktree commit tracks its own revision");
+        state.clear_submitted_commit(&secondary, rev);
+        assert_eq!(state.commit_message_for(&secondary), "");
+        assert_eq!(
+            state.commit_message_for(&primary),
+            "Primary commit",
+            "clearing the secondary draft must leave the primary draft intact"
+        );
+
+        // Secondary worktrees accept abort and conflict-marker confirmations,
+        // while unknown/closed worktrees are still rejected.
+        state.apply(&SidebarAction::RequestAbortOperation {
+            key: secondary.clone(),
+            kind: OperationKind::Rebase,
+        });
+        assert!(state.pending_git_confirmation().is_some());
+        state.apply(&SidebarAction::CancelGitConfirmation);
+        assert!(state.pending_git_confirmation().is_none());
+
+        let unknown = ActiveWorktreeKey {
+            project_id: primary.project_id,
+            worktree_id: WorktreeId::new(),
+            canonical_path: PathBuf::from("/repo/closed-worktree"),
+        };
+        state.apply(&SidebarAction::RequestAbortOperation {
+            key: unknown,
+            kind: OperationKind::Rebase,
+        });
+        assert!(state.pending_git_confirmation().is_none());
+    }
 }

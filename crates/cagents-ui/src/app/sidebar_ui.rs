@@ -356,7 +356,7 @@ impl Cagents {
                 | SidebarAction::CommitMessageChanged { key, .. }
                 | SidebarAction::AmendChanged { key, .. }
                 | SidebarAction::ChangeGroup { key, .. }
-                if self.source_control_is_bound(key)
+                if self.source_control_is_active(key)
         ) {
             self.device_source_activity(false);
         }
@@ -755,16 +755,21 @@ impl Cagents {
             SidebarAction::ToggleSection { key, section: PanelSection::Untracked } => self.reload_source_control(&key),
             SidebarAction::OpenCommit { key, oid } => self.open_history_commit(key, oid),
             SidebarAction::CloseCommit { key } => {
-                if self.source_control_is_bound(&key) {
+                if self.source_control_is_active(&key) {
                     self.history_ui.cancel();
-                    if let Some(source) = self.sidebar_model.source_control.as_mut() { source.commit_changes = None; }
+                    if let Some(source) = self.source_control_model_mut(&key) {
+                        source.commit_changes = None;
+                    }
                 }
                 Task::none()
             }
             SidebarAction::ShowMoreCommitFiles { key, oid } => {
-                if self.source_control_is_bound(&key)
-                    && let Some(changes) = self.sidebar_model.source_control.as_mut().and_then(|source| source.commit_changes.as_mut())
-                    && changes.commit.oid == oid {
+                if self.source_control_is_active(&key)
+                    && let Some(changes) = self
+                        .source_control_model_mut(&key)
+                        .and_then(|source| source.commit_changes.as_mut())
+                    && changes.commit.oid == oid
+                {
                     changes.visible_files = changes.visible_files.saturating_add(200);
                 }
                 Task::none()
@@ -898,7 +903,7 @@ impl Cagents {
                 // which starts as the stopped commit's own; once the step is
                 // done, that draft is settled as a commit's is.
                 let message = (kind == cagents::repository::OperationKind::Rebase)
-                    .then(|| self.sidebar_state.commit_message().to_owned());
+                    .then(|| self.sidebar_state.commit_message_for(&key).to_owned());
                 let revision = message.as_deref().and_then(|message| {
                     self.sidebar_state
                         .submitted_commit_revision(&key, message, false)
@@ -925,7 +930,7 @@ impl Cagents {
                 // The draft was for the dropped step.
                 let revision = self.sidebar_state.submitted_commit_revision(
                     &key,
-                    self.sidebar_state.commit_message(),
+                    self.sidebar_state.commit_message_for(&key),
                     false,
                 );
                 let Some(operation) = self.begin_mutation(&key, MutationKind::Skip, revision)
@@ -1016,14 +1021,28 @@ impl Cagents {
                 ))
             }
             SidebarAction::LoadMoreHistory { key, page } => {
-                if !self.source_control_is_bound(&key) {
+                if !self.source_control_is_active(&key) {
                     return ControlFlow::Break(Task::none());
                 }
-                if let Some(source) = self.sidebar_model.source_control.as_mut() {
-                    if source.history_loading || source.next_history_page != page { return ControlFlow::Break(Task::none()); }
+                let head = {
+                    let Some(source) = self.source_control_model_mut(&key) else {
+                        return ControlFlow::Break(Task::none());
+                    };
+                    if source.history_loading || source.next_history_page != page {
+                        return ControlFlow::Break(Task::none());
+                    }
                     source.mark_history_requested();
-                }
-                Self::source_control_history_task(self.history_ui.next_page_request(), key, self.sidebar_model.source_control.as_ref().and_then(|source| source.head_oid.as_deref()).and_then(|oid| crate::repository::Oid::parse_object(oid).ok()), page)
+                    source
+                        .head_oid
+                        .as_deref()
+                        .and_then(|oid| crate::repository::Oid::parse_object(oid).ok())
+                };
+                let generation = if self.source_control_is_bound(&key) {
+                    self.history_ui.next_page_request()
+                } else {
+                    self.history_ui.next_page_request_for(&key)
+                };
+                Self::source_control_history_task(generation, key, head, page)
             }
             SidebarAction::CloseControls => self.save_window_view_soon(),
             SidebarAction::ToggleControls => {

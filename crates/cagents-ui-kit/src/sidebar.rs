@@ -3628,6 +3628,10 @@ impl SourceControlModel {
     /// Marks the panel as re-reading Git. The rows already on screen stay:
     /// a refresh replaces them when it lands rather than blanking the surface
     /// while it runs.
+    pub fn is_reloading(&self) -> bool {
+        self.reloading
+    }
+
     pub fn set_reloading(&mut self, reloading: bool) {
         self.reloading = reloading;
     }
@@ -4479,8 +4483,13 @@ pub struct SidebarState {
     /// plain terminal, while checkouts are hidden.
     pane_checkouts: BTreeMap<CardId, (ProjectId, WorktreeId)>,
     commit_draft: CommitDraft,
+    /// Immutable empty draft returned for secondary worktrees without a parked draft.
+    empty_commit_draft: CommitDraft,
     parked_commit_drafts: BTreeMap<PathBuf, CommitDraft>,
     commit_generation: u64,
+    /// Worktrees currently displayed in secondary open inspectors so git
+    /// confirmations (conflict markers, abort) are accepted for them too.
+    secondary_worktrees: HashSet<ActiveWorktreeKey>,
     /// File-tree folders the user opened. Everything else renders collapsed,
     /// so a fresh worktree shows its top level and loading a whole project
     /// tree stays cheap.
@@ -6211,6 +6220,50 @@ impl SidebarState {
         &self.commit_draft.message
     }
 
+    pub fn commit_message_for(&self, key: &ActiveWorktreeKey) -> &str {
+        &self.commit_draft_for(key).message
+    }
+
+    /// Updates the set of worktrees displayed in secondary open inspectors so
+    /// git confirmations (abort, conflict markers) apply to them too.
+    pub fn set_secondary_worktrees(&mut self, keys: HashSet<ActiveWorktreeKey>) {
+        self.secondary_worktrees = keys;
+    }
+
+    fn is_primary_worktree(&self, key: &ActiveWorktreeKey) -> bool {
+        match self.active_worktree.as_ref() {
+            Some(active) => active.canonical_path == key.canonical_path,
+            None => !self
+                .secondary_worktrees
+                .iter()
+                .any(|secondary| secondary.canonical_path == key.canonical_path),
+        }
+    }
+
+    fn is_active_worktree(&self, key: &ActiveWorktreeKey) -> bool {
+        self.active_worktree.as_ref() == Some(key) || self.secondary_worktrees.contains(key)
+    }
+
+    fn commit_draft_for(&self, key: &ActiveWorktreeKey) -> &CommitDraft {
+        if self.is_primary_worktree(key) {
+            &self.commit_draft
+        } else {
+            self.parked_commit_drafts
+                .get(&key.canonical_path)
+                .unwrap_or(&self.empty_commit_draft)
+        }
+    }
+
+    fn commit_draft_mut_for(&mut self, key: &ActiveWorktreeKey) -> &mut CommitDraft {
+        if self.is_primary_worktree(key) {
+            &mut self.commit_draft
+        } else {
+            self.parked_commit_drafts
+                .entry(key.canonical_path.clone())
+                .or_default()
+        }
+    }
+
     /// The discard awaiting confirmation, which the application mounts with
     /// [`discard_confirmation_dialog`].
     pub fn pending_discard(&self) -> Option<&DiscardConfirmation> {
@@ -6239,22 +6292,17 @@ impl SidebarState {
         message: &str,
         amend: bool,
     ) -> Option<u64> {
-        (self
-            .active_worktree
-            .as_ref()
-            .is_some_and(|active| active.canonical_path == key.canonical_path)
-            && self.commit_draft.message == message
-            && self.commit_draft.amend == amend)
-            .then_some(self.commit_draft.revision)
+        let draft = if self.is_primary_worktree(key) {
+            Some(&self.commit_draft)
+        } else {
+            self.parked_commit_drafts.get(&key.canonical_path)
+        }?;
+        (draft.message == message && draft.amend == amend).then_some(draft.revision)
     }
 
     /// Settle only the submitted draft, including while another tree is bound.
     pub fn clear_submitted_commit(&mut self, key: &ActiveWorktreeKey, revision: u64) {
-        let draft = if self
-            .active_worktree
-            .as_ref()
-            .is_some_and(|active| active.canonical_path == key.canonical_path)
-        {
+        let draft = if self.is_primary_worktree(key) {
             Some(&mut self.commit_draft)
         } else {
             self.parked_commit_drafts.get_mut(&key.canonical_path)
@@ -6271,20 +6319,22 @@ impl SidebarState {
         self.commit_draft.revision = self.commit_generation;
     }
 
+    fn revise_commit_draft_for(&mut self, key: &ActiveWorktreeKey) {
+        self.commit_generation = self.commit_generation.wrapping_add(1);
+        let revision = self.commit_generation;
+        self.commit_draft_mut_for(key).revision = revision;
+    }
+
     /// Replaces the draft with `message`: its first line the subject, the
     /// rest the description.
     fn fill_commit_draft(&mut self, message: &str) {
         self.revise_commit_draft();
-        message.clone_into(&mut self.commit_draft.message);
-        let (subject, description) = message.split_once('\n').unwrap_or((message, ""));
-        self.commit_draft.subject = subject.to_owned();
-        self.commit_draft.subject_composer = CommitComposer(
-            cosmic::iced::widget::text_editor::Content::with_text(subject),
-        );
-        self.commit_draft.composer =
-            CommitComposer(cosmic::iced::widget::text_editor::Content::with_text(
-                description.trim_start_matches('\n'),
-            ));
+        fill_commit_draft_entry(&mut self.commit_draft, message);
+    }
+
+    fn fill_commit_draft_for(&mut self, key: &ActiveWorktreeKey, message: &str) {
+        self.revise_commit_draft_for(key);
+        fill_commit_draft_entry(self.commit_draft_mut_for(key), message);
     }
 
     /// Fills an empty commit draft with the message Git prepared for the
@@ -6630,48 +6680,54 @@ impl SidebarState {
                     }),
                 });
             }
-            SidebarAction::CommitMessageChanged { message, .. } => {
-                self.fill_commit_draft(message);
+            SidebarAction::CommitMessageChanged { key, message } => {
+                self.fill_commit_draft_for(key, message);
             }
-            SidebarAction::CommitSubjectEditorCursor { cursor, .. } => {
-                self.commit_draft.subject_composer.0.move_to(*cursor);
+            SidebarAction::CommitSubjectEditorCursor { key, cursor } => {
+                self.commit_draft_mut_for(key)
+                    .subject_composer
+                    .0
+                    .move_to(*cursor);
             }
-            SidebarAction::CommitEditorCursor { cursor, .. } => {
-                self.commit_draft.composer.0.move_to(*cursor);
+            SidebarAction::CommitEditorCursor { key, cursor } => {
+                self.commit_draft_mut_for(key).composer.0.move_to(*cursor);
             }
-            SidebarAction::CommitSubjectEditorAction { action, .. } => {
-                self.commit_draft.subject_composer.0.perform(action.clone());
+            SidebarAction::CommitSubjectEditorAction { key, action } => {
+                self.commit_draft_mut_for(key)
+                    .subject_composer
+                    .0
+                    .perform(action.clone());
                 if action.is_edit() {
-                    self.revise_commit_draft();
-                    let text = self.commit_draft.subject_composer.0.text();
-                    self.commit_draft.subject = text.lines().collect::<Vec<_>>().join(" ");
+                    self.revise_commit_draft_for(key);
+                    let draft = self.commit_draft_mut_for(key);
+                    let text = draft.subject_composer.0.text();
+                    draft.subject = text.lines().collect::<Vec<_>>().join(" ");
                     if text.trim_end_matches('\n').contains('\n') {
                         // A pasted message stays a single subject line.
-                        self.commit_draft.subject_composer =
-                            CommitComposer(cosmic::iced::widget::text_editor::Content::with_text(
-                                &self.commit_draft.subject,
-                            ));
+                        draft.subject_composer = CommitComposer(
+                            cosmic::iced::widget::text_editor::Content::with_text(&draft.subject),
+                        );
                     }
-                    self.commit_draft.message = compose_commit_message(
-                        &self.commit_draft.subject,
-                        &self.commit_draft.composer.0.text(),
-                    );
+                    draft.message =
+                        compose_commit_message(&draft.subject, &draft.composer.0.text());
                 }
             }
-            SidebarAction::CommitEditorAction { action, .. } => {
-                self.commit_draft.composer.0.perform(action.clone());
+            SidebarAction::CommitEditorAction { key, action } => {
+                self.commit_draft_mut_for(key)
+                    .composer
+                    .0
+                    .perform(action.clone());
                 if action.is_edit() {
-                    self.revise_commit_draft();
-                    self.commit_draft.message = compose_commit_message(
-                        &self.commit_draft.subject,
-                        &self.commit_draft.composer.0.text(),
-                    );
+                    self.revise_commit_draft_for(key);
+                    let draft = self.commit_draft_mut_for(key);
+                    draft.message =
+                        compose_commit_message(&draft.subject, &draft.composer.0.text());
                 }
             }
-            SidebarAction::AmendChanged { amend, .. } => {
-                if self.commit_draft.amend != *amend {
-                    self.revise_commit_draft();
-                    self.commit_draft.amend = *amend;
+            SidebarAction::AmendChanged { key, amend } => {
+                if self.commit_draft_for(key).amend != *amend {
+                    self.revise_commit_draft_for(key);
+                    self.commit_draft_mut_for(key).amend = *amend;
                 }
             }
             SidebarAction::ChangePage { scope, page, .. } => {
@@ -6694,7 +6750,7 @@ impl SidebarState {
                 // Raised after a task finishes, which may be after the panel
                 // moved to another worktree; there it would ask about one
                 // the user is not looking at.
-                if self.active_worktree.as_ref() != Some(key) {
+                if !self.is_active_worktree(key) {
                     return;
                 }
                 self.git_confirmation = Some(GitConfirmation::StageConflictMarkers {
@@ -6704,7 +6760,7 @@ impl SidebarState {
                 });
             }
             SidebarAction::RequestAbortOperation { key, kind } => {
-                if self.active_worktree.as_ref() != Some(key) {
+                if !self.is_active_worktree(key) {
                     return;
                 }
                 self.git_confirmation = Some(GitConfirmation::AbortOperation {
@@ -15216,11 +15272,24 @@ fn commit_description_style(
 /// draft is under way, which stays on screen rather than vanishing with the
 /// last change it was written for.
 fn offers_commit(state: &SidebarState, source: &SourceControlModel) -> bool {
+    let draft = state.commit_draft_for(&source.key);
     source.has_uncommitted_changes()
         || source.concludes_operation()
         || source.commits_by_continuing()
-        || (state.commit_draft.amend && source.operation.is_none())
-        || !state.commit_message().trim().is_empty()
+        || (draft.amend && source.operation.is_none())
+        || !draft.message.trim().is_empty()
+}
+
+fn fill_commit_draft_entry(draft: &mut CommitDraft, message: &str) {
+    message.clone_into(&mut draft.message);
+    let (subject, description) = message.split_once('\n').unwrap_or((message, ""));
+    draft.subject = subject.to_owned();
+    draft.subject_composer = CommitComposer(cosmic::iced::widget::text_editor::Content::with_text(
+        subject,
+    ));
+    draft.composer = CommitComposer(cosmic::iced::widget::text_editor::Content::with_text(
+        description.trim_start_matches('\n'),
+    ));
 }
 
 #[cfg(test)]
@@ -15380,18 +15449,19 @@ fn changes_footer<'a>(
 ) -> Element<'a, SidebarAction> {
     let key = &source.key;
     let chrome = &source.chrome;
-    let message = state.commit_message();
+    let draft = state.commit_draft_for(key);
+    let message = draft.message.as_str();
     let input_key = key.clone();
     // Git refuses to amend in the middle of a merge, cherry-pick or rebase,
     // so a ticked Amend waits until the operation is over.
-    let amending = state.commit_draft.amend && source.operation.is_none();
+    let amending = draft.amend && source.operation.is_none();
     let continuing = source.commits_by_continuing();
     // With nothing staged, Continue commits nothing for the step and the
     // message is not used, so it needs none.
     let continues_without_commit = continuing && source.staged_count == 0;
     let can_commit = !modal_open
         && !source.busy()
-        && (continues_without_commit || !state.commit_draft.subject.trim().is_empty())
+        && (continues_without_commit || !draft.subject.trim().is_empty())
         && (if continuing {
             source.conflict_count() == 0 && !source.has_unstaged_changes()
         } else if amending {
@@ -15414,7 +15484,7 @@ fn changes_footer<'a>(
     let submit = commit_action.clone();
     let subject_submit = commit_action.clone();
     let mut subject_input =
-        crate::ui_controls::field::editor("Commit subject", &state.commit_draft.subject_composer.0)
+        crate::ui_controls::field::editor("Commit subject", &draft.subject_composer.0)
             .placeholder("Commit subject")
             .id(scope.id(
                 &chrome.commit_input_id,
@@ -15465,10 +15535,10 @@ fn changes_footer<'a>(
     let mut column = widget::column::with_capacity(5)
         .spacing(space::S)
         .push(subject_input);
-    let has_subject = !state.commit_draft.subject.trim().is_empty();
+    let has_subject = !draft.subject.trim().is_empty();
 
     let mut commit_input =
-        crate::ui_controls::field::editor("Commit description", &state.commit_draft.composer.0)
+        crate::ui_controls::field::editor("Commit description", &draft.composer.0)
             .placeholder("Description (optional)")
             .id(scope.id(
                 &chrome.commit_description_id,
@@ -15476,10 +15546,7 @@ fn changes_footer<'a>(
                 key.worktree_id,
             ))
             .height(Length::Fixed(
-                (state.commit_draft.composer.0.line_count().clamp(2, 4) as f32)
-                    * design::TEXT_BODY
-                    * 1.3
-                    + 16.0,
+                (draft.composer.0.line_count().clamp(2, 4) as f32) * design::TEXT_BODY * 1.3 + 16.0,
             ))
             .font(cosmic::iced::Font::DEFAULT)
             .style(commit_description_style)
@@ -15592,7 +15659,7 @@ fn changes_footer<'a>(
     // Amending needs a commit; an unborn branch has none to offer, and Git
     // will not amend while an operation is stopped.
     let amend = (source.head_oid.is_some() && source.operation.is_none()).then(|| {
-        crate::ui_controls::field::checkbox(state.commit_draft.amend)
+        crate::ui_controls::field::checkbox(draft.amend)
             .label("Amend")
             .size(14)
             .text_size(design::TEXT_CAPTION)

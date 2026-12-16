@@ -275,7 +275,13 @@ impl Cagents {
                 self.context_sections.changes_shown = !self.context_sections.changes_shown;
             }
             Action::Show(view) => {
-                if view == WorkspaceView::SourceControl && self.active_folder_scope() {
+                let any_git = !self.active_folder_scope()
+                    || self
+                        .inspector_sources
+                        .entries
+                        .keys()
+                        .any(|key| !self.folder_scope(key));
+                if view == WorkspaceView::SourceControl && !any_git {
                     return Task::none();
                 }
                 self.context_sections.workspace_view = view;

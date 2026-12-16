@@ -14406,7 +14406,7 @@ impl Cagents {
         let Some(key) = self.sidebar_state.active_worktree().cloned() else {
             if let Some(previous) = previous_primary {
                 self.inspector_sources
-                    .store_ready(previous.key.clone(), previous);
+                    .store_demoted(previous.key.clone(), previous);
             }
             return self.sync_inspector_sources();
         };
@@ -14414,66 +14414,88 @@ impl Cagents {
             && previous.key != key
         {
             self.inspector_sources
-                .store_ready(previous.key.clone(), previous);
+                .store_demoted(previous.key.clone(), previous);
         }
-        let primary_task = if let Some(mut promoted) = self.inspector_sources.take_model(&key) {
-            promoted.set_mutation(
-                self.source_control_mutations
-                    .get(&key.canonical_path)
-                    .map(|mutation| mutation.kind),
-            );
-            let needs_load = matches!(promoted.data_state, sidebar::SidebarDataState::Loading);
-            self.sidebar_model.source_control = Some(promoted);
-            if needs_load {
+        let primary_task =
+            if let Some((mut promoted, needs_reload)) = self.inspector_sources.take_model(&key) {
+                promoted.set_mutation(
+                    self.source_control_mutations
+                        .get(&key.canonical_path)
+                        .map(|mutation| mutation.kind),
+                );
+                self.sidebar_model.source_control = Some(promoted);
+                if needs_reload {
+                    self.source_control_snapshot_task(key)
+                } else {
+                    Task::batch([self.load_pending_history(), self.load_deferred_files()])
+                }
+            } else {
+                let mut source = if self.folder_scope(&key) {
+                    SourceControlModel::loading_folder(key.clone())
+                } else {
+                    SourceControlModel::loading(key.clone())
+                };
+                source.set_mutation(
+                    self.source_control_mutations
+                        .get(&key.canonical_path)
+                        .map(|mutation| mutation.kind),
+                );
+                self.sidebar_model.source_control = Some(source);
                 self.source_control_snapshot_task(key)
-            } else {
-                Task::batch([self.load_pending_history(), self.load_deferred_files()])
-            }
-        } else {
-            let mut source = if self.folder_scope(&key) {
-                SourceControlModel::loading_folder(key.clone())
-            } else {
-                SourceControlModel::loading(key.clone())
             };
-            source.set_mutation(
-                self.source_control_mutations
-                    .get(&key.canonical_path)
-                    .map(|mutation| mutation.kind),
-            );
-            self.sidebar_model.source_control = Some(source);
-            self.source_control_snapshot_task(key)
-        };
         let secondary = self.sync_inspector_sources();
         Task::batch([primary_task, secondary])
     }
 
     /// Asks for the first page of history once, and only once the `History`
     /// tab is showing: a page is a `git log` walk, and a view nobody opened is
-    /// not worth one.
-    fn load_pending_history(&mut self) -> Task<Message> {
-        if self.active_folder_scope() {
-            return Task::none();
-        }
+    /// not worth one. Covers both the primary bound worktree and any open
+    /// secondary inspector's Git worktree.
+    pub(super) fn load_pending_history(&mut self) -> Task<Message> {
         if self.sidebar_state.changes_tab() != sidebar::ChangesTab::History {
             return Task::none();
         }
-        let Some(source) = self.sidebar_model.source_control.as_mut() else {
-            return Task::none();
-        };
-        if !source.wants_history() || source.history_requested() {
-            return Task::none();
-        }
-        source.mark_history_requested();
-        let generation = self.history_ui.next_page_request();
-        Self::source_control_history_task(
-            generation,
-            source.key.clone(),
-            source
+        let mut tasks = Vec::new();
+        if !self.active_folder_scope()
+            && let Some(source) = self.sidebar_model.source_control.as_mut()
+            && source.wants_history()
+            && !source.history_requested()
+        {
+            source.mark_history_requested();
+            let key = source.key.clone();
+            let head = source
                 .head_oid
                 .as_deref()
-                .and_then(|oid| crate::repository::Oid::parse_object(oid).ok()),
-            0,
-        )
+                .and_then(|oid| crate::repository::Oid::parse_object(oid).ok());
+            let generation = self.history_ui.next_page_request();
+            tasks.push(Self::source_control_history_task(generation, key, head, 0));
+        }
+        let secondary_keys: Vec<ActiveWorktreeKey> = self
+            .inspector_sources
+            .entries
+            .iter()
+            .filter(|(key, entry)| {
+                !self.folder_scope(key)
+                    && entry.model.wants_history()
+                    && !entry.model.history_requested()
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in secondary_keys {
+            let head = if let Some(entry) = self.inspector_sources.entries.get_mut(&key) {
+                entry.model.mark_history_requested();
+                entry
+                    .model
+                    .head_oid
+                    .as_deref()
+                    .and_then(|oid| crate::repository::Oid::parse_object(oid).ok())
+            } else {
+                continue;
+            };
+            let generation = self.history_ui.next_page_request_for(&key);
+            tasks.push(Self::source_control_history_task(generation, key, head, 0));
+        }
+        Task::batch(tasks)
     }
 
     /// The open repository browsers for this worktree in the active channel,
@@ -15819,7 +15841,7 @@ impl Cagents {
         let worktree = key.canonical_path.clone();
         let untracked_changes = self.sidebar_state.section_expanded(PanelSection::Untracked);
         let browse_files =
-            self.workspace_view_shown() == Some(context_sections::WorkspaceView::Files);
+            self.context_sections.workspace_view == context_sections::WorkspaceView::Files;
         let options = crate::repository::SnapshotOptions {
             untracked_changes,
             untracked_files: untracked_changes || browse_files,
@@ -23030,9 +23052,7 @@ impl Cagents {
                 // rather than vanishing with the question nobody saw. A stale
                 // answer, for a mutation the panel has moved on from, is
                 // neither.
-                let askable = !self.modal_is_open()
-                    && self.source_control_is_bound(&key)
-                    && self.sidebar_state.active_worktree() == Some(&key);
+                let askable = !self.modal_is_open() && self.source_control_is_active(&key);
                 if askable {
                     let settled =
                         handled!(self.index_mutation_settled(key.clone(), operation, None, false));

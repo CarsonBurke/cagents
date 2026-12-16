@@ -24483,7 +24483,11 @@ impl Cagents {
                 if let Some(runtime) = self.chat_runtime_mut(target) {
                     runtime.close_footer_menus();
                 }
-                if !self.active_folder_scope() {
+                let scope = self.work_summary(target.card).scope;
+                let folder = self
+                    .pane_worktree_key(target.card, &scope)
+                    .map_or_else(|| self.active_folder_scope(), |key| self.folder_scope(&key));
+                if !folder {
                     self.context_sections.workspace_view =
                         context_sections::WorkspaceView::SourceControl;
                 }
