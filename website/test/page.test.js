@@ -449,3 +449,18 @@ test("a section's points split evenly into columns: three, four or six of them",
   }
   assert.ok(checked >= 20, `checked only ${checked} lists`);
 });
+
+test("a feature page's breadcrumb ends at the page, as its structured data does", () => {
+  for (const [name, feature] of Object.entries(features)) {
+    const html = renderSitePage(pageSource(name, root), { root, screens, release: null, page: name });
+    const items = [.../<nav class="breadcrumb"[\s\S]*?<\/nav>/.exec(html)[0].matchAll(/<li\b([^>]*)>([\s\S]*?)<\/li>/g)];
+    const names = items.map(([, , inner]) => inner.replace(/<[^>]+>/g, "").trim());
+    const current = items.at(-1);
+    assert.match(current[1], /aria-current="page"/, name);
+    assert.doesNotMatch(current[2], /<a\b/, `${name}: the page it is on isn't a link`);
+    assert.equal(names.at(-1), feature.name, name);
+    const data = JSON.parse(/<script type="application\/ld\+json">([\s\S]*?)<\/script>/.exec(html)[1]);
+    const trail = (data["@graph"] ?? [data]).find((node) => node["@type"] === "BreadcrumbList");
+    assert.deepEqual(trail.itemListElement.map((item) => item.name), names, name);
+  }
+});
