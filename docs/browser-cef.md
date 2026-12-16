@@ -247,6 +247,16 @@ SUID `chrome-sandbox`, the headers and the marker; CEF's `CREDITS.html`
 ships as `share/doc/cagents/CEF-CREDITS.html`. The browserless package has
 no host.
 
+Ubuntu 23.10 and later restrict unprivileged user namespaces unless an
+AppArmor 4 profile grants `userns` to the executable. The full `.deb` ships
+that profile (`packaging/apparmor/cagents-browser`) at
+`/usr/share/cagents/apparmor/cagents-browser`; its `postinst` installs and
+loads it at `/etc/apparmor.d/cagents-browser` only when `apparmor_parser`
+accepts it (leaving older AppArmor 3 systems untouched), and `postrm`
+unloads and removes it when the package is removed. Site-local overrides
+belong in `/etc/apparmor.d/local/cagents-browser`. Cagents never ships a
+set-user-ID `chrome-sandbox`.
+
 `scripts/package-linux.sh` builds the host in its own Cargo invocation with
 `CAGENTS_CEF_RUNPATH=origin`, so its RUNPATH is exactly `$ORIGIN` and it
 names no directory of the build machine. Before packaging the runtime it runs

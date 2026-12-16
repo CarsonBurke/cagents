@@ -401,7 +401,24 @@ for product in cagents cagents-browserless; do
             [[ ", $declared," == *", $dependency"[,\ ]* ]] \
                 || fail "dpkg-shlibdeps finds the browser tree needs $dependency, which the package does not depend on"
         done
-    elif [[ -e $debian_root/usr/libexec/$product/browser || -e $debian_root/usr/share/doc/$product/CEF-CREDITS.html ]]; then
+        if [[ -f packaging/apparmor/cagents-browser ]]; then
+            shipped_profile=$debian_root/usr/share/$product/apparmor/cagents-browser
+            [[ -f $shipped_profile && ! -L $shipped_profile ]] \
+                || fail 'the cagents package does not ship the browser AppArmor profile'
+            cmp -s -- "$shipped_profile" packaging/apparmor/cagents-browser \
+                || fail 'the packaged browser AppArmor profile disagrees with the source tree'
+            for phase in postinst postrm; do
+                [[ -f $debian_root/DEBIAN/$phase && -x $debian_root/DEBIAN/$phase ]] \
+                    || fail "the cagents package is missing an executable $phase maintainer script"
+                ! grep -Fq '@MODE@' "$debian_root/DEBIAN/$phase" \
+                    || fail "the cagents package $phase script left @MODE@ unexpanded"
+                sh -n "$debian_root/DEBIAN/$phase" \
+                    || fail "the cagents package $phase script has a shell syntax error"
+            done
+        fi
+    elif [[ -e $debian_root/usr/libexec/$product/browser \
+        || -e $debian_root/usr/share/doc/$product/CEF-CREDITS.html \
+        || -e $debian_root/usr/share/$product/apparmor ]]; then
         fail "the $product package ships a browser host it should not"
     fi
 done

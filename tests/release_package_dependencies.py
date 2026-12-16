@@ -389,6 +389,35 @@ class PackageDependencies(unittest.TestCase):
         browserless = self.dependencies("browserless")
         self.assertNotIn("libnss3", {dependency.split(" ", 1)[0] for dependency in browserless})
 
+    def test_only_full_debian_package_ships_browser_apparmor_profile_and_maintainer_scripts(self):
+        expected_profile = (ROOT / "packaging/apparmor/cagents-browser").read_bytes()
+        for variant in ("full", "browserless"):
+            with self.subTest(variant=variant):
+                result, dist = self.package(variant)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                name = "cagents" if variant == "full" else "cagents-browserless"
+                deb = dist / f"{name}_{VERSION}_amd64.deb"
+                fsys = subprocess.check_output(["dpkg-deb", "--fsys-tarfile", str(deb)], timeout=HANG_GUARD)
+                ctrl = subprocess.check_output(["dpkg-deb", "--ctrl-tarfile", str(deb)], timeout=HANG_GUARD)
+                with tarfile.open(fileobj=io.BytesIO(fsys), mode="r:") as data, \
+                        tarfile.open(fileobj=io.BytesIO(ctrl), mode="r:") as control:
+                    control_names = {Path(member).name for member in control.getnames()}
+                    if variant == "full":
+                        member = data.getmember("./usr/share/cagents/apparmor/cagents-browser")
+                        self.assertEqual(member.mode, 0o644)
+                        self.assertEqual(data.extractfile(member).read(), expected_profile)
+                        for phase in ("postinst", "postrm"):
+                            self.assertIn(phase, control_names)
+                            script = next(info for info in control.getmembers() if Path(info.name).name == phase)
+                            self.assertEqual(script.mode, 0o755)
+                            body = control.extractfile(script).read().decode()
+                            self.assertIn(f"mode={phase}\n", body)
+                            self.assertNotIn("@MODE@", body)
+                    else:
+                        self.assertEqual([m for m in data.getnames() if "apparmor" in m], [])
+                        for phase in ("postinst", "postrm"):
+                            self.assertNotIn(phase, control_names)
+
     def test_only_the_distribution_cef_dist_prepared_is_shipped(self):
         library = self.cef / "libvulkan.so.1"
         original = library.read_bytes()
