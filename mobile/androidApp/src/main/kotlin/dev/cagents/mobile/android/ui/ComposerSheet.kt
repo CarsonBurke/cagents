@@ -21,6 +21,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Compress
 import androidx.compose.material.icons.outlined.Image
+import androidx.compose.material.icons.outlined.PhotoCamera
 import androidx.compose.material.icons.outlined.Terminal
 import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -89,8 +90,10 @@ internal fun ComposerSheet(
     connected: Boolean,
     watch: ConversationWatch,
     from: SheetFrom,
-    /** Opens the photo picker, which lives with the screen so its answer outlasts the sheet. */
-    pickPhoto: () -> Unit,
+    /** The camera and the photo picker, which live with the screen so their answer outlasts the sheet. */
+    photos: PhotoSources,
+    /** How many photos one message takes here. */
+    photoLimit: Int,
 ) {
     val state = conversation.state
     val catalog = conversation.catalog
@@ -102,9 +105,25 @@ internal fun ComposerSheet(
     ModalBottomSheet(onDismissRequest = close, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
         Column(Modifier.verticalScroll(rememberScrollState()).windowInsetsPadding(WindowInsets.navigationBars.only(WindowInsetsSides.Bottom)).clearOfSidesCentred(BottomSheetDefaults.SheetMaxWidth).padding(bottom = 16.dp)) {
             if (composing && offer.photo) {
-                Action(Icons.Outlined.Image, "Photo", "Attach one to the next message", enabled = !watch.sending) {
+                // Where one photo fits, a new one takes its place.
+                val full = photoLimit > 1 && watch.images.size + watch.preparing >= photoLimit
+                val enabled = !watch.sending && !full
+                Action(Icons.Outlined.PhotoCamera, "Take a photo", if (full) photoLimitNote(photoLimit) else "With the camera", enabled = enabled) {
                     close()
-                    pickPhoto()
+                    photos.takePhoto()
+                }
+                Action(
+                    Icons.Outlined.Image,
+                    if (photoLimit > 1) "Choose photos" else "Choose a photo",
+                    when {
+                        full -> photoLimitNote(photoLimit)
+                        photoLimit > 1 -> "Up to $photoLimit with one message"
+                        else -> "From this phone"
+                    },
+                    enabled = enabled,
+                ) {
+                    close()
+                    photos.choosePhotos()
                 }
             }
             if (composing && offer.typed) {
