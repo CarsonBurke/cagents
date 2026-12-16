@@ -69,6 +69,7 @@ class PackageLinuxArtifacts(unittest.TestCase):
                      "cagents-uninstall", "THIRD-PARTY-NOTICES", "cef-runtime-depends",
                      f"{EDITOR_ID}.desktop", f"{EDITOR_ID}.svg"):
             shutil.copy2(ROOT / "packaging" / name, self.checkout / "packaging" / name)
+        shutil.copytree(ROOT / "packaging/apparmor", self.checkout / "packaging/apparmor")
         # Never downloads: names the fixture libraries and records the cache.
         self.sherpa = self.directory / "sherpa-onnx libraries"
         self.executable(self.checkout / "scripts/sherpa-onnx-libs",
@@ -389,10 +390,17 @@ with Path(os.environ['MOCK_CALLS']).open('a') as output:
                                          f"{name}-{version}/share/doc/cagents/CEF-CREDITS.html")
                 self.assert_browser_tree(debian, f"./usr/libexec/{name}/browser",
                                          f"./usr/share/doc/{name}/CEF-CREDITS.html")
+                profile_member = debian.getmember(f"./usr/share/{name}/apparmor/cagents-browser")
+                self.assertEqual(profile_member.mode, 0o644)
+                self.assertEqual(
+                    debian.extractfile(profile_member).read(),
+                    (ROOT / "packaging/apparmor/cagents-browser").read_bytes(),
+                )
+                self.assertEqual([member for member in portable.getnames() if "apparmor" in member], [])
             else:
                 for names in (portable.getnames(), debian.getnames()):
                     self.assertEqual([member for member in names
-                                      if "/browser" in member or "CEF" in member], [])
+                                      if "/browser" in member or "CEF" in member or "apparmor" in member], [])
                 self.assertNotIn("./usr/bin/ceditor", debian.getnames())
                 self.assertNotIn(f"./usr/{editor_entry}", debian.getnames())
                 self.assertNotIn(f"{name}-{version}/bin/ceditor", portable.getnames())
@@ -406,6 +414,21 @@ with Path(os.environ['MOCK_CALLS']).open('a') as output:
             self.assertEqual(copyright, (ROOT / "LICENSE").read_bytes() + b"\n" + notices)
             marker = debian.extractfile(f"./usr/libexec/{name}/.cagents-daemon-protocol").read()
             self.assertEqual(marker, f"127 {hashlib.sha256(daemon).hexdigest()}\n".encode())
+            debian_names = set(debian.getnames())
+            for phase in ("postinst", "postrm"):
+                script_path = f"./DEBIAN/{phase}"
+                if variant == "full":
+                    self.assertIn(script_path, debian_names)
+                    member = debian.getmember(script_path)
+                    self.assertEqual(member.mode, 0o755)
+                    body = debian.extractfile(member).read().decode()
+                    self.assertIn(f"mode={phase}\n", body)
+                    self.assertNotIn("@MODE@", body)
+                    syntax = subprocess.run(["sh", "-n"], input=body, text=True, capture_output=True,
+                                            timeout=HANG_GUARD)
+                    self.assertEqual(syntax.returncode, 0, syntax.stderr)
+                else:
+                    self.assertNotIn(script_path, debian_names)
         depends = subprocess.check_output(["dpkg-deb", "--field", str(deb), "Depends"],
                                           env=self.environment, text=True, timeout=HANG_GUARD)
         self.assertIn("libc6 (>= 2.39)", depends)

@@ -780,6 +780,12 @@ if [ -n "$BROWSER_ELFS" ]; then
     find "$DEB_ROOT/usr/libexec/$PACKAGE_NAME/browser" -type f -exec chmod 0644 {} +
     chmod 0755 "$DEB_ROOT/usr/libexec/$PACKAGE_NAME/browser/cagents-browser"
     install -m 0644 "$SHARE_DIR/doc/cagents/CEF-CREDITS.html" "$DEB_ROOT/usr/share/doc/$PACKAGE_NAME/CEF-CREDITS.html"
+    # Ubuntu 23.10+ restricts unprivileged user namespaces unless a profile
+    # grants them. Keep the profile in /usr/share so postinst installs it into
+    # /etc/apparmor.d only where AppArmor 4+ can parse it.
+    install -d -m 0755 "$DEB_ROOT/usr/share/$PACKAGE_NAME/apparmor"
+    install -m 0644 "$ROOT_DIR/packaging/apparmor/cagents-browser" \
+        "$DEB_ROOT/usr/share/$PACKAGE_NAME/apparmor/cagents-browser"
 fi
 DAEMON_DIGEST=$(sha256sum "$DEB_ROOT/usr/libexec/$PACKAGE_NAME/cagentsd")
 DAEMON_DIGEST=${DAEMON_DIGEST%% *}
@@ -846,6 +852,13 @@ for phase in preinst prerm; do
         "$ROOT_DIR/packaging/cagents-package-lifecycle" > "$DEB_ROOT/DEBIAN/$phase"
     chmod 0755 "$DEB_ROOT/DEBIAN/$phase"
 done
+if [ -n "$BROWSER_ELFS" ]; then
+    for phase in postinst postrm; do
+        sed "s|@MODE@|$phase|g" "$ROOT_DIR/packaging/apparmor/maintainer-script" \
+            > "$DEB_ROOT/DEBIAN/$phase"
+        chmod 0755 "$DEB_ROOT/DEBIAN/$phase"
+    done
+fi
 find "$DEB_ROOT" -exec touch -h -d "@$SOURCE_DATE_EPOCH" {} +
 
 SOURCE_DATE_EPOCH=$SOURCE_DATE_EPOCH dpkg-deb --root-owner-group --build "$DEB_ROOT" "$OUTPUT_STAGE/$DEB_NAME"

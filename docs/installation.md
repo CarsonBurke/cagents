@@ -205,7 +205,11 @@ The package installs the executables together under `/usr/libexec/cagents`
 `/usr/libexec/cagents/browser/`), exposes `/usr/bin/cagents` and
 `/usr/bin/ceditor`, and installs the desktop entry, icon, AppStream metadata,
 and license notices (including `/usr/share/doc/cagents/CEF-CREDITS.html`)
-system-wide.
+system-wide. On systems with AppArmor 4 or newer (such as Ubuntu 23.10+), it
+also installs `/etc/apparmor.d/cagents-browser` (from
+`/usr/share/cagents/apparmor/cagents-browser`) so Chromium's sandbox can use
+unprivileged user namespaces without shipping a SUID `chrome-sandbox`;
+site-local additions belong in `/etc/apparmor.d/local/cagents-browser`.
 
 A separately named **browserless** package, without the embedded Servo browser,
 can be installed alongside the full package. It uses
