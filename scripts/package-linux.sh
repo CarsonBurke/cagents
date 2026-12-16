@@ -278,7 +278,7 @@ elif [ "${CAGENTS_SKIP_BUILD:-0}" != 1 ]; then
             HOST_BINARY=$(build_target cagentsd --no-default-features -p cagents-host --bin cagentsd)
         fi
         if want_product cagents-ui; then
-            UI_BINARY=$(build_target cagents-ui -p cagents-ui --bin cagents-ui)
+            UI_BINARY=$(build_target cagents-ui --no-default-features -p cagents-ui --bin cagents-ui)
         fi
     else
         if want_product cagents; then
@@ -288,7 +288,7 @@ elif [ "${CAGENTS_SKIP_BUILD:-0}" != 1 ]; then
             HOST_BINARY=$(build_target cagentsd -p cagents-host --bin cagentsd)
         fi
         if want_product cagents-ui; then
-            UI_BINARY=$(build_target cagents-ui -p cagents-ui --features integrated-browser --bin cagents-ui)
+            UI_BINARY=$(build_target cagents-ui -p cagents-ui --bin cagents-ui)
         fi
     fi
     # Both variants ship the same helper: it has no browser.
@@ -360,7 +360,7 @@ if [ "$ARCHIVE_ONLY" = 0 ] && [ -z "$PACKAGE_STAGE" ] && { [ -z "$ONLY_PRODUCTS"
             cargo tree --manifest-path "$ROOT_DIR/Cargo.toml" --locked \
                 -p cagents-cli -p cagents-host -p cagents-ui -p cagents-dictate -p ceditor \
                 -p cagents-browser \
-                --features cagents-ui/integrated-browser,cagents-dictate/engine,cagents-browser/engine \
+                --features cagents-dictate/engine,cagents-browser/engine \
                 --edges normal --prefix none |
                 sed -e 's/ (\*)$//' -e '/^$/d' |
                 LC_ALL=C sort -u |

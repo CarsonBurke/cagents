@@ -1,9 +1,7 @@
 mod accessibility;
-// Run the renderer fixtures in the browserless UI kit harness. The browser
-// uses the same renderer and retains its own browser-specific UI tests.
-#[cfg(all(test, not(feature = "integrated-browser")))]
+#[cfg(test)]
 mod accessibility_tests;
-#[cfg(all(test, not(feature = "integrated-browser")))]
+#[cfg(test)]
 mod key_repeat_tests;
 mod links;
 mod preview;
@@ -1544,7 +1542,7 @@ impl ShapeCache {
 type ErrorMapper<Message> = dyn Fn(TerminalSendError) -> Message + Send + Sync + 'static;
 type LinkMapper<Message> = dyn Fn(url::Url, LinkOpenGesture) -> Message + 'static;
 
-#[cfg(all(test, not(feature = "integrated-browser")))]
+#[cfg(test)]
 fn printed_link_at(row: &RowSnapshot, column: u16) -> Option<url::Url> {
     terminal_link_at(
         &RenderSnapshot {
@@ -1557,7 +1555,7 @@ fn printed_link_at(row: &RowSnapshot, column: u16) -> Option<url::Url> {
     )
 }
 
-#[cfg(all(test, not(feature = "integrated-browser")))]
+#[cfg(test)]
 fn terminal_link_at(
     snapshot: &RenderSnapshot,
     row: usize,
@@ -4277,7 +4275,7 @@ fn is_escape(key: &keyboard::Key) -> bool {
     )
 }
 
-#[cfg(all(test, not(feature = "integrated-browser")))]
+#[cfg(test)]
 mod tests {
     use cagents::terminal::{CellText, HyperlinkSpan};
 

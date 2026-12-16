@@ -45,19 +45,19 @@ pub fn finish_panic_report() {
     let _ = REPORTING_PANIC.try_with(|reporting| reporting.set(false));
 }
 
-#[cfg(feature = "integrated-browser")]
+#[cfg(all(target_os = "linux", feature = "ui"))]
 thread_local! {
     static IS_BROWSER_ENGINE_THREAD: Cell<bool> = const { Cell::new(false) };
 }
 
 /// The browser engine cannot synchronously wait for its own shutdown.
-#[cfg(feature = "integrated-browser")]
+#[cfg(all(target_os = "linux", feature = "ui"))]
 #[inline(never)]
 pub fn on_browser_engine_thread() -> bool {
     IS_BROWSER_ENGINE_THREAD.with(Cell::get)
 }
 
-#[cfg(feature = "integrated-browser")]
+#[cfg(all(target_os = "linux", feature = "ui"))]
 #[inline(never)]
 pub fn enter_browser_engine_thread() {
     IS_BROWSER_ENGINE_THREAD.with(|flag| flag.set(true));

@@ -145,7 +145,7 @@ pub(crate) fn main_with_before_start(
         previous_hook(panic);
     }));
 
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     let _browser_cleanup = cagents_ui::browser::ProcessShutdown;
     let send_diagnostics = cagents::diagnostics::start_chat_send_writer()
         .inspect_err(|_| eprintln!("{PRODUCT}: chat send diagnostics are unavailable"))

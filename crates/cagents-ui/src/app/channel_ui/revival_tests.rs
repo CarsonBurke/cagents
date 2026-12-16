@@ -1660,10 +1660,13 @@ fn reopening_in_another_project_leaves_a_retired_channel_alone() {
 /// A pane that reopens outside the window leaves nothing to bring a channel
 /// back for, so a revival made for it is retired again and remains available
 /// to the next card closed in that channel.
-#[cfg(not(feature = "integrated-browser"))]
 #[test]
 fn a_pane_reopened_outside_the_window_does_not_leave_an_empty_channel() {
     let mut fixture = fixture();
+    #[cfg(target_os = "linux")]
+    let _ = fixture
+        .app
+        .browser_factory_unavailable(crate::capability::BrowserUnavailable::HostUnavailable);
     let saved = fixture.saved();
     let mut browser = fixture.app.card_state(fixture.card).unwrap().clone();
     browser.id = CardId::new();

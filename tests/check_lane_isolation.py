@@ -16,7 +16,6 @@ VARS = {
     "cli": "--no-default-features --package cagents --package cagents-cli",
     "host": "--no-default-features --package cagents --package cagents-host --features cagents/host",
     "ui": "--no-default-features --package cagents --package cagents-ui --features cagents/ui",
-    "browser": "--no-default-features --package cagents-ui --features browser",
     "editor": "--package editor",
     "transcript": "--no-default-features --package cagents-ui-transcript",
     "settings": "--no-default-features --package settings",
@@ -58,10 +57,10 @@ class LaneIsolationTests(unittest.TestCase):
         }, workspace=True)
         # The application talks to the CEF browser host through its crate
         # without the engine.
-        self.package("crates/cagents-ui", "cagents-ui", features={"browser": ["dep:browser-host"]},
+        self.package("crates/cagents-ui", "cagents-ui",
                      dependencies={
             "cagents": '{ path = "../..", default-features = false, features = ["ui"] }',
-            "browser-host": '{ path = "../browser-host", default-features = false, optional = true }',
+            "browser-host": '{ path = "../browser-host", default-features = false }',
         })
         self.package("crates/cagents-cli", "cagents-cli", dependencies={
             "cagents": '{ path = "../..", default-features = false }',
@@ -137,10 +136,10 @@ class LaneIsolationTests(unittest.TestCase):
         self.assertNotIn("the host lane", result.stderr)
 
     def test_an_application_lane_that_links_cef_fails(self):
-        self.write_vars(dict(VARS, browser=VARS["browser"] + ",browser-host/engine"))
+        self.write_vars(dict(VARS, ui=VARS["ui"] + ",browser-host/engine"))
         result = self.run_check()
         self.assertEqual(result.returncode, 1)
-        self.assertIn("the browser lane resolves CEF (cef-dll-sys), through:", result.stderr)
+        self.assertIn("the ui lane resolves CEF (cef-dll-sys), through:", result.stderr)
         self.assertNotIn("the cef lane", result.stderr)
 
     def test_a_lane_that_builds_the_daemon_fails(self):

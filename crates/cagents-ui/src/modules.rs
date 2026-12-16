@@ -11,7 +11,7 @@ use cagents_window_store as persistence;
 pub use cagents_window_store::session;
 
 pub mod app;
-#[cfg(feature = "integrated-browser")]
+#[cfg(target_os = "linux")]
 pub mod browser;
 mod browser_cache;
 #[cfg(target_os = "linux")]

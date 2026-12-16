@@ -181,7 +181,7 @@ impl Cagents {
         let mut holds = self.workspace_inputs_blocked()
             || self.chrome_ui.workspace_preview.is_some()
             || self.chat_picker_owns_keyboard();
-        #[cfg(feature = "integrated-browser")]
+        #[cfg(target_os = "linux")]
         {
             holds |= self.browser_menu_open() || self.window_overlay_holds_surface();
         }

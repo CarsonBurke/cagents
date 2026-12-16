@@ -241,7 +241,7 @@ fn where_agents_pages_cannot_run_the_indicator_only_names_the_agent() {
     );
 }
 
-#[cfg(feature = "integrated-browser")]
+#[cfg(target_os = "linux")]
 #[test]
 fn an_agents_page_opens_only_in_its_own_profile() {
     let lineage = lineage();
@@ -297,7 +297,7 @@ fn a_hand_over_is_asked_for_once_and_never_for_an_ended_page() {
         app.browser_agents.requested.get(&browser),
         Some(&BrowserControl::Person)
     );
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     assert!(
         app.browser_take_over_on_input(app.durable.cards[0].id)
             .is_none(),
@@ -313,7 +313,7 @@ fn a_hand_over_is_asked_for_once_and_never_for_an_ended_page() {
     }));
     assert!(app.browser_agents.requested.is_empty());
     assert!(app.status.is_some());
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     assert!(
         app.browser_take_over_on_input(app.durable.cards[0].id)
             .is_none(),
@@ -368,12 +368,12 @@ fn a_hand_over_waits_before_recording_a_request_but_an_admitted_reply_settles() 
     drop(app.update_browser_agent(take_over()));
     assert!(app.browser_agents.requested.is_empty());
     assert!(app.status.is_some());
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     {
         assert!(app.browser_input_waits_for_workspace(card));
         assert!(app.browser_take_over_on_input(card).is_none());
     }
-    #[cfg(not(feature = "integrated-browser"))]
+    #[cfg(not(target_os = "linux"))]
     let _ = card;
 
     app.set_workspace_reopening(None);
@@ -392,11 +392,11 @@ fn a_hand_over_waits_before_recording_a_request_but_an_admitted_reply_settles() 
         result: Ok(()),
     }));
     assert!(app.browser_agents.requested.is_empty());
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     assert!(!app.browser_input_waits_for_workspace(card));
 }
 
-#[cfg(feature = "integrated-browser")]
+#[cfg(target_os = "linux")]
 #[test]
 fn only_the_persons_press_in_a_page_the_agent_controls_takes_it_over() {
     let (app, card, browser) = app_with_agent_page(BrowserControl::Agent);
@@ -418,7 +418,7 @@ fn only_the_persons_press_in_a_page_the_agent_controls_takes_it_over() {
     assert!(app.browser_take_over_on_input(card).is_none());
 }
 
-#[cfg(feature = "integrated-browser")]
+#[cfg(target_os = "linux")]
 #[test]
 fn popups_from_agent_pages_ask_the_daemon_or_are_blocked() {
     let url = Url::parse("https://example.test/popup").unwrap();
@@ -436,7 +436,7 @@ fn popups_from_agent_pages_ask_the_daemon_or_are_blocked() {
     assert!(app.browser_agent_popup(card, url.clone()).is_none());
 }
 
-#[cfg(feature = "integrated-browser")]
+#[cfg(target_os = "linux")]
 #[test]
 fn an_agent_popup_while_reopening_cannot_fall_through_to_the_persons_profile() {
     let url = Url::parse("https://example.test/popup").unwrap();
@@ -450,7 +450,7 @@ fn an_agent_popup_while_reopening_cannot_fall_through_to_the_persons_profile() {
     assert!(app.status.is_some());
 }
 
-#[cfg(feature = "integrated-browser")]
+#[cfg(target_os = "linux")]
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn a_popup_the_daemon_refuses_is_blocked_with_a_notice_that_retires() {
     use cosmic::iced::futures::StreamExt;
@@ -489,7 +489,7 @@ async fn a_popup_the_daemon_refuses_is_blocked_with_a_notice_that_retires() {
     assert!(!app.browser_agents.notices.contains_key(&browser));
 }
 
-#[cfg(feature = "integrated-browser")]
+#[cfg(target_os = "linux")]
 #[test]
 fn a_blocked_popup_says_when_its_agent_is_at_its_limit() {
     use crate::browser_agent::MAX_BROWSERS_PER_LINEAGE;
@@ -535,7 +535,7 @@ fn a_blocked_popup_says_when_its_agent_is_at_its_limit() {
     );
 }
 
-#[cfg(feature = "integrated-browser")]
+#[cfg(target_os = "linux")]
 #[test]
 fn a_page_the_model_lists_as_an_agents_leaves_the_record_of_the_persons() {
     let (mut app, card, browser) = app_with_agent_page(BrowserControl::Agent);
@@ -552,7 +552,7 @@ fn a_page_the_model_lists_as_an_agents_leaves_the_record_of_the_persons() {
     ));
 }
 
-#[cfg(feature = "integrated-browser")]
+#[cfg(target_os = "linux")]
 #[test]
 fn a_take_over_by_a_press_says_so_and_offers_the_page_back() {
     let (mut app, _, browser) = app_with_agent_page(BrowserControl::Agent);
@@ -580,7 +580,7 @@ fn a_take_over_by_a_press_says_so_and_offers_the_page_back() {
 
 /// An agent's page in a running pane of the CEF engine, whose agent the
 /// window has seen drive it.
-#[cfg(feature = "integrated-browser")]
+#[cfg(target_os = "linux")]
 fn running_agent_page() -> (Cagents, CardId, BrowserId) {
     let (mut app, card, browser) = app_with_agent_page(BrowserControl::Agent);
     let page = Url::parse("https://example.test/").unwrap();
@@ -606,13 +606,13 @@ fn running_agent_page() -> (Cagents, CardId, BrowserId) {
     (app, card, browser)
 }
 
-#[cfg(feature = "integrated-browser")]
+#[cfg(target_os = "linux")]
 fn set_control(app: &mut Cagents, control: BrowserControl) {
     app.workspace_model.browser_agents[0].control = control;
     drop(app.settle_browser_agents());
 }
 
-#[cfg(feature = "integrated-browser")]
+#[cfg(target_os = "linux")]
 #[test]
 fn a_page_its_agent_left_warns_of_the_agents_code_until_the_person_loads_it_anew() {
     use crate::browser::DocumentArrival::{Other, Reload, Typed};
@@ -665,7 +665,7 @@ fn a_page_its_agent_left_warns_of_the_agents_code_until_the_person_loads_it_anew
     assert_eq!(app.agent_code_warning(card, browser), None);
 }
 
-#[cfg(feature = "integrated-browser")]
+#[cfg(target_os = "linux")]
 #[test]
 fn a_reload_asked_while_the_agent_drives_leaves_the_warning_that_follows_it() {
     use crate::browser::DocumentArrival::Reload;
@@ -683,7 +683,7 @@ fn a_reload_asked_while_the_agent_drives_leaves_the_warning_that_follows_it() {
     assert!(app.agent_code_warning(card, browser).is_some());
 }
 
-#[cfg(feature = "integrated-browser")]
+#[cfg(target_os = "linux")]
 #[test]
 fn the_warning_holds_its_place_from_the_take_over_and_takes_in_its_notice() {
     let (mut app, card, browser) = running_agent_page();
@@ -721,7 +721,7 @@ fn the_warning_holds_its_place_from_the_take_over_and_takes_in_its_notice() {
     assert_eq!(app.agent_code_warning(card, browser), None);
 }
 
-#[cfg(feature = "integrated-browser")]
+#[cfg(target_os = "linux")]
 #[test]
 fn a_failed_reload_or_a_closed_page_leaves_no_false_all_clear() {
     use crate::browser::DocumentArrival::Reload;
@@ -745,7 +745,7 @@ fn a_failed_reload_or_a_closed_page_leaves_no_false_all_clear() {
 
 /// Browser pane `card` reports its history as `pages` of
 /// `https://example.test/`, at entry `current`.
-#[cfg(feature = "integrated-browser")]
+#[cfg(target_os = "linux")]
 fn history(app: &mut Cagents, card: CardId, pages: &[&str], current: usize) {
     let entries = pages
         .iter()
@@ -759,7 +759,7 @@ fn history(app: &mut Cagents, card: CardId, pages: &[&str], current: usize) {
 
 /// An agent's page the person took over at its history's entry `current`
 /// of `pages`, and reloaded.
-#[cfg(feature = "integrated-browser")]
+#[cfg(target_os = "linux")]
 fn reloaded_agent_page(pages: &[&str], current: usize) -> (Cagents, CardId, BrowserId) {
     use crate::browser::DocumentArrival::Reload;
     let (mut app, card, browser) = running_agent_page();
@@ -771,7 +771,7 @@ fn reloaded_agent_page(pages: &[&str], current: usize) -> (Cagents, CardId, Brow
     (app, card, browser)
 }
 
-#[cfg(feature = "integrated-browser")]
+#[cfg(target_os = "linux")]
 #[test]
 fn going_back_or_forward_past_what_the_person_loaded_warns_again() {
     use crate::browser::DocumentArrival::{History, Other};
@@ -793,7 +793,7 @@ fn going_back_or_forward_past_what_the_person_loaded_warns_again() {
     assert_eq!(app.agent_code_warning(card, browser), None);
 }
 
-#[cfg(feature = "integrated-browser")]
+#[cfg(target_os = "linux")]
 #[test]
 fn a_frames_navigation_from_what_the_person_loaded_stays_theirs() {
     // The agent went to "d" and "e" and came back to "c", which the person
@@ -818,7 +818,7 @@ fn a_frames_navigation_from_what_the_person_loaded_stays_theirs() {
     assert_eq!(app.agent_code_warning(card, browser), None);
 }
 
-#[cfg(feature = "integrated-browser")]
+#[cfg(target_os = "linux")]
 #[test]
 fn stepping_forward_onto_the_agents_entries_warns_again() {
     for pages in [&["a", "b", "c", "d", "e"][..], &["a", "b", "c", "c"]] {
@@ -838,7 +838,7 @@ fn stepping_forward_onto_the_agents_entries_warns_again() {
     }
 }
 
-#[cfg(feature = "integrated-browser")]
+#[cfg(target_os = "linux")]
 #[test]
 fn typing_an_address_with_optimistic_history_clears_and_keeps_clear_of_the_warning() {
     use crate::browser::DocumentArrival::Typed;
@@ -878,7 +878,7 @@ fn typing_an_address_with_optimistic_history_clears_and_keeps_clear_of_the_warni
     assert_eq!(app.agent_code_warning(card, browser), None);
 }
 
-#[cfg(feature = "integrated-browser")]
+#[cfg(target_os = "linux")]
 #[test]
 fn a_popup_beside_a_page_that_warns_warns_too() {
     let (mut app, card, browser) = running_agent_page();
@@ -908,7 +908,7 @@ fn a_popup_beside_a_page_that_warns_warns_too() {
     assert!(!app.browser_agents.lingering.contains_key(&other));
 }
 
-#[cfg(feature = "integrated-browser")]
+#[cfg(target_os = "linux")]
 #[test]
 fn a_copy_of_an_agents_page_is_the_persons_and_opens_blank() {
     let (mut app, card, browser) = app_with_agent_page(BrowserControl::Agent);
@@ -959,7 +959,7 @@ fn a_copy_of_an_agents_page_is_the_persons_and_opens_blank() {
     assert!(draft.is_none());
 }
 
-#[cfg(feature = "integrated-browser")]
+#[cfg(target_os = "linux")]
 #[test]
 fn a_copy_of_a_page_whose_owner_is_unknown_opens_blank() {
     let (mut app, card, _) = app_with_agent_page(BrowserControl::Agent);
@@ -995,7 +995,7 @@ fn a_copy_of_a_page_whose_owner_is_unknown_opens_blank() {
     );
 }
 
-#[cfg(feature = "integrated-browser")]
+#[cfg(target_os = "linux")]
 #[test]
 fn a_pane_opened_blank_keeps_where_the_person_went_once_it_is_known_to_be_theirs() {
     let (mut app, card, _) = app_with_agent_page(BrowserControl::Agent);
@@ -1048,7 +1048,7 @@ fn a_pane_opened_blank_keeps_where_the_person_went_once_it_is_known_to_be_theirs
     assert_eq!(app.browser_start(card, &now, None).0.current_url, inbox);
 }
 
-#[cfg(feature = "integrated-browser")]
+#[cfg(target_os = "linux")]
 #[test]
 fn a_page_reported_from_another_profile_than_its_owners_is_not_saved() {
     use crate::browser::BrowserEvent;
@@ -1081,7 +1081,7 @@ fn a_page_reported_from_another_profile_than_its_owners_is_not_saved() {
     assert!(!app.browser_event_is_stale(card, profile(agents).as_ref(), &url));
 }
 
-#[cfg(feature = "integrated-browser")]
+#[cfg(target_os = "linux")]
 fn browser_of(app: &Cagents, card: CardId) -> BrowserId {
     let CardKind::Browser(session) = &app.card_state(card).unwrap().kind else {
         unreachable!()
@@ -1089,7 +1089,7 @@ fn browser_of(app: &Cagents, card: CardId) -> BrowserId {
     session.id
 }
 
-#[cfg(feature = "integrated-browser")]
+#[cfg(target_os = "linux")]
 #[test]
 fn only_what_the_window_knows_for_certain_is_recorded_as_the_persons() {
     let (mut app, card, browser) = app_with_agent_page(BrowserControl::Agent);
@@ -1108,7 +1108,7 @@ fn only_what_the_window_knows_for_certain_is_recorded_as_the_persons() {
     assert!(app.browser_agents.known.persons.contains(&browser));
 }
 
-#[cfg(feature = "integrated-browser")]
+#[cfg(target_os = "linux")]
 #[test]
 fn a_pane_opened_blank_that_proves_an_agents_reopens_at_its_page_in_the_agents_profile() {
     let (mut app, card, browser) = app_with_agent_page(BrowserControl::Agent);
@@ -1141,7 +1141,7 @@ fn a_pane_opened_blank_that_proves_an_agents_reopens_at_its_page_in_the_agents_p
     assert!(!app.browser_agents.known.persons.contains(&browser));
 }
 
-#[cfg(feature = "integrated-browser")]
+#[cfg(target_os = "linux")]
 fn lineage_of(app: &Cagents, browser: BrowserId) -> Lineage {
     app.workspace_model
         .browser_agents
@@ -1152,7 +1152,7 @@ fn lineage_of(app: &Cagents, browser: BrowserId) -> Lineage {
 }
 
 /// Has the person open browser pane `card`, waiting for the daemon, blank.
-#[cfg(feature = "integrated-browser")]
+#[cfg(target_os = "linux")]
 fn open_blank(app: &mut Cagents, card: CardId) {
     app.cards.insert(card, CardRuntime::Loading);
     assert_eq!(app.browser_launch(card), Launch::Wait);
@@ -1160,7 +1160,7 @@ fn open_blank(app: &mut Cagents, card: CardId) {
     assert!(app.browser_agents.standing_in.contains_key(&card));
 }
 
-#[cfg(feature = "integrated-browser")]
+#[cfg(target_os = "linux")]
 #[test]
 fn a_refused_address_says_what_was_blocked() {
     assert_eq!(
@@ -1177,7 +1177,7 @@ fn a_refused_address_says_what_was_blocked() {
     );
 }
 
-#[cfg(feature = "integrated-browser")]
+#[cfg(target_os = "linux")]
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn a_repeated_refusal_shows_one_notice_until_the_last_expires() {
     let (mut app, card, browser) = app_with_agent_page(BrowserControl::Agent);
@@ -1196,7 +1196,7 @@ async fn a_repeated_refusal_shows_one_notice_until_the_last_expires() {
     assert!(!app.browser_agents.notices.contains_key(&browser));
 }
 
-#[cfg(feature = "integrated-browser")]
+#[cfg(target_os = "linux")]
 #[test]
 fn a_refused_take_over_is_asked_again_after_reconnecting() {
     let (mut app, card, browser) = app_with_agent_page(BrowserControl::Agent);
@@ -1206,7 +1206,7 @@ fn a_refused_take_over_is_asked_again_after_reconnecting() {
     assert!(app.browser_take_over_on_input(card).is_some());
 }
 
-#[cfg(feature = "integrated-browser")]
+#[cfg(target_os = "linux")]
 #[test]
 fn the_chip_shows_an_agent_connected_while_its_engine_says_so() {
     let (mut app, card, _) = running_agent_page();

@@ -383,7 +383,7 @@ if Path('warning-' + lane).exists():
         self.now += 120
         self.tick()
         self.assertEqual([entry[1] for entry in self.recorded() if entry[0] == earlier],
-                         ["cli", "host", "daemon", "ui", "app", "browser", "cef", "editor", "transcript"])
+                         ["cli", "host", "daemon", "ui", "app", "cef", "editor", "transcript"])
 
     def test_failure_is_reported_and_closed_issue_reopened_then_recovery_reported(self):
         self.tick()
@@ -740,7 +740,7 @@ if Path('warning-' + lane).exists():
         recent = logs / f"{obsolete}-test-cli.log"
         recent.touch()
         os.utime(recent, (fresh, fresh))
-        symlink = logs / f"{obsolete}-browser.log"
+        symlink = logs / f"{obsolete}-app.log"
         symlink.symlink_to(keep[-1])
         hardlink = logs / f"{obsolete}-ui.log"
         hardlink.hardlink_to(keep[-1])
@@ -1325,17 +1325,17 @@ if Path('warning-' + lane).exists():
         for lane, (remote, count, fixture) in threads.items():
             self.assertEqual((remote, count, fixture), ("fw16", sentinel.TEST_THREADS.get(lane), None), lane)
 
-    def test_a_browser_failure_reports_the_command_that_ran(self):
+    def test_a_ui_failure_reports_the_command_that_ran(self):
         command = ["scripts/cargo-gate", "test", "--locked", "--all-targets", "--no-fail-fast",
                    "--no-default-features", "-p", "cagents-ui", "--features",
-                   "cagents-ui/browser-protocol-fixture"]
+                   "cagents/ui,cagents-ui/browser-protocol-fixture"]
         self.state.mkdir(exist_ok=True)
         verdict = {"sha": self.first, "passed": False,
-                   "lanes": {"browser": {"status": 101, "seconds": 1, "command": command}}}
+                   "lanes": {"ui": {"status": 101, "seconds": 1, "command": command}}}
         with patch.object(sentinel, "github"):
             sentinel.report_tests(self.state, {"test_issue": 1}, verdict)
         body = (self.state / "test-issue.md").read_text()
-        self.assertIn(f"`RUST_TEST_THREADS={sentinel.TEST_THREADS['browser']} {' '.join(command)}`", body)
+        self.assertIn(f"`RUST_TEST_THREADS={sentinel.TEST_THREADS['ui']} {' '.join(command)}`", body)
 
     def test_a_lane_stopped_outside_the_code_keeps_no_verdict_and_is_tested_again_later(self):
         self.tick()
@@ -2298,83 +2298,45 @@ class LaneSelectionTests(unittest.TestCase):
     def test_work_client_checks_with_the_cli_and_application_lanes(self):
         client = "cagents-work-client"
         packages = {"cagents", "cagents-cli", "cagents-ui", client}
-        for lane in ("cli", "app", "browser"):
+        for lane in ("cli", "app"):
             self.assertIn(client, sentinel.present(sentinel.LANES[lane], packages))
         for lane in ("host", "daemon", "ui"):
             self.assertNotIn(client, sentinel.present(sentinel.LANES[lane], packages))
 
     def test_a_commit_from_before_a_package_was_split_out_checks_without_it(self):
-        lane = sentinel.LANES["browser"]
+        lane = sentinel.LANES["app"]
         self.assertEqual(sentinel.present(lane, {"cagents", "cagents-ui"}),
-                         ["-p", "cagents-ui", "--features", "cagents-ui/browser-protocol-fixture"])
+                         ["-p", "cagents-ui"])
         self.assertEqual(sentinel.present(lane, {"cagents", "cagents-ui", "cagents-ui-kit"}),
-                         ["-p", "cagents-ui", "-p", "cagents-ui-kit",
-                          "--features", "cagents-ui/browser-protocol-fixture"])
+                         ["-p", "cagents-ui", "-p", "cagents-ui-kit"])
         before_splits = {"cagents", "cagents-ui", "cagents-ui-kit", "cagents-ui-transcript"}
         self.assertEqual(sentinel.present(lane, before_splits),
-                         ["-p", "cagents-ui", "-p", "cagents-ui-kit", "-p", "cagents-ui-transcript",
-                          "--features", "cagents-ui/browser-protocol-fixture"])
+                         ["-p", "cagents-ui", "-p", "cagents-ui-kit", "-p", "cagents-ui-transcript"])
         self.assertNotIn("cagents-ui-settings",
                          sentinel.present(lane, before_splits | {"cagents-git-watch"}))
-        self.assertEqual(sentinel.present(lane, before_splits | {"cagents-work-client", "cagents-git-watch", "cagents-source-control", "cagents-conversation-history", "cagents-ui-accounts", "cagents-ui-composer", "cagents-ui-settings", "cagents-fixture-workspace", "cagents-terminal-client", "cagents-ui-terminal", "cagents-browser-import"}),
+        self.assertEqual(sentinel.present(lane, before_splits | {"cagents-work-client", "cagents-git-watch", "cagents-source-control", "cagents-conversation-history", "cagents-ui-accounts", "cagents-ui-composer", "cagents-ui-settings", "cagents-fixture-workspace", "cagents-terminal-client", "cagents-ui-terminal", "cagents-browser-import", "cagents-iced-contracts", "cagents-cosmic-text-contracts"}),
                          lane)
         # Members the manifests could not name: Cargo reports what is missing.
         self.assertEqual(sentinel.present(lane, None), lane)
 
-    def test_the_browser_import_is_tested_only_in_the_graph_that_links_it(self):
-        # Only the integrated browser links it, with its desktop keyring; the
-        # browserless lane keeps the product's own features.
+    def test_the_browser_import_is_tested_in_the_ui_lane(self):
         packages = {"cagents", "cagents-ui", "cagents-browser-import"}
-        with tempfile.TemporaryDirectory() as directory:
-            checkout = Path(directory)
-            contract = checkout / sentinel.BROWSER_ENGINE_CONTRACT
-            contract.parent.mkdir(parents=True)
-            contract.touch()
-            self.assertIn("cagents-browser-import", sentinel.test_command("browser", packages, checkout))
-            self.assertNotIn("cagents-browser-import", sentinel.test_command("ui", packages, checkout))
+        self.assertIn("cagents-browser-import", sentinel.test_command("ui", packages))
 
     def test_a_commit_from_before_the_kit_was_split_out_tests_without_it(self):
         command = sentinel.test_command("ui", {"cagents", "cagents-ui"})
         self.assertNotIn("cagents-ui-kit", command)
         self.assertEqual(command[command.index("--no-fail-fast") + 1:],
-                         ["--no-default-features", "-p", "cagents", "-p", "cagents-ui", "--features", "cagents/ui"])
+                         ["--no-default-features", "-p", "cagents", "-p", "cagents-ui", "--features", "cagents/ui,cagents-ui/browser-protocol-fixture"])
         self.assertIn("cagents-ui-kit", sentinel.test_command("ui", {"cagents", "cagents-ui", "cagents-ui-kit"}))
 
-    def test_accounts_checks_in_both_ui_graphs_but_tests_once_after_the_browser_contract_moves(self):
+    def test_accounts_checks_and_tests_in_the_ui_lane(self):
         accounts = "cagents-ui-accounts"
         packages = {"cagents", "cagents-ui", accounts}
-        for lane in ("app", "browser"):
-            self.assertIn(accounts, sentinel.present(sentinel.LANES[lane], packages))
+        self.assertIn(accounts, sentinel.present(sentinel.LANES["app"], packages))
         for lane in ("cli", "host"):
             self.assertNotIn(accounts, sentinel.test_command(lane, packages))
-
-        with tempfile.TemporaryDirectory() as directory:
-            checkout = Path(directory)
-            self.assertIn(accounts, sentinel.test_command("browser", packages, checkout))
-            contract = checkout / sentinel.BROWSER_ENGINE_CONTRACT
-            contract.parent.mkdir(parents=True)
-            contract.touch()
-            self.assertNotIn(accounts, sentinel.test_command("browser", packages, checkout))
-            self.assertIn(accounts, sentinel.test_command("ui", packages, checkout))
-
-    def test_browser_avoids_repeat_targets_once_the_thread_contract_moves(self):
-        packages = (sentinel.BROWSER_REPEAT_PACKAGES |
-                    {"cagents-ui", "cagents-ui-kit", "cagents-ui-settings"})
-        with tempfile.TemporaryDirectory() as directory:
-            checkout = Path(directory)
-            before = sentinel.test_command("browser", packages, checkout)
-            contract = checkout / sentinel.BROWSER_ENGINE_CONTRACT
-            contract.parent.mkdir(parents=True)
-            contract.touch()
-            after = sentinel.test_command("browser", packages, checkout)
-            browserless = sentinel.test_command("ui", packages, checkout)
-        self.assertEqual(after[after.index("--no-default-features") + 1:],
-                         ["-p", "cagents-ui", "-p", "cagents-ui-kit", "-p", "cagents-ui-settings",
-                          "--features", "cagents-ui/browser-protocol-fixture"])
-        for package in sentinel.BROWSER_REPEAT_PACKAGES:
-            self.assertIn(package, before)
-            self.assertIn(package, browserless)
-            self.assertNotIn(package, after)
+        self.assertIn(accounts, sentinel.test_command("ui", packages))
 
     def test_a_commit_from_before_the_daemon_was_split_out_builds_it_from_the_library(self):
         # The host feature alone, as that commit's own lane selected it.

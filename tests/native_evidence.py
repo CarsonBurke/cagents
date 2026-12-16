@@ -1603,7 +1603,7 @@ class Evidence(unittest.TestCase):
         self.env["CEF_PATH"] = str(self.prepared_cef_root())
         self.run_tool("build", "after", str(checkout), "--cef")
         built = (self.logs / "cargo").read_text()
-        self.assertIn("-p cagents-ui --features development,integrated-browser --bin cagents-ui", built)
+        self.assertIn("--no-default-features -p cagents-ui --features development --bin cagents-ui", built)
         self.assertIn("-p cagents-browser --features engine --bin cagents-browser", built)
         self.assertIn("lane cef", (self.task / "target-after" / "evidence-source").read_text())
         started = self.run_tool("start", "after", "--instance", "native-review", check=False)
@@ -1619,7 +1619,7 @@ class Evidence(unittest.TestCase):
         self.env["CEF_PATH"] = str(self.prepared_cef_root())
         self.run_tool("build", "after", str(checkout), "--integrated")
         built = (self.logs / "cargo").read_text()
-        self.assertIn("-p cagents-ui --features development,integrated-browser --bin cagents-ui", built)
+        self.assertIn("--no-default-features -p cagents-ui --features development --bin cagents-ui", built)
         self.assertIn("-p cagents-browser --features engine --bin cagents-browser", built)
         self.assertNotIn("development,ui --bin cagents-ui", built)
         self.assertIn("lane integrated", (self.task / "target-after" / "evidence-source").read_text())
@@ -2647,7 +2647,8 @@ class Evidence(unittest.TestCase):
             "1",
         )
         self.wait_for(lambda: (self.logs / "runner").exists(), '(self.logs / "runner").exists()')
-        self.assertIn("--browserless", (self.logs / "runner").read_text())
+        self.assertNotIn("--browser", (self.logs / "runner").read_text())
+        self.assertNotIn("--cef", (self.logs / "runner").read_text())
         self.assertIn(f"XDG_DATA_HOME={fixture}/data", (self.logs / "runner-env").read_text())
 
         self.assertEqual(self.run_tool("nested", "printenv", "NESTED_MARKER").stdout.strip(), "nested")

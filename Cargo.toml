@@ -88,9 +88,6 @@ ui = [
     "dep:tracing-subscriber",
     "dep:yaml-rust",
 ]
-# The UI crate adds the embedded browser itself; this selects the product
-# identity and browser-only paths in the shared code.
-integrated-browser = ["full", "ui"]
 
 [[example]]
 name = "enrich-shared-terminal-hint"

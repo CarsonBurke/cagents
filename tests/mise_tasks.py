@@ -25,12 +25,11 @@ sys.path.insert(0, str(ROOT / "scripts"))
 import cargo_warnings  # noqa: E402
 CONFIG = ROOT / "mise.toml"
 SCRIPT = re.compile(r"\bscripts/[A-Za-z0-9_.-]+")
-LANES = {"cli": set(), "host": {"host"}, "ui": {"ui"}, "browser": {"browser-protocol-fixture"}, "editor": set(),
+LANES = {"cli": set(), "host": {"host"}, "ui": {"ui"}, "editor": set(),
          "dictate": {"engine"}}
-# The UI lanes select the application and its view packages. The CLI, host
-# and browserless UI lanes also select their shared library tests.
-PACKAGES = {"cli": {"cagents", "cagents-os", "cagents-ids", "cagents-repository", "cagents-cli", "cagents-terminal-client", "cagents-work-client", "cagents-mobile-api"}, "host": {"cagents", "cagents-os", "cagents-ids", "cagents-repository", "cagents-chat-host", "cagents-terminal-host", "cagents-git-watch", "cagents-source-control", "cagents-conversation-history", "cagents-fixture-workspace", "cagents-window-store", "cagents-host", "ghostty-vt", "ghostty-vt-sys"}, "ui": {"cagents", "cagents-os", "cagents-ids", "cagents-repository", "cagents-ui", "cagents-ui-accounts", "cagents-ui-composer", "cagents-ui-kit", "cagents-terminal-client", "cagents-work-client", "cagents-ui-terminal", "cagents-ui-settings", "cagents-ui-transcript", "cagents-git-watch", "cagents-source-control", "cagents-conversation-history", "cagents-fixture-workspace", "cagents-window-store", "cagents-iced-contracts", "cagents-cosmic-text-contracts"},
-            "browser": {"cagents-ui", "cagents-ui-accounts", "cagents-ui-composer", "cagents-ui-kit", "cagents-terminal-client", "cagents-work-client", "cagents-ui-terminal", "cagents-ui-settings", "cagents-ui-transcript", "cagents-git-watch", "cagents-source-control", "cagents-conversation-history", "cagents-fixture-workspace", "cagents-browser-import"},
+# The UI lane selects the application and its view packages. The CLI, host
+# and UI lanes also select their shared library tests.
+PACKAGES = {"cli": {"cagents", "cagents-os", "cagents-ids", "cagents-repository", "cagents-cli", "cagents-terminal-client", "cagents-work-client", "cagents-mobile-api"}, "host": {"cagents", "cagents-os", "cagents-ids", "cagents-repository", "cagents-chat-host", "cagents-terminal-host", "cagents-git-watch", "cagents-source-control", "cagents-conversation-history", "cagents-fixture-workspace", "cagents-window-store", "cagents-host", "ghostty-vt", "ghostty-vt-sys"}, "ui": {"cagents", "cagents-os", "cagents-ids", "cagents-repository", "cagents-ui", "cagents-ui-accounts", "cagents-ui-composer", "cagents-ui-kit", "cagents-terminal-client", "cagents-work-client", "cagents-ui-terminal", "cagents-ui-settings", "cagents-ui-transcript", "cagents-git-watch", "cagents-source-control", "cagents-conversation-history", "cagents-fixture-workspace", "cagents-window-store", "cagents-browser-import", "cagents-iced-contracts", "cagents-cosmic-text-contracts"},
             "editor": {"ceditor"}, "dictate": {"cagents-dictate"}}
 
 
@@ -40,7 +39,7 @@ ALL_TARGETS = ('arg "[cargo_args]..." var=#true double_dash="required" default="
                'help="Cargo arguments, after --; they replace the default --all-targets"')
 NO_ARGUMENTS = 'arg "[unexpected]..." var=#true hide=#true'
 SENTINEL_LANES = {"cli": "cli", "host": "host", "daemon": "host", "ui": "ui", "app": "ui",
-                  "browser": "browser", "dictate": "dictate", "editor": "editor", "transcript": "ui",
+                  "dictate": "dictate", "editor": "editor", "transcript": "ui",
                   "cef": "cef"}
 
 
@@ -166,7 +165,7 @@ class Structure(unittest.TestCase):
                                  f"UNLANED names a package {where} selects")
 
     def test_lane_and_aggregate_tasks_repeat_one_usage_spec(self):
-        for name in ("check:cli", "check:host", "check:ui", "check:accounts", "check:composer", "check:settings", "check:browser", "test:cli", "test:host", "test:ui"):
+        for name in ("check:cli", "check:host", "check:ui", "check:accounts", "check:composer", "check:settings", "test:cli", "test:host", "test:ui"):
             with self.subTest(task=name):
                 self.assertEqual(self.tasks[name].get("usage"), ALL_TARGETS)
         for name in ("check", "test", "ci"):
@@ -188,10 +187,9 @@ class Structure(unittest.TestCase):
                 with self.subTest(task=name):
                     # One lane, however often the command names it.
                     self.assertLessEqual(
-                        len(set(re.findall(r"\{\{\s*vars\.(cli|host|ui|browser|editor|dictate)\b", command))), 1)
+                        len(set(re.findall(r"\{\{\s*vars\.(cli|host|ui|editor|dictate)\b", command))), 1)
                     selected = features(expanded.split())
                     self.assertFalse({"host", "ui"} <= selected, command)
-                    self.assertFalse({"host", "integrated-browser"} <= selected, command)
                     self.assertFalse({"host", "browser-protocol-fixture"} <= selected, command)
 
     def test_every_compiling_task_goes_through_the_gate(self):
@@ -362,14 +360,14 @@ class Behavior(unittest.TestCase):
         ui = ["cargo-lane", "clippy", *load()["vars"]["ui"].split()]
         result = self.mise_run("check:ui")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.calls(), [[*ui, "--all-targets", "--features", "cagents-ui/measurements"]])
+        self.assertEqual(self.calls(), [[*ui, "--all-targets", "--features", "cagents-ui/measurements,cagents-ui/browser-protocol-fixture"]])
 
     def test_forwarded_arguments_replace_the_target_selection_and_keep_quoting(self):
         result = self.mise_run("test:ui", "--", "--lib", "app::chat ui", "--", "--exact")
         self.assertEqual(result.returncode, 0, result.stderr)
         lane = ["--locked", "--no-default-features", "--package", "cagents", "--package", "cagents-os", "--package", "cagents-ids", "--package", "cagents-repository", "--package", "cagents-ui",
                 "--package", "cagents-ui-accounts", "--package", "cagents-ui-composer", "--package", "cagents-ui-kit", "--package", "cagents-terminal-client", "--package", "cagents-work-client", "--package", "cagents-ui-terminal", "--package", "cagents-ui-settings", "--package", "cagents-ui-transcript", "--package", "cagents-git-watch", "--package", "cagents-source-control", "--package", "cagents-conversation-history", "--package", "cagents-fixture-workspace", "--package", "cagents-window-store",
-                "--package", "cagents-iced-contracts", "--package", "cagents-cosmic-text-contracts", "--features", "cagents/ui"]
+                "--package", "cagents-browser-import", "--package", "cagents-iced-contracts", "--package", "cagents-cosmic-text-contracts", "--features", "cagents/ui"]
         self.assertEqual(self.calls(), [
             ["cargo-lane", "test", *lane, "--no-fail-fast", "--lib", "app::chat ui", "--", "--exact"],
             # Narrowed, it then lints what its tests' build may have hidden.
@@ -416,15 +414,9 @@ class Behavior(unittest.TestCase):
         self.assertIn("--", result.stderr)
         self.assertEqual(self.calls(), [])
 
-    def test_browser_checks_all_targets_and_editor_its_one_binary(self):
-        # Tests gated on the browserless lane must still compile without it.
-        self.assertEqual(self.mise_run("check:browser").returncode, 0)
+    def test_editor_checks_its_one_binary(self):
         self.assertEqual(self.mise_run("check:editor").returncode, 0)
         self.assertEqual(self.calls(), [
-            ["cargo-lane", "clippy", "--locked", "--no-default-features", "--package", "cagents-ui",
-             "--package", "cagents-ui-accounts", "--package", "cagents-ui-composer", "--package", "cagents-ui-kit", "--package", "cagents-terminal-client", "--package", "cagents-work-client", "--package", "cagents-ui-terminal", "--package", "cagents-ui-settings", "--package", "cagents-ui-transcript", "--package", "cagents-git-watch", "--package", "cagents-source-control", "--package", "cagents-conversation-history", "--package", "cagents-fixture-workspace", "--package", "cagents-browser-import",
-             "--features", "cagents-ui/browser-protocol-fixture",
-             "--all-targets"],
             ["cargo-lane", "clippy", "--locked", "--package", "ceditor", "--bin=ceditor"],
         ])
 
@@ -455,7 +447,7 @@ class Behavior(unittest.TestCase):
 
     def test_the_test_aggregate_runs_each_lane_in_order_and_stops_at_a_failure(self):
         self.assertEqual(self.mise_run("test").returncode, 0)
-        self.assertEqual([sorted(features(call)) for call in self.calls()], [[], ["host", "qualification"], ["measurements", "ui"]])
+        self.assertEqual([sorted(features(call)) for call in self.calls()], [[], ["host", "qualification"], ["browser-protocol-fixture", "measurements", "ui"]])
         self.log.unlink()
         self.assertEqual(self.mise_run("test", status=3).returncode, 3)
         self.assertEqual(len(self.calls()), 1)
@@ -466,7 +458,7 @@ class Behavior(unittest.TestCase):
         self.assertEqual(isolation, ["check-lane-isolation"])
         lanes = sorted(tuple(sorted(features(call))) for call in builds)
         # The host and UI checks add their opt-in test code's features.
-        self.assertEqual(lanes, [(), ("host", "qualification"), ("measurements", "ui")])
+        self.assertEqual(lanes, [(), ("browser-protocol-fixture", "measurements", "ui"), ("host", "qualification")])
         self.assertTrue(all("--all-targets" in call for call in builds))
         self.log.unlink()
         # A leaked graph stops it before any build.
@@ -477,8 +469,8 @@ class Behavior(unittest.TestCase):
         self.assertEqual(self.mise_run("dev", "--", "--dictation", "--debug", "--", "--ui-arg").returncode, 0)
         self.assertEqual(self.mise_run("dev:browser", "--", "--dictation", "--instance", "a b").returncode, 0)
         self.assertEqual(self.calls(), [
-            ["run-development", "--browserless", "--dictation", "--debug", "--", "--ui-arg"],
-            ["run-development", "--dictation", "--instance", "a b"],
+            ["run-development", "--dictation", "--debug", "--", "--ui-arg"],
+            ["run-development", "--browser", "--dictation", "--instance", "a b"],
         ])
 
     def test_script_contracts_run_every_group_the_one_named_or_a_ci_jobs_units(self):

@@ -7425,12 +7425,23 @@ impl Cagents {
                     Task::none()
                 }
             }
-            #[cfg(not(feature = "integrated-browser"))]
             CardKind::Browser(_) => {
-                self.cards.insert(pane.id, CardRuntime::Failed(
-                    "This cagents build does not include the integrated browser. Open the saved URL in your system browser.".into(),
-                ));
-                Task::none()
+                #[cfg(target_os = "linux")]
+                if let Some(reason) = self.browser_unavailable_reason() {
+                    self.settle_unavailable_browser(pane.id, reason);
+                }
+                #[cfg(target_os = "linux")]
+                return Task::none();
+                #[cfg(not(target_os = "linux"))]
+                {
+                    self.cards.insert(
+                        pane.id,
+                        CardRuntime::Failed(
+                            "The integrated browser is not available on this platform. Open the saved URL in your system browser.".into(),
+                        ),
+                    );
+                    Task::none()
+                }
             }
             _ => return Task::none(),
         };
@@ -7766,11 +7777,11 @@ impl Cagents {
         self.shared_views.default_requests.remove(&id);
         self.shared_chat_detach(id);
         self.retire_lsp_card(id);
-        #[cfg(feature = "integrated-browser")]
+        #[cfg(target_os = "linux")]
         if let Some(CardRuntime::Browser(browser)) = self.cards.remove(&id) {
             self.begin_browser_teardown(browser.handle);
         }
-        #[cfg(not(feature = "integrated-browser"))]
+        #[cfg(not(target_os = "linux"))]
         self.cards.remove(&id);
         self.lifecycle.remove(id);
         if let Some(card) = self.card_state_mut(id) {
@@ -7884,7 +7895,7 @@ impl Cagents {
             Some(CardRuntime::Chat(runtime)) => {
                 let _ = runtime.set_visible(false);
             }
-            #[cfg(feature = "integrated-browser")]
+            #[cfg(target_os = "linux")]
             Some(CardRuntime::Browser(browser)) => {
                 let _ = browser.handle.set_visible(false);
             }

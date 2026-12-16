@@ -322,7 +322,7 @@ impl Cagents {
             )));
             return Task::none();
         }
-        #[cfg(feature = "integrated-browser")]
+        #[cfg(target_os = "linux")]
         if self.settings.link_destination(self.clicked_link_gesture())
             == LinkOpenDestination::IntegratedBrowser
             && let Ok(url) = Url::from_file_path(&path)

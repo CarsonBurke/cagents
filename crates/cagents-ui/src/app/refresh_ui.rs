@@ -774,12 +774,12 @@ impl Cagents {
             }
             // The palette drawn as a surface of its own has the keyboard
             // while it is open, and closes once it loses it for good.
-            #[cfg(feature = "integrated-browser")]
+            #[cfg(target_os = "linux")]
             Action::Focused(window, focused) => match self.note_overlay_keyboard(window, focused) {
                 Some(true) if !focused => self.palette_may_have_lost_keyboard(),
                 _ => Task::none(),
             },
-            #[cfg(not(feature = "integrated-browser"))]
+            #[cfg(not(target_os = "linux"))]
             Action::Focused(..) => Task::none(),
             Action::SourceReload(deadline) => self.source_reload_fired(deadline),
             Action::ProbeLost => self
@@ -800,7 +800,7 @@ impl Cagents {
             // from the window, which the surface is told of a moment later;
             // a compositor that never gives the surface the keyboard leaves
             // it with the window, until the reader goes elsewhere.
-            #[cfg(feature = "integrated-browser")]
+            #[cfg(target_os = "linux")]
             self.overlay_keyboard_on_its_way();
             palette = self.palette_may_have_lost_keyboard();
             self.tab_history.finish(self.workspace.focused());

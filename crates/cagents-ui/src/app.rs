@@ -4,11 +4,11 @@ mod automation_approval;
 mod automation_pane;
 mod automation_ui;
 mod branch_ui;
-#[cfg(feature = "integrated-browser")]
+#[cfg(target_os = "linux")]
 mod browser_clipboard;
-#[cfg(feature = "integrated-browser")]
+#[cfg(target_os = "linux")]
 mod browser_import_ui;
-#[cfg(feature = "integrated-browser")]
+#[cfg(target_os = "linux")]
 mod browser_menu;
 mod candidates_pane;
 mod card_index;
@@ -17,9 +17,9 @@ mod channel_open_workload;
 mod channel_ui;
 mod chat_close;
 mod chat_ui;
-#[cfg(feature = "integrated-browser")]
+#[cfg(target_os = "linux")]
 mod chrome_popup;
-#[cfg(feature = "integrated-browser")]
+#[cfg(target_os = "linux")]
 mod chrome_tip;
 mod chrome_ui;
 mod close_queue;
@@ -56,11 +56,11 @@ use crate::file_manager;
 #[cfg(test)]
 use crate::file_manager::open_system_url_with_opener;
 mod browser_agents;
-#[cfg(feature = "integrated-browser")]
+#[cfg(target_os = "linux")]
 mod browser_backend;
-#[cfg(feature = "integrated-browser")]
+#[cfg(target_os = "linux")]
 mod browser_document;
-#[cfg(feature = "integrated-browser")]
+#[cfg(target_os = "linux")]
 mod browser_downloads;
 mod browser_host;
 mod chat_activity;
@@ -176,7 +176,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[cfg(feature = "integrated-browser")]
+#[cfg(target_os = "linux")]
 use std::{
     any::Any,
     sync::atomic::{AtomicBool, Ordering},
@@ -244,10 +244,10 @@ use crate::{
     workspace_widget::{self, FrameClock, WorkspaceViewportEvent},
 };
 
-#[cfg(not(feature = "integrated-browser"))]
+#[cfg(not(target_os = "linux"))]
 use crate::capability::{BrowserRestoreAction, browser_restore_action};
 
-#[cfg(feature = "integrated-browser")]
+#[cfg(target_os = "linux")]
 use crate::{
     browser::{
         BrowserEvent, BrowserHandle, BrowserLifecycle, BrowserRestoreState, BrowserWidget,
@@ -269,17 +269,17 @@ const APPLICATION_NAME: &str = instance::APPLICATION_NAME;
 /// the desktop convention of "<document> — <application>".
 const WINDOW_TITLE_SEPARATOR: &str = " — ";
 
-#[cfg(feature = "integrated-browser")]
+#[cfg(target_os = "linux")]
 const INITIAL_HYDRATION_EPOCH: u64 = 1;
 
-#[cfg(feature = "integrated-browser")]
+#[cfg(target_os = "linux")]
 #[derive(Debug)]
 struct ParentWindowLifetime {
     window_id: window::Id,
     active: AtomicBool,
 }
 
-#[cfg(feature = "integrated-browser")]
+#[cfg(target_os = "linux")]
 impl ParentWindowLifetime {
     fn new(window_id: window::Id) -> Self {
         Self {
@@ -293,7 +293,7 @@ impl ParentWindowLifetime {
     }
 }
 
-#[cfg(feature = "integrated-browser")]
+#[cfg(target_os = "linux")]
 #[derive(Debug, Clone)]
 pub struct BrowserFactoryBinding {
     factory: Arc<RawWaylandSubsurfaceFactory>,
@@ -416,7 +416,7 @@ impl From<String> for RestoredAttachError {
 const TOOLBAR_FOCUS_ID: &str = "cagents-workspace-toolbar";
 const NOTICE_ROW_HEIGHT: f32 = design::ROW_HEIGHT;
 const BROWSER_TOOLBAR_HEIGHT: f32 = design::ROW_HEIGHT;
-#[cfg(feature = "integrated-browser")]
+#[cfg(target_os = "linux")]
 const BROWSER_PROGRESS_HEIGHT: f32 = 2.0;
 const ICON_CONTROL_SIZE: f32 = design::PRIMARY_CONTROL_SIZE;
 const DIALOG_TRANSITION_DURATION: Duration = Duration::from_millis(160);
@@ -518,10 +518,10 @@ enum NoticeKey {
     /// Closing this chat, which the daemon refused.
     ChatClose(CardId),
     /// Finding the integrated browser, which the last check could not.
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     BrowserUnavailable,
     /// Browser pages running outside Chromium's sandbox, said once.
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     BrowserSandbox,
     /// Saving the reservation for this already running terminal.
     TerminalSave(CardId, TerminalId),
@@ -2249,7 +2249,7 @@ fn deferred_terminal_session(
         })
 }
 
-#[cfg(feature = "integrated-browser")]
+#[cfg(target_os = "linux")]
 fn can_register_deferred_browser(state: &CardState, runtime_is_loading: bool) -> bool {
     runtime_is_loading && state.existence.is_open() && matches!(&state.kind, CardKind::Browser(_))
 }
@@ -3658,17 +3658,17 @@ fn is_save_press(event: &keyboard::Event) -> bool {
 /// The chords [`browser_shortcut`] answers, as its toolbar's tooltips show
 /// them: each tooltip reads the chord the browser dispatches from, so the two
 /// cannot drift apart.
-#[cfg(feature = "integrated-browser")]
+#[cfg(target_os = "linux")]
 const BROWSER_BACK_CHORD: &str = "Alt+Left";
-#[cfg(feature = "integrated-browser")]
+#[cfg(target_os = "linux")]
 const BROWSER_FORWARD_CHORD: &str = "Alt+Right";
-#[cfg(feature = "integrated-browser")]
+#[cfg(target_os = "linux")]
 fn browser_reload_chord() -> String {
     format!("{}+R", settings::ModifierNames::CURRENT.primary)
 }
 
 /// Every chord a focused browser pane answers, with the message it sends.
-#[cfg(feature = "integrated-browser")]
+#[cfg(target_os = "linux")]
 fn browser_chords() -> [(String, fn(CardId) -> Message); 5] {
     [
         (
@@ -3682,7 +3682,7 @@ fn browser_chords() -> [(String, fn(CardId) -> Message); 5] {
     ]
 }
 
-#[cfg(feature = "integrated-browser")]
+#[cfg(target_os = "linux")]
 fn browser_shortcut(card: CardId, event: &keyboard::Event) -> Option<Message> {
     let chords: Vec<_> = browser_chords()
         .into_iter()
@@ -3969,7 +3969,7 @@ fn user_workspace_message_blocked_while_modal(message: &Message) -> bool {
         Message::Sidebar(action) => {
             !answers_discard_confirmation(action) && !matches!(action, SidebarAction::ListHover(_))
         }
-        #[cfg(feature = "integrated-browser")]
+        #[cfg(target_os = "linux")]
         Message::BrowserBack(_)
         | Message::BrowserForward(_)
         | Message::BrowserReload(_)
@@ -4632,16 +4632,16 @@ pub enum Message {
         offset: f32,
         viewport: f32,
     },
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     InitializeBrowserFactory,
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     BrowserFactoryReady {
         generation: uuid::Uuid,
         result: Result<BrowserFactoryBinding, crate::capability::BrowserUnavailable>,
     },
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     BrowserFactoryPoll(uuid::Uuid),
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     BrowserFactoryProbed {
         generation: uuid::Uuid,
         operation: uuid::Uuid,
@@ -4708,70 +4708,70 @@ pub enum Message {
     ExternalUrlOpened(Result<(), String>),
     /// A page meant for a browser pane went to the system browser instead,
     /// because the integrated browser wasn't available for `reason`.
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     BrowserFallbackOpened {
         result: Result<(), String>,
         reason: crate::capability::BrowserUnavailable,
     },
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     BrowserBack(CardId),
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     BrowserForward(CardId),
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     BrowserReload(CardId),
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     BrowserStop(CardId),
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     FocusBrowserAddress(CardId),
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     BrowserImport(browser_import_ui::Action),
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     BrowserMenu {
         popup: window::Id,
         action: browser_menu::Action,
     },
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     BrowserClipboard(browser_clipboard::Action),
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     ChromePopup(chrome_popup::Action),
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     ChromeTip(chrome_tip::Action),
     BrowserAgent(browser_agents::Action),
     RetryCard(CardId),
     /// Enter pressed on an ended terminal's final screen.
     RelaunchFromEndedScreen(CardId),
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     BrowserAddressChanged {
         card: CardId,
         value: String,
     },
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     BrowserNavigate(CardId),
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     BrowserDocument(CardId, browser_document::Action),
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     BrowserDownload(CardId, browser_downloads::Action),
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     BrowserDocumentOpened(Result<(), String>),
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     BrowserAddressFocus {
         card: CardId,
         focused: bool,
     },
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     BrowserEvent {
         card: CardId,
         /// The profile of the runtime that reported it.
         profile: Option<crate::browser::Profile>,
         event: BrowserEvent,
     },
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     BrowserError {
         card: CardId,
         message: String,
     },
     ClipboardReadFailed,
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     ClipboardRead {
         card: CardId,
         source: u64,
@@ -5063,7 +5063,7 @@ impl DirtyRepositoryClose {
     }
 }
 
-#[cfg(feature = "integrated-browser")]
+#[cfg(target_os = "linux")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum BrowserAddress {
     Location {
@@ -5073,7 +5073,7 @@ enum BrowserAddress {
     UserInput(String),
 }
 
-#[cfg(feature = "integrated-browser")]
+#[cfg(target_os = "linux")]
 impl BrowserAddress {
     fn location(url: &Url) -> Self {
         Self::Location {
@@ -5144,7 +5144,7 @@ impl BrowserAddress {
     }
 }
 
-#[cfg(feature = "integrated-browser")]
+#[cfg(target_os = "linux")]
 struct BrowserRuntime {
     handle: BrowserHandle,
     ime: Option<InputMethodState>,
@@ -5174,7 +5174,7 @@ enum CardRuntime {
     Completed,
     Terminal(TerminalSurface),
     Chat(Box<chat_ui::Runtime>),
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     Browser(Box<BrowserRuntime>),
     Repository(Box<RepositoryRuntime>),
     PullRequests(Box<PullRequestPane>),
@@ -5323,11 +5323,11 @@ struct CardChrome {
     inspector_toggle_id: widget::Id,
     inspector_resize_id: widget::Id,
     inspector_rail_id: widget::Id,
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     browser_back_id: widget::Id,
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     browser_forward_id: widget::Id,
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     browser_reload_id: widget::Id,
     browser_address_id: widget::Id,
     type_label: &'static str,
@@ -5365,11 +5365,11 @@ impl CardChrome {
             inspector_toggle_id: card_control_id(id, "inspector.toggle"),
             inspector_resize_id: card_control_id(id, "inspector.resize"),
             inspector_rail_id: card_control_id(id, "inspector.rail"),
-            #[cfg(feature = "integrated-browser")]
+            #[cfg(target_os = "linux")]
             browser_back_id: card_control_id(id, "browser.back"),
-            #[cfg(feature = "integrated-browser")]
+            #[cfg(target_os = "linux")]
             browser_forward_id: card_control_id(id, "browser.forward"),
-            #[cfg(feature = "integrated-browser")]
+            #[cfg(target_os = "linux")]
             browser_reload_id: card_control_id(id, "browser.reload"),
             browser_address_id: card_control_id(id, "browser.address"),
             type_label,
@@ -5711,28 +5711,28 @@ pub struct Cagents {
     document_tone_stale: bool,
     // These owners are declared before `core`: application Drop empties and
     // joins them explicitly, and field drop order is the final backstop.
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     browser_teardowns: Vec<JoinHandle<()>>,
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     browser_import: browser_import_ui::State,
     /// The context menu open over a browser page, if any.
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     browser_menu: browser_menu::State,
     /// Pages' questions whether they may read the clipboard.
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     browser_clipboard: browser_clipboard::State,
     /// The chrome popup shown as a surface of its own, if one is.
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     chrome_popup: chrome_popup::State,
     /// The chrome's tooltip shown as a surface of its own, if one is.
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     chrome_tip: chrome_tip::State,
     terminal_teardowns: Vec<JoinHandle<()>>,
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     browser_factory: Option<Arc<RawWaylandSubsurfaceFactory>>,
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     browser_backend: browser_backend::State,
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     browser_parent_lifetime: Option<Arc<ParentWindowLifetime>>,
     /// Hands URLs to the system browser; tests record them instead.
     system_url_opener: file_manager::SystemUrlOpener,
@@ -6438,7 +6438,7 @@ impl Cagents {
         self.repository_read_task(path, project_id, generation, open_cards, kind)
     }
 
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     fn register_deferred_browsers(&mut self) {
         // A browser created before the factory arrives is already registered
         // as Hydrating, but has no worker. Reset every Loading browser so the
@@ -6497,7 +6497,7 @@ impl Cagents {
             let exposure = self.exposure(card.id);
             let terminal_residency =
                 restored_terminal_residency(&card.kind, exposure, self.residency(card.id));
-            #[cfg(feature = "integrated-browser")]
+            #[cfg(target_os = "linux")]
             let runtime_residency =
                 restored_runtime_residency(&card.kind, exposure, self.residency(card.id));
             match card.kind {
@@ -6568,12 +6568,12 @@ impl Cagents {
                         crate::chat::Intent::Restore,
                     ));
                 }
-                #[cfg(feature = "integrated-browser")]
+                #[cfg(target_os = "linux")]
                 CardKind::Browser(_) => {
                     self.set_residency(card.id, runtime_residency);
                     self.cards.insert(card.id, CardRuntime::Loading);
                 }
-                #[cfg(not(feature = "integrated-browser"))]
+                #[cfg(not(target_os = "linux"))]
                 CardKind::Browser(session) => {
                     debug_assert!(matches!(
                         browser_restore_action(&session),
@@ -7503,9 +7503,25 @@ impl Cagents {
         navigation: Option<crate::model::RepositoryNavigation>,
         reopening: bool,
     ) -> Task<Message> {
-        #[cfg(not(feature = "integrated-browser"))]
+        #[cfg(not(target_os = "linux"))]
         if let CardKind::Browser(session) = &source.kind {
             return self.open_external_url(session.current_url.clone());
+        }
+        #[cfg(target_os = "linux")]
+        if let CardKind::Browser(session) = &source.kind
+            && let Some(reason) = self.browser_unavailable_reason()
+            && matches!(session.current_url.scheme(), "http" | "https" | "file")
+        {
+            let opened = self.system_url_opener.open(session.current_url.clone());
+            return Task::batch([
+                cosmic::task::future(async move {
+                    Message::BrowserFallbackOpened {
+                        result: opened.await,
+                        reason,
+                    }
+                }),
+                self.recheck_browser(),
+            ]);
         }
         if self.refuse_workspace_write() {
             return Task::none();
@@ -7571,9 +7587,9 @@ impl Cagents {
             }
             CardKind::Browser(session) => {
                 let source = std::mem::replace(&mut session.id, crate::model::BrowserId::new());
-                #[cfg(feature = "integrated-browser")]
+                #[cfg(target_os = "linux")]
                 self.copy_browser_session(card.id, source_id, source, session);
-                #[cfg(not(feature = "integrated-browser"))]
+                #[cfg(not(target_os = "linux"))]
                 let _ = source;
             }
             CardKind::Repository(_) | CardKind::PullRequests(_) => {
@@ -7634,9 +7650,9 @@ impl Cagents {
                 self.start_terminal(id, session, true, TerminalStartIntent::Open)
             }
             CardKind::Chat(session) => self.open_chat(id, session, crate::chat::Intent::Start),
-            #[cfg(feature = "integrated-browser")]
+            #[cfg(target_os = "linux")]
             CardKind::Browser(_) => self.retry_card(id),
-            #[cfg(not(feature = "integrated-browser"))]
+            #[cfg(not(target_os = "linux"))]
             CardKind::Browser(_) => unreachable!("browserless clones open externally"),
             CardKind::Repository(view) => {
                 if let Some(navigation) = navigation {
@@ -8081,7 +8097,7 @@ impl Cagents {
             Some(CardRuntime::Repository(runtime)) if runtime.shows_diff() => {
                 workspace_widget::FocusedPane::Review
             }
-            #[cfg(feature = "integrated-browser")]
+            #[cfg(target_os = "linux")]
             Some(CardRuntime::Browser(_)) => workspace_widget::FocusedPane::Browser {
                 inspector: self.pane_has_inspector(card),
             },
@@ -8707,7 +8723,7 @@ impl Cagents {
             })
     }
 
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     fn add_browser(&mut self, url: Url) -> Task<Message> {
         // A pane that cannot show the page is a dead end, so a page the
         // system browser can show goes there, and the notice says why. A
@@ -8822,7 +8838,7 @@ impl Cagents {
         self.apply_viewport(update, true, DurableChange::None)
     }
 
-    #[cfg(not(feature = "integrated-browser"))]
+    #[cfg(not(target_os = "linux"))]
     fn add_browser(&mut self, url: Url) -> Task<Message> {
         self.open_external_url(url)
     }
@@ -10347,7 +10363,7 @@ impl Cagents {
         {
             return CaptionSource::Directory(Cow::Borrowed(directory));
         }
-        #[cfg(feature = "integrated-browser")]
+        #[cfg(target_os = "linux")]
         if let Some(session) = self.browser_stand_in(card.id) {
             return CaptionSource::Location(Cow::Borrowed(&session.current_url));
         }
@@ -10703,7 +10719,7 @@ impl Cagents {
             Some(CardRuntime::Terminal(_handle)) => {
                 // A failed or unreachable surface is not authority to terminate its PTY.
             }
-            #[cfg(feature = "integrated-browser")]
+            #[cfg(target_os = "linux")]
             Some(CardRuntime::Browser(browser)) => {
                 let _ = browser.handle.set_visible(false);
                 self.begin_browser_teardown(browser.handle);
@@ -10865,7 +10881,7 @@ impl Cagents {
         if self.shared_views.refused_creations.contains_key(&card) {
             return self.retry_refused_terminal_creation(card);
         }
-        #[cfg(feature = "integrated-browser")]
+        #[cfg(target_os = "linux")]
         if matches!(
             self.card_state(card).map(|state| &state.kind),
             Some(CardKind::Browser(_))
@@ -10875,6 +10891,9 @@ impl Cagents {
             // retrying; the pane waits for it and loads if it finds the
             // browser.
             if !reason.is_recoverable() {
+                if !matches!(self.cards.get(&card), Some(CardRuntime::Failed(_))) {
+                    self.settle_unavailable_browser(card, reason);
+                }
                 return Task::none();
             }
             self.cards.insert(card, CardRuntime::Loading);
@@ -10896,7 +10915,7 @@ impl Cagents {
         else {
             return Task::none();
         };
-        #[cfg(not(feature = "integrated-browser"))]
+        #[cfg(not(target_os = "linux"))]
         if let CardKind::Browser(session) = &state.kind {
             return self.open_external_url(session.current_url.clone());
         }
@@ -10989,7 +11008,7 @@ impl Cagents {
                     task
                 }
             }
-            #[cfg(feature = "integrated-browser")]
+            #[cfg(target_os = "linux")]
             CardKind::Browser(session) => {
                 self.cards.insert(card, CardRuntime::Loading);
                 let Some(factory) = self.browser_factory.clone() else {
@@ -11023,7 +11042,7 @@ impl Cagents {
                 }
                 Task::none()
             }
-            #[cfg(not(feature = "integrated-browser"))]
+            #[cfg(not(target_os = "linux"))]
             CardKind::Browser(_) => {
                 unreachable!("browserless retries return before mutating durable state")
             }
@@ -11454,20 +11473,20 @@ impl Cagents {
             return (Task::none(), Projection::Unchanged);
         }
         // An open page menu has every key until it closes.
-        #[cfg(feature = "integrated-browser")]
+        #[cfg(target_os = "linux")]
         if let Some(task) = self.browser_menu_key(&event) {
             return (task, Projection::Unchanged);
         }
         // Text typed into the palette or a rename before its surface has the
         // keyboard goes into its field.
-        #[cfg(feature = "integrated-browser")]
+        #[cfg(target_os = "linux")]
         if let Some(task) = self.window_overlay_type_ahead(&event) {
             return (task, Projection::Full);
         }
         if let Some(task) = self.automation_approval_key(&event, captured) {
             return (task, Projection::Full);
         }
-        #[cfg(feature = "integrated-browser")]
+        #[cfg(target_os = "linux")]
         if is_escape_press(&event) && self.browser_import_on_top() {
             return (
                 self.update_browser_import(self.browser_import.escape_action()),
@@ -11843,7 +11862,7 @@ impl Cagents {
                 Projection::Full,
             );
         }
-        #[cfg(feature = "integrated-browser")]
+        #[cfg(target_os = "linux")]
         if !captured
             && let Some(card) = self.workspace.focused()
             && !self.pane_content_inputs_blocked(card)
@@ -12036,7 +12055,7 @@ impl Cagents {
         }
     }
 
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     fn begin_browser_teardown(&mut self, mut handle: BrowserHandle) {
         let mut index = 0;
         while index < self.browser_teardowns.len() {
@@ -12226,7 +12245,7 @@ impl Cagents {
                 Some(CardRuntime::Chat(runtime)) => {
                     let _ = runtime.set_visible(transition.to == VisibilityClass::Visible);
                 }
-                #[cfg(feature = "integrated-browser")]
+                #[cfg(target_os = "linux")]
                 Some(CardRuntime::Browser(browser)) => {
                     let _ = browser
                         .handle
@@ -12371,7 +12390,7 @@ impl Cagents {
 
     /// Saves a browser page's reported scroll offset as titles are saved:
     /// a page scrolled on and off costs at most one save per window.
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     fn save_reported_scroll_soon(&mut self) -> Task<Message> {
         self.reported_title_save.scroll = true;
         self.save_reported_state_soon()
@@ -12482,7 +12501,7 @@ impl Cagents {
                     | Some(CardRuntime::Accounts)
                     | Some(CardRuntime::Automations)
                     | Some(CardRuntime::Work) => false,
-                    #[cfg(feature = "integrated-browser")]
+                    #[cfg(target_os = "linux")]
                     Some(CardRuntime::Browser(_)) => true,
                     _ => self
                         .card_state(id)
@@ -12495,7 +12514,7 @@ impl Cagents {
         }
         // A page its agent drives keeps running wherever the pane is, as the
         // band beside the screen does.
-        #[cfg(feature = "integrated-browser")]
+        #[cfg(target_os = "linux")]
         prefetch.extend(
             self.driven_browser_cards()
                 .filter(|card| !visible.contains(card)),
@@ -12584,11 +12603,11 @@ impl Cagents {
                         ));
                         continue;
                     }
-                    #[cfg(feature = "integrated-browser")]
+                    #[cfg(target_os = "linux")]
                     let mut deferred_browser_started = false;
-                    #[cfg(not(feature = "integrated-browser"))]
+                    #[cfg(not(target_os = "linux"))]
                     let deferred_browser_started = false;
-                    #[cfg(feature = "integrated-browser")]
+                    #[cfg(target_os = "linux")]
                     let deferred_browser =
                         self.card_state(card).and_then(|state| match &state.kind {
                             CardKind::Browser(session)
@@ -12598,7 +12617,7 @@ impl Cagents {
                             }
                             _ => None,
                         });
-                    #[cfg(feature = "integrated-browser")]
+                    #[cfg(target_os = "linux")]
                     if let Some(session) = deferred_browser {
                         if let Some(reason) = self.browser_unavailable_reason() {
                             self.settle_unavailable_browser(card, reason);
@@ -12654,7 +12673,7 @@ impl Cagents {
                                     .restore(visible.contains(&card))
                                     .map_err(|error| error.to_string()),
                             ),
-                            #[cfg(feature = "integrated-browser")]
+                            #[cfg(target_os = "linux")]
                             Some(CardRuntime::Browser(browser)) => {
                                 match browser.handle.restore().and_then(|()| {
                                     browser.handle.set_visible(visible.contains(&card))
@@ -12690,7 +12709,7 @@ impl Cagents {
                         Some(CardRuntime::Terminal(handle)) => {
                             handle.hibernate().map_err(|error| error.to_string())
                         }
-                        #[cfg(feature = "integrated-browser")]
+                        #[cfg(target_os = "linux")]
                         Some(CardRuntime::Browser(browser)) => browser
                             .handle
                             .hibernate()
@@ -13052,7 +13071,7 @@ impl Cagents {
         )
     }
 
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     fn handle_browser_event(&mut self, id: CardId, event: BrowserEvent) -> Task<Message> {
         // Logins go to the person's profile, so only the person's page
         // offers them; an agent's page appearing doesn't interrupt with it.
@@ -13092,7 +13111,7 @@ impl Cagents {
                 }
             }
             BrowserEvent::HistoryChanged { entries, current } => {
-                #[cfg(feature = "integrated-browser")]
+                #[cfg(target_os = "linux")]
                 self.browser_history_moved(id, &entries, current);
                 // The engine reports its history again with each address
                 // and load; only a change is saved.
@@ -13263,7 +13282,7 @@ impl Cagents {
             Some(CardRuntime::Completed) => "pane completed",
             Some(CardRuntime::Terminal(_)) => "pane terminal",
             Some(CardRuntime::Chat(_)) => "pane chat",
-            #[cfg(feature = "integrated-browser")]
+            #[cfg(target_os = "linux")]
             Some(CardRuntime::Browser(_)) => "pane browser",
             Some(CardRuntime::Repository(_)) => "pane repository",
             Some(CardRuntime::PullRequests(_)) => "pane pull requests",
@@ -13347,15 +13366,15 @@ impl Cagents {
         // show; a miss can only be a card that is not durable, which renders
         // degenerate chrome.
         let chrome = self.card_chrome.get(&id);
-        #[cfg(feature = "integrated-browser")]
+        #[cfg(target_os = "linux")]
         let browser_runtime = match self.cards.get(&id) {
             Some(CardRuntime::Browser(browser)) => Some(browser),
             _ => None,
         };
         let browser_session = card.and_then(|card| match &card.kind {
-            #[cfg(feature = "integrated-browser")]
+            #[cfg(target_os = "linux")]
             CardKind::Browser(session) => Some(self.browser_stand_in(id).unwrap_or(session)),
-            #[cfg(not(feature = "integrated-browser"))]
+            #[cfg(not(target_os = "linux"))]
             CardKind::Browser(session) => Some(session),
             _ => None,
         });
@@ -13373,7 +13392,7 @@ impl Cagents {
                 self.cards.get(&id),
                 Some(CardRuntime::Repository(runtime)) if runtime.selected_path().is_some()
             );
-        #[cfg(feature = "integrated-browser")]
+        #[cfg(target_os = "linux")]
         let browser_toolbar: Option<Element<'a, Message>> = browser_session.map(|session| {
             let browser_loading = browser_runtime.is_some_and(|browser| {
                 browser.lifecycle == BrowserLifecycle::Restoring || browser.load_state.is_some()
@@ -13540,7 +13559,7 @@ impl Cagents {
         // that shell would not even be on screen.
         let card_focused =
             focused && self.refresh_ui.focused && !self.pane_content_inputs_blocked(id);
-        #[cfg(not(feature = "integrated-browser"))]
+        #[cfg(not(target_os = "linux"))]
         let browser_toolbar: Option<Element<'a, Message>> = browser_session.map(|session| {
             let agent_indicator = self.browser_agent_indicator(id, session.id);
             let address = chrome
@@ -13579,8 +13598,7 @@ impl Cagents {
                 .into()
         });
 
-        let retry_label = if cfg!(not(feature = "integrated-browser")) && browser_session.is_some()
-        {
+        let retry_label = if cfg!(not(target_os = "linux")) && browser_session.is_some() {
             "Open in system browser"
         } else {
             "Retry"
@@ -13602,7 +13620,7 @@ impl Cagents {
             Some(CardRuntime::Terminal(handle)) => {
                 self.terminal_content_view(id, handle, card, chrome, card_focused)
             }
-            #[cfg(feature = "integrated-browser")]
+            #[cfg(target_os = "linux")]
             // The page's native surface draws over the application, so an
             // inspector covering a narrow pane's content hides it.
             Some(CardRuntime::Browser(browser)) => {
@@ -13687,7 +13705,7 @@ impl Cagents {
             Some(CardRuntime::Completed) => {
                 self.ended_terminal_placeholder(id, self.ended_terminal(id))
             }
-            #[cfg(feature = "integrated-browser")]
+            #[cfg(target_os = "linux")]
             Some(CardRuntime::Loading) if self.browser_waits_for_daemon(id) => {
                 self.browser_daemon_wait_placeholder(id)
             }
@@ -13781,7 +13799,7 @@ impl Cagents {
                                 } else {
                                     format!("{reason}. Open this page in your system browser instead.")
                                 })
-                            } else if cfg!(feature = "integrated-browser") {
+                            } else if cfg!(target_os = "linux") {
                                 std::borrow::Cow::Borrowed("The browser could not load. Try again or open it in your system browser.")
                             } else {
                                 std::borrow::Cow::Borrowed("This build does not include the integrated browser. Open the saved page in your system browser.")
@@ -13886,7 +13904,7 @@ impl Cagents {
                                     // Retry does nothing once Close owns the pane.
                                     .on_press_maybe(
                                         (!self.terminal_close_in_progress(id)).then_some(
-                                            if cfg!(not(feature = "integrated-browser"))
+                                            if cfg!(not(target_os = "linux"))
                                                 && browser_session.is_some()
                                             {
                                                 Message::OpenBrowserInSystem(id)
@@ -15954,7 +15972,7 @@ impl Cagents {
                     Err(error) => Err(error.to_string()),
                 },
                 CardRuntime::Chat(runtime) => runtime.set_visible(visible),
-                #[cfg(feature = "integrated-browser")]
+                #[cfg(target_os = "linux")]
                 CardRuntime::Browser(browser) => browser
                     .handle
                     .set_visible(visible)
@@ -16124,7 +16142,7 @@ impl Cagents {
     }
 
     fn modal_over_form_dialogs_beside_terminal_close(&self) -> bool {
-        #[cfg(feature = "integrated-browser")]
+        #[cfg(target_os = "linux")]
         if self.browser_import.open() {
             return true;
         }
@@ -16310,7 +16328,7 @@ impl Cagents {
     /// as a surface above it.
     /// A browser page's native surface would draw over any of them, so it
     /// is hidden while one is open.
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     fn pane_page_covered(&self, card: CardId) -> bool {
         let popup_in_window = self.chrome_ui.open_popup().is_some() && !chrome_popup::surfaces();
         let overlay_in_window = (self.palette.is_open() || self.chrome_ui.is_renaming())
@@ -16677,7 +16695,7 @@ impl Cagents {
     /// removes it.
     fn close_main_window(&mut self) -> Option<(window::Id, Task<Message>)> {
         let window = self.core.main_window_id()?;
-        #[cfg(feature = "integrated-browser")]
+        #[cfg(target_os = "linux")]
         self.release_browser_parent();
         self.core.set_main_window_id(None);
         Some((window, iced::window::close(window)))
@@ -16695,7 +16713,7 @@ impl Cagents {
     ///
     /// Idempotent: the exit path runs it before closing the window, and
     /// `Drop` runs it again for an exit this application did not drive.
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     fn release_browser_parent(&mut self) {
         let cards = self
             .cards
@@ -17507,7 +17525,7 @@ impl Cagents {
         // persisted preference, not Core's possibly not-yet-updated value.
         self.window_width *= previous_scale / self.settings.ui_scale;
         self.window_height *= previous_scale / self.settings.ui_scale;
-        #[cfg(feature = "integrated-browser")]
+        #[cfg(target_os = "linux")]
         for runtime in self.cards.values() {
             if let CardRuntime::Browser(browser) = runtime {
                 let _ = browser.handle.set_scale_factor(effective_surface_scale(
@@ -17541,7 +17559,7 @@ impl Cagents {
                 CardRuntime::Repository(runtime) => {
                     Some(repository_task(runtime.retone_document(card, theme)))
                 }
-                #[cfg(feature = "integrated-browser")]
+                #[cfg(target_os = "linux")]
                 CardRuntime::Browser(browser) => browser
                     .document
                     .as_mut()
@@ -17985,7 +18003,7 @@ impl Cagents {
     }
 
     fn settings_reset_on_top(&self) -> bool {
-        #[cfg(feature = "integrated-browser")]
+        #[cfg(target_os = "linux")]
         if self.browser_import.open() {
             return false;
         }
@@ -18130,7 +18148,7 @@ impl Cagents {
         if let Some(dialog) = self.terminal_paste_dialog() {
             return Some(dialog);
         }
-        #[cfg(feature = "integrated-browser")]
+        #[cfg(target_os = "linux")]
         if let Some(dialog) = self.browser_import_dialog() {
             return Some(dialog);
         }
@@ -18718,24 +18736,24 @@ impl Application for Cagents {
             exit: None,
             document_tone_stale: false,
             settings,
-            #[cfg(feature = "integrated-browser")]
+            #[cfg(target_os = "linux")]
             browser_teardowns: Vec::new(),
-            #[cfg(feature = "integrated-browser")]
+            #[cfg(target_os = "linux")]
             browser_import: browser_import_ui::State::default(),
-            #[cfg(feature = "integrated-browser")]
+            #[cfg(target_os = "linux")]
             browser_menu: browser_menu::State::default(),
-            #[cfg(feature = "integrated-browser")]
+            #[cfg(target_os = "linux")]
             browser_clipboard: browser_clipboard::State::default(),
-            #[cfg(feature = "integrated-browser")]
+            #[cfg(target_os = "linux")]
             chrome_popup: chrome_popup::State::default(),
-            #[cfg(feature = "integrated-browser")]
+            #[cfg(target_os = "linux")]
             chrome_tip: chrome_tip::State::default(),
             terminal_teardowns: Vec::new(),
-            #[cfg(feature = "integrated-browser")]
+            #[cfg(target_os = "linux")]
             browser_factory: None,
-            #[cfg(feature = "integrated-browser")]
+            #[cfg(target_os = "linux")]
             browser_backend: browser_backend::State::default(),
-            #[cfg(feature = "integrated-browser")]
+            #[cfg(target_os = "linux")]
             browser_parent_lifetime: None,
             system_url_opener: file_manager::SystemUrlOpener::default(),
             device_file_opens: HashMap::new(),
@@ -19105,7 +19123,7 @@ impl Application for Cagents {
             ),
             part!("document tone", self.document_tone_subscription()),
             part!("update", self.update_subscription()),
-            #[cfg(feature = "integrated-browser")]
+            #[cfg(target_os = "linux")]
             part!("chrome popup", self.chrome_popup_subscription()),
             Subscription::run_with(
                 TerminalWakeSource(self.terminal_wake_rx.clone()),
@@ -19230,7 +19248,7 @@ impl Application for Cagents {
         {
             subscriptions.push(workspace_widget::animation_frames(window, Message::Frame));
         }
-        #[cfg(feature = "integrated-browser")]
+        #[cfg(target_os = "linux")]
         for (&card, runtime) in &self.cards {
             if let CardRuntime::Browser(browser) = runtime {
                 subscriptions.push(
@@ -19250,9 +19268,9 @@ impl Application for Cagents {
     }
 
     fn dialog(&self) -> Option<Element<'_, Message>> {
-        #[cfg(feature = "integrated-browser")]
+        #[cfg(target_os = "linux")]
         return self.window_dialog();
-        #[cfg(not(feature = "integrated-browser"))]
+        #[cfg(not(target_os = "linux"))]
         self.modal_view()
     }
 
@@ -19365,7 +19383,7 @@ impl Application for Cagents {
                 ),
                 quick(
                     Icon::Browser,
-                    if cfg!(feature = "integrated-browser") {
+                    if cfg!(target_os = "linux") {
                         "New browser"
                     } else {
                         "Open in system browser"
@@ -19542,9 +19560,9 @@ impl Application for Cagents {
         .into();
         // Where they are surfaces of their own, the window only lays out the
         // palette's or rename's place.
-        #[cfg(feature = "integrated-browser")]
+        #[cfg(target_os = "linux")]
         let overlay_place = self.window_overlay_anchor();
-        #[cfg(not(feature = "integrated-browser"))]
+        #[cfg(not(target_os = "linux"))]
         let overlay_place = None;
         // The workspace switcher places itself, over a scrim of its own.
         // A press anywhere beyond the palette only closes it, as in VS Code
@@ -19569,9 +19587,9 @@ impl Application for Cagents {
                 }
             })
             .or_else(|| {
-                #[cfg(feature = "integrated-browser")]
+                #[cfg(target_os = "linux")]
                 return self.window_switcher();
-                #[cfg(not(feature = "integrated-browser"))]
+                #[cfg(not(target_os = "linux"))]
                 self.workspace_switcher()
             })
             .unwrap_or_else(|| iced::widget::Space::new().into());
@@ -19700,11 +19718,11 @@ impl Application for Cagents {
         };
         // Before the chrome popup's surface follows what is open.
         self.reconcile_account_popover();
-        #[cfg(feature = "integrated-browser")]
+        #[cfg(target_os = "linux")]
         let task = self.reconcile_browser_menu(task);
-        #[cfg(feature = "integrated-browser")]
+        #[cfg(target_os = "linux")]
         let task = self.reconcile_chrome_popup(task);
-        #[cfg(feature = "integrated-browser")]
+        #[cfg(target_os = "linux")]
         let task = self.reconcile_chrome_tip(task);
         self.reconcile_phone_popover();
         let task = self.resume_deferred_update_review(task);
@@ -20223,7 +20241,7 @@ impl Cagents {
             Message::TerminalDropped { card, payload, input } => {
                 self.handle_terminal_drop(card, payload, input)
             }
-            #[cfg(feature = "integrated-browser")]
+            #[cfg(target_os = "linux")]
             Message::BrowserError { card, message } => {
                 tracing::warn!(?card, %message, "browser widget operation failed");
                 self.status = Some(TransientNotice::error("A browser operation failed".to_owned()));
@@ -20236,7 +20254,7 @@ impl Cagents {
                 });
                 Task::none()
             }
-            #[cfg(feature = "integrated-browser")]
+            #[cfg(target_os = "linux")]
             Message::BrowserFallbackOpened { result, reason } => {
                 self.status = Some(match result {
                     Ok(()) => TransientNotice::warning(
@@ -20844,7 +20862,7 @@ impl Cagents {
                 ]);
                 // window::run silently drops callbacks for windows that have not
                 // opened yet. Initialize only after iced acknowledges this one.
-                #[cfg(feature = "integrated-browser")]
+                #[cfg(target_os = "linux")]
                 let report = Task::batch([report, self.browser_factory_task()]);
                 #[cfg(target_os = "macos")]
                 let report = Task::batch([
@@ -21136,7 +21154,7 @@ impl Cagents {
                 // libcosmic also reports auxiliary surface teardown here.
                 // Closing a popup must not begin main-window shutdown.
                 if self.core.main_window_id() != Some(window) {
-                    #[cfg(feature = "integrated-browser")]
+                    #[cfg(target_os = "linux")]
                     if !self.chrome_tip_surface_closed(window)
                         && !self.browser_menu_surface_closed(window)
                     {
@@ -21571,15 +21589,15 @@ impl Cagents {
                 }
                 Task::none()
             }
-            #[cfg(feature = "integrated-browser")]
+            #[cfg(target_os = "linux")]
             Message::InitializeBrowserFactory => self.browser_factory_task(),
-            #[cfg(feature = "integrated-browser")]
+            #[cfg(target_os = "linux")]
             Message::BrowserFactoryReady { generation, result } => {
                 self.browser_factory_ready(generation, result)
             }
-            #[cfg(feature = "integrated-browser")]
+            #[cfg(target_os = "linux")]
             Message::BrowserFactoryPoll(generation) => self.browser_factory_poll(generation),
-            #[cfg(feature = "integrated-browser")]
+            #[cfg(target_os = "linux")]
             Message::BrowserFactoryProbed {
                 generation,
                 operation,
@@ -21600,7 +21618,7 @@ impl Cagents {
                     && scale_factor > 0.0
                 {
                     self.window_scale_factor = scale_factor;
-                    #[cfg(feature = "integrated-browser")]
+                    #[cfg(target_os = "linux")]
                     {
                         let surface = effective_surface_scale(scale_factor, self.settings.ui_scale);
                         let mut renders = Vec::new();
@@ -21642,11 +21660,11 @@ impl Cagents {
                 // would lay out everything sized from the window, such as
                 // the workspace switcher, in the popup's few hundred pixels.
                 if self.core.main_window_id() != Some(window) {
-                    #[cfg(feature = "integrated-browser")]
+                    #[cfg(target_os = "linux")]
                     return self
                         .chrome_tip_surface_opened(window)
                         .unwrap_or_else(|| self.chrome_popup_surface_opened(window));
-                    #[cfg(not(feature = "integrated-browser"))]
+                    #[cfg(not(target_os = "linux"))]
                     return Task::none();
                 }
                 if size.height.is_finite() && size.height > 0.0 {
@@ -21759,7 +21777,7 @@ impl Cagents {
             Message::NewBrowser => self.add_browser(
                 Url::parse("https://github.com/").expect("default browser URL is valid"),
             ),
-            #[cfg(feature = "integrated-browser")]
+            #[cfg(target_os = "linux")]
             Message::BrowserBack(card) => {
                 if self.browser_input_waits_for_workspace(card) && self.refuse_workspace_write() {
                     return Task::none();
@@ -21768,7 +21786,7 @@ impl Cagents {
                     browser_command(&self.cards, card, |handle| handle.back(), &mut self.status);
                 self.browser_toolbar_action(card, task)
             }
-            #[cfg(feature = "integrated-browser")]
+            #[cfg(target_os = "linux")]
             Message::BrowserForward(card) => {
                 if self.browser_input_waits_for_workspace(card) && self.refuse_workspace_write() {
                     return Task::none();
@@ -21781,7 +21799,7 @@ impl Cagents {
                 );
                 self.browser_toolbar_action(card, task)
             }
-            #[cfg(feature = "integrated-browser")]
+            #[cfg(target_os = "linux")]
             Message::BrowserReload(card) => {
                 if self.browser_input_waits_for_workspace(card) && self.refuse_workspace_write() {
                     return Task::none();
@@ -21794,7 +21812,7 @@ impl Cagents {
                 );
                 self.browser_toolbar_action(card, task)
             }
-            #[cfg(feature = "integrated-browser")]
+            #[cfg(target_os = "linux")]
             Message::BrowserStop(card) => {
                 if self.browser_input_waits_for_workspace(card) && self.refuse_workspace_write() {
                     return Task::none();
@@ -21806,7 +21824,7 @@ impl Cagents {
                     browser_command(&self.cards, card, |handle| handle.stop(), &mut self.status);
                 self.browser_toolbar_action(card, task)
             }
-            #[cfg(feature = "integrated-browser")]
+            #[cfg(target_os = "linux")]
             Message::FocusBrowserAddress(card) => {
                 if let Some(CardRuntime::Browser(browser)) = self.cards.get_mut(&card) {
                     browser.address_focused = true;
@@ -21817,7 +21835,7 @@ impl Cagents {
             }
             Message::RetryCard(card) => self.retry_card(card),
             Message::RelaunchFromEndedScreen(card) => self.relaunch_from_ended_screen(card),
-            #[cfg(feature = "integrated-browser")]
+            #[cfg(target_os = "linux")]
             Message::BrowserAddressChanged { card, value } => {
                 if let Some(CardRuntime::Browser(browser)) = self.cards.get_mut(&card) {
                     browser.address = BrowserAddress::user_input(value);
@@ -21825,25 +21843,25 @@ impl Cagents {
                 }
                 Task::none()
             }
-            #[cfg(feature = "integrated-browser")]
+            #[cfg(target_os = "linux")]
             Message::BrowserAddressFocus { card, focused } => {
                 if let Some(CardRuntime::Browser(browser)) = self.cards.get_mut(&card) {
                     browser.address_focused = focused;
                 }
                 Task::none()
             }
-            #[cfg(feature = "integrated-browser")]
+            #[cfg(target_os = "linux")]
             Message::BrowserDocument(card, action) => self.update_browser_document(card, action),
-            #[cfg(feature = "integrated-browser")]
+            #[cfg(target_os = "linux")]
             Message::BrowserDownload(card, action) => self.update_browser_download(card, action),
-            #[cfg(feature = "integrated-browser")]
+            #[cfg(target_os = "linux")]
             Message::BrowserDocumentOpened(result) => {
                 if let Err(error) = result {
                     self.status = Some(TransientNotice::error(error));
                 }
                 Task::none()
             }
-            #[cfg(feature = "integrated-browser")]
+            #[cfg(target_os = "linux")]
             Message::BrowserNavigate(card) => {
                 if self.browser_input_waits_for_workspace(card) && self.refuse_workspace_write() {
                     return Task::none();
@@ -21887,7 +21905,7 @@ impl Cagents {
                     }
                 }
             }
-            #[cfg(feature = "integrated-browser")]
+            #[cfg(target_os = "linux")]
             Message::BrowserEvent {
                 card,
                 profile,
@@ -21904,15 +21922,15 @@ impl Cagents {
                 }
                 self.handle_browser_event(card, event)
             }
-            #[cfg(feature = "integrated-browser")]
+            #[cfg(target_os = "linux")]
             Message::BrowserImport(action) => self.update_browser_import(action),
-            #[cfg(feature = "integrated-browser")]
+            #[cfg(target_os = "linux")]
             Message::BrowserMenu { popup, action } => self.update_browser_menu(popup, action),
-            #[cfg(feature = "integrated-browser")]
+            #[cfg(target_os = "linux")]
             Message::BrowserClipboard(action) => self.update_browser_clipboard(action),
-            #[cfg(feature = "integrated-browser")]
+            #[cfg(target_os = "linux")]
             Message::ChromePopup(action) => self.update_chrome_popup(action),
-            #[cfg(feature = "integrated-browser")]
+            #[cfg(target_os = "linux")]
             Message::ChromeTip(action) => {
                 // Only the tip's surface and the chrome hosting it read it:
                 // resting on a control rebuilds no projection.
@@ -21930,7 +21948,7 @@ impl Cagents {
                 );
                 Task::none()
             }
-            #[cfg(feature = "integrated-browser")]
+            #[cfg(target_os = "linux")]
             Message::ClipboardRead {
                 card,
                 source,
@@ -23022,7 +23040,7 @@ impl Drop for Cagents {
         // The exit path already released the parent before closing the
         // window. Otherwise the window is still open, and this must complete
         // before Rust drops `core` and, with it, the parent window.
-        #[cfg(feature = "integrated-browser")]
+        #[cfg(target_os = "linux")]
         self.release_browser_parent();
         for teardown in self.terminal_teardowns.drain(..) {
             let _ = teardown.join();
@@ -23048,13 +23066,13 @@ fn pull_request_dialog_focus_id() -> widget::Id {
     widget::Id::new("dialog.pull-request.title")
 }
 
-#[cfg(feature = "integrated-browser")]
+#[cfg(target_os = "linux")]
 struct BrowserStart<'a> {
     session: &'a BrowserSession,
     draft: Option<&'a Url>,
 }
 
-#[cfg(feature = "integrated-browser")]
+#[cfg(target_os = "linux")]
 fn spawn_browser(
     start: BrowserStart<'_>,
     profile: Option<crate::browser::Profile>,
@@ -23105,7 +23123,7 @@ fn spawn_browser(
         .map_err(|error| error.to_string())
 }
 
-#[cfg(feature = "integrated-browser")]
+#[cfg(target_os = "linux")]
 fn browser_command(
     cards: &HashMap<CardId, CardRuntime>,
     card: CardId,

@@ -2373,7 +2373,6 @@ class SharesByKind(unittest.TestCase):
                 (("doc", "--features=host"), "1"),
                 (("build", "--features", "host"), "2"),
                 (("build", "-Fui", "--bin", "cagents-ui"), "2"),
-                (("test", "--features", "integrated-browser"), "2"),
                 (("build", "--bin=cagentsd"), "2"),
                 (("build", "--all-features"), "2"),
                 (("test", "-p", "cagents-ui"), "2"),
@@ -2385,7 +2384,7 @@ class SharesByKind(unittest.TestCase):
                 (("build", "-pcagents-host", "--bin", "cagentsd"), "2"),
                 (("test", "--package=cagents-host"), "2"),
                 (("test", "--package", "cagents", "--package", "cagents-ui", "--features", "cagents/ui"), "2"),
-                (("build", "--package", "cagents-ui", "--features", "integrated-browser"), "2"),
+                (("build", "--package", "cagents-ui", "--features", "browser-protocol-fixture"), "2"),
                 (("run", "--", "--features", "ui"), "1")):
             with self.subTest(arguments):
                 self.assertEqual(self.ask(*arguments),

@@ -538,7 +538,7 @@ impl Cagents {
 
     /// The field a run asks in, or its primary button, focused again as the
     /// overlay that shows it opens.
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     pub(super) fn command_run_focus(&self) -> Option<Task<Message>> {
         let flow = self.palette.command_run.as_ref()?;
         let id = match flow.stage {
@@ -551,7 +551,7 @@ impl Cagents {
 
     /// Text typed before the overlay showing a run opened goes to the field
     /// it asks in, rather than to the hidden search.
-    #[cfg(feature = "integrated-browser")]
+    #[cfg(target_os = "linux")]
     pub(in crate::app) fn command_run_type_ahead(&mut self, text: &str) -> Option<Task<Message>> {
         let flow = self.palette.command_run.as_mut()?;
         if matches!(flow.stage, Stage::Asking(_)) {
