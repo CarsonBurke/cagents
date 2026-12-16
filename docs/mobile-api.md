@@ -722,7 +722,8 @@ conversation as it stands, and says why it refuses in words for the person:
 The `conversation_details` feature advertises these operations.
 The transcript keeps sending compact previews. Request detail when the person
 opens a row, using an item ID from the current watch. A diff's path must be
-one of the files in that item. It selects reported edits in transcript order,
+one of the files in that item, as it was sent. The full path the computer
+reports for that file is accepted too. It selects reported edits in transcript order,
 including failed or pending edits that have recorded patches.
 
 The first request omits `cursor`. For another page, echo `page.next` as

@@ -382,8 +382,8 @@ impl Connection {
             session: self.chat_id.to_string(),
             provider,
             snapshot,
+            detail: details::Scope::new(self.detail.clone(), place.directory.clone()),
             mirror: Mirror::new(provider, place),
-            detail: details::Scope::new(self.detail.clone()),
             // Attaching dropped the change notices that arrived during it,
             // so read once to begin with.
             changed: true,
