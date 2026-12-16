@@ -311,8 +311,10 @@ where
     let mut ranked: Vec<(u8, Candidate<'a>)> = Vec::new();
     // A command is only a command at the head of a message; offered anywhere
     // else it would be sent as words the provider does not act on.
+    let mut commanded: Vec<&str> = Vec::new();
     if token.sigil == COMMAND_SIGIL && token.leading {
         for (name, description) in commands() {
+            commanded.push(name);
             if let Some(rank) = rank(name) {
                 ranked.push((
                     rank,
@@ -331,6 +333,22 @@ where
         // from any agent asks for one; the provider's own sigil reaches only
         // its own skills.
         if token.sigil != COMMAND_SIGIL && sigil_of(&skill.invocation) != Some(token.sigil) {
+            continue;
+        }
+        // A skill sharing its `/name` with a command, as Antigravity's
+        // `/browser` skill does its command, would run the command from the
+        // head of a message, so only the command is offered there.
+        if skill
+            .invocation
+            .strip_prefix(COMMAND_SIGIL)
+            .is_some_and(|name| {
+                commanded.iter().any(|command| {
+                    command
+                        .trim_start_matches(COMMAND_SIGIL)
+                        .eq_ignore_ascii_case(name)
+                })
+            })
+        {
             continue;
         }
         // A skill is also found by the provider's own spelling of it, so a
@@ -766,6 +784,22 @@ mod tests {
             insertions(&snapshot, "/commits /|"),
             ["/commits", "/pr-review"]
         );
+        // A skill sharing a command's name would run the command at the head
+        // of a message, so it is offered only past the head.
+        let mut shared = snapshot.clone();
+        shared.skills[0].name = "review".into();
+        shared.skills[0].invocation = "/review".into();
+        let rows = |draft| {
+            let (draft, at) = marked(draft);
+            let token = token(&draft, at).expect("a token");
+            candidates(&shared, &token)
+                .into_iter()
+                .filter(|row| row.insertion == "/review")
+                .map(|row| row.kind)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(rows("/rev|"), [Kind::Command]);
+        assert_eq!(rows("then /rev|"), [Kind::Skill]);
         // A name the query opens ranks above one that merely contains it.
         assert_eq!(insertions(&snapshot, "/REV|"), ["/review", "/pr-review"]);
         // A name spelled out ranks above longer ones it opens, so Enter on it

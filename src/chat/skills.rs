@@ -66,7 +66,7 @@ fn discover_at(launch: &Launch, home: &Path, root: &Path) -> Vec<Skill> {
                 roots.push((directory.join(".agents/skills"), false));
                 roots.push((directory.join(".agent/skills"), false));
             }
-            // No native chat offers their skills yet.
+            // Their skills arrive with the conversation's ACP catalogue.
             Provider::Antigravity | Provider::Muse => {}
         }
         if directory == home || crate::git_marker::present(&directory.join(".git")).unwrap_or(false)
