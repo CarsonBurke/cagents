@@ -1,18 +1,22 @@
 //! Pane-level retention for workspace cards.
 //!
-//! Computes a window-wide [`GlobalPaneEnv`] hash once per `Cagents::view()` and
-//! combines it with per-pane shell and content fingerprints so unchanged
-//! workspace panes skip element construction, widget diffing, layout, and
-//! `Tree::take_all_named()` sweeps.
+//! Builds an owned, `PartialEq` [`GlobalPaneEnv`] once per `Cagents::view()`
+//! (shared via `Rc`) and per-pane [`TerminalPaneProps`] passed to
+//! [`CardElement::retained_pure`] with a pure function pointer
+//! `fn(&TerminalPaneProps) -> Element<'static, Message>`. Because the builder
+//! cannot capture `&Cagents` or any state outside `TerminalPaneProps`, the
+//! compiler enforces that every value read during pane construction
+//! participates in invalidation.
 
-use std::hash::{Hash as _, Hasher as _};
+use std::path::PathBuf;
+use std::rc::Rc;
 
 use super::*;
 use crate::workspace_widget::CardElement;
 
 #[cfg(test)]
 thread_local! {
-    /// How many times a retained terminal pane's `build` closure ran.
+    /// How many times a retained terminal pane's pure builder ran.
     static TERMINAL_PANE_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -21,250 +25,632 @@ pub(super) fn terminal_pane_builds() -> usize {
     TERMINAL_PANE_BUILDS.with(std::cell::Cell::get)
 }
 
-/// Global window/app view environment hashed once per `Cagents::view()` and
-/// folded into every retained pane's fingerprint.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Bitwise-comparable `f32` prop (NaN-safe `Eq`, matching `f32::to_bits`).
+#[derive(Clone, Copy, Debug)]
+pub(super) struct FloatBits(pub(super) f32);
+
+impl PartialEq for FloatBits {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.to_bits() == other.0.to_bits()
+    }
+}
+
+impl Eq for FloatBits {}
+
+/// Owned `TerminalSurface` handle compared by identity without locking.
+#[derive(Clone)]
+pub(super) struct TerminalSurfaceProp(pub(super) TerminalSurface);
+
+impl PartialEq for TerminalSurfaceProp {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.same_surface(&other.0)
+    }
+}
+
+impl Eq for TerminalSurfaceProp {}
+
+/// Owned `ReviewInputBarrier` compared by allocation identity without locking.
+#[derive(Clone)]
+pub(super) struct ReviewBarrierProp(pub(super) cagents_ui_terminal::ReviewInputBarrier);
+
+impl PartialEq for ReviewBarrierProp {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.same_barrier(&other.0)
+    }
+}
+
+impl Eq for ReviewBarrierProp {}
+
+/// Global window/app view environment constructed once per `Cagents::view()`
+/// and shared across retained panes via `Rc`.
+#[derive(Clone, PartialEq, Eq)]
 pub(super) struct GlobalPaneEnv {
-    hash: u64,
+    // Visual environment fields read implicitly by iced/cosmic styling during
+    // layout/draw; keeping them on `GlobalPaneEnv` ensures theme changes
+    // invalidate cached retained layouts.
+    app_theme: settings::AppTheme,
+    system_is_dark: bool,
+    system_is_high_contrast: bool,
+    terminal_theme: crate::terminal::TerminalTheme,
+    // Shared props read directly by the pure terminal pane builder.
+    surface_scale: FloatBits,
+    modal_open: bool,
     pub(super) slots_shown: bool,
     pub(super) has_multiple_panes: bool,
+    toggle_inspector_shortcut: Option<String>,
+    review_input: ReviewBarrierProp,
+    any_terminal_in_review: bool,
+    terminal_review_revision: u64,
+    is_remote: bool,
+    terminal_font_size: FloatBits,
+    terminal_font_family: String,
+    terminal_line_height: FloatBits,
+    terminal_padding: FloatBits,
+    terminal_scroll_size: usize,
+    terminal_scroll_speed: FloatBits,
+    terminal_cursor_style: settings::TerminalCursorStyle,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct TerminalContentProps {
+    pub(super) id: CardId,
+    pub(super) surface: TerminalSurfaceProp,
+    pub(super) accessible_title: String,
+    pub(super) focus_id: widget::Id,
+    /// Present only when the popover close target differs from `focus_id`
+    /// (for example while an overlay inspector is open in live `card_view`).
+    pub(super) keyboard_focus_override: Option<widget::Id>,
+    pub(super) card_focused: bool,
+    pub(super) in_review: bool,
+    pub(super) width_settled: bool,
+    pub(super) working_directory: PathBuf,
+    pub(super) read_only: bool,
+    pub(super) relaunch_on_submit: bool,
+    pub(super) accepts_file_drop: bool,
+    pub(super) selection_reset: u64,
+    pub(super) select_all_request: u64,
+    pub(super) find: Option<terminal_ui::TerminalFindProps>,
+    pub(super) context_menu: Option<terminal_ui::TerminalContextMenuProps>,
+    pub(super) save_notice: Option<terminal_save::TerminalSaveNoticeProps>,
+    pub(super) automation_requests: Vec<automation_approval::AutomationRequestProps>,
+    pub(super) switch_pending: bool,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) enum TerminalFooterProps {
+    Ended(Box<terminal_end_ui::EndedTerminalFooterProps>),
+    /// Preformatted local timestamp caption (`"Last scheduled run at …"`) so
+    /// the pure builder never reads `TimeZone::system()`.
+    LastScheduled(String),
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) enum CardEdgeProps {
+    Splitter {
+        id: widget::Id,
+        label: String,
+        width: FloatBits,
+        minimum: FloatBits,
+        maximum: FloatBits,
+        default_width: FloatBits,
+        disabled: bool,
+    },
+    Rule,
+    None,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct CardChromeProps {
+    pub(super) attention: bool,
+    pub(super) show_resize_splitter: bool,
+    pub(super) edge: CardEdgeProps,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct TerminalPaneProps {
+    env: Rc<GlobalPaneEnv>,
+    content: TerminalContentProps,
+    footer: Option<TerminalFooterProps>,
+    closed_inspector: Option<pane_inspector::ClosedInspectorProps>,
+    chrome: CardChromeProps,
+    slot_frame: Option<slots::SlotFrameProps>,
+}
+
+/// Pure terminal body builder shared by both retained panes and live
+/// inspector-open `card_view`.
+pub(super) fn build_terminal_content(
+    props: &TerminalContentProps,
+    env: &GlobalPaneEnv,
+) -> Element<'static, Message> {
+    let id = props.id;
+    let handle = &props.surface.0;
+    let terminal_id = handle.terminal_id();
+    let drop_target = handle.clone();
+    let terminal = crate::file_drop::target(
+        TerminalWidget::new(handle.clone())
+            .review_boundary(
+                env.review_input.0.clone(),
+                env.any_terminal_in_review,
+                props.in_review,
+                env.terminal_review_revision,
+                move |active| Message::TerminalReviewMode {
+                    card: id,
+                    terminal: terminal_id,
+                    active,
+                },
+            )
+            .accessible_name(format!("Terminal {}", props.accessible_title))
+            .selection_reset(props.selection_reset)
+            .select_all_request(props.select_all_request)
+            .width_settled(props.width_settled)
+            .on_context(move |point, selection, link| {
+                Message::TerminalFind(terminal_ui::Action::Context(id, point, selection, link))
+            })
+            .on_paste(move |text| Message::TerminalFind(terminal_ui::Action::Paste(id, text)))
+            // A device's program can't read this computer's
+            // clipboard for an image on Ctrl+V; a local one can.
+            .on_clipboard_paste(env.is_remote, move |request| {
+                Message::TerminalTransfer(terminal_transfer::Action::Requested(id, request))
+            })
+            .on_copy(move |range| terminal_ui::copy_selection(id, range))
+            .find_matches(
+                props
+                    .find
+                    .as_ref()
+                    .map(|find| (find.matches.0.clone(), find.selected)),
+            )
+            .working_directory(props.working_directory.clone())
+            .read_only(props.read_only)
+            .on_read_only_submit(
+                props
+                    .relaunch_on_submit
+                    .then_some(Message::RelaunchFromEndedScreen(id)),
+            )
+            .id(props.focus_id.clone())
+            .font_size(env.terminal_font_size.0)
+            .font_family(&env.terminal_font_family)
+            .line_height(env.terminal_line_height.0)
+            .padding(env.terminal_padding.0)
+            .scroll_size(env.terminal_scroll_size)
+            .scroll_speed(env.terminal_scroll_speed.0)
+            .cursor_style(env.terminal_cursor_style)
+            .scale_factor(env.surface_scale.0)
+            .model_focused(
+                props.card_focused && !props.find.as_ref().is_some_and(|find| find.focused),
+            )
+            .on_shortcut(move |event| {
+                let keyboard::Event::KeyPressed {
+                    key,
+                    physical_key,
+                    modifiers,
+                    ..
+                } = event
+                else {
+                    return None;
+                };
+                crate::interaction::font_zoom_chord(&key, physical_key, modifiers).map(|delta| {
+                    Message::ZoomFont {
+                        card: id,
+                        delta,
+                        editor: false,
+                    }
+                })
+            })
+            .on_focus(Message::PaneWidgetFocused(id))
+            .on_open_link(move |url, gesture| Message::OpenLink(id, url, gesture))
+            .on_command_error(move |error| Message::TerminalError {
+                card: id,
+                message: error.to_string(),
+            }),
+        ("terminal", id),
+        // A dialog over the workspace owns the pointer as well as the
+        // keyboard, so a drop aimed through it is refused rather than
+        // typed into a shell the reader cannot see.
+        props.accepts_file_drop,
+        // The terminal widget sends keys directly, possibly before
+        // the app handles the messages from this event batch.
+        move |payload| match drop_target.reserve_input() {
+            Ok(input) => Message::TerminalDropped {
+                card: id,
+                payload,
+                input,
+            },
+            Err(error) => Message::TerminalError {
+                card: id,
+                message: error.to_string(),
+            },
+        },
+    );
+    let terminal = crate::ui_controls::popover_menu(
+        terminal,
+        props
+            .context_menu
+            .as_ref()
+            .map(|context| terminal_ui::terminal_menu_view(id, context)),
+        widget::popover::Position::Point(props.context_menu.as_ref().map_or(
+            iced::Point::ORIGIN,
+            terminal_ui::TerminalContextMenuProps::point,
+        )),
+        // A right click opens it on the terminal, which keeps the
+        // keyboard after Escape.
+        crate::ui_controls::Close::new(
+            Message::TerminalFind(terminal_ui::Action::CloseContext(id)),
+            props
+                .keyboard_focus_override
+                .as_ref()
+                .unwrap_or(&props.focus_id)
+                .clone(),
+            move |opener| Message::TerminalFind(terminal_ui::Action::DismissContext(id, opener)),
+        ),
+    );
+    let mut heads = Vec::new();
+    if let Some(notice) = &props.save_notice {
+        heads.push(terminal_save::terminal_save_notice_view(id, notice, None));
+    }
+    if let Some(find) = &props.find {
+        heads.push(terminal_ui::terminal_find_strip_view(id, find));
+    }
+    // What the agent in this terminal asked the person for
+    // outside the terminal, such as scheduled work, heads it.
+    if let Some(requests) =
+        automation_approval::automation_request_heads_view(&props.automation_requests)
+    {
+        heads.push(requests);
+    }
+    // The heads share one place, so their coming and going does
+    // not move the terminal to another place in the tree, which
+    // would reset its widget state.
+    let mut content = vec![widget::column::with_children(heads).into()];
+    // Laid over the terminal rather than above it, so waiting
+    // does not resize the agent that is still running in it. The
+    // stack is there either way, so the terminal's widget keeps
+    // its state as the progress comes and goes.
+    content.push(
+        iced::widget::stack![terminal]
+            .extend(
+                props
+                    .switch_pending
+                    .then(chat_ui::terminal_switch_progress_view),
+            )
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into(),
+    );
+    widget::column::with_children(content)
+        .height(Length::Fill)
+        .into()
+}
+
+/// Pure terminal footer builder shared by retained panes and live `card_view`.
+pub(super) fn build_terminal_footer(
+    id: CardId,
+    props: &TerminalFooterProps,
+) -> Element<'static, Message> {
+    match props {
+        TerminalFooterProps::Ended(ended) => terminal_end_ui::ended_terminal_footer_view(id, ended),
+        TerminalFooterProps::LastScheduled(caption) => {
+            widget::container(design::caption(caption.clone()))
+                .padding([space::XXS, space::S])
+                .into()
+        }
+    }
+}
+
+/// Pure outer card chrome wrapper shared by retained panes and live `card_view`.
+pub(super) fn wrap_card_chrome_view<'a>(
+    id: CardId,
+    props: &CardChromeProps,
+    surface: Element<'a, Message>,
+) -> Element<'a, Message> {
+    // The pane's opaque surface, under its content and its inspector's
+    // slot alike. The window's own background is translucent while the
+    // system theme is frosted, so a slot left bare around a floating
+    // card would show the desktop through it as a lighter column.
+    let surface: Element<'a, Message> = widget::container(surface)
+        .class(cosmic::theme::Container::custom(move |theme| {
+            iced::widget::container::Style {
+                background: Some(iced::Background::Color(pane_surface(theme.cosmic()))),
+                ..Default::default()
+            }
+        }))
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into();
+    // The attention frame goes around the whole pane, its inspector
+    // included, and over both, so the inspector's surface cannot hide
+    // it. It stops short of the trailing rule layered over it, which
+    // would otherwise hide its right side. It is always mounted, so
+    // attention coming and going never remounts the pane.
+    let surface = crate::interaction::layer(
+        surface,
+        design::attention_frame(props.attention, props.show_resize_splitter),
+    );
+    let edge: Element<'a, Message> = match &props.edge {
+        CardEdgeProps::Splitter {
+            id: resize_id,
+            label,
+            width,
+            minimum,
+            maximum,
+            default_width,
+            disabled,
+        } => Splitter::new(
+            resize_id.clone(),
+            std::borrow::Cow::Owned(label.clone()),
+            width.0,
+            minimum.0,
+            maximum.0,
+            SplitterEdge::Trailing,
+            *disabled,
+            move |width| Message::ResizeCard { card: id, width },
+            move || Message::ResizeCardFinished(id),
+        )
+        .default_width(default_width.0)
+        .into(),
+        CardEdgeProps::Rule => widget::container(crate::design::vertical_rule())
+            .center_x(Length::Fixed(crate::splitter::WIDTH))
+            .height(Length::Fill)
+            .into(),
+        CardEdgeProps::None => iced::widget::Space::new().into(),
+    };
+    crate::interaction::layer(
+        surface,
+        widget::container(edge)
+            .align_x(Alignment::End)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into(),
+    )
+}
+
+/// Compiler-enforced pure builder for a retained terminal pane.
+fn build_terminal_pane(props: &TerminalPaneProps) -> Element<'static, Message> {
+    #[cfg(test)]
+    TERMINAL_PANE_BUILDS.with(|builds| builds.set(builds.get() + 1));
+
+    let id = props.content.id;
+    let env = &props.env;
+    let content = build_terminal_content(&props.content, env);
+
+    let mut rows: Vec<Element<'static, Message>> = Vec::with_capacity(2);
+    rows.push(content);
+    if let Some(footer) = &props.footer {
+        rows.push(build_terminal_footer(id, footer));
+    }
+
+    let surface: Element<'static, Message> =
+        widget::container(widget::column::with_children(rows).height(Length::Fill))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into();
+    let surface = match &props.closed_inspector {
+        Some(inspector) => pane_inspector::with_closed_pane_inspector_view(
+            id,
+            surface,
+            inspector,
+            env.toggle_inspector_shortcut.as_deref(),
+            env.modal_open,
+        ),
+        None => surface,
+    };
+    let pane = wrap_card_chrome_view(id, &props.chrome, surface);
+    match &props.slot_frame {
+        Some(slot_frame) => slots::slot_frame_view(id, slot_frame, env.modal_open, pane),
+        None => pane,
+    }
 }
 
 impl Cagents {
-    pub(super) fn global_pane_env(&self, has_multiple_panes: bool) -> GlobalPaneEnv {
-        let slots_shown = self.slots_shown();
-        let mut hasher = crate::fingerprint::hasher();
-        self.settings.app_theme.hash(&mut hasher);
+    pub(super) fn global_pane_env(&self, has_multiple_panes: bool) -> Rc<GlobalPaneEnv> {
         let system = self.core.system_theme().cosmic();
-        system.is_dark.hash(&mut hasher);
-        system.is_high_contrast.hash(&mut hasher);
-        std::mem::discriminant(&self.settings.terminal_theme).hash(&mut hasher);
-        if let crate::terminal::TerminalTheme::Custom(palette) = self.settings.terminal_theme {
-            palette.foreground.rgb().hash(&mut hasher);
-            palette.background.rgb().hash(&mut hasher);
-            palette.cursor.rgb().hash(&mut hasher);
-            for color in palette.ansi {
-                color.rgb().hash(&mut hasher);
-            }
-            palette.light.hash(&mut hasher);
-        }
-        effective_surface_scale(self.window_scale_factor, self.settings.ui_scale)
-            .to_bits()
-            .hash(&mut hasher);
-        self.refresh_ui.focused.hash(&mut hasher);
-        self.modal_is_open().hash(&mut hasher);
-        self.workspace_inputs_blocked().hash(&mut hasher);
-        self.workspace_write_hold_reason().hash(&mut hasher);
-        self.workspace_view_generation.hash(&mut hasher);
-        slots_shown.hash(&mut hasher);
-        has_multiple_panes.hash(&mut hasher);
-        self.body_height().to_bits().hash(&mut hasher);
-        self.workspace.viewport_width().to_bits().hash(&mut hasher);
-        self.settings
-            .default_column_fraction
-            .to_bits()
-            .hash(&mut hasher);
-        self.trailing_edge_inset().to_bits().hash(&mut hasher);
-        workspace_widget::primary_shortcut(
-            workspace_widget::GlobalShortcut::ToggleInspector,
-            &self.settings.keyboard_shortcuts,
-        )
-        .hash(&mut hasher);
-        self.terminal_review_card.is_some().hash(&mut hasher);
-        self.terminal_review_revision.hash(&mut hasher);
-        crate::device::is_remote().hash(&mut hasher);
-        self.settings.terminal_font_size.to_bits().hash(&mut hasher);
-        self.settings.terminal_font_family.hash(&mut hasher);
-        self.settings
-            .terminal_line_height
-            .to_bits()
-            .hash(&mut hasher);
-        self.settings.terminal_padding.to_bits().hash(&mut hasher);
-        self.settings.terminal_scroll_size.hash(&mut hasher);
-        self.settings
-            .terminal_scroll_speed
-            .to_bits()
-            .hash(&mut hasher);
-        std::mem::discriminant(&self.settings.terminal_cursor_style).hash(&mut hasher);
-        GlobalPaneEnv {
-            hash: hasher.finish(),
-            slots_shown,
+        Rc::new(GlobalPaneEnv {
+            app_theme: self.settings.app_theme,
+            system_is_dark: system.is_dark,
+            system_is_high_contrast: system.is_high_contrast,
+            terminal_theme: self.settings.terminal_theme,
+            surface_scale: FloatBits(effective_surface_scale(
+                self.window_scale_factor,
+                self.settings.ui_scale,
+            )),
+            modal_open: self.modal_is_open(),
+            slots_shown: self.slots_shown(),
             has_multiple_panes,
-        }
+            toggle_inspector_shortcut: workspace_widget::primary_shortcut(
+                workspace_widget::GlobalShortcut::ToggleInspector,
+                &self.settings.keyboard_shortcuts,
+            ),
+            review_input: ReviewBarrierProp(self.terminal_review_input.clone()),
+            any_terminal_in_review: self.terminal_review_card.is_some(),
+            terminal_review_revision: self.terminal_review_revision,
+            is_remote: crate::device::is_remote(),
+            terminal_font_size: FloatBits(self.settings.terminal_font_size),
+            terminal_font_family: self.settings.terminal_font_family.clone(),
+            terminal_line_height: FloatBits(self.settings.terminal_line_height),
+            terminal_padding: FloatBits(self.settings.terminal_padding),
+            terminal_scroll_size: self.settings.terminal_scroll_size,
+            terminal_scroll_speed: FloatBits(self.settings.terminal_scroll_speed),
+            terminal_cursor_style: self.settings.terminal_cursor_style,
+        })
     }
 
-    /// Hashes the outer card shell inputs shared by retained panes: focus,
-    /// attention, input/write guards, splitter geometry, closed inspector
-    /// chrome, and slot framing.
-    fn hash_card_shell(
+    pub(super) fn card_chrome_props(
         &self,
         id: CardId,
-        focused: bool,
-        env: GlobalPaneEnv,
-        hasher: &mut impl std::hash::Hasher,
-    ) {
-        env.hash.hash(hasher);
-        id.hash(hasher);
-        focused.hash(hasher);
-        let hover_focused = self.hover_focused(id);
-        hover_focused.hash(hasher);
-        let attention = self.sidebar_state.has_card_update(id) && (!focused || hover_focused);
-        attention.hash(hasher);
-        self.pane_content_inputs_blocked(id).hash(hasher);
-        self.pane_layout_write_held(id).hash(hasher);
-
-        let card = self.card_state(id);
-        let chrome = self.card_chrome.get(&id);
-        card.is_some().hash(hasher);
-        if let Some(state) = card {
-            state.title.hash(hasher);
-        }
-        chrome.is_some().hash(hasher);
-        if let Some(chrome) = chrome {
-            chrome.resize_name.hash(hasher);
-        } else if let Some(state) = card {
-            self.card_display_title(state).hash(hasher);
-        }
-
-        if card.is_some() && env.has_multiple_panes {
-            let limits = self.workspace.card_resize_limits(id);
-            let width = self
-                .workspace
-                .geometry()
-                .card(id)
-                .map_or(limits.minimum, |card| card.width());
-            limits.minimum.to_bits().hash(hasher);
-            limits.maximum.to_bits().hash(hasher);
-            width.to_bits().hash(hasher);
-        }
-
-        let inspector = card.is_some() && self.pane_has_inspector(id);
-        inspector.hash(hasher);
-        if inspector {
-            let railed = self.pane_inspectors.is_railed(id);
-            railed.hash(hasher);
-            (self.workspace.card_at_viewport_edge() == Some(id)).hash(hasher);
-            if railed {
-                self.inspector_rail_summary(id).hash(hasher);
+        card: Option<&CardState>,
+        chrome: Option<&CardChrome>,
+        attention: bool,
+        show_resize_splitter: bool,
+        default_splitter_width: FloatBits,
+    ) -> CardChromeProps {
+        let edge = if card.is_some() {
+            if show_resize_splitter {
+                let limits = self.workspace.card_resize_limits(id);
+                let width = self
+                    .workspace
+                    .geometry()
+                    .card(id)
+                    .map_or(limits.minimum, |card| card.width());
+                let label = match chrome {
+                    Some(chrome) => chrome.resize_name.clone(),
+                    None => card.map_or_else(
+                        || "Resize terminal pane".to_owned(),
+                        |state| self.card_display_title(state).to_owned(),
+                    ),
+                };
+                CardEdgeProps::Splitter {
+                    id: chrome.map_or_else(
+                        || card_control_id(id, "resize"),
+                        |chrome| chrome.resize_id.clone(),
+                    ),
+                    label,
+                    width: FloatBits(width),
+                    minimum: FloatBits(limits.minimum),
+                    maximum: FloatBits(limits.maximum),
+                    default_width: default_splitter_width,
+                    disabled: self.modal_is_open() || self.pane_layout_write_held(id),
+                }
+            } else {
+                CardEdgeProps::None
             }
-        }
-
-        if env.slots_shown {
-            self.hash_slot_frame(id, hasher);
+        } else if show_resize_splitter {
+            CardEdgeProps::Rule
+        } else {
+            CardEdgeProps::None
+        };
+        CardChromeProps {
+            attention,
+            show_resize_splitter,
+            edge,
         }
     }
 
-    /// Computes the exact retention fingerprint for a live `CardRuntime::Terminal`
-    /// pane with no open inspector or saved-terminal placeholder.
-    pub(super) fn terminal_pane_fingerprint(
+    pub(super) fn terminal_content_props(
         &self,
         id: CardId,
-        focused: bool,
-        env: GlobalPaneEnv,
         handle: &TerminalSurface,
-    ) -> u64 {
-        let mut hasher = crate::fingerprint::hasher();
-        self.hash_card_shell(id, focused, env, &mut hasher);
-
-        handle.terminal_id().hash(&mut hasher);
-        (self.terminal_review_card == Some(id)).hash(&mut hasher);
-        self.workspace.width_is_settled(id).hash(&mut hasher);
-
+        card: Option<&CardState>,
+        chrome: Option<&CardChrome>,
+        card_focused: bool,
+    ) -> TerminalContentProps {
+        let find_entry = self.terminal_find.get(&id);
+        let ended = self.ended_terminal(id).is_some();
+        let close_pending = self.terminal_close_pending(id);
+        let focus_id = chrome.map_or_else(
+            || workspace_widget::card_focus_id(id),
+            |chrome| chrome.focus_id.clone(),
+        );
         let working_directory = self
             .terminal_working_directories
             .get(&id)
-            .map(PathBuf::as_path)
+            .cloned()
             .or_else(|| {
-                self.card_state(id).and_then(|card| match &card.kind {
-                    CardKind::Terminal(session) => Some(session.launch.working_directory.as_path()),
+                card.and_then(|card| match &card.kind {
+                    CardKind::Terminal(session) => Some(session.launch.working_directory.clone()),
                     _ => None,
                 })
-            });
-        working_directory.hash(&mut hasher);
-
-        let close_pending = self.terminal_close_pending(id);
-        let closing_terminal = self.closed_terminal_cards.contains(&id) || close_pending;
-        closing_terminal.hash(&mut hasher);
-        close_pending.hash(&mut hasher);
-        let retry_pending = self.terminal_retry_pending(id);
-        retry_pending.hash(&mut hasher);
-        self.automation_pane_needs_open(id).hash(&mut hasher);
-        self.terminal_switch_pending(id).hash(&mut hasher);
-
-        self.hash_terminal_find(id, &mut hasher);
-        self.hash_terminal_context(id, &mut hasher);
-        self.hash_terminal_save_notice(id, &mut hasher);
-        self.hash_automation_request_heads(id, &mut hasher);
-
-        let ended_terminal = self.ended_terminal(id);
-        ended_terminal.is_some().hash(&mut hasher);
-        if let Some(session) = ended_terminal.filter(|_| !closing_terminal) {
-            1u8.hash(&mut hasher);
-            self.hash_ended_terminal_footer(id, session, retry_pending, &mut hasher);
-        } else if !closing_terminal {
-            2u8.hash(&mut hasher);
-            handle
-                .agent_activity()
-                .and_then(|activity| activity.last_scheduled_at)
-                .hash(&mut hasher);
-        } else {
-            0u8.hash(&mut hasher);
+            })
+            .unwrap_or_else(|| STARTING_DIRECTORY.clone());
+        let accessible_title = card.map_or_else(
+            || "Terminal".to_owned(),
+            |card| card.title.chars().take(80).collect::<String>(),
+        );
+        let keyboard_focus_override = {
+            let keyboard_focus = self.card_keyboard_focus(id);
+            (keyboard_focus != focus_id).then_some(keyboard_focus)
+        };
+        TerminalContentProps {
+            id,
+            surface: TerminalSurfaceProp(handle.clone()),
+            accessible_title,
+            focus_id,
+            keyboard_focus_override,
+            card_focused,
+            in_review: self.terminal_review_card == Some(id),
+            width_settled: self.workspace.width_is_settled(id),
+            working_directory,
+            read_only: ended
+                || close_pending
+                || (card_focused && self.automation_pane_needs_open(id)),
+            relaunch_on_submit: ended && !close_pending,
+            accepts_file_drop: !ended && !close_pending && !self.pane_content_inputs_blocked(id),
+            selection_reset: find_entry.map_or(0, |find| find.selection_reset),
+            select_all_request: find_entry.map_or(0, |find| find.select_all_request),
+            find: self.terminal_find_props(id),
+            context_menu: self.terminal_context_menu_props(id),
+            save_notice: self.terminal_save_notice_props(id),
+            automation_requests: self.automation_request_props(id),
+            switch_pending: self.terminal_switch_pending(id),
         }
-
-        hasher.finish()
     }
 
-    /// Builds an owned `'static` widget tree for a retained terminal pane,
-    /// sharing the exact same body, closed inspector, chrome, and slot frame
-    /// helpers as the live `card_view` path.
-    fn build_retained_terminal_card(
+    pub(super) fn terminal_footer_props(
+        &self,
+        id: CardId,
+        closing_terminal: bool,
+        pane_offers_actions: bool,
+    ) -> Option<TerminalFooterProps> {
+        if let Some(session) = self.ended_terminal(id).filter(|_| !closing_terminal) {
+            Some(TerminalFooterProps::Ended(Box::new(
+                self.ended_terminal_footer_props(id, session, pane_offers_actions),
+            )))
+        } else if !closing_terminal
+            && let Some(CardRuntime::Terminal(handle)) = self.cards.get(&id)
+            && let Some(at) = handle
+                .agent_activity()
+                .and_then(|activity| activity.last_scheduled_at)
+        {
+            let when = jiff::Timestamp::from_millisecond(at as i64)
+                .map(|when| when.to_zoned(jiff::tz::TimeZone::system()))
+                .map(|when| when.strftime("%b %-d, %H:%M").to_string())
+                .unwrap_or_else(|_| crate::chat::clock_label(at));
+            Some(TerminalFooterProps::LastScheduled(format!(
+                "Last scheduled run at {when}"
+            )))
+        } else {
+            None
+        }
+    }
+
+    fn terminal_pane_props(
         &self,
         id: CardId,
         focused: bool,
-        show_resize_splitter: bool,
-        slots_shown: bool,
-    ) -> Element<'static, Message> {
-        #[cfg(test)]
-        TERMINAL_PANE_BUILDS.with(|builds| builds.set(builds.get() + 1));
-
+        env: &Rc<GlobalPaneEnv>,
+        handle: &TerminalSurface,
+    ) -> TerminalPaneProps {
         let card = self.card_state(id);
+        let chrome = self.card_chrome.get(&id);
         let attention =
             self.sidebar_state.has_card_update(id) && (!focused || self.hover_focused(id));
-        let chrome = self.card_chrome.get(&id);
-        let inspector = card.is_some() && self.pane_has_inspector(id);
         let card_focused =
             focused && self.refresh_ui.focused && !self.pane_content_inputs_blocked(id);
-        let Some(CardRuntime::Terminal(handle)) = self.cards.get(&id) else {
-            unreachable!("retained terminal builder only runs for CardRuntime::Terminal");
-        };
-
-        let content = self.terminal_content_view(id, handle, card, chrome, card_focused);
         let closing_terminal =
             self.closed_terminal_cards.contains(&id) || self.terminal_close_pending(id);
         let pane_offers_actions = self.terminal_retry_pending(id);
 
-        let mut rows: Vec<Element<'static, Message>> = Vec::with_capacity(2);
-        rows.push(content);
-        if let Some(footer) = self.terminal_footer_view(id, closing_terminal, pane_offers_actions) {
-            rows.push(footer);
-        }
+        let content = self.terminal_content_props(id, handle, card, chrome, card_focused);
+        let footer = self.terminal_footer_props(id, closing_terminal, pane_offers_actions);
+        let closed_inspector = (card.is_some() && self.pane_has_inspector(id))
+            .then(|| self.closed_inspector_props(id));
+        let default_splitter_width =
+            FloatBits(self.settings.default_column_fraction * self.workspace.viewport_width());
+        let chrome_props = self.card_chrome_props(
+            id,
+            card,
+            chrome,
+            attention,
+            env.has_multiple_panes,
+            default_splitter_width,
+        );
+        let slot_frame = env.slots_shown.then(|| self.slot_frame_props(id));
 
-        let surface: Element<'static, Message> =
-            widget::container(widget::column::with_children(rows).height(Length::Fill))
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .into();
-        let surface = if inspector {
-            self.with_closed_pane_inspector(id, surface, false)
-        } else {
-            surface
-        };
-        let pane =
-            self.wrap_card_chrome(id, card, chrome, attention, show_resize_splitter, surface);
-        if slots_shown {
-            self.slot_frame(id, pane)
-        } else {
-            pane
+        TerminalPaneProps {
+            env: Rc::clone(env),
+            content,
+            footer,
+            closed_inspector,
+            chrome: chrome_props,
+            slot_frame,
         }
     }
 
@@ -272,7 +658,7 @@ impl Cagents {
         &self,
         id: CardId,
         focused: bool,
-        env: GlobalPaneEnv,
+        env: &Rc<GlobalPaneEnv>,
     ) -> CardElement<'_, Message> {
         let tracing = crate::performance::ui_trace::enabled();
         let label = if tracing {
@@ -288,27 +674,23 @@ impl Cagents {
             && self.saved_terminal_view(id).is_none()
         {
             if self.pane_inspector_layout(id).is_none() {
-                let fingerprint = self.terminal_pane_fingerprint(id, focused, env, handle);
-                CardElement::retained(fingerprint, move || {
-                    self.build_retained_terminal_card(
-                        id,
-                        focused,
-                        env.has_multiple_panes,
-                        env.slots_shown,
-                    )
-                })
+                let props = self.terminal_pane_props(id, focused, env, handle);
+                CardElement::retained_pure(props, build_terminal_pane)
             } else {
                 // While the inspector is open, its source-control commit editor
                 // borrows frame-scoped state, so we run in `RetainedSubtree::live`
-                // mode with the exact same `Tree` tag to avoid remounting the
-                // terminal when toggling the inspector.
+                // mode with the exact same `TerminalPaneProps` type parameter to
+                // avoid remounting the terminal when toggling the inspector.
                 let pane = self.card_view(id, focused, env.has_multiple_panes);
                 let pane = if env.slots_shown {
                     self.slot_frame(id, pane)
                 } else {
                     pane
                 };
-                CardElement::Live(cagents_ui_kit::retained_subtree::live::<u64, Message>(pane))
+                CardElement::Live(cagents_ui_kit::retained_subtree::live::<
+                    TerminalPaneProps,
+                    Message,
+                >(pane))
             }
         } else {
             let pane = self.card_view(id, focused, env.has_multiple_panes);
@@ -337,6 +719,7 @@ mod tests {
 
     fn terminal_app_fixture() -> (Cagents, CardId, CardId) {
         let mut app = super::super::tests::context_inspector_test_app(false);
+        app.refresh_ui.focused = true;
         let dir = std::path::PathBuf::from("/tmp/cagents-retained-terminal-test");
         let first = CardId::new();
         let second = CardId::new();
@@ -395,7 +778,7 @@ mod tests {
             &app.input_trace,
             app.workspace.viewport_width(),
             app.workspace_scroll_id.clone(),
-            move |context| app.workspace_card_element(context.id, context.focused, env),
+            move |context| app.workspace_card_element(context.id, context.focused, &env),
             |id| {
                 app.card_chrome.get(&id).map_or_else(
                     || workspace_widget::card_widget_id(id),
@@ -505,16 +888,54 @@ mod tests {
         step(&app, &mut tree);
         assert_eq!(terminal_pane_builds() - before, 1);
 
+        // Blurring the window invalidates ONLY the focused pane (`second`),
+        // not the unfocused pane (`first`).
+        let before = terminal_pane_builds();
+        app.refresh_ui.focused = false;
+        step(&app, &mut tree);
+        assert_eq!(terminal_pane_builds() - before, 1);
+        app.refresh_ui.focused = true;
+        step(&app, &mut tree);
+
         // Opening and closing the inspector on `second` transitions cleanly
-        // through `Retained -> Live -> Retained` without panicking or losing
-        // tree identity, and returns to 0 rebuilds once closed and settled.
+        // through `RetainedPure -> Live -> RetainedPure` WITHOUT remounting the
+        // terminal's widget tree (its boxed `Tree::state` allocation and focus
+        // state stay identical), and returns to 0 rebuilds once closed and
+        // settled.
+        let second_focus_id = app.card_chrome.get(&second).unwrap().focus_id.clone();
+        let state_addr_of = |tree: &Tree| -> usize {
+            match &tree
+                .find(&second_focus_id)
+                .expect("terminal widget mounted in state tree")
+                .state
+            {
+                cosmic::iced::advanced::widget::tree::State::Some(boxed) => {
+                    std::ptr::from_ref(boxed.as_ref()) as *const () as usize
+                }
+                cosmic::iced::advanced::widget::tree::State::None => {
+                    panic!("terminal widget must hold mounted state")
+                }
+            }
+        };
+        let state_addr_before_open = state_addr_of(&tree);
+
         app.open_pane_inspector_now(second);
         step(&app, &mut tree);
+        assert_eq!(
+            state_addr_of(&tree),
+            state_addr_before_open,
+            "opening inspector must keep the terminal's mounted state without replacing Holder"
+        );
 
         let _ = app.set_pane_inspector_open(second, false);
         app.settle_pane_inspectors();
         let before = terminal_pane_builds();
         step(&app, &mut tree);
+        assert_eq!(
+            state_addr_of(&tree),
+            state_addr_before_open,
+            "closing inspector must keep the terminal's mounted state without replacing Holder"
+        );
         assert_eq!(
             terminal_pane_builds() - before,
             1,
@@ -536,7 +957,7 @@ mod tests {
         let limits = layout::Limits::new(Size::new(600.0, 800.0), Size::new(600.0, 800.0));
         let env = app.global_pane_env(true);
 
-        let mut retained = app.workspace_card_element(first, true, env).into_element();
+        let mut retained = app.workspace_card_element(first, true, &env).into_element();
         let mut live = app.card_view(first, true, true);
         let mut retained_tree = Tree::new(&retained);
         let mut live_tree = Tree::new(&live);
@@ -638,7 +1059,7 @@ mod tests {
             "pending probe must render 'Checking transcript…', got {labels:?}"
         );
 
-        // Probe finishes `pending -> available`: fingerprint must invalidate
+        // Probe finishes `pending -> available`: props must invalidate
         // and footer must transition to "Open transcript folder".
         let before = terminal_pane_builds();
         drop(
@@ -659,7 +1080,7 @@ mod tests {
         assert_eq!(
             terminal_pane_builds() - before,
             1,
-            "probe pending -> available must invalidate ended terminal fingerprint"
+            "probe pending -> available must invalidate ended terminal props"
         );
         assert!(
             labels.iter().any(|label| label == "Open transcript folder"),
@@ -697,7 +1118,7 @@ mod tests {
         assert_eq!(
             terminal_pane_builds() - before,
             1,
-            "probe pending -> unavailable must invalidate ended terminal fingerprint"
+            "probe pending -> unavailable must invalidate ended terminal props"
         );
         assert!(
             labels.iter().any(|label| label == "Transcript unavailable"),
@@ -706,7 +1127,7 @@ mod tests {
 
         // Changing `diagnostic_intent` (launch arguments embedded in
         // `TerminalSource` without altering program, cwd, or exit status) must
-        // invalidate the ended terminal fingerprint.
+        // invalidate the ended terminal props.
         let before = terminal_pane_builds();
         {
             let CardKind::Terminal(session) = &mut app.card_state_mut(first).unwrap().kind else {
@@ -724,7 +1145,7 @@ mod tests {
         assert_eq!(
             terminal_pane_builds() - before,
             1,
-            "diagnostic_intent / TerminalSource change must invalidate ended terminal fingerprint"
+            "diagnostic_intent / TerminalSource change must invalidate ended terminal props"
         );
 
         // Changing a Custom terminal palette color must invalidate both panes.

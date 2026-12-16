@@ -380,6 +380,88 @@ fn request_runs(proposal: &Proposal) -> String {
     )
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct AutomationRequestProps {
+    pub(super) id: uuid::Uuid,
+    pub(super) revision: u64,
+    pub(super) name: String,
+    pub(super) schedule: String,
+    pub(super) runs: String,
+    pub(super) can_review: bool,
+}
+
+pub(super) fn automation_request_heads_view<'a>(
+    requests: &[AutomationRequestProps],
+) -> Option<Element<'a, Message>> {
+    if requests.is_empty() {
+        return None;
+    }
+    let cards: Vec<Element<'a, Message>> =
+        requests.iter().map(automation_request_card_view).collect();
+    Some(
+        widget::container(crate::interaction::overflow_fade_y(
+            widget::scrollable(
+                widget::column::with_children(cards)
+                    .spacing(space::S)
+                    .padding(space::S),
+            )
+            .direction(iced::widget::scrollable::Direction::Vertical(
+                design::scrollbar(),
+            ))
+            .height(Length::Shrink),
+            design::base,
+        ))
+        .max_height(TERMINAL_REQUEST_CEILING)
+        .into(),
+    )
+}
+
+fn automation_request_card_view<'a>(props: &AutomationRequestProps) -> Element<'a, Message> {
+    let heading = widget::row::with_children(vec![
+        // The mark the sidebar shows on this conversation while the
+        // request waits, so the two read as the same thing.
+        crate::sidebar::attention_mark(
+            crate::sidebar::AttentionState::Approval,
+            design::ROW_ICON_SIZE,
+        ),
+        design::heading(format!("Approve scheduled work: {}", props.name))
+            .live(iced_accessibility::accesskit::Live::Polite)
+            .width(Length::Fill)
+            .into(),
+    ])
+    .spacing(space::S)
+    .align_y(Alignment::Center);
+    let review =
+        crate::ui_controls::button::primary("Review request")
+            .name(format!("Review the request to schedule {}", props.name))
+            .on_press_maybe(props.can_review.then_some(Message::AutomationApproval(
+                Action::Open {
+                    id: props.id,
+                    revision: props.revision,
+                },
+            )));
+    widget::container(
+        widget::column::with_children(vec![
+            heading.into(),
+            design::body(props.schedule.clone()).into(),
+            design::caption(props.runs.clone())
+                .class(cosmic::theme::Text::Custom(design::muted_text))
+                .into(),
+            review.into(),
+        ])
+        .spacing(space::S)
+        .width(Length::Fill),
+    )
+    .class(design::surface(
+        Some(design::raised),
+        [design::RADIUS_M; 4],
+        true,
+    ))
+    .padding(space::M)
+    .width(Length::Fill)
+    .into()
+}
+
 impl Cagents {
     fn approval_repository(&self) -> Option<&Path> {
         match self.active_workspace_destination()? {
@@ -525,102 +607,33 @@ impl Cagents {
             .collect()
     }
 
-    pub(super) fn hash_automation_request_heads(
-        &self,
-        card: CardId,
-        hasher: &mut impl std::hash::Hasher,
-    ) {
-        use std::hash::Hash as _;
+    pub(super) fn automation_request_props(&self, card: CardId) -> Vec<AutomationRequestProps> {
         if self.automation_approval.available.is_empty() {
-            0usize.hash(hasher);
-            return;
+            return Vec::new();
         }
-        let mut count = 0usize;
-        for proposal in self.automation_approval.requests_in(card) {
-            count += 1;
-            proposal.id.hash(hasher);
-            proposal.revision.hash(hasher);
-            proposal.definition.name.hash(hasher);
-            self.review_message(proposal).is_some().hash(hasher);
-        }
-        if count > 0 {
-            let today = jiff::Zoned::now().date();
-            (today.year(), today.month(), today.day()).hash(hasher);
-        }
-        count.hash(hasher);
-    }
-
-    /// The requests a terminal pane shows above its terminal. Past one
-    /// request they scroll, so they never take the terminal's room, and
-    /// with it the running agent's rows.
-    pub(super) fn automation_request_heads<'a>(
-        &self,
-        card: CardId,
-    ) -> Option<Element<'a, Message>> {
-        let requests = self.automation_request_cards(card);
-        if requests.is_empty() {
-            return None;
-        }
-        Some(
-            widget::container(crate::interaction::overflow_fade_y(
-                widget::scrollable(
-                    widget::column::with_children(requests)
-                        .spacing(space::S)
-                        .padding(space::S),
-                )
-                .direction(iced::widget::scrollable::Direction::Vertical(
-                    design::scrollbar(),
-                ))
-                .height(Length::Shrink),
-                design::base,
-            ))
-            .max_height(TERMINAL_REQUEST_CEILING)
-            .into(),
-        )
+        let can_review = !self.modal_is_open() && !self.update_prepared;
+        self.automation_approval
+            .requests_in(card)
+            .map(|proposal| AutomationRequestProps {
+                id: proposal.id,
+                revision: proposal.revision,
+                name: proposal.definition.name.clone(),
+                schedule: request_schedule(proposal),
+                runs: request_runs(proposal),
+                can_review,
+            })
+            .collect()
     }
 
     fn automation_request_card<'a>(&self, proposal: &Proposal) -> Element<'a, Message> {
-        let definition = &proposal.definition;
-        let heading = widget::row::with_children(vec![
-            // The mark the sidebar shows on this conversation while the
-            // request waits, so the two read as the same thing.
-            crate::sidebar::attention_mark(
-                crate::sidebar::AttentionState::Approval,
-                design::ROW_ICON_SIZE,
-            ),
-            design::heading(format!("Approve scheduled work: {}", definition.name))
-                .live(iced_accessibility::accesskit::Live::Polite)
-                .width(Length::Fill)
-                .into(),
-        ])
-        .spacing(space::S)
-        .align_y(Alignment::Center);
-        let review = crate::ui_controls::button::primary("Review request")
-            .name(format!(
-                "Review the request to schedule {}",
-                definition.name
-            ))
-            .on_press_maybe(self.review_message(proposal));
-        widget::container(
-            widget::column::with_children(vec![
-                heading.into(),
-                design::body(request_schedule(proposal)).into(),
-                design::caption(request_runs(proposal))
-                    .class(cosmic::theme::Text::Custom(design::muted_text))
-                    .into(),
-                review.into(),
-            ])
-            .spacing(space::S)
-            .width(Length::Fill),
-        )
-        .class(design::surface(
-            Some(design::raised),
-            [design::RADIUS_M; 4],
-            true,
-        ))
-        .padding(space::M)
-        .width(Length::Fill)
-        .into()
+        automation_request_card_view(&AutomationRequestProps {
+            id: proposal.id,
+            revision: proposal.revision,
+            name: proposal.definition.name.clone(),
+            schedule: request_schedule(proposal),
+            runs: request_runs(proposal),
+            can_review: !self.modal_is_open() && !self.update_prepared,
+        })
     }
 
     /// What opens the review of `proposal`, while one may open.

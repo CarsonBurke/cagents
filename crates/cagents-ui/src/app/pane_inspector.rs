@@ -825,6 +825,110 @@ impl PaneInspectors {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum ClosedInspectorProps {
+    Rail {
+        id: widget::Id,
+        summary: inspector_rail::Summary,
+        trailing_gap_bits: u32,
+    },
+    FloatingToggle {
+        id: widget::Id,
+        trailing_gap_bits: u32,
+    },
+}
+
+pub(super) fn pane_inspector_toggle_view(
+    card: CardId,
+    id: widget::Id,
+    open: bool,
+    toggle_shortcut: Option<&str>,
+    modal_open: bool,
+) -> Element<'static, Message> {
+    let label = crate::interaction::RichTip::new(
+        workspace_widget::shortcut_descriptor(workspace_widget::GlobalShortcut::ToggleInspector)
+            .label,
+    )
+    .shortcut_maybe(toggle_shortcut.map(str::to_owned));
+    let mut toggle = crate::ui_controls::icon_button(Icon::SplitPanel, label)
+        .selected(open)
+        .on_press_maybe((!modal_open).then_some(Message::TogglePaneInspector(card)))
+        .id(id);
+    if open {
+        toggle = toggle.tone(design::Tone::Themed(design::accent_color));
+    }
+    toggle.into()
+}
+
+/// Same tree shape as [`Cagents::with_pane_inspector`] while the inspector is
+/// closed (`pane_inspector_layout(card).is_none()`), returning an owned
+/// `'static` element from pure props.
+pub(super) fn with_closed_pane_inspector_view(
+    card: CardId,
+    content: Element<'static, Message>,
+    props: &ClosedInspectorProps,
+    toggle_shortcut: Option<&str>,
+    modal_open: bool,
+) -> Element<'static, Message> {
+    let space = || -> Element<'static, Message> { iced::widget::Space::new().into() };
+    let no_splitter = || -> Element<'static, Message> {
+        iced::widget::Space::new()
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
+    };
+    let (docked, splitter, front): (
+        Element<'static, Message>,
+        Element<'static, Message>,
+        Element<'static, Message>,
+    ) = match props {
+        ClosedInspectorProps::Rail {
+            id,
+            summary,
+            trailing_gap_bits,
+        } => (
+            inspector_rail::inspector_rail_view(
+                card,
+                id.clone(),
+                summary,
+                f32::from_bits(*trailing_gap_bits),
+                toggle_shortcut,
+                modal_open,
+            ),
+            no_splitter(),
+            space(),
+        ),
+        ClosedInspectorProps::FloatingToggle {
+            id,
+            trailing_gap_bits,
+        } => {
+            let toggle = widget::container(
+                widget::container(pane_inspector_toggle_view(
+                    card,
+                    id.clone(),
+                    false,
+                    toggle_shortcut,
+                    modal_open,
+                ))
+                .class(cosmic::theme::Container::custom(floating_toggle_style)),
+            )
+            .padding(
+                Padding::ZERO
+                    .top(TOGGLE_INSET)
+                    .right(f32::from_bits(*trailing_gap_bits) + CARD_PADDING),
+            )
+            .align_x(Alignment::End)
+            .align_y(Alignment::Start)
+            .width(Length::Fill)
+            .height(Length::Shrink);
+            (space(), no_splitter(), toggle.into())
+        }
+    };
+    let row = crate::interaction::with_inspector(content, docked);
+    let front = crate::interaction::layer(splitter, front);
+    crate::interaction::layer(row, front)
+}
+
 impl Cagents {
     /// The width a pane gives its inspector: the one width every inspector
     /// shares when docked, narrowed to leave room for content. An overlay
@@ -1220,76 +1324,35 @@ impl Cagents {
         card: CardId,
         open: bool,
     ) -> Element<'static, Message> {
-        let label = workspace_widget::shortcut_tooltip(
+        let shortcut = workspace_widget::primary_shortcut(
             workspace_widget::GlobalShortcut::ToggleInspector,
             &self.settings.keyboard_shortcuts,
         );
-        let id = self.pane_inspector_toggle_id(card);
-        let mut toggle = crate::ui_controls::icon_button(Icon::SplitPanel, label)
-            .selected(open)
-            .on_press_maybe((!self.modal_is_open()).then_some(Message::TogglePaneInspector(card)))
-            .id(id);
-        if open {
-            toggle = toggle.tone(design::Tone::Themed(design::accent_color));
-        }
-        toggle.into()
+        pane_inspector_toggle_view(
+            card,
+            self.pane_inspector_toggle_id(card),
+            open,
+            shortcut.as_deref(),
+            self.modal_is_open(),
+        )
     }
 
-    /// The pane's content with its inspector: the toggle floating over the
-    /// content's top-right corner while the inspector is closed, unless
-    /// `toolbar_hosts_toggle` says the content's own toolbar ends with it,
-    /// and the inspector beside or over the content while it is open. An
-    /// open inspector in a pane too narrow to dock it docks its rail
-    /// instead, which stays beneath the inspector expanded over the content,
-    /// so expanding it never reflows the content.
-    ///
-    /// The tree keeps one shape whatever the inspector does, so opening or
-    /// closing it never remounts the pane's content and loses its scroll
-    /// offset or focus.
-    /// Same tree shape as [`Self::with_pane_inspector`] while the inspector is
-    /// closed (`pane_inspector_layout(card).is_none()`), returning an owned
-    /// `'static` element so retained panes avoid rebuilding on unchanged frames.
-    pub(super) fn with_closed_pane_inspector(
-        &self,
-        card: CardId,
-        content: Element<'static, Message>,
-        toolbar_hosts_toggle: bool,
-    ) -> Element<'static, Message> {
-        let railed = self.pane_inspectors.is_railed(card);
-        let space = || -> Element<'static, Message> { iced::widget::Space::new().into() };
-        let no_splitter = || -> Element<'static, Message> {
-            iced::widget::Space::new()
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .into()
-        };
-        let (docked, splitter, front): (
-            Element<'static, Message>,
-            Element<'static, Message>,
-            Element<'static, Message>,
-        ) = if railed {
-            (self.inspector_rail(card), no_splitter(), space())
-        } else if toolbar_hosts_toggle {
-            (space(), no_splitter(), space())
+    /// Owned props for [`with_closed_pane_inspector_view`] when the inspector
+    /// is closed (`pane_inspector_layout(card).is_none()`).
+    pub(super) fn closed_inspector_props(&self, card: CardId) -> ClosedInspectorProps {
+        let trailing_gap_bits = self.card_trailing_gap(card).to_bits();
+        if self.pane_inspectors.is_railed(card) {
+            ClosedInspectorProps::Rail {
+                id: self.pane_inspector_rail_id(card),
+                summary: self.inspector_rail_summary(card),
+                trailing_gap_bits,
+            }
         } else {
-            let toggle = widget::container(
-                widget::container(self.pane_inspector_toggle(card, false))
-                    .class(cosmic::theme::Container::custom(floating_toggle_style)),
-            )
-            .padding(
-                Padding::ZERO
-                    .top(TOGGLE_INSET)
-                    .right(self.card_trailing_gap(card) + CARD_PADDING),
-            )
-            .align_x(Alignment::End)
-            .align_y(Alignment::Start)
-            .width(Length::Fill)
-            .height(Length::Shrink);
-            (space(), no_splitter(), toggle.into())
-        };
-        let row = crate::interaction::with_inspector(content, docked);
-        let front = crate::interaction::layer(splitter, front);
-        crate::interaction::layer(row, front)
+            ClosedInspectorProps::FloatingToggle {
+                id: self.pane_inspector_toggle_id(card),
+                trailing_gap_bits,
+            }
+        }
     }
 
     pub(super) fn with_pane_inspector<'a>(

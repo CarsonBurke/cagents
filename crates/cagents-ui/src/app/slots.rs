@@ -371,6 +371,68 @@ pub(super) const ADD_CONTROL_ID: &str = "workspace-view.add";
 /// The width of the frame that marks the slot what is opened next goes into.
 const SLOT_FRAME_WIDTH: f32 = 2.0;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct SlotFrameProps {
+    pub(super) slot: usize,
+    pub(super) target: bool,
+    pub(super) place: String,
+}
+
+pub(super) fn slot_frame_view<'a>(
+    card: CardId,
+    props: &SlotFrameProps,
+    modal_open: bool,
+    pane: Element<'a, Message>,
+) -> Element<'a, Message> {
+    let slot = props.slot;
+    let target = props.target;
+    let band = widget::row::with_children(vec![
+        slot_number(slot, target),
+        design::caption(if target { OPENS_HERE } else { "" })
+            .wrapping(iced::widget::text::Wrapping::None)
+            .class(cosmic::theme::Text::Accent)
+            .into(),
+        // Where the pane lives, as the mix of projects makes a tab's
+        // title alone ambiguous.
+        widget::container(
+            design::caption(props.place.clone()).wrapping(iced::widget::text::Wrapping::None),
+        )
+        .width(Length::Fill)
+        .clip(true)
+        .into(),
+        crate::interaction::tooltip(
+            crate::ui_controls::button::quiet(SWAP)
+                .icon(Icon::ChevronDown)
+                .compact()
+                .name(format!("Swap slot {}", slot + 1))
+                .on_press_maybe(
+                    (!modal_open).then_some(Message::Slots(Action::Pick(Pick::Replace(card)))),
+                ),
+            "Choose another pane for this slot",
+        ),
+    ])
+    .spacing(space::XS)
+    .align_y(Alignment::Center)
+    .padding([space::XXS, space::XS]);
+    widget::container(widget::column::with_children(vec![band.into(), pane]))
+        .padding(SLOT_FRAME_WIDTH)
+        .class(cosmic::theme::Container::custom(move |theme| {
+            widget::container::Style {
+                border: iced::Border {
+                    color: if target {
+                        design::accent_color(theme)
+                    } else {
+                        iced::Color::TRANSPARENT
+                    },
+                    width: SLOT_FRAME_WIDTH,
+                    radius: theme.cosmic().corner_radii.radius_s.into(),
+                },
+                ..Default::default()
+            }
+        }))
+        .into()
+}
+
 impl Cagents {
     /// Whether the experiment is on.
     pub(super) fn slots_enabled(&self) -> bool {
@@ -1202,10 +1264,14 @@ impl Cagents {
         Some((slot, self.slots_target() == Some(card)))
     }
 
-    pub(super) fn hash_slot_frame(&self, card: CardId, hasher: &mut impl std::hash::Hasher) {
-        use std::hash::Hash as _;
-        self.slots_tab_slot(card).hash(hasher);
-        self.slot_place(card).hash(hasher);
+    /// Owned props for [`slot_frame_view`].
+    pub(super) fn slot_frame_props(&self, card: CardId) -> SlotFrameProps {
+        let (slot, target) = self.slots_tab_slot(card).unwrap_or_default();
+        SlotFrameProps {
+            slot,
+            target,
+            place: self.slot_place(card).unwrap_or_default(),
+        }
     }
 
     /// Frames a slot's pane under a band naming its slot, outlined in the
@@ -1218,54 +1284,12 @@ impl Cagents {
         card: CardId,
         pane: Element<'a, Message>,
     ) -> Element<'a, Message> {
-        let (slot, target) = self.slots_tab_slot(card).unwrap_or_default();
-        let band = widget::row::with_children(vec![
-            slot_number(slot, target),
-            design::caption(if target { OPENS_HERE } else { "" })
-                .wrapping(iced::widget::text::Wrapping::None)
-                .class(cosmic::theme::Text::Accent)
-                .into(),
-            // Where the pane lives, as the mix of projects makes a tab's
-            // title alone ambiguous.
-            widget::container(
-                design::caption(self.slot_place(card).unwrap_or_default())
-                    .wrapping(iced::widget::text::Wrapping::None),
-            )
-            .width(Length::Fill)
-            .clip(true)
-            .into(),
-            crate::interaction::tooltip(
-                crate::ui_controls::button::quiet(SWAP)
-                    .icon(Icon::ChevronDown)
-                    .compact()
-                    .name(format!("Swap slot {}", slot + 1))
-                    .on_press_maybe(
-                        (!self.modal_is_open())
-                            .then_some(Message::Slots(Action::Pick(Pick::Replace(card)))),
-                    ),
-                "Choose another pane for this slot",
-            ),
-        ])
-        .spacing(space::XS)
-        .align_y(Alignment::Center)
-        .padding([space::XXS, space::XS]);
-        widget::container(widget::column::with_children(vec![band.into(), pane]))
-            .padding(SLOT_FRAME_WIDTH)
-            .class(cosmic::theme::Container::custom(move |theme| {
-                widget::container::Style {
-                    border: iced::Border {
-                        color: if target {
-                            design::accent_color(theme)
-                        } else {
-                            iced::Color::TRANSPARENT
-                        },
-                        width: SLOT_FRAME_WIDTH,
-                        radius: theme.cosmic().corner_radii.radius_s.into(),
-                    },
-                    ..Default::default()
-                }
-            }))
-            .into()
+        slot_frame_view(
+            card,
+            &self.slot_frame_props(card),
+            self.modal_is_open(),
+            pane,
+        )
     }
 
     /// Where a slot's pane lives outside the workspace: the channel holding

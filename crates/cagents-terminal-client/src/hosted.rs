@@ -1013,6 +1013,12 @@ impl std::fmt::Debug for HostedTerminalHandle {
 }
 
 impl HostedTerminalHandle {
+    /// Returns whether `self` and `other` reference the exact same underlying
+    /// hosted handle allocation without locking.
+    #[cfg(feature = "ui")]
+    pub(crate) fn same_handle(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
     /// Attaches through the daemon at `socket`, which the caller has already
     /// proved ready; the worker's own connection is the attachment.
     pub fn connect_at(

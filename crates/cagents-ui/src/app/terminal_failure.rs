@@ -870,6 +870,48 @@ fn fresh_transcript(
         None => transcript_location::open_without_host(session.id),
     }
 }
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct TerminalDiagnosticsProps {
+    pub(super) diagnostic: Option<DiagnosticIntent>,
+    pub(super) no_transcript: bool,
+    pub(super) probe_pending: bool,
+    pub(super) transcript: Option<TranscriptIntent>,
+}
+
+pub(super) fn terminal_diagnostic_controls_view(
+    card: CardId,
+    props: &TerminalDiagnosticsProps,
+) -> Element<'static, Message> {
+    let intent = props.diagnostic.clone().map(Box::new);
+    let copy = crate::ui_controls::button::secondary("Copy details")
+        .id(card_control_id(card, "failure.copy"))
+        .on_press_maybe(
+            intent
+                .clone()
+                .map(|intent| Message::TerminalFailure(Action::Copy(intent))),
+        );
+    let transcript = props.transcript.clone().map(Box::new);
+    let available = transcript.is_some();
+    let folder = crate::ui_controls::button::secondary("Open transcript folder")
+        .instead("No transcript created", props.no_transcript)
+        .instead("Checking transcript…", props.probe_pending)
+        .instead("Transcript unavailable", !available)
+        .id(card_control_id(card, "failure.folder"));
+    let transcript_control = crate::ui_controls::owned(
+        transcript.clone(),
+        folder.on_press_maybe(
+            transcript.map(|intent| Message::TerminalFailure(Action::Reveal(intent))),
+        ),
+    );
+    widget::row::with_children(vec![
+        crate::ui_controls::owned(intent, copy),
+        transcript_control,
+    ])
+    .spacing(space::S)
+    .wrap()
+    .into()
+}
+
 impl Cagents {
     pub(super) fn terminal_details(&self, card: CardId) -> Option<Details> {
         let state = self
@@ -1139,44 +1181,21 @@ impl Cagents {
             .spacing(space::XS)
             .into()
     }
-    fn hash_diagnostic_intent(intent: &DiagnosticIntent, hasher: &mut impl std::hash::Hasher) {
-        use std::hash::Hash as _;
-        intent.source.hash_fields(hasher);
-        intent.incident.hash(hasher);
-        intent.code.hash(hasher);
-        intent.exit.is_some().hash(hasher);
-        if let Some(exit) = &intent.exit {
-            exit.code.hash(hasher);
-            exit.signal.hash(hasher);
-            exit.occurred_at_unix_ms.hash(hasher);
-        }
-    }
-
-    pub(super) fn hash_terminal_diagnostic_controls(
-        &self,
-        card: CardId,
-        hasher: &mut impl std::hash::Hasher,
-    ) {
-        use std::hash::Hash as _;
-        let diagnostic = self.diagnostic_intent(card);
-        diagnostic.is_some().hash(hasher);
-        if let Some(intent) = &diagnostic {
-            Self::hash_diagnostic_intent(intent, hasher);
-        }
+    pub(super) fn terminal_diagnostics_props(&self, card: CardId) -> TerminalDiagnosticsProps {
         let no_transcript = self.terminal_creation_without_transcript(card);
-        no_transcript.hash(hasher);
-        self.terminal_failure
+        let probe_pending = self
+            .terminal_failure
             .probes
             .get(&card)
-            .is_some_and(|probe| probe.pending)
-            .hash(hasher);
+            .is_some_and(|probe| probe.pending);
         let transcript = (!no_transcript)
             .then(|| self.transcript_intent(card))
             .flatten();
-        transcript.is_some().hash(hasher);
-        if let Some(intent) = &transcript {
-            Self::hash_diagnostic_intent(&intent.diagnostic, hasher);
-            intent.operation.hash(hasher);
+        TerminalDiagnosticsProps {
+            diagnostic: self.diagnostic_intent(card),
+            no_transcript,
+            probe_pending,
+            transcript,
         }
     }
 
@@ -1209,23 +1228,7 @@ impl Cagents {
     }
 
     pub(super) fn terminal_diagnostic_controls(&self, card: CardId) -> Element<'static, Message> {
-        let intent = self.diagnostic_intent(card).map(Box::new);
-        let copy = crate::ui_controls::button::secondary("Copy details")
-            .id(card_control_id(card, "failure.copy"))
-            .on_press_maybe(
-                intent
-                    .clone()
-                    .map(|intent| Message::TerminalFailure(Action::Copy(intent))),
-            );
-        widget::row::with_children(vec![
-            crate::ui_controls::owned(intent, copy),
-            self.terminal_transcript_control(card, |intent| {
-                Message::TerminalFailure(Action::Reveal(intent))
-            }),
-        ])
-        .spacing(space::S)
-        .wrap()
-        .into()
+        terminal_diagnostic_controls_view(card, &self.terminal_diagnostics_props(card))
     }
 
     pub(super) fn terminal_transcript_control(

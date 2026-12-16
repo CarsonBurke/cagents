@@ -44,15 +44,12 @@ impl Summary {
 
     /// The rail's tooltip: what it does, with the shortcut that does it,
     /// and what its marks say beneath.
-    pub(super) fn tip(
+    pub(super) fn tip_with_shortcut(
         &self,
-        shortcuts: &crate::settings::KeyboardShortcuts,
+        shortcut: Option<&str>,
     ) -> crate::interaction::RichTip<'static> {
-        let tip = workspace_widget::shortcut_tooltip_named(
-            workspace_widget::GlobalShortcut::ToggleInspector,
-            shortcuts,
-            "Show inspector",
-        );
+        let tip = crate::interaction::RichTip::new("Show inspector")
+            .shortcut_maybe(shortcut.map(str::to_owned));
         match self.marks() {
             Some(marks) => tip.note(marks),
             None => tip,
@@ -85,65 +82,87 @@ impl Cagents {
     /// content, on a narrow card of the inspector's own surface.
     pub(super) fn inspector_rail(&self, card: CardId) -> Element<'static, Message> {
         let summary = self.inspector_rail_summary(card);
-        let label = summary.label();
-        let tip = summary.tip(&self.settings.keyboard_shortcuts);
-        let mut marks: Vec<Element<'static, Message>> = vec![
-            widget::container(inspector_activity::status_mark(summary.glyph))
-                .center_x(Length::Fill)
-                .center_y(Length::Fixed(design::PRIMARY_CONTROL_SIZE))
-                .into(),
-        ];
-        if let Some(work) = summary.work {
-            marks.push(
-                widget::column::with_children(vec![
-                    crate::ui_controls::passive_icon(Icon::PullRequest, design::COMPACT_ICON_SIZE),
-                    crate::ui_controls::count_badge(
-                        work.to_string(),
-                        crate::ui_controls::CountTone::Neutral,
-                    ),
-                ])
-                .spacing(space::XXS)
-                .align_x(Alignment::Center)
-                .width(Length::Fill)
-                .into(),
-            );
-        }
-        let content = widget::column::with_children(marks)
-            .spacing(space::XS)
-            .width(Length::Fill);
-        let expand = (!self.modal_is_open()).then_some(Message::ExpandPaneInspector(card));
-        let button = widget::button::custom(content)
-            .name(label)
-            .id(self.pane_inspector_rail_id(card))
-            .class(crate::ui_controls::control_style(false, None))
-            .padding([space::XXS, 0.0])
-            .width(Length::Fill)
-            .on_press_maybe(expand.clone());
-        // Space presses it as Enter does.
-        let button = crate::interaction::focused_key(button, move |event| {
-            expand
-                .clone()
-                .filter(|_| crate::interaction::is_space_press(event))
-        });
-        // Beside the pane's edge, it shows its tooltip beside it, level with
-        // the pointer, rather than above it over the pane's header.
-        let button = crate::interaction::tooltip_beside(button, tip);
-        // The inspector's card, narrowed to its marks, where the open card
-        // would float.
-        widget::container(
-            design::floating_primary_layer(button)
-                .padding(pane_inspector::CARD_PADDING)
-                .width(Length::Fixed(RAIL_WIDTH)),
+        let shortcut = workspace_widget::primary_shortcut(
+            workspace_widget::GlobalShortcut::ToggleInspector,
+            &self.settings.keyboard_shortcuts,
+        );
+        inspector_rail_view(
+            card,
+            self.pane_inspector_rail_id(card),
+            &summary,
+            self.card_trailing_gap(card),
+            shortcut.as_deref(),
+            self.modal_is_open(),
         )
-        .padding(
-            Padding::ZERO
-                .top(pane_inspector::CARD_GAP)
-                .bottom(pane_inspector::CARD_GAP)
-                .left(pane_inspector::CARD_GAP)
-                .right(self.card_trailing_gap(card)),
-        )
-        .align_y(Alignment::Start)
-        .height(Length::Fill)
-        .into()
     }
+}
+
+pub(super) fn inspector_rail_view(
+    card: CardId,
+    id: widget::Id,
+    summary: &Summary,
+    trailing_gap: f32,
+    toggle_shortcut: Option<&str>,
+    modal_open: bool,
+) -> Element<'static, Message> {
+    let label = summary.label();
+    let tip = summary.tip_with_shortcut(toggle_shortcut);
+    let mut marks: Vec<Element<'static, Message>> = vec![
+        widget::container(inspector_activity::status_mark(summary.glyph))
+            .center_x(Length::Fill)
+            .center_y(Length::Fixed(design::PRIMARY_CONTROL_SIZE))
+            .into(),
+    ];
+    if let Some(work) = summary.work {
+        marks.push(
+            widget::column::with_children(vec![
+                crate::ui_controls::passive_icon(Icon::PullRequest, design::COMPACT_ICON_SIZE),
+                crate::ui_controls::count_badge(
+                    work.to_string(),
+                    crate::ui_controls::CountTone::Neutral,
+                ),
+            ])
+            .spacing(space::XXS)
+            .align_x(Alignment::Center)
+            .width(Length::Fill)
+            .into(),
+        );
+    }
+    let content = widget::column::with_children(marks)
+        .spacing(space::XS)
+        .width(Length::Fill);
+    let expand = (!modal_open).then_some(Message::ExpandPaneInspector(card));
+    let button = widget::button::custom(content)
+        .name(label)
+        .id(id)
+        .class(crate::ui_controls::control_style(false, None))
+        .padding([space::XXS, 0.0])
+        .width(Length::Fill)
+        .on_press_maybe(expand.clone());
+    // Space presses it as Enter does.
+    let button = crate::interaction::focused_key(button, move |event| {
+        expand
+            .clone()
+            .filter(|_| crate::interaction::is_space_press(event))
+    });
+    // Beside the pane's edge, it shows its tooltip beside it, level with
+    // the pointer, rather than above it over the pane's header.
+    let button = crate::interaction::tooltip_beside(button, tip);
+    // The inspector's card, narrowed to its marks, where the open card
+    // would float.
+    widget::container(
+        design::floating_primary_layer(button)
+            .padding(pane_inspector::CARD_PADDING)
+            .width(Length::Fixed(RAIL_WIDTH)),
+    )
+    .padding(
+        Padding::ZERO
+            .top(pane_inspector::CARD_GAP)
+            .bottom(pane_inspector::CARD_GAP)
+            .left(pane_inspector::CARD_GAP)
+            .right(trailing_gap),
+    )
+    .align_y(Alignment::Start)
+    .height(Length::Fill)
+    .into()
 }

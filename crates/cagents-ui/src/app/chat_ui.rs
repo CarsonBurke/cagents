@@ -24,6 +24,28 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
+pub(super) fn terminal_switch_progress_view() -> Element<'static, Message> {
+    widget::container(
+        widget::row::with_children(vec![
+            crate::ui_controls::activity_spinner(16.0, design::accent_color),
+            design::body("Switching to native chat…").into(),
+        ])
+        .spacing(space::S)
+        .align_y(Alignment::Center),
+    )
+    .class(cosmic::theme::Container::custom(|theme| {
+        let component = &theme.cosmic().background(false).component;
+        iced::widget::container::Style {
+            text_color: Some(component.on.into()),
+            background: Some(iced::Background::Color(component.base.into())),
+            ..Default::default()
+        }
+    }))
+    .padding([space::S, space::M])
+    .width(Length::Fill)
+    .into()
+}
+
 pub(super) const WAITING_FOR_WORKSPACE: &str = "Waiting for the shared workspace";
 /// What a conversation's controls say while the shared workspace holds
 /// what they start or change back.
@@ -16534,34 +16556,13 @@ impl Cagents {
     }
     /// Shown over a terminal while it is being switched to native chat, which
     /// can take as long as the daemon does to answer.
+    #[cfg(test)]
     pub(super) fn terminal_switch_progress(
         &self,
         card: CardId,
     ) -> Option<Element<'static, Message>> {
-        if !self.terminal_switch_pending(card) {
-            return None;
-        }
-        Some(
-            widget::container(
-                widget::row::with_children(vec![
-                    crate::ui_controls::activity_spinner(16.0, design::accent_color),
-                    design::body("Switching to native chat…").into(),
-                ])
-                .spacing(space::S)
-                .align_y(Alignment::Center),
-            )
-            .class(cosmic::theme::Container::custom(|theme| {
-                let component = &theme.cosmic().background(false).component;
-                iced::widget::container::Style {
-                    text_color: Some(component.on.into()),
-                    background: Some(iced::Background::Color(component.base.into())),
-                    ..Default::default()
-                }
-            }))
-            .padding([space::S, space::M])
-            .width(Length::Fill)
-            .into(),
-        )
+        self.terminal_switch_pending(card)
+            .then(terminal_switch_progress_view)
     }
     pub(super) fn chat_has_parked_runtime(&self, card: CardId) -> bool {
         self.chat_ui.parked.contains_key(&card)

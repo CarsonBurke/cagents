@@ -1572,6 +1572,16 @@ impl<'a, Message: 'static> CardElement<'a, Message> {
         }
     }
 
+    /// Builds a retained card entry whose pure function pointer `build` cannot
+    /// capture state outside `props`, so `D: PartialEq` is enforced by the
+    /// compiler as the exact invalidation contract.
+    pub fn retained_pure<D: PartialEq + 'static>(
+        props: D,
+        build: fn(&D) -> Element<'static, Message>,
+    ) -> Self {
+        Self::Live(crate::retained_subtree::view_pure(props, build))
+    }
+
     /// Converts this card entry into its inner widget element.
     pub fn into_element(self) -> Element<'a, Message> {
         match self {

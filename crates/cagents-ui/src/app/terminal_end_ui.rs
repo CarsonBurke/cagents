@@ -257,15 +257,6 @@ impl std::fmt::Debug for TerminalSource {
     }
 }
 
-pub(super) fn hash_launch_recipe(launch: &LaunchRecipe, hasher: &mut impl std::hash::Hasher) {
-    use std::hash::Hash as _;
-    launch.program.hash(hasher);
-    launch.arguments.hash(hasher);
-    launch.working_directory.hash(hasher);
-    launch.environment.hash(hasher);
-    launch.unset_environment.hash(hasher);
-}
-
 impl TerminalSource {
     fn new(card: CardId, session: &TerminalSession) -> Self {
         Self {
@@ -273,13 +264,6 @@ impl TerminalSource {
             terminal: session.id,
             launch: session.launch.clone(),
         }
-    }
-
-    pub(super) fn hash_fields(&self, hasher: &mut impl std::hash::Hasher) {
-        use std::hash::Hash as _;
-        self.card.hash(hasher);
-        self.terminal.hash(hasher);
-        hash_launch_recipe(&self.launch, hasher);
     }
 
     pub(super) fn current(app: &Cagents, card: CardId) -> Option<Self> {
@@ -326,6 +310,130 @@ impl OutputIntent {
             Err(()) => Task::none(),
         }
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct EndedTerminalActionsProps {
+    pub(super) process_name: String,
+    pub(super) relaunch: TerminalRelaunch,
+    pub(super) relaunch_explanation: String,
+    pub(super) may_open_conversation: bool,
+    pub(super) diagnostics: super::terminal_failure::TerminalDiagnosticsProps,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct EndedTimeCaption {
+    pub(super) label: String,
+    pub(super) tooltip: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct EndedTerminalFooterProps {
+    pub(super) report: TerminalEndReport,
+    /// Preformatted relative time caption and full-timestamp tooltip computed
+    /// outside the pure builder so minute/hour/midnight/timezone transitions
+    /// invalidate automatically and the pure builder never reads wall clock.
+    pub(super) ended_time: Option<EndedTimeCaption>,
+    pub(super) output_intent: Option<OutputIntent>,
+    pub(super) actions: Option<EndedTerminalActionsProps>,
+}
+
+pub(super) fn ended_terminal_footer_view<'a>(
+    card: CardId,
+    props: &EndedTerminalFooterProps,
+) -> Element<'a, Message> {
+    let mut summary: Vec<Element<'a, Message>> = vec![
+        crate::ui_controls::badge(props.report.status.clone(), props.report.outcome.tone()),
+        design::heading(props.report.headline.clone())
+            .wrapping(cosmic::iced::widget::text::Wrapping::None)
+            .into(),
+    ];
+    if let Some(ended_time) = &props.ended_time {
+        summary.push(crate::interaction::tooltip(
+            design::caption(ended_time.label.clone())
+                .wrapping(cosmic::iced::widget::text::Wrapping::None),
+            ended_time.tooltip.clone(),
+        ));
+    }
+    let summary = widget::row::with_children(summary)
+        .spacing(space::M)
+        .align_y(Alignment::Center);
+
+    let mut actions: Vec<Element<'a, Message>> = Vec::with_capacity(3);
+    if let Some(intent) = props.output_intent.clone().map(Box::new) {
+        actions.push(crate::ui_controls::owned(
+            intent.clone(),
+            crate::ui_controls::icon_button(Icon::OpenFile, "Open saved output")
+                .on_press(Message::OpenTerminalOutput(intent))
+                .id(card_control_id(card, "ended.output")),
+        ));
+    }
+    if let Some(action_props) = &props.actions {
+        actions.push(
+            crate::ui_controls::button::secondary("Close")
+                .id(card_control_id(card, "ended.close"))
+                .name(format!("Close {}", action_props.process_name))
+                .on_press(Message::CloseCard(card))
+                .into(),
+        );
+        // The final screen keeps keyboard focus, and Enter there presses
+        // this; the tooltip is where that is said without crowding the row.
+        actions.push(crate::interaction::tooltip(
+            crate::ui_controls::button::primary(action_props.relaunch.label())
+                .keep_room_for(
+                    action_props
+                        .may_open_conversation
+                        .then_some(TerminalRelaunch::OpenConversation.label()),
+                )
+                .id(card_control_id(card, "ended.relaunch"))
+                .on_press(action_props.relaunch.message(card)),
+            crate::interaction::RichTip::new(action_props.relaunch_explanation.clone())
+                .shortcut("Enter"),
+        ));
+    }
+
+    let mut rows: Vec<Element<'a, Message>> = vec![
+        widget::row::with_children(vec![
+            widget::container(summary)
+                .width(Length::Fill)
+                .clip(true)
+                .into(),
+            widget::row::with_children(actions)
+                .spacing(space::S)
+                .align_y(Alignment::Center)
+                .into(),
+        ])
+        .spacing(space::L)
+        .align_y(Alignment::Center)
+        .into(),
+    ];
+    // The pane's own controls draw the same named diagnostics; drawn
+    // twice in one tree, their state would be shared between both.
+    if let Some(action_props) = &props.actions {
+        rows.push(super::terminal_failure::terminal_diagnostic_controls_view(
+            card,
+            &action_props.diagnostics,
+        ));
+    }
+
+    widget::container(widget::column::with_children(rows).spacing(space::S))
+        .padding([space::S, space::L])
+        .width(Length::Fill)
+        // A narrow card gives the summary up first, then clips the actions
+        // rather than spilling them over its neighbour.
+        .clip(true)
+        .class(cosmic::theme::Container::custom(|theme| {
+            widget::container::Style {
+                background: Some(iced::Background::Color(design::raised(theme))),
+                border: iced::Border {
+                    color: design::hairline(theme),
+                    width: design::BORDER_WIDTH,
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+        }))
+        .into()
 }
 
 impl Cagents {
@@ -483,36 +591,41 @@ impl Cagents {
         Task::none()
     }
 
-    pub(super) fn hash_ended_terminal_footer(
+    pub(super) fn ended_terminal_footer_props(
         &self,
         card: CardId,
         session: &TerminalSession,
         pane_offers_actions: bool,
-        hasher: &mut impl std::hash::Hasher,
-    ) {
-        use std::hash::Hash as _;
+    ) -> EndedTerminalFooterProps {
         let report = terminal_end_report(session);
-        report.status.hash(hasher);
-        report.headline.hash(hasher);
-        std::mem::discriminant(&report.outcome).hash(hasher);
-        report.at_unix_ms.hash(hasher);
-        if report.at_unix_ms.is_some_and(|at| at > 0) {
-            // `time_caption(&Calendar::now(), at)` formats relative to today's
-            // local date ("Today at …", "Yesterday at …").
-            let today = jiff::Zoned::now().date();
-            (today.year(), today.month(), today.day()).hash(hasher);
-        }
-        session.id.hash(hasher);
-        hash_launch_recipe(&session.launch, hasher);
-        session.transcript_path.hash(hasher);
-        pane_offers_actions.hash(hasher);
-        if !pane_offers_actions {
+        let ended_time = report
+            .at_unix_ms
+            .filter(|at| *at > 0)
+            .and_then(|at| u64::try_from(at).ok())
+            .and_then(crate::ui_controls::timestamp_ms)
+            .map(|at| {
+                let calendar = crate::ui_controls::Calendar::now();
+                EndedTimeCaption {
+                    label: calendar.recent(at).text,
+                    tooltip: calendar.full(at),
+                }
+            });
+        let output_intent = OutputIntent::new(card, session);
+        let actions = (!pane_offers_actions).then(|| {
             let relaunch = self.terminal_relaunch(card, session);
-            std::mem::discriminant(&relaunch).hash(hasher);
-            self.terminal_relaunch_may_open_conversation(card, session)
-                .hash(hasher);
-            terminal_process_name(session).as_ref().hash(hasher);
-            self.hash_terminal_diagnostic_controls(card, hasher);
+            EndedTerminalActionsProps {
+                process_name: terminal_process_name(session).into_owned(),
+                relaunch,
+                relaunch_explanation: relaunch.explanation(session),
+                may_open_conversation: self.terminal_relaunch_may_open_conversation(card, session),
+                diagnostics: self.terminal_diagnostics_props(card),
+            }
+        });
+        EndedTerminalFooterProps {
+            report,
+            ended_time,
+            output_intent,
+            actions,
         }
     }
 
@@ -521,106 +634,17 @@ impl Cagents {
     /// or one a Retry is checking, the pane's own controls already offer
     /// Close, the next attempt and the diagnostics, so the footer keeps only
     /// how the process ended and its saved output.
+    #[cfg(test)]
     pub(super) fn ended_terminal_footer<'a>(
         &self,
         card: CardId,
         session: &TerminalSession,
         pane_offers_actions: bool,
     ) -> Element<'a, Message> {
-        let report = terminal_end_report(session);
-        let relaunch = self.terminal_relaunch(card, session);
-
-        let mut summary: Vec<Element<'a, Message>> = vec![
-            crate::ui_controls::badge(report.status, report.outcome.tone()),
-            design::heading(report.headline)
-                .wrapping(cosmic::iced::widget::text::Wrapping::None)
-                .into(),
-        ];
-        if let Some(at) = report
-            .at_unix_ms
-            .filter(|at| *at > 0)
-            .and_then(|at| u64::try_from(at).ok())
-            .and_then(crate::ui_controls::timestamp_ms)
-        {
-            summary.push(crate::ui_controls::time_caption(
-                &crate::ui_controls::Calendar::now(),
-                at,
-            ));
-        }
-        let summary = widget::row::with_children(summary)
-            .spacing(space::M)
-            .align_y(Alignment::Center);
-
-        let mut actions: Vec<Element<'a, Message>> = Vec::with_capacity(3);
-        if let Some(intent) = OutputIntent::new(card, session).map(Box::new) {
-            actions.push(crate::ui_controls::owned(
-                intent.clone(),
-                crate::ui_controls::icon_button(Icon::OpenFile, "Open saved output")
-                    .on_press(Message::OpenTerminalOutput(intent))
-                    .id(card_control_id(card, "ended.output")),
-            ));
-        }
-        if !pane_offers_actions {
-            actions.push(
-                crate::ui_controls::button::secondary("Close")
-                    .id(card_control_id(card, "ended.close"))
-                    .name(format!("Close {}", terminal_process_name(session)))
-                    .on_press(Message::CloseCard(card))
-                    .into(),
-            );
-            // The final screen keeps keyboard focus, and Enter there presses
-            // this; the tooltip is where that is said without crowding the row.
-            actions.push(crate::interaction::tooltip(
-                crate::ui_controls::button::primary(relaunch.label())
-                    .keep_room_for(
-                        self.terminal_relaunch_may_open_conversation(card, session)
-                            .then_some(TerminalRelaunch::OpenConversation.label()),
-                    )
-                    .id(card_control_id(card, "ended.relaunch"))
-                    .on_press(relaunch.message(card)),
-                crate::interaction::RichTip::new(relaunch.explanation(session)).shortcut("Enter"),
-            ));
-        }
-
-        let mut rows: Vec<Element<'a, Message>> = vec![
-            widget::row::with_children(vec![
-                widget::container(summary)
-                    .width(Length::Fill)
-                    .clip(true)
-                    .into(),
-                widget::row::with_children(actions)
-                    .spacing(space::S)
-                    .align_y(Alignment::Center)
-                    .into(),
-            ])
-            .spacing(space::L)
-            .align_y(Alignment::Center)
-            .into(),
-        ];
-        // The pane's own controls draw the same named diagnostics; drawn
-        // twice in one tree, their state would be shared between both.
-        if !pane_offers_actions {
-            rows.push(self.terminal_diagnostic_controls(card));
-        }
-
-        widget::container(widget::column::with_children(rows).spacing(space::S))
-            .padding([space::S, space::L])
-            .width(Length::Fill)
-            // A narrow card gives the summary up first, then clips the actions
-            // rather than spilling them over its neighbour.
-            .clip(true)
-            .class(cosmic::theme::Container::custom(|theme| {
-                widget::container::Style {
-                    background: Some(iced::Background::Color(design::raised(theme))),
-                    border: iced::Border {
-                        color: design::hairline(theme),
-                        width: design::BORDER_WIDTH,
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                }
-            }))
-            .into()
+        ended_terminal_footer_view(
+            card,
+            &self.ended_terminal_footer_props(card, session, pane_offers_actions),
+        )
     }
 
     /// What an ended card shows where its final screen would be, while the
