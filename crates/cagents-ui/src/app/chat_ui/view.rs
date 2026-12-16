@@ -112,6 +112,7 @@ fn transition_status(transition: ViewTransition<'_>, card: CardId) -> Element<'s
             },
         ),
         ViewTransition::Connecting => "Connecting to this conversation…".into(),
+        ViewTransition::Resuming => "Resuming conversation…".into(),
         ViewTransition::Returning => "Returning this conversation to its terminal…".into(),
         ViewTransition::Closing => "Closing this conversation…".into(),
         ViewTransition::WaitingForWorkspace => WAITING_FOR_WORKSPACE.into(),
@@ -4373,8 +4374,14 @@ impl Runtime {
     /// full time for its tooltip.
     pub(super) fn closing_caption(&self) -> Option<(String, String)> {
         let snapshot = &self.snapshot;
+        let idle = snapshot.activity() == crate::agent::ActivityState::Idle
+            || (self.silently_parked()
+                && !snapshot.busy
+                && !snapshot.waiting
+                && snapshot.requests.is_empty()
+                && !snapshot.is_working());
         if snapshot.has_later
-            || snapshot.activity() != crate::agent::ActivityState::Idle
+            || !idle
             || !snapshot.queued_messages.is_empty()
             || self.queued.is_some()
             || !self.followups.is_empty()
@@ -5904,8 +5911,11 @@ impl Runtime {
             .into();
         // A draft starting for its first message says so on the message
         // itself.
-        // A resume says so on its own control, beside what it is resuming.
-        if transitioning && self.queued.is_none() && !matches!(transition, ViewTransition::Resuming)
+        // An explicit resume says so on its own stopped control, whereas a
+        // silently parked conversation wakes with a subtle inline status.
+        if transitioning
+            && self.queued.is_none()
+            && (!matches!(transition, ViewTransition::Resuming) || self.silently_parked())
         {
             content.push(transition_status(transition, target.card));
         }
@@ -5948,7 +5958,8 @@ impl Runtime {
             );
         } else if !waiting_for_account_home
             && (self.start_blocked.is_some()
-                || ((self.disconnected || self.provider_stopped()) && self.auth_error().is_none()))
+                || ((self.disconnected || (self.provider_stopped() && !self.silently_parked()))
+                    && self.auth_error().is_none()))
         {
             content.push(self.stopped_controls(
                 transitioning,
@@ -8221,10 +8232,11 @@ impl Runtime {
             ));
         }
         if own && let Some(mode) = &self.snapshot.fast_mode {
+            let parked = self.silently_parked();
             let available = !self.disconnected
-                && !self.provider_stopped()
+                && (!self.provider_stopped() || parked)
                 && self.queued.is_none()
-                && self.snapshot.ready
+                && (self.snapshot.ready || parked)
                 && self.snapshot.capabilities.fast_mode
                 && self.snapshot.read_only_reason.is_none()
                 && mode.changeable();

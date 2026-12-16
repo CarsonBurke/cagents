@@ -1499,6 +1499,9 @@ while next_frame; do
                 # before the final record, so a long answer grows across cuts.
                 if [ "$stream_reply" = 1 ] && [ -s "$reply" ]; then
                     if ! stream_reply_turn; then continue; fi
+                elif [ -f "$config/fixture-ephemeral-5m-cache" ]; then
+                    jq -cn --arg id "fixture-message-$turn" \
+                        '{type:"stream_event",event:{type:"message_start",message:{id:$id,role:"assistant",usage:{input_tokens:4200,cache_creation_input_tokens:4200,cache_read_input_tokens:0,cache_creation:{ephemeral_5m_input_tokens:4200}}}}}'
                 fi
                 assistant=$(jq -cn --arg turn "$turn" --rawfile text "$reply" \
                     --arg default "I’m checking the submission logs and comparing the failed run with the last successful version." \

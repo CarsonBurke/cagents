@@ -4809,6 +4809,33 @@ impl RestoredWaiting {
 const CAPACITY_GUIDANCE: &str =
     "Close a chat you have finished with, then retry. Your message and conversation are kept.";
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum IdleResumeAction {
+    /// Submit the composer draft (prompt, slash command, or `/btw` side question).
+    Submit { revision: u64, mode: PromptMode },
+    /// Apply a permission mode chosen from the mode picker or `+` menu Plan toggle.
+    PermissionMode { mode: String, remember: bool },
+    /// Send a provider command once the resumed provider is live and ready.
+    Command(Command),
+}
+
+fn command_wakes_parked_chat(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::Prompt { .. }
+            | Command::Slash { .. }
+            | Command::Compact
+            | Command::Branch { .. }
+            | Command::ListBranches
+            | Command::SetModel { .. }
+            | Command::SetFastMode { .. }
+            | Command::SetPermissionMode { .. }
+            | Command::UpdatePermissionSettings { .. }
+            | Command::DismissPermissionDenial { .. }
+            | Command::SetInterruptMode { .. }
+    )
+}
+
 /// A plan waiting for the reader's answer: its Markdown, parsed once when it
 /// arrives rather than on every frame, with the text it was parsed from, and
 /// what the reader is writing should change.
@@ -4883,8 +4910,8 @@ pub(super) struct Runtime {
     /// Whether each subagent status counts has a row in the transcript, for
     /// the snapshot and grouping it was read from.
     helper_rows: std::cell::RefCell<Option<(std::sync::Weak<Snapshot>, revised::Stamp, bool)>>,
-    /// The composer revision and send mode awaiting an exact idle resume.
-    idle_resume_send: Option<(Target, u64, PromptMode)>,
+    /// The user action awaiting an exact idle resume of a silently parked chat.
+    idle_resume: Option<(Target, IdleResumeAction)>,
     /// The first message of a draft, while its conversation starts.
     queued: Option<Queued>,
     /// Messages held here for the next turn, oldest first.
@@ -6791,7 +6818,7 @@ impl Runtime {
             view_refused: None,
             close_refusal: None,
             resume_failed: false,
-            idle_resume_send: None,
+            idle_resume: None,
             terminal_handoff_stopped: false,
             start_blocked: None,
             update_wait: UpdateWait::default(),
@@ -7196,11 +7223,26 @@ impl Runtime {
         self.terminal_handoff_stopped || self.resume_failed || self.snapshot.exited
     }
 
-    fn can_send_after_idle_resume(&self) -> bool {
+    /// Whether the provider was cleanly parked while idle and can wake in place
+    /// transparently on the next user action without showing stopped/resume
+    /// recovery controls.
+    pub(super) fn silently_parked(&self) -> bool {
         self.snapshot.provider_parked
             && self.resumes_in_place()
             && !self.resume_failed
-            && self.commands.is_idle()
+            && !self.disconnected
+            && !self.closed_elsewhere
+            && self.start_blocked.is_none()
+            && !self.capacity_refused()
+            && self.auth_error().is_none()
+            && !self.terminal_handoff_stopped
+            && !self.has_connected_saved_history(&self.snapshot)
+            && !self.offers_fresh_conversation()
+            && self.snapshot.read_only_reason.is_none()
+    }
+
+    pub(super) fn can_send_after_idle_resume(&self) -> bool {
+        self.silently_parked()
     }
 
     /// A conversation attached to here whose first start has yet to finish. Its
@@ -7249,9 +7291,10 @@ impl Runtime {
     /// press is never dropped for a reason they don't show.
     pub(super) fn can_fork(&self, transitioning: bool) -> bool {
         let snapshot = &self.snapshot;
+        let parked = self.silently_parked();
         self.composer_available(transitioning)
-            && snapshot.ready
-            && !snapshot.exited
+            && (snapshot.ready || parked)
+            && (!snapshot.exited || parked)
             && snapshot.read_only_reason.is_none()
             && snapshot.capabilities.branch
             && self.commands.is_idle()
@@ -7263,11 +7306,14 @@ impl Runtime {
     /// one, as the paperclip it replaced stayed visible but disabled.
     pub(super) fn composer_action_rows(&self, transitioning: bool) -> Vec<(ComposerRow, bool)> {
         let snapshot = &self.snapshot;
+        let parked = self.silently_parked();
         let available = self.composer_available(transitioning);
-        let commands =
-            available && snapshot.ready && !snapshot.busy && snapshot.read_only_reason.is_none();
+        let commands = available
+            && (snapshot.ready || parked)
+            && !snapshot.busy
+            && snapshot.read_only_reason.is_none();
         let attach = !transitioning
-            && (!self.provider_stopped() || self.has_connected_saved_history(snapshot))
+            && (!self.provider_stopped() || parked || self.has_connected_saved_history(snapshot))
             && !self.closed_elsewhere
             && !self.disconnected
             && self.queued.is_none();
@@ -11494,7 +11540,9 @@ impl Cagents {
             return self.handle_chat_ui(Action::DismissPicker(target, opener));
         }
         let permission_controls = runtime.permission_controls(
-            !runtime.disconnected && !runtime.snapshot.exited && runtime.queued.is_none(),
+            !runtime.disconnected
+                && (!runtime.snapshot.exited || runtime.silently_parked())
+                && runtime.queued.is_none(),
         );
         let opening_accounts = matches!(action, Action::AccountPicker(_, true));
         let mut focus = match &action {
@@ -11611,7 +11659,7 @@ impl Cagents {
             runtime.permission_controls(
                 !self.chat_start_pending(card)
                     && !runtime.disconnected
-                    && !runtime.snapshot.exited
+                    && (!runtime.snapshot.exited || runtime.silently_parked())
                     && runtime.queued.is_none(),
             )
         };
@@ -20030,6 +20078,49 @@ impl Cagents {
             .unwrap_or_else(Task::none)
     }
 
+    /// Wakes a silently parked conversation and queues `pending` to run once
+    /// the resumed provider is live and ready.
+    pub(super) fn wake_parked_chat(
+        &mut self,
+        target: Target,
+        pending: IdleResumeAction,
+    ) -> Task<Message> {
+        let reconnect = self.handle_chat_ui(Action::Reconnect(target));
+        if let Some(Phase::Starting(attempt)) = self.chat_ui.phases.get(&target.card)
+            && attempt.intent == chat::Intent::Resume
+        {
+            let attempted = attempt.target;
+            if let Some(runtime) = self.chat_runtime_mut(target) {
+                runtime.idle_resume = Some((attempted, pending));
+            }
+        }
+        reconnect
+    }
+
+    fn dispatch_idle_resume(&mut self, target: Target, pending: IdleResumeAction) -> Task<Message> {
+        match pending {
+            IdleResumeAction::Submit { revision, mode } => {
+                let same_draft = self
+                    .chat_runtime(target)
+                    .is_some_and(|runtime| runtime.revision == revision);
+                if same_draft {
+                    self.handle_chat_ui(Action::Submit(target, mode))
+                } else {
+                    Task::none()
+                }
+            }
+            IdleResumeAction::PermissionMode { mode, remember } => {
+                if let Some(runtime) = self.chat_runtime_mut(target) {
+                    runtime.mode_to_remember = remember.then(|| mode.clone());
+                }
+                self.chat_send(target, Command::SetPermissionMode { mode }, false)
+            }
+            IdleResumeAction::Command(command) => {
+                self.handle_chat_ui(Action::Command(target, command))
+            }
+        }
+    }
+
     /// Sends a model or permission `command` chosen in `target`'s pane, or
     /// says at its composer why the conversation can't take it now.
     fn send_chat_choice(&mut self, target: Target, command: Command) -> Task<Message> {
@@ -20043,6 +20134,12 @@ impl Cagents {
                 runtime.note_attempt(refusal);
             }
             return Task::none();
+        }
+        if self
+            .chat_runtime(target)
+            .is_some_and(Runtime::can_send_after_idle_resume)
+        {
+            return self.wake_parked_chat(target, IdleResumeAction::Command(command));
         }
         self.chat_send(target, command, false)
     }
@@ -20064,7 +20161,7 @@ impl Cagents {
         }
         if runtime.disconnected
             || runtime.handle().is_none()
-            || (permissions && runtime.provider_stopped())
+            || (permissions && runtime.provider_stopped() && !runtime.silently_parked())
         {
             let fresh = self.chat_offers_fresh_conversation(target.card);
             return Some(match runtime.way_back("choose again", fresh) {
@@ -22209,12 +22306,11 @@ impl Cagents {
                                 .history_chat_readers
                                 .remove(&target.card);
                         }
-                        let confirmed_idle_resume = resumed_source.is_some()
-                            || (attempt.intent == chat::Intent::Resume
-                                && session.id == attempt.session.id
-                                && snapshot.session_id == attempt.session.launch.session_id
-                                && snapshot.ready
-                                && !snapshot.exited);
+                        let confirmed_idle_resume = !snapshot.exited
+                            && (resumed_source.is_some()
+                                || (attempt.intent == chat::Intent::Resume
+                                    && session.id == attempt.session.id
+                                    && snapshot.session_id == attempt.session.launch.session_id));
                         self.chat_ui.explicit_starts.remove(&target.card);
                         self.resolve_notice(NoticeKey::ChatAttach(target.card));
                         if account_source.is_some()
@@ -22307,25 +22403,40 @@ impl Cagents {
                             // is taken back.
                             self.note_cancelled_account_send(target);
                         }
-                        let idle_resume_mode = match self.cards.get_mut(&target.card) {
-                            Some(CardRuntime::Chat(runtime)) if confirmed_idle_resume => runtime
-                                .idle_resume_send
-                                .take()
-                                .filter(|(attempt, revision, _)| {
-                                    !disconnected
-                                        && *attempt == target
-                                        && *revision == runtime.revision
-                                })
-                                .map(|(_, _, mode)| mode),
+                        let idle_resume_action = match self.cards.get_mut(&target.card) {
+                            Some(CardRuntime::Chat(runtime))
+                                if confirmed_idle_resume && !disconnected =>
+                            {
+                                let matches = runtime
+                                    .idle_resume
+                                    .as_ref()
+                                    .is_some_and(|(attempt_target, _)| *attempt_target == target);
+                                if !matches {
+                                    runtime.idle_resume = None;
+                                    None
+                                } else if runtime.snapshot.ready {
+                                    runtime.idle_resume.take().map(|(_, pending)| pending)
+                                } else {
+                                    // Wait for the resumed provider's first ready Wake::Changed.
+                                    None
+                                }
+                            }
+                            Some(CardRuntime::Chat(runtime)) => {
+                                runtime.idle_resume = None;
+                                None
+                            }
                             _ => None,
                         };
                         let automatic_mode = automatic_submit
                             .filter(|send| !disconnected && send.cancelled.is_none())
                             .and_then(|send| self.automatic_send_after_switch(target, send));
-                        let submitted = automatic_mode
-                            .or(idle_resume_mode)
-                            .map(|mode| self.handle_chat_ui(Action::Submit(target, mode)))
-                            .unwrap_or_else(Task::none);
+                        let submitted = if let Some(mode) = automatic_mode {
+                            self.handle_chat_ui(Action::Submit(target, mode))
+                        } else if let Some(pending) = idle_resume_action {
+                            self.dispatch_idle_resume(target, pending)
+                        } else {
+                            Task::none()
+                        };
                         // The focused pane's input takes the keyboard once it
                         // is drawn, unless the person chose another control
                         // while it attached. An attachment that finishes
@@ -22649,6 +22760,9 @@ impl Cagents {
                             // the actor the resume may already have ended.
                             runtime.resume_failed = attempt.intent == chat::Intent::Resume
                                 && runtime.resumes_in_place();
+                            runtime
+                                .idle_resume
+                                .take_if(|(attempt_target, _)| *attempt_target == target);
                             runtime.set_disconnected(!runtime.resume_failed);
                             self.observe_agent_activity_for_card(target.card, None);
                             Task::none()
@@ -23066,6 +23180,9 @@ impl Cagents {
                         }
                     }
                     if let Wake::Disconnected(error) = wake {
+                        runtime
+                            .idle_resume
+                            .take_if(|(attempt_target, _)| *attempt_target == target);
                         runtime.set_disconnected(true);
                         runtime.error = Some(error);
                         runtime.side_question_lost();
@@ -23157,6 +23274,20 @@ impl Cagents {
                         let restored_waiting = runtime.restore_exited_queue();
                         let queue_changed =
                             before.queued_messages != runtime.snapshot.queued_messages;
+                        let deferred_idle_resume =
+                            if runtime.snapshot.exited || runtime.disconnected {
+                                runtime
+                                    .idle_resume
+                                    .take_if(|(attempt_target, _)| *attempt_target == target);
+                                None
+                            } else if runtime.snapshot.ready {
+                                runtime
+                                    .idle_resume
+                                    .take_if(|(attempt_target, _)| *attempt_target == target)
+                                    .map(|(_, pending)| pending)
+                            } else {
+                                None
+                            };
                         let fork = if runtime.fork_requested
                             && runtime.snapshot.forked != runtime.fork_seen
                         {
@@ -23227,6 +23358,9 @@ impl Cagents {
                             self.next_chat_command(target),
                             self.dispatch_queued(target),
                             self.resume_history_navigation(target),
+                            deferred_idle_resume.map_or_else(Task::none, |pending| {
+                                self.dispatch_idle_resume(target, pending)
+                            }),
                             fork.map_or_else(Task::none, |session| {
                                 self.place_chat_fork(target, session)
                             }),
@@ -23287,6 +23421,9 @@ impl Cagents {
                         {
                             return self.revert_chat_draft(target, Some(error));
                         }
+                        runtime
+                            .idle_resume
+                            .take_if(|(attempt_target, _)| *attempt_target == target);
                         runtime.set_disconnected(true);
                         runtime.error = Some(error);
                         runtime.side_question_lost();
@@ -23783,16 +23920,8 @@ impl Cagents {
                 }
                 if runtime.can_send_after_idle_resume() {
                     let revision = runtime.revision;
-                    let reconnect = self.handle_chat_ui(Action::Reconnect(target));
-                    if let Some(Phase::Starting(attempt)) = self.chat_ui.phases.get(&target.card)
-                        && attempt.intent == chat::Intent::Resume
-                    {
-                        let attempted = attempt.target;
-                        if let Some(runtime) = self.chat_runtime_mut(target) {
-                            runtime.idle_resume_send = Some((attempted, revision, mode));
-                        }
-                    }
-                    return reconnect;
+                    return self
+                        .wake_parked_chat(target, IdleResumeAction::Submit { revision, mode });
                 }
                 // A confirmed update holds new turns: the prompt waits in
                 // the queue like any other until the update is installed.
@@ -24104,7 +24233,14 @@ impl Cagents {
                 }
             }
             Action::PermissionSetting(target, update) => {
-                return self.chat_send(target, Command::UpdatePermissionSettings { update }, false);
+                let command = Command::UpdatePermissionSettings { update };
+                if self
+                    .chat_runtime(target)
+                    .is_some_and(Runtime::can_send_after_idle_resume)
+                {
+                    return self.wake_parked_chat(target, IdleResumeAction::Command(command));
+                }
+                return self.chat_send(target, command, false);
             }
             Action::PermissionRetry(target, id) => {
                 let Some(runtime) = self.chat_runtime_mut(target) else {
@@ -24131,11 +24267,14 @@ impl Cagents {
                 }
             }
             Action::PermissionDismiss(target, tool_use_id) => {
-                return self.chat_send(
-                    target,
-                    Command::DismissPermissionDenial { tool_use_id },
-                    false,
-                );
+                let command = Command::DismissPermissionDenial { tool_use_id };
+                if self
+                    .chat_runtime(target)
+                    .is_some_and(Runtime::can_send_after_idle_resume)
+                {
+                    return self.wake_parked_chat(target, IdleResumeAction::Command(command));
+                }
+                return self.chat_send(target, command, false);
             }
             Action::Files(target, request, result) => {
                 if let Some(runtime) = self.chat_runtime_mut(target)
@@ -24266,6 +24405,13 @@ impl Cagents {
                     && let Some(runtime) = self.chat_runtime_mut(target)
                 {
                     runtime.close_footer_menus();
+                }
+                if command_wakes_parked_chat(&command)
+                    && self
+                        .chat_runtime(target)
+                        .is_some_and(Runtime::can_send_after_idle_resume)
+                {
+                    return self.wake_parked_chat(target, IdleResumeAction::Command(command));
                 }
                 if command == Command::LoadEarlier
                     && let Some(runtime) = self.chat_runtime_mut(target)
@@ -24724,6 +24870,15 @@ impl Cagents {
                     }
                 }
                 if open {
+                    if self
+                        .chat_runtime(target)
+                        .is_some_and(Runtime::can_send_after_idle_resume)
+                    {
+                        return self.wake_parked_chat(
+                            target,
+                            IdleResumeAction::Command(Command::ListBranches),
+                        );
+                    }
                     return self.chat_send(target, Command::ListBranches, false);
                 }
             }
@@ -26095,7 +26250,15 @@ impl Cagents {
                     }
                     return Task::none();
                 }
-                return Task::batch([self.chat_send(target, command, false), refocus]);
+                let sent = if self
+                    .chat_runtime(target)
+                    .is_some_and(Runtime::can_send_after_idle_resume)
+                {
+                    self.wake_parked_chat(target, IdleResumeAction::Command(command))
+                } else {
+                    self.chat_send(target, command, false)
+                };
+                return Task::batch([sent, refocus]);
             }
             Action::PermissionMode(target, mode) => {
                 let Some(runtime) = self.chat_runtime_mut(target) else {
@@ -26179,6 +26342,15 @@ impl Cagents {
                     // Skills found for the earlier launch are not accepted for
                     // this one, so a discovery under way would be dropped.
                     return Task::batch([self.load_draft_details(target), remember]);
+                }
+                if runtime.can_send_after_idle_resume() {
+                    return self.wake_parked_chat(
+                        target,
+                        IdleResumeAction::PermissionMode {
+                            mode,
+                            remember: chosen,
+                        },
+                    );
                 }
                 // A running conversation's choice is remembered once it takes
                 // it, as a mode its account refuses is no place to start.

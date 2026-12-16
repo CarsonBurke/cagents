@@ -1349,8 +1349,10 @@ impl Cagents {
                     return settled;
                 };
                 let latest = runtime.latest_snapshot();
+                let stopped =
+                    latest.exited && !(latest.provider_parked && runtime.silently_parked());
                 if !runtime.composer_submit_available()
-                    || (!runtime.is_draft() && (latest.exited || latest.read_only_reason.is_some()))
+                    || (!runtime.is_draft() && (stopped || latest.read_only_reason.is_some()))
                 {
                     let refusal = self.decline_send(
                         target,

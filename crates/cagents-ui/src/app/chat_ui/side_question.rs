@@ -184,7 +184,7 @@ impl Runtime {
             Some(chat::SideQuestion::unavailable(provider))
         } else if self.snapshot.read_only_reason.is_some() {
             Some("This conversation is read-only, so it can't answer a side question.".into())
-        } else if self.provider_stopped() || self.disconnected {
+        } else if (self.provider_stopped() && !self.silently_parked()) || self.disconnected {
             let why = if self.provider_stopped() {
                 format!("{label} isn't running, so it can't answer a side question.")
             } else {
@@ -195,7 +195,7 @@ impl Runtime {
                 Some(step) => format!("{why} {step}"),
                 None => format!("{why} The steps above say how to go on."),
             })
-        } else if !self.snapshot.ready {
+        } else if !self.snapshot.ready && !self.silently_parked() {
             Some(format!("{label} is still starting. Ask again in a moment."))
         } else if !self.snapshot.capabilities.side_questions {
             Some(chat::SideQuestion::unavailable(provider))
@@ -235,6 +235,16 @@ impl Cagents {
         if let Some(refusal) = runtime.side_question_refusal(question, fresh_available) {
             runtime.note_attempt(refusal);
             return Task::none();
+        }
+        if runtime.can_send_after_idle_resume() {
+            let revision = runtime.revision;
+            return self.wake_parked_chat(
+                target,
+                IdleResumeAction::Submit {
+                    revision,
+                    mode: PromptMode::Send,
+                },
+            );
         }
         let Some(handle) = runtime.handle().cloned() else {
             runtime
