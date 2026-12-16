@@ -185,10 +185,20 @@ fn close_sessions_through(
     for kind in sessions {
         if let CardKind::Chat(session) = kind {
             let Some(live) = chats.iter().find(|live| live.id == session.id) else {
-                if closes_unhosted(session, open_agents, &mut agents, &mut client)? {
-                    client
-                        .close_retained_chat(session.clone())
-                        .map_err(|error| error.reason())?;
+                if closes_unhosted(session, open_agents, &mut agents, &mut client)?
+                    && let Err(error) = client.close_retained_chat(session.clone())
+                {
+                    let reason = error.reason();
+                    if !retained_close_already_gone(
+                        socket,
+                        &mut client,
+                        session,
+                        open_agents,
+                        &mut agents,
+                        &reason,
+                    )? {
+                        return Err(reason);
+                    }
                 }
                 continue;
             };
@@ -199,10 +209,20 @@ fn close_sessions_through(
                 // take over. Closing it for good retires that agent too, read
                 // afresh since the close may already have retired it.
                 agents = None;
-                if bound_to_open_agent(live, read_open_agents(&mut agents, &mut client)?) {
-                    client
-                        .close_retained_chat(live.clone())
-                        .map_err(|error| error.reason())?;
+                if bound_to_open_agent(live, read_open_agents(&mut agents, &mut client)?)
+                    && let Err(error) = client.close_retained_chat(live.clone())
+                {
+                    let reason = error.reason();
+                    if !retained_close_already_gone(
+                        socket,
+                        &mut client,
+                        live,
+                        open_agents,
+                        &mut agents,
+                        &reason,
+                    )? {
+                        return Err(reason);
+                    }
                 }
             }
             if let Err(error) = closed {
@@ -226,12 +246,22 @@ fn close_sessions_through(
                 {
                     return Err(error.reason());
                 }
-                if closes_unhosted(live, open_agents, &mut agents, &mut client)? {
+                if closes_unhosted(live, open_agents, &mut agents, &mut client)?
                     // Disappearance from actor inventory can mean retained
                     // ownership, not process exit. Demand its close receipt.
-                    client
-                        .close_retained_chat(live.clone())
-                        .map_err(|error| error.reason())?;
+                    && let Err(retained_error) = client.close_retained_chat(live.clone())
+                {
+                    let reason = retained_error.reason();
+                    if !retained_close_already_gone(
+                        socket,
+                        &mut client,
+                        live,
+                        open_agents,
+                        &mut agents,
+                        &reason,
+                    )? {
+                        return Err(reason);
+                    }
                 }
             }
         }
@@ -269,6 +299,56 @@ fn close_sessions_through(
         }
     }
     Ok(())
+}
+
+fn is_already_gone_close_error(reason: &str) -> bool {
+    let lower = reason.to_lowercase();
+    [
+        "not found",
+        "no such",
+        "already closed",
+        "already retired",
+        "already exited",
+        "not hosted",
+        "does not exist",
+        "no longer exists",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+/// Confirms on a fresh daemon connection whether a retained-close failure only
+/// reported an already-dead/unhosted/retired conversation.
+fn retained_close_already_gone(
+    socket: &std::path::Path,
+    client: &mut crate::control::ControlClient,
+    session: &crate::chat::Session,
+    open_agents: OpenAgents,
+    agents: &mut Option<Vec<crate::agent_execution::Agent>>,
+    reason: &str,
+) -> Result<bool, String> {
+    if !is_already_gone_close_error(reason) {
+        return Ok(false);
+    }
+    let Some(fresh) = connect(socket)? else {
+        return Ok(false);
+    };
+    *client = fresh;
+    if client
+        .list_chats()
+        .map_err(|error| error.to_string())?
+        .iter()
+        .any(|chat| chat.id == session.id)
+    {
+        return Ok(false);
+    }
+    if open_agents == OpenAgents::Retire {
+        *agents = None;
+        if bound_to_open_agent(session, read_open_agents(agents, client)?) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Whether a conversation no actor hosts needs the daemon's retained close.
@@ -688,17 +768,14 @@ enum ChannelLanding {
     FreedUtility,
 }
 
-// Closing a terminal may publish its ended projection before the worker's
-// completion. Allow that projection, but never a different session, launch,
-// proof, recovery generation, or native conversation descriptor.
-fn closed_channel_source_matches(before: &CardKind, current: &CardKind) -> bool {
+fn closed_terminal_source_matches(
+    before: &crate::model::TerminalSession,
+    current: &crate::model::TerminalSession,
+) -> bool {
     if before == current {
         return true;
     }
-    let (CardKind::Terminal(before), CardKind::Terminal(current)) = (before, current) else {
-        return false;
-    };
-    if before.continuity.live_proof().is_none() || !terminal_ended(current) {
+    if !terminal_ended(current) {
         return false;
     }
     if let TerminalContinuity::RelaunchAvailable { recipe, .. } = &current.continuity
@@ -709,6 +786,52 @@ fn closed_channel_source_matches(before: &CardKind, current: &CardKind) -> bool 
     let mut ended = current.clone();
     ended.continuity = before.continuity.clone();
     &ended == before
+}
+
+fn closed_chat_source_matches(
+    before: &crate::chat::Session,
+    current: &crate::chat::Session,
+) -> bool {
+    if before == current {
+        return true;
+    }
+    if before.id != current.id
+        || before.launch.provider != current.launch.provider
+        || before.launch.recipe != current.launch.recipe
+    {
+        return false;
+    }
+    // A recorded session ID arriving during teardown is benign; replacing an
+    // already-recorded conversation with a different one is not.
+    if before.launch.session_id.is_some() && before.launch.session_id != current.launch.session_id {
+        return false;
+    }
+    match (&before.terminal, &current.terminal) {
+        (None, None) | (Some(_), None) => true,
+        (Some(before_terminal), Some(current_terminal)) => {
+            closed_terminal_source_matches(before_terminal, current_terminal)
+        }
+        (None, Some(_)) => false,
+    }
+}
+
+// Closing a terminal or chat may publish its ended or downgraded projection
+// before the worker's completion. Allow benign teardown churn for the exact
+// same session identity, but never a different session, launch, replacement
+// conversation, or moved pane.
+fn closed_channel_source_matches(before: &CardKind, current: &CardKind) -> bool {
+    if before == current {
+        return true;
+    }
+    match (before, current) {
+        (CardKind::Terminal(before), CardKind::Terminal(current)) => {
+            closed_terminal_source_matches(before, current)
+        }
+        (CardKind::Chat(before), CardKind::Chat(current)) => {
+            closed_chat_source_matches(before, current)
+        }
+        _ => false,
+    }
 }
 
 /// What a pane is a view of, as far as deleting it is concerned: a pane that
@@ -2559,6 +2682,7 @@ impl Cagents {
         let mut retired = Vec::new();
         let mut closing = Vec::new();
         for (id, cards, deadline) in started {
+            self.cancel_pending_channel_chat_starts(&cards);
             if self.channel_has_starting_session(&cards) {
                 tasks.push(wait_for_channel_start(id, deadline));
             } else if self.channel_holds_sessions(&cards) {
@@ -2575,6 +2699,33 @@ impl Cagents {
             tasks.push(self.close_deleted_channel_sessions(id));
         }
         Task::batch(tasks)
+    }
+
+    /// Abandons pending or stuck chat starts and unadmitted view holds for a
+    /// channel the user explicitly asked to delete, so deletion proceeds
+    /// immediately instead of timing out into a wall of failed-deletion rows.
+    /// Any in-flight daemon start is recorded in `chat_ui.abandoned` by
+    /// `chat_discard` and torn down automatically if it later answers.
+    fn cancel_pending_channel_chat_starts(&mut self, cards: &[CardId]) {
+        for &card in cards {
+            let had_pending_admission = self.durable.pending_chat_admissions.contains_key(&card);
+            if had_pending_admission {
+                Arc::make_mut(&mut self.durable)
+                    .pending_chat_admissions
+                    .remove(&card);
+            }
+            let unattached_chat = matches!(
+                self.cards.get(&card),
+                Some(CardRuntime::Chat(runtime)) if runtime.handle().is_none()
+            );
+            if had_pending_admission
+                || self.chat_start_in_flight(card)
+                || self.chat_start_pending(card)
+                || unattached_chat
+            {
+                self.chat_discard(card);
+            }
+        }
     }
 
     fn channel_has_starting_session(&self, cards: &[CardId]) -> bool {
@@ -2613,14 +2764,15 @@ impl Cagents {
             .channels
             .iter()
             .find(|channel| channel.id == id)
-            .map(|channel| &channel.cards)
+            .map(|channel| channel.cards.clone())
         else {
             self.channel_ui.deleting.remove(&id);
             self.refresh_sidebar_channels();
             return self.complete_closed_projects();
         };
-        let blocker = self.channel_deletion_blocker(cards);
-        let starting = self.channel_has_starting_session(cards);
+        self.cancel_pending_channel_chat_starts(&cards);
+        let blocker = self.channel_deletion_blocker(&cards);
+        let starting = self.channel_has_starting_session(&cards);
         if let Some(reason) = blocker.or_else(|| {
             (starting && now >= deadline).then_some(
                 "A session in this channel did not finish starting. Check its pane, then retry deletion.",
@@ -2634,7 +2786,7 @@ impl Cagents {
             Task::none()
         } else if starting {
             wait_for_channel_start(id, deadline)
-        } else if self.channel_holds_sessions(cards) {
+        } else if self.channel_holds_sessions(&cards) {
             self.close_deleted_channel_sessions(id)
         } else {
             self.channel_ui.deleting.remove(&id);
@@ -2739,26 +2891,28 @@ impl Cagents {
         let removed = |card: CardId| {
             attempt.panes.iter().any(|(captured, before, was_shared)| {
                 *captured == card
-                    && *was_shared
-                    && (registry_dropped
-                        || self.workspace_model.views.iter().any(|view| {
-                            view.scope == crate::workspace_model::views::Scope::Channel(id)
-                                && view.retired.contains(&card)
-                        }))
-                    && !self
-                        .workspace_model
-                        .views
-                        .iter()
-                        .any(|view| view.panes.iter().any(|pane| pane.id == card))
                     && !self.pane_transfer_pending(card)
                     && !self
                         .durable
                         .channels
                         .iter()
                         .any(|channel| channel.id != id && channel.cards.contains(&card))
-                    && self
-                        .card_state(card)
-                        .is_some_and(|current| closed_channel_source_matches(before, &current.kind))
+                    && self.card_state(card).is_some_and(|current| {
+                        let retired_locally = !*was_shared && !current.existence.is_open();
+                        let retired_shared = *was_shared
+                            && (registry_dropped
+                                || self.workspace_model.views.iter().any(|view| {
+                                    view.scope == crate::workspace_model::views::Scope::Channel(id)
+                                        && view.retired.contains(&card)
+                                }))
+                            && !self
+                                .workspace_model
+                                .views
+                                .iter()
+                                .any(|view| view.panes.iter().any(|pane| pane.id == card));
+                        (retired_shared || retired_locally)
+                            && closed_channel_source_matches(before, &current.kind)
+                    })
             })
         };
         let mut current = channel.cards.iter().peekable();
@@ -5612,6 +5766,143 @@ pub(in crate::app) mod tests {
             app.project_ui.close_in_flight.contains(&project),
             "the last channel's retirement resumes the project's close"
         );
+    }
+
+    #[test]
+    fn deleting_a_channel_cancels_stuck_chat_starts_and_pending_admissions_immediately() {
+        let (mut app, doomed, _survivor, card) = channel_with_a_conversation();
+        let session = super::close_tests::paired_source();
+        app.card_state_mut(card).unwrap().kind = CardKind::Chat(session.clone());
+        Arc::make_mut(&mut app.durable)
+            .pending_chat_admissions
+            .insert(card, session.clone());
+        drop(app.attach_shared_chat(card, session));
+        assert!(app.chat_start_in_flight(card));
+        assert!(app.durable.pending_chat_admissions.contains_key(&card));
+
+        drop(app.delete_channel(doomed));
+        assert!(
+            !app.chat_start_in_flight(card),
+            "explicit channel deletion cancels in-flight/stuck chat starts immediately"
+        );
+        assert!(
+            !app.durable.pending_chat_admissions.contains_key(&card),
+            "unadmitted pending chat admissions are cleared immediately on deletion"
+        );
+        assert!(
+            app.channel_ui.closing_sessions(doomed),
+            "deletion proceeds straight to closing sessions without waiting on start timeout"
+        );
+        assert!(app.channel_ui.failed.is_empty());
+
+        let operation = app.channel_ui.close_operation(doomed);
+        drop(app.handle_channel_ui(Action::SessionsClosed(doomed, operation, Ok(()))));
+        assert!(app.channel_ui.failed.is_empty());
+        assert!(!channel_exists(&app, doomed));
+    }
+
+    #[test]
+    fn benign_chat_descriptor_churn_during_close_does_not_fail_channel_deletion() {
+        use crate::model::{
+            BootId, HostIncarnation, HostSessionId, HostSessionProof, TerminalContinuity,
+            TerminalExit,
+        };
+
+        let (mut app, doomed, _survivor, card) = channel_with_a_conversation();
+        let mut paired = super::close_tests::paired_source();
+        paired.launch.session_id = None;
+        paired.native_continuity = crate::chat::NativeContinuity::Durable {
+            provider_version: "0.157.1".into(),
+        };
+        paired.owned_codex_listener = Some(crate::chat::OwnedCodexListener {
+            socket: "/owned/control.sock".into(),
+            allocator: HostSessionProof {
+                host_session_id: HostSessionId::new("owner"),
+                host_incarnation: HostIncarnation::new("incarnation"),
+                boot_id: BootId::new("boot"),
+            },
+        });
+        paired.proof = Some(HostSessionProof {
+            host_session_id: HostSessionId::new("owner"),
+            host_incarnation: HostIncarnation::new("incarnation"),
+            boot_id: BootId::new("boot"),
+        });
+        app.card_state_mut(card).unwrap().kind = CardKind::Chat(paired.clone());
+
+        drop(app.delete_channel(doomed));
+        assert!(app.channel_ui.closing_sessions(doomed));
+        let operation = app.channel_ui.close_operation(doomed);
+
+        // Simulate benign teardown projection churn while closing:
+        // continuity downgraded, listener/proof cleared, recorded session_id
+        // arrived, and paired terminal transitioned to Exited.
+        let mut churned = paired.clone();
+        churned.native_continuity = crate::chat::NativeContinuity::ReconnectOnly;
+        churned.owned_codex_listener = None;
+        churned.proof = None;
+        churned.launch.session_id = Some("recorded-session".into());
+        if let Some(terminal) = churned.terminal.as_mut() {
+            terminal.continuity = TerminalContinuity::Exited {
+                last_exit: TerminalExit {
+                    code: Some(0),
+                    signal: None,
+                    occurred_at_unix_ms: 0,
+                },
+            };
+        }
+        app.card_state_mut(card).unwrap().kind = CardKind::Chat(churned);
+
+        drop(app.handle_channel_ui(Action::SessionsClosed(doomed, operation, Ok(()))));
+        assert!(
+            app.channel_ui.failed.is_empty(),
+            "benign teardown churn must not fail channel deletion: {:?}",
+            app.channel_ui.failed
+        );
+        assert!(!channel_exists(&app, doomed));
+
+        // A genuinely replaced conversation (different ID or different recorded
+        // session_id) must still refuse.
+        let mut replaced = paired.clone();
+        replaced.id = crate::model::TerminalId::new();
+        assert!(!closed_channel_source_matches(
+            &CardKind::Chat(paired.clone()),
+            &CardKind::Chat(replaced)
+        ));
+        let mut recorded = paired;
+        recorded.launch.session_id = Some("session-a".into());
+        let mut different_recorded = recorded.clone();
+        different_recorded.launch.session_id = Some("session-b".into());
+        assert!(!closed_channel_source_matches(
+            &CardKind::Chat(recorded),
+            &CardKind::Chat(different_recorded)
+        ));
+    }
+
+    #[test]
+    fn already_gone_close_errors_are_distinguished_from_real_daemon_refusals() {
+        for benign in [
+            "Session not found",
+            "Conversation already closed",
+            "Owner already retired",
+            "The conversation is not hosted",
+            "Process already exited",
+        ] {
+            assert!(
+                is_already_gone_close_error(benign),
+                "expected benign already-gone error: {benign}"
+            );
+        }
+        for real in [
+            "the daemon refused",
+            "The native actor still owns work; use its existing close path",
+            "fixture retirement unavailable",
+            "Cannot reach the daemon to close sessions",
+        ] {
+            assert!(
+                !is_already_gone_close_error(real),
+                "real refusal must not be treated as already gone: {real}"
+            );
+        }
     }
 
     #[test]

@@ -3,6 +3,9 @@ use crate::model::ChannelId;
 use crate::update::{UpdateJob, UpdatePhase, UpdateState};
 use cagents_ui_settings::UpdateSummary;
 use cosmic::iced::futures::SinkExt;
+use std::collections::BTreeMap;
+
+mod notice;
 
 #[derive(Default)]
 pub(super) struct State {
@@ -50,6 +53,8 @@ pub(super) struct State {
     check_error: Option<String>,
     /// Whether the check in flight was asked for, so its failure is shown.
     manual_check: bool,
+    /// On-demand diagnostic records for update notices, keyed by update job ID.
+    notice_records: BTreeMap<String, notice::UpdateNoticeRecord>,
 }
 
 /// How often a focused installed window looks for an install that left it
@@ -64,6 +69,87 @@ const CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 /// The first retry after a failed background check; each further failure
 /// doubles it, up to [`CHECK_INTERVAL`].
 const FIRST_CHECK_RETRY: Duration = Duration::from_secs(2 * 60);
+/// Bounded wait for refreshing the release feed when the user clicks Update.
+/// Keeps offline/slow networks responsive by falling back to the cached release.
+const APPLY_FEED_REFRESH_TIMEOUT: Duration = Duration::from_secs(4);
+/// Cap retained diagnostic records so long-lived windows stay bounded.
+const MAX_NOTICE_RECORDS: usize = 8;
+
+fn parse_release_version(version: &str) -> Option<(u64, u64, u64)> {
+    let core = version
+        .trim()
+        .trim_start_matches('v')
+        .split(['+', '-'])
+        .next()?;
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let patch = parts.next()?.parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch))
+}
+
+enum ApplyFeedResolution {
+    Apply(Box<crate::update::Release>),
+    AlreadyCurrent {
+        version: String,
+    },
+    UseInstaller {
+        release: Box<crate::update::Release>,
+        command: String,
+    },
+}
+
+/// Chooses which release to apply after a quick bounded feed check on Update
+/// click. Prefers any newer compatible release, recognizes when the running
+/// build is already current, and falls back to `cached` on offline/slow checks.
+fn resolve_apply_release(
+    cached: crate::update::Release,
+    refreshed: Result<UpdateState, String>,
+) -> ApplyFeedResolution {
+    match refreshed {
+        Ok(UpdateState::Available { release: fresh }) => {
+            let prefer_cached = match (
+                parse_release_version(&fresh.version),
+                parse_release_version(&cached.version),
+            ) {
+                (Some(fresh_v), Some(cached_v)) => fresh_v < cached_v,
+                _ => false,
+            };
+            if prefer_cached {
+                ApplyFeedResolution::Apply(Box::new(cached))
+            } else {
+                ApplyFeedResolution::Apply(fresh)
+            }
+        }
+        Ok(UpdateState::Current { version }) => ApplyFeedResolution::AlreadyCurrent { version },
+        Ok(UpdateState::InstallerAvailable { release, command }) => {
+            ApplyFeedResolution::UseInstaller { release, command }
+        }
+        Ok(UpdateState::Unsupported { .. }) | Err(_) => {
+            ApplyFeedResolution::Apply(Box::new(cached))
+        }
+    }
+}
+
+async fn refresh_feed_bounded(
+    timeout: Duration,
+    check: impl FnOnce(crate::update::CancellationToken) -> Result<UpdateState, String> + Send + 'static,
+) -> Result<UpdateState, String> {
+    let cancel = crate::update::CancellationToken::new();
+    let worker_cancel = cancel.clone();
+    let task = tokio::task::spawn_blocking(move || check(worker_cancel));
+    match tokio::time::timeout(timeout, task).await {
+        Ok(Ok(result)) => result,
+        Ok(Err(error)) => Err(error.to_string()),
+        Err(_) => {
+            cancel.cancel();
+            Err("release feed refresh timed out".into())
+        }
+    }
+}
 
 /// When the next background check is due after `failures` in a row.
 fn background_check_interval(failures: u32) -> Duration {
@@ -128,10 +214,17 @@ pub enum Action {
     },
     ConfirmApply(String),
     ConfirmInterrupt(String),
+    ConfirmParkIdle {
+        nonce: String,
+        items_digest: String,
+    },
     ReviewJob,
     /// Leave the review to look at a session it names, keeping the update.
     ShowSession(crate::model::TerminalId),
     CopyDetails,
+    ToggleNoticeDetails(String),
+    CopyNoticeDetails(String),
+    OpenNoticeLog(String),
     CancelApply,
     /// Apply the waiting update with the interruption impact shown in its popover.
     InterruptWaiting(String),
@@ -141,6 +234,10 @@ pub enum Action {
         nonce: String,
     },
     StartApply,
+    ApplyRefreshed {
+        cached: Box<crate::update::Release>,
+        refreshed: Result<UpdateState, String>,
+    },
     Applied(Result<Box<UpdateJob>, String>),
     ProgressWatch(String, bool),
     DiscoveryWatchFailed(usize),
@@ -243,25 +340,54 @@ fn confirmation_details(
     }
 }
 
+/// When every blocker in `confirmation` is an idle, non-live conversation that
+/// can be parked explicitly from this window, returns `(action_label, items_digest)`.
+fn park_idle_offer(confirmation: &crate::update::UpdateConfirmation) -> Option<(String, String)> {
+    if confirmation.stop.is_some() {
+        return None;
+    }
+    let daemon = confirmation.preview.daemon.as_ref()?;
+    let label = daemon.park_idle_action_label()?;
+    let digest = daemon.parkable_idle_digest()?;
+    Some((label, digest))
+}
+
 /// Why the update cannot be confirmed yet, counted so the reader knows how
 /// much stands in the way before reading any of it.
 fn attention_summary(daemon: &crate::update::impact::DaemonImpact) -> Option<String> {
     use crate::update::impact::Disposition;
+    if daemon.parkable_idle_only() {
+        let count = daemon.parkable_idle_sessions().len();
+        let waits_for_active = daemon
+            .sessions
+            .iter()
+            .any(|session| session.waits_for_work());
+        let (subject, pronoun) = if count == 1 {
+            ("1 idle conversation".to_owned(), "it")
+        } else {
+            (format!("{count} idle conversations"), "them")
+        };
+        let timing = if waits_for_active {
+            "once active work finishes"
+        } else {
+            "now"
+        };
+        return Some(format!(
+            "{subject} cannot be carried through this update. Active work and terminals aren't affected; park {pronoun} to update {timing}, or close {pronoun} first."
+        ));
+    }
     let sessions = daemon
         .sessions
         .iter()
         .filter(|session| session.disposition == Disposition::Blocked)
         .count();
-    let sessions = match sessions {
-        0 => None,
-        1 => Some("1 session".to_owned()),
-        count => Some(format!("{count} sessions")),
-    };
     let subject = match (sessions, daemon.blockers.is_empty()) {
-        (None, true) => return None,
-        (None, false) => "The terminal service is".to_owned(),
-        (Some(sessions), true) => format!("{sessions} is"),
-        (Some(sessions), false) => format!("{sessions} and the terminal service are"),
+        (0, true) => return None,
+        (0, false) => "The terminal service is".to_owned(),
+        (1, true) => "1 session is".to_owned(),
+        (count, true) => format!("{count} sessions are"),
+        (1, false) => "1 session and the terminal service are".to_owned(),
+        (count, false) => format!("{count} sessions and the terminal service are"),
     };
     // Waiting never clears what only a service stop resolves, which a
     // terminal reviews: say so rather than promise the update comes by itself.
@@ -284,7 +410,11 @@ fn terminal_handoff(confirmation: &crate::update::UpdateConfirmation) -> Option<
     confirmation
         .terminal_command
         .as_ref()
-        .filter(|_| confirmation.stop.is_none() && !confirmable(confirmation))
+        .filter(|_| {
+            confirmation.stop.is_none()
+                && !confirmable(confirmation)
+                && park_idle_offer(confirmation).is_none()
+        })
         .map(|command| {
             format!(
                 "If this can't be resolved, cancel this review and run `{command}` from a system terminal outside cagents to review stopping that work."
@@ -728,6 +858,45 @@ impl State {
 }
 
 impl Cagents {
+    fn spawn_apply_release(release: crate::update::Release) -> Task<Message> {
+        cosmic::task::future(async move {
+            let result = tokio::task::spawn_blocking(move || {
+                crate::update::apply(&release).map_err(|error| error.to_string())
+            })
+            .await
+            .map_err(|error| error.to_string())
+            .and_then(|result| result);
+            Message::UpdateUi(Action::Applied(result.map(Box::new)))
+        })
+    }
+
+    fn remember_update_notice_record(
+        &mut self,
+        job_id: &str,
+        mut record: notice::UpdateNoticeRecord,
+    ) {
+        if let Some(existing) = self.update_ui.notice_records.get(job_id)
+            && existing.technical_details == record.technical_details
+        {
+            record.details_expanded = existing.details_expanded;
+        }
+        self.update_ui
+            .notice_records
+            .insert(job_id.to_owned(), record);
+        while self.update_ui.notice_records.len() > MAX_NOTICE_RECORDS {
+            let Some(oldest) = self
+                .update_ui
+                .notice_records
+                .keys()
+                .find(|key| key.as_str() != job_id)
+                .cloned()
+            else {
+                break;
+            };
+            self.update_ui.notice_records.remove(&oldest);
+        }
+    }
+
     fn decide_update(&mut self, choice: crate::update::UpdateChoice) -> Task<Message> {
         let Some(confirmation) = self.update_ui.confirmation.take() else {
             return Task::none();
@@ -853,11 +1022,12 @@ impl Cagents {
                         .into(),
                 );
             }
-            // Keep blockers and risks visible before the ordinary outcomes.
+            // Keep genuine active blockers before parkable idle sessions and ordinary outcomes.
             let mut sessions: Vec<_> = daemon.sessions.iter().collect();
             sessions.sort_by_key(|session| {
                 (
                     session.disposition != Disposition::Blocked,
+                    session.is_parkable_idle(),
                     !session.reason.unconfirmed_agent_run(),
                 )
             });
@@ -916,6 +1086,16 @@ impl Cagents {
                     .on_press(confirm(Action::ConfirmInterrupt))
                     .into(),
             );
+        } else if let Some((park_label, items_digest)) = park_idle_offer(confirmation) {
+            actions.push(
+                crate::ui_controls::button::primary(park_label)
+                    .id(confirm_id())
+                    .on_press(Message::UpdateUi(Action::ConfirmParkIdle {
+                        nonce: confirmation.nonce.clone(),
+                        items_digest,
+                    }))
+                    .into(),
+            );
         } else {
             actions.push(
                 crate::ui_controls::button::primary("Update and reopen")
@@ -967,7 +1147,13 @@ impl Cagents {
             && session.disposition == Disposition::WaitsForIdle
             && session.wait_reason() != Some(WaitReason::TerminalInput);
         let review = preview.session_review(session);
-        let label = if working { "Working" } else { review.label() };
+        let label = if working {
+            "Working"
+        } else if session.is_parkable_idle() {
+            "Can park"
+        } else {
+            review.label()
+        };
         let mut header = vec![
             widget::selectable_text(review.title)
                 .size(design::TEXT_HEADING)
@@ -1445,7 +1631,13 @@ impl Cagents {
                 Icon::Update,
                 state.job.as_ref().map_or_else(
                     || "Preparing application update".to_owned(),
-                    |job| format!("Updating to {}: {}", job.version, job.message),
+                    |job| {
+                        format!(
+                            "Updating to {}: {}",
+                            job.version,
+                            notice::compact_progress_message(&job.message)
+                        )
+                    },
                 ),
                 state
                     .job
@@ -1598,7 +1790,7 @@ impl Cagents {
                     .filter(|job| job.is_failed_newer_release(version))
                     .map_or_else(
                         || ("cagents is up to date".to_owned(), false),
-                        |job| (startup_gate::update_failure(&job.message).summary, true),
+                        |job| (notice::present_update_failure(job).summary, true),
                     ),
                 Some(UpdateState::Unsupported { reason }) => (reason.clone(), false),
                 None => ("Not checked yet".to_owned(), false),
@@ -1717,7 +1909,9 @@ impl Cagents {
                             UpdateState::Unsupported { .. }
                                 | UpdateState::InstallerAvailable { .. }
                         );
-                        self.update_ui.result = Some(result);
+                        if !self.update_ui.updating() {
+                            self.update_ui.result = Some(result);
+                        }
                         if supported {
                             return self.apply_update_action(Action::Poll);
                         }
@@ -1777,6 +1971,45 @@ impl Cagents {
                         ))
                     })
             }
+            Action::ToggleNoticeDetails(job_id) => {
+                if let Some(record) = self.update_ui.notice_records.get_mut(&job_id) {
+                    record.details_expanded = !record.details_expanded;
+                }
+                Task::none()
+            }
+            Action::CopyNoticeDetails(job_id) => {
+                let Some(report) = self
+                    .update_ui
+                    .notice_records
+                    .get(&job_id)
+                    .map(notice::UpdateNoticeRecord::clipboard_report)
+                else {
+                    return Task::none();
+                };
+                chat_ui::invalidate_copy_intent();
+                self.status = Some(TransientNotice::success("Copied update details"));
+                iced::clipboard::write(report)
+            }
+            Action::OpenNoticeLog(job_id) => {
+                let Some(path) = self
+                    .update_ui
+                    .notice_records
+                    .get(&job_id)
+                    .and_then(|record| record.log_path.clone())
+                else {
+                    return Task::none();
+                };
+                match Url::from_file_path(&path) {
+                    Ok(url) => self.open_external_url(url),
+                    Err(()) => {
+                        self.status = Some(TransientNotice::error(format!(
+                            "Could not open the update log at {}",
+                            path.display()
+                        )));
+                        Task::none()
+                    }
+                }
+            }
             Action::ReviewJob => {
                 self.update_ui.set_aside = None;
                 if !self.other_modal_is_open() {
@@ -1793,6 +2026,21 @@ impl Cagents {
             }
             Action::ConfirmInterrupt(nonce) => {
                 self.confirm_update(nonce, crate::update::UpdateChoice::InterruptNow)
+            }
+            Action::ConfirmParkIdle {
+                nonce,
+                items_digest,
+            } => {
+                let Some(confirmation) = &self.update_ui.confirmation else {
+                    return Task::none();
+                };
+                let matches_current = confirmation.nonce == nonce
+                    && park_idle_offer(confirmation)
+                        .is_some_and(|(_, expected)| expected == items_digest);
+                if !matches_current {
+                    return Task::none();
+                }
+                self.decide_update(crate::update::UpdateChoice::StopListed { items_digest })
             }
             Action::CancelApply => self.decide_update(crate::update::UpdateChoice::Cancel),
             Action::InterruptWaiting(nonce) => {
@@ -1854,18 +2102,68 @@ impl Cagents {
                 let Some(UpdateState::Available { release }) = &self.update_ui.result else {
                     return Task::none();
                 };
-                let release = release.clone();
+                let cached = release.clone();
                 self.update_ui.applying = true;
                 self.update_ui.error = None;
+                if !crate::update::discovers_releases() {
+                    return Self::spawn_apply_release(*cached);
+                }
                 cosmic::task::future(async move {
-                    let result = tokio::task::spawn_blocking(move || {
-                        crate::update::apply(&release).map_err(|error| error.to_string())
+                    let refreshed = refresh_feed_bounded(APPLY_FEED_REFRESH_TIMEOUT, |cancel| {
+                        crate::update::check(&cancel).map_err(|error| error.to_string())
                     })
-                    .await
-                    .map_err(|error| error.to_string())
-                    .and_then(|result| result);
-                    Message::UpdateUi(Action::Applied(result.map(Box::new)))
+                    .await;
+                    Message::UpdateUi(Action::ApplyRefreshed { cached, refreshed })
                 })
+            }
+            Action::ApplyRefreshed { cached, refreshed } => {
+                if !self.update_ui.applying {
+                    return Task::none();
+                }
+                if let Some(reason) = self.window_update_blocker() {
+                    self.update_ui.applying = false;
+                    self.status = Some(TransientNotice::warning(reason.to_owned()));
+                    return Task::none();
+                }
+                if let Err(error) = &refreshed {
+                    tracing::info!(
+                        %error,
+                        cached = %cached.version,
+                        "release feed refresh before apply failed; proceeding with cached release"
+                    );
+                } else {
+                    self.update_ui.last_checked = Some(std::time::SystemTime::now());
+                    self.update_ui.check_failures = 0;
+                    self.update_ui.check_error = None;
+                }
+                match resolve_apply_release(*cached, refreshed) {
+                    ApplyFeedResolution::Apply(selected) => {
+                        self.update_ui.result = Some(UpdateState::Available {
+                            release: selected.clone(),
+                        });
+                        Self::spawn_apply_release(*selected)
+                    }
+                    ApplyFeedResolution::AlreadyCurrent { version } => {
+                        self.update_ui.applying = false;
+                        self.update_ui.result = Some(UpdateState::Current {
+                            version: version.clone(),
+                        });
+                        self.status = Some(TransientNotice::success(format!(
+                            "cagents {version} is already up to date"
+                        )));
+                        Task::none()
+                    }
+                    ApplyFeedResolution::UseInstaller { release, command } => {
+                        self.update_ui.applying = false;
+                        let version = release.version.clone();
+                        self.update_ui.result =
+                            Some(UpdateState::InstallerAvailable { release, command });
+                        self.status = Some(TransientNotice::warning(format!(
+                            "cagents {version} is available via the installer command in About settings"
+                        )));
+                        Task::none()
+                    }
+                }
             }
             Action::Applied(result) => {
                 self.update_ui.applying = false;
@@ -1953,17 +2251,20 @@ impl Cagents {
                             }
                             self.update_ui.error = Some(summary);
                         } else if matches!(job.phase, UpdatePhase::Failed) {
-                            let failure = startup_gate::update_failure(&job.message);
+                            let failure = notice::present_update_failure(&job);
                             self.update_ui.error = Some(failure.summary);
+                            self.remember_update_notice_record(&job.id, failure.record);
+                            let key = NoticeKey::UpdateVerification(job.id.clone());
+                            let already_logged = self.notices.recent().any(|entry| {
+                                entry.notice.key.as_ref() == Some(&key)
+                                    && entry.notice.message == failure.notice.message
+                            });
                             // This window has already said the same thing.
-                            if self.startup_gate.reported_notice()
-                                != Some(failure.notice.message.as_str())
+                            if !already_logged
+                                && self.startup_gate.reported_notice()
+                                    != Some(failure.notice.message.as_str())
                             {
-                                self.status = Some(
-                                    failure
-                                        .notice
-                                        .with_key(NoticeKey::UpdateVerification(job.id.clone())),
-                                );
+                                self.status = Some(failure.notice.with_key(key));
                             }
                         } else if job.phase == UpdatePhase::Complete {
                             self.resolve_notice(NoticeKey::UpdateVerification(job.id.clone()));
@@ -1973,13 +2274,14 @@ impl Cagents {
                                     shown.id == job.id && shown.phase != UpdatePhase::Complete
                                 })
                             {
-                                self.notices.record(
-                                    TransientNotice::success(format!(
-                                        "Updated to cagents {}",
-                                        job.version
-                                    ))
-                                    .with_details(job.message.clone()),
-                                );
+                                let (complete_notice, record) =
+                                    notice::present_update_complete(&job);
+                                if let Some(record) = record {
+                                    self.remember_update_notice_record(&job.id, record);
+                                } else {
+                                    self.update_ui.notice_records.remove(&job.id);
+                                }
+                                self.notices.record(complete_notice);
                             }
                         }
                         // A review set aside returns by itself once nothing
@@ -3611,5 +3913,307 @@ pub(in crate::app) mod tests {
             !app.update_ui.restarting,
             "a helper that never closed this window must not block later attempts"
         );
+    }
+
+    fn fixture_release(version: &str) -> crate::update::Release {
+        let digest = [0u8; 32];
+        let asset = |name| serde_json::json!({"name": name, "size": 1, "sha256": digest});
+        serde_json::from_value(serde_json::json!({
+            "version": version,
+            "url": format!("https://example.invalid/release/{version}"),
+            "metadata": digest,
+            "archive": asset("cagents.tar.zst"),
+            "checksums": asset("SHA256SUMS"),
+            "installer": asset("install.sh"),
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn clicking_update_refreshes_the_feed_and_falls_back_gracefully_when_offline_or_slow() {
+        let cached = fixture_release("0.2.12");
+        let newer = fixture_release("0.2.15");
+        let older = fixture_release("0.2.10");
+
+        // Newer release discovered on click replaces the stale cached release.
+        match resolve_apply_release(
+            cached.clone(),
+            Ok(UpdateState::Available {
+                release: Box::new(newer.clone()),
+            }),
+        ) {
+            ApplyFeedResolution::Apply(selected) => assert_eq!(selected.version, "0.2.15"),
+            _ => panic!("expected newer release to be selected"),
+        }
+
+        // Offline/error check falls back seamlessly to the already-cached release.
+        match resolve_apply_release(cached.clone(), Err("network unreachable".into())) {
+            ApplyFeedResolution::Apply(selected) => assert_eq!(selected.version, "0.2.12"),
+            _ => panic!("expected cached fallback when offline"),
+        }
+
+        // A stale mirror reporting an older version never downgrades below cached.
+        match resolve_apply_release(
+            cached.clone(),
+            Ok(UpdateState::Available {
+                release: Box::new(older),
+            }),
+        ) {
+            ApplyFeedResolution::Apply(selected) => assert_eq!(selected.version, "0.2.12"),
+            _ => panic!("expected cached release to win over older feed entry"),
+        }
+
+        // Already up to date avoids an unnecessary apply.
+        assert!(matches!(
+            resolve_apply_release(
+                cached.clone(),
+                Ok(UpdateState::Current {
+                    version: "0.2.15".into(),
+                })
+            ),
+            ApplyFeedResolution::AlreadyCurrent { version } if version == "0.2.15"
+        ));
+
+        // Bounded refresh returns timeout promptly instead of blocking Apply.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let started = Instant::now();
+        let timed_out = runtime.block_on(refresh_feed_bounded(
+            Duration::from_millis(25),
+            move |_cancel| {
+                std::thread::sleep(Duration::from_millis(250));
+                Ok(UpdateState::Current {
+                    version: "0.2.15".into(),
+                })
+            },
+        ));
+        assert_eq!(
+            timed_out.err().as_deref(),
+            Some("release feed refresh timed out")
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(200),
+            "bounded feed refresh must not block on a slow feed"
+        );
+
+        // ApplyRefreshed updates displayed target version & release notes URL seamlessly.
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        app.update_ui.result = Some(UpdateState::Available {
+            release: Box::new(cached.clone()),
+        });
+        app.update_ui.applying = true;
+        drop(app.update_update_ui(Action::ApplyRefreshed {
+            cached: Box::new(cached.clone()),
+            refreshed: Ok(UpdateState::Available {
+                release: Box::new(newer.clone()),
+            }),
+        }));
+        assert_eq!(
+            app.release_notes_for("0.2.15"),
+            Some("https://example.invalid/release/0.2.15")
+        );
+        assert!(app.update_ui.applying);
+
+        // AlreadyCurrent clears applying and reports up-to-date concisely.
+        drop(app.update_update_ui(Action::ApplyRefreshed {
+            cached: Box::new(cached),
+            refreshed: Ok(UpdateState::Current {
+                version: "0.2.15".into(),
+            }),
+        }));
+        assert!(!app.update_ui.applying);
+        assert!(matches!(
+            app.update_ui.result,
+            Some(UpdateState::Current { ref version }) if version == "0.2.15"
+        ));
+        assert!(
+            app.status
+                .as_ref()
+                .is_some_and(|notice| notice.message.contains("already up to date"))
+        );
+    }
+
+    #[test]
+    fn park_idle_confirmation_offers_one_click_action_and_distinguishes_live_blockers() {
+        use crate::update::impact::{Disposition, SessionCause, SessionKind};
+
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let mut terminal = session("Shell · project", Disposition::Continues);
+        terminal.kind = SessionKind::Terminal;
+        let mut idle_one = session("Old Codex · repo", Disposition::Blocked);
+        idle_one.reason = SessionCause::idle_cannot_carry("stale provider state");
+        let mut idle_two = session("Old Claude · repo", Disposition::Blocked);
+        idle_two.reason = SessionCause::idle_cannot_carry("provider process exited");
+
+        let mut confirmation = daemon_preview(vec![terminal.clone(), idle_one, idle_two]);
+        confirmation.terminal_command = Some("cagents daemon upgrade --version 9.8.7".into());
+        let (label, digest) =
+            park_idle_offer(&confirmation).expect("park-idle action should be offered");
+        assert_eq!(label, "Update anyway (park 2 idle sessions)");
+        assert!(
+            terminal_handoff(&confirmation).is_none(),
+            "parkable idle sessions must not send the user to an external terminal"
+        );
+        let summary = attention_summary(confirmation.preview.daemon.as_ref().unwrap()).unwrap();
+        assert!(
+            summary.contains("2 idle conversations cannot be carried"),
+            "{summary}"
+        );
+
+        let job = awaiting(&confirmation);
+        let poll = review_ready(&mut app, job);
+        drop(app.update(poll));
+
+        let (messages, _) = crate::app::dialog_ui::tests::key_control(
+            app.update_dialog().expect("the review is open"),
+            confirm_id(),
+            crate::app::dialog_ui::tests::key_press(keyboard::key::Named::Enter),
+        );
+        assert_eq!(messages.len(), 1);
+        assert!(matches!(
+            &messages[0],
+            Message::UpdateUi(Action::ConfirmParkIdle {
+                nonce,
+                items_digest,
+            }) if nonce == &confirmation.nonce && items_digest == &digest
+        ));
+
+        // A stale digest is ignored; the matching digest submits the choice.
+        drop(app.update_update_ui(Action::ConfirmParkIdle {
+            nonce: confirmation.nonce.clone(),
+            items_digest: "stale-digest".into(),
+        }));
+        assert!(app.update_ui.confirmation.is_some());
+        assert!(app.update_ui.submitted_confirmation.is_none());
+
+        drop(app.update(messages.into_iter().next().unwrap()));
+        assert!(app.update_ui.confirmation.is_none());
+        assert_eq!(
+            app.update_ui.submitted_confirmation.as_deref(),
+            Some(confirmation.nonce.as_str())
+        );
+
+        // Once a genuine live blocker is present, park-idle is NOT offered.
+        let mut live_blocker = session("Running build", Disposition::Blocked);
+        live_blocker.kind = SessionKind::Terminal;
+        live_blocker.reason = SessionCause::TerminalCannotCarry;
+        confirmation
+            .preview
+            .daemon
+            .as_mut()
+            .unwrap()
+            .sessions
+            .push(live_blocker);
+        assert!(park_idle_offer(&confirmation).is_none());
+        assert!(terminal_handoff(&confirmation).is_some());
+    }
+
+    #[test]
+    fn census_and_lineage_dumps_render_as_concise_notices_with_on_demand_disclosure() {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let raw_dump = "Update recovery is unverified: 0 of 0 original terminals were verified; \
+            missing 0, unexpected 3, changed 0. The ready daemon's identity or inventory differs \
+            from the pre-update census; 2 of 5 original native chats have exact issued lineage to \
+            the serving owner (3 missing, 1 unexpected). Keep the checkpoint and saved panes. \
+            Run `cagents --no-start daemon status` and `cagents --no-start terminal list` before \
+            retrying the staged update; do not delete recovery state.";
+        let job = UpdateJob {
+            id: "census-dump-job".into(),
+            version: "0.2.16".into(),
+            phase: UpdatePhase::Failed,
+            message: raw_dump.into(),
+            log_path: PathBuf::from("/tmp/cagents-update-census.log"),
+            confirmation: None,
+            refusal: None,
+            in_flight: Vec::new(),
+            recorded_by: None,
+        };
+        drop(app.update_update_ui(Action::Polled(None, Ok(Some(Box::new(job.clone()))))));
+        let notice = app.status.take().expect("concise update notice recorded");
+        assert_eq!(notice.severity, NoticeSeverity::Warning);
+        assert!(notice.details.is_none(), "raw dump must not appear inline");
+        assert!(
+            notice.message.len() <= 160,
+            "headline should be compact: {}",
+            notice.message
+        );
+        assert!(
+            notice.message.contains("Update to 0.2.16 needs attention"),
+            "{}",
+            notice.message
+        );
+        assert!(
+            notice
+                .message
+                .contains("3 saved sessions couldn't be verified"),
+            "{}",
+            notice.message
+        );
+        for jargon in [
+            "original terminals",
+            "exact issued lineage",
+            "pre-update census",
+            "Keep the checkpoint",
+            "--no-start",
+        ] {
+            assert!(
+                !notice.message.contains(jargon),
+                "headline leaked internal jargon {jargon:?}: {}",
+                notice.message
+            );
+        }
+
+        // About page summary also stays concise and jargon-free.
+        app.update_ui.result = Some(UpdateState::Current {
+            version: "0.2.15".into(),
+        });
+        let about = app.summarize_updates(false);
+        assert!(about.failed);
+        assert!(
+            !about.status.contains("exact issued lineage") && !about.status.contains("--no-start"),
+            "About status leaked jargon: {}",
+            about.status
+        );
+
+        // On-demand disclosure exposes toggle, copy, and log actions in notices.
+        app.notices.record(notice);
+        let entry_id = app.notices.recent().next().unwrap().id;
+        let focus_ids = app.update_notice_focus_ids(entry_id, &job.id);
+        assert_eq!(
+            focus_ids,
+            vec![
+                notice::notice_toggle_details_id(entry_id),
+                notice::notice_copy_details_id(entry_id),
+                notice::notice_open_log_id(entry_id),
+            ]
+        );
+        assert!(!app.update_ui.notice_records[&job.id].details_expanded);
+        drop(app.update_update_ui(Action::ToggleNoticeDetails(job.id.clone())));
+        assert!(app.update_ui.notice_records[&job.id].details_expanded);
+        let report = app.update_ui.notice_records[&job.id].clipboard_report();
+        assert!(report.contains("exact issued lineage"));
+        assert!(report.contains("/tmp/cagents-update-census.log"));
+        drop(app.update_update_ui(Action::CopyNoticeDetails(job.id.clone())));
+        assert_eq!(
+            app.status.as_ref().map(|notice| notice.message.as_str()),
+            Some("Copied update details")
+        );
+
+        // Verbose completion with unreconnected panes summarizes cleanly.
+        let mut complete = job;
+        complete.phase = UpdatePhase::Complete;
+        complete.message = format!(
+            "Update installed; saved windows reopened\n\n3 saved panes could not reconnect. {}",
+            "diagnostic line ".repeat(24)
+        );
+        let (complete_notice, record) = notice::present_update_complete(&complete);
+        assert_eq!(
+            complete_notice.message,
+            "Updated to 0.2.16 — 3 saved panes couldn't reconnect"
+        );
+        assert!(complete_notice.details.is_none());
+        assert!(record.is_some());
     }
 }
