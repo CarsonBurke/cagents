@@ -4581,12 +4581,16 @@ impl Runtime {
                 .iter()
                 .map(|item| (scroll::item_id(&item.id), item.id.as_str()))
                 .chain(self.turns.iter().flat_map(|turn| {
-                    let key = turn.steps.first().and_then(|step| items.get(step.index));
+                    let key = turn
+                        .steps
+                        .iter()
+                        .filter_map(|step| items.get(step.index))
+                        .find(|item| !turn::is_carded_edit(item));
                     turn.steps.iter().filter_map(move |step| {
-                        Some((
-                            scroll::steps_id(&key?.id),
-                            items.get(step.index)?.id.as_str(),
-                        ))
+                        let key = key?;
+                        let item = items.get(step.index)?;
+                        (!turn::is_carded_edit(item))
+                            .then(|| (scroll::steps_id(&key.id), item.id.as_str()))
                     })
                 })),
         ));
@@ -8760,13 +8764,22 @@ impl Runtime {
         // strip, and succeeded file edits are always drawn once via
         // `TurnPart::Edits` directly beneath the strip (never duplicated
         // inside the tool group). The strip is drawn while it has other work
-        // to show; thoughts among the steps are not work of their own.
+        // to show, or when an edit-only turn carries thinking rows so those
+        // thoughts and their live spinner are never lost.
         let work = || {
             turn.work()
                 .filter_map(|placed| items.get(placed.index))
                 .filter(|item| !turn::is_carded_edit(item))
         };
-        if work().any(|item| self.failure_ui.item(&item.id).is_none()) {
+        let has_strip_work = work().any(|item| self.failure_ui.item(&item.id).is_none());
+        let has_carded_edit = steps().any(|item| turn::is_carded_edit(item));
+        let has_strip_thoughts = turn.steps.iter().any(|placed| {
+            placed.slot == turn::Slot::Thinking
+                && items
+                    .get(placed.index)
+                    .is_some_and(|item| self.failure_ui.item(&item.id).is_none())
+        });
+        if has_strip_work || (has_carded_edit && has_strip_thoughts) {
             visit(Placement::Row(TurnPart::Steps, None));
         } else {
             steps()
@@ -9180,6 +9193,47 @@ impl Runtime {
                 scroll::item(&item.id, body)
             }
             TurnPart::Steps => {
+                // When an edit-only turn has thinking rows among its steps,
+                // draw those thoughts directly without wrapping them in a
+                // collapsible tool-group strip (which would have an empty title)
+                // or routing them through `step_row`.
+                if self.strip_work(turn).is_empty() {
+                    let visible = self.strip_steps(turn);
+                    let mut first_id: Option<&str> = None;
+                    let mut thoughts: Vec<Element<'static, Message>> =
+                        Vec::with_capacity(visible.len());
+                    for placed_step in visible {
+                        let Some((item, cached)) = placed(placed_step.index) else {
+                            continue;
+                        };
+                        if self.failure_ui.item(&item.id).is_some() {
+                            continue;
+                        }
+                        if first_id.is_none() {
+                            first_id = Some(item.id.as_str());
+                        }
+                        let row = self.text_view(
+                            placed_step.index,
+                            item,
+                            cached,
+                            turn::Slot::Thinking,
+                            settings,
+                        );
+                        thoughts.push(scroll::item(&item.id, row));
+                    }
+                    let body: Element<'static, Message> = match thoughts.len() {
+                        0 => return widget::Space::new().into(),
+                        1 => thoughts.pop().unwrap(),
+                        _ => widget::column::with_children(thoughts)
+                            .spacing(step::GAP_XS)
+                            .width(Length::Fill)
+                            .into(),
+                    };
+                    return match first_id {
+                        Some(id) => widget::container(body).id(scroll::steps_id(id)).into(),
+                        None => body,
+                    };
+                }
                 // A group of one step is that step. `for_each_turn_part`
                 // places the strip only when a step is not drawn as a
                 // failure, so a lone one here is drawn as a row.
@@ -9297,7 +9351,11 @@ impl Runtime {
                 // One measured strip supplies aliases for folded steps;
                 // expanded rows below it supply their own, more precise item
                 // bounds.
-                match turn.steps.first().and_then(|step| items.get(step.index)) {
+                match self
+                    .strip_steps(turn)
+                    .first()
+                    .and_then(|step| items.get(step.index))
+                {
                     Some(item) => widget::container(strip)
                         .id(scroll::steps_id(&item.id))
                         .into(),

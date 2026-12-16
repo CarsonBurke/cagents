@@ -986,34 +986,22 @@ where
             let (base_layout, base_tree) = children.next().unwrap();
             let (top_layout, top_tree) = children.next().unwrap();
             let over_base = cursor.is_over(layout.bounds());
-            let over_top = cursor.is_over(top_layout.bounds());
             let state = tree.state.downcast_mut::<UnderState>();
             if matches!(event, Event::Window(window::Event::RedrawRequested(_))) {
                 state.is_top_focused = holds_focus(&mut self.top, top_tree, top_layout, renderer);
                 state.is_base_hovered = over_base;
-                if !over_base && !state.is_revealed(self.pinned) {
-                    state.is_top_hovered = false;
-                }
             } else if over_base != state.is_base_hovered {
                 state.is_base_hovered = over_base;
                 shell.request_redraw();
             }
-            let is_visible = state.is_revealed(self.pinned) || over_top;
-            if matches!(
-                event,
-                Event::Keyboard(iced::keyboard::Event::KeyReleased { .. })
-                    | Event::Mouse(
-                        mouse::Event::CursorMoved { .. } | mouse::Event::ButtonReleased(_)
-                    )
-            ) || is_visible
-            {
-                let redraw_request = shell.redraw_request();
+            // Keyboard events reach a focused `top` even before an overlay pass
+            // mounts `UnderOverlay`; mouse events are owned strictly by
+            // `UnderOverlay` while revealed so an invisible pill never steals
+            // clicks from the row below.
+            if state.is_top_focused && matches!(event, Event::Keyboard(_)) {
                 self.top.as_widget_mut().update(
                     top_tree, event, top_layout, cursor, renderer, clipboard, shell, viewport,
                 );
-                if !is_visible {
-                    Shell::replace_redraw_request(shell, redraw_request);
-                }
                 if shell.is_event_captured() {
                     return;
                 }
@@ -1386,5 +1374,106 @@ mod tests {
                 height: 24.0,
             }
         );
+    }
+
+    #[test]
+    fn hidden_under_overlay_does_not_steal_clicks_below_base() {
+        use iced::Alignment;
+        use iced::widget::Space;
+
+        let top_button = cosmic::widget::button::custom(Space::new().width(100.0).height(24.0))
+            .on_press(())
+            .width(100.0)
+            .height(24.0);
+        let mut element: Element<'_, (), cosmic::Theme, cosmic::Renderer> = over_under(
+            Space::new().width(200.0).height(40.0),
+            top_button,
+            false,
+            Alignment::Start,
+            4.0,
+        );
+        let renderer = headless_renderer();
+        let mut tree = Tree::new(element.as_widget());
+        let viewport = iced::Rectangle::with_size(Size::new(400.0, 400.0));
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &Limits::new(Size::ZERO, viewport.size()),
+        );
+        let layout = Layout::new(&node);
+
+        // Clicking where the hidden overlay would sit (in the sibling row
+        // directly below `base`) while `base` is NOT hovered must neither fire
+        // `top` nor capture the click.
+        let below_base = Point::new(20.0, 52.0);
+        let mut messages = Vec::new();
+        for event in [
+            iced::Event::Mouse(mouse::Event::CursorMoved {
+                position: below_base,
+            }),
+            iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            iced::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+        ] {
+            let mut shell = iced::advanced::Shell::new(&mut messages);
+            element.as_widget_mut().update(
+                &mut tree,
+                &event,
+                layout,
+                mouse::Cursor::Available(below_base),
+                &renderer,
+                &mut iced::advanced::clipboard::Null,
+                &mut shell,
+                &viewport,
+            );
+            assert!(
+                !shell.is_event_captured(),
+                "hidden under-overlay must not steal events from the row below"
+            );
+        }
+        assert!(
+            messages.is_empty(),
+            "hidden under-overlay button must not activate when base is not hovered"
+        );
+
+        // Hovering `base` reveals the overlay, and clicking inside the overlay
+        // activates the button and captures the click.
+        let over_base = Point::new(20.0, 20.0);
+        element.as_widget_mut().update(
+            &mut tree,
+            &iced::Event::Mouse(mouse::Event::CursorMoved {
+                position: over_base,
+            }),
+            layout,
+            mouse::Cursor::Available(over_base),
+            &renderer,
+            &mut iced::advanced::clipboard::Null,
+            &mut iced::advanced::Shell::new(&mut messages),
+            &viewport,
+        );
+        let mut overlay = element
+            .as_widget_mut()
+            .overlay(&mut tree, layout, &renderer, &viewport, Vector::ZERO)
+            .expect("hovered base reveals under-overlay");
+        let overlay_node = overlay.as_overlay_mut().layout(&renderer, viewport.size());
+        let overlay_layout = Layout::new(&overlay_node);
+        for event in [
+            iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            iced::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+        ] {
+            let mut shell = iced::advanced::Shell::new(&mut messages);
+            overlay.as_overlay_mut().update(
+                &event,
+                overlay_layout,
+                mouse::Cursor::Available(below_base),
+                &renderer,
+                &mut iced::advanced::clipboard::Null,
+                &mut shell,
+            );
+            assert!(
+                shell.is_event_captured(),
+                "revealed under-overlay captures clicks on its own pill"
+            );
+        }
+        assert_eq!(messages.len(), 1);
     }
 }

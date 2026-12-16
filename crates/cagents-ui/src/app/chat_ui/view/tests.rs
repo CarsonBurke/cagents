@@ -1846,6 +1846,8 @@ fn recorded_tool_timestamp_reserves_footer_space_at_narrow_and_wide_widths() {
         let cursor = centre(copy);
         let viewport = iced::Rectangle::with_size(iced::Size::new(width, 1000.0));
         let mut messages = Vec::new();
+        // Clicking where the floating overlay sits BEFORE hovering the expanded
+        // body must not activate Copy or steal clicks from the row below.
         element.as_widget_mut().update(
             &mut tree,
             &iced::Event::Mouse(iced::mouse::Event::CursorMoved { position: cursor }),
@@ -1865,6 +1867,52 @@ fn recorded_tool_timestamp_reserves_footer_space_at_narrow_and_wide_widths() {
             &viewport,
             &mut messages,
         );
+        assert!(
+            messages.is_empty(),
+            "hidden under-overlay must not steal clicks before the message is hovered"
+        );
+        // Hovering the expanded detail body reveals the overlay so clicking
+        // Copy in the overlay activates the action without growing row height.
+        let body_point = iced::Point::new(
+            width * 0.5,
+            (header.y + header.height + node.bounds().height) * 0.5,
+        );
+        element.as_widget_mut().update(
+            &mut tree,
+            &iced::Event::Mouse(iced::mouse::Event::CursorMoved {
+                position: body_point,
+            }),
+            layout,
+            iced::mouse::Cursor::Available(body_point),
+            &renderer,
+            &mut clipboard::Null,
+            &mut Shell::new(&mut messages),
+            &viewport,
+        );
+        {
+            let mut overlay = element
+                .as_widget_mut()
+                .overlay(&mut tree, layout, &renderer, &viewport, iced::Vector::ZERO)
+                .expect("hovering the expanded detail reveals the Copy overlay");
+            let overlay_node = overlay.as_overlay_mut().layout(&renderer, viewport.size());
+            let overlay_layout = Layout::new(&overlay_node);
+            for event in [
+                iced::Event::Mouse(iced::mouse::Event::CursorMoved { position: cursor }),
+                iced::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left)),
+                iced::Event::Mouse(iced::mouse::Event::ButtonReleased(
+                    iced::mouse::Button::Left,
+                )),
+            ] {
+                overlay.as_overlay_mut().update(
+                    &event,
+                    overlay_layout,
+                    iced::mouse::Cursor::Available(cursor),
+                    &renderer,
+                    &mut clipboard::Null,
+                    &mut Shell::new(&mut messages),
+                );
+            }
+        }
         assert_eq!(messages.len(), 1);
         assert!(match &messages[0] {
             Message::ChatUi(Action::Copy(target, row, CopyPart::Text)) =>
@@ -16303,4 +16351,110 @@ fn succeeded_edits_appear_once_as_canonical_edit_cards_and_never_as_patch_blocks
         }
     });
     assert_eq!(parts, vec![TurnPart::Edits]);
+}
+
+#[test]
+fn edit_only_turn_with_thinking_preserves_thoughts_and_live_spinner() {
+    let settings = design::markdown_settings(&cosmic::theme::active(), design::TEXT_TRANSCRIPT);
+    let make_thought = |id: &str, text: &str, streaming: bool| chat::Item {
+        id: id.into(),
+        role: chat::Role::Assistant,
+        content: ItemContent::Text {
+            text: text.into(),
+            thinking: true,
+            phase: chat::Phase::default(),
+        },
+        started_at: Some(1_000),
+        at: (!streaming).then_some(3_000),
+    };
+    let make_edit = |id: &str| chat::Item {
+        id: id.into(),
+        role: chat::Role::Assistant,
+        content: ItemContent::Changes {
+            changes: vec![chat::FileChange {
+                path: "/project/src/lib.rs".into(),
+                kind: chat::ChangeKind::Updated,
+                diff: "@@ -1,1 +1,2 @@\n pub fn a() {}\n+pub fn b() {}\n".into(),
+                lines: chat::LineOrigin::default(),
+            }],
+            status: chat::ToolStatus::Succeeded,
+        },
+        started_at: Some(3_000),
+        at: Some(4_000),
+    };
+
+    // Case 1: [Thought, Edit] — thought must stay placed and render directly
+    // via `text_view` (never dropped into Unplaced or routed to `step_row`).
+    let (rt1, _h1) = frame_cost::live_runtime(&[
+        make_thought("t1", "Checking the return type before patching", false),
+        make_edit("e1"),
+    ]);
+    let mut parts = Vec::new();
+    let mut unplaced = Vec::new();
+    rt1.for_each_turn_part(&rt1.turns[0], |placement| match placement {
+        Placement::Row(part, _) => parts.push(part),
+        Placement::Unplaced(item) => unplaced.push(item.id.clone()),
+    });
+    assert_eq!(parts, vec![TurnPart::Steps, TurnPart::Edits]);
+    assert!(
+        unplaced.is_empty(),
+        "thought must not be unplaced: {unplaced:?}"
+    );
+    assert!(rt1.steps_shown(&rt1.turns[0]));
+    assert!(rt1.lone_step(&rt1.turns[0]).is_none());
+    let mut view1 = rt1.turn_part_view(&rt1.turns[0], TurnPart::Steps, settings);
+    let said1 = texts(&mut view1, iced::Size::new(640.0, 200.0));
+    assert!(
+        said1
+            .iter()
+            .any(|text| text.contains("Checking the return type before patching")),
+        "expected thought headline in {said1:?}"
+    );
+
+    // Case 2: [Edit, Thought(streaming)] while busy — the live thinking row
+    // stays visible so the active turn never looks frozen/idle.
+    let (mut rt2, _h2) = frame_cost::live_runtime(&[
+        make_edit("e2"),
+        make_thought("t2", "Verifying callers after the edit", true),
+    ]);
+    let mut snap = (*rt2.snapshot).clone();
+    snap.busy = true;
+    rt2.snapshot = std::sync::Arc::new(snap);
+    let mut parts2 = Vec::new();
+    rt2.for_each_turn_part(&rt2.turns[0], |placement| {
+        if let Placement::Row(part, _) = placement {
+            parts2.push(part);
+        }
+    });
+    assert_eq!(parts2, vec![TurnPart::Steps, TurnPart::Edits]);
+    let mut view2 = rt2.turn_part_view(&rt2.turns[0], TurnPart::Steps, settings);
+    let said2 = texts(&mut view2, iced::Size::new(640.0, 200.0));
+    assert!(
+        said2
+            .iter()
+            .any(|text| text.contains("Verifying callers after the edit")),
+        "expected streaming thought in {said2:?}"
+    );
+
+    // Case 3: [Thought1, Edit, Thought2] — both thoughts render directly
+    // without an empty-title tool-group strip wrapper.
+    let (rt3, _h3) = frame_cost::live_runtime(&[
+        make_thought("t3a", "First thought before edit", false),
+        make_edit("e3"),
+        make_thought("t3b", "Second thought after edit", false),
+    ]);
+    let mut view3 = rt3.turn_part_view(&rt3.turns[0], TurnPart::Steps, settings);
+    let said3 = texts(&mut view3, iced::Size::new(640.0, 200.0));
+    assert!(
+        said3
+            .iter()
+            .any(|text| text.contains("First thought before edit")),
+        "expected first thought in {said3:?}"
+    );
+    assert!(
+        said3
+            .iter()
+            .any(|text| text.contains("Second thought after edit")),
+        "expected second thought in {said3:?}"
+    );
 }

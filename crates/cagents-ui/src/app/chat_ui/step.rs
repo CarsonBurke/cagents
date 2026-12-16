@@ -286,7 +286,7 @@ fn code_frame_with<'a>(
                 .spacing(GAP_XS)
                 .align_y(Alignment::Center),
             )
-            .padding(iced::Padding::from([4.0, GAP_S]))
+            .padding(iced::Padding::from([2.0, GAP_S]))
             .width(Length::Fill)
             .height(Length::Fill)
             .align_x(Alignment::End)
@@ -468,7 +468,7 @@ impl Runtime {
     }
 
     /// The work steps of `turn` (excluding thinking and carded edits).
-    fn strip_work(&self, turn: &turn::Turn) -> Vec<turn::Placed> {
+    pub(super) fn strip_work(&self, turn: &turn::Turn) -> Vec<turn::Placed> {
         let items = self.step_items();
         turn.work()
             .copied()
@@ -569,9 +569,18 @@ impl Runtime {
         let Some(key) = self
             .turns
             .iter()
-            .find(|turn| match turn.steps.as_slice() {
-                [only] => items.get(only.index).is_some_and(|item| item.id == id),
-                _ => false,
+            .find(|turn| {
+                let mut visible = turn.steps.iter().filter(|placed| {
+                    items
+                        .get(placed.index)
+                        .is_some_and(|item| !turn::is_carded_edit(item))
+                });
+                match (visible.next(), visible.next()) {
+                    (Some(only), None) if only.slot != turn::Slot::Thinking => {
+                        items.get(only.index).is_some_and(|item| item.id == id)
+                    }
+                    _ => false,
+                }
             })
             .map(|turn| turn.key.clone())
         else {
@@ -599,6 +608,9 @@ impl Runtime {
         let [only] = visible.as_slice() else {
             return None;
         };
+        if only.slot == turn::Slot::Thinking {
+            return None;
+        }
         let open = || {
             self.step_items()
                 .get(only.index)
@@ -623,13 +635,20 @@ impl Runtime {
     /// Whether a group's strip stands for its only step, as it does while
     /// the agent thinks after that step with the step's row closed.
     pub(super) fn strip_stands_for_step(&self, turn: &turn::Turn) -> bool {
-        !turn.messages && self.strip_steps(turn).len() == 1 && self.lone_step(turn).is_none()
+        !turn.messages
+            && !self.strip_work(turn).is_empty()
+            && self.strip_steps(turn).len() == 1
+            && self.lone_step(turn).is_none()
     }
 
     /// Whether a group's steps are on screen: a lone step always is, as its
-    /// own row, and the steps of several when their strip is open.
+    /// own row, thought-only rows in an edit-only turn always are, and the
+    /// steps of several when their strip is open.
     pub(super) fn steps_shown(&self, turn: &turn::Turn) -> bool {
-        self.lone_step(turn).is_some() || !self.strip_stands_for_step(turn) && self.group_open(turn)
+        let thought_only = self.strip_work(turn).is_empty() && !self.strip_steps(turn).is_empty();
+        thought_only
+            || self.lone_step(turn).is_some()
+            || !self.strip_stands_for_step(turn) && self.group_open(turn)
     }
 
     /// One group's activity: a summary line and how long the work took,
@@ -893,18 +912,46 @@ impl Runtime {
             Some(id) => chat::FileChangeSource::Subagent { id: id.clone() },
             None => chat::FileChangeSource::Conversation,
         };
+        fn change_diff(item: &chat::Item, index: usize) -> &str {
+            match &item.content {
+                ItemContent::Changes { changes, .. } => {
+                    changes.get(index).map_or("", |change| change.diff.as_str())
+                }
+                _ => "",
+            }
+        }
+        let owner = self
+            .step_items()
+            .iter()
+            .find(|candidate| candidate.id == item.id);
         let cards: Vec<Element<'static, Message>> = changes
             .iter()
             .enumerate()
             .map(|(index, change)| {
-                let preview = cached
-                    .edits
-                    .get(index)
-                    .and_then(|slot| slot.get().cloned())
-                    .unwrap_or_else(|| super::edit_card::Preview::read(&change.diff));
-                let mut lines = preview.lines.clone();
+                let preview = match owner {
+                    Some(owner) if index < cached.edits.len() => {
+                        super::edit_card::Slot::preview(&cached.edits, index, owner, change_diff)
+                            .map(std::borrow::Cow::Borrowed)
+                    }
+                    _ => cached
+                        .edits
+                        .get(index)
+                        .and_then(|slot| slot.get())
+                        .map(std::borrow::Cow::Borrowed)
+                        .or_else(|| {
+                            (change.diff.len() <= super::edit_card::INLINE_BYTES).then(|| {
+                                std::borrow::Cow::Owned(super::edit_card::Preview::read(
+                                    &change.diff,
+                                ))
+                            })
+                        }),
+                };
+                let pending = preview.is_none();
+                let (counts, mut lines, hidden) = match preview {
+                    Some(preview) => (preview.counts, preview.lines.clone(), preview.hidden()),
+                    None => (None, Vec::new(), 0),
+                };
                 super::edit_card::dedent(&mut lines);
-                let hidden = preview.hidden();
                 let kind = match &change.kind {
                     ChangeKind::Added => super::edit_card::Change::Added,
                     ChangeKind::Deleted => super::edit_card::Change::Deleted,
@@ -916,10 +963,10 @@ impl Runtime {
                 let file = super::edit_card::File {
                     path: turn::shown_path(&change.path, directory).into_owned(),
                     change: kind,
-                    counts: preview.counts,
+                    counts,
                     lines,
                     hidden,
-                    pending: false,
+                    pending,
                 };
                 let control = format!("step-edit-card.{}.{index}", item.id);
                 let id = card_control_id(target.card, &control);
