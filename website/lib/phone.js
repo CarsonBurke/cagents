@@ -10,7 +10,7 @@
 //   are copied below by name.
 // - The navigation bar's places are read from Navigation.kt.
 // - Sizes and type follow ProjectsScreen.kt, TopLevel.kt, DesktopMarks.kt,
-//   Common.kt and Material 3's components, in dp and sp, on a 360 by 780 dp
+//   Common.kt and Material 3's components, in dp and sp, on a 360 by 736 dp
 //   phone; styles.css draws them (.ph-*).
 //
 // The screen shows the computer the home page's hero window shows
@@ -27,7 +27,7 @@ const UI = new URL("kotlin/dev/cagents/mobile/android/ui/", APP);
 const DRAWABLES = new URL("res/drawable/", APP);
 
 // The phone, in dp: the screen and the bezel drawn around it.
-export const PHONE = { width: 360, height: 780, bezel: 8 };
+export const PHONE = { width: 360, height: 736, bezel: 8 };
 
 // Material 3's baseline scheme (androidx.compose.material3's
 // ColorLightTokens and ColorDarkTokens) for the roles Theme.kt doesn't set.
