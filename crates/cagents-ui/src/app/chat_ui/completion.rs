@@ -170,7 +170,9 @@ fn commands(snapshot: &Snapshot) -> impl Iterator<Item = (&str, &str)> {
             "Resolve blocked tools and manage permissions",
         )))
         .chain(
-            (snapshot.capabilities.side_questions && !snapshot.exited)
+            (snapshot.capabilities.side_questions
+                && snapshot.read_only_reason.is_none()
+                && (!snapshot.exited || snapshot.provider_parked))
                 .then_some((side_question::COMMAND, side_question::DESCRIPTION)),
         )
 }

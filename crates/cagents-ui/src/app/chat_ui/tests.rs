@@ -18366,8 +18366,14 @@ fn sending_a_parked_chat_resumes_with_the_composer_intact() {
     let runtime = chat_runtime(&app, card);
     assert_eq!(runtime.composer.text(), "Continue from here");
     assert_eq!(
-        runtime.idle_resume_send,
-        Some((attempt.target, revision, PromptMode::Send))
+        runtime.idle_resume,
+        Some((
+            attempt.target,
+            IdleResumeAction::Submit {
+                revision,
+                mode: PromptMode::Send,
+            },
+        ))
     );
 }
 
@@ -18398,9 +18404,490 @@ fn a_send_refused_during_idle_retirement_resumes_the_original_draft() {
     assert_eq!(attempt.intent, chat::Intent::Resume);
     assert_eq!(runtime.composer.text(), "Continue the stopped conversation");
     assert_eq!(
-        runtime.idle_resume_send,
-        Some((attempt.target, runtime.revision, PromptMode::Send))
+        runtime.idle_resume,
+        Some((
+            attempt.target,
+            IdleResumeAction::Submit {
+                revision: runtime.revision,
+                mode: PromptMode::Send,
+            },
+        ))
     );
+}
+
+fn parked_claude_chat() -> (Cagents, CardId, Target) {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let card = live_chat_for_provider(&mut app, Provider::Claude, None);
+    let target = chat_runtime(&app, card).target;
+    let handle = chat_runtime(&app, card).handle().unwrap().clone();
+    let mut parked = (*handle.snapshot()).clone();
+    parked.generation += 1;
+    parked.exited = true;
+    parked.ready = false;
+    parked.provider_parked = true;
+    parked.finished_at = Some(
+        chat::now_ms()
+            .unwrap_or(1_700_000_000_000)
+            .saturating_sub(5 * 60 * 1000),
+    );
+    parked.items = vec![
+        item("user-1", chat::Role::User, text("hello")),
+        item("answer-1", chat::Role::Assistant, text("Cache audited.")),
+    ];
+    parked.session_id = Some(KNOWN_THREAD.into());
+    parked.native_continuity = chat::NativeContinuity::RetainedClaudeActor { protocol: 2 };
+    parked.has_earlier = true;
+    parked.capabilities.attachments = true;
+    parked.capabilities.branch = true;
+    parked.capabilities.compact = true;
+    parked.capabilities.fast_mode = true;
+    parked.capabilities.model_selection = true;
+    parked.capabilities.reasoning_selection = true;
+    parked.capabilities.side_questions = true;
+    parked.capabilities.permission_modes = vec!["default".into(), "plan".into(), "auto".into()];
+    parked.capabilities.interrupt_modes = vec!["immediate".into(), "wait".into()];
+    parked.permission_mode = Some("default".into());
+    parked.selected_model = Some("claude-sonnet".into());
+    parked.reasoning = Some("medium".into());
+    parked.models = vec![
+        chat::Model {
+            id: "claude-sonnet".into(),
+            label: "Claude Sonnet".into(),
+            reasoning: vec!["low".into(), "medium".into(), "high".into()],
+        },
+        chat::Model {
+            id: "claude-opus".into(),
+            label: "Claude Opus".into(),
+            reasoning: vec!["medium".into(), "high".into()],
+        },
+    ];
+    parked.fast_mode = Some(chat::FastMode {
+        state: chat::FastModeState::Off,
+        disabled_reason: None,
+    });
+    parked.branch_points = vec![chat::BranchPoint {
+        id: "turn-1".into(),
+        label: "First prompt".into(),
+    }];
+    parked.commands = vec![chat::SlashCommand {
+        name: "/review".into(),
+        description: "Review changes".into(),
+    }];
+    app.chat_runtime_mut(target).unwrap().show(true);
+    handle.publish_snapshot_for_test(parked);
+    drop(app.handle_chat_ui(Action::Wake(target, Wake::Changed)));
+    (app, card, target)
+}
+
+fn finish_parked_resume(app: &mut Cagents, card: CardId, ready: bool) -> Arc<ClientHandle> {
+    let attempt = app.chat_ui.attempt(card).expect("parked chat wakes");
+    assert_eq!(attempt.intent, chat::Intent::Resume);
+    let mut session = attempt.session.clone();
+    session.launch.session_id = Some(KNOWN_THREAD.into());
+    session.native_continuity = chat::NativeContinuity::RetainedClaudeActor { protocol: 2 };
+    let mut snapshot = (*chat_runtime(app, card).snapshot).clone();
+    snapshot.generation += 1;
+    snapshot.exited = false;
+    snapshot.provider_parked = false;
+    snapshot.ready = ready;
+    snapshot.session_id = Some(KNOWN_THREAD.into());
+    let handle = Arc::new(ClientHandle::fixture(session, snapshot));
+    answer_start(app, attempt.target, Ok(handle.clone()));
+    handle
+}
+
+#[test]
+fn silently_parked_chat_hides_stopped_controls_at_rest_and_while_waking() {
+    let (mut app, card, target) = parked_claude_chat();
+    let runtime = chat_runtime(&app, card);
+    assert!(runtime.silently_parked());
+    assert!(app.chat_ui.attempt(card).is_none());
+
+    // At rest: no stopped banner, no Resume conversation button, no Exited status,
+    // and the settled "Finished ..." closing caption remains intact.
+    let (closing, _) = runtime
+        .closing_caption()
+        .expect("parked idle chat preserves Finished closing caption");
+    assert!(
+        closing.starts_with("Finished "),
+        "expected Finished closing caption on parked chat, got {closing:?}"
+    );
+    let at_rest = visible_text(&app, card);
+    assert!(
+        at_rest.iter().any(|text| text == &closing),
+        "expected rendered Finished closing caption {closing:?} in parked chat: {at_rest:?}"
+    );
+    assert!(
+        at_rest
+            .iter()
+            .all(|text| !text.contains("paused while idle")
+                && text != "Resume conversation"
+                && !text.contains("Starting Claude again")),
+        "parked chat rendered stopped controls at rest: {at_rest:?}"
+    );
+    let (_, status) = runtime.conversation_status(false);
+    assert_ne!(status, "Exited");
+    assert_ne!(status, "Unavailable");
+
+    // Presentation eviction while hidden and rehydration on return preserve finished_stamp and closing_caption.
+    {
+        let handle = chat_runtime(&app, card).handle().unwrap().clone();
+        let parked_snapshot = (*chat_runtime(&app, card).snapshot).clone();
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        runtime.show(false);
+        runtime.release_transcript_presentation();
+        assert!(runtime.snapshot.finished_at.is_some());
+        assert!(runtime.finished_stamp.is_some());
+        runtime.show(true);
+        handle.publish_snapshot_for_test(parked_snapshot);
+        drop(app.handle_chat_ui(Action::Wake(target, Wake::Changed)));
+        let (after_rehydrate, _) = chat_runtime(&app, card)
+            .closing_caption()
+            .expect("closing_caption survives presentation eviction and rehydration");
+        assert!(after_rehydrate.starts_with("Finished "));
+    }
+
+    // Scrolling history stays local and must not eagerly wake the provider.
+    drop(app.handle_chat_ui(Action::Command(target, Command::LoadEarlier)));
+    assert!(app.chat_ui.attempt(card).is_none());
+    // Even while LoadEarlier is in flight, send_refusal must never point to a removed button.
+    assert_eq!(chat_runtime(&app, card).send_refusal(false), None);
+
+    // Sending wakes transparently with a subtle inline status and no stopped_controls button.
+    write(&mut app, card, "Continue after hibernation");
+    drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+    let waking = visible_text(&app, card);
+    assert!(
+        waking.iter().any(|text| text == "Resuming conversation…"),
+        "expected subtle resuming status while waking: {waking:?}"
+    );
+    assert!(
+        waking.iter().all(|text| text != "Resume conversation"
+            && text != "Resuming…"
+            && !text.contains("Starting Claude again")
+            && !text.contains("paused while idle")),
+        "stopped controls flashed while waking: {waking:?}"
+    );
+
+    // A stale wake or disconnect from the old parked handle must not cancel the pending action.
+    drop(app.handle_chat_ui(Action::Wake(target, Wake::Changed)));
+    assert!(chat_runtime(&app, card).idle_resume.is_some());
+
+    let _live = finish_parked_resume(&mut app, card, true);
+    let runtime = chat_runtime(&app, card);
+    assert!(!runtime.silently_parked());
+    assert!(runtime.idle_resume.is_none());
+    assert!(runtime.composer.text().trim().is_empty());
+    assert!(
+        !runtime.commands.is_idle(),
+        "draft was submitted on the resumed handle"
+    );
+}
+
+#[test]
+fn failed_resume_of_parked_chat_surfaces_try_again_recovery() {
+    let (mut app, card, target) = parked_claude_chat();
+    write(&mut app, card, "Keep this draft on failure");
+    drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+    let attempt_target = app.chat_ui.attempt(card).expect("parked chat wakes").target;
+    answer_start(
+        &mut app,
+        attempt_target,
+        Err(chat::StartFailure::retry("Provider failed to restart.")),
+    );
+    let runtime = chat_runtime(&app, card);
+    assert!(runtime.resume_failed);
+    assert!(!runtime.silently_parked());
+    assert!(runtime.idle_resume.is_none());
+    assert_eq!(runtime.composer.text(), "Keep this draft on failure");
+    let labels = visible_text(&app, card);
+    assert!(
+        labels.iter().any(|text| text == "Try again"),
+        "failed resume must surface Try again: {labels:?}"
+    );
+    assert!(
+        labels
+            .iter()
+            .any(|text| text.contains("did not start again")),
+        "failed resume must explain what happened: {labels:?}"
+    );
+}
+
+#[test]
+fn non_parked_stopped_auth_disconnected_and_saved_history_keep_recovery_controls() {
+    // 1. Non-parked stopped chat still shows Resume conversation.
+    let (mut app, card, target) = parked_claude_chat();
+    let handle = chat_runtime(&app, card).handle().unwrap().clone();
+    let mut non_parked = (*handle.snapshot()).clone();
+    non_parked.generation += 1;
+    non_parked.provider_parked = false;
+    handle.publish_snapshot_for_test(non_parked);
+    drop(app.handle_chat_ui(Action::Wake(target, Wake::Changed)));
+    assert!(!chat_runtime(&app, card).silently_parked());
+    assert_eq!(chat_runtime(&app, card).closing_caption(), None);
+    assert!(
+        visible_text(&app, card)
+            .iter()
+            .any(|text| text == "Resume conversation")
+    );
+
+    // 2. Auth error on a parked chat surfaces auth recovery, not silent parking.
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let card = live_chat_for_provider(&mut app, Provider::Codex, None);
+    let target = chat_runtime(&app, card).target;
+    let handle = chat_runtime(&app, card).handle().unwrap().clone();
+    let mut auth = (*handle.snapshot()).clone();
+    auth.generation += 1;
+    auth.exited = true;
+    auth.ready = false;
+    auth.provider_parked = true;
+    auth.session_id = Some(KNOWN_THREAD.into());
+    auth.error = Some("Authentication required. Please sign in again.".into());
+    handle.publish_snapshot_for_test(auth);
+    drop(app.handle_chat_ui(Action::Wake(target, Wake::Changed)));
+    assert!(chat_runtime(&app, card).auth_error().is_some());
+    assert!(!chat_runtime(&app, card).silently_parked());
+
+    // 3. Disconnected parked chat surfaces reconnect recovery.
+    let (mut app, card, target) = parked_claude_chat();
+    drop(app.handle_chat_ui(Action::Wake(
+        target,
+        Wake::Disconnected("Connection closed".into()),
+    )));
+    assert!(!chat_runtime(&app, card).silently_parked());
+    let labels = visible_text(&app, card);
+    assert!(
+        labels
+            .iter()
+            .any(|text| text.contains("Lost the connection")),
+        "disconnected chat must show reconnect guidance: {labels:?}"
+    );
+
+    // 4. Connected saved history reader keeps its explicit Resume conversation button.
+    let (mut app, card, target) = live_app_for(Provider::Claude, Some(KNOWN_THREAD));
+    let original = chat_runtime(&app, card);
+    let mut source = original.session.clone();
+    source.native_continuity = chat::NativeContinuity::ReconnectOnly;
+    let saved = Snapshot {
+        session_id: source.launch.session_id.clone(),
+        exited: true,
+        provider_parked: true,
+        read_only_reason: Some("Saved history; no provider was started".into()),
+        native_continuity: chat::NativeContinuity::ReconnectOnly,
+        ..Default::default()
+    };
+    let handle = Arc::new(ClientHandle::fixture(source.clone(), saved));
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    runtime.session = source;
+    runtime.connection = Connection::Live(handle);
+    runtime.refresh();
+    assert!(!chat_runtime(&app, card).silently_parked());
+    assert_eq!(chat_runtime(&app, card).closing_caption(), None);
+    assert!(
+        visible_text(&app, card)
+            .iter()
+            .any(|text| text == "Resume conversation")
+    );
+}
+
+#[test]
+fn parked_chat_composer_and_pane_actions_wake_and_run_cleanly() {
+    // Verify enabled controls and zero "Press Resume conversation above" refusals at rest.
+    let (app, card, target) = parked_claude_chat();
+    let runtime = chat_runtime(&app, card);
+    let rows = runtime.composer_action_rows(false);
+    for expected in [
+        ComposerRow::Attach,
+        ComposerRow::Plan,
+        ComposerRow::Steering,
+        ComposerRow::Fork,
+        ComposerRow::Compact,
+    ] {
+        assert!(
+            rows.contains(&(expected, true)),
+            "expected {expected:?} enabled while parked, got {rows:?}"
+        );
+    }
+    assert!(runtime.can_fork(false));
+    assert!(
+        runtime
+            .names_matching(side_question::COMMAND, true)
+            .iter()
+            .any(|candidate| candidate.name == side_question::COMMAND),
+        "/btw must stay in slash completion while parked"
+    );
+    assert_eq!(
+        runtime.side_question_refusal("what file is this?", false),
+        None
+    );
+    assert_eq!(
+        app.chat_choice_refusal(
+            target,
+            &Command::SetPermissionMode {
+                mode: "plan".into(),
+            },
+        ),
+        None
+    );
+
+    // 1. Attachments + deferred send while parked: staging keeps chat parked, then send wakes with attachment.
+    {
+        let (mut app, card, target) = parked_claude_chat();
+        write(&mut app, card, "Read this file");
+        let insert = app
+            .chat_runtime_mut(target)
+            .unwrap()
+            .begin_attachment_insert();
+        assert!(app.chat_ui.attempt(card).is_none());
+        drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+        assert!(
+            chat_runtime(&app, card)
+                .attachment_inserts
+                .admission
+                .has_pending_send()
+        );
+        drop(app.handle_chat_ui(Action::AttachmentsPrepared(
+            insert,
+            Ok(vec![Attachment::file("notes.txt")]),
+        )));
+        assert!(
+            chat_runtime(&app, card)
+                .composer_note()
+                .is_none_or(|note| !note.contains("Resume conversation"))
+        );
+        let _live = finish_parked_resume(&mut app, card, true);
+        let runtime = chat_runtime(&app, card);
+        assert!(runtime.composer.text().trim().is_empty());
+        assert!(runtime.attachments.is_empty());
+        assert!(!runtime.commands.is_idle());
+    }
+
+    // 2. Plan / permission mode toggle wakes and applies SetPermissionMode.
+    {
+        let (mut app, card, target) = parked_claude_chat();
+        app.chat_runtime_mut(target).unwrap().permission_picker = true;
+        drop(app.handle_chat_ui(Action::PermissionMode(target, "plan".into())));
+        assert_eq!(chat_runtime(&app, card).composer_note(), None);
+        let _live = finish_parked_resume(&mut app, card, true);
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(runtime.mode_to_remember.as_deref(), Some("plan"));
+        assert!(!runtime.commands.is_idle());
+    }
+
+    // 3. Model and reasoning selection wake and apply SetModel.
+    {
+        let (mut app, card, target) = parked_claude_chat();
+        drop(app.handle_chat_ui(Action::Model(target, "claude-opus".into())));
+        assert_eq!(chat_runtime(&app, card).composer_note(), None);
+        let _live = finish_parked_resume(&mut app, card, true);
+        assert!(!chat_runtime(&app, card).commands.is_idle());
+
+        let (mut app, card, target) = parked_claude_chat();
+        drop(app.handle_chat_ui(Action::Reasoning(
+            target,
+            "claude-sonnet".into(),
+            Some("high".into()),
+        )));
+        assert_eq!(chat_runtime(&app, card).composer_note(), None);
+        let _live = finish_parked_resume(&mut app, card, true);
+        assert!(!chat_runtime(&app, card).commands.is_idle());
+    }
+
+    // 4. Fast mode, Compact, Fork, RefreshPermissions, and slash command each wake and execute cleanly.
+    for command in [
+        Command::SetFastMode { enabled: true },
+        Command::Compact,
+        Command::RefreshPermissions,
+        Command::Branch {
+            id: Some("turn-1".into()),
+        },
+        Command::Slash {
+            command: "/review".into(),
+        },
+    ] {
+        let is_branch = matches!(command, Command::Branch { .. });
+        let (mut app, card, target) = parked_claude_chat();
+        drop(app.handle_chat_ui(Action::Command(target, command)));
+        assert_eq!(chat_runtime(&app, card).composer_note(), None);
+        let _live = finish_parked_resume(&mut app, card, true);
+        let runtime = chat_runtime(&app, card);
+        assert!(!runtime.commands.is_idle());
+        if is_branch {
+            assert!(runtime.fork_requested);
+        }
+    }
+
+    // 4b. Opening the Permissions popover stays zero-wake, while a second action during an
+    // in-flight wake (including /btw or Command) never clobbers the first pending idle_resume.
+    {
+        let (mut app, card, target) = parked_claude_chat();
+        drop(app.handle_chat_ui(Action::PermissionPicker(target, true)));
+        assert!(
+            app.chat_ui.attempt(card).is_none(),
+            "opening permissions popover must not eagerly wake a parked chat"
+        );
+        assert_eq!(
+            chat_runtime(&app, card)
+                .observed_activity(crate::agent::ActivityState::Unknown)
+                .state,
+            crate::agent::ActivityState::Idle,
+            "parked chat reports Idle rather than Unknown to the sidebar"
+        );
+
+        write(&mut app, card, "/btw are you awake?");
+        drop(app.handle_chat_ui(Action::Command(target, Command::Compact)));
+        let first_pending = chat_runtime(&app, card).idle_resume.clone();
+        assert!(matches!(
+            first_pending,
+            Some((_, IdleResumeAction::Command(Command::Compact)))
+        ));
+        // A second command or /btw while Phase::Starting(Resume) is in flight must not overwrite it.
+        drop(app.handle_chat_ui(Action::Command(
+            target,
+            Command::SetFastMode { enabled: true },
+        )));
+        assert_eq!(chat_runtime(&app, card).idle_resume, first_pending);
+        drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
+        assert_eq!(chat_runtime(&app, card).idle_resume, first_pending);
+        assert!(
+            chat_runtime(&app, card)
+                .composer_note()
+                .is_some_and(|note| note.contains("starting again"))
+        );
+    }
+
+    // 5. Opening Fork picker wakes with ListBranches.
+    {
+        let (mut app, card, target) = parked_claude_chat();
+        drop(app.handle_chat_ui(Action::BranchPicker(target, true)));
+        let _live = finish_parked_resume(&mut app, card, true);
+        assert!(!chat_runtime(&app, card).commands.is_idle());
+    }
+
+    // 6. `/btw` side question wakes, waits for `ready = true` on a follow-up wake, and asks cleanly.
+    {
+        let (mut app, card, target) = parked_claude_chat();
+        write(&mut app, card, "/btw what is this module?");
+        drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+        assert_eq!(chat_runtime(&app, card).composer_note(), None);
+        // Simulate a resumed actor that attaches before reporting `ready = true`.
+        let live = finish_parked_resume(&mut app, card, false);
+        let new_target = chat_runtime(&app, card).target;
+        assert!(
+            chat_runtime(&app, card).idle_resume.is_some(),
+            "side question must wait for ready rather than failing with still starting"
+        );
+        assert_eq!(chat_runtime(&app, card).composer_note(), None);
+        let mut ready = (*live.snapshot()).clone();
+        ready.generation += 1;
+        ready.ready = true;
+        live.publish_snapshot_for_test(ready);
+        drop(app.handle_chat_ui(Action::Wake(new_target, Wake::Changed)));
+        let runtime = chat_runtime(&app, card);
+        assert!(runtime.idle_resume.is_none());
+        assert!(runtime.side_question.is_some());
+        assert!(runtime.composer.text().trim().is_empty());
+    }
 }
 
 #[test]
