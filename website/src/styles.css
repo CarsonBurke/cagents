@@ -1171,51 +1171,45 @@ html:has(.screenshot-viewer[open]) {
   line-height: 1.45;
 }
 
-/* The hero capture sits in a warm glow on a fading dot grid, which rise
-   behind the window from the page above it rather than starting at a seam. */
+/* The hero capture sits in a warm glow on a fading dot grid, both centred on
+   the capture and reaching past its edges, so the window lights the page
+   around it. The layers span from --reach above the capture to --reach below
+   it, its bottom padding included, which puts their centre on the capture. */
 .hero-stage {
-  --haze: rgb(255 102 43 / 0.19);
-  --edge: rgb(255 133 73 / 0.23);
+  --haze: rgb(255 102 43 / 0.3);
+  --core: rgb(255 133 73 / 0.12);
   --dot: rgb(255 176 142 / 0.22);
+  --pad: clamp(3.5rem, 8vw, 6rem);
+  --reach: clamp(6rem, 14vw, 13rem);
   position: relative;
-  padding: 0 max(var(--gutter), (100% - 1240px) / 2) clamp(3.5rem, 8vw, 6rem);
+  padding: 0 max(var(--gutter), (100% - 1240px) / 2) var(--pad);
 }
 
 .hero-stage::before,
 .hero-stage::after {
   content: "";
   position: absolute;
-  inset: -390px 0 auto;
+  inset: calc(-1 * var(--reach)) 0 calc(var(--pad) - var(--reach));
   z-index: -1;
-  height: 680px;
   pointer-events: none;
 }
 
 .hero-stage::before {
   background:
-    radial-gradient(ellipse 58% 15% at 50% 61%, var(--edge), transparent),
-    radial-gradient(ellipse 75% 57% at 50% 59%, var(--haze), transparent 95%);
-  mask-image: linear-gradient(black 58%, transparent);
+    radial-gradient(ellipse 68% 50% at 50% 50%, var(--haze) 40%, transparent),
+    radial-gradient(ellipse 95% 50% at 50% 50%, var(--core), transparent);
 }
 
 .hero-stage::after {
   background: radial-gradient(circle, var(--dot) 0.8px, transparent 1px) center / 18px 18px;
-  mask-image: radial-gradient(ellipse 65% 43% at 50% 58%, black, transparent);
+  mask-image: radial-gradient(ellipse 72% 50% at 50% 50%, black 50%, transparent);
 }
 
 @media (prefers-color-scheme: light) {
   .hero-stage {
-    --haze: rgb(255 136 75 / 0.19);
-    --edge: rgb(255 136 75 / 0.22);
+    --haze: rgb(255 136 75 / 0.28);
+    --core: rgb(255 136 75 / 0.12);
     --dot: rgb(168 76 29 / 0.24);
-  }
-}
-
-@media (max-width: 640px) {
-  .hero-stage::before,
-  .hero-stage::after {
-    top: -242px;
-    height: 422px;
   }
 }
 
