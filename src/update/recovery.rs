@@ -1014,6 +1014,9 @@ fn compare_with_retained_exits(
     }
     let mut surviving_chats = 0;
     let mut retired_chats = 0;
+    let mut missing_chats = vec![];
+    let mut changed_chats = vec![];
+    let mut new_chats = 0;
     for expected in &census.chats {
         let same: Vec<_> = chats.iter().filter(|c| c.id == expected.id).collect();
         if same.is_empty() {
@@ -1023,10 +1026,11 @@ fn compare_with_retained_exits(
                 paused_chats.push(expected.id);
             } else if lineage.proves_retired(expected, proof) {
                 // The serving daemon received this exact chat and recorded
-                // closing it on purpose before it did.
+                // closing it on purpose before it did (idle, capacity,
+                // automation, or legacy reviewer retirement).
                 retired_chats += 1;
             } else {
-                missing.push(expected.id);
+                missing_chats.push(expected.id);
             }
         } else if same.len() != 1
             || !(same_owner_chat_matches(expected, same[0], proof)
@@ -1035,18 +1039,43 @@ fn compare_with_retained_exits(
                 || lineage.proves_retired_listed(expected, same[0], proof)
                 || prepared.is_some_and(|view| view.proves_chat(expected, same[0])))
         {
-            changed.push(expected.id);
+            changed_chats.push(expected.id);
         } else {
             surviving_chats += 1;
         }
     }
     for current in chats {
         if !census.chats.iter().any(|c| c.id == current.id) {
-            unexpected.push(current.id);
+            // Chats started after the replacement daemon came up do not
+            // invalidate recovery and never belong in terminal `unexpected`.
+            new_chats += 1;
         }
     }
-    if !proof.is_complete() || !missing.is_empty() || !changed.is_empty() || !unexpected.is_empty()
+    if !proof.is_complete()
+        || !missing.is_empty()
+        || !changed.is_empty()
+        || !unexpected.is_empty()
+        || !missing_chats.is_empty()
+        || !changed_chats.is_empty()
     {
+        let mut chat_notes = Vec::new();
+        if retired_chats > 0 {
+            chat_notes.push(format!("deliberately closed {retired_chats}"));
+        }
+        if !missing_chats.is_empty() {
+            chat_notes.push(format!("{} missing", missing_chats.len()));
+        }
+        if !changed_chats.is_empty() {
+            chat_notes.push(format!("{} changed", changed_chats.len()));
+        }
+        if new_chats > 0 {
+            chat_notes.push(format!("{new_chats} started after recovery"));
+        }
+        let chat_suffix = if chat_notes.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", chat_notes.join(", "))
+        };
         Outcome::Unverified {
             serving: Some(proof.clone()),
             readiness: Some(StartupState::Ready),
@@ -1056,13 +1085,8 @@ fn compare_with_retained_exits(
             unexpected,
             changed,
             detail: format!(
-                "The ready daemon's identity or inventory differs from the pre-update census; {surviving_chats} of {} original native chats have exact issued lineage to the serving owner{}",
+                "The ready daemon's identity or inventory differs from the pre-update census; {surviving_chats} of {} original native chats have exact issued lineage to the serving owner{chat_suffix}",
                 census.chats.len(),
-                if retired_chats == 0 {
-                    String::new()
-                } else {
-                    format!(", which deliberately closed {retired_chats}")
-                }
             ),
         }
     } else {
@@ -2332,9 +2356,12 @@ mod tests {
             (changed_owner.clone(), recreated),
             (changed_owner, original.clone()),
         ] {
-            assert!(
-                matches!(compare(&expected, &serving, &[], &[current]), Outcome::Unverified { changed, .. } if changed == [original.id])
-            );
+            assert!(matches!(
+                compare(&expected, &serving, &[], &[current]),
+                Outcome::Unverified { missing, changed, unexpected, detail, .. }
+                    if missing.is_empty() && changed.is_empty() && unexpected.is_empty()
+                        && detail.contains("1 changed")
+            ));
         }
         let mut no_proof = original.clone();
         no_proof.proof = None;
@@ -2343,13 +2370,17 @@ mod tests {
         let mut changed_continuity = original.clone();
         changed_continuity.native_continuity = crate::chat::NativeContinuity::ReconnectOnly;
         for current in [no_proof, changed_pair, changed_continuity] {
-            assert!(
-                matches!(compare(&expected, &proof(), &[], &[current]), Outcome::Unverified { changed, .. } if changed == [original.id])
-            );
+            assert!(matches!(
+                compare(&expected, &proof(), &[], &[current]),
+                Outcome::Unverified { missing, changed, unexpected, detail, .. }
+                    if missing.is_empty() && changed.is_empty() && unexpected.is_empty()
+                        && detail.contains("1 changed")
+            ));
         }
         assert!(matches!(
             compare(&expected, &proof(), &[], &[original.clone(), original]),
-            Outcome::Unverified { .. }
+            Outcome::Unverified { missing, changed, unexpected, .. }
+                if missing.is_empty() && changed.is_empty() && unexpected.is_empty()
         ));
     }
 
@@ -2507,13 +2538,18 @@ mod tests {
             .push("--different".into());
         assert!(matches!(
             compare_with_lineage(&expected, &serving, &[], &altered, &lineage),
-            Outcome::Unverified { changed, .. } if changed == [reviewer.id]
+            Outcome::Unverified { missing, changed, unexpected, detail, .. }
+                if missing.is_empty() && changed.is_empty() && unexpected.is_empty()
+                    && detail.contains("1 changed")
         ));
         // The record accounts for the closed chat only: an ordinary chat
-        // that went missing beside it still fails.
+        // that went missing beside it still fails, without polluting terminal
+        // missing counters.
         assert!(matches!(
             compare_with_lineage(&expected, &serving, &[], &[], &lineage),
-            Outcome::Unverified { missing, .. } if missing == [ordinary.id]
+            Outcome::Unverified { missing, changed, unexpected, detail, .. }
+                if missing.is_empty() && changed.is_empty() && unexpected.is_empty()
+                    && detail.contains("1 missing")
         ));
         // Nor does it stand in for a chat the census recorded differently,
         // or for another daemon that later serves.
@@ -2524,12 +2560,14 @@ mod tests {
         for (census, serving) in [(&other_session, &serving), (&expected, &later)] {
             assert!(matches!(
                 compare_with_lineage(census, serving, &[], &listed, &lineage),
-                Outcome::Unverified { missing, .. } if missing.contains(&reviewer.id)
+                Outcome::Unverified { missing, changed, unexpected, detail, .. }
+                    if missing.is_empty() && changed.is_empty() && unexpected.is_empty()
+                        && detail.contains("missing")
             ));
         }
 
-        // The same chat closed without the record is reported missing, as is
-        // one whose record was withdrawn when it could not be closed.
+        // The same chat closed without the record is reported missing in detail,
+        // as is one whose record was withdrawn when it could not be closed.
         for withdrawn in [false, true] {
             let (_directory, store) = fresh();
             let entries = issue(&store, &serving);
@@ -2542,7 +2580,9 @@ mod tests {
             let lineage = store.recovered_chats().unwrap();
             assert!(matches!(
                 compare_with_lineage(&expected, &serving, &[], &listed, &lineage),
-                Outcome::Unverified { missing, .. } if missing == [reviewer.id]
+                Outcome::Unverified { missing, changed, unexpected, detail, .. }
+                    if missing.is_empty() && changed.is_empty() && unexpected.is_empty()
+                        && detail.contains("1 missing")
             ));
             // A record can't be made once its lineage is gone.
             assert!(!reviewer_retired(&store, &serving));
@@ -2564,7 +2604,9 @@ mod tests {
         store.retire_recovered(reviewer.id).unwrap();
         assert!(matches!(
             compare_with_lineage(&expected, &serving, &[], &listed, &store.recovered_chats().unwrap()),
-            Outcome::Unverified { missing, .. } if missing == [reviewer.id]
+            Outcome::Unverified { missing, changed, unexpected, detail, .. }
+                if missing.is_empty() && changed.is_empty() && unexpected.is_empty()
+                    && detail.contains("1 missing")
         ));
         issue(&store, &serving);
         assert!(reviewer_retired(&store, &serving));
@@ -2969,8 +3011,8 @@ mod tests {
             invalid("The original accepted native owner is absent"),
         );
         assert!(
-            matches!(&outcome, Outcome::Unverified { serving:Some(owner), readiness:Some(StartupState::Ready), surviving_terminals:1, expected_terminals:1, missing:absent, changed, detail, .. }
-            if owner == &serving && absent == &[missing.id] && changed.is_empty()
+            matches!(&outcome, Outcome::Unverified { serving:Some(owner), readiness:Some(StartupState::Ready), surviving_terminals:1, expected_terminals:1, missing:absent, changed, unexpected, detail, .. }
+            if owner == &serving && absent.is_empty() && changed.is_empty() && unexpected.is_empty()
                 && detail.contains("1 of 1 original terminals") && detail.contains("--no-start daemon status"))
         );
         assert!(!expected.receipt(outcome).unwrap().usable());
@@ -3278,5 +3320,129 @@ mod tests {
             verified_serving(state, job).is_err(),
             "a receipt for another census proves nothing"
         );
+    }
+
+    #[test]
+    fn update_recovery_separates_terminals_from_chats_and_allows_new_or_retired_chats() {
+        use crate::upgrade::handoff::{Chat, CloseReason, RecoveredChat, Store};
+
+        let original_term = terminal();
+        let existing_chat = chat();
+        let retired_idle = chat();
+        let retired_cap = chat();
+        let newly_started = chat();
+        let mut expected = census(&original_term);
+        expected.chats = vec![
+            existing_chat.clone(),
+            retired_idle.clone(),
+            retired_cap.clone(),
+        ];
+
+        let mut serving = proof();
+        serving.host_incarnation = "replacement".into();
+        let mut live_term = original_term.clone();
+        live_term.session.continuity = TerminalContinuity::Live {
+            host_session_id: serving.host_session_id.clone(),
+            boot_id: serving.boot_id.clone(),
+            host_incarnation: serving.host_incarnation.clone(),
+        };
+        live_term
+            .upgrade_sources
+            .push(original_term.session.clone());
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let entries: Vec<_> = expected
+            .chats
+            .iter()
+            .map(|source| {
+                let mut replacement = source.clone();
+                replacement.proof = Some(serving.clone());
+                RecoveredChat {
+                    evidence: Chat {
+                        source: source.clone(),
+                        launch: source.launch.clone(),
+                        previous_sources: vec![],
+                    },
+                    replacement,
+                    aliases: vec![],
+                }
+            })
+            .collect();
+        store.record_recovered(&entries).unwrap();
+        assert!(
+            store
+                .record_retired(retired_idle.id, &serving, CloseReason::IdleProvider)
+                .unwrap()
+        );
+        assert!(
+            store
+                .record_retired(retired_cap.id, &serving, CloseReason::CapacityLimit)
+                .unwrap()
+        );
+        store.retire_recovered(retired_idle.id).unwrap();
+        store.retire_recovered(retired_cap.id).unwrap();
+        let lineage = store.recovered_chats().unwrap();
+
+        let mut fresh_chat = newly_started.clone();
+        fresh_chat.proof = Some(serving.clone());
+        let live_chats = vec![entries[0].replacement.clone(), fresh_chat];
+
+        // Retired chats (idle + capacity) + a newly started chat after recovery
+        // MUST succeed with Outcome::Usable while preserving wire schema.
+        let outcome = compare_with_lineage(
+            &expected,
+            &serving,
+            std::slice::from_ref(&live_term),
+            &live_chats,
+            &lineage,
+        );
+        assert!(
+            matches!(
+                &outcome,
+                Outcome::Usable {
+                    serving: owner,
+                    terminals: 1,
+                    chats: 2,
+                    paused_terminals,
+                    paused_chats,
+                } if owner == &serving && paused_terminals.is_empty() && paused_chats.is_empty()
+            ),
+            "{outcome:?}"
+        );
+        // Verify exact v0.2.15 wire schema keys on serialized Receipt (deny_unknown_fields).
+        let receipt = expected.receipt(outcome).unwrap();
+        let json = serde_json::to_value(&receipt).unwrap();
+        let outcome_keys: BTreeSet<&str> = json["outcome"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            outcome_keys,
+            BTreeSet::from([
+                "state",
+                "serving",
+                "terminals",
+                "chats",
+                "paused_terminals",
+                "paused_chats"
+            ])
+        );
+
+        // Expected live terminal survival remains strictly verified.
+        let missing_term = compare_with_lineage(&expected, &serving, &[], &live_chats, &lineage);
+        assert!(matches!(
+            missing_term,
+            Outcome::Unverified {
+                surviving_terminals: 0,
+                expected_terminals: 1,
+                missing,
+                unexpected,
+                changed,
+                ..
+            } if missing == [original_term.session.id] && unexpected.is_empty() && changed.is_empty()
+        ));
     }
 }

@@ -44,6 +44,69 @@ pub(super) fn archive_binary(
     )
 }
 
+/// Open a binary from an already-prepared private candidate directory, verify
+/// private ownership and optional expected SHA-256 digest, and return a sealed
+/// copy along with its hex SHA-256 digest without re-extracting the tarball.
+pub(super) fn open_prepared_binary(
+    path: &Path,
+    expected_digest: Option<&str>,
+) -> Result<(File, String), UpdateError> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    if !path.is_absolute() {
+        return Err(invalid(
+            "the prepared candidate binary path is not absolute",
+        ));
+    }
+    let source = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)?;
+    let metadata = source.metadata()?;
+    if !metadata.is_file()
+        || metadata.uid() != unsafe { libc::geteuid() }
+        || metadata.permissions().mode() & 0o022 != 0
+        || metadata.len() == 0
+        || metadata.len() > EXECUTABLE_LIMIT
+    {
+        return Err(invalid(
+            "the prepared candidate executable has unsafe ownership, permissions, or size",
+        ));
+    }
+    let mut sealed = anonymous_file()?;
+    let mut reader = (&source).take(EXECUTABLE_LIMIT + 1);
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let count = reader.read(&mut buf)?;
+        if count == 0 {
+            break;
+        }
+        total += count as u64;
+        if total > EXECUTABLE_LIMIT {
+            return Err(invalid(
+                "prepared candidate binary exceeds update size limit",
+            ));
+        }
+        hasher.update(&buf[..count]);
+        sealed.write_all(&buf[..count])?;
+    }
+    let digest = format!("{:x}", hasher.finalize());
+    if total == 0 {
+        return Err(invalid("the prepared candidate executable is empty"));
+    }
+    if let Some(expected) = expected_digest
+        && digest != expected
+    {
+        return Err(invalid(
+            "the prepared candidate executable changed before verification",
+        ));
+    }
+    sealed.rewind()?;
+    Ok((seal_file(sealed)?, digest))
+}
+
 impl Staged {
     pub fn preview(&self, policy: impact::Policy) -> Result<impact::Preview, UpdateError> {
         match observe_impact(&self.identity, policy) {

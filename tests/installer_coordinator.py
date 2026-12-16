@@ -2508,6 +2508,70 @@ esac
         self.assertEqual(os.readlink(self.prefix / 'current'), f'versions/{VERSION}')
         self.assertEqual((candidate / 'bin/cagents').stat().st_ino, original_inode)
 
+    def test_prepared_candidate_commits_via_manifest_without_reextracting_tarball(self):
+        candidate = self.prepare_candidate()
+        self.assertTrue((candidate / '.cagents-prepared-manifest-v1').is_file())
+        self.environment.pop('FIXTURE_WINDOWS_PREPARED')
+        tar_wrapper = self.tools / 'tar'
+        self.executable(tar_wrapper, '#!/bin/sh\nprintf "unexpected tar call: %s\\n" "$*" >&2\nexit 99\n')
+        try:
+            finished = self.install('--prepared-candidate', JOB)
+        finally:
+            tar_wrapper.unlink(missing_ok=True)
+        self.assertEqual(finished.returncode, 0, finished.stdout + finished.stderr)
+        self.assertEqual(os.readlink(self.prefix / 'current'), f'versions/{VERSION}')
+        self.assertFalse((candidate / '.cagents-prepared-candidate-v1.json').exists())
+        self.assertFalse((candidate / '.cagents-prepared-manifest-v1').exists())
+
+    def test_stale_local_stage_candidate_is_reclaimed_when_unused_and_not_current(self):
+        self.installed_cli(guarded=True)
+        stale = self.prefix / 'versions' / VERSION
+        # Seed a leftover private local stage directory (exact desktop bricking scenario)
+        # while current still points to versions/old and no process uses versions/VERSION.
+        self.environment['CAGENTS_UI_UPDATE_GUARD_FD'] = 'fixture-only'
+        self.environment['FIXTURE_WINDOWS_PREPARED'] = '1'
+        result = self.install('--prepare-candidate', JOB)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        (stale / '.cagents-prepared-candidate-v1.json').unlink()
+        (stale / '.cagents-prepared-manifest-v1').unlink()
+        self.write(stale / '.cagents-local-candidate-v1', 'old\n')
+        (stale / '.cagents-local-candidate-v1').chmod(0o600)
+        self.write(stale / '.cagents-local-stage-archive-v1', '0' * 64 + '\n')
+        (stale / '.cagents-local-stage-archive-v1').chmod(0o600)
+        self.calls.unlink()
+
+        # Re-preparing for a new release job cleanly reclaims and re-stages the stale dir.
+        next_job = '00000000-0000-4000-8000-000000000002'
+        reclaimed = self.install('--prepare-candidate', next_job)
+        self.assertEqual(reclaimed.returncode, 0, reclaimed.stdout + reclaimed.stderr)
+        self.assertFalse((stale / '.cagents-local-candidate-v1').exists())
+        self.assertFalse((stale / '.cagents-local-stage-archive-v1').exists())
+        self.assertEqual(
+            json.loads((stale / '.cagents-prepared-candidate-v1.json').read_text())['job'],
+            next_job,
+        )
+        self.assertTrue((stale / '.cagents-prepared-manifest-v1').is_file())
+        self.calls.unlink()
+
+        # Unexpected files inside a stale dir still refuse reclamation (fail closed).
+        (stale / '.cagents-prepared-candidate-v1.json').unlink()
+        (stale / '.cagents-prepared-manifest-v1').unlink()
+        self.write(stale / '.cagents-local-candidate-v1', 'old\n')
+        (stale / '.cagents-local-candidate-v1').chmod(0o600)
+        self.write(stale / 'unexpected-user-file', 'keep\n')
+        refused = self.install('--prepare-candidate', next_job)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn('the private stage requires the local installer', refused.stderr)
+        self.assertTrue((stale / 'unexpected-user-file').is_file())
+        (stale / 'unexpected-user-file').unlink()
+
+        # If current points to versions/VERSION, never reclaim it.
+        (self.prefix / 'current').unlink()
+        (self.prefix / 'current').symlink_to(f'versions/{VERSION}')
+        refused_current = self.install('--prepare-candidate', next_job)
+        self.assertNotEqual(refused_current.returncode, 0)
+        self.assertTrue(stale.is_dir())
+
     # Uninstall --------------------------------------------------------------
     # Both entry points run here: the packaged helper from the installation it
     # removes, as the documentation tells people to run it, and install.sh.
