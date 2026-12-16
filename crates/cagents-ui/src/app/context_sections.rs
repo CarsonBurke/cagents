@@ -482,6 +482,7 @@ impl Cagents {
             name.push_str(description.as_deref().unwrap_or(&count));
             label.push(crate::ui_controls::count_badge(count, tone));
         }
+        let has_scope = scope.is_some();
         if let Some((icon, scope)) = scope {
             name.push_str(", for ");
             name.push_str(&scope);
@@ -496,77 +497,85 @@ impl Cagents {
                 .into(),
             );
         }
-        // Mentioned is secondary to the work above it, so it folds to one
-        // line that offers to show its pull requests, at its end.
-        let trailing_fold = section == Section::Mentioned;
-        if trailing_fold {
-            label.push(iced::widget::Space::new().width(Length::Fill).into());
-            label.push(
-                widget::row::with_children(vec![
+        let chevron = if open {
+            Icon::ChevronDown
+        } else {
+            Icon::ChevronRight
+        };
+        let toggle_action = (collapsible && !self.modal_is_open())
+            .then_some(Message::ContextSection(Action::Toggle(section)));
+        // Every section header puts its disclosure chevron on the right,
+        // matching Projects. When the header has trailing controls (such as
+        // Source control's view switch), the chevron sits at the far right
+        // after them so every section's chevron stays in one vertical column.
+        let inline_disclosure = collapsible && controls.is_empty();
+        if inline_disclosure {
+            if !has_scope {
+                label.push(iced::widget::Space::new().width(Length::Fill).into());
+            }
+            if section == Section::Mentioned {
+                label.push(
                     design::caption(if open { "Hide" } else { "Show" })
                         .class(cosmic::theme::Text::Custom(design::muted_text))
                         .into(),
-                    crate::ui_controls::passive_icon(
-                        if open {
-                            Icon::ChevronDown
-                        } else {
-                            Icon::ChevronRight
-                        }
-                        .handle(),
-                        design::COMPACT_ICON_SIZE,
-                    ),
-                ])
-                .spacing(space::XXS)
-                .align_y(Alignment::Center)
+                );
+            }
+            label.push(
+                widget::container(crate::ui_controls::passive_icon(
+                    chevron.handle(),
+                    design::COMPACT_ICON_SIZE,
+                ))
+                .center_x(Length::Fixed(design::DENSE_ROW_HEIGHT))
+                .center_y(Length::Fill)
                 .into(),
             );
         }
-        // The disclosure sits in the list grid's icon column and the title
-        // on its label column, so a section's name lines up with the names
-        // of the rows beneath it.
-        let disclosure: Element<'a, Message> = if collapsible && !trailing_fold {
-            crate::ui_controls::passive_icon(
-                if open {
-                    Icon::ChevronDown
-                } else {
-                    Icon::ChevronRight
-                }
-                .handle(),
-                design::COMPACT_ICON_SIZE,
-            )
+        let toggle_padding = if inline_disclosure {
+            Padding {
+                top: 0.0,
+                right: 0.0,
+                bottom: 0.0,
+                left: design::list::INSET,
+            }
         } else {
-            iced::widget::Space::new().into()
+            Padding::from([0.0, design::list::INSET])
         };
         let toggle = widget::button::custom(
-            widget::row::with_children(vec![
-                widget::container(disclosure)
-                    .center_x(Length::Fixed(design::list::ICON))
-                    .center_y(Length::Fill)
-                    .into(),
-                widget::container(
-                    widget::row::with_children(label)
-                        .spacing(space::XS)
-                        .align_y(Alignment::Center)
-                        .width(Length::Fill),
-                )
-                .center_y(Length::Fill)
-                .into(),
-            ])
-            .spacing(design::list::GAP)
-            .height(Length::Fill),
+            widget::container(
+                widget::row::with_children(label)
+                    .spacing(space::XS)
+                    .align_y(Alignment::Center)
+                    .width(Length::Fill)
+                    .height(Length::Fill),
+            )
+            .center_y(Length::Fill),
         )
         .name(name)
         .id(section_header_id(card, section))
         .class(crate::ui_controls::control_style(false, None))
-        .padding([0.0, design::list::INSET])
+        .padding(toggle_padding)
         .height(design::DENSE_ROW_HEIGHT)
         .width(Length::Fill)
-        .on_press_maybe(
-            (collapsible && !self.modal_is_open())
-                .then_some(Message::ContextSection(Action::Toggle(section))),
-        );
+        .on_press_maybe(toggle_action.clone());
         let mut row = vec![toggle.into()];
         row.extend(controls);
+        if collapsible && !inline_disclosure {
+            let tip = format!("{} {spoken}", if open { "Collapse" } else { "Expand" });
+            let disclosure = widget::button::custom(
+                widget::container(crate::ui_controls::passive_icon(
+                    chevron.handle(),
+                    design::COMPACT_ICON_SIZE,
+                ))
+                .center(Length::Fill),
+            )
+            .name(tip.clone())
+            .class(crate::ui_controls::control_style(false, None))
+            .padding(0)
+            .width(Length::Fixed(design::DENSE_ROW_HEIGHT))
+            .height(Length::Fixed(design::DENSE_ROW_HEIGHT))
+            .on_press_maybe(toggle_action);
+            row.push(crate::interaction::tooltip(disclosure, tip));
+        }
         widget::container(
             widget::row::with_children(row)
                 .spacing(space::XXS)
@@ -1358,5 +1367,118 @@ mod tests {
         drop(app.reveal_context_section(card, Section::Problems));
         assert!(app.pane_inspectors.is_open(card));
         assert!(app.context_sections.is_open(Section::Problems));
+    }
+
+    #[test]
+    fn section_header_chevrons_sit_on_the_right_and_share_one_column() {
+        use cosmic::iced::{
+            Point, Rectangle, Size, Vector,
+            advanced::{layout, widget::Tree},
+        };
+
+        fn leaf_bounds(node: &layout::Node, origin: Point, out: &mut Vec<Rectangle>) {
+            let bounds = node.bounds() + Vector::new(origin.x, origin.y);
+            if node.children().is_empty() {
+                out.push(bounds);
+            }
+            for child in node.children() {
+                leaf_bounds(child, bounds.position(), out);
+            }
+        }
+
+        let app = crate::app::tests::context_inspector_test_app(true);
+        let card = app.workspace.focused().unwrap();
+        let width = 320.0;
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let measure = |mut element: Element<'_, Message>| {
+            let mut tree = Tree::new(&element);
+            let node = element.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(Size::ZERO, Size::new(width, 80.0)),
+            );
+            let mut leaves = Vec::new();
+            leaf_bounds(&node, Point::ORIGIN, &mut leaves);
+            let chevron = leaves
+                .iter()
+                .rfind(|bounds| {
+                    (bounds.width - f32::from(design::COMPACT_ICON_SIZE)).abs() < 0.5
+                        && (bounds.height - f32::from(design::COMPACT_ICON_SIZE)).abs() < 0.5
+                        && bounds.x > width / 2.0
+                })
+                .copied()
+                .unwrap_or_else(|| panic!("right-aligned chevron not found in {leaves:?}"));
+            let title_x = leaves
+                .iter()
+                .map(|bounds| bounds.x)
+                .fold(f32::INFINITY, f32::min);
+            (title_x, chevron)
+        };
+
+        let (work_x, work_chevron) = measure(app.section_header(
+            card,
+            Section::Work,
+            "Work".into(),
+            None,
+            None,
+            Some(("2".into(), CountTone::Neutral)),
+            None,
+            None,
+            Vec::new(),
+            true,
+        ));
+        let (agents_x, agents_chevron) = measure(app.section_header(
+            card,
+            Section::Agents,
+            "Agents".into(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            Vec::new(),
+            true,
+        ));
+        // Exercise a collapsible section with trailing controls (as Source
+        // control has beside Work/Agents on a chat pane).
+        let (controls_x, controls_chevron) = measure(app.section_header(
+            card,
+            Section::Scheduled,
+            "Source control".into(),
+            None,
+            None,
+            Some(("7".into(), CountTone::Neutral)),
+            None,
+            None,
+            vec![crate::ui_controls::segmented_controls(vec![
+                crate::ui_controls::icon_button(Icon::Changes, "Show source control")
+                    .compact()
+                    .into(),
+                crate::ui_controls::icon_button(Icon::Folder, "Show files")
+                    .compact()
+                    .into(),
+            ])],
+            true,
+        ));
+
+        let expected_title_x = design::list::GUTTER + design::list::INSET;
+        assert!((work_x - expected_title_x).abs() < 0.5, "{work_x}");
+        assert!((agents_x - expected_title_x).abs() < 0.5, "{agents_x}");
+        assert!((controls_x - expected_title_x).abs() < 0.5, "{controls_x}");
+        assert!(
+            (work_chevron.center_x() - agents_chevron.center_x()).abs() < 0.5,
+            "Work {work_chevron:?} and Agents {agents_chevron:?} chevrons share one right column"
+        );
+        assert!(
+            (work_chevron.center_x() - controls_chevron.center_x()).abs() < 0.5,
+            "Work {work_chevron:?} and trailing-controls section {controls_chevron:?} chevrons share one right column"
+        );
+    }
+
+    #[test]
+    fn inspector_ground_matches_floating_primary_layer() {
+        let theme = cosmic::Theme::dark();
+        let expected: iced::Color = theme.cosmic().primary(false).base.into();
+        assert_eq!(super::pane_inspector::inspector_ground(&theme), expected);
     }
 }

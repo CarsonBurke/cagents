@@ -9244,7 +9244,16 @@ fn worktree_group_row(
                     .id(entity_id("worktrees.attention", project.id))
                     .into()
             });
-        grid.content(glyph, Some(label.into()), status)
+        grid.content(
+            worktree_icon().icon().size(CHILD_ROW_ICON_SIZE),
+            Some(label.into()),
+            status,
+        )
+        .push(
+            widget::container(glyph)
+                .center_x(Length::Fixed(ROW_ICON_WIDTH))
+                .center_y(Length::Fill),
+        )
     };
     let control = grid
         .control(content, false)
@@ -11006,7 +11015,16 @@ fn in_progress_section(
         let indicator = collapsed.then(|| {
             crate::ui_controls::activity_spinner(f32::from(ROW_ICON_SIZE), design::activity_color)
         });
-        grid.content(glyph, Some(label.into()), indicator)
+        grid.content(
+            Icon::AgentWorking.handle().icon().size(CHILD_ROW_ICON_SIZE),
+            Some(label.into()),
+            indicator,
+        )
+        .push(
+            widget::container(glyph)
+                .center_x(Length::Fixed(ROW_ICON_WIDTH))
+                .center_y(Length::Fill),
+        )
     };
     let header = grid
         .control(content, false)
@@ -13438,15 +13456,15 @@ fn panel_section<'a>(
     let parts = SectionHeader::new(key, section, count, expanded, modal_open);
     let row = button::custom(
         widget::row::with_children(vec![
-            widget::container(parts.icon.handle().icon().size(ROW_ICON_SIZE))
-                .center_x(Length::Fixed(ROW_ICON_WIDTH))
-                .into(),
             crate::ui_controls::FadeText::heading(parts.title).into(),
             parts.count.map_or_else(
                 || widget::Space::new().into(),
                 |count| crate::ui_controls::count_badge(count.to_string(), Default::default()),
             ),
             widget::Space::new().width(Length::Fill).into(),
+            widget::container(parts.icon.handle().icon().size(ROW_ICON_SIZE))
+                .center_x(Length::Fixed(ROW_ICON_WIDTH))
+                .into(),
         ])
         .align_y(Alignment::Center)
         .spacing(space::XS)
@@ -13461,7 +13479,14 @@ fn panel_section<'a>(
     .on_press_maybe(parts.toggle);
     let header = crate::interaction::tooltip(row, parts.action_name);
     let header: Element<'a, SidebarAction> = if let Some(actions) = actions {
-        RowInteraction::actions(header, actions, 0.0)
+        RowInteraction::actions(
+            header,
+            widget::container(actions)
+                .padding(Padding::ZERO.right(ROW_ICON_WIDTH + space::XS))
+                .align_right(Length::Fill)
+                .into(),
+            0.0,
+        )
     } else {
         header
     };
@@ -14653,29 +14678,25 @@ fn change_row_view<'a>(
         widget::row::with_children(commands.into_iter().map(IconCommand::into_element))
             .align_y(Alignment::Center),
     )
-    .align_right(CHANGE_STATUS_WIDTH)
+    .align_right(CHANGE_STATUS_WIDTH + space::XS)
     .height(PANEL_ROW_HEIGHT)
     .align_y(Alignment::Center)
     .class(theme::Container::Custom(Box::new(move |theme| {
         let base: cosmic::iced::Color = theme.current_container().base.into();
-        let foreground: cosmic::iced::Color = theme.current_container().on.into();
-        let alpha = if selected { 0.16 } else { 0.06 };
+        let fill = opaque_row_fill(theme, base, HOVERED_ROW_ALPHA, selected);
+        let radius = theme.cosmic().corner_radii.radius_s;
         cosmic::iced::widget::container::Style {
-            background: Some(cosmic::iced::Background::Color(cosmic::iced::Color {
-                r: foreground.r * alpha + base.r * (1.0 - alpha),
-                g: foreground.g * alpha + base.g * (1.0 - alpha),
-                b: foreground.b * alpha + base.b * (1.0 - alpha),
-                a: 1.0,
-            })),
+            background: Some(cosmic::iced::Background::Color(fill)),
+            border: cosmic::iced::Border {
+                radius: [0.0, radius[1], radius[2], 0.0].into(),
+                ..Default::default()
+            },
             ..Default::default()
         }
     })));
     RowInteraction::actions(
         identity,
-        widget::container(actions)
-            .padding([0.0, space::XS])
-            .align_right(Length::Fill)
-            .into(),
+        widget::container(actions).align_right(Length::Fill).into(),
         0.0,
     )
 }

@@ -1018,6 +1018,7 @@ impl Runtime {
                     ))
                     .note("The conversation and its other subagents carry on"),
                 )
+                .dense()
                 .id(card_control_id(target.card, &stop_control(&child.id)))
                 .on_press_maybe(available.then(|| {
                     action(Action::Command(
@@ -1195,14 +1196,18 @@ impl Runtime {
             children.push((
                 key(b"fold\0", ""),
                 crate::ui_controls::list_row(None, format!("{count} finished"))
-                    .icon_element(crate::ui_controls::passive_icon(
-                        if shown {
-                            Icon::ChevronDown
-                        } else {
-                            Icon::ChevronRight
-                        },
-                        design::COMPACT_ICON_SIZE,
-                    ))
+                    .trailing(
+                        widget::container(crate::ui_controls::passive_icon(
+                            if shown {
+                                Icon::ChevronDown
+                            } else {
+                                Icon::ChevronRight
+                            },
+                            design::COMPACT_ICON_SIZE,
+                        ))
+                        .center_x(Length::Fixed(design::list::ICON))
+                        .center_y(Length::Fill),
+                    )
                     .name(format!(
                         "{count} finished {}, {}",
                         self.agents_noun(count),

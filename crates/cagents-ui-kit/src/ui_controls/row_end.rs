@@ -69,6 +69,8 @@ pub fn row_end<'a, Message: 'a>(
         title: title.into(),
         marks,
         gap: 0.0,
+        end_inset: 0.0,
+        height: Length::Shrink,
         actions: None,
     }
 }
@@ -78,6 +80,8 @@ pub struct RowEnd<'a, Message> {
     title: Element<'a, Message>,
     marks: Option<Element<'a, Message>>,
     gap: f32,
+    end_inset: f32,
+    height: Length,
     actions: Option<(Element<'a, Message>, Region, RowFill)>,
 }
 
@@ -85,6 +89,21 @@ impl<'a, Message: 'a> RowEnd<'a, Message> {
     /// Between the title and marks that are present.
     pub fn gap(mut self, gap: f32) -> Self {
         self.gap = gap;
+        self
+    }
+
+    /// Insets the resting title and marks by `inset` from the row's trailing
+    /// edge while keeping revealed actions and their cover flush to that edge,
+    /// with the row's right corner radius.
+    pub fn end_inset(mut self, inset: f32) -> Self {
+        self.end_inset = inset.max(0.0);
+        self
+    }
+
+    /// How tall the row end is. [`Length::Fill`] lets the actions' cover span
+    /// the full height of the row that holds it.
+    pub fn height(mut self, height: impl Into<Length>) -> Self {
+        self.height = height.into();
         self
     }
 
@@ -116,6 +135,8 @@ impl<'a, Message: 'a> From<RowEnd<'a, Message>> for Element<'a, Message> {
         Element::new(RowEndWidget {
             children: [row.title, row.marks.unwrap_or_else(empty), actions],
             gap: row.gap,
+            end_inset: row.end_inset,
+            height: row.height,
             reveal,
         })
     }
@@ -127,6 +148,8 @@ struct RowEndWidget<'a, Message> {
     /// child's state.
     children: [Element<'a, Message>; 3],
     gap: f32,
+    end_inset: f32,
+    height: Length,
     reveal: Option<(Region, RowFill)>,
 }
 
@@ -164,10 +187,11 @@ impl<Message> RowEndWidget<'_, Message> {
         };
         let top = bounds.y.min(actions.y);
         let bottom = (bounds.y + bounds.height).max(actions.y + actions.height);
+        let x = (start - LEAD).max(bounds.x);
         Rectangle {
-            x: start - LEAD,
+            x,
             y: top,
-            width: bounds.x + bounds.width - (start - LEAD),
+            width: bounds.x + bounds.width - x,
             height: bottom - top,
         }
     }
@@ -217,7 +241,7 @@ impl<Message> Widget<Message, Theme, Renderer> for RowEndWidget<'_, Message> {
     }
 
     fn size(&self) -> Size<Length> {
-        Size::new(Length::Fill, Length::Shrink)
+        Size::new(Length::Fill, self.height)
     }
 
     fn layout(
@@ -232,26 +256,27 @@ impl<Message> Widget<Message, Theme, Renderer> for RowEndWidget<'_, Message> {
         let [title_tree, marks_tree, actions_tree] = &mut tree.children[..] else {
             unreachable!("three children");
         };
+        let resting_max = (max.width - self.end_inset).max(0.0);
         let marks = marks.as_widget_mut().layout(
             marks_tree,
             renderer,
-            &layout::Limits::new(Size::ZERO, max),
+            &layout::Limits::new(Size::ZERO, Size::new(resting_max, max.height)),
         );
         let marks_width = marks.size().width;
         let gap = if marks_width > 0.0 { self.gap } else { 0.0 };
-        let room = (max.width - marks_width - gap).max(0.0);
+        let room = (resting_max - marks_width - gap).max(0.0);
         let title = title.as_widget_mut().layout(
             title_tree,
             renderer,
             &layout::Limits::with_compression(Size::ZERO, Size::new(room, max.height), compression),
         );
-        let natural = title.size().width.min(room) + gap + marks_width;
+        let natural = title.size().width.min(room) + gap + marks_width + self.end_inset;
         // The actions show over the row rather than in it, so its height is
         // the title's and the marks': revealing them grows nothing.
         let height = title.size().height.max(marks.size().height);
         // The row fills what it is given, unless it is asked to shrink or
         // given no end, when it is as wide as what it shows.
-        let size = limits.resolve(Length::Fill, Length::Shrink, Size::new(natural, height));
+        let size = limits.resolve(Length::Fill, self.height, Size::new(natural, height));
         // Marks wider than the row overflow its end rather than its start.
         let size = Size {
             width: if size.width.is_finite() {
@@ -268,7 +293,7 @@ impl<Message> Widget<Message, Theme, Renderer> for RowEndWidget<'_, Message> {
         );
         let centred = |node: &layout::Node| (size.height - node.size().height) / 2.0;
         let title_y = centred(&title);
-        let marks_at = Point::new(size.width - marks_width, centred(&marks));
+        let marks_at = Point::new(size.width - self.end_inset - marks_width, centred(&marks));
         let actions_at = Point::new(size.width - actions.size().width, centred(&actions));
         layout::Node::with_children(
             size,
@@ -460,22 +485,36 @@ impl<Message> Widget<Message, Theme, Renderer> for RowEndWidget<'_, Message> {
         let pressed = tree.state.downcast_ref::<State>().pressed;
         renderer.with_layer(clip, |renderer| {
             let color = fill.color(theme, region.hovered(), pressed);
+            let lead_width = LEAD.min(cover.width);
             let lead = Rectangle {
-                width: LEAD,
+                width: lead_width,
                 ..cover
             };
             crate::interaction::fade_into_end(renderer, lead, color);
-            renderer.fill_quad(
-                renderer::Quad {
-                    bounds: Rectangle {
-                        x: cover.x + LEAD,
-                        width: cover.width - LEAD,
-                        ..cover
+            let opaque_width = (cover.width - lead_width).max(0.0);
+            if opaque_width > 0.0 {
+                let radius = if self.end_inset > 0.0 {
+                    let r = theme.cosmic().corner_radii.radius_s;
+                    [0.0, r[1], r[2], 0.0].into()
+                } else {
+                    0.0.into()
+                };
+                renderer.fill_quad(
+                    renderer::Quad {
+                        bounds: Rectangle {
+                            x: cover.x + lead_width,
+                            width: opaque_width,
+                            ..cover
+                        },
+                        border: cosmic::iced::Border {
+                            radius,
+                            ..Default::default()
+                        },
+                        ..Default::default()
                     },
-                    ..Default::default()
-                },
-                color,
-            );
+                    color,
+                );
+            }
             self.children[ACTIONS].as_widget().draw(
                 &tree.children[ACTIONS],
                 renderer,
@@ -698,6 +737,8 @@ mod tests {
         let mut widget = RowEndWidget {
             children: [title(), fixed(20.0, 12.0), fixed(60.0, 28.0)],
             gap: GAP,
+            end_inset: 0.0,
+            height: Length::Shrink,
             reveal: Some((region, fill())),
         };
         let renderer = super::super::accessibility_probe::headless_renderer();
@@ -770,6 +811,8 @@ mod tests {
         let mut widget = RowEndWidget {
             children: [title(), fixed(20.0, 12.0), fixed(60.0, 28.0)],
             gap: GAP,
+            end_inset: 0.0,
+            height: Length::Shrink,
             reveal: Some((region.clone(), fill())),
         };
         let renderer = super::super::accessibility_probe::headless_renderer();
@@ -799,5 +842,37 @@ mod tests {
         let cover = widget.cover(layout);
         assert_eq!(cover.x, WIDTH - 60.0 - LEAD);
         assert_eq!(cover.x + cover.width, WIDTH);
+    }
+
+    /// With `end_inset`, resting title and marks stop inset from the trailing
+    /// edge while revealed actions and their cover sit flush against the edge.
+    #[test]
+    fn end_inset_keeps_resting_content_inset_and_actions_flush() {
+        let region = Region::new();
+        let inset = 8.0;
+        let [row, title, marks, actions] = laid_out(
+            row_end(title(), Some(fixed(20.0, 12.0)))
+                .gap(GAP)
+                .end_inset(inset)
+                .height(Length::Fill)
+                .actions(fixed(28.0, 28.0), &region, fill()),
+        );
+        assert_eq!(row.width, WIDTH);
+        assert_eq!(row.height, 40.0);
+        assert_eq!(marks.x + marks.width, WIDTH - inset);
+        assert_eq!(title.width, WIDTH - inset - 20.0 - GAP);
+        assert_eq!(
+            actions.x + actions.width,
+            WIDTH,
+            "revealed actions sit flush against the trailing edge"
+        );
+        let [_, title_plain, _, actions_plain] = laid_out(
+            row_end(super::tests::title(), None)
+                .gap(GAP)
+                .end_inset(inset)
+                .actions(fixed(28.0, 28.0), &region, fill()),
+        );
+        assert_eq!(title_plain.width, WIDTH - inset);
+        assert_eq!(actions_plain.x + actions_plain.width, WIDTH);
     }
 }

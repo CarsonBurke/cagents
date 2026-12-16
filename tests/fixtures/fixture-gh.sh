@@ -689,13 +689,14 @@ api() {
             --argjson first "$first" "$checks_jq"'
             map(select(.author.login == $login)) | sort_by(.updatedAt) | reverse
             | def identity: {number, title, state, isDraft, headRefName, headRefOid,
-                headRepository, headRepositoryOwner, baseRefName, updatedAt, mergedAt, closedAt, url};
+                headRepository, headRepositoryOwner, baseRefName, updatedAt, mergedAt, closedAt, url,
+                additions, deletions};
             (map(select(.state == "OPEN"))) as $opened
             | {open: {
                 pageInfo: {hasNextPage: (($opened | length) > $from + $open),
                     endCursor: (($from + $open) | tostring)},
                 nodes: ($opened | .[$from:$from + $open] | map(identity + {
-                    reviewDecision, additions, deletions,
+                    reviewDecision,
                     commits: {nodes: [{commit: {statusCheckRollup:
                         (if (.statusCheckRollup // [] | length) == 0 then null
                          else .statusCheckRollup | {state: aggregate, contexts: contexts(0)} end)}}]}}))}} as $page
