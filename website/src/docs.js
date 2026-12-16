@@ -89,7 +89,7 @@ if (search) {
         : { url: sub.url, title: sub.title, page: title, excerpt: sub.excerpt }));
     }).filter((item, at, all) => all.findIndex((other) => other.url === item.url) === at).slice(0, 8);
     show(items.length ? items.map(result).join("") : `<li class="result-empty">Nothing matches “${escape(term)}”.</li>`,
-      items.length ? `${items.length} results` : "No results");
+      items.length ? `${items.length} ${items.length === 1 ? "result" : "results"}` : "No results");
   };
 
   input.addEventListener("focus", load, { once: true });

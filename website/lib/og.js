@@ -17,7 +17,7 @@ export const DIGESTS = "public/og/digests.json";
 // screenshot's dark capture, and the download page, with the hero window.
 export const PREVIEWS = {
   ...features,
-  performance: { name: "Performance", summary: "Native Rust and iced, drawn on the GPU, with the numbers we measure.", image: HERO_RENDERS.dark },
+  performance: { name: "Performance", summary: "What cagents is built with, and its measured latency and idle cost.", image: HERO_RENDERS.dark },
   download: { name: "Download cagents", summary: "For x86_64 Linux and Apple Silicon Macs, with install commands and checksums.", image: HERO_RENDERS.dark },
 };
 

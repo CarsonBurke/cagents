@@ -38,7 +38,7 @@
         </header>
         <ul class="points">
           <li><h3>One set of flags for every provider</h3><p><code>--model</code>, <code>--permission-mode</code> and <code>--reasoning-effort</code> map to each provider's own options.</p></li>
-          <li><h3>Built for scripts</h3><p><code>--json</code> gives a stable envelope, and <code>wait</code> exits 0 when done, 3 on a timeout, 4 on failure and 5 when the agent needs you.</p></li>
+          <li><h3>JSON output and exit codes</h3><p><code>--json</code> gives a stable envelope, and <code>wait</code> exits 0 when done, 3 on a timeout, 4 on failure and 5 when the agent needs you.</p></li>
           <li><h3>Safe retries</h3><p>A repeated request with the same key never sends the prompt twice.</p></li>
           <li><h3>Named agents</h3><p><code>--name reviewer</code>, then <code>cagents agent send reviewer 'Check the tests too'</code>.</p></li>
         </ul>
@@ -55,7 +55,7 @@
         </header>
         <ul class="points">
           <li><h3>No more permission than its parent</h3><p>An agent can't start a child that may do more without asking than it may itself.</p></li>
-          <li><h3>A limit on concurrent runs</h3><p>Up to 8 runs per caller and 32 in all by default, and only you can raise them, from the CLI.</p></li>
+          <li><h3>Concurrency limits</h3><p>By default, 8 runs per caller and 32 in total. Only you can raise them, from the CLI.</p></li>
           <li><h3>Messages between sessions</h3><p><code>cagents send</code>, <code>ask</code> and <code>reply</code> pass notes between agents, delivered when the chat is idle.</p></li>
         </ul>
       </section>
