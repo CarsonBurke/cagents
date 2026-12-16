@@ -39,6 +39,14 @@ impl TerminalSurface {
         self
     }
 
+    /// Returns whether `self` and `other` point to the exact same terminal
+    /// surface handle and input queue without locking.
+    pub fn same_surface(&self, other: &Self) -> bool {
+        self.terminal_id() == other.terminal_id()
+            && Arc::ptr_eq(&self.inputs, &other.inputs)
+            && Arc::ptr_eq(&self.unsized_spawn, &other.unsized_spawn)
+    }
+
     pub fn is_unsized_spawn(&self) -> bool {
         self.unsized_spawn.load(Ordering::Relaxed)
     }
