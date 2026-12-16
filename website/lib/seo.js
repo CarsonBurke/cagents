@@ -52,12 +52,12 @@ export function featureImage(name, alt) {
   return { url: new URL(`og/${name}.png`, SITE).href, alt };
 }
 
-function jsonLd(graph) {
+export function jsonLd(graph) {
   const json = JSON.stringify({ "@context": "https://schema.org", "@graph": graph }).replace(/</g, "\\u003c");
   return `<script type="application/ld+json">${json}</script>`;
 }
 
-const website = {
+export const website = {
   "@type": "WebSite",
   "@id": WEBSITE_ID,
   url: SITE,
@@ -65,7 +65,7 @@ const website = {
   inLanguage: "en",
 };
 
-function webPage({ path, title, description, image }, extra) {
+export function webPage({ path, title, description, image }, extra) {
   const url = new URL(path, SITE).href;
   return {
     "@type": "WebPage",
@@ -81,7 +81,7 @@ function webPage({ path, title, description, image }, extra) {
   };
 }
 
-function breadcrumbs(url, trail) {
+export function breadcrumbs(url, trail) {
   return {
     "@type": "BreadcrumbList",
     "@id": `${url}#breadcrumb`,
@@ -172,6 +172,7 @@ function questions(links) {
     ["How do updates work?", `On Linux, ${links.linux.direct ? "installations from the AppImage or the verified installer" : "installations from the verified installer"} check for signed updates in the app. cagents verifies the release signature and the downloaded files before asking you to approve the update. To update a Debian package, install the newer .deb with apt. On a Mac, cagents tells you when a release is out and gives you the installer command to run in Terminal.`],
     ["Do agents keep running when I close the window?", "Yes. A background process hosts your agents and terminals, so closing the cagents window leaves them running. Reopen cagents to return to them."],
     ["Can I run agents on another computer over SSH?", "Yes. Connect a cagents window to another computer over SSH to run agents and terminals and work with that computer's files. Both computers run the same cagents version, and cagents offers to install it on the other computer when you connect."],
+    ["What is cagents built with?", "cagents is written in Rust. Its interface is built with the iced toolkit, through System76's libcosmic, and drawn on the GPU with wgpu rather than in a web view. Terminals use Ghostty's terminal engine, and a background process written in Rust hosts the agents and terminals."],
   ];
 }
 

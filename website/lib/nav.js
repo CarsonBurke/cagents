@@ -4,6 +4,7 @@
 import { escapeHtml } from "./html.js";
 import { features, GROUPS, HUB } from "./features.js";
 import { icon } from "./icons.js";
+import { PERFORMANCE } from "./performance.js";
 
 function item(key, page, current) {
   const here = key === current ? ` aria-current="page"` : "";
@@ -24,5 +25,5 @@ export function renderFeaturesMenu({ current, scope = "menu" } = {}) {
 
 export function renderFooterFeatures() {
   const links = Object.values(features).map((page) => `<li><a href="/${page.path}">${escapeHtml(page.name)}</a></li>`);
-  return [...links, `<li><a href="/${HUB.path}">All features</a></li>`].join("");
+  return [...links, `<li><a href="/${PERFORMANCE.path}">${PERFORMANCE.name}</a></li>`, `<li><a href="/${HUB.path}">All features</a></li>`].join("");
 }
