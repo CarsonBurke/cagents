@@ -22,7 +22,7 @@ use cagents_browser::{
     frames::{Frames, POOL_BUFFERS, Pixels},
     keys::{self, KeyKind},
     protocol::{self as wire, Event, MenuCommand, MouseButton, PaneId, Pointer, Request, Touch},
-    touch::{Finger, Fingers},
+    touch::{Finger, Fingers, Heard},
     transport::{self, Channel},
 };
 use cef::*;
@@ -1397,18 +1397,23 @@ fn pointer(pane: PaneId, x: f32, y: f32, action: Pointer) {
 /// gesture, as a click is: it lets the page's copy reach the clipboard and
 /// places the input method's window until the page says where its field is.
 fn touch(pane: PaneId, id: i32, x: f32, y: f32, action: Touch) {
-    let Some(event) = with_host(|host| {
+    let Some(events) = with_host(|host| {
         let state = host.panes.get_mut(&pane)?;
         let (x, y) = view_point(state, x, y);
-        if !state.input.fingers.apply(id, x, y, action) {
-            return None;
-        }
+        let modifiers = keys::flags(state.input.modifiers, &[]);
+        let forgotten = match state.input.fingers.apply(id, x, y, action) {
+            Heard::Nothing => return None,
+            Heard::Event => None,
+            Heard::AfterCancelling(Finger { id, x, y }) => {
+                Some(touch_event(id, x, y, TouchEventType::CANCELLED, modifiers))
+            }
+        };
         if action == Touch::Press {
             state.input.pressed_at = Some((x, y));
             state.last_press = Some(Instant::now());
             state.last_focus_input = state.last_press;
         }
-        Some(touch_event(
+        let event = touch_event(
             id,
             x,
             y,
@@ -1418,13 +1423,16 @@ fn touch(pane: PaneId, id: i32, x: f32, y: f32, action: Touch) {
                 Touch::Release => TouchEventType::RELEASED,
                 Touch::Cancel => TouchEventType::CANCELLED,
             },
-            keys::flags(state.input.modifiers, &[]),
-        ))
+            modifiers,
+        );
+        Some(forgotten.into_iter().chain([event]))
     }) else {
         return;
     };
     if let Some(browser) = browser_host(pane) {
-        browser.send_touch_event(Some(&event));
+        for event in events {
+            browser.send_touch_event(Some(&event));
+        }
     }
 }
 
@@ -1432,17 +1440,17 @@ fn touch(pane: PaneId, id: i32, x: f32, y: f32, action: Touch) {
 /// it takes a touch: they lift elsewhere once the pane loses focus or is
 /// hidden.
 fn cancel_touches(pane: PaneId) {
-    let fingers = with_host(|host| {
-        host.panes
-            .get_mut(&pane)
-            .map(|state| state.input.fingers.take())
-            .unwrap_or_default()
-    });
+    let Some((fingers, modifiers)) = with_host(|host| {
+        let input = &mut host.panes.get_mut(&pane)?.input;
+        Some((input.fingers.take(), keys::flags(input.modifiers, &[])))
+    }) else {
+        return;
+    };
     let Some(browser) = browser_host(pane).filter(|_| !fingers.is_empty()) else {
         return;
     };
     for Finger { id, x, y } in fingers {
-        let event = touch_event(id, x, y, TouchEventType::CANCELLED, 0);
+        let event = touch_event(id, x, y, TouchEventType::CANCELLED, modifiers);
         browser.send_touch_event(Some(&event));
     }
 }

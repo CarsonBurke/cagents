@@ -22,25 +22,47 @@ pub struct Finger {
     pub y: f32,
 }
 
+/// Whether Chromium hears a finger's event, and what it hears first.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Heard {
+    /// The event would break its finger's sequence.
+    Nothing,
+    /// The event as it is.
+    Event,
+    /// A press of an id still held: the finger the UI forgot ended there,
+    /// cancelled, before the new one goes down.
+    AfterCancelling(Finger),
+}
+
 /// The fingers on a pane now, in the order they went down.
 #[derive(Debug, Default)]
 pub struct Fingers(Vec<Finger>);
 
 impl Fingers {
-    /// Whether Chromium should hear `action` of finger `id` at `x`, `y`,
-    /// following it if so.
-    pub fn apply(&mut self, id: i32, x: f32, y: f32, action: Touch) -> bool {
+    /// What Chromium should hear of `action` of finger `id` at `x`, `y`,
+    /// following the finger if anything.
+    ///
+    /// The compositor reuses a lifted finger's id, and the UI can forget a
+    /// finger without its lift reaching the host, as when the pane is
+    /// covered. A press of an id still held is then a new finger: the old
+    /// one is cancelled where it last was, so the id isn't lost for good.
+    pub fn apply(&mut self, id: i32, x: f32, y: f32, action: Touch) -> Heard {
         let finger = Finger { id, x, y };
         let active = self.0.iter().position(|held| held.id == id);
         match (action, active) {
             (Touch::Press, None) if id != -1 && self.0.len() < MAX_TOUCHES => self.0.push(finger),
+            (Touch::Press, Some(index)) => {
+                let forgotten = self.0.remove(index);
+                self.0.push(finger);
+                return Heard::AfterCancelling(forgotten);
+            }
             (Touch::Move, Some(index)) => self.0[index] = finger,
             (Touch::Release | Touch::Cancel, Some(index)) => {
                 self.0.remove(index);
             }
-            _ => return false,
+            _ => return Heard::Nothing,
         }
-        true
+        Heard::Event
     }
 
     /// Forgets every finger, returning them, for the host to cancel each.
@@ -56,41 +78,74 @@ mod tests {
     #[test]
     fn a_finger_is_heard_from_its_press_to_its_lift() {
         let mut fingers = Fingers::default();
-        assert!(!fingers.apply(1, 0.0, 0.0, Touch::Move), "never pressed");
-        assert!(!fingers.apply(1, 0.0, 0.0, Touch::Release), "never pressed");
-        assert!(fingers.apply(1, 1.0, 2.0, Touch::Press));
-        assert!(!fingers.apply(1, 1.0, 2.0, Touch::Press), "pressed twice");
-        assert!(fingers.apply(1, 3.0, 4.0, Touch::Move));
-        assert!(fingers.apply(1, 3.0, 4.0, Touch::Release));
-        assert!(!fingers.apply(1, 3.0, 4.0, Touch::Cancel), "already lifted");
+        assert_eq!(
+            Heard::Nothing,
+            fingers.apply(1, 0.0, 0.0, Touch::Move),
+            "never pressed"
+        );
+        assert_eq!(
+            Heard::Nothing,
+            fingers.apply(1, 0.0, 0.0, Touch::Release),
+            "never pressed"
+        );
+        assert_eq!(Heard::Event, fingers.apply(1, 1.0, 2.0, Touch::Press));
+        assert_eq!(Heard::Event, fingers.apply(1, 3.0, 4.0, Touch::Move));
+        assert_eq!(Heard::Event, fingers.apply(1, 3.0, 4.0, Touch::Release));
+        assert_eq!(
+            Heard::Nothing,
+            fingers.apply(1, 3.0, 4.0, Touch::Cancel),
+            "already lifted"
+        );
         // Its id may name another finger after that.
-        assert!(fingers.apply(1, 5.0, 6.0, Touch::Press));
-        assert!(fingers.apply(1, 5.0, 6.0, Touch::Cancel));
+        assert_eq!(Heard::Event, fingers.apply(1, 5.0, 6.0, Touch::Press));
+        assert_eq!(Heard::Event, fingers.apply(1, 5.0, 6.0, Touch::Cancel));
+        assert!(fingers.take().is_empty());
+    }
+
+    #[test]
+    fn a_held_id_pressed_again_cancels_the_forgotten_finger_first() {
+        let mut fingers = Fingers::default();
+        assert_eq!(Heard::Event, fingers.apply(1, 1.0, 2.0, Touch::Press));
+        assert_eq!(Heard::Event, fingers.apply(1, 3.0, 4.0, Touch::Move));
+        assert_eq!(
+            fingers.apply(1, 9.0, 9.0, Touch::Press),
+            Heard::AfterCancelling(Finger {
+                id: 1,
+                x: 3.0,
+                y: 4.0
+            })
+        );
+        // The new finger goes on as any other.
+        assert_eq!(Heard::Event, fingers.apply(1, 9.5, 9.0, Touch::Move));
+        assert_eq!(Heard::Event, fingers.apply(1, 9.5, 9.0, Touch::Release));
         assert!(fingers.take().is_empty());
     }
 
     #[test]
     fn chromium_s_reserved_id_and_fingers_past_its_limit_are_left_out() {
         let mut fingers = Fingers::default();
-        assert!(!fingers.apply(-1, 0.0, 0.0, Touch::Press));
+        assert_eq!(Heard::Nothing, fingers.apply(-1, 0.0, 0.0, Touch::Press));
         for id in 0..MAX_TOUCHES as i32 {
-            assert!(fingers.apply(id, 0.0, 0.0, Touch::Press));
+            assert_eq!(Heard::Event, fingers.apply(id, 0.0, 0.0, Touch::Press));
         }
         let extra = MAX_TOUCHES as i32;
-        assert!(!fingers.apply(extra, 0.0, 0.0, Touch::Press));
-        assert!(!fingers.apply(extra, 1.0, 1.0, Touch::Move));
-        assert!(!fingers.apply(extra, 1.0, 1.0, Touch::Release));
+        assert_eq!(Heard::Nothing, fingers.apply(extra, 0.0, 0.0, Touch::Press));
+        assert_eq!(Heard::Nothing, fingers.apply(extra, 1.0, 1.0, Touch::Move));
+        assert_eq!(
+            Heard::Nothing,
+            fingers.apply(extra, 1.0, 1.0, Touch::Release)
+        );
         // Once one lifts, another may go down.
-        assert!(fingers.apply(0, 0.0, 0.0, Touch::Release));
-        assert!(fingers.apply(extra, 0.0, 0.0, Touch::Press));
+        assert_eq!(Heard::Event, fingers.apply(0, 0.0, 0.0, Touch::Release));
+        assert_eq!(Heard::Event, fingers.apply(extra, 0.0, 0.0, Touch::Press));
     }
 
     #[test]
     fn taking_the_fingers_gives_where_each_last_was_and_ends_them() {
         let mut fingers = Fingers::default();
-        assert!(fingers.apply(4, 1.0, 1.0, Touch::Press));
-        assert!(fingers.apply(9, 2.0, 2.0, Touch::Press));
-        assert!(fingers.apply(4, 7.5, 8.5, Touch::Move));
+        assert_eq!(Heard::Event, fingers.apply(4, 1.0, 1.0, Touch::Press));
+        assert_eq!(Heard::Event, fingers.apply(9, 2.0, 2.0, Touch::Press));
+        assert_eq!(Heard::Event, fingers.apply(4, 7.5, 8.5, Touch::Move));
         assert_eq!(
             fingers.take(),
             [
@@ -106,6 +161,10 @@ mod tests {
                 },
             ]
         );
-        assert!(!fingers.apply(4, 0.0, 0.0, Touch::Release), "already ended");
+        assert_eq!(
+            Heard::Nothing,
+            fingers.apply(4, 0.0, 0.0, Touch::Release),
+            "already ended"
+        );
     }
 }

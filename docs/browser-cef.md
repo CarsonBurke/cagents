@@ -252,10 +252,14 @@ Chromium's subprocesses.
 - A touchscreen reaches the page as touch, not as a mouse: each finger
   the pane takes goes to Chromium from its press to its lift, and
   Chromium makes taps and scrolls of them, as it does on a touchscreen of
-  its own. A finger's press counts as a click does for the
-  clipboard and the input method. Chromium follows up to 16 fingers;
-  more are left out. When the pane loses focus or is hidden, the host
-  cancels the fingers still on it, since their lifts go elsewhere.
+  its own. A tap focuses the pane as a click does, and a finger's press
+  counts as a click does for the clipboard and the input method.
+  Chromium follows up to 16 fingers; more are left out. When the pane
+  loses focus or is hidden, the host cancels the fingers still on it,
+  since their lifts go elsewhere, and a press of a finger the host still
+  holds cancels the old one first. Selecting text by touch shows no
+  handles to drag, and a drag a finger starts is refused, as is any drag
+  no button press began.
 - Chromium opens a page's file dialog itself, through the desktop's file
   chooser portal.
 - Chromium downloads a file in the person's pane itself, so the page's
