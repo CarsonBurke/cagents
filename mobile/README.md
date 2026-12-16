@@ -52,9 +52,6 @@ What it does:
   being made again, each screen says when it was last updated, and answers,
   messages and Stop wait until the app has caught up.
 
-The app lists terminal agents. The API supports a read-only terminal view
-that the app does not yet display.
-
 ## Install on Android
 
 Open the [Android APK download](https://github.com/CarsonBurke/cagents/releases/latest/download/cagents-android.apk)
