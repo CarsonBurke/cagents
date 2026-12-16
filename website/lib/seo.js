@@ -2,20 +2,27 @@ import { SITE } from "./downloads.js";
 import { escapeHtml } from "./html.js";
 import { DOCS_INDEX, docPages } from "./docs.js";
 import { DOWNLOAD_PATH } from "./download.js";
+import { HERO_ALT } from "./hero-render.js";
 import { downloadLinks, releaseAssetUrl, releaseVersion } from "./release.js";
+
+// The home page's headline, as index.html's hero says it; a test keeps the two
+// the same, and its link preview (lib/og.js) shows it.
+export const HOME_HEADLINE = "All your agents and accounts in one window";
+export const HOME_SUMMARY = "Run Claude Code, Codex and other coding agents side by side on every account you have.";
 
 const home = {
   path: "",
-  title: "cagents · Desktop workspace for coding agents",
-  description: "Run Claude Code, Codex and other coding agents alongside terminals, Git worktrees and an editor. Manage multiple Claude Code and Codex accounts in one app.",
+  title: `cagents · ${HOME_HEADLINE}`,
+  description: "Run Claude Code, Codex, Antigravity and other coding agents side by side on every account you have, with your terminals and pull requests. For Linux and macOS.",
 };
 
-// Link previews are 1200 by 630 pixels. Feature pages have their own, made
-// by scripts/og-images.mjs into public/og/.
+// Link previews are 1200 by 630 pixels, made by scripts/og-images.mjs into
+// public/og/: the home page's, which the pages without their own share, and
+// each feature page's.
 export const SOCIAL_IMAGE_SIZE = { width: 1200, height: 630 };
 const socialImage = {
-  url: new URL("og-image.png", SITE).href,
-  alt: "The cagents project sidebar beside a Claude Code chat that fixed a token refresh race.",
+  url: new URL("og/home.png", SITE).href,
+  alt: `cagents: ${HOME_HEADLINE}. ${HERO_ALT}`,
 };
 
 // Every page names the same site and app, so search engines can join them.

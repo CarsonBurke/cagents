@@ -7,14 +7,14 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { build } from "vite";
 import { SITE } from "../lib/downloads.js";
-import { escapeHtml } from "../lib/html.js";
+import { escapeHtml, plainText } from "../lib/html.js";
 import { PLATFORMS, RELEASE_API } from "../lib/release.js";
 import { RELEASES_API } from "../lib/releases.js";
 import { features, HUB, renderFeature } from "../lib/features.js";
 import { DIGESTS, PREVIEWS, previewCard } from "../lib/og.js";
 import { pages } from "../lib/pages.js";
 import { loadScreens } from "../lib/screens.js";
-import { renderHomeSeo } from "../lib/seo.js";
+import { HOME_HEADLINE, renderHomeSeo } from "../lib/seo.js";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const release = {
@@ -78,9 +78,9 @@ test("the built home page has a canonical preview and structured data matching i
   assert.ok(html.includes(`<link rel="canonical" href="${SITE}"`));
   assert.ok(html.includes(`<meta property="og:url" content="${SITE}"`));
   for (const attribute of ['property="og:image"', 'name="twitter:image"']) {
-    assert.ok(html.includes(`<meta ${attribute} content="${SITE}og-image.png"`));
+    assert.ok(html.includes(`<meta ${attribute} content="${SITE}og/home.png"`));
   }
-  assert.deepEqual(pngSize(await readFile(join(outDir, "og-image.png"))), [1200, 630]);
+  assert.deepEqual(pngSize(await readFile(join(outDir, "og", "home.png"))), [1200, 630]);
   for (const [dimension, size] of [["width", 1200], ["height", 630]]) {
     assert.ok(html.includes(`<meta property="og:image:${dimension}" content="${size}"`));
   }
@@ -218,7 +218,12 @@ test("the built home page has a canonical preview and structured data matching i
   assert.deepEqual(ids.filter((id, at) => ids.indexOf(id) !== at), [], "ids are unique");
 });
 
-test("each feature page's and the download page's preview image was drawn from its current name, summary and screenshot", () => {
+test("the home page's title and link preview say the hero's headline", () => {
+  const index = readFileSync(new URL("../index.html", import.meta.url), "utf8");
+  assert.equal(plainText(index.match(/<h1 id="hero-title">([^]*?)<\/h1>/)[1]), HOME_HEADLINE);
+});
+
+test("each page's preview image was drawn from its current name, summary and screenshot", () => {
   const digests = JSON.parse(readFileSync(new URL(`../${DIGESTS}`, import.meta.url), "utf8"));
   assert.deepEqual(Object.keys(digests), Object.keys(PREVIEWS));
   for (const key of Object.keys(PREVIEWS)) {
