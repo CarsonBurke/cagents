@@ -11,8 +11,9 @@
 //!
 //! Panes render pages, follow navigation, take the pointer, the wheel, the
 //! keyboard and input methods, and share text with the system clipboard.
-//! Chromium opens a page's file dialogs itself. Touch, popups as panes and
-//! hibernation's restored history come in later phases of #5557.
+//! Chromium opens a page's file dialogs itself. A pane reopens with its
+//! back and forward history and its scroll offset; see [`navigation`].
+//! Touch and popups as panes come in later phases of #5557.
 //!
 //! Sign-ins imported from another browser go to the host, which keeps them
 //! in the person's profile; the host also says when to offer that import.
@@ -20,6 +21,7 @@
 mod devtools;
 mod host;
 mod input;
+mod navigation;
 mod surface;
 
 use std::{
@@ -247,6 +249,9 @@ struct Card {
     /// The pane the host has a browser for, if any. Each browser the card
     /// opens gets a new one, so events for one it closed are ignored.
     pane: Option<PaneId>,
+    /// Its history across the browsers it opens; `restore` holds what it
+    /// shows and reopens.
+    history: navigation::PaneHistory,
     /// The pane each paste the UI hasn't answered came from. An answer
     /// reaches only that pane, while the card still has it.
     requests: HashMap<DelegateRequestId, (PaneId, u64)>,
@@ -303,6 +308,31 @@ impl Card {
             entries: self.restore.history.clone(),
             current: self.restore.history_index,
         });
+    }
+
+    /// Runs `change` on its history, then tells the window of the new
+    /// address or scroll offset it made, if any: a step back or forward
+    /// shows its entry's address before its page commits, as a closed pane
+    /// takes it straight away.
+    fn with_history<R>(
+        &mut self,
+        change: impl FnOnce(&mut navigation::PaneHistory, &mut BrowserRestoreState) -> R,
+    ) -> R {
+        let before = navigation::scroll_of(&self.restore);
+        let url = self.restore.url.clone();
+        let result = change(&mut self.history, &mut self.restore);
+        if self.restore.url != url {
+            self.events
+                .semantic(BrowserEvent::UrlChanged(self.restore.url.clone()));
+        }
+        let after = navigation::scroll_of(&self.restore);
+        if after != before {
+            self.events.semantic(BrowserEvent::ScrollChanged {
+                x: after.x,
+                y: after.y,
+            });
+        }
+        result
     }
 }
 
@@ -425,6 +455,7 @@ impl Client {
             driven,
             hibernation_deferred: false,
             pane: None,
+            history: navigation::PaneHistory::default(),
             requests: HashMap::new(),
             surface: None,
             software: false,
@@ -460,8 +491,15 @@ impl Client {
         let pane = PaneId(self.panes);
         let card = &mut self.cards[index];
         let host = self.host.as_mut().ok_or("no browser host")?;
+        let scroll = card.history.open(&mut card.restore);
         // A saved address too long for a message still opens.
-        let (url, fds) = address(&card.restore.url)?;
+        let (url, fds) = match address(&card.restore.url) {
+            Ok(address) => address,
+            Err(error) => {
+                card.history.close(&mut card.restore);
+                return Err(error);
+            }
+        };
         host.send_with(
             Request::Open {
                 pane,
@@ -473,6 +511,7 @@ impl Client {
                 profile: card.profile.clone(),
                 driven: card.driven,
                 software: self.software,
+                scroll,
             },
             fds,
         );
@@ -536,6 +575,7 @@ impl Client {
     /// Closes card `index`'s browser. The host's confirmation is not awaited.
     fn close_browser(&mut self, index: usize) {
         let card = &mut self.cards[index];
+        card.history.close(&mut card.restore);
         if let Some(pane) = card.pane.take() {
             if let Some(host) = &mut self.host {
                 host.send(Request::Close { pane });
@@ -596,33 +636,15 @@ impl Client {
             }
             Command::Navigate(url) | Command::FreshNavigate(url) => {
                 let card = &mut self.cards[index];
-                if card.pane.is_none() {
-                    card.restore
-                        .history
-                        .truncate(card.restore.history_index + 1);
-                    card.restore.history.push(url.clone());
-                    card.restore.history_index = card.restore.history.len() - 1;
-                    crate::model::trim_browser_history(
-                        &mut card.restore.history,
-                        &mut card.restore.history_index,
-                    );
-                    card.publish_history();
-                }
-                card.restore.url = url.clone();
-                match address(&url) {
-                    Ok((url, fds)) => {
-                        if let (Some(pane), Some(host)) = (card.pane, &mut self.host) {
-                            host.send_with(Request::Navigate { pane, url, fresh }, fds);
-                        }
-                    }
-                    Err(error) => {
-                        card.events
-                            .semantic(BrowserEvent::Error(BrowserError::Host(error)));
-                    }
+                let load =
+                    card.with_history(|history, restore| history.navigate(restore, url.clone()));
+                card.publish_history();
+                if load {
+                    self.load(index, &url, fresh);
                 }
             }
-            Command::Back => self.send(index, |pane| Request::Back { pane }),
-            Command::Forward => self.send(index, |pane| Request::Forward { pane }),
+            Command::Back => self.traverse(index, -1),
+            Command::Forward => self.traverse(index, 1),
             Command::Reload | Command::FreshReload => {
                 self.send(index, |pane| Request::Reload { pane, fresh })
             }
@@ -659,6 +681,40 @@ impl Client {
                 };
                 self.send(index, |pane| Request::ContextMenu { pane, id, command });
             }
+        }
+    }
+
+    /// Asks card `index`'s browser for `url`, in a memfd when it is long.
+    fn load(&mut self, index: usize, url: &Url, fresh: bool) {
+        let card = &mut self.cards[index];
+        match address(url) {
+            Ok((url, fds)) => {
+                if let (Some(pane), Some(host)) = (card.pane, &mut self.host) {
+                    host.send_with(Request::Navigate { pane, url, fresh }, fds);
+                }
+            }
+            Err(error) => {
+                card.events
+                    .semantic(BrowserEvent::Error(BrowserError::Host(error)));
+            }
+        }
+    }
+
+    /// Moves card `index` one entry back (`-1`) or forward (`1`) in its
+    /// history, which its browser may not hold.
+    fn traverse(&mut self, index: usize, delta: isize) {
+        let card = &mut self.cards[index];
+        let Some(step) = card.with_history(|history, restore| history.traverse(restore, delta))
+        else {
+            return;
+        };
+        card.publish_history();
+        match step {
+            Some(navigation::Step::Back) => self.send(index, |pane| Request::Back { pane }),
+            Some(navigation::Step::Forward) => self.send(index, |pane| Request::Forward { pane }),
+            Some(navigation::Step::Stop) => self.send(index, |pane| Request::Stop { pane }),
+            Some(navigation::Step::Load(url)) => self.load(index, &url, false),
+            None => {}
         }
     }
 
@@ -1081,6 +1137,9 @@ impl Client {
         let mut reopen = None;
         // A paste the UI couldn't take, answered at once.
         let mut paste = None;
+        // A page the card's history held back until the browser's last
+        // load committed.
+        let mut waiting = None;
         match event {
             Event::Buffer {
                 pane,
@@ -1138,7 +1197,7 @@ impl Client {
             }
             Event::Address { url, .. } => {
                 if let Ok(url) = Url::parse(&url) {
-                    card.restore.url = url.clone();
+                    card.history.address(&mut card.restore, url.clone());
                     card.events.semantic(BrowserEvent::UrlChanged(url));
                 }
             }
@@ -1152,7 +1211,11 @@ impl Client {
                     wire::Arrival::History => DocumentArrival::History,
                     wire::Arrival::Other => DocumentArrival::Other,
                 };
+                card.with_history(|history, restore| history.document_started(restore));
                 card.events.semantic(BrowserEvent::DocumentStarted(arrival));
+            }
+            Event::Scrolled { scroll, .. } => {
+                card.with_history(|history, restore| history.scrolled(restore, scroll));
             }
             Event::Loading { loading, .. } => {
                 let state = if loading { "Started" } else { "Complete" };
@@ -1160,38 +1223,15 @@ impl Client {
                     .semantic(BrowserEvent::LoadStateChanged(state.to_owned()));
             }
             Event::History {
-                entries, current, ..
+                entries,
+                current,
+                first,
+                ..
             } => {
-                // Entries that were cut short or don't parse are left out,
-                // and the index follows the current entry.
-                let mut kept = Vec::with_capacity(entries.len());
-                let mut index = None;
-                let mut current_kept = false;
-                for (position, entry) in entries.iter().enumerate() {
-                    if wire::clipped(entry, wire::MAX_URL) {
-                        continue;
-                    }
-                    let Ok(url) = Url::parse(entry) else {
-                        continue;
-                    };
-                    if position <= current {
-                        index = Some(kept.len());
-                        current_kept = position == current;
-                    }
-                    kept.push(url);
-                }
-                if let Some(index) = index {
-                    card.restore.history_index = index;
-                    if current_kept {
-                        card.restore.url = kept[index].clone();
-                    }
-                    card.restore.history = kept;
-                    crate::model::trim_browser_history(
-                        &mut card.restore.history,
-                        &mut card.restore.history_index,
-                    );
-                    card.publish_history();
-                }
+                waiting = card.with_history(|history, restore| {
+                    history.engine_history(restore, entries, current, first)
+                });
+                card.publish_history();
             }
             Event::Cursor { cursor, .. } => {
                 card.events
@@ -1299,6 +1339,7 @@ impl Client {
             Event::Terminated { reason, .. } | Event::SoftwareNeeded { reason, .. } => {
                 // The browser outlives its page's process; close it too.
                 close = card.pane.take();
+                card.history.close(&mut card.restore);
                 gone(self.relay.as_ref(), card);
                 card.surface = None;
                 card.fault(reason);
@@ -1307,6 +1348,7 @@ impl Client {
                 // A browser the card closed is no longer its pane, so this
                 // is one the page closed itself.
                 card.pane = None;
+                card.history.close(&mut card.restore);
                 gone(self.relay.as_ref(), card);
                 card.surface = None;
                 card.events.semantic(BrowserEvent::InputMethod(None));
@@ -1353,6 +1395,9 @@ impl Client {
         }
         if let Some(id) = paste {
             self.paste(index, id, None);
+        }
+        if let Some(url) = waiting {
+            self.load(index, &url, false);
         }
         if let Some(reason) = reopen {
             self.reopen_in_software(index, &reason);

@@ -13,8 +13,12 @@ page's pointer shape, and open a page's own drop-down lists over it. Text
 copied, cut or pasted in a page goes to and from the system clipboard, and
 a page's file input opens the system's file dialog.
 
-Touch input is dropped, and a page's popup becomes a new-window request. A hibernated pane reopens at its last
-address but without its back and forward history. Only text reaches the
+A pane that hibernates, or that cagents reopens after a restart, comes
+back on the page it showed, scrolled where it was left, with its back and
+forward history.
+
+Touch input is dropped, and a page's popup becomes a new-window request.
+Only text reaches the
 clipboard: a page that copies an image is refused, and pages can't read
 the clipboard with `navigator.clipboard.read` or `readText`. A paste is plain
 text, and it reaches the page as an event the page's scripts could have
@@ -165,6 +169,21 @@ Chromium's subprocesses.
     browser. A PDF inside a frame of an agent's page stays blank, and the
     agent itself, through DevTools, sees the viewer's empty page.
   - Clipboard text longer than 8 KB travels in a memfd, up to 32 MB.
+- CEF can't be given a browser's session history, so a reopened pane's
+  browser starts on its current page alone. The UI keeps the pane's
+  history: the browser's own entries, framed by the saved ones it doesn't
+  hold. Back or Forward onto one of those loads it as a new page; within
+  the browser's entries they are its own Back and Forward. A page typed or
+  stepped to while another loads replaces that load at once, as in
+  Chromium, and Back while a typed page loads stops it.
+- Before a main frame's own scripts run, its renderer adds one more that
+  reports where the page is scrolled, once scrolling pauses for 300 ms or
+  at least each second while it goes on. A reopened pane's first page is
+  scrolled back to the saved offset once it commits, and again each time
+  it grows, until it gets there, the person scrolls, clicks or types, or
+  three seconds pass after its load event. A history list cut to fit a
+  message says how many entries were left out before it, so the browser's
+  Back and Forward still line up with the UI's history.
 - Each frame's renderer tells the host which element it focused. The
   input method is on while an editable field in the focused frame has
   focus, however it got it, and off otherwise; a password field asks the

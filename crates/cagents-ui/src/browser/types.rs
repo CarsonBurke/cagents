@@ -399,6 +399,13 @@ pub enum BrowserEvent {
         current: usize,
     },
     TitleChanged(Option<String>),
+    /// The page's main frame was scrolled to `x`, `y` CSS pixels, said once
+    /// the scrolling pauses, or a new page started at its top. Only CEF
+    /// says so.
+    ScrollChanged {
+        x: f64,
+        y: f64,
+    },
     LoadStateChanged(String),
     /// The main frame began loading a new document, which ends the scripts
     /// of the one before it. Only CEF says so.

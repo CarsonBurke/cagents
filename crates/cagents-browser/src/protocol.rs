@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 
 /// Bumped with every incompatible change. The UI and host are built together,
 /// so a mismatch means a stale executable, which the UI refuses.
-pub const PROTOCOL_VERSION: u32 = 13;
+pub const PROTOCOL_VERSION: u32 = 14;
 
 /// The environment variable naming the host's end of the socket pair, as a
 /// file descriptor number the host inherits.
@@ -118,6 +118,40 @@ pub struct Size {
 impl Size {
     pub fn new(width: u32, height: u32) -> Self {
         Self { width, height }
+    }
+}
+
+/// How far a page is scrolled, in CSS pixels from its start.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+pub struct Scroll {
+    pub x: f64,
+    pub y: f64,
+}
+
+impl Scroll {
+    /// The farthest offset either side takes: far past any page's length,
+    /// which Chromium caps much nearer.
+    pub const MAX: f64 = 1e8;
+
+    /// The offset, with anything that isn't a finite number as zero and
+    /// either coordinate kept within [`Scroll::MAX`].
+    pub fn bounded(self) -> Self {
+        let bound = |value: f64| {
+            if value.is_finite() {
+                value.clamp(-Self::MAX, Self::MAX)
+            } else {
+                0.0
+            }
+        };
+        Self {
+            x: bound(self.x),
+            y: bound(self.y),
+        }
+    }
+
+    /// Whether the page is at its start, where every page opens anyway.
+    pub fn is_origin(self) -> bool {
+        self.x == 0.0 && self.y == 0.0
     }
 }
 
@@ -298,6 +332,12 @@ pub enum Request {
         /// with [`Event::SoftwareNeeded`] that its GPU frames failed.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         software: bool,
+        /// Where the person left `url` scrolled when its pane last showed
+        /// it, to scroll back to once it loads. The UI keeps the pane's
+        /// back and forward history itself: the browser starts on `url`
+        /// alone, and an entry it doesn't hold loads as a new page.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scroll: Option<Scroll>,
     },
     Navigate {
         pane: PaneId,
@@ -632,10 +672,21 @@ pub enum Event {
         pane: PaneId,
         arrival: Arrival,
     },
+    /// The pane's session history. `first` is the index in the browser's
+    /// list of the first entry carried: a list too long for a message
+    /// leaves out its oldest entries.
     History {
         pane: PaneId,
         entries: Vec<String>,
         current: usize,
+        #[serde(default, skip_serializing_if = "is_zero")]
+        first: usize,
+    },
+    /// The page's main frame was scrolled to `scroll`, said once the
+    /// scrolling pauses.
+    Scrolled {
+        pane: PaneId,
+        scroll: Scroll,
     },
     /// The pointer's shape over the page changed.
     Cursor {
@@ -801,10 +852,14 @@ pub fn clipped(text: &str, max: usize) -> bool {
     text.len() > max.saturating_sub('…'.len_utf8() + 4) && text.ends_with('…')
 }
 
+fn is_zero(value: &usize) -> bool {
+    *value == 0
+}
+
 /// Clips each entry to [`MAX_URL`] and leaves out the entries farthest from
 /// `current` until the rest fit [`MAX_HISTORY`], keeping `current` on the
-/// same entry.
-fn bound_history(entries: &mut Vec<String>, current: &mut usize) {
+/// same entry and counting in `first` those left out before it.
+fn bound_history(entries: &mut Vec<String>, current: &mut usize, first: &mut usize) {
     for entry in entries.iter_mut() {
         clip(entry, MAX_URL);
     }
@@ -818,6 +873,7 @@ fn bound_history(entries: &mut Vec<String>, current: &mut usize) {
         let ahead = entries.len() - 1 - *current;
         let left_out = if behind >= ahead {
             *current -= 1;
+            *first += 1;
             entries.remove(0)
         } else {
             entries.pop().unwrap_or_default()
@@ -830,7 +886,11 @@ impl Request {
     /// The request with its text cut to fit one message.
     pub fn bounded(mut self) -> Self {
         match &mut self {
-            Self::Open { url, .. } | Self::Navigate { url, .. } => clip(url, MAX_URL),
+            Self::Open { url, scroll, .. } => {
+                clip(url, MAX_URL);
+                *scroll = scroll.map(Scroll::bounded);
+            }
+            Self::Navigate { url, .. } => clip(url, MAX_URL),
             Self::Key { key, code, .. } => {
                 // DOM key and code names are short; anything longer is no
                 // key the host knows.
@@ -888,8 +948,12 @@ impl Event {
                 clip(user_agent, MAX_TEXT);
             }
             Self::History {
-                entries, current, ..
-            } => bound_history(entries, current),
+                entries,
+                current,
+                first,
+                ..
+            } => bound_history(entries, current, first),
+            Self::Scrolled { scroll, .. } => *scroll = scroll.bounded(),
             Self::ClipboardWrite { text, .. } if text.len() > MAX_INLINE_TEXT => text.clear(),
             Self::Refused { scheme: text, .. } => clip(text, MAX_SCHEME),
             Self::Target { target, .. } => clip(target, MAX_TARGET_ID),
@@ -909,6 +973,7 @@ impl Event {
             | Self::Loading { pane, .. }
             | Self::Document { pane, .. }
             | Self::History { pane, .. }
+            | Self::Scrolled { pane, .. }
             | Self::Popup { pane, .. }
             | Self::ContextMenu { pane, .. }
             | Self::Refused { pane, .. }
@@ -949,6 +1014,7 @@ mod tests {
             ),
             driven: false,
             software: true,
+            scroll: Some(Scroll { x: 0.0, y: 1200.5 }),
         };
         let text = serde_json::to_string(&request).unwrap();
         assert!(text.starts_with(r#"{"type":"open""#), "{text}");
@@ -1219,6 +1285,7 @@ mod tests {
                 pane: PaneId(1),
                 entries: vec![huge.clone(); 50],
                 current: 49,
+                first: 0,
             },
             Event::ContextMenu {
                 pane: PaneId(1),
@@ -1404,6 +1471,54 @@ mod tests {
     }
 
     #[test]
+    fn scroll_offsets_are_finite_and_bounded_both_ways() {
+        let event = Event::Scrolled {
+            pane: PaneId(2),
+            scroll: Scroll {
+                x: f64::NAN,
+                y: 1e300,
+            },
+        }
+        .bounded();
+        let text = serde_json::to_string(&event).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Event>(&text).unwrap(),
+            Event::Scrolled {
+                pane: PaneId(2),
+                scroll: Scroll {
+                    x: 0.0,
+                    y: Scroll::MAX,
+                },
+            }
+        );
+        let Request::Open { scroll, .. } = (Request::Open {
+            pane: PaneId(2),
+            url: "https://example.test/".into(),
+            size: Size::new(10, 10),
+            scale: 1.0,
+            hidden: false,
+            focused: false,
+            profile: None,
+            driven: false,
+            software: false,
+            scroll: Some(Scroll {
+                x: -f64::INFINITY,
+                y: -2e9,
+            }),
+        })
+        .bounded() else {
+            unreachable!()
+        };
+        assert_eq!(
+            scroll,
+            Some(Scroll {
+                x: 0.0,
+                y: -Scroll::MAX,
+            })
+        );
+    }
+
+    #[test]
     fn bounded_history_keeps_the_current_entry_and_its_neighbours() {
         let entries: Vec<String> = (0..50)
             .map(|n| format!("https://example.test/{n}/{}", "p".repeat(4000)))
@@ -1411,11 +1526,13 @@ mod tests {
         let Event::History {
             entries: kept,
             current,
+            first: left_out,
             ..
         } = (Event::History {
             pane: PaneId(1),
             entries: entries.clone(),
             current: 40,
+            first: 0,
         })
         .bounded()
         else {
@@ -1435,6 +1552,7 @@ mod tests {
         // What is kept is one run around the current entry, about as far
         // back as forward.
         let first = 40 - current;
+        assert_eq!(left_out, first);
         assert_eq!(kept, entries[first..first + kept.len()]);
         let ahead = kept.len() - 1 - current;
         assert!(

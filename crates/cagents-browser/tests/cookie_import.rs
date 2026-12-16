@@ -326,6 +326,7 @@ fn a_lax_or_strict_login_survives_a_restart_and_the_offer_is_made_once() {
         profile: None,
         driven: false,
         software: true,
+        scroll: None,
     });
     let sent = headers
         .recv_timeout(Duration::from_secs(30))

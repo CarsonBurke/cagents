@@ -1755,12 +1755,15 @@ macro_rules! projection_stage {
 /// ending. Any earlier save carries the titles with it.
 const REPORTED_TITLE_SAVE_DELAY: Duration = Duration::from_secs(3);
 
-/// Saving of runtime-reported titles, deferred by [`REPORTED_TITLE_SAVE_DELAY`].
+/// Saving of runtime-reported titles, deferred by [`REPORTED_TITLE_SAVE_DELAY`],
+/// and of the browser scroll offsets pages report, which wait the same way.
 #[derive(Debug, Default)]
 struct ReportedTitleSave {
     /// Cards whose reported title changed since the last save that published
     /// titles. Shared views hold those titles back until that save.
     cards: HashSet<CardId>,
+    /// A browser pane's page was scrolled since the last save.
+    scroll: bool,
     /// A `ReportedTitleSaveDue` timer is outstanding. Kept apart from
     /// `cards` so a burst interleaved with other saves still arms one timer.
     scheduled: bool,
@@ -8873,6 +8876,7 @@ impl Cagents {
 
     fn persist_workspace(&mut self) -> Option<Arc<WorkspaceState>> {
         self.reported_title_save.cards.clear();
+        self.reported_title_save.scroll = false;
         self.save_workspace()
     }
 
@@ -12383,6 +12387,18 @@ impl Cagents {
     /// together with whatever else changes by then.
     fn save_reported_titles_soon(&mut self, card: CardId) -> Task<Message> {
         self.reported_title_save.cards.insert(card);
+        self.save_reported_state_soon()
+    }
+
+    /// Saves a browser page's reported scroll offset as titles are saved:
+    /// a page scrolled on and off costs at most one save per window.
+    #[cfg(feature = "integrated-browser")]
+    fn save_reported_scroll_soon(&mut self) -> Task<Message> {
+        self.reported_title_save.scroll = true;
+        self.save_reported_state_soon()
+    }
+
+    fn save_reported_state_soon(&mut self) -> Task<Message> {
         if std::mem::replace(&mut self.reported_title_save.scheduled, true) {
             return Task::none();
         }
@@ -13103,7 +13119,9 @@ impl Cagents {
                 if let Some(CardRuntime::Browser(browser)) = self.cards.get_mut(&id) {
                     browser.address.report_location(&url);
                 }
-                if let Some(session) = self.browser_session_mut(id) {
+                if let Some(session) = self.browser_session_mut(id)
+                    && session.current_url != url
+                {
                     session.current_url = url;
                     durable_changed = true;
                 }
@@ -13111,10 +13129,27 @@ impl Cagents {
             BrowserEvent::HistoryChanged { entries, current } => {
                 #[cfg(feature = "integrated-browser")]
                 self.browser_history_moved(id, &entries, current);
-                if let Some(session) = self.browser_session_mut(id) {
+                // The engine reports its history again with each address
+                // and load; only a change is saved.
+                if let Some(session) = self.browser_session_mut(id)
+                    && (session.history != entries || session.history_index != current)
+                {
                     session.history = entries;
                     session.history_index = current;
                     durable_changed = true;
+                }
+            }
+            // A pane standing in shows the person's page under a saved card
+            // that may be an agent's, and a pane saved by address alone
+            // reopens at its top: neither saves where the page was.
+            BrowserEvent::ScrollChanged { x, y } if self.browser_stand_in(id).is_none() => {
+                if let Some(session) = self.browser_session_mut(id)
+                    && session.fidelity != BrowserRestoreFidelity::UrlOnly
+                    && (session.scroll_x, session.scroll_y) != (x, y)
+                {
+                    session.scroll_x = x;
+                    session.scroll_y = y;
+                    tasks.push(self.save_reported_scroll_soon());
                 }
             }
             // A pane standing in shows the person's page under a saved
@@ -13283,7 +13318,9 @@ impl Cagents {
             BrowserEvent::ContextMenu(menu) => tasks.push(self.open_browser_menu(id, menu)),
             // Taken in above.
             BrowserEvent::OfferImport(_) => {}
-            BrowserEvent::FocusChanged(_) | BrowserEvent::TitleChanged(_) => {}
+            BrowserEvent::FocusChanged(_)
+            | BrowserEvent::TitleChanged(_)
+            | BrowserEvent::ScrollChanged { .. } => {}
         }
         if durable_changed {
             self.persist();
@@ -21602,7 +21639,7 @@ impl Cagents {
             Message::RepositoryReconciliationDue => self.reconcile_pending_repositories(),
             Message::ReportedTitleSaveDue => {
                 self.reported_title_save.scheduled = false;
-                if !self.reported_title_save.cards.is_empty() {
+                if !self.reported_title_save.cards.is_empty() || self.reported_title_save.scroll {
                     self.persist();
                 }
                 Task::none()
@@ -21934,6 +21971,12 @@ impl Cagents {
             } => {
                 if self.browser_event_is_stale(card, profile.as_ref(), &event) {
                     return Task::none();
+                }
+                // Only the deferred save reads a page's scroll offset.
+                if matches!(event, BrowserEvent::ScrollChanged { .. })
+                    && !self.update_tail_may_close_or_commit()
+                {
+                    projection = Projection::Unchanged;
                 }
                 self.handle_browser_event(card, event)
             }

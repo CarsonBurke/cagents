@@ -39,6 +39,16 @@ use crate::{
     model::BrowserId,
 };
 
+/// A load the person asked for from a page warning of its agent's code: how
+/// its document will arrive, and which history entry it will occupy once it
+/// commits (whether the engine published that entry ahead of commit or not).
+#[cfg(feature = "integrated-browser")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PendingLoad {
+    arrival: DocumentArrival,
+    entry: usize,
+}
+
 /// What the window knows of the agent browser panes.
 #[derive(Default)]
 pub(super) struct State {
@@ -84,15 +94,23 @@ pub(super) struct State {
     /// person or by the agent ending, and that haven't loaded a new document
     /// the person asked for since: code the agent ran in one may still run
     /// there. Each holds how the document the person last asked for, by a
-    /// reload or an address, will arrive, which ends that code.
+    /// reload or an address, will arrive and which entry it takes, which ends
+    /// that code.
     #[cfg(feature = "integrated-browser")]
-    lingering: HashMap<BrowserId, Option<DocumentArrival>>,
+    lingering: HashMap<BrowserId, Option<PendingLoad>>,
     /// Pages taken from their agent that no longer warn: the span of their
     /// history, first and last entry, that the person loaded since. Going
     /// back or forward outside it may bring back a document the agent's code
     /// still runs in, from the browser's cache, so the page warns again.
     #[cfg(feature = "integrated-browser")]
     clean: HashMap<BrowserId, (usize, usize)>,
+    /// A typed address the person asked for on a clean page whose entry is
+    /// already reserved in [`Self::clean`]: `(entry, prev_last)` so the
+    /// engine's optimistic history update ahead of commit doesn't mistake it
+    /// for stepping forward onto an agent entry, its `DocumentStarted(Typed)`
+    /// doesn't double-count the entry, and stopping it restores `prev_last`.
+    #[cfg(feature = "integrated-browser")]
+    typed_clean: HashMap<BrowserId, (usize, usize)>,
     /// Whose browser sessions the window knows for certain, from this run's
     /// model or a record an earlier run saved.
     #[cfg(feature = "integrated-browser")]
@@ -834,6 +852,7 @@ impl Cagents {
             event,
             BrowserEvent::UrlChanged(_)
                 | BrowserEvent::HistoryChanged { .. }
+                | BrowserEvent::ScrollChanged { .. }
                 | BrowserEvent::TitleChanged(_)
         ) {
             return false;
@@ -1404,10 +1423,12 @@ impl Cagents {
                 BrowserControl::Agent => {
                     state.lingering.remove(&agent.browser);
                     state.clean.remove(&agent.browser);
+                    state.typed_clean.remove(&agent.browser);
                 }
                 BrowserControl::Person | BrowserControl::Ended if was_driven => {
                     state.lingering.entry(agent.browser).or_insert(None);
                     state.clean.remove(&agent.browser);
+                    state.typed_clean.remove(&agent.browser);
                 }
                 BrowserControl::Person | BrowserControl::Ended => {}
             }
@@ -1427,6 +1448,7 @@ impl Cagents {
         };
         state.lingering.retain(|browser, _| kept(browser));
         state.clean.retain(|browser, _| kept(browser));
+        state.typed_clean.retain(|browser, _| kept(browser));
         // A page opens as the person's only as a popup of a page the person
         // has. One that opens beside a page that warns may be the warning
         // page's, whose code can reach into it, so it warns too.
@@ -1460,22 +1482,46 @@ impl Cagents {
             return;
         };
         let browser = session.id;
-        let Some(&(first, last)) = self.browser_agents.clean.get(&browser) else {
+        let (before, from) = (session.history.as_slice(), session.history_index);
+        let cancel_lingering = matches!(
+            self.browser_agents.lingering.get(&browser).copied(),
+            Some(Some(PendingLoad {
+                arrival: DocumentArrival::Typed,
+                entry,
+            })) if from == entry && current < entry
+        );
+        let clean = self.browser_agents.clean.get(&browser).copied();
+        let added = clean.is_some_and(|(first, last)| {
+            let ahead = before.len().saturating_sub(from + 1);
+            current == from + 1
+                && ahead != 1
+                && current + 1 == entries.len()
+                && (first..=last).contains(&from)
+                && before.get(..current) == Some(&entries[..current])
+                && entries != before
+        });
+        if cancel_lingering {
+            self.browser_agents.lingering.insert(browser, None);
+        }
+        let Some((first, last)) = clean else {
             return;
         };
-        let (before, from) = (session.history.as_slice(), session.history_index);
-        let ahead = before.len().saturating_sub(from + 1);
-        let added = current == from + 1
-            && ahead != 1
-            && current + 1 == entries.len()
-            && (first..=last).contains(&from)
-            && before.get(..current) == Some(&entries[..current])
-            && entries != before;
         if added {
             self.browser_agents.clean.insert(browser, (first, current));
+            self.browser_agents.typed_clean.remove(&browser);
         } else if !(first..=last).contains(&current) {
             self.browser_agents.clean.remove(&browser);
+            self.browser_agents.typed_clean.remove(&browser);
             self.browser_agents.lingering.insert(browser, None);
+        } else if let Some((entry, prev_last)) =
+            self.browser_agents.typed_clean.get(&browser).copied()
+            && from == entry
+            && current < entry
+        {
+            self.browser_agents.typed_clean.remove(&browser);
+            self.browser_agents
+                .clean
+                .insert(browser, (first, prev_last));
         }
     }
 
@@ -1577,32 +1623,80 @@ impl Cagents {
         plain: impl FnOnce(&crate::browser::BrowserHandle) -> Result<(), crate::browser::BrowserError>,
         fresh: impl FnOnce(&crate::browser::BrowserHandle) -> Result<(), crate::browser::BrowserError>,
     ) -> Task<Message> {
-        let lingering = match self.card_state(card).map(|card| &card.kind) {
-            Some(CardKind::Browser(session)) => self
-                .browser_agents
-                .lingering
-                .contains_key(&session.id)
-                .then_some(session.id),
+        let session = match self.card_state(card).map(|card| &card.kind) {
+            Some(CardKind::Browser(session)) => Some((session.id, session.history_index)),
             _ => None,
         };
-        let Some(browser) = lingering else {
-            return super::browser_command(&self.cards, card, plain, &mut self.status);
-        };
-        let Some(CardRuntime::Browser(runtime)) = self.cards.get(&card) else {
+        if let Some((browser, at)) = session
+            && self.browser_agents.lingering.contains_key(&browser)
+        {
+            let Some(CardRuntime::Browser(runtime)) = self.cards.get(&card) else {
+                return Task::none();
+            };
+            match fresh(&runtime.handle) {
+                Ok(()) => {
+                    // Replacing a typed load whose optimistic entry already
+                    // advanced `history_index` still leaves from the same base.
+                    let base = match self
+                        .browser_agents
+                        .lingering
+                        .get(&browser)
+                        .copied()
+                        .flatten()
+                    {
+                        Some(PendingLoad {
+                            arrival: DocumentArrival::Typed,
+                            entry,
+                        }) if at == entry => entry.saturating_sub(1),
+                        _ => at,
+                    };
+                    let entry = match arrival {
+                        DocumentArrival::Typed | DocumentArrival::Other => base + 1,
+                        DocumentArrival::Reload | DocumentArrival::History => base,
+                    };
+                    self.browser_agents
+                        .lingering
+                        .insert(browser, Some(PendingLoad { arrival, entry }));
+                }
+                Err(error) => {
+                    tracing::warn!(?card, %error, "browser command failed");
+                    self.status = Some(TransientNotice::error(
+                        "A browser operation failed".to_owned(),
+                    ));
+                }
+            }
             return Task::none();
-        };
-        match fresh(&runtime.handle) {
-            Ok(()) => {
-                self.browser_agents.lingering.insert(browser, Some(arrival));
-            }
-            Err(error) => {
-                tracing::warn!(?card, %error, "browser command failed");
-                self.status = Some(TransientNotice::error(
-                    "A browser operation failed".to_owned(),
-                ));
-            }
         }
-        Task::none()
+        if arrival == DocumentArrival::Typed
+            && let Some((browser, at)) = session
+            && let Some(&(first, last)) = self.browser_agents.clean.get(&browser)
+            && (first..=last).contains(&at)
+        {
+            let Some(CardRuntime::Browser(runtime)) = self.cards.get(&card) else {
+                return Task::none();
+            };
+            match plain(&runtime.handle) {
+                Ok(()) => {
+                    let (entry, prev_last) =
+                        match self.browser_agents.typed_clean.get(&browser).copied() {
+                            Some((entry, prev_last)) if entry == at => (entry, prev_last),
+                            _ => (at + 1, last),
+                        };
+                    self.browser_agents.clean.insert(browser, (first, entry));
+                    self.browser_agents
+                        .typed_clean
+                        .insert(browser, (entry, prev_last));
+                }
+                Err(error) => {
+                    tracing::warn!(?card, %error, "browser command failed");
+                    self.status = Some(TransientNotice::error(
+                        "A browser operation failed".to_owned(),
+                    ));
+                }
+            }
+            return Task::none();
+        }
+        super::browser_command(&self.cards, card, plain, &mut self.status)
     }
 
     /// Browser pane `card` began loading a document that came as `arrival`:
@@ -1616,6 +1710,13 @@ impl Cagents {
         };
         let (browser, at) = (session.id, session.history_index);
         let state = &mut self.browser_agents;
+        if let Some(Some(pending)) = state.lingering.get(&browser).copied()
+            && pending.arrival == arrival
+        {
+            state.lingering.remove(&browser);
+            state.clean.insert(browser, (pending.entry, pending.entry));
+            return;
+        }
         // The entry the document takes: a reload keeps its own, and back
         // or forward lands where the history will say.
         let entry = match arrival {
@@ -1623,14 +1724,15 @@ impl Cagents {
             DocumentArrival::Typed | DocumentArrival::Other => at + 1,
             DocumentArrival::History => return,
         };
-        if state.lingering.get(&browser) == Some(&Some(arrival)) {
-            state.lingering.remove(&browser);
-            state.clean.insert(browser, (entry, entry));
-        } else if let Some((first, last)) = state.clean.get_mut(&browser)
-            && (*first..=*last).contains(&at)
-        {
-            // A new entry from a clean one drops those after it.
-            *last = entry;
+        if let Some((first, last)) = state.clean.get_mut(&browser) {
+            if arrival == DocumentArrival::Typed
+                && let Some((reserved, _)) = state.typed_clean.remove(&browser)
+            {
+                *last = reserved;
+            } else if (*first..=*last).contains(&at) {
+                // A new entry from a clean one drops those after it.
+                *last = entry;
+            }
         }
     }
 

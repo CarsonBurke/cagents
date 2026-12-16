@@ -44,6 +44,9 @@ struct Pane {
     focused: bool,
     /// A navigation asked for before the browser existed.
     pending_url: Option<String>,
+    /// Where to scroll the page it opened on once that commits, unless the
+    /// UI moves it elsewhere first.
+    restore_scroll: Option<wire::Scroll>,
     closing: bool,
     frames: Frames,
     /// Chromium draws its frames in software and the host shares them in
@@ -55,6 +58,9 @@ struct Pane {
     /// A GPU frame arrived for it.
     painted: bool,
     /// Its main frame committed a document, after which a GPU frame is due.
+    /// Until then the browser's list holds at most Chromium's initial empty
+    /// entry, which the next commit replaces, so it isn't reported as
+    /// history.
     committed: bool,
     /// Its main frame finished loading, after which one is due soon.
     loaded: bool,
@@ -417,6 +423,19 @@ pub fn handle(request: Option<Request>) {
         | Request::SetHidden { pane, .. } => end_emptied_composition(*pane),
         _ => {}
     }
+    // The page the pane opened on is the only one its saved offset is for.
+    if let Request::Navigate { pane, .. }
+    | Request::Back { pane }
+    | Request::Forward { pane }
+    | Request::Reload { pane, .. }
+    | Request::Stop { pane } = &request
+    {
+        with_host(|host| {
+            if let Some(state) = host.panes.get_mut(pane) {
+                state.restore_scroll = None;
+            }
+        });
+    }
     match request {
         Request::Hello { protocol, display } => {
             if protocol != wire::PROTOCOL_VERSION {
@@ -456,8 +475,9 @@ pub fn handle(request: Option<Request>) {
             profile,
             driven,
             software,
+            scroll,
         } => open(
-            pane, url, size, scale, hidden, focused, profile, driven, software,
+            pane, url, size, scale, hidden, focused, profile, driven, software, scroll,
         ),
         Request::Navigate { pane, url, fresh } => {
             let frame = browser(pane).and_then(|browser| browser.main_frame());
@@ -1408,6 +1428,7 @@ fn open(
     profile: Option<Profile>,
     driven: bool,
     software: bool,
+    scroll: Option<wire::Scroll>,
 ) {
     let software = with_host(|host| {
         if host.quitting || host.panes.contains_key(&pane) {
@@ -1423,6 +1444,7 @@ fn open(
                 hidden,
                 focused,
                 pending_url: None,
+                restore_scroll: scroll.filter(|scroll| !scroll.is_origin()),
                 closing: false,
                 frames: Frames::default(),
                 software,
@@ -2198,6 +2220,42 @@ pub fn created(pane: PaneId, created: Browser) {
     if let (Some(url), Some(frame)) = (url, created.main_frame()) {
         frame.load_url(Some(&CefString::from(url.as_str())));
     }
+}
+
+/// The pane's main frame committed a new document. The first one the pane
+/// opened on scrolls back to where the person left it: the renderer's
+/// script does so as the page grows, until it can or the person moves it.
+pub fn restore_scroll(pane: PaneId, frame: &Frame) {
+    if CefString::from(&frame.url()).to_string() == "about:blank" {
+        return;
+    }
+    let Some(scroll) = with_host(|host| {
+        host.panes
+            .get_mut(&pane)
+            .and_then(|state| state.restore_scroll.take())
+    }) else {
+        return;
+    };
+    let Some(mut message) =
+        process_message_create(Some(&CefString::from(crate::render::SCROLL_TO_MESSAGE)))
+    else {
+        return;
+    };
+    if let Some(arguments) = message.argument_list() {
+        arguments.set_double(0, scroll.x);
+        arguments.set_double(1, scroll.y);
+    }
+    frame.send_process_message(ProcessId::RENDERER, Some(&mut message));
+}
+
+/// Whether the pane's main frame committed a document yet.
+pub fn has_committed(pane: PaneId) -> bool {
+    with_host(|host| host.panes.get(&pane).is_some_and(|state| state.committed))
+}
+
+/// The page's main frame says where it is scrolled to now.
+pub fn scrolled(pane: PaneId, scroll: wire::Scroll) {
+    send(Event::Scrolled { pane, scroll }, Vec::new());
 }
 
 pub fn closed(pane: PaneId) {
