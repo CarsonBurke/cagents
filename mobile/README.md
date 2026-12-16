@@ -52,12 +52,15 @@ What it does:
   being made again, each screen says when it was last updated, and answers,
   messages and Stop wait until the app has caught up.
 
-The app lists terminal agents. The API supports a read-only terminal view
-that the app does not yet display.
-
 ## Install on Android
 
-Open the [Android APK download](https://github.com/CarsonBurke/cagents/releases/latest/download/cagents-android.apk)
+No cagents release includes the APK yet, and the app isn't in an app store.
+Until a release does, [build the preview](#build): `mise run mobile:install`
+builds it and installs it on the connected phone. The
+[Android app page](https://cagents.carsonburke.com/mobile/#install) links the
+APK once a release carries it.
+
+When a release includes it, open the release's `cagents-android-VERSION.apk`
 on your phone and tap the downloaded file. On Android 14 and later, if the
 installer asks for permission, tap **Settings**, enable **Allow from this
 source**, then go back and tap **Install**. You can also find that permission

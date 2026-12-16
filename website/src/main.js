@@ -456,5 +456,18 @@ function setUpHeroWindow(frame) {
 
 setUpHeroWindow(document.querySelector(".hero-frame"));
 
+// The Android app's screen (lib/phone.js): scaled to its frame where CSS
+// can't divide lengths, and its spinners turning only while it's on screen.
+function setUpPhone(frame) {
+  if (!frame) return;
+  const phone = frame.querySelector(".ph");
+  if (!CSS.supports("transform", "scale(calc(1px / 1px))")) {
+    new ResizeObserver(([{ contentRect }]) => phone.style.setProperty("--scale", contentRect.width / 376)).observe(frame);
+  }
+  new IntersectionObserver(([entry]) => phone.classList.toggle("is-visible", entry.isIntersecting)).observe(frame);
+}
+
+setUpPhone(document.querySelector(".hero-phone, .phone-frame"));
+
 // The docs' sidebar, contents and search, only on docs pages.
 if (document.querySelector(".docs-page")) import("./docs.js");

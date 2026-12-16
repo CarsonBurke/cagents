@@ -23,6 +23,25 @@
   font-display: swap;
   src: url("/fonts/noto-sans-mono-regular.woff2") format("woff2");
 }
+/* Roboto, which Android draws the app's text in, for the phone (.ph). */
+@font-face {
+  font-family: "Roboto";
+  font-weight: 400;
+  font-display: swap;
+  src: url("/fonts/roboto-regular.woff2") format("woff2");
+}
+@font-face {
+  font-family: "Roboto";
+  font-weight: 500;
+  font-display: swap;
+  src: url("/fonts/roboto-medium.woff2") format("woff2");
+}
+@font-face {
+  font-family: "Roboto";
+  font-weight: 700;
+  font-display: swap;
+  src: url("/fonts/roboto-bold.woff2") format("woff2");
+}
 
 /*
  * Neutral darks close to the app's own window (#1b1b1b), so its captures sit
@@ -96,8 +115,9 @@
     --shadow: 0 1px 2px rgb(23 27 36 / 0.08), 0 24px 50px -24px rgb(23 27 36 / 0.4);
   }
 
-  /* Once the light captures exist, light mode shows them on light surfaces. */
-  :root:has(.shot picture[data-themes~="light"]) {
+  /* Once the light captures exist, light mode shows them on light surfaces,
+     as it does the phone, which is drawn in both. */
+  :root:has(.shot picture[data-themes~="light"], .phone-frame) {
     --app: #d7d7d7;
     --app-line: rgb(0 0 0 / 0.12);
     --app-focus: #1f6f62;
@@ -3455,6 +3475,435 @@ main:has(> .closing:last-child) + .footer {
 
 .hero-frame .a-window {
   user-select: text;
+}
+
+/* The phone beside the headline: the Android app, in the copy's empty
+   right margin and standing on the window's top edge, so it covers none of
+   the window's controls. Where the copy leaves no room for it the window
+   shows alone. */
+.hero-devices {
+  position: relative;
+  max-width: 1240px;
+  margin: 0 auto;
+  container-type: inline-size;
+}
+
+.hero-phone {
+  display: none;
+}
+
+@media (min-width: 1100px) {
+  .hero-phone {
+    position: absolute;
+    right: 0;
+    bottom: calc(100% + 1.5rem);
+    display: block;
+    width: 150px;
+    border-radius: 12% / 5.6%;
+    transition: translate 200ms ease;
+  }
+
+  .hero-phone:is(:hover, :focus-visible) {
+    translate: 0 -6px;
+  }
+}
+
+@media (min-width: 1300px) {
+  .hero-phone {
+    width: 192px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .hero-phone {
+    transition: none;
+  }
+}
+
+/* The Android app's screen (lib/phone.js), drawn as Material 3 draws it,
+   in dp: a 360 by 780 screen in an 8dp bezel. Like the window, it is laid
+   out at that size and scaled to its frame: by typed calc() where the
+   browser has it, else by main.js through --scale, else by the frame's
+   width at its widest (each frame's --scale below). Its colours are the app's
+   own (--ph-*), from the style element beside it. */
+.hero-phone,
+.phone-frame {
+  aspect-ratio: 376 / 796;
+  container-type: inline-size;
+}
+
+.phone-frame {
+  --scale: 0.851;
+  position: relative;
+  width: min(100%, 20rem);
+  margin: 0 auto;
+}
+
+.hero-phone {
+  --scale: 0.399;
+}
+
+@media (min-width: 1300px) {
+  .hero-phone {
+    --scale: 0.511;
+  }
+}
+
+.ph {
+  position: absolute;
+  inset: 0 auto auto 0;
+  width: 376px;
+  height: 796px;
+  padding: 8px;
+  border-radius: 46px;
+  background: #0b0b0d;
+  box-shadow:
+    inset 0 0 0 1.5px #2c2c31,
+    0 40px 90px -30px rgb(0 0 0 / 0.75),
+    0 12px 30px -12px rgb(0 0 0 / 0.5);
+  color: var(--ph-on-surface);
+  font: 400 16px/24px "Roboto", system-ui, sans-serif;
+  letter-spacing: 0.5px;
+  text-align: left;
+  transform: scale(var(--scale));
+  transform: scale(calc(100cqw / 376px));
+  transform-origin: 0 0;
+  user-select: none;
+  -webkit-font-smoothing: antialiased;
+}
+
+@media (prefers-color-scheme: light) {
+  .ph {
+    box-shadow:
+      inset 0 0 0 1.5px #2c2c31,
+      0 40px 80px -30px rgb(40 30 20 / 0.45),
+      0 10px 24px -12px rgb(40 30 20 / 0.35);
+  }
+}
+
+.ph-screen {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  overflow: hidden;
+  border-radius: 38px;
+  background: var(--ph-surface);
+}
+
+.ph svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.ph ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.ph-status {
+  position: relative;
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: space-between;
+  height: 44px;
+  padding: 0 24px 0 28px;
+  font-size: 14px;
+  letter-spacing: 0.1px;
+}
+
+.ph-camera {
+  position: absolute;
+  top: 15px;
+  left: calc(50% - 7px);
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: #000;
+}
+
+.ph-status-icons {
+  display: flex;
+  gap: 4px;
+}
+
+.ph-status-icons svg {
+  width: 16px;
+  height: 16px;
+}
+
+/* The top app bar: the place, and the computer the phone shows. */
+.ph-bar {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  justify-content: center;
+  height: 64px;
+  padding: 0 16px;
+}
+
+.ph-heading {
+  font-size: 22px;
+  line-height: 28px;
+  letter-spacing: 0;
+}
+
+.ph-computer {
+  color: var(--ph-on-surface-variant);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 16px;
+}
+
+.ph-list {
+  flex: 1;
+  overflow: hidden;
+}
+
+.ph-project,
+.ph-row {
+  display: flex;
+  align-items: center;
+}
+
+/* A project's header: its folder, name, New channel plus and chevron. */
+.ph-project {
+  min-height: 52px;
+  padding: 4px 4px 0 16px;
+  color: var(--ph-on-surface-variant);
+}
+
+.ph-folder {
+  flex: none;
+  width: 24px;
+  height: 24px;
+  margin-right: 12px;
+}
+
+.ph-name {
+  flex: 1;
+  min-width: 0;
+  padding: 14px 0;
+  overflow: hidden;
+  color: var(--ph-on-surface);
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 20px;
+  letter-spacing: 0.1px;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.ph-plus {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 48px;
+  height: 48px;
+}
+
+.ph-plus svg {
+  width: 20px;
+  height: 20px;
+}
+
+.ph-expand {
+  flex: none;
+  width: 24px;
+  height: 24px;
+  margin: 12px;
+}
+
+/* A channel's row: its lead's mark, title, what it asks, and its state. */
+.ph-row {
+  min-height: 48px;
+  padding: 6px 16px;
+}
+
+.ph-lead {
+  position: relative;
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  margin-right: 12px;
+}
+
+.ph-provider {
+  width: 18px;
+  height: 18px;
+}
+
+.ph-symbolic {
+  color: var(--ph-on-surface);
+}
+
+.ph-glyph {
+  width: 20px;
+  height: 20px;
+  color: var(--ph-on-surface-variant);
+}
+
+.ph-live {
+  position: absolute;
+  right: -6px;
+  bottom: -5px;
+  min-width: 14px;
+  height: 14px;
+  padding: 0 3px;
+  border: 1.5px solid var(--ph-surface);
+  border-radius: 7px;
+  background: var(--ph-surface-container-highest);
+  color: var(--ph-on-surface-variant);
+  font-size: 9px;
+  line-height: 10px;
+  letter-spacing: 0.5px;
+  text-align: center;
+}
+
+.ph-text {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.ph-title,
+.ph-ask {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.ph-asks .ph-title {
+  font-weight: 500;
+}
+
+.ph-ask {
+  color: var(--ph-attention);
+  font-size: 14px;
+  line-height: 20px;
+  letter-spacing: 0.25px;
+}
+
+.ph-state {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  margin-left: 8px;
+  color: var(--ph-attention);
+}
+
+.ph-state.ph-failed {
+  color: var(--ph-error);
+}
+
+/* Material's indeterminate progress circle, in the working colour. It
+   turns only while the phone is on screen (main.js) and motion is
+   welcome. */
+.ph-spinner {
+  width: 16px;
+  height: 16px;
+  fill: none;
+  stroke: var(--ph-working);
+  stroke-width: 2px;
+  stroke-dasharray: 30 44;
+  animation: ph-spin 1.4s linear infinite paused;
+}
+
+.is-visible .ph-spinner {
+  animation-play-state: running;
+}
+
+@keyframes ph-spin {
+  to {
+    rotate: 1turn;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .is-visible .ph-spinner {
+    animation-play-state: paused;
+  }
+}
+
+/* The navigation bar, over the gesture area. */
+.ph-nav {
+  display: grid;
+  flex: none;
+  grid-template-columns: repeat(4, 1fr);
+  height: 104px;
+  padding: 12px 0 24px;
+  background: var(--ph-surface-container);
+}
+
+.ph-nav li {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  color: var(--ph-on-surface-variant);
+}
+
+.ph-indicator {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 64px;
+  height: 32px;
+  border-radius: 16px;
+}
+
+.ph-nav-icon {
+  width: 24px;
+  height: 24px;
+}
+
+.ph-here .ph-indicator {
+  background: var(--ph-secondary-container);
+  color: var(--ph-on-secondary-container);
+}
+
+.ph-label {
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 16px;
+}
+
+.ph-here .ph-label {
+  color: var(--ph-secondary);
+}
+
+.ph-badge {
+  position: absolute;
+  top: 2px;
+  left: 32px;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: 8px;
+  background: var(--ph-error);
+  color: var(--ph-on-error);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 16px;
+  text-align: center;
+}
+
+.ph-handle {
+  position: absolute;
+  bottom: 9px;
+  left: calc(50% - 54px);
+  width: 108px;
+  height: 4px;
+  border-radius: 2px;
+  background: color-mix(in srgb, var(--ph-on-surface) 70%, transparent);
 }
 
 .hero-frame.is-visible :is(.a-spin, .a-cursor) {

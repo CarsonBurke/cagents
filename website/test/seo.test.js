@@ -165,12 +165,20 @@ test("the built home page has a canonical preview and structured data matching i
     assert.deepEqual(faq.map(([question]) => escapeHtml(question)), shown);
     // Answers are plain text: no markup, and every character reference decoded.
     for (const [, answer] of faq) assert.ok(answer.length > 40 && !/[<>]|&#?\w+;/.test(answer), answer);
-    assert.match(feature, /<img src="\/assets\/[^\"]+\.webp" width="\d+" height="\d+" alt="[^\"]+"/);
     const main = feature.slice(feature.indexOf("<main"), feature.indexOf("</main>"));
-    // The hero offers each visitor one download.
     const hero = main.slice(0, main.indexOf("</section>"));
-    for (const platform of ["linux", "mac"]) {
-      assert.equal([...hero.matchAll(/class="button primary[^"]*" data-for="([^"]+)"/g)].filter(([, list]) => list.split(" ").includes(platform)).length, 1, platform);
+    if (features[key].phone) {
+      // The Android app's page leads with the app's screen, described, and
+      // offers the app rather than cagents.
+      assert.match(hero, /<div class="phone-frame" role="img" aria-label="[^"]+">/);
+      assert.equal([...hero.matchAll(/class="button primary/g)].length, 1);
+      assert.ok(hero.includes(`<a class="button primary" href="${features[key].action(null).href}">`));
+    } else {
+      assert.match(feature, /<img src="\/assets\/[^\"]+\.webp" width="\d+" height="\d+" alt="[^\"]+"/);
+      // The hero offers each visitor one download.
+      for (const platform of ["linux", "mac"]) {
+        assert.equal([...hero.matchAll(/class="button primary[^"]*" data-for="([^"]+)"/g)].filter(([, list]) => list.split(" ").includes(platform)).length, 1, platform);
+      }
     }
     assert.ok(feature.includes('data-download-item="linux"'), "every feature page closes with the downloads");
     assert.ok(feature.includes('href="/"'));
@@ -256,8 +264,8 @@ test("the platform and update answers name only the installers the release carri
 test("a feature page leads with its own screenshot, loaded first, and the rest load lazily", () => {
   const screens = loadScreens(new URL("../", import.meta.url));
   const page = (markers) => `<!--page-metadata--><main><!--feature-hero-->${markers}<!--related-features--></main>`;
-  assert.throws(() => renderFeature(page("<!--screenshot:agents-->"), "chat", screens), /must lead with <!--screenshot:agents:eager-->/);
-  const html = renderFeature(page("<!--screenshot:agents:eager--><!--screenshot:editor-->"), "chat", screens);
+  assert.throws(() => renderFeature(page("<!--screenshot:agents-->"), "chat", { screens }), /must lead with <!--screenshot:agents:eager-->/);
+  const html = renderFeature(page("<!--screenshot:agents:eager--><!--screenshot:editor-->"), "chat", { screens });
   const images = [...html.matchAll(/<img src="\/src\/screens\/([a-z-]+)-dark\.webp"[^>]*(fetchpriority="high"|loading="lazy")/g)]
     .map(([, name, loading]) => [name, loading]);
   assert.deepEqual(images, [["agents", 'fetchpriority="high"'], ["editor", 'loading="lazy"']]);

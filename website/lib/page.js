@@ -13,11 +13,12 @@ import { docsFor, renderDocPage, renderDocsIndex, renderDocsSearch } from "./doc
 import { pages } from "./pages.js";
 import { docMetadata, docsIndexMetadata, renderDownloadSeo, renderHomeSeo, renderNotFoundSeo } from "./seo.js";
 import { renderLogos } from "./icons.js";
+import { renderHeroPhone } from "./phone.js";
 import { renderHeroWindow, renderThemeShowcase } from "./themes.js";
 
 const renderers = {
   home: (html, { screens, release }) =>
-    renderHomeSeo(renderPage(html, { screens }).replace("<!--hero-window-->", () => renderHeroWindow()).replace(/<!--theme-showcase-->([\s\S]*?)<!--\/theme-showcase-->/, (_, head) => renderThemeShowcase(head)), release, Object.values(features).map(({ summary }) => summary)),
+    renderHomeSeo(renderPage(html, { screens }).replace("<!--hero-window-->", () => renderHeroWindow()).replace("<!--hero-phone-->", () => renderHeroPhone(`/${features.mobile.path}`)).replace(/<!--theme-showcase-->([\s\S]*?)<!--\/theme-showcase-->/, (_, head) => renderThemeShowcase(head)), release, Object.values(features).map(({ summary }) => summary)),
   download: (html, { root, release }) =>
     renderDownloadSeo(renderDownloadPage(html, { root, release }), release, Object.values(features).map(({ summary }) => summary)),
   features: (html) => renderHub(html),
@@ -37,7 +38,7 @@ export function renderSitePage(html, { root, screens, release, releases, page = 
   const feature = features[page] ? page : undefined;
   const layout = renderLayout(html, root, { feature, page, home: page === "home" });
   const doc = pages[page]?.doc;
-  const rendered = feature ? renderFeature(layout, feature, screens)
+  const rendered = feature ? renderFeature(layout, feature, { screens, release })
     : doc ? renderDoc(layout, docsFor(root)[doc])
     : renderers[page](layout, { root, screens, release, releases });
   return keepFlagsWhole(renderArrowLinks(renderLogos(renderDownloads(rendered, { release }))));

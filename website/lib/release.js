@@ -41,6 +41,16 @@ export function releaseAssetUrl(release, name) {
   return uploaded ? `${repository}/releases/download/${tag}/${name}` : null;
 }
 
+// The Android app's APK and its checksums in a release, as
+// scripts/package-android names them, or null when the release has no APK.
+// Releases made with --android-assets carry them; the others don't.
+export function androidDownload(release) {
+  const version = releaseVersion(release);
+  const apk = version && releaseAssetUrl(release, `cagents-android-${version}.apk`);
+  const checksums = apk && releaseAssetUrl(release, "SHA256SUMS-android");
+  return checksums ? { version, apk, checksums } : null;
+}
+
 // { linux: { href, direct }, mac: … } for a release from the
 // GitHub API, or for null when the release could not be read.
 export function downloadLinks(release) {
