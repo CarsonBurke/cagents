@@ -144,6 +144,16 @@ pub struct Profile {
     /// transcript's prose, while a summary folded as reasoning is only a
     /// click away.
     pub thoughts_narrate: bool,
+    /// The agent's own commands among what it lists as available. ACP lists
+    /// an agent's commands and the skills it can be asked for alike, by name
+    /// and description, so these names, and an entry that asks for input,
+    /// are taken for commands, which run only as the whole of a message;
+    /// every other entry is a skill, named as `/name` wherever the reader
+    /// writes it. A name the agent lists twice, as Antigravity lists its
+    /// `/browser` and a skill of that name, is its command the first time.
+    pub commands: &'static [&'static str],
+    /// Which of the skills a message names the agent loads with it.
+    pub skill_reach: SkillReach,
 }
 
 /// The ACP server's command line, and the settings to apply once its
@@ -902,7 +912,7 @@ impl Acp {
             model_selection: self.config.model_selection(),
             reasoning_selection: self.config.reasoning_selection(),
             permission_modes: self.permission_modes(),
-            skill_reach: SkillReach::Leading,
+            skill_reach: self.profile.skill_reach,
             ..Capabilities::default()
         })
     }
@@ -2980,22 +2990,11 @@ impl Acp {
                     .collect(),
             }),
             "available_commands_update" => {
-                self.commands = update["availableCommands"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .take(MAX_COMMANDS)
-                    .filter_map(|command| {
-                        Some(SlashCommand {
-                            name: command["name"].as_str()?.trim_start_matches('/').to_owned(),
-                            description: command["description"]
-                                .as_str()
-                                .unwrap_or_default()
-                                .to_owned(),
-                        })
-                    })
-                    .collect();
+                let skills;
+                (self.commands, skills) =
+                    catalog(self.profile.commands, &update["availableCommands"]);
                 events.push(Event::Commands(self.commands.clone()));
+                events.push(Event::Skills(skills));
                 if self.stage == Stage::Ready {
                     events.push(self.capabilities());
                 }
@@ -3216,6 +3215,38 @@ impl Acp {
             })
         });
     }
+}
+
+/// What an agent lists in `available_commands_update`, its own commands
+/// apart from its skills (see [`Profile::commands`]).
+fn catalog(own: &[&str], listed: &Value) -> (Vec<SlashCommand>, Vec<chat::Skill>) {
+    let mut commands: Vec<SlashCommand> = Vec::new();
+    let mut skills = Vec::new();
+    for entry in listed.as_array().into_iter().flatten().take(MAX_COMMANDS) {
+        let Some(name) = entry["name"]
+            .as_str()
+            .map(|name| name.trim_start_matches('/'))
+            .filter(|name| !name.is_empty())
+        else {
+            continue;
+        };
+        let description = entry["description"].as_str().unwrap_or_default().to_owned();
+        let command = entry["input"].is_object()
+            || (own.contains(&name) && !commands.iter().any(|command| command.name == name));
+        if command {
+            commands.push(SlashCommand {
+                name: name.to_owned(),
+                description,
+            });
+        } else {
+            skills.push(chat::Skill {
+                name: name.to_owned(),
+                description,
+                invocation: format!("/{name}"),
+            });
+        }
+    }
+    (commands, skills)
 }
 
 impl Profile {
@@ -4189,6 +4220,8 @@ pub(crate) static TEST_PROFILE: Profile = Profile {
     backgrounds_commands: true,
     subagents: true,
     thoughts_narrate: false,
+    commands: &["compact"],
+    skill_reach: SkillReach::Leading,
 };
 
 #[cfg(test)]

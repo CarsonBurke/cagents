@@ -4156,6 +4156,100 @@ fn file_terminal_and_unknown_requests_are_refused_and_unknown_frames_ignored() {
     assert_eq!(only_write(&step)["error"]["code"], -32602);
 }
 
+/// The names a catalogue's commands and skills are listed under.
+fn split(own: &[&str], listed: Value) -> (Vec<String>, Vec<(String, String)>) {
+    let (commands, skills) = catalog(own, &listed);
+    (
+        commands.into_iter().map(|command| command.name).collect(),
+        skills
+            .into_iter()
+            .map(|skill| (skill.name, skill.invocation))
+            .collect(),
+    )
+}
+
+#[test]
+fn antigravity_lists_its_commands_and_the_skills_it_can_be_asked_for_apart() {
+    // Antigravity 1.5.30's list, shortened: its own commands, then every
+    // skill, including one sharing `/browser` with its command.
+    let (commands, skills) = split(
+        antigravity::PROFILE.commands,
+        json!([
+            {"name": "goal", "description": "Run until the specified goal is completely finished."},
+            {"name": "compact", "description": "Compact the conversation now."},
+            {"name": "browser", "description": "Invoke a browser agent for web tasks."},
+            {"name": "plan", "description": "Plan carefully before executing a task."},
+            {"name": "agy-customizations", "description": "Guide to the customization system."},
+            {"name": "browser", "description": "Use this for browser automation"},
+            {"name": "solve-task", "description": "Solve a discrete ticket."},
+            {"name": "swarm", "description": "Run a swarm."},
+            {"name": "", "description": "Nameless"},
+            {"description": "Nameless"},
+        ]),
+    );
+    assert_eq!(commands, ["goal", "compact", "browser", "plan"]);
+    assert_eq!(
+        skills,
+        [
+            ("agy-customizations".into(), "/agy-customizations".into()),
+            ("browser".into(), "/browser".into()),
+            ("solve-task".into(), "/solve-task".into()),
+            ("swarm".into(), "/swarm".into()),
+        ]
+    );
+}
+
+#[test]
+fn muse_commands_that_ask_for_input_are_not_skills() {
+    // Muse 1.4.24's list, shortened.
+    let (commands, skills) = split(
+        muse::PROFILE.commands,
+        json!([
+            {"description": "Compact the conversation's context", "name": "compact"},
+            {"description": "Use when creating or editing a personal skill.", "name": "add-skill"},
+            {"description": "Import a Claude Code, Codex, or Grok session",
+             "input": {"hint": "<session-id-or-path>"}, "name": "import"},
+            {"description": "Continue a Codex session here",
+             "input": {"hint": "[session-id-or-log-path]"}, "name": "resume-codex"},
+            {"description": "Solve a discrete ticket.", "name": "solve-task"},
+        ]),
+    );
+    assert_eq!(commands, ["compact", "import", "resume-codex"]);
+    assert_eq!(
+        skills,
+        [
+            ("add-skill".into(), "/add-skill".into()),
+            ("solve-task".into(), "/solve-task".into()),
+        ]
+    );
+}
+
+#[test]
+fn an_agent_s_skills_reach_the_conversation_as_skills_with_its_reach() {
+    for (profile, reach) in [
+        (&antigravity::PROFILE, SkillReach::Anywhere),
+        (&muse::PROFILE, SkillReach::Leading),
+    ] {
+        assert_eq!(profile.skill_reach, reach, "{}", profile.label);
+    }
+    let mut acp = adapter(&[], None);
+    let session = ready(&mut acp);
+    let step = acp
+        .receive(update(&session, json!({"sessionUpdate": "available_commands_update", "availableCommands": [
+            {"name": "compact", "description": "Compact"}, {"name": "solve-task", "description": "Solve a ticket"}]})))
+        .unwrap();
+    assert!(step.events.iter().any(|event| matches!(event,
+        Event::Commands(commands) if commands.len() == 1 && commands[0].name == "compact")));
+    assert!(step.events.contains(&Event::Skills(vec![chat::Skill {
+        name: "solve-task".into(),
+        description: "Solve a ticket".into(),
+        invocation: "/solve-task".into(),
+    }])));
+    assert!(step.events.iter().any(|event| matches!(event,
+        Event::Capabilities(capabilities)
+            if capabilities.compact && capabilities.skill_reach == TEST_PROFILE.skill_reach)));
+}
+
 #[test]
 fn plans_commands_modes_titles_and_usage_are_published() {
     let mut acp = adapter(&[], None);

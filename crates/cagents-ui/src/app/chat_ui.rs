@@ -10772,11 +10772,9 @@ fn draft_snapshot(
             reasoning_selection: true,
             permission_modes: draft_permission_modes(provider),
             skill_reach: match provider {
-                Provider::Codex => chat::SkillReach::Anywhere,
-                // ACP agents expand a command the prompt opens with.
-                Provider::Claude | Provider::Antigravity | Provider::Muse => {
-                    chat::SkillReach::Leading
-                }
+                // As each provider's native chat reports once it starts.
+                Provider::Codex | Provider::Antigravity => chat::SkillReach::Anywhere,
+                Provider::Claude | Provider::Muse => chat::SkillReach::Leading,
                 Provider::Omp => chat::SkillReach::First,
             },
             ..chat::Capabilities::default()

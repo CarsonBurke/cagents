@@ -281,10 +281,16 @@ MUSE_LEVELS = {
 }
 # Muse names a new session with two random words before it is asked anything.
 MUSE_NAMES = ["cyan-wezen", "quiet-heron", "weathered-planetesimal"]
+# The agent's own commands, then the skills it can be asked for, which ACP
+# lists alike: Antigravity 1.5.30 lists its commands first, Muse 1.4.24 marks
+# those taking an argument with an input hint.
 COMMANDS = [
     {"name": "compact", "description": "Summarize the conversation to free context"},
     {"name": "review", "description": "Review the current changes",
      "input": {"hint": "what to review"}},
+    {"name": "commits", "description": "Create Conventional Commit commit(s) from all current changes."},
+    {"name": "solve-task", "description": "Solve a discrete ticket."},
+    {"name": "writing-copy", "description": "Use when writing prose that people will read."},
 ]
 
 out_lock = threading.Lock()
