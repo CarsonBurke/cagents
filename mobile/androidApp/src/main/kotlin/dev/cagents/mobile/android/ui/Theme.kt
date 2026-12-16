@@ -1,63 +1,87 @@
 package dev.cagents.mobile.android.ui
 
-import android.os.Build
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
-import androidx.compose.material3.dynamicDarkColorScheme
-import androidx.compose.material3.dynamicLightColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalContext
 
-// The desktop app's coral, for phones without dynamic colour.
-private val Coral = Color(0xFFEE5A24)
-
-private val LightFallback = lightColorScheme(
-    primary = Color(0xFFA63B10),
+// The desktop app's accent (DEFAULT_ACCENT_ON_DARK and _ON_LIGHT in
+// src/settings.rs), with Material roles toned from its hue, on the desktop's
+// neutral greys rather than Material's tinted surfaces, so the phone and the
+// computer show one cagents. Dynamic colour would trade it for the
+// wallpaper's.
+private val LightScheme = lightColorScheme(
+    primary = Color(0xFF3B4A99),
     onPrimary = Color.White,
-    primaryContainer = Color(0xFFFFDBCF),
-    onPrimaryContainer = Color(0xFF390C00),
-    secondary = Color(0xFF2E6B62),
-    secondaryContainer = Color(0xFFB4EFE3),
-    onSecondaryContainer = Color(0xFF00201C),
+    primaryContainer = Color(0xFFDDE1FF),
+    onPrimaryContainer = Color(0xFF0B1A5C),
+    secondary = Color(0xFF3B4A99),
+    onSecondary = Color.White,
+    secondaryContainer = Color(0xFFDDE1FF),
+    onSecondaryContainer = Color(0xFF0B1A5C),
+    background = Color(0xFFFAFAFA),
+    onBackground = Color(0xFF1B1B1B),
+    surface = Color(0xFFFAFAFA),
+    onSurface = Color(0xFF1B1B1B),
+    surfaceVariant = Color(0xFFE2E2E2),
+    onSurfaceVariant = Color(0xFF474747),
+    surfaceContainerLowest = Color(0xFFFFFFFF),
+    surfaceContainerLow = Color(0xFFF4F4F4),
+    surfaceContainer = Color(0xFFEEEEEE),
+    surfaceContainerHigh = Color(0xFFE8E8E8),
+    surfaceContainerHighest = Color(0xFFE2E2E2),
+    outline = Color(0xFF777777),
+    outlineVariant = Color(0xFFC6C6C6),
 )
 
-private val DarkFallback = darkColorScheme(
-    primary = Color(0xFFFFB59C),
-    onPrimary = Color(0xFF5D1900),
-    primaryContainer = Coral,
-    onPrimaryContainer = Color.White,
-    secondary = Color(0xFF8DD3C6),
-    secondaryContainer = Color(0xFF145249),
-    onSecondaryContainer = Color(0xFFB4EFE3),
+private val DarkScheme = darkColorScheme(
+    primary = Color(0xFFA7BAFF),
+    onPrimary = Color(0xFF14256B),
+    primaryContainer = Color(0xFF2E3C80),
+    onPrimaryContainer = Color(0xFFDDE1FF),
+    secondary = Color(0xFFA7BAFF),
+    onSecondary = Color(0xFF14256B),
+    secondaryContainer = Color(0xFF2E3C80),
+    onSecondaryContainer = Color(0xFFDDE1FF),
+    background = Color(0xFF1B1B1B),
+    onBackground = Color(0xFFE2E2E2),
+    surface = Color(0xFF1B1B1B),
+    onSurface = Color(0xFFE2E2E2),
+    surfaceVariant = Color(0xFF3D3D3D),
+    onSurfaceVariant = Color(0xFFC4C4C4),
+    surfaceContainerLowest = Color(0xFF131313),
+    surfaceContainerLow = Color(0xFF1F1F1F),
+    surfaceContainer = Color(0xFF232323),
+    surfaceContainerHigh = Color(0xFF2B2B2B),
+    surfaceContainerHighest = Color(0xFF333333),
+    outline = Color(0xFF8E8E8E),
+    outlineVariant = Color(0xFF444444),
 )
 
-/** Colours for states Material's scheme has no role for. */
+/**
+ * Colours for states Material's scheme has no role for. Attention is the
+ * desktop's yellow (ATTENTION_ON_DARK and _ON_LIGHT in src/settings.rs), kept
+ * for what needs the person, as work in progress takes the accent.
+ */
 @Immutable
 data class StatusColors(val attention: Color, val onAttention: Color, val working: Color, val success: Color)
 
 val LocalStatusColors = staticCompositionLocalOf {
-    StatusColors(Color(0xFFB26A00), Color.White, Color(0xFF2E6B62), Color(0xFF2E7D32))
+    StatusColors(Color(0xFF8E5F00), Color.White, Color(0xFF3B4A99), Color(0xFF2E7D32))
 }
 
 @Composable
 fun CagentsTheme(content: @Composable () -> Unit) {
     val dark = isSystemInDarkTheme()
-    val context = LocalContext.current
-    val scheme = when {
-        Build.VERSION.SDK_INT >= Build.VERSION_CODES.S ->
-            if (dark) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
-        dark -> DarkFallback
-        else -> LightFallback
-    }
+    val scheme = if (dark) DarkScheme else LightScheme
     val status = if (dark) {
-        StatusColors(Color(0xFFFFB952), Color(0xFF452B00), scheme.tertiary, Color(0xFF8CD48F))
+        StatusColors(Color(0xFFF7E062), Color(0xFF1B1B1B), scheme.primary, Color(0xFF8CD48F))
     } else {
-        StatusColors(Color(0xFF8A5100), Color.White, scheme.tertiary, Color(0xFF2E7D32))
+        StatusColors(Color(0xFF8E5F00), Color.White, scheme.primary, Color(0xFF2E7D32))
     }
     androidx.compose.runtime.CompositionLocalProvider(LocalStatusColors provides status) {
         MaterialTheme(colorScheme = scheme, content = content)

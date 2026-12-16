@@ -2,15 +2,14 @@
 // source so the picture can't drift from the app:
 //
 // - Colours are read from mobile/androidApp/.../ui/Theme.kt at build time:
-//   the app's own scheme for phones without dynamic colour, and its status
-//   colours. The roles Theme.kt leaves to Material 3 take Material's
+//   the app's scheme, in the desktop's accent, and its status colours. The roles Theme.kt leaves to Material 3 take Material's
 //   baseline values (BASELINE below).
 // - Marks are the app's vector drawables (res/drawable), converted to SVG.
 //   Material's own icons, which the app takes from material-icons-extended,
 //   are copied below by name.
 // - The navigation bar's places are read from Navigation.kt.
 // - Sizes and type follow ProjectsScreen.kt, TopLevel.kt, DesktopMarks.kt,
-//   Common.kt and Material 3's components, in dp and sp, on a 360 by 736 dp
+//   Common.kt and Material 3's components, in dp and sp, on a 360 by 720 dp
 //   phone; styles.css draws them (.ph-*).
 //
 // The screen shows the computer the home page's hero window shows
@@ -27,7 +26,7 @@ const UI = new URL("kotlin/dev/cagents/mobile/android/ui/", APP);
 const DRAWABLES = new URL("res/drawable/", APP);
 
 // The phone, in dp: the screen and the bezel drawn around it.
-export const PHONE = { width: 360, height: 736, bezel: 8 };
+export const PHONE = { width: 360, height: 720, bezel: 8 };
 
 // Material 3's baseline scheme (androidx.compose.material3's
 // ColorLightTokens and ColorDarkTokens) for the roles Theme.kt doesn't set.
@@ -72,7 +71,7 @@ function colour(expression, named = {}) {
   throw new Error(`Theme.kt: can't read the colour ${expression}`);
 }
 
-// The app's colours for phones without dynamic colour, by Material role,
+// The app's colours, by Material role,
 // with its status colours as attention, onAttention, working and success.
 export function phoneSchemes(source = readFileSync(new URL("Theme.kt", UI), "utf8")) {
   const named = Object.fromEntries([...source.matchAll(/private val (\w+) = (Color\(0x[0-9a-fA-F]{8}\))/g)]
@@ -99,8 +98,8 @@ export function phoneSchemes(source = readFileSync(new URL("Theme.kt", UI), "utf
     });
     return { attention, onAttention, working, success };
   };
-  const light = { ...BASELINE.light, ...scheme("LightFallback") };
-  const dark = { ...BASELINE.dark, ...scheme("DarkFallback") };
+  const light = { ...BASELINE.light, ...scheme("LightScheme") };
+  const dark = { ...BASELINE.dark, ...scheme("DarkScheme") };
   return {
     light: { ...light, ...statusColours(status[2], light) },
     dark: { ...dark, ...statusColours(status[1], dark) },
@@ -221,25 +220,14 @@ function rowState({ state = {} }) {
   return state.working ? "working" : null;
 }
 
-// What a waiting row says beneath its title: the request's summary, as the
-// computer sends it (src/chat/request_summary.rs), prefixed "Approve" for an
-// approval (ProjectsScreen.kt's askText). A Codex command approval reads
-// "Run: COMMAND"; a plan, its first line.
-export const PHONE_ASKS = {
-  certs: "Approve Run: kubectl -n staging rollout restart deployment/ingress",
-  charts: "Read chart colours from the theme's CSS variables",
-};
-
 // The channel's row: its lead's mark with how many sessions are live, its
-// title, and its state; beneath, what it asks when it waits on you.
-function channelRow(key, channel) {
+// title, and its state.
+function channelRow(channel) {
   const lead = channel.panes.find((pane) => pane.provider) ?? channel.panes[0];
   const leading = lead?.provider ? providerMark(lead.provider) : mark(lead ? "ic_mark_terminal" : "ic_mark_channel", "ph-glyph");
   const live = channel.panes.length > 1 ? `<span class="ph-live">${channel.panes.length > 9 ? "9+" : channel.panes.length}</span>` : "";
   const state = rowState(channel);
-  const ask = state && state !== "working" ? PHONE_ASKS[key] : null;
-  if (state && state !== "working" && !ask) throw new Error(`the phone has no summary of what ${key} asks`);
-  return `<li class="ph-row${ask ? " ph-asks" : ""}"><span class="ph-lead">${leading}${live}</span><span class="ph-text"><span class="ph-title">${escapeHtml(channel.title)}</span>${ask ? `<span class="ph-ask">${escapeHtml(ask)}</span>` : ""}</span>${state ? stateMark(state) : ""}</li>`;
+  return `<li class="ph-row"><span class="ph-lead">${leading}${live}</span><span class="ph-title">${escapeHtml(channel.title)}</span>${state ? stateMark(state) : ""}</li>`;
 }
 
 // A project's header, expanded, with its New channel plus: the phone was
@@ -271,7 +259,7 @@ export function phoneScreen({ computer = "workstation", scene = HERO } = {}) {
     const state = rowState(scene.channels[key]);
     return state && state !== "working";
   });
-  const items = scene.projects.flatMap(({ name, channels }) => [projectHeader(name), ...channels.map((key) => channelRow(key, scene.channels[key]))]);
+  const items = scene.projects.flatMap(({ name, channels }) => [projectHeader(name), ...channels.map((key) => channelRow(scene.channels[key]))]);
   const nav = destinations().map(({ label }, index) => {
     const icon = material(DESTINATION_ICONS[label] ?? "Outlined.Work", "ph-nav-icon");
     // The Attention badge counts what waits on you (AttentionInbox.count).
