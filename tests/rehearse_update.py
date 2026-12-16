@@ -4289,6 +4289,59 @@ class CarriedWork(unittest.TestCase):
                    "[rehearsal prompt='Update now? [Y/n]' answer='']\n")
         self.assertEqual(list(interruptions_consented(changed)), ["chat-subagents", "codex-alpha"])
 
+    def test_in_app_serving_error_handles_same_protocol_and_protocol_bump(self):
+        from rehearse_update_run import in_app_serving_error
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            versions = root / "home/.local/share/cagents-install/versions"
+            (versions / "0.2.15").mkdir(parents=True)
+            (versions / "0.2.18").mkdir(parents=True)
+            current = root / "home/.local/share/cagents-install/current"
+            current.symlink_to("versions/0.2.18")
+
+            kept_old = {"data": {"running": True, "daemon_version": "0.2.15", "cli_version": "0.2.18"}}
+            replaced_new = {"data": {"running": True, "daemon_version": "0.2.18", "cli_version": "0.2.18"}}
+
+            # Protocol bump strictly requires NEW daemon serving immediately.
+            self.assertIsNone(in_app_serving_error(root, 0, replaced_new, "0.2.15", "0.2.18", same_protocol=False))
+            self.assertIn(
+                "NEW 0.2.18 is not serving",
+                in_app_serving_error(root, 0, kept_old, "0.2.15", "0.2.18", same_protocol=False),
+            )
+            self.assertIn(
+                "NEW 0.2.18 is not serving",
+                in_app_serving_error(root, 1, replaced_new, "0.2.15", "0.2.18", same_protocol=False),
+            )
+
+            # Same-protocol update accepts either kept compatible OLD or replaced NEW daemon,
+            # provided current and the active CLI both switched to NEW.
+            self.assertIsNone(in_app_serving_error(root, 0, kept_old, "0.2.15", "0.2.18", same_protocol=True))
+            self.assertIsNone(in_app_serving_error(root, 0, replaced_new, "0.2.15", "0.2.18", same_protocol=True))
+
+            # Rejects stale CLI, unexpected daemon version, stopped daemon, or stale current link.
+            stale_cli = {"data": {"running": True, "daemon_version": "0.2.15", "cli_version": "0.2.15"}}
+            self.assertIn(
+                "NEW CLI 0.2.18 is not active",
+                in_app_serving_error(root, 0, stale_cli, "0.2.15", "0.2.18", same_protocol=True),
+            )
+            wrong_daemon = {"data": {"running": True, "daemon_version": "0.2.12", "cli_version": "0.2.18"}}
+            self.assertIn(
+                "unexpected daemon 0.2.12",
+                in_app_serving_error(root, 0, wrong_daemon, "0.2.15", "0.2.18", same_protocol=True),
+            )
+            stopped = {"data": {"running": False, "daemon_version": "0.2.15", "cli_version": "0.2.18"}}
+            self.assertIn(
+                "NEW 0.2.18 is not serving",
+                in_app_serving_error(root, 0, stopped, "0.2.15", "0.2.18", same_protocol=True),
+            )
+            current.unlink()
+            current.symlink_to("versions/0.2.15")
+            self.assertIn(
+                "current points to 0.2.15, not 0.2.18",
+                in_app_serving_error(root, 0, kept_old, "0.2.15", "0.2.18", same_protocol=True),
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
