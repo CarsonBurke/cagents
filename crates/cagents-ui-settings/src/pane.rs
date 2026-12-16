@@ -830,13 +830,7 @@ fn settings_category_controls<'a>(
         }
         SettingsCategory::NativeChat => {
             let messages = settings_group(
-                // Alone, the group is the page and takes its name; beside
-                // Dictation it is about the messages themselves.
-                if context.dictation.available {
-                    "Messages"
-                } else {
-                    "Native chat"
-                },
+                "Messages",
                 "Message composition and conversation presentation.",
                 vec![
                     settings_widgets::toggle(
@@ -865,7 +859,31 @@ fn settings_category_controls<'a>(
                     .keywords("tool_groups"),
                 ],
             );
-            std::iter::once(messages)
+            let status_bar_toggles = settings::ComposerStatusBarItem::ALL
+                .into_iter()
+                .map(|item| {
+                    settings_widgets::toggle(
+                        item.label(),
+                        item.description(),
+                        draft.composer_status_bar.shows(item),
+                        move |shown| Action::SettingsChanged {
+                            field: SettingsField::ComposerStatusBar(item),
+                            value: shown.to_string(),
+                        },
+                    )
+                    .keywords(format!(
+                        "composer status bar footer {} cost dollars spend branch git",
+                        item.key()
+                    ))
+                })
+                .collect();
+            let composer_status_bar = settings_group(
+                "Composer status bar",
+                "Choose which details appear beneath the chat composer. Keyboard shortcuts still open hidden pickers.",
+                status_bar_toggles,
+            );
+            [messages, composer_status_bar]
+                .into_iter()
                 .chain(dictation_group(draft, &context.dictation))
                 .collect()
         }
@@ -3448,5 +3466,31 @@ mod keyboard_table_tests {
             searched.iter().any(|label| label.contains(diagnostic)),
             "{searched:#?}"
         );
+    }
+
+    #[test]
+    fn native_chat_settings_expose_composer_status_bar_toggles_and_search() {
+        let controls = announced(
+            SettingsCategory::NativeChat,
+            "",
+            DictationSettings::default(),
+        );
+        for item in settings::ComposerStatusBarItem::ALL {
+            let toggle = find(&controls, item.label());
+            assert!(toggle.enabled, "{} should be enabled", item.label());
+        }
+        let searched = announced(
+            SettingsCategory::General,
+            "composer status bar",
+            DictationSettings::default(),
+        );
+        for item in settings::ComposerStatusBarItem::ALL {
+            let toggle = find(&searched, item.label());
+            assert!(
+                toggle.enabled,
+                "{} should match composer status bar search",
+                item.label()
+            );
+        }
     }
 }

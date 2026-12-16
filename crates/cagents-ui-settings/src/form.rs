@@ -112,6 +112,8 @@ pub enum SettingsField {
     ChatEnterSends,
     ChatExpandToolGroups,
     ChatContentFraction,
+    ComposerStatusBar(settings::ComposerStatusBarItem),
+    ResetComposerStatusBar,
     DictationModel,
     DictationSends,
     PanesSideBySide,
@@ -372,6 +374,8 @@ impl SettingsField {
             Self::ShortcutFocusPane9 => "Focus pane 9",
             Self::ChatExpandToolGroups => "Expand tool groups by default",
             Self::ChatContentFraction => "Chat content width",
+            Self::ComposerStatusBar(item) => item.label(),
+            Self::ResetComposerStatusBar => "Reset composer status bar",
             Self::PanesSideBySide => "Panes side by side",
             Self::ChatEnterSends => "Chat send key",
             Self::DictationModel => "Speech model",
@@ -458,6 +462,8 @@ impl SettingsField {
             Self::ChatEnterSends
             | Self::ChatExpandToolGroups
             | Self::ChatContentFraction
+            | Self::ComposerStatusBar(_)
+            | Self::ResetComposerStatusBar
             | Self::DictationModel
             | Self::DictationSends => SettingsCategory::NativeChat,
             Self::PanesSideBySide => SettingsCategory::Appearance,
@@ -722,6 +728,7 @@ pub struct SettingsDraft {
     pub(crate) chat_enter_sends: bool,
     pub(crate) chat_expand_tool_groups: bool,
     pub(crate) chat_content_fraction: String,
+    pub(crate) composer_status_bar: settings::ComposerStatusBar,
     pub(crate) dictation_model: String,
     pub(crate) dictation_sends: bool,
     pub(crate) panes_side_by_side: String,
@@ -751,6 +758,7 @@ impl SettingsDraft {
         self.sidebar_worktrees = settings.sidebar_worktrees;
         self.account_usage_display = settings.account_usage_display;
         self.context_usage_display = settings.context_usage_display;
+        self.composer_status_bar = settings.composer_status_bar;
         for kind in settings::Confirmation::ALL {
             self.confirmations.insert(kind, settings.asks(kind));
         }
@@ -868,6 +876,7 @@ impl SettingsDraft {
             chat_enter_sends: settings.chat_enter_sends,
             chat_expand_tool_groups: settings.chat_expand_tool_groups,
             chat_content_fraction: settings.chat_content_fraction.to_string(),
+            composer_status_bar: settings.composer_status_bar,
             dictation_model: settings.dictation_model.clone().unwrap_or_default(),
             dictation_sends: settings.dictation_sends,
             panes_side_by_side: settings.panes_side_by_side.to_string(),
@@ -951,6 +960,12 @@ impl SettingsDraft {
             SettingsField::ChatEnterSends => self.chat_enter_sends = value == "true",
             SettingsField::ChatExpandToolGroups => self.chat_expand_tool_groups = value == "true",
             SettingsField::ChatContentFraction => self.chat_content_fraction = value,
+            SettingsField::ComposerStatusBar(item) => {
+                self.composer_status_bar.set(item, value == "true");
+            }
+            SettingsField::ResetComposerStatusBar => {
+                self.composer_status_bar = settings::ComposerStatusBar::default();
+            }
             SettingsField::DictationModel => self.dictation_model = value,
             SettingsField::DictationSends => self.dictation_sends = value == "true",
             SettingsField::PanesSideBySide => self.panes_side_by_side = value,
@@ -1336,6 +1351,14 @@ pub fn settings_update(
             .parse::<f32>()
             .map(|fraction| next.chat_content_fraction = fraction)
             .map_err(|_| "Chat width must be a number.".to_owned()),
+        SettingsField::ComposerStatusBar(item) => value
+            .parse::<bool>()
+            .map(|shown| next.composer_status_bar.set(item, shown))
+            .map_err(|_| "Choose whether this item appears in the composer status bar.".to_owned()),
+        SettingsField::ResetComposerStatusBar => {
+            next.composer_status_bar = settings::ComposerStatusBar::default();
+            Ok(())
+        }
         // The stepper writes a decimal; anything but a whole count is refused.
         SettingsField::PanesSideBySide => value
             .parse::<f32>()

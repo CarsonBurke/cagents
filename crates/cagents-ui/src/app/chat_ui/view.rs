@@ -2679,15 +2679,21 @@ impl Cagents {
         Some((reason, note))
     }
 
-    /// Where the conversation works, named only for a pane shown in another
-    /// project's channel; its own channel and project are named in the tabs
-    /// and sidebar.
-    fn chat_place(&self, card: CardId) -> Place {
+    /// Where the conversation works, and its current worktree branch when the
+    /// user chooses to display it in the composer status bar.
+    fn chat_place(&self, card: CardId, directory: &std::path::Path) -> Place {
         Place {
             works_in: self
                 .card_chrome
                 .get(&card)
                 .and_then(|chrome| chrome.works_in.clone()),
+            branch: self
+                .sidebar_model
+                .projects
+                .iter()
+                .flat_map(|project| project.worktrees.iter())
+                .find(|worktree| worktree.path == directory)
+                .and_then(|worktree| worktree.branch.clone()),
         }
     }
 
@@ -2705,7 +2711,7 @@ impl Cagents {
                 runtime.pending_admission_view(trailing_clearance, self.pending_pane(card))
             }
             Some(CardRuntime::Chat(runtime)) => {
-                let place = self.chat_place(card);
+                let place = self.chat_place(card, &runtime.session.launch.recipe.working_directory);
                 let accounts = self.chat_accounts(
                     runtime.session.launch.provider,
                     &runtime.session.launch.recipe,
@@ -2744,6 +2750,7 @@ impl Cagents {
                     self.chat_pane_transition(card),
                     self.settings.chat_enter_sends,
                     self.settings.context_usage_display,
+                    self.settings.composer_status_bar,
                     &self.settings.keyboard_shortcuts,
                     self.workspace
                         .presentation_geometry()
@@ -2893,9 +2900,12 @@ fn names_same_pane(title: &str, shown: &str) -> bool {
 }
 
 /// Where a conversation runs, as its footer names it.
+#[derive(Clone, Default)]
 struct Place {
     /// "Works in api · main", for a pane shown in another project's channel.
     works_in: Option<String>,
+    /// Current worktree branch, shown when enabled in composer status bar settings.
+    branch: Option<String>,
 }
 
 /// How much of a command an agent waits on its caption names. The caption
@@ -4911,6 +4921,7 @@ impl Runtime {
             transition,
             enter_sends,
             crate::settings::default_context_usage_display(),
+            crate::settings::ComposerStatusBar::default(),
             shortcuts,
             content_width,
             f32::INFINITY,
@@ -4939,6 +4950,7 @@ impl Runtime {
         transition: impl Into<ViewTransition<'a>>,
         enter_sends: bool,
         context_display: crate::settings::AccountUsageDisplay,
+        status_bar: crate::settings::ComposerStatusBar,
         shortcuts: &crate::settings::KeyboardShortcuts,
         content_width: f32,
         pane_height: f32,
@@ -6502,8 +6514,8 @@ impl Runtime {
         ));
         let usage = &snapshot.usage;
         // Model and permissions share the trailing group with usage at every
-        // footer width. The branch is left to the pane's Source control, and
-        // to the sidebar's rows for a linked worktree.
+        // footer width. Branch and cost are off by default and every item can
+        // be toggled in Settings or from the bar's context menu.
         let fit = FooterFit::for_width(content_width);
         let mut status: Vec<Element<'_, Message>> = Vec::new();
         // Where a pane shown in another project's channel works, at every
@@ -6524,11 +6536,35 @@ impl Runtime {
                     "{works_in}\nShown in this channel; its files and branch stay where it works"
                 ),
             ));
+        } else if status_bar.branch
+            && fit != FooterFit::Tight
+            && let Some(branch) = &place.branch
+        {
+            let label =
+                crate::ui_controls::FadeText::caption(branch.clone()).limit(fit.label_limit());
+            let label = if fit == FooterFit::Narrow {
+                label.least(ACCOUNT_NAME_LEAST)
+            } else {
+                label
+            };
+            status.push(bounded(
+                footer_cell(
+                    widget::row::with_children(vec![
+                        crate::ui_controls::passive_icon(crate::sidebar::worktree_icon(), 12),
+                        label.into(),
+                    ])
+                    .spacing(step::GAP_XS)
+                    .align_y(Alignment::Center),
+                ),
+                branch,
+                "Branch",
+                fit.label_limit(),
+            ));
         }
         let mut engine = Vec::new();
         if !self.closed_elsewhere {
             let (context, controls) =
-                self.session_controls(transitioning, accounts, offers, shortcuts, fit);
+                self.session_controls(transitioning, accounts, offers, shortcuts, fit, status_bar);
             status.extend(context);
             engine = controls;
         }
@@ -6582,64 +6618,73 @@ impl Runtime {
             crate::interaction::tooltip_above(control, tip)
         });
         // Money a reader is spending: two decimals, because four decimals of
-        // a dollar is a number nobody reads.
-        let cost = usage
-            .cost_microusd
-            .map(|cost| {
-                let cost = dollars(cost);
-                (cost.clone(), cost)
+        // a dollar is a number nobody reads. Hidden by default; opt-in via
+        // composer status bar customization.
+        let cost = status_bar
+            .cost
+            .then(|| {
+                usage
+                    .cost_microusd
+                    .map(|cost| {
+                        let cost = dollars(cost);
+                        (cost.clone(), cost)
+                    })
+                    .or_else(|| usage.cost_estimate.map(cost_estimate_label))
             })
-            .or_else(|| usage.cost_estimate.map(cost_estimate_label));
+            .flatten();
         // Keep budget and cost together when the footer wraps.
         let mut spend: Vec<Element<'_, Message>> = Vec::new();
         let mut cost_shown = false;
-        if let Some(meter) = ContextMeter::of(usage, context_display) {
-            // A context budget is a quantity a reader acts on - compact now,
-            // or lose the thread - so it is drawn as a ring with its figure
-            // beside it. The linear capsule this replaces spent the width of a
-            // whole caption saying what the percentage already said.
-            //
-            // The raw counts are checked once, if ever, so they are held
-            // here rather than spending a permanent run of status-line
-            // width: the ring and its percentage are what a reader acts on.
-            // The tightest pane says the cost here too, rather than drop it.
-            let mut detail = meter.detail;
-            if fit == FooterFit::Tight
-                && let Some((label, _)) = &cost
-            {
-                detail.push_str(" · ");
-                detail.push_str(label);
-                cost_shown = true;
+        if status_bar.context {
+            if let Some(meter) = ContextMeter::of(usage, context_display) {
+                // A context budget is a quantity a reader acts on - compact now,
+                // or lose the thread - so it is drawn as a ring with its figure
+                // beside it. The linear capsule this replaces spent the width of a
+                // whole caption saying what the percentage already said.
+                //
+                // The raw counts are checked once, if ever, so they are held
+                // here rather than spending a permanent run of status-line
+                // width: the ring and its percentage are what a reader acts on.
+                // The tightest pane says the cost here too, rather than drop it,
+                // when cost is enabled.
+                let mut detail = meter.detail;
+                if fit == FooterFit::Tight
+                    && let Some((label, _)) = &cost
+                {
+                    detail.push_str(" · ");
+                    detail.push_str(label);
+                    cost_shown = true;
+                }
+                // The ring is a glyph; a screen reader hears what its tooltip
+                // says, which in the tightest pane is also the only figure.
+                let ring = crate::ui_controls::labelled(
+                    crate::ui_controls::budget_radial(meter.fraction),
+                    detail.clone(),
+                );
+                spend.push(crate::interaction::tooltip_above(
+                    widget::row::with_children(std::iter::once(ring).chain(
+                        (fit != FooterFit::Tight).then(|| {
+                            design::caption(meter.figure)
+                                .wrapping(iced::widget::text::Wrapping::None)
+                                .into()
+                        }),
+                    ))
+                    .spacing(step::GAP_XS)
+                    .align_y(Alignment::Center),
+                    detail,
+                ));
+            } else if usage.input_tokens + usage.output_tokens > 0 {
+                // Without a context window there is no proportion to draw, so the
+                // figures the provider does report stay legible as text.
+                spend.push(
+                    design::caption(format!(
+                        "{} in · {} out",
+                        usage.input_tokens, usage.output_tokens
+                    ))
+                    .wrapping(iced::widget::text::Wrapping::None)
+                    .into(),
+                );
             }
-            // The ring is a glyph; a screen reader hears what its tooltip
-            // says, which in the tightest pane is also the only figure.
-            let ring = crate::ui_controls::labelled(
-                crate::ui_controls::budget_radial(meter.fraction),
-                detail.clone(),
-            );
-            spend.push(crate::interaction::tooltip_above(
-                widget::row::with_children(std::iter::once(ring).chain(
-                    (fit != FooterFit::Tight).then(|| {
-                        design::caption(meter.figure)
-                            .wrapping(iced::widget::text::Wrapping::None)
-                            .into()
-                    }),
-                ))
-                .spacing(step::GAP_XS)
-                .align_y(Alignment::Center),
-                detail,
-            ));
-        } else if usage.input_tokens + usage.output_tokens > 0 {
-            // Without a context window there is no proportion to draw, so the
-            // figures the provider does report stay legible as text.
-            spend.push(
-                design::caption(format!(
-                    "{} in · {} out",
-                    usage.input_tokens, usage.output_tokens
-                ))
-                .wrapping(iced::widget::text::Wrapping::None)
-                .into(),
-            );
         }
         if !cost_shown && let Some((label, tooltip)) = cost {
             let caption =
@@ -6768,10 +6813,16 @@ impl Runtime {
             .into(),
             // Drawn a control's inset further out than the composer's glyphs,
             // which every footer item then restores: see `footer_cell`.
-            widget::container(footer)
-                .id(card_control_id(target.card, "chat-footer"))
-                .padding(iced::Padding::from([0.0, step::GAP_M + FOOTER_INSET]).bottom(step::GAP_M))
-                .into(),
+            // Right-clicking anywhere on the status bar opens its customization
+            // menu without taking horizontal space from the row.
+            crate::interaction::context_menu_lazy(
+                widget::container(footer)
+                    .id(card_control_id(target.card, "chat-footer"))
+                    .padding(
+                        iced::Padding::from([0.0, step::GAP_M + FOOTER_INSET]).bottom(step::GAP_M),
+                    ),
+                move || composer_status_bar_menu(status_bar),
+            ),
         ))
         .width(Length::Fill)
         .height(Length::Fill);
@@ -7407,16 +7458,21 @@ impl Runtime {
         offers: Vec<Offer<'a>>,
         shortcuts: &crate::settings::KeyboardShortcuts,
         fit: FooterFit,
+        status_bar: crate::settings::ComposerStatusBar,
     ) -> (Vec<Element<'a, Message>>, Vec<Element<'a, Message>>) {
         let target = self.target;
         let snapshot = &self.snapshot;
         let mut context: Vec<Element<'a, Message>> = Vec::new();
         let mut controls: Vec<Element<'a, Message>> = Vec::new();
-        if let Some(accounts) = accounts {
+        if (status_bar.account || self.account_picker)
+            && let Some(accounts) = accounts
+        {
             context.push(self.account_picker(accounts, transitioning, shortcuts, fit));
         }
         let draft = self.is_draft();
-        if (snapshot.capabilities.model_selection && !snapshot.models.is_empty()) || draft {
+        if (status_bar.model || self.model_picker.is_some())
+            && ((snapshot.capabilities.model_selection && !snapshot.models.is_empty()) || draft)
+        {
             let own = offers
                 .iter()
                 .find(|offer| offer.provider == self.session.launch.provider);
@@ -7446,7 +7502,9 @@ impl Runtime {
                 controls.push(self.model_picker(label, offers, shortcuts, fit));
             }
         }
-        if !snapshot.capabilities.permission_modes.is_empty() {
+        if (status_bar.permissions || self.permission_picker)
+            && !snapshot.capabilities.permission_modes.is_empty()
+        {
             let modes = &snapshot.capabilities.permission_modes;
             let chosen = self.chosen_permission_mode();
             let provider = self.session.launch.provider;
@@ -11480,6 +11538,60 @@ fn cost_estimate_label(estimate: crate::chat::pricing::CostEstimate) -> (String,
         tooltip.push_str(" Some usage could not be fully priced or reconciled, including unobserved earlier requests. This is a partial estimate, not a complete conversation total.");
     }
     (label, tooltip)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FooterMenuAction {
+    Toggle(crate::settings::ComposerStatusBarItem, bool),
+    Reset,
+}
+
+impl widget::menu::Action for FooterMenuAction {
+    type Message = Message;
+
+    fn message(&self) -> Message {
+        match *self {
+            Self::Toggle(item, shown) => Message::SettingsChanged {
+                field: crate::app::SettingsField::ComposerStatusBar(item),
+                value: shown.to_string(),
+            },
+            Self::Reset => Message::SettingsChanged {
+                field: crate::app::SettingsField::ResetComposerStatusBar,
+                value: String::new(),
+            },
+        }
+    }
+}
+
+/// Right-click context menu for customizing which items appear in the composer
+/// status bar without spending horizontal width on a permanent trigger.
+fn composer_status_bar_menu(
+    status_bar: crate::settings::ComposerStatusBar,
+) -> Vec<widget::menu::Tree<Message>> {
+    use crate::settings::{ComposerStatusBar, ComposerStatusBarItem};
+    use widget::menu::Item;
+
+    let mut entries: Vec<Item<FooterMenuAction, String>> = ComposerStatusBarItem::ALL
+        .into_iter()
+        .map(|item| {
+            let shown = status_bar.shows(item);
+            Item::CheckBox(
+                item.label().to_owned(),
+                None,
+                shown,
+                FooterMenuAction::Toggle(item, !shown),
+            )
+        })
+        .collect();
+    if status_bar != ComposerStatusBar::default() {
+        entries.push(Item::Divider);
+        entries.push(Item::Button(
+            "Reset to defaults".to_owned(),
+            None,
+            FooterMenuAction::Reset,
+        ));
+    }
+    widget::menu::items(&std::collections::HashMap::new(), entries)
 }
 
 /// The decisions the provider offered, in the order a reader should meet
