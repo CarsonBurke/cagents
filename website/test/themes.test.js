@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { HERO } from "../lib/app-scenes.js";
-import { NAMED_THEMES, onPane, renderHeroWindow, renderThemeShowcase, terminalPalettes, themes } from "../lib/themes.js";
+import { NAMED_THEMES, contrast, defaultAccents, onPane, renderHeroWindow, renderThemeShowcase, terminalPalettes, themes } from "../lib/themes.js";
 
 const settings = readFileSync(new URL("../../src/settings.rs", import.meta.url), "utf8");
 
@@ -22,6 +22,29 @@ test("the showcase offers exactly the app's themes, in the settings' order", () 
   assert.deepEqual(variants, NAMED_THEMES.map(([, , variant]) => [variant, variant]));
   for (const [key] of NAMED_THEMES) assert.match(settings, new RegExp(`=> "${key}"`), `settings.rs has no ${key} theme`);
   assert.deepEqual(themes().map(({ key }) => key).slice(0, 2), ["dark", "light"]);
+});
+
+test("Dark and Light take the app's default accent, and it reads on their surfaces", () => {
+  const accents = defaultAccents();
+  const [dark, light] = themes();
+  assert.equal(dark.colours.accent, accents.dark);
+  assert.equal(light.colours.accent, accents.light);
+  for (const { name, colours } of [dark, light]) {
+    for (const ground of [colours.bg, colours.surface, colours.selected]) {
+      assert.ok(contrast(colours.accent, ground) >= 4.5, `${name}'s accent is illegible on ${ground}`);
+    }
+  }
+  assert.throws(() => defaultAccents("const OTHER: (u8, u8, u8) = (0, 0, 0);"), /DEFAULT_ACCENT_ON_DARK/);
+});
+
+test("every gauge sweeps in the accent and every footer names its account", () => {
+  const html = renderHeroWindow();
+  assert.doesNotMatch(html, /a-ring [^"]/, "a gauge drawn in another colour");
+  const footers = [...html.matchAll(/<div class="a-chips">([\s\S]*?)<\/div><\/div>/g)];
+  assert.ok(footers.length > 0);
+  for (const footer of footers) {
+    assert.match(footer[1], /^<span class="a-who">[\s\S]*?<span class="a-owner">[^<]+<\/span>/);
+  }
 });
 
 test("each window is described once, named once on screen, and offers nothing to tab to", () => {

@@ -15,7 +15,9 @@ export const ICONS = [
 ];
 
 export const i = (name, className = "") => `<svg class="i${className ? ` ${className}` : ""}" aria-hidden="true"><use href="#app-icon-${name}" /></svg>`;
-const ring = (value, className = "") => `<span class="a-ring${className ? ` ${className}` : ""}" style="--v:${value}" aria-hidden="true"></span>`;
+// Every gauge sweeps in the accent, as the app draws a healthy one
+// (gauge.rs's budget_radial).
+const ring = (value) => `<span class="a-ring" style="--v:${value}" aria-hidden="true"></span>`;
 const badge = (count) => `<span class="a-badge">${count}</span>`;
 
 // What a sidebar row or tab shows after its title, as the app draws it: a
@@ -147,9 +149,10 @@ function composer(pane, { interactive }) {
   const stop = pane.working ? `<span class="a-stop">${i("stop")}</span>` : "";
   const box = `<div class="a-input">${i("plus", "a-dim")}<span>${pane.working ? "Steer this turn" : "Message"}</span>${stop}${i("microphone", "a-dim")}</div>`;
   // The account's tightest allowance stands where its avatar would; one
-  // that reports none keeps the avatar. A narrower pane drops the name.
-  const owner = `<span>${headroom(account) === undefined ? i("avatar") : gauge(account)}<span class="a-owner">${escapeHtml(account.name)}</span></span>`;
-  const context = `<span class="a-context">${ring(pane.context, "a-quiet")}<span>${left(pane.context)}</span></span>`;
+  // that reports none keeps the avatar. A split pane cuts the name short
+  // before the model or permission mode gives up any room.
+  const owner = `<span class="a-who">${headroom(account) === undefined ? i("avatar") : gauge(account)}<span class="a-owner">${escapeHtml(account.name)}</span></span>`;
+  const context = `<span class="a-context">${ring(pane.context)}<span>${left(pane.context)}</span></span>`;
   if (!interactive) {
     return `<div class="a-composer">${box}
         <div class="a-chips">${owner}<span class="a-right">${i(pane.provider)}${escapeHtml(provider.models[model][0])} ${i("chevron-down", "a-dim")}</span><span>${escapeHtml(provider.modes[mode][0])} ${i("chevron-down", "a-dim")}</span>${context}</div></div>`;
@@ -246,7 +249,7 @@ export function windowHtml(scene, { interactive = false } = {}) {
     <div class="a-body">${sidebar}<div class="a-strip">${strip}</div></div>
     <footer class="a-status">
       ${scene.status.map((key) => accountChip(key, options)).join("")}
-      <span class="a-stat a-right">${ring(0.18, "a-quiet")}CPU 18%</span><span class="a-stat">${ring(0.42, "a-quiet")}RAM 42%</span><span class="a-stat">${ring(0.57, "a-quiet")}Disk 57%</span><span class="a-rule"></span>${i("phone", "a-dim")}<span class="a-stat">This device ${i("chevron-up", "a-dim")}</span>
+      <span class="a-stat a-right">${ring(0.18)}CPU 18%</span><span class="a-stat">${ring(0.42)}RAM 42%</span><span class="a-stat">${ring(0.57)}Disk 57%</span><span class="a-rule"></span>${i("phone", "a-dim")}<span class="a-stat">This device ${i("chevron-up", "a-dim")}</span>
     </footer>
   </div>`;
 }

@@ -2734,12 +2734,6 @@ main:has(> .closing:last-child) + .footer {
     conic-gradient(var(--t-accent) calc(var(--v) * 1turn), color-mix(in srgb, var(--t-fg) 18%, transparent) 0);
 }
 
-.a-ring.a-quiet {
-  background:
-    radial-gradient(closest-side, var(--ring-hole, var(--t-bg)) 62%, transparent 64%),
-    conic-gradient(var(--t-muted) calc(var(--v) * 1turn), color-mix(in srgb, var(--t-fg) 14%, transparent) 0);
-}
-
 .a-pane {
   display: flex;
   flex-direction: column;
@@ -3016,11 +3010,21 @@ main:has(> .closing:last-child) + .footer {
   height: 14px;
 }
 
-/* A pane narrower than 600 pixels, as each of a split pair is, shows the
-   account by its allowance ring alone, as the app's footer does; the model
-   and the context figure stay. */
-.a-slot:not(.a-solo) .a-owner {
-  display: none;
+/* The account's name is the first thing a narrow footer gives up, cut
+   short before the model, permission mode or context lose any room, as the
+   app's footer does. */
+.a-chips > .a-who {
+  min-width: 0;
+}
+
+.a-who > .i {
+  flex: none;
+}
+
+.a-owner {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 /* The status bar's rule before the phone and the device. */
@@ -3389,12 +3393,6 @@ main:has(> .closing:last-child) + .footer {
   }
 
   .hero-frame :is(.a-corner, .a-end, .a-controls, .a-status, .a-sidebar) {
-    display: none;
-  }
-
-  /* A 440 pixel pane has the app's narrow footer: the account's ring
-     stands without its name. */
-  .hero-frame .a-owner {
     display: none;
   }
 

@@ -7,8 +7,9 @@
 //   src/settings.rs) takes its palette's background and text, surfaces mixed
 //   toward the text, and its ANSI blue, green, yellow and red as accent,
 //   success, warning and destructive; its terminals use the same palette.
-// - Dark and Light are COSMIC's own surfaces, sampled from the app. Their
-//   terminals draw the Dark and Light palettes on the pane, as onPane does.
+// - Dark and Light are COSMIC's own surfaces, sampled from the app, in the
+//   app's default accent, read from src/settings.rs. Their terminals draw
+//   the Dark and Light palettes on the pane, as onPane does.
 import { readdirSync, readFileSync } from "node:fs";
 import { escapeHtml } from "./html.js";
 import { ICONS, windowHtml } from "./app-window.js";
@@ -39,6 +40,17 @@ export function terminalPalettes(source = readFileSync(new URL("src/terminal/the
     palettes[name] = { fg: hex(foreground), bg: hex(background), ansi: colours, light: light === "true" };
   }
   return palettes;
+}
+
+// The accent the app's Dark and Light themes take where nobody chose one:
+// DEFAULT_ACCENT_ON_DARK and DEFAULT_ACCENT_ON_LIGHT in src/settings.rs.
+export function defaultAccents(source = readFileSync(new URL("src/settings.rs", REPOSITORY), "utf8")) {
+  const read = (name) => {
+    const found = source.match(new RegExp(`const ${name}: \\(u8, u8, u8\\) = \\((0x[0-9a-fA-F]{2}), (0x[0-9a-fA-F]{2}), (0x[0-9a-fA-F]{2})\\);`));
+    if (!found) throw new Error(`settings.rs has no ${name}`);
+    return `#${found.slice(1).map((channel) => channel.slice(2).toLowerCase()).join("")}`;
+  };
+  return { dark: read("DEFAULT_ACCENT_ON_DARK"), light: read("DEFAULT_ACCENT_ON_LIGHT") };
 }
 
 // The named app themes in the settings' order (AppTheme::ALL), each with the
@@ -117,7 +129,7 @@ const terminalColours = ({ fg, bg, ansi }) => ({
   "term-blue": ansi[4], "term-magenta": ansi[5], "term-cyan": ansi[6],
 });
 
-export function themes(palettes = terminalPalettes()) {
+export function themes(palettes = terminalPalettes(), accents = defaultAccents()) {
   const palette = (name) => {
     if (!palettes[name]) throw new Error(`theme.rs has no ${name} palette`);
     return palettes[name];
@@ -127,7 +139,7 @@ export function themes(palettes = terminalPalettes()) {
       key: "dark", name: "Dark", light: false,
       colours: {
         bg: "#1b1b1b", fg: "#e2e2e2", surface: "#272727", selected: "#3d3d3d", code: "#131313",
-        accent: "#63d0df", success: "#7ed383", warning: "#f7e062", danger: "#ff8686",
+        accent: accents.dark, success: "#7ed383", warning: "#f7e062", danger: "#ff8686",
         // syntect's base16 Ocean, which Match app picks on a dark tone.
         "syn-plain": "#c0c5ce", "syn-keyword": "#b48ead", "syn-fn": "#8fa1b3", "syn-method": "#8fa1b3",
         "syn-type": "#c0c5ce", "syn-number": "#d08770", "syn-self": "#bf616a",
@@ -138,7 +150,7 @@ export function themes(palettes = terminalPalettes()) {
       key: "light", name: "Light", light: true,
       colours: {
         bg: "#d7d7d7", fg: "#1b1b1b", surface: "#ebebeb", selected: "#d5d5d5", code: "#cbcbcb",
-        accent: "#00525a", success: "#1f6b2b", warning: "#8e5f00", danger: "#a3192e",
+        accent: accents.light, success: "#1f6b2b", warning: "#8e5f00", danger: "#a3192e",
         // syntect's InspiredGitHub, which Match app picks on a light tone.
         "syn-plain": "#323232", "syn-keyword": "#a71d5d", "syn-fn": "#795da3", "syn-method": "#63a35c",
         "syn-type": "#0086b3", "syn-number": "#0086b3", "syn-self": "#323232",
