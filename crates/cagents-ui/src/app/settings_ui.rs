@@ -99,6 +99,7 @@ fn shared_preferences_stream_inner(
                         settings.sidebar_worktree_overrides.clone(),
                         settings.account_usage_display,
                         settings.context_usage_display,
+                        settings.composer_status_bar,
                         settings::Confirmation::ALL.map(|kind| settings.asks(kind)),
                         settings.sidebar_worktrees_when_shown,
                         settings.providers.clone(),

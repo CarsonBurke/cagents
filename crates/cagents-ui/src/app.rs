@@ -21223,6 +21223,7 @@ impl Cagents {
                         into.sidebar_worktree_overrides = settings.sidebar_worktree_overrides.clone();
                         into.account_usage_display = settings.account_usage_display;
                         into.context_usage_display = settings.context_usage_display;
+                        into.composer_status_bar = settings.composer_status_bar;
                         into.confirm_terminal_close = settings.confirm_terminal_close;
                         into.confirmations = settings.confirmations.clone();
                         into.providers = settings.providers.clone();

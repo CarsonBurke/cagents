@@ -2067,6 +2067,140 @@ const fn default_preference_defaults_revision() -> u32 {
     PREFERENCE_DEFAULTS_REVISION
 }
 
+const fn default_composer_status_bar_shown() -> bool {
+    true
+}
+
+/// An individually configurable item in the status bar beneath a chat composer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ComposerStatusBarItem {
+    Branch,
+    Account,
+    Model,
+    Permissions,
+    Context,
+    Cost,
+}
+
+impl ComposerStatusBarItem {
+    /// Every item the composer status bar can show or hide, in display order.
+    pub const ALL: [Self; 6] = [
+        Self::Branch,
+        Self::Account,
+        Self::Model,
+        Self::Permissions,
+        Self::Context,
+        Self::Cost,
+    ];
+
+    /// Stable TOML / field key for this item.
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Branch => "branch",
+            Self::Account => "account",
+            Self::Model => "model",
+            Self::Permissions => "permissions",
+            Self::Context => "context",
+            Self::Cost => "cost",
+        }
+    }
+
+    /// Person-facing label shown in Settings and the status bar's context menu.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Branch => "Branch",
+            Self::Account => "Account",
+            Self::Model => "Model",
+            Self::Permissions => "Permissions",
+            Self::Context => "Context",
+            Self::Cost => "Cost",
+        }
+    }
+
+    /// Short description shown in Settings.
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::Branch => "Show the worktree's current Git branch in the composer status bar.",
+            Self::Account => {
+                "Show the conversation's account and usage ring, or the account picker in a new draft."
+            }
+            Self::Model => "Show the model and reasoning effort picker.",
+            Self::Permissions => {
+                "Show the permission mode picker. Blocked-permission alerts still appear when needed."
+            }
+            Self::Context => "Show the context usage ring and percentage.",
+            Self::Cost => "Show the conversation's dollar cost or estimate beside context usage.",
+        }
+    }
+
+    /// Whether this item is shown in the default composer status bar.
+    pub const fn default_shown(self) -> bool {
+        match self {
+            Self::Branch | Self::Cost => false,
+            Self::Account | Self::Model | Self::Permissions | Self::Context => true,
+        }
+    }
+}
+
+/// Which items appear in the status bar beneath a chat composer.
+///
+/// Branch and cost are hidden by default to keep the bar concise; every item
+/// can be toggled individually in Settings or from the bar's context menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ComposerStatusBar {
+    #[serde(default)]
+    pub branch: bool,
+    #[serde(default = "default_composer_status_bar_shown")]
+    pub account: bool,
+    #[serde(default = "default_composer_status_bar_shown")]
+    pub model: bool,
+    #[serde(default = "default_composer_status_bar_shown")]
+    pub permissions: bool,
+    #[serde(default = "default_composer_status_bar_shown")]
+    pub context: bool,
+    #[serde(default)]
+    pub cost: bool,
+}
+
+impl Default for ComposerStatusBar {
+    fn default() -> Self {
+        Self {
+            branch: ComposerStatusBarItem::Branch.default_shown(),
+            account: ComposerStatusBarItem::Account.default_shown(),
+            model: ComposerStatusBarItem::Model.default_shown(),
+            permissions: ComposerStatusBarItem::Permissions.default_shown(),
+            context: ComposerStatusBarItem::Context.default_shown(),
+            cost: ComposerStatusBarItem::Cost.default_shown(),
+        }
+    }
+}
+
+impl ComposerStatusBar {
+    /// Whether `item` is currently shown in the composer status bar.
+    pub const fn shows(self, item: ComposerStatusBarItem) -> bool {
+        match item {
+            ComposerStatusBarItem::Branch => self.branch,
+            ComposerStatusBarItem::Account => self.account,
+            ComposerStatusBarItem::Model => self.model,
+            ComposerStatusBarItem::Permissions => self.permissions,
+            ComposerStatusBarItem::Context => self.context,
+            ComposerStatusBarItem::Cost => self.cost,
+        }
+    }
+
+    /// Sets whether `item` is shown in the composer status bar.
+    pub fn set(&mut self, item: ComposerStatusBarItem, shown: bool) {
+        match item {
+            ComposerStatusBarItem::Branch => self.branch = shown,
+            ComposerStatusBarItem::Account => self.account = shown,
+            ComposerStatusBarItem::Model => self.model = shown,
+            ComposerStatusBarItem::Permissions => self.permissions = shown,
+            ComposerStatusBarItem::Context => self.context = shown,
+            ComposerStatusBarItem::Cost => self.cost = shown,
+        }
+    }
+}
+
 /// Main stays first; imported worktrees without creation evidence sort by path.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -2558,6 +2692,9 @@ pub struct AppSettings {
     /// used, or the room left before auto-compaction (or a full window).
     #[serde(default = "default_context_usage_display")]
     pub context_usage_display: AccountUsageDisplay,
+    /// Which items appear in the status bar beneath a chat composer.
+    #[serde(default)]
+    pub composer_status_bar: ComposerStatusBar,
     /// Preview rows by provider: `window:<provider key>` or `credits`.
     /// An absent provider retains its automatic headline; an empty list
     /// deliberately shows only the provider control.
@@ -2822,6 +2959,7 @@ impl Default for AppSettings {
             show_status_bar: default_show_status_bar(),
             account_usage_display: AccountUsageDisplay::default(),
             context_usage_display: default_context_usage_display(),
+            composer_status_bar: ComposerStatusBar::default(),
             usage_preview_rows: HashMap::new(),
             show_worktree_changes_icons: default_show_worktree_changes_icons(),
             show_mentioned_pull_requests: false,
@@ -5913,6 +6051,71 @@ mod tests {
         let restored = load(&path).unwrap();
         assert_eq!(restored.account_usage_display, AccountUsageDisplay::Used);
         assert_eq!(restored.terminal_font_size, 18.0);
+    }
+
+    #[test]
+    fn composer_status_bar_hides_branch_and_cost_by_default_and_round_trips() {
+        let defaults = AppSettings::default();
+        assert!(!defaults.composer_status_bar.branch);
+        assert!(defaults.composer_status_bar.account);
+        assert!(defaults.composer_status_bar.model);
+        assert!(defaults.composer_status_bar.permissions);
+        assert!(defaults.composer_status_bar.context);
+        assert!(!defaults.composer_status_bar.cost);
+        for item in ComposerStatusBarItem::ALL {
+            assert_eq!(
+                defaults.composer_status_bar.shows(item),
+                item.default_shown(),
+                "{item:?}"
+            );
+        }
+
+        // Absent table in older settings files falls back to defaults.
+        let mut legacy = toml::Value::try_from(&defaults).unwrap();
+        legacy.as_table_mut().unwrap().remove("composer_status_bar");
+        let legacy: AppSettings = legacy.try_into().unwrap();
+        assert_eq!(legacy.composer_status_bar, ComposerStatusBar::default());
+
+        // Partial table preserves unspecified defaults.
+        let mut partial_value = toml::Value::try_from(&defaults).unwrap();
+        let mut partial_table = toml::map::Map::new();
+        partial_table.insert("cost".into(), toml::Value::Boolean(true));
+        partial_value.as_table_mut().unwrap().insert(
+            "composer_status_bar".into(),
+            toml::Value::Table(partial_table),
+        );
+        let partial: AppSettings = partial_value.try_into().unwrap();
+        assert!(!partial.composer_status_bar.branch);
+        assert!(partial.composer_status_bar.account);
+        assert!(partial.composer_status_bar.model);
+        assert!(partial.composer_status_bar.permissions);
+        assert!(partial.composer_status_bar.context);
+        assert!(partial.composer_status_bar.cost);
+
+        // Every item toggles and round-trips through TOML.
+        let mut custom = defaults.clone();
+        for item in ComposerStatusBarItem::ALL {
+            custom.composer_status_bar.set(item, !item.default_shown());
+        }
+        let encoded = toml::to_string(&custom).unwrap();
+        let restored: AppSettings = toml::from_str(&encoded).unwrap();
+        assert_eq!(restored.composer_status_bar, custom.composer_status_bar);
+
+        // Survives another window's unrelated merged save.
+        let directory = tempfile::tempdir().unwrap();
+        let path = path_in(&directory);
+        save(&path, &defaults).unwrap();
+        let mut first = defaults.clone();
+        first.composer_status_bar.branch = true;
+        first.composer_status_bar.cost = true;
+        save_merged(&path, &defaults, &first).unwrap();
+        let mut second = defaults.clone();
+        second.terminal_font_size = 18.0;
+        save_merged(&path, &defaults, &second).unwrap();
+        let merged = load(&path).unwrap();
+        assert!(merged.composer_status_bar.branch);
+        assert!(merged.composer_status_bar.cost);
+        assert_eq!(merged.terminal_font_size, 18.0);
     }
 
     #[test]

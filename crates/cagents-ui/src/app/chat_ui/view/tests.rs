@@ -23,7 +23,7 @@ pub(super) fn view_with<'a>(
         shortcuts,
         width,
         0.0,
-        Place { works_in: None },
+        Place::default(),
         true,
         None,
         vec![],
@@ -866,7 +866,7 @@ fn saved_history_composer_offers_attachment_in_its_actions_without_enabling_send
             &shortcuts,
             600.0,
             0.0,
-            Place { works_in: None },
+            Place::default(),
             true,
             None,
             vec![],
@@ -6946,6 +6946,24 @@ pub(super) fn lay_out(
     accounts: Option<ChatAccounts>,
     roles: &[&str],
 ) -> Laid {
+    lay_out_with_status_bar(
+        runtime,
+        width,
+        Place::default(),
+        crate::settings::ComposerStatusBar::default(),
+        accounts,
+        roles,
+    )
+}
+
+fn lay_out_with_status_bar(
+    runtime: &Runtime,
+    width: f32,
+    place: Place,
+    status_bar: crate::settings::ComposerStatusBar,
+    accounts: Option<ChatAccounts>,
+    roles: &[&str],
+) -> Laid {
     use iced::advanced::{
         Layout,
         widget::{Operation, operation::Focusable},
@@ -6982,18 +7000,31 @@ pub(super) fn lay_out(
     }
     let renderer = crate::app::tests::headless_renderer();
     let shortcuts = crate::settings::KeyboardShortcuts::default();
-    let mut element = runtime.view(
+    let mut element = runtime.view_with_resets(
         None,
         false,
         true,
+        crate::settings::default_context_usage_display(),
+        status_bar,
         &shortcuts,
         width,
+        f32::INFINITY,
         0.0,
-        Place { works_in: None },
+        place,
         true,
         accounts,
         vec![],
+        None,
         true,
+        None,
+        false,
+        false,
+        runtime.send_refusal(true).map(|(_, note)| note),
+        true,
+        None,
+        None,
+        Vec::new(),
+        1.0,
     );
     let (mut tree, node) = laid_out(&mut element, &renderer, iced::Size::new(width, 700.0));
     let probe = operated(
@@ -7357,7 +7388,9 @@ fn narrow_footer_keeps_its_controls_on_one_line_without_an_overflow() {
         assert_eq!(text.contains("Synthetic account"), roomy, "{text}");
         assert_eq!(text.contains("Claude Sonnet 4.5"), roomy, "{text}");
         assert_eq!(text.contains("42% used"), roomy, "{text}");
-        assert_eq!(text.contains("$1.23"), roomy, "{text}");
+        // Dollar spend is hidden by default until the user enables Cost in the
+        // composer status bar settings.
+        assert!(!text.contains("$1.23"), "{text}");
         // The trailing group holds the footer's far edge at every width,
         // so model and spend never jump sides as the pane narrows.
         let inner_right = footer.x + footer.width - (step::GAP_M + COMPOSER_PADDING);
@@ -7379,9 +7412,8 @@ fn narrow_footer_keeps_its_controls_on_one_line_without_an_overflow() {
             .iter()
             .find(|name| name.starts_with("42% of context used"))
             .unwrap_or_else(|| panic!("the ring is named at {width}: {names}"));
-        // Where the cost is no longer drawn, the ring says it.
-        assert_eq!(ring.contains("$1.23"), !roomy, "{ring}");
-        assert!(names.contains("$1.23"), "{names}");
+        assert!(!ring.contains("$1.23"), "{ring}");
+        assert!(!names.contains("$1.23"), "{names}");
         // The conversation's state closes the transcript, never the footer.
         for status in ["Finished", "Ready", "Working", "Responding"] {
             assert!(
@@ -7390,6 +7422,134 @@ fn narrow_footer_keeps_its_controls_on_one_line_without_an_overflow() {
             );
         }
     }
+}
+
+#[test]
+fn composer_status_bar_hides_branch_and_cost_by_default_and_toggles_every_item() {
+    use crate::settings::{ComposerStatusBar, ComposerStatusBarItem};
+
+    let roles = [
+        "chat-account-picker",
+        "chat-model-picker",
+        "chat-permission-picker",
+    ];
+    let place = Place {
+        works_in: None,
+        branch: Some("feat/status-bar".into()),
+    };
+    let (mut runtime, _handle) = furnished_runtime();
+
+    // Defaults hide branch and cost even when both are present, while keeping
+    // account, model, permissions, and context visible.
+    let defaults = lay_out_with_status_bar(
+        &runtime,
+        900.0,
+        place.clone(),
+        ComposerStatusBar::default(),
+        Some(fixture_accounts()),
+        &roles,
+    );
+    let default_text = defaults.footer_text.join(" | ");
+    assert!(!default_text.contains("feat/status-bar"), "{default_text}");
+    assert!(!default_text.contains("$1.23"), "{default_text}");
+    assert!(default_text.contains("Synthetic account"), "{default_text}");
+    assert!(default_text.contains("Claude Sonnet 4.5"), "{default_text}");
+    assert!(default_text.contains("Auto-accept edits"), "{default_text}");
+    assert!(default_text.contains("42% used"), "{default_text}");
+
+    // Opting in shows branch and cost in wide and narrow panes, and includes
+    // cost in the tight-mode ring label when the dollar text gives way.
+    let all_shown = ComposerStatusBar {
+        branch: true,
+        account: true,
+        model: true,
+        permissions: true,
+        context: true,
+        cost: true,
+    };
+    for width in [900.0_f32, 520.0, 320.0] {
+        let laid = lay_out_with_status_bar(
+            &runtime,
+            width,
+            place.clone(),
+            all_shown,
+            Some(fixture_accounts()),
+            &roles,
+        );
+        let text = laid.footer_text.join(" | ");
+        let names = laid.footer_names.join(" | ");
+        let roomy = FooterFit::for_width(width) != FooterFit::Tight;
+        assert_eq!(text.contains("feat/status-bar"), roomy, "{width}: {text}");
+        assert_eq!(text.contains("$1.23"), roomy, "{width}: {text}");
+        let ring = laid
+            .footer_names
+            .iter()
+            .find(|name| name.starts_with("42% of context used"))
+            .unwrap_or_else(|| panic!("ring missing at {width}: {names}"));
+        assert_eq!(ring.contains("$1.23"), !roomy, "{width}: {ring}");
+        assert!(names.contains("$1.23"), "{width}: {names}");
+    }
+
+    // Hiding every item leaves none of the status controls or labels rendered.
+    let all_hidden = ComposerStatusBar {
+        branch: false,
+        account: false,
+        model: false,
+        permissions: false,
+        context: false,
+        cost: false,
+    };
+    let hidden = lay_out_with_status_bar(
+        &runtime,
+        900.0,
+        place.clone(),
+        all_hidden,
+        Some(fixture_accounts()),
+        &roles,
+    );
+    assert!(hidden.controls.is_empty(), "{:?}", hidden.controls);
+    assert!(hidden.footer_text.is_empty(), "{:?}", hidden.footer_text);
+    assert!(hidden.footer_names.is_empty(), "{:?}", hidden.footer_names);
+
+    // Keyboard shortcuts that open a hidden picker still mount that picker's
+    // anchor while open so the user is never stranded without its popover.
+    runtime.model_picker = Some(ModelPicker::default());
+    runtime.permission_picker = true;
+    let opened = lay_out_with_status_bar(
+        &runtime,
+        900.0,
+        place.clone(),
+        all_hidden,
+        Some(fixture_accounts()),
+        &roles,
+    );
+    for role in ["chat-model-picker", "chat-permission-picker"] {
+        assert!(
+            opened.controls.contains_key(role),
+            "{role} should remain mounted while its picker is open"
+        );
+    }
+    runtime.connection = Connection::Draft;
+    runtime.account_picker = true;
+    let opened_draft = lay_out_with_status_bar(
+        &runtime,
+        900.0,
+        place,
+        all_hidden,
+        Some(fixture_accounts()),
+        &roles,
+    );
+    assert!(
+        opened_draft.controls.contains_key("chat-account-picker"),
+        "chat-account-picker should remain mounted while its picker is open in a draft"
+    );
+
+    // Right-click menu exposes every status bar item and only adds Reset when
+    // customized away from defaults.
+    let default_menu = composer_status_bar_menu(ComposerStatusBar::default());
+    assert_eq!(default_menu.len(), ComposerStatusBarItem::ALL.len());
+    let custom_menu = composer_status_bar_menu(all_shown);
+    assert_eq!(custom_menu.len(), ComposerStatusBarItem::ALL.len() + 2);
 }
 
 /// In a split pane the account's name is what gives way as the pane

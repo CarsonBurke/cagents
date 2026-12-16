@@ -16816,6 +16816,79 @@ fn account_usage_display_syncs_between_windows_and_keeps_local_edits_until_saved
 }
 
 #[test]
+fn composer_status_bar_syncs_between_windows_and_keeps_local_edits_until_saved() {
+    use settings::ComposerStatusBarItem::{Branch, Cost};
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("settings.toml");
+    let mut first = context_inspector_test_app(false);
+    let mut second = context_inspector_test_app(false);
+    for app in [&mut first, &mut second] {
+        app.settings_path = Some(path.clone());
+        app.settings_write_blocked = false;
+    }
+
+    let task = first.update(Message::SettingsChanged {
+        field: SettingsField::ComposerStatusBar(Cost),
+        value: "true".into(),
+    });
+    settle_settings_task(&mut first, task);
+    let observed = settings::load(&path).unwrap();
+    assert!(observed.composer_status_bar.cost);
+    assert!(!observed.composer_status_bar.branch);
+
+    drop(second.update(Message::SharedPreferencesObserved {
+        generation: second.settings_ack_generation,
+        settings: Box::new(observed),
+    }));
+    assert!(second.settings.composer_status_bar.cost);
+    assert!(second.settings_draft.composer_status_bar().cost);
+    assert!(second.settings_base.composer_status_bar.cost);
+
+    // An unrelated save in the sibling window retains the synced preference.
+    let task = second.update(Message::SettingsChanged {
+        field: SettingsField::TerminalFontSize,
+        value: "18".into(),
+    });
+    settle_settings_task(&mut second, task);
+    assert!(settings::load(&path).unwrap().composer_status_bar.cost);
+
+    // Toggling the synced preference back off in the sibling window must persist
+    // and survive a stale observation while its own save is still in flight.
+    let task = second.update(Message::SettingsChanged {
+        field: SettingsField::ComposerStatusBar(Cost),
+        value: "false".into(),
+    });
+    drop(second.update(Message::SharedPreferencesObserved {
+        generation: second.settings_ack_generation,
+        settings: Box::new(settings::load(&path).unwrap()),
+    }));
+    assert!(!second.settings.composer_status_bar.cost);
+    assert!(!second.settings_draft.composer_status_bar().cost);
+    settle_settings_task(&mut second, task);
+
+    // Turning Branch on in the sibling window syncs back to the first window.
+    let task = second.update(Message::SettingsChanged {
+        field: SettingsField::ComposerStatusBar(Branch),
+        value: "true".into(),
+    });
+    settle_settings_task(&mut second, task);
+    drop(first.update(Message::SharedPreferencesObserved {
+        generation: first.settings_ack_generation,
+        settings: Box::new(settings::load(&path).unwrap()),
+    }));
+    assert!(first.settings.composer_status_bar.branch);
+    assert!(first.settings_draft.composer_status_bar().branch);
+    assert!(first.settings_base.composer_status_bar.branch);
+    assert!(!first.settings.composer_status_bar.cost);
+    first.save_settings_now().unwrap();
+    let saved = settings::load(&path).unwrap();
+    assert!(saved.composer_status_bar.branch);
+    assert!(!saved.composer_status_bar.cost);
+    assert_eq!(saved.terminal_font_size, 18.0);
+}
+
+#[test]
 fn rapid_interface_scale_changes_use_the_last_preference_before_cosmic_catches_up() {
     let mut app = context_inspector_test_app(true);
     let original_width = app.window_width;

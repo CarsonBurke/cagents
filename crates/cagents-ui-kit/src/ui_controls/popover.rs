@@ -3395,4 +3395,187 @@ mod tests {
         }
         assert_eq!(statuses(false, InWindow::Hidden), [Status::Ignored; 3]);
     }
+
+    /// A scrolling popover — as the account-usage and phone popovers use in
+    /// the window — dismisses on Escape (whether a control inside its
+    /// scrollable body holds keyboard focus or not) and closes on a mouse or
+    /// touch press outside its anchor and surface, without closing on clicks
+    /// inside its body.
+    #[test]
+    fn scrolling_popover_dismisses_on_escape_and_outside_press() {
+        use cosmic::iced::advanced::clipboard;
+        use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
+        use cosmic::iced::{Event, Point, Size, mouse, touch};
+
+        let mut renderer = headless_renderer();
+        let opener = widget::Id::new("account.chip.codex");
+        let refresh = widget::Id::new("account.refresh.codex");
+        let build = || {
+            let body = widget::container(popover_scroll(
+                widget::column::with_children(vec![
+                    widget::button::text("Refresh")
+                        .id(refresh.clone())
+                        .on_press(Closed::Typed)
+                        .width(120)
+                        .height(30)
+                        .into(),
+                    iced::widget::Space::new().width(120).height(80).into(),
+                ])
+                .spacing(space::XS),
+                widget::Id::new("account-popover-codex"),
+                120.0,
+                SCROLLING_FRAME,
+            ))
+            .width(160);
+            scrolling_popover(
+                widget::button::custom(iced::widget::Space::new().width(60).height(24))
+                    .id(opener.clone())
+                    .padding(0)
+                    .on_press(Closed::Typed),
+                Some(body.into()),
+                widget::popover::Position::Top,
+                Close::new(Closed::Outside, opener.clone(), Closed::Dismissed),
+            )
+        };
+        let scene = || {
+            widget::container(build())
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .align_x(iced::Alignment::Start)
+                .align_y(iced::Alignment::End)
+        };
+
+        for focused in [false, true] {
+            let mut ui = UserInterface::build(
+                scene(),
+                Size::new(400.0, 300.0),
+                Cache::new(),
+                &mut renderer,
+            );
+            if focused {
+                let mut op =
+                    cosmic::iced::advanced::widget::operation::focusable::focus(refresh.clone());
+                ui.operate(&renderer, &mut op);
+            }
+            let mut messages = Vec::new();
+            let _ = ui.update(
+                &[escape()],
+                mouse::Cursor::Available(Point::new(350.0, 40.0)),
+                &mut renderer,
+                &mut clipboard::Null,
+                &mut messages,
+            );
+            assert_eq!(
+                messages,
+                vec![Closed::Dismissed(opener.clone())],
+                "Escape dismisses scrolling_popover (focused={focused})"
+            );
+        }
+
+        // Outside mouse and touch presses close it; a press inside its surface does not.
+        for (label, at, event, expected) in [
+            (
+                "outside mouse press",
+                Point::new(350.0, 40.0),
+                Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+                vec![Closed::Outside],
+            ),
+            (
+                "outside touch press",
+                Point::new(350.0, 40.0),
+                Event::Touch(touch::Event::FingerPressed {
+                    id: touch::Finger(1),
+                    position: Point::new(350.0, 40.0),
+                }),
+                vec![Closed::Outside],
+            ),
+            (
+                "inside surface press",
+                Point::new(80.0, 220.0),
+                Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+                vec![],
+            ),
+        ] {
+            let mut ui = UserInterface::build(
+                scene(),
+                Size::new(400.0, 300.0),
+                Cache::new(),
+                &mut renderer,
+            );
+            let mut messages = Vec::new();
+            let _ = ui.update(
+                &[
+                    Event::Mouse(mouse::Event::CursorMoved { position: at }),
+                    event,
+                ],
+                mouse::Cursor::Available(at),
+                &mut renderer,
+                &mut clipboard::Null,
+                &mut messages,
+            );
+            assert_eq!(messages, expected, "{label}");
+        }
+    }
+
+    /// Both `popover_surface` and `scrolling_popover_surface` — the Wayland
+    /// surface frames used by chrome popups such as the account-usage popover
+    /// — dismiss on Escape whether a child button holds focus or nothing does.
+    #[test]
+    fn surface_popover_frames_dismiss_on_escape_with_or_without_focus() {
+        use cosmic::iced::advanced::clipboard;
+        use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
+        use cosmic::iced::{Point, Size, mouse};
+
+        let mut renderer = headless_renderer();
+        let opener = widget::Id::new("account.chip.codex");
+        let refresh = widget::Id::new("account.refresh.codex");
+
+        for scrolling in [false, true] {
+            for focused in [false, true] {
+                let button = widget::button::text("Refresh")
+                    .id(refresh.clone())
+                    .on_press(Closed::Typed)
+                    .width(120)
+                    .height(30);
+                let close = Close::new(Closed::Outside, opener.clone(), Closed::Dismissed);
+                let element = if scrolling {
+                    let body = widget::container(popover_scroll(
+                        button,
+                        widget::Id::new("account-popover-codex"),
+                        120.0,
+                        SCROLLING_FRAME,
+                    ))
+                    .width(160);
+                    scrolling_popover_surface(body, close, 1.0)
+                } else {
+                    popover_surface(button, close, 1.0)
+                };
+                let mut ui = UserInterface::build(
+                    element,
+                    Size::new(200.0, 200.0),
+                    Cache::new(),
+                    &mut renderer,
+                );
+                if focused {
+                    let mut op = cosmic::iced::advanced::widget::operation::focusable::focus(
+                        refresh.clone(),
+                    );
+                    ui.operate(&renderer, &mut op);
+                }
+                let mut messages = Vec::new();
+                let _ = ui.update(
+                    &[escape()],
+                    mouse::Cursor::Available(Point::new(100.0, 100.0)),
+                    &mut renderer,
+                    &mut clipboard::Null,
+                    &mut messages,
+                );
+                assert_eq!(
+                    messages,
+                    vec![Closed::Dismissed(opener.clone())],
+                    "Escape dismisses surface frame (scrolling={scrolling}, focused={focused})"
+                );
+            }
+        }
+    }
 }
