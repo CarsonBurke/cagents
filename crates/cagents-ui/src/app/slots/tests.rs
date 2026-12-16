@@ -1554,3 +1554,118 @@ fn an_empty_workspace_stays_empty_when_a_channel_with_no_open_pane_opens() {
         "the open says why nothing came"
     );
 }
+
+#[test]
+fn slot_headers_expose_swap_open_in_home_and_remove_controls_and_structured_origin() {
+    let Fixture {
+        mut app,
+        a1,
+        a2,
+        _directory: directory,
+        ..
+    } = fixture(true);
+    let elsewhere_path = directory.path().join("elsewhere");
+    std::fs::create_dir_all(&elsewhere_path).unwrap();
+    let elsewhere = terminal(&elsewhere_path);
+    let elsewhere_id = elsewhere.id;
+    Arc::make_mut(&mut app.durable).cards.push(elsewhere);
+
+    app.slots = slots(&[a1, a2, elsewhere_id]);
+    app.slots.set_active(false);
+    drop(app.update(Message::Slots(Action::Toggle)));
+
+    let p1 = app.slot_frame_props(a1);
+    assert_eq!(p1.origin, "First");
+    assert_eq!(p1.project.as_deref(), Some("alpha"));
+    assert_eq!(p1.home_label, Some("Open in its channel"));
+    assert!(p1.has_trailing_rule);
+
+    let p3 = app.slot_frame_props(elsewhere_id);
+    assert_eq!(p3.origin, "elsewhere");
+    assert_eq!(p3.project, None);
+    assert_eq!(p3.home_label, None);
+    assert!(!p3.has_trailing_rule);
+
+    // Slot 1 and Slot 2 (both in channels) expose Swap, Open in its channel,
+    // and Remove from workspace in the accessibility tree.
+    drop(app.update(Message::Slots(Action::Remove(elsewhere_id))));
+    let shown = buttons(&app);
+    for expected in [
+        "Swap slot 1",
+        "Open in its channel (slot 1)",
+        "Remove slot 1 from workspace",
+        "Swap slot 2",
+        "Open in its channel (slot 2)",
+        "Remove slot 2 from workspace",
+    ] {
+        assert!(
+            shown.iter().any(|label| label == expected),
+            "missing {expected} in {shown:?}"
+        );
+    }
+}
+
+#[test]
+fn slot_picker_deduplicates_matching_channel_names_and_empty_workspace_offers_quick_add() {
+    let Fixture {
+        mut app,
+        a1,
+        a2,
+        b1,
+        ..
+    } = fixture(true);
+    // Give b1 a title matching its channel ("Second") to ensure the picker
+    // shows "Second · alpha" rather than "Second · Second · alpha".
+    app.chrome_ui.user_titles.insert(b1, "Second".into());
+    app.chrome_ui.user_titles.insert(a1, "Build shell".into());
+    drop(app.update(Message::Slots(Action::Toggle)));
+
+    drop(app.update(Message::Slots(Action::Pick(Pick::Add))));
+    let labels: Vec<String> = app
+        .palette_entries()
+        .into_iter()
+        .map(|(label, _, _)| label)
+        .collect();
+    assert_eq!(labels, vec!["Second \u{b7} alpha"]);
+    drop(app.update(Message::Palette(super::super::palette_ui::Action::Close)));
+
+    // Remove all slots: empty workspace lists open panes for quick add and
+    // keeps distinct channel/project origins formatted cleanly.
+    drop(app.update(Message::Slots(Action::Remove(a1))));
+    drop(app.update(Message::Slots(Action::Remove(a2))));
+    assert_eq!(
+        app.slot_origin_summary(a1, "Build shell").as_deref(),
+        Some("First / alpha")
+    );
+    assert_eq!(
+        app.slot_origin_summary(b1, "Second").as_deref(),
+        Some("alpha")
+    );
+    let shown = buttons(&app);
+    assert!(
+        shown
+            .iter()
+            .any(|label| label == "Add Second (alpha) to workspace"),
+        "expected quick-add row in {shown:?}"
+    );
+    assert!(
+        shown
+            .iter()
+            .any(|label| label == "Add Build shell (First / alpha) to workspace"),
+        "expected quick-add row in {shown:?}"
+    );
+}
+
+#[test]
+fn narrow_workspace_compacts_add_slot_control_while_preserving_its_accessible_name() {
+    let Fixture { mut app, .. } = fixture(true);
+    drop(app.update(Message::Slots(Action::Toggle)));
+
+    app.workspace.resize_viewport(1400.0);
+    assert!(!app.slots_add_compact());
+    assert!(buttons(&app).iter().any(|label| label == "Add slot"));
+
+    app.workspace.resize_viewport(900.0);
+    assert!(app.slots_add_compact());
+    assert!(buttons(&app).iter().any(|label| label == "Add slot"));
+}

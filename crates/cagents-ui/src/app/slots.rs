@@ -368,14 +368,54 @@ const ADD_SLOT: &str = "Add slot";
 
 pub(super) const ADD_CONTROL_ID: &str = "workspace-view.add";
 
-/// The width of the frame that marks the slot what is opened next goes into.
-const SLOT_FRAME_WIDTH: f32 = 2.0;
+/// The height of the accent indicator bar along the top of the marked slot.
+const SLOT_TARGET_BAR_HEIGHT: f32 = 2.0;
+/// Maximum number of quick-add open panes listed on an empty workspace page.
+const EMPTY_WORKSPACE_QUICK_PANES: usize = 5;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct SlotFrameProps {
     pub(super) slot: usize,
     pub(super) target: bool,
+    /// Primary origin label (channel title, worktree branch, or folder name).
+    pub(super) origin: String,
+    /// Secondary project name, shown muted beside `origin` when distinct.
+    pub(super) project: Option<String>,
+    /// Full tooltip for the origin (e.g. "project · channel").
     pub(super) place: String,
+    /// Action label for jumping to this pane's home outside the workspace.
+    pub(super) home_label: Option<&'static str>,
+    /// Whether another slot sits to the right, so the header aligns its
+    /// trailing rule with the pane splitter below.
+    pub(super) has_trailing_rule: bool,
+}
+
+fn slot_origin_label<'a>(props: &SlotFrameProps) -> Element<'a, Message> {
+    let text: Element<'a, Message> = if props.origin.is_empty() {
+        iced::widget::Space::new().width(Length::Fill).into()
+    } else if let Some(project) = props.project.as_deref() {
+        let combined = format!("{} \u{b7} {project}", props.origin);
+        let project_start = props.origin.len();
+        let end = combined.len();
+        crate::ui_controls::fade_text(combined)
+            .class(cosmic::theme::Text::Default)
+            .tint(
+                project_start..end,
+                cosmic::theme::Text::Custom(design::secondary_text),
+            )
+            .width(Length::Fill)
+            .into()
+    } else {
+        crate::ui_controls::fade_text(props.origin.clone())
+            .class(cosmic::theme::Text::Default)
+            .width(Length::Fill)
+            .into()
+    };
+    if props.place.is_empty() {
+        text
+    } else {
+        crate::interaction::tooltip(text, props.place.clone())
+    }
 }
 
 pub(super) fn slot_frame_view<'a>(
@@ -386,50 +426,99 @@ pub(super) fn slot_frame_view<'a>(
 ) -> Element<'a, Message> {
     let slot = props.slot;
     let target = props.target;
-    let band = widget::row::with_children(vec![
-        slot_number(slot, target),
-        design::caption(if target { OPENS_HERE } else { "" })
-            .wrapping(iced::widget::text::Wrapping::None)
-            .class(cosmic::theme::Text::Accent)
+    let enabled = !modal_open;
+
+    let mut trailing: Vec<Element<'a, Message>> = Vec::with_capacity(4);
+    if target {
+        trailing.push(crate::interaction::tooltip(
+            crate::ui_controls::badge(OPENS_HERE, design::Tone::Themed(design::accent_color)),
+            "What you open next replaces this slot",
+        ));
+    }
+    trailing.push(crate::interaction::tooltip(
+        crate::ui_controls::button::quiet(SWAP)
+            .icon(Icon::Repeat)
+            .compact()
+            .name(format!("Swap slot {}", slot + 1))
+            .on_press_maybe(enabled.then_some(Message::Slots(Action::Pick(Pick::Replace(card))))),
+        "Choose another pane for this slot",
+    ));
+    if let Some(home_label) = props.home_label {
+        trailing.push(
+            crate::ui_controls::icon_button(Icon::Open, home_label)
+                .dense()
+                .name(format!("{home_label} (slot {})", slot + 1))
+                .on_press_maybe(enabled.then_some(Message::Slots(Action::OpenInChannel(card))))
+                .into(),
+        );
+    }
+    trailing.push(
+        crate::ui_controls::icon_button(Icon::Close, "Remove from workspace (keeps pane open)")
+            .dense()
+            .name(format!("Remove slot {} from workspace", slot + 1))
+            .on_press_maybe(enabled.then_some(Message::Slots(Action::Remove(card))))
             .into(),
-        // Where the pane lives, as the mix of projects makes a tab's
-        // title alone ambiguous.
-        widget::container(
-            design::caption(props.place.clone()).wrapping(iced::widget::text::Wrapping::None),
-        )
-        .width(Length::Fill)
-        .clip(true)
-        .into(),
-        crate::interaction::tooltip(
-            crate::ui_controls::button::quiet(SWAP)
-                .icon(Icon::ChevronDown)
-                .compact()
-                .name(format!("Swap slot {}", slot + 1))
-                .on_press_maybe(
-                    (!modal_open).then_some(Message::Slots(Action::Pick(Pick::Replace(card)))),
-                ),
-            "Choose another pane for this slot",
-        ),
+    );
+
+    let band_row = widget::row::with_children(vec![
+        slot_number(slot, target),
+        slot_origin_label(props),
+        widget::row::with_children(trailing)
+            .spacing(space::XXS)
+            .align_y(Alignment::Center)
+            .into(),
     ])
-    .spacing(space::XS)
+    .spacing(space::S)
     .align_y(Alignment::Center)
-    .padding([space::XXS, space::XS]);
-    widget::container(widget::column::with_children(vec![band.into(), pane]))
-        .padding(SLOT_FRAME_WIDTH)
+    .padding([space::XXS, space::S])
+    .width(Length::Fill);
+
+    // Every slot keeps the exact same 2px top indicator band so moving the
+    // target mark between slots never shifts pane content vertically.
+    let target_bar = widget::container(iced::widget::Space::new())
+        .width(Length::Fill)
+        .height(Length::Fixed(SLOT_TARGET_BAR_HEIGHT))
         .class(cosmic::theme::Container::custom(move |theme| {
             widget::container::Style {
-                border: iced::Border {
-                    color: if target {
-                        design::accent_color(theme)
-                    } else {
-                        iced::Color::TRANSPARENT
-                    },
-                    width: SLOT_FRAME_WIDTH,
-                    radius: theme.cosmic().corner_radii.radius_s.into(),
-                },
+                background: Some(iced::Background::Color(if target {
+                    design::accent_color(theme)
+                } else {
+                    iced::Color::TRANSPARENT
+                })),
                 ..Default::default()
             }
-        }))
+        }));
+
+    let header_body = widget::container(widget::column::with_children(vec![
+        target_bar.into(),
+        band_row.into(),
+    ]))
+    .width(Length::Fill)
+    .class(cosmic::theme::Container::custom(move |theme| {
+        let base = design::raised(theme);
+        let fill = if target {
+            design::mix(base, design::accent_color(theme), 0.10)
+        } else {
+            base
+        };
+        widget::container::Style {
+            background: Some(iced::Background::Color(fill)),
+            ..Default::default()
+        }
+    }));
+
+    let header: Element<'a, Message> = if props.has_trailing_rule {
+        widget::row::with_children(vec![header_body.into(), design::vertical_rule()])
+            .height(Length::Shrink)
+            .width(Length::Fill)
+            .into()
+    } else {
+        header_body.into()
+    };
+
+    widget::column::with_children(vec![header, design::horizontal_rule(), pane])
+        .width(Length::Fill)
+        .height(Length::Fill)
         .into()
 }
 
@@ -1169,10 +1258,25 @@ impl Cagents {
         );
     }
 
-    /// What the window shows in a workspace with no slots: what a slot is,
-    /// and the way to fill the first one.
+    /// What the window shows in a workspace with no slots: what the workspace
+    /// does, quick one-click access to open panes from any channel, and the
+    /// primary action to pick or leave.
     pub(super) fn slots_empty_view(&self) -> Element<'_, Message> {
         let enabled = !self.modal_is_open();
+        let mut available: Vec<CardId> = self
+            .durable
+            .cards
+            .iter()
+            .filter(|card| {
+                card.existence.is_open()
+                    && !self.slots.contains(card.id)
+                    && !self.closes_out_of_sight(card.id)
+            })
+            .map(|card| card.id)
+            .collect();
+        available.sort_by_key(|card| self.slot_pick_rank(*card, usize::MAX));
+        let total_open = available.len();
+
         let actions = widget::row::with_children(vec![
             crate::ui_controls::button::primary(ADD_SLOT)
                 .icon(Icon::Plus)
@@ -1189,25 +1293,155 @@ impl Cagents {
         ])
         .spacing(space::S)
         .align_y(Alignment::Center);
-        let surface = widget::column::with_children(vec![
+
+        let mut content: Vec<Element<'_, Message>> = vec![
             crate::ui_controls::passive_icon(Icon::Grid, 32),
             design::display("Workspace").into(),
             design::body(
-                "Keep panes from any channel or project side by side. Each slot shows one, and what you open next replaces the marked slot's.",
+                "Keep panes from any project or channel side by side without moving them.",
             )
             .into(),
             actions.into(),
-        ])
-        .spacing(space::L);
+        ];
+
+        if total_open > 0 {
+            let mut rows: Vec<Element<'_, Message>> = Vec::new();
+            for (index, card) in available
+                .into_iter()
+                .take(EMPTY_WORKSPACE_QUICK_PANES)
+                .enumerate()
+            {
+                if index > 0 {
+                    rows.push(design::horizontal_rule());
+                }
+                let title = self.slot_card_title(card);
+                let origin = self.slot_origin_summary(card, &title);
+                let attention = self.sidebar_state.card_attention(card);
+                let mut cells: Vec<Element<'_, Message>> = vec![
+                    widget::icon(self.card_icon(card))
+                        .size(design::ROW_ICON_SIZE)
+                        .into(),
+                    if let Some(origin) = origin.as_deref() {
+                        let line = format!("{title} \u{b7} {origin}");
+                        let origin_start = title.len();
+                        let end = line.len();
+                        crate::ui_controls::fade_text(line)
+                            .tint(
+                                origin_start..end,
+                                cosmic::theme::Text::Custom(design::secondary_text),
+                            )
+                            .width(Length::Fill)
+                            .into()
+                    } else {
+                        crate::ui_controls::fade_text(title.clone())
+                            .width(Length::Fill)
+                            .into()
+                    },
+                ];
+                if let Some(indicator) = sidebar::attention_indicator(attention) {
+                    cells.push(indicator);
+                }
+                cells.push(crate::ui_controls::passive_icon(
+                    Icon::Plus,
+                    design::LEADING_ICON_SIZE,
+                ));
+                let accessible_name = match origin.as_deref() {
+                    Some(origin) => format!("Add {title} ({origin}) to workspace"),
+                    None => format!("Add {title} to workspace"),
+                };
+                let row = widget::button::custom(
+                    widget::row::with_children(cells)
+                        .spacing(space::S)
+                        .align_y(Alignment::Center)
+                        .height(Length::Fill)
+                        .width(Length::Fill),
+                )
+                .name(accessible_name)
+                .class(sidebar::highlighted_row_style(false))
+                .padding([0.0, space::S])
+                .height(Length::Fixed(40.0))
+                .width(Length::Fill)
+                .on_press_maybe(enabled.then_some(Message::Slots(Action::Choose {
+                    pick: Pick::Add,
+                    card,
+                })));
+                rows.push(row.into());
+            }
+
+            let mut list_header: Vec<Element<'_, Message>> = vec![
+                design::caption("Open panes").into(),
+                crate::ui_controls::count_badge(
+                    total_open.to_string(),
+                    crate::ui_controls::CountTone::Neutral,
+                ),
+            ];
+            if total_open > EMPTY_WORKSPACE_QUICK_PANES {
+                list_header.push(iced::widget::Space::new().width(Length::Fill).into());
+                list_header.push(
+                    design::caption(format!(
+                        "Showing {EMPTY_WORKSPACE_QUICK_PANES} of {total_open}"
+                    ))
+                    .into(),
+                );
+            }
+
+            let card_list = widget::container(widget::column::with_children(rows))
+                .padding([space::XXS, space::XXS])
+                .width(Length::Fill)
+                .class(design::surface(
+                    Some(design::raised),
+                    [design::RADIUS_M; 4],
+                    true,
+                ));
+
+            content.push(
+                widget::column::with_children(vec![
+                    widget::row::with_children(list_header)
+                        .spacing(space::XS)
+                        .align_y(Alignment::Center)
+                        .into(),
+                    card_list.into(),
+                ])
+                .spacing(space::XS)
+                .width(Length::Fill)
+                .into(),
+            );
+        } else {
+            content.push(
+                design::caption(
+                    "No panes are open yet. Leave workspace, then open a channel from Projects to start one.",
+                )
+                .into(),
+            );
+        }
+
+        let mut hints: Vec<(&[&str], &str)> = vec![(&["Middle-click"][..], "open in new slot")];
+        let toggle_chord = workspace_widget::primary_shortcut(
+            workspace_widget::GlobalShortcut::ToggleWorkspace,
+            &self.settings.keyboard_shortcuts,
+        );
+        let toggle_keys: Vec<&str> = toggle_chord.as_deref().into_iter().collect();
+        if !toggle_keys.is_empty() {
+            hints.push((toggle_keys.as_slice(), "toggle workspace"));
+        }
+        content.push(crate::interaction::key_hints(hints));
+
         widget::container(
-            widget::container(surface)
+            widget::container(widget::column::with_children(content).spacing(space::L))
                 .padding(space::XL)
                 .width(Length::Fill)
-                .max_width(440),
+                .max_width(480),
         )
         .center(Length::Fill)
         .padding(space::XL)
         .into()
+    }
+
+    /// Whether the header compacts `Add slot` to an icon-only target so narrow
+    /// viewports keep room for the tab strip.
+    pub(super) fn slots_add_compact(&self) -> bool {
+        let width = self.workspace.viewport_width();
+        width > 0.0 && width < design::NARROW_WORKSPACE_WIDTH
     }
 
     /// Add slot, beside the workspace's control while the window shows it:
@@ -1218,20 +1452,35 @@ impl Cagents {
         }
         let full = self.slots_full();
         let pressable = !full && !self.modal_is_open();
-        // Named rather than a bare plus, which the tab strip's New tab
-        // already is.
+        let used = self.slots.cards().len();
+        let most = self.panes_side_by_side();
+        let full_reason = format!(
+            "Slots full ({used} of {most}): raise Panes side by side in Settings > Appearance"
+        );
+        let open_tip = format!("Add slot ({used} of {most})");
+        if self.slots_add_compact() {
+            let mut control = crate::ui_controls::icon_button(Icon::Plus, open_tip)
+                .name(ADD_SLOT)
+                .id(widget::Id::new(ADD_CONTROL_ID))
+                .on_press_maybe(pressable.then_some(Message::Slots(Action::Pick(Pick::Add))));
+            if full {
+                control = control.disabled_reason(full_reason);
+            }
+            return Some(control.into());
+        }
+        // Named rather than a bare plus on wide viewports, where the tab
+        // strip's New tab already sits on the left.
         let mut control = crate::ui_controls::button::quiet(ADD_SLOT)
             .icon(Icon::Plus)
             .compact()
             .id(widget::Id::new(ADD_CONTROL_ID))
             .on_press_maybe(pressable.then_some(Message::Slots(Action::Pick(Pick::Add))));
         if full {
-            control = control.disabled_reason(format!(
-                "Slots full: Panes side by side allows {}",
-                self.panes_side_by_side()
-            ));
+            control = control.disabled_reason(full_reason);
+            Some(control.into())
+        } else {
+            Some(crate::interaction::tooltip(control, open_tip))
         }
-        Some(control.into())
     }
 
     /// The number a slot's tab leads with, which the accent fills on the
@@ -1267,10 +1516,116 @@ impl Cagents {
     /// Owned props for [`slot_frame_view`].
     pub(super) fn slot_frame_props(&self, card: CardId) -> SlotFrameProps {
         let (slot, target) = self.slots_tab_slot(card).unwrap_or_default();
+        let (origin, project, place, home_label) = self.slot_frame_origin(card);
+        let has_trailing_rule = slot + 1 < self.slots.cards().len();
         SlotFrameProps {
             slot,
             target,
-            place: self.slot_place(card).unwrap_or_default(),
+            origin,
+            project,
+            place,
+            home_label,
+            has_trailing_rule,
+        }
+    }
+
+    /// Resolves a slot's origin, secondary project, full tooltip place, and
+    /// home-navigation label in a single lookup of its home place.
+    fn slot_frame_origin(
+        &self,
+        card: CardId,
+    ) -> (String, Option<String>, String, Option<&'static str>) {
+        match self.slot_home_place(card) {
+            Some(HomePlace::Channel(channel)) => {
+                let project = self.sidebar_model.project(channel.project_id);
+                let title = channel_ui::channel_display_title(channel, project).into_owned();
+                let (project_name, place) = match project {
+                    Some(project) => {
+                        let place = format!("{} \u{b7} {title}", project.name);
+                        let secondary = (project.name != title).then(|| project.name.clone());
+                        (secondary, place)
+                    }
+                    None => (None, title.clone()),
+                };
+                (title, project_name, place, Some("Open in its channel"))
+            }
+            Some(HomePlace::Checkout(path)) => {
+                let Some(folder) = path.file_name().map(|name| name.to_string_lossy()) else {
+                    return (String::new(), None, String::new(), None);
+                };
+                match self.checkout_project(path) {
+                    Some((project, None)) => (
+                        project.name.clone(),
+                        None,
+                        project.name.clone(),
+                        Some("Open in its folder"),
+                    ),
+                    Some((project, Some(worktree))) => {
+                        let branch = worktree
+                            .branch
+                            .as_deref()
+                            .map(|branch| branch.strip_prefix("refs/heads/").unwrap_or(branch));
+                        let origin = branch.unwrap_or(&folder).to_owned();
+                        let place = format!("{} \u{b7} {origin}", project.name);
+                        let project_name = (project.name != origin).then(|| project.name.clone());
+                        (origin, project_name, place, Some("Open in its worktree"))
+                    }
+                    None => {
+                        let name = folder.into_owned();
+                        (name.clone(), None, name, None)
+                    }
+                }
+            }
+            None => (String::new(), None, String::new(), None),
+        }
+    }
+
+    /// The origin parts for a slot header: primary origin (channel title,
+    /// worktree branch, or folder) and optional secondary project name.
+    fn slot_origin_parts(&self, card: CardId) -> (String, Option<String>) {
+        let (origin, project, _, _) = self.slot_frame_origin(card);
+        (origin, project)
+    }
+
+    /// The title to display for `card` in workspace lists (empty-state quick
+    /// add and slot picker context), resolving a primary chat's channel name
+    /// even when the pane is off-screen and has no synced tab chrome.
+    pub(super) fn slot_card_title(&self, card: CardId) -> String {
+        if let Some(chrome) = self.card_chrome.get(&card) {
+            return chrome.title.clone();
+        }
+        let Some(state) = self.card_state(card) else {
+            return "Pane".into();
+        };
+        let channel_title = || {
+            let CardKind::Chat(session) = &state.kind else {
+                return None;
+            };
+            let channel = channels_holding(&self.durable.channels, card)
+                .find(|channel| !channel.title.is_empty())?;
+            let is_primary = channel.title_source == crate::model::ChannelTitleSource::Manual
+                && channel.cards.iter().copied().find(|id| {
+                    self.card_state(*id).is_some_and(|candidate| {
+                        candidate.existence.is_open() && matches!(candidate.kind, CardKind::Chat(_))
+                    })
+                }) == Some(card);
+            (state.title == session.launch.provider.chat_title() || is_primary)
+                .then_some(channel.title.as_str())
+        };
+        self.card_display_title_with_chat_title(state, channel_title)
+            .to_owned()
+    }
+
+    /// Concise origin metadata for `card` beside its `title`, deduplicating
+    /// the channel name when it already matches `title`.
+    pub(super) fn slot_origin_summary(&self, card: CardId, title: &str) -> Option<String> {
+        let (origin, project) = self.slot_origin_parts(card);
+        let origin = (!origin.is_empty() && origin != title).then_some(origin);
+        match (origin, project) {
+            (Some(origin), Some(project)) => Some(format!("{origin} / {project}")),
+            (Some(origin), None) => Some(origin),
+            (None, Some(project)) => Some(project),
+            (None, None) => None,
         }
     }
 
@@ -1337,31 +1692,10 @@ impl Cagents {
 
     /// Where a slot's pane lives, as its band names it: the project and the
     /// channel, or the project and the worktree's branch.
+    #[cfg(test)]
     fn slot_place(&self, card: CardId) -> Option<String> {
-        match self.slot_home_place(card)? {
-            HomePlace::Channel(channel) => {
-                let project = self.sidebar_model.project(channel.project_id);
-                let title = channel_ui::channel_display_title(channel, project);
-                Some(match project {
-                    Some(project) => format!("{} \u{b7} {title}", project.name),
-                    None => title.into_owned(),
-                })
-            }
-            HomePlace::Checkout(path) => {
-                let folder = path.file_name()?.to_string_lossy();
-                Some(match self.checkout_project(path) {
-                    Some((project, None)) => project.name.clone(),
-                    Some((project, Some(worktree))) => {
-                        let branch = worktree
-                            .branch
-                            .as_deref()
-                            .map(|branch| branch.strip_prefix("refs/heads/").unwrap_or(branch));
-                        format!("{} \u{b7} {}", project.name, branch.unwrap_or(&folder))
-                    }
-                    None => folder.into_owned(),
-                })
-            }
-        }
+        let (_, _, place, _) = self.slot_frame_origin(card);
+        (!place.is_empty()).then_some(place)
     }
 }
 
@@ -1373,14 +1707,14 @@ enum HomePlace<'a> {
 
 /// Slot `slot`'s number, filled with the accent on the slot what is opened
 /// next goes into.
-fn slot_number<'a>(slot: usize, target: bool) -> Element<'a, Message> {
-    crate::ui_controls::badge(
+pub(super) fn slot_number<'a>(slot: usize, target: bool) -> Element<'a, Message> {
+    crate::ui_controls::count_badge(
         (slot + 1).to_string(),
-        crate::design::Tone::Themed(if target {
-            design::accent_color
+        if target {
+            crate::ui_controls::CountTone::Accent
         } else {
-            design::muted_color
-        }),
+            crate::ui_controls::CountTone::Neutral
+        },
     )
 }
 
