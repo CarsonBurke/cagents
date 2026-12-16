@@ -806,6 +806,17 @@ fn closed_chat_source_matches(
     if before.launch.session_id.is_some() && before.launch.session_id != current.launch.session_id {
         return false;
     }
+    // Only monotone teardown transitions are benign: never allow a newly
+    // attached/promoted owner proof, listener, or durable continuity to hide
+    // behind a stale close receipt.
+    let proof_ok = current.proof.is_none() || current.proof == before.proof;
+    let listener_ok = current.owned_codex_listener.is_none()
+        || current.owned_codex_listener == before.owned_codex_listener;
+    let continuity_ok = current.native_continuity == before.native_continuity
+        || current.native_continuity == crate::chat::NativeContinuity::ReconnectOnly;
+    if !proof_ok || !listener_ok || !continuity_ok {
+        return false;
+    }
     match (&before.terminal, &current.terminal) {
         (None, None) | (Some(_), None) => true,
         (Some(before_terminal), Some(current_terminal)) => {
@@ -2770,8 +2781,10 @@ impl Cagents {
             self.refresh_sidebar_channels();
             return self.complete_closed_projects();
         };
-        self.cancel_pending_channel_chat_starts(&cards);
         let blocker = self.channel_deletion_blocker(&cards);
+        if blocker.is_none() {
+            self.cancel_pending_channel_chat_starts(&cards);
+        }
         let starting = self.channel_has_starting_session(&cards);
         if let Some(reason) = blocker.or_else(|| {
             (starting && now >= deadline).then_some(
@@ -5868,13 +5881,50 @@ pub(in crate::app) mod tests {
             &CardKind::Chat(paired.clone()),
             &CardKind::Chat(replaced)
         ));
-        let mut recorded = paired;
+        let mut recorded = paired.clone();
         recorded.launch.session_id = Some("session-a".into());
         let mut different_recorded = recorded.clone();
         different_recorded.launch.session_id = Some("session-b".into());
         assert!(!closed_channel_source_matches(
             &CardKind::Chat(recorded),
             &CardKind::Chat(different_recorded)
+        ));
+
+        // Live-owner promotion or incarnation replacement on the same ID must
+        // never pass as benign teardown churn.
+        let mut bare = paired.clone();
+        bare.proof = None;
+        bare.owned_codex_listener = None;
+        bare.native_continuity = crate::chat::NativeContinuity::ReconnectOnly;
+        let mut promoted_proof = bare.clone();
+        promoted_proof.proof = paired.proof.clone();
+        assert!(!closed_channel_source_matches(
+            &CardKind::Chat(bare.clone()),
+            &CardKind::Chat(promoted_proof)
+        ));
+        let mut promoted_listener = bare.clone();
+        promoted_listener.owned_codex_listener = paired.owned_codex_listener.clone();
+        assert!(!closed_channel_source_matches(
+            &CardKind::Chat(bare.clone()),
+            &CardKind::Chat(promoted_listener)
+        ));
+        let mut promoted_continuity = bare.clone();
+        promoted_continuity.native_continuity = crate::chat::NativeContinuity::Durable {
+            provider_version: "0.157.1".into(),
+        };
+        assert!(!closed_channel_source_matches(
+            &CardKind::Chat(bare),
+            &CardKind::Chat(promoted_continuity)
+        ));
+        let mut new_incarnation = paired.clone();
+        new_incarnation.proof = Some(HostSessionProof {
+            host_session_id: HostSessionId::new("owner"),
+            host_incarnation: HostIncarnation::new("incarnation-2"),
+            boot_id: BootId::new("boot"),
+        });
+        assert!(!closed_channel_source_matches(
+            &CardKind::Chat(paired),
+            &CardKind::Chat(new_incarnation)
         ));
     }
 

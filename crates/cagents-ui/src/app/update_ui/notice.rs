@@ -51,6 +51,9 @@ pub(super) struct UpdateNoticePresentation {
     pub summary: String,
     /// Concise plain-English notice shown in the notices popover.
     pub notice: TransientNotice,
+    /// Original `startup_gate::update_failure` notice message, kept so dedup
+    /// against `startup_gate.reported_notice()` still matches rewritten notices.
+    pub raw_startup_notice: Option<String>,
     /// Full diagnostic record kept for on-demand disclosure.
     pub record: UpdateNoticeRecord,
 }
@@ -105,7 +108,7 @@ fn version_subject(version: &str) -> String {
 /// Extracts a positive missing count from census diagnostics such as
 /// `"missing 3, unexpected 0"` or `"(2 missing, 1 unexpected)"`.
 fn extract_missing_count(lower: &str) -> Option<usize> {
-    if let Some(rest) = lower.split("missing ").nth(1) {
+    for rest in lower.split("missing ").skip(1) {
         let digits: String = rest.chars().take_while(|ch| ch.is_ascii_digit()).collect();
         if let Ok(count) = digits.parse::<usize>()
             && count > 0
@@ -113,7 +116,11 @@ fn extract_missing_count(lower: &str) -> Option<usize> {
             return Some(count);
         }
     }
-    for segment in lower.split(" missing") {
+    let before_missing: Vec<&str> = lower.split(" missing").collect();
+    for segment in before_missing
+        .iter()
+        .take(before_missing.len().saturating_sub(1))
+    {
         let digits: String = segment
             .chars()
             .rev()
@@ -249,6 +256,7 @@ pub(super) fn present_update_failure(job: &UpdateJob) -> UpdateNoticePresentatio
         return UpdateNoticePresentation {
             summary,
             notice,
+            raw_startup_notice: None,
             record,
         };
     }
@@ -269,6 +277,7 @@ pub(super) fn present_update_failure(job: &UpdateJob) -> UpdateNoticePresentatio
         return UpdateNoticePresentation {
             summary: base.summary,
             notice,
+            raw_startup_notice: Some(base.notice.message),
             record,
         };
     }
@@ -299,6 +308,7 @@ pub(super) fn present_update_failure(job: &UpdateJob) -> UpdateNoticePresentatio
         return UpdateNoticePresentation {
             summary,
             notice,
+            raw_startup_notice: Some(base.notice.message),
             record,
         };
     }
@@ -314,6 +324,7 @@ pub(super) fn present_update_failure(job: &UpdateJob) -> UpdateNoticePresentatio
     UpdateNoticePresentation {
         summary: base.summary,
         notice: base.notice,
+        raw_startup_notice: None,
         record,
     }
 }

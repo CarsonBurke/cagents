@@ -2117,7 +2117,8 @@ impl Cagents {
                 })
             }
             Action::ApplyRefreshed { cached, refreshed } => {
-                if !self.update_ui.applying {
+                if !self.update_ui.applying || self.update_ui.active_job().is_some() {
+                    self.update_ui.applying = false;
                     return Task::none();
                 }
                 if let Some(reason) = self.window_update_blocker() {
@@ -2259,21 +2260,26 @@ impl Cagents {
                                 entry.notice.key.as_ref() == Some(&key)
                                     && entry.notice.message == failure.notice.message
                             });
+                            let reported = self.startup_gate.reported_notice();
+                            let already_reported = reported
+                                == Some(failure.notice.message.as_str())
+                                || failure
+                                    .raw_startup_notice
+                                    .as_deref()
+                                    .is_some_and(|raw| reported == Some(raw));
                             // This window has already said the same thing.
-                            if !already_logged
-                                && self.startup_gate.reported_notice()
-                                    != Some(failure.notice.message.as_str())
-                            {
+                            if !already_logged && !already_reported {
                                 self.status = Some(failure.notice.with_key(key));
                             }
                         } else if job.phase == UpdatePhase::Complete {
-                            self.resolve_notice(NoticeKey::UpdateVerification(job.id.clone()));
+                            let key = NoticeKey::UpdateVerification(job.id.clone());
                             let rechecked = self.resolve_startup_recheck(&job.id);
-                            if rechecked
+                            let transitioned = rechecked
                                 || self.update_ui.job.as_ref().is_some_and(|shown| {
                                     shown.id == job.id && shown.phase != UpdatePhase::Complete
-                                })
-                            {
+                                });
+                            if transitioned {
+                                self.resolve_notice(key);
                                 let (complete_notice, record) =
                                     notice::present_update_complete(&job);
                                 if let Some(record) = record {
@@ -2282,6 +2288,11 @@ impl Cagents {
                                     self.update_ui.notice_records.remove(&job.id);
                                 }
                                 self.notices.record(complete_notice);
+                            } else if self.notices.recent().any(|entry| {
+                                entry.notice.key.as_ref() == Some(&key)
+                                    && entry.notice.severity != NoticeSeverity::Success
+                            }) {
+                                self.resolve_notice(key);
                             }
                         }
                         // A review set aside returns by itself once nothing
@@ -4201,8 +4212,9 @@ pub(in crate::app) mod tests {
             Some("Copied update details")
         );
 
-        // Verbose completion with unreconnected panes summarizes cleanly.
-        let mut complete = job;
+        // Verbose completion with unreconnected panes summarizes cleanly and
+        // survives subsequent polls without self-deleting.
+        let mut complete = job.clone();
         complete.phase = UpdatePhase::Complete;
         complete.message = format!(
             "Update installed; saved windows reopened\n\n3 saved panes could not reconnect. {}",
@@ -4215,5 +4227,48 @@ pub(in crate::app) mod tests {
         );
         assert!(complete_notice.details.is_none());
         assert!(record.is_some());
+
+        let mut installing = complete.clone();
+        installing.phase = UpdatePhase::Installing;
+        app.notices.entries.clear();
+        app.update_ui.job = Some(installing);
+        for _ in 0..2 {
+            drop(app.update_update_ui(Action::Polled(
+                Some(complete.id.clone()),
+                Ok(Some(Box::new(complete.clone()))),
+            )));
+        }
+        assert_eq!(
+            app.notices.entries.len(),
+            1,
+            "subsequent polls of a completed job must not withdraw its verbose completion notice"
+        );
+        assert_eq!(
+            app.notices.entries[0].notice.message,
+            "Updated to 0.2.16 — 3 saved panes couldn't reconnect"
+        );
+        assert!(app.update_ui.notice_records.contains_key(&complete.id));
+
+        // Census dumps with `missing 0` and trailing digits (e.g. version or
+        // status code) must not fabricate a missing session count.
+        let mut trailing_digits_job = job;
+        trailing_digits_job.message = "Update recovery is unverified: 0 of 0 original terminals \
+            were verified; missing 0, unexpected 2, changed 0. The ready daemon's identity or \
+            inventory differs from the pre-update census for 0.2.16"
+            .into();
+        let presentation = notice::present_update_failure(&trailing_digits_job);
+        assert!(
+            !presentation.notice.message.contains("16 saved sessions"),
+            "trailing version digits must not be parsed as missing count: {}",
+            presentation.notice.message
+        );
+        assert!(
+            presentation
+                .notice
+                .message
+                .contains("saved sessions couldn't be verified"),
+            "{}",
+            presentation.notice.message
+        );
     }
 }
