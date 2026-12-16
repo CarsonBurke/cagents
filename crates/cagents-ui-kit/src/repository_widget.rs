@@ -13715,9 +13715,9 @@ fn image_document_view<'a>(
 
     let controls: Vec<Element<'a, RepositoryAction>> = vec![
         crate::design::caption(metadata)
+            .width(Length::Fill)
             .wrapping(iced::widget::text::Wrapping::None)
             .into(),
-        iced::widget::Space::new().width(Length::Fill).into(),
         modes,
         step(zoom.smaller(), Icon::ZoomOut, "Zoom out").into(),
         crate::interaction::tooltip(
@@ -13764,7 +13764,9 @@ fn image_surface_view(
             .into(),
         crate::editor::ImageZoom::FitWidth => {
             let sheet = widget::container(surface)
-                .padding(crate::design::with_vertical_rail(iced::Padding::ZERO))
+                .padding(crate::design::with_vertical_rail(iced::Padding::from(
+                    crate::design::BORDER_WIDTH,
+                )))
                 .width(Length::Fill);
             widget::container(
                 widget::scrollable(sheet)
@@ -13780,8 +13782,9 @@ fn image_surface_view(
             .into()
         }
         crate::editor::ImageZoom::Scaled(_) => {
-            let sheet = widget::container(surface)
-                .padding(crate::design::with_both_rails(iced::Padding::ZERO));
+            let sheet = widget::container(surface).padding(crate::design::with_both_rails(
+                iced::Padding::from(crate::design::BORDER_WIDTH),
+            ));
             widget::container(
                 widget::scrollable(sheet)
                     .direction(iced::widget::scrollable::Direction::Both {

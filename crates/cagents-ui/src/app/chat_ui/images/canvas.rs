@@ -498,6 +498,9 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for TiledCanvas {
             (bounds.width - final_size.width) / 2.0,
             (bounds.height - final_size.height) / 2.0,
         ) - state.clamped_offset(bounds, final_size);
+        let Some(visible) = bounds.intersection(viewport) else {
+            return;
+        };
         let drawing_bounds = Rectangle::new(bounds.position(), final_size);
 
         renderer.with_layer(bounds, |renderer| {
@@ -505,7 +508,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for TiledCanvas {
                 self.tiled.draw_into(
                     renderer,
                     drawing_bounds,
-                    *viewport - translation,
+                    visible - translation,
                     FilterMethod::default(),
                 );
             });

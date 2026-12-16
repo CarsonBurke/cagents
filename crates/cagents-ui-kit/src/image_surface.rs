@@ -447,26 +447,23 @@ fn draw_checkerboard(
         },
         light_cell,
     );
-    const CELL: f32 = 12.0;
-    let start_col = ((visible.x - image_bounds.x) / CELL).floor().max(0.0) as u32;
-    let end_col = ((visible.x + visible.width - image_bounds.x) / CELL)
-        .ceil()
-        .max(0.0) as u32;
-    let start_row = ((visible.y - image_bounds.y) / CELL).floor().max(0.0) as u32;
-    let end_row = ((visible.y + visible.height - image_bounds.y) / CELL)
-        .ceil()
-        .max(0.0) as u32;
-    // Cap checkerboard density if zoomed way out over a massive canvas.
-    let cols = end_col.saturating_sub(start_col);
-    let rows = end_row.saturating_sub(start_row);
-    if cols.saturating_mul(rows) > 8_000 {
-        return;
+    let mut cell: f32 = 12.0;
+    while ((visible.width / cell).ceil() * (visible.height / cell).ceil()) > 1_200.0 {
+        cell *= 2.0;
     }
+    let start_col = ((visible.x - image_bounds.x) / cell).floor().max(0.0) as u32;
+    let end_col = ((visible.x + visible.width - image_bounds.x) / cell)
+        .ceil()
+        .max(0.0) as u32;
+    let start_row = ((visible.y - image_bounds.y) / cell).floor().max(0.0) as u32;
+    let end_row = ((visible.y + visible.height - image_bounds.y) / cell)
+        .ceil()
+        .max(0.0) as u32;
     let vis_right = visible.x + visible.width;
     let vis_bottom = visible.y + visible.height;
     for row in start_row..end_row {
-        let y0 = (image_bounds.y + row as f32 * CELL).max(visible.y);
-        let y1 = (image_bounds.y + (row + 1) as f32 * CELL).min(vis_bottom);
+        let y0 = (image_bounds.y + row as f32 * cell).max(visible.y);
+        let y1 = (image_bounds.y + (row + 1) as f32 * cell).min(vis_bottom);
         if y1 <= y0 {
             continue;
         }
@@ -474,8 +471,8 @@ fn draw_checkerboard(
             if (row + col) % 2 == 0 {
                 continue;
             }
-            let x0 = (image_bounds.x + col as f32 * CELL).max(visible.x);
-            let x1 = (image_bounds.x + (col + 1) as f32 * CELL).min(vis_right);
+            let x0 = (image_bounds.x + col as f32 * cell).max(visible.x);
+            let x1 = (image_bounds.x + (col + 1) as f32 * cell).min(vis_right);
             if x1 <= x0 {
                 continue;
             }

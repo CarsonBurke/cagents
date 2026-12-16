@@ -130,7 +130,7 @@ pub struct ImageTile {
 /// How an image is sized in the native file viewer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImageZoom {
-    /// Fit the entire image inside the viewport (at most 100% for small images).
+    /// Fit the entire image inside the viewport, preserving aspect ratio.
     Fit,
     /// Fill the viewport's width and scroll vertically.
     FitWidth,
