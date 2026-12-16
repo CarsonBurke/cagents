@@ -175,7 +175,7 @@ test("the built home page has a canonical preview and structured data matching i
     assert.ok(feature.includes('data-download-item="linux"'), "every feature page closes with the downloads");
     assert.ok(feature.includes('href="/"'));
     if (path === "ceditor/") {
-      assert.match(feature, /href="https:\/\/github\.com\/CarsonBurke\/cagents\/blob\/main\/docs\/installation\.md#install-standalone-ceditor-on-linux">Install standalone <span class="arrow-tail">Ceditor/);
+      assert.match(feature, /href="\/docs\/installation\/#install-standalone-ceditor-on-linux">Install standalone <span class="arrow-tail">Ceditor/);
     }
     assert.ok(html.includes(`href="/${path}"`));
     for (const other of paths.filter((value) => value !== path)) {

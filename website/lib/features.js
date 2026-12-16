@@ -15,7 +15,7 @@ import { featureImage, featureMetadata, hubMetadata } from "./seo.js";
 // breadcrumb, install actions, related pages and structured data.
 export const GROUPS = ["Agents", "Code"];
 
-const DOCS = "https://github.com/CarsonBurke/cagents/blob/main/docs/";
+const DOCS = "/docs/";
 
 export const features = {
   chat: {
@@ -32,7 +32,7 @@ export const features = {
       "Steer a running turn, or queue the next message",
       "Switch the same session between chat and terminal",
     ],
-    docs: { href: `${DOCS}user-guide.md#native-agent-chat`, label: "Read the chat guide" },
+    docs: { href: `${DOCS}chat/`, label: "Read the chat guide" },
   },
   terminals: {
     path: "terminals/",
@@ -48,7 +48,7 @@ export const features = {
       "Switch a session to native chat and back",
       "Sessions keep running when the window closes",
     ],
-    docs: { href: `${DOCS}user-guide.md#terminals-and-agent-status`, label: "Read the terminal guide" },
+    docs: { href: `${DOCS}terminals/`, label: "Read the terminal guide" },
   },
   accounts: {
     path: "accounts/",
@@ -64,7 +64,7 @@ export const features = {
       "Automatic moves to another account when one runs out",
       "Pin an account to a conversation or a project",
     ],
-    docs: { href: `${DOCS}account-configuration.md`, label: "Set up your accounts" },
+    docs: { href: `${DOCS}accounts/`, label: "Set up your accounts" },
   },
   devices: {
     path: "devices/",
@@ -80,7 +80,7 @@ export const features = {
       "Agents keep running when you disconnect",
       "The device's CPU, memory and disk in the status bar",
     ],
-    docs: { href: `${DOCS}devices.md`, label: "Set up a device" },
+    docs: { href: `${DOCS}devices/`, label: "Set up a device" },
   },
   cli: {
     path: "cli/",
@@ -96,7 +96,7 @@ export const features = {
       "Agents delegate without gaining permissions",
       "Scheduled automations that run with no window open",
     ],
-    docs: { href: `${DOCS}agent-execution.md`, label: "Read the CLI guide" },
+    docs: { href: `${DOCS}cli/`, label: "Read the CLI guide" },
   },
   worktrees: {
     path: "worktrees/",
@@ -112,7 +112,7 @@ export const features = {
       "Branches in progress on one board, from first commit to merged",
       "Removal stops before it would lose uncommitted work",
     ],
-    docs: { href: `${DOCS}user-guide.md#work-board`, label: "Read the worktrees guide" },
+    docs: { href: `${DOCS}worktrees/#work-board`, label: "Read the worktrees guide" },
   },
   review: {
     path: "review/",
@@ -128,7 +128,7 @@ export const features = {
       "See which pull requests need your review",
       "Stage a file or a single change, and commit",
     ],
-    docs: { href: `${DOCS}user-guide.md#pull-request-review`, label: "Read the review guide" },
+    docs: { href: `${DOCS}review/#pull-request-review`, label: "Read the review guide" },
   },
   ceditor: {
     path: "ceditor/",
@@ -144,7 +144,7 @@ export const features = {
       "Language servers for diagnostics, completion and definitions",
       "Runs standalone on Linux, without agents or terminals",
     ],
-    docs: { href: `${DOCS}user-guide.md#editor`, label: "Read the editor guide" },
+    docs: { href: `${DOCS}editor/`, label: "Read the editor guide" },
   },
 };
 

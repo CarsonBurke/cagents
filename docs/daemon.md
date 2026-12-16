@@ -123,36 +123,6 @@ handshake rejects incompatible clients without terminating their PTYs.
 Upgrade the three companion executables (`cagents`, `cagents-ui`, `cagentsd`)
 together, with the dictation helper `cagents-dictate` that ships beside them.
 
-A session carried across an update keeps running the `cagents` CLI it was
-launched with. The daemon still serves that CLI when its protocol is listed as
-an older client: currently protocol 128, the 0.1.3+local.c68275e94 line. Only
-a peer running the `cagents` executable is served this way, and not one
-running `cagents daemon bridge`, which relays a remote device's window. An
-older window or daemon is still refused at its handshake, which is how a stale window learns
-that an update superseded it. The daemon answers that CLI in its protocol's
-version. It refuses requests to stop, update or hand off the daemon, and requests whose
-reply the CLI couldn't read, such as `automation history`, `automation run` and
-`automation run-now` on protocols before 156. It also refuses `channel work`, which
-protocol 185 retired; the Work board (`cagents work`) tracks pull requests. It withholds notifications the CLI couldn't read.
-What a later protocol only added detail to is sent as the CLI knew it: on
-protocols before 166, a subagent waiting on its own background work reads as
-running, on protocols before 199, an agent waiting for approval or for
-an answer reads as waiting, and on protocols before 201, a conversation's
-usage leaves out where it auto-compacts. On protocols before 258, a plan an agent proposes is sent as an approval with the same actions. On protocols before 261, a sent message's receipt leaves out how the live conversation it was handed to took it, which that CLI tells by the message's state and the recipient's: it is sent a steer as delivered to a working recipient, a prompt as delivered to an idle one, and a hand-over the conversation has yet to confirm as still waiting. On protocols before 262, an agent waiting for its plan to be reviewed reads as waiting for approval, and so does its notification. On protocols before 263, a pull request leaves out when and as whom GitHub was read. A snapshot sent before protocol 225 also
-leaves out its count of the history outside the loaded window, and one sent
-before protocol 300 whether the provider is compacting the conversation.
-An admitted CLI from before protocol 179 receives store contention as a
-retryable `Internal` error so it can decode the reply. One from before protocol 188
-receives a refusal that came before anything changed (`not_admitted`) as
-`invalid_request`, with the same message. It keeps the response
-timeouts of its original executable.
-The postcard recordings in `tests/fixtures/wire-formats/` cover the current
-protocol, qualified live-update sources, and older-client proofs. When bumping
-the protocol, record the new format and remove the previous recording if no
-proof still reads it. A test checks that every listed older protocol
-encodes the same way, except for what is refused, withheld or restated. It checks
-encoding, not meaning, and not JSON carried as text inside a message.
-
 When a daemon takes the runtime lease, it points `bin` in its runtime
 directory at its own matched CLI. That runtime directory is
 `$XDG_RUNTIME_DIR/cagents` in production, or the development instance's
@@ -432,6 +402,38 @@ Recovery windows first attach saved panes to existing work or display retained
 history, without starting replacement providers. Once startup finishes, new
 terminals and later reconnects use ordinary daemon startup behavior. Initial
 restores already in progress retain their attachment-only intent.
+
+## Older CLIs across an update
+
+A session carried across an update keeps running the `cagents` CLI it was
+launched with. The daemon still serves that CLI when its protocol is listed as
+an older client: currently protocol 128, the 0.1.3+local.c68275e94 line. Only
+a peer running the `cagents` executable is served this way, and not one
+running `cagents daemon bridge`, which relays a remote device's window. An
+older window or daemon is still refused at its handshake, which is how a stale window learns
+that an update superseded it. The daemon answers that CLI in its protocol's
+version. It refuses requests to stop, update or hand off the daemon, and requests whose
+reply the CLI couldn't read, such as `automation history`, `automation run` and
+`automation run-now` on protocols before 156. It also refuses `channel work`, which
+protocol 185 retired; the Work board (`cagents work`) tracks pull requests. It withholds notifications the CLI couldn't read.
+What a later protocol only added detail to is sent as the CLI knew it: on
+protocols before 166, a subagent waiting on its own background work reads as
+running, on protocols before 199, an agent waiting for approval or for
+an answer reads as waiting, and on protocols before 201, a conversation's
+usage leaves out where it auto-compacts. On protocols before 258, a plan an agent proposes is sent as an approval with the same actions. On protocols before 261, a sent message's receipt leaves out how the live conversation it was handed to took it, which that CLI tells by the message's state and the recipient's: it is sent a steer as delivered to a working recipient, a prompt as delivered to an idle one, and a hand-over the conversation has yet to confirm as still waiting. On protocols before 262, an agent waiting for its plan to be reviewed reads as waiting for approval, and so does its notification. On protocols before 263, a pull request leaves out when and as whom GitHub was read. A snapshot sent before protocol 225 also
+leaves out its count of the history outside the loaded window, and one sent
+before protocol 300 whether the provider is compacting the conversation.
+An admitted CLI from before protocol 179 receives store contention as a
+retryable `Internal` error so it can decode the reply. One from before protocol 188
+receives a refusal that came before anything changed (`not_admitted`) as
+`invalid_request`, with the same message. It keeps the response
+timeouts of its original executable.
+The postcard recordings in `tests/fixtures/wire-formats/` cover the current
+protocol, qualified live-update sources, and older-client proofs. When bumping
+the protocol, record the new format and remove the previous recording if no
+proof still reads it. A test checks that every listed older protocol
+encodes the same way, except for what is refused, withheld or restated. It checks
+encoding, not meaning, and not JSON carried as text inside a message.
 
 ## Full daemon upgrades
 

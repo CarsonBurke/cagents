@@ -9,7 +9,7 @@
 <p align="center">
   <a href="https://cagents.carsonburke.com/">Website</a> ·
   <a href="https://github.com/CarsonBurke/cagents/releases/latest">Download for Linux and macOS</a> ·
-  <a href="docs/user-guide.md">User guide</a>
+  <a href="https://cagents.carsonburke.com/docs/">Docs</a>
 </p>
 
 > [!NOTE]
@@ -50,9 +50,9 @@ restart the UI while your agents keep working.
   Wayland. On macOS or when the embedded browser is unavailable, links open in
   your system browser.
 - **Remote workspaces.** Connect to another machine's daemon over SSH for
-  terminals, native chats, files, Git, and worktrees. See [device windows](docs/devices.md).
+  terminals, native chats, files, Git, and worktrees. See [device windows](https://cagents.carsonburke.com/docs/devices/).
 - **CLI automation.** Control projects, terminals, and channels with text or JSON
-  output. [Submit prompts and read structured results](docs/agent-execution.md)
+  output. [Submit prompts and read structured results](https://cagents.carsonburke.com/docs/cli/)
   without an open window, or let sessions message one another. Use
   `cagents linear` to work with tickets from the command line.
 - **From your phone.** The [Android app](mobile/README.md) follows your agents
@@ -73,8 +73,8 @@ or newer. The **Apple Silicon Mac** preview requires macOS 13 or newer.
 The installers download releases with `curl` and work without a GitHub account.
 
 Follow the installation guide for the checksum-verified installer
-[on Linux](docs/installation.md#install-with-the-verified-installer) or
-[on a Mac](docs/installation.md#install-on-apple-silicon-macos). Both install
+[on Linux](https://cagents.carsonburke.com/docs/installation/#install-with-the-verified-installer) or
+[on a Mac](https://cagents.carsonburke.com/docs/installation/#install-on-apple-silicon-macos). Both install
 as your user without root. On Linux you can also download the AppImage, Debian
 package, or portable archive from
 [Releases](https://github.com/CarsonBurke/cagents/releases).
@@ -104,7 +104,7 @@ On a Mac, move between panes with `Cmd+Option+Left` and `Cmd+Option+Right`,
 change the focused pane's width with `Cmd+Option+R`, and fit the panes to the
 window with `Cmd+Option+Shift+R`. The command palette
 shows each action's shortcut, and the
-[user guide](docs/user-guide.md#navigation) covers the rest of the workspace
+[user guide](https://cagents.carsonburke.com/docs/workspace/#navigation) covers the rest of the workspace
 and its shortcuts.
 
 To inspect the daemon and its terminals:
@@ -140,14 +140,17 @@ options.
 
 ## Documentation
 
-- [Installation](docs/installation.md): packages, updates, and uninstalling
-- [User guide](docs/user-guide.md): workspace, chat, review, editor, and shortcuts
-- [Configuration](docs/configuration.md): settings and data locations
-- [Device windows](docs/devices.md): work on remote machines over SSH
-- [Agent execution](docs/agent-execution.md): hosted prompts, results, and messaging
+The user documentation is at [cagents.carsonburke.com/docs](https://cagents.carsonburke.com/docs/), built from
+the guides in [`docs/`](docs/):
+
+- [Installation](https://cagents.carsonburke.com/docs/installation/): packages, updates, and uninstalling
+- [The workspace](https://cagents.carsonburke.com/docs/workspace/), [native chat](https://cagents.carsonburke.com/docs/chat/), [review](https://cagents.carsonburke.com/docs/review/) and the [editor](https://cagents.carsonburke.com/docs/editor/)
+- [Configuration](https://cagents.carsonburke.com/docs/configuration/): settings and data locations
+- [Remote devices](https://cagents.carsonburke.com/docs/devices/): work on remote machines over SSH
+- [Command line](https://cagents.carsonburke.com/docs/cli/): hosted prompts, results, and messaging
+- [Background service](https://cagents.carsonburke.com/docs/daemon/): session ownership and upgrade behavior
 - [Android app](mobile/README.md): follow and steer agents from your phone
 - [Mobile API](docs/mobile-api.md): the protocol the phone app speaks
-- [Daemon and upgrades](docs/daemon.md): session ownership and upgrade behavior
 - [Development](docs/development.md): building, running, and testing
 - [Performance](docs/performance.md): workloads and reference results
 - [Releasing](docs/releasing.md): building and publishing releases

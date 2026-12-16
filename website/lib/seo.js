@@ -1,5 +1,6 @@
 import { SITE } from "./downloads.js";
 import { escapeHtml } from "./html.js";
+import { DOCS_INDEX, docPages } from "./docs.js";
 import { DOWNLOAD_PATH } from "./download.js";
 import { downloadLinks, releaseAssetUrl, releaseVersion } from "./release.js";
 
@@ -225,4 +226,41 @@ export function renderDownloadSeo(html, release, featureList = []) {
   const graph = [website, webPage(page, { breadcrumb: { "@id": trail["@id"] }, mainEntity: { "@id": APP_ID } }), trail, app];
   return html.replace("<!--page-metadata-->", () => `${pageMetadata(page)}
     ${jsonLd(graph)}`);
+}
+
+// A docs page: an article of the documentation, below the docs' front page.
+export function docMetadata(page) {
+  const url = new URL(page.path, SITE).href;
+  const docs = new URL(DOCS_INDEX.path, SITE).href;
+  const trail = breadcrumbs(url, [["cagents", SITE], [DOCS_INDEX.name, docs], [page.title, url]]);
+  const article = {
+    "@type": "TechArticle",
+    "@id": `${url}#article`,
+    headline: page.title,
+    description: page.description,
+    url,
+    inLanguage: "en",
+    isPartOf: { "@id": WEBSITE_ID },
+    about: { "@type": "SoftwareApplication", "@id": APP_ID, name: "cagents" },
+    articleSection: page.group,
+    breadcrumb: { "@id": trail["@id"] },
+  };
+  return `${pageMetadata({ path: page.path, title: `${page.title} · cagents docs`, description: page.description })}
+    ${jsonLd([website, article, trail])}`;
+}
+
+// The docs' front page lists every docs page.
+export function docsIndexMetadata() {
+  const url = new URL(DOCS_INDEX.path, SITE).href;
+  const trail = breadcrumbs(url, [["cagents", SITE], [DOCS_INDEX.name, url]]);
+  const index = webPage({ ...DOCS_INDEX, image: socialImage }, {
+    "@type": "CollectionPage",
+    breadcrumb: { "@id": trail["@id"] },
+    hasPart: Object.values(docPages).map(({ title, path }) => {
+      const part = new URL(path, SITE).href;
+      return { "@type": "TechArticle", "@id": `${part}#article`, url: part, headline: title };
+    }),
+  });
+  return `${pageMetadata(DOCS_INDEX)}
+    ${jsonLd([website, index, trail])}`;
 }

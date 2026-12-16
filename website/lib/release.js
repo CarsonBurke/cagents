@@ -1,7 +1,8 @@
 // Download links, decided when the site builds. Each platform links to the
 // release that had its asset at build time, or to the guide for that platform.
 const repository = "https://github.com/CarsonBurke/cagents";
-const guide = `${repository}/blob/main/docs/installation.md`;
+// The installation guide is a page of the site's docs (lib/docs.js).
+const guide = "/docs/installation/";
 
 export const RELEASE_API = "https://api.github.com/repos/CarsonBurke/cagents/releases/latest";
 

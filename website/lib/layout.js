@@ -30,6 +30,8 @@ export function renderLayout(html, root, { feature, page, home = false } = {}) {
       .replace("<!--features-menu-->", () => renderFeaturesMenu({ current: feature }))
       .replace("<!--features-sheet-->", () => renderFeaturesMenu({ current: feature, scope: "sheet" }))
       .replaceAll(/<!--icon:([a-z]+)-->/g, (_, name) => icon(name))
+      // Every docs page is under Docs.
+      .replaceAll('<a href="/docs/">Docs</a>', page === "docs" || page?.startsWith("doc-") ? `<a href="/docs/" aria-current="${page === "docs" ? "page" : "true"}">Docs</a>` : '<a href="/docs/">Docs</a>')
       .replace("<!--header-download-->", () => download("Download", page))
       .replace("<!--sheet-download-->", () => download("Download cagents", page)),
   );
