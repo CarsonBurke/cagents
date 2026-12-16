@@ -96,7 +96,7 @@ pub struct SidebarValidator {
     answered: bool,
 }
 
-const HISTORY_FIELDS: &str = "id number title state isDraft headRefName headRefOid baseRefName baseRefOid author{login} updatedAt url headRepository{name owner{login}}";
+const HISTORY_FIELDS: &str = "id number title state isDraft headRefName headRefOid baseRefName baseRefOid author{login} updatedAt url additions deletions changedFiles headRepository{name owner{login}}";
 
 /// What a project's sidebar shows of GitHub, read through its checkout's
 /// remotes by [`GitHubService::read_repository`].
@@ -908,6 +908,9 @@ mod tests {
         let (open, history) = query.split_once(" history:").unwrap();
         assert!(history.contains("field:CREATED_AT,direction:DESC"));
         assert!(!history.contains("states:OPEN"));
+        for cheap_size in ["additions", "deletions", "changedFiles"] {
+            assert!(history.contains(cheap_size));
+        }
         for expensive in [
             "statusCheckRollup",
             "mergeable",

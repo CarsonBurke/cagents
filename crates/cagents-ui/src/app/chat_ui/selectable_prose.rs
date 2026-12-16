@@ -399,8 +399,8 @@ impl State {
             })
             .and_then(|position| {
                 let span = self.span_at(position)?;
-                let tip = self.inlines.as_ref()?.tip(span)?.clone();
-                Some((span, position, tip))
+                let (spans, tip) = self.inlines.as_ref()?.tip_span_range(span)?;
+                Some((spans, position, tip.clone()))
             });
         // The same pull request, however often its message was laid out
         // again since, as a streamed answer is.
@@ -410,7 +410,7 @@ impl State {
         };
         let anchor = hovered
             .as_ref()
-            .map(|(span, position, _)| self.anchor(*span, *position, line));
+            .map(|(spans, position, _)| self.anchor(spans.clone(), *position, line));
         let mut shown = false;
         if let Some(link) = &mut self.link {
             if let (true, Some((.., tip)), Some(anchor)) = (same, &hovered, anchor) {
@@ -445,21 +445,51 @@ impl State {
         shown
     }
 
-    /// The bounds of the part of a link at `position` in `span`, in the
-    /// text's frame: the run of its line under the pointer.
-    fn anchor(&self, span: usize, position: Point, line: f32) -> Rectangle {
-        let line = Rectangle::new(
-            Point::new(position.x, position.y - line / 2.0),
+    /// The bounds of the hovered link on the visual line under `position`, in
+    /// the text's frame: spans the full visual line height and every span of
+    /// the link (its leading glyph and its text) on that line, so a hover
+    /// card anchors cleanly outside the line without jittering or covering
+    /// its text.
+    fn anchor(&self, spans: std::ops::Range<usize>, position: Point, line: f32) -> Rectangle {
+        let fallback = Rectangle::new(
+            Point::new(position.x, (position.y - line / 2.0).max(0.0)),
             Size::new(1.0, line),
         );
         if self.flow.is_some() {
-            return line;
+            return self
+                .flow_ready
+                .as_ref()
+                .and_then(|ready| ready.link_bounds(spans, position))
+                .unwrap_or(fallback);
         }
-        self.paragraph()
-            .span_bounds(span)
-            .into_iter()
+        let paragraph = self.paragraph();
+        for run in paragraph.buffer().layout_runs() {
+            if position.y < run.line_top || position.y >= run.line_top + run.line_height {
+                continue;
+            }
+            let mut left = f32::INFINITY;
+            let mut right = f32::NEG_INFINITY;
+            for glyph in run.glyphs {
+                if spans.contains(&glyph.metadata) {
+                    left = left.min(glyph.x.min(glyph.x + glyph.w));
+                    right = right.max(glyph.x.max(glyph.x + glyph.w));
+                }
+            }
+            if left.is_finite() && right.is_finite() {
+                return Rectangle::new(
+                    Point::new(left, run.line_top),
+                    Size::new((right - left).max(1.0), run.line_height),
+                );
+            }
+            return Rectangle::new(
+                Point::new(position.x, run.line_top),
+                Size::new(1.0, run.line_height),
+            );
+        }
+        spans
+            .flat_map(|span| paragraph.span_bounds(span))
             .find(|bounds| bounds.y <= position.y && position.y < bounds.y + bounds.height)
-            .unwrap_or(line)
+            .unwrap_or(fallback)
     }
 
     fn validate_selection(&mut self, plain: &str) {
@@ -2631,6 +2661,78 @@ mod tests {
             "draw and hit-test paragraphs must have the same wrapped height"
         );
         assert_eq!(state.plain.as_ref(), source);
+    }
+
+    #[test]
+    fn hover_anchor_spans_full_link_and_line_so_card_never_overlaps_hovered_line() {
+        let renderer = crate::app::tests::headless_renderer();
+        let url = markdown::Uri::from("https://github.com/acme/widgets/pull/17539");
+        let spans: Arc<[Span<'static, markdown::Uri>]> = vec![
+            Span::new("See "),
+            Span::new("\u{2007}\u{2007}").link(url.clone()),
+            Span::new("#17539").link(url),
+            Span::new(", the job that lists accounts."),
+        ]
+        .into();
+        let plain = "See \u{2007}\u{2007}#17539, the job that lists accounts.";
+        let mut selectable = Selectable {
+            inlines: None,
+            find_enabled: false,
+            plain: plain.into(),
+            spans,
+            matches: vec![].into(),
+            size: design::TEXT_TRANSCRIPT.into(),
+            font: iced::Font::default(),
+            target: Target {
+                card: CardId::new(),
+                generation: 0,
+            },
+            logical: None,
+            flow: None,
+            _flow_ready: None,
+        };
+        let mut tree =
+            Tree::new(&selectable as &dyn Widget<Message, cosmic::Theme, cosmic::Renderer>);
+        selectable.layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, Size::new(400.0, f32::INFINITY)),
+        );
+        let state = tree.state.downcast_ref::<State>();
+        let run = state.paragraph().buffer().layout_runs().next().unwrap();
+        let glyph_span_glyph = run.glyphs.iter().find(|g| g.metadata == 1).unwrap();
+        let label_span_glyph = run.glyphs.iter().find(|g| g.metadata == 2).unwrap();
+
+        let anchor_from_glyph = state.anchor(
+            1..3,
+            Point::new(glyph_span_glyph.x + 1.0, run.line_top + 2.0),
+            run.line_height,
+        );
+        let anchor_from_label = state.anchor(
+            1..3,
+            Point::new(label_span_glyph.x + 1.0, run.line_top + 2.0),
+            run.line_height,
+        );
+        assert_eq!(
+            anchor_from_glyph, anchor_from_label,
+            "anchor stays stable across glyph and label spans"
+        );
+        assert_eq!(anchor_from_glyph.y, run.line_top);
+        assert_eq!(anchor_from_glyph.height, run.line_height);
+
+        let window_anchor = Rectangle::new(
+            Point::new(anchor_from_label.x + 80.0, anchor_from_label.y + 320.0),
+            anchor_from_label.size(),
+        );
+        let card = Size::new(380.0, 180.0);
+        let placed =
+            crate::interaction::place_for_anchor(window_anchor, card, Size::new(1200.0, 800.0));
+        let card_rect = Rectangle::new(placed, card);
+        assert!(
+            card_rect.intersection(&window_anchor).is_none(),
+            "hover card must not overlap the hovered line: card={card_rect:?} anchor={window_anchor:?}"
+        );
+        assert!(card_rect.y + card_rect.height <= window_anchor.y);
     }
 
     #[test]
