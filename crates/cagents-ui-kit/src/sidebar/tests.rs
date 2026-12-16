@@ -17709,3 +17709,147 @@ fn a_channel_says_its_unread_news_once() {
     assert!(name.contains("1 unread conversation"), "{name}");
     assert!(!name.contains("unread agent update"), "{name}");
 }
+
+/// A member drag scrolls the list only near the list's own edges, and only
+/// toward the edge the pointer moves toward. An unpinned project header's
+/// bottom is not an edge: dragging the first channel below it used to scroll
+/// the list up until the rows left the pointer and the drop was lost.
+#[test]
+fn member_drag_scrolls_only_toward_the_lists_own_edges() {
+    use cosmic::iced::{
+        Event, Point, Rectangle, Vector,
+        advanced::{Shell, clipboard},
+        mouse, window,
+    };
+    let renderer = headless_renderer();
+    let sticky = row_interaction::StickyViewport::default();
+    let rows: Vec<_> = (0..6)
+        .map(|_| SelectionRow::Channel(ChannelId::new()))
+        .collect();
+    let members = RowInteraction::members(
+        widget::column::with_children(rows.iter().map(|_| {
+            button::custom(design::body("Channel"))
+                .width(240)
+                .height(PROJECT_HEADER_HEIGHT)
+                .on_press(SidebarAction::OpenRepositoryPicker)
+                .into()
+        }))
+        .into(),
+        project_id(1),
+        rows.clone(),
+        Vec::new(),
+        true,
+    );
+    let header = button::custom(design::body("Project"))
+        .width(240)
+        .height(PROJECT_HEADER_HEIGHT)
+        .on_press(SidebarAction::ToggleProject(project_id(1)));
+    let spacer = widget::Space::new().width(240).height(200);
+    let mut element = RowInteraction::projects(
+        widget::column::with_children(vec![
+            spacer.into(),
+            RowInteraction::group(header.into(), members, sticky.clone()),
+        ])
+        .into(),
+        vec![None, Some(project_id(1))],
+        true,
+        sticky,
+    );
+    let mut tree = Tree::new(&element);
+    let node = element.as_widget_mut().layout(
+        &mut tree,
+        &renderer,
+        &layout::Limits::new(Size::ZERO, Size::new(240.0, 1024.0)),
+    );
+    // At `offset`, the list shows content from `offset` to `offset + 300`.
+    // The group's header sits at 200 and its six channels run from 232 to
+    // 424.
+    let height = 300.0;
+    let mut drag = |offset: f32, from: Point, to: Point| {
+        let viewport = Rectangle::new(Point::new(0.0, offset), Size::new(240.0, height));
+        let mut dispatch = |event: Event, point: Point| {
+            let mut messages = Vec::new();
+            element.as_widget_mut().update(
+                &mut tree,
+                &event,
+                Layout::new(&node).with_virtual_offset(Vector::new(0.0, offset)),
+                mouse::Cursor::Available(point),
+                &renderer,
+                &mut clipboard::Null,
+                &mut Shell::new(&mut messages),
+                &viewport,
+            );
+            messages
+        };
+        dispatch(
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            from,
+        );
+        dispatch(Event::Mouse(mouse::Event::CursorMoved { position: to }), to);
+        let scrolled = dispatch(
+            Event::Window(window::Event::RedrawRequested(std::time::Instant::now())),
+            to,
+        )
+        .into_iter()
+        .filter(|message| matches!(message, SidebarAction::ScrollProjects(_)))
+        .collect::<Vec<_>>();
+        dispatch(Event::Window(window::Event::Unfocused), to);
+        scrolled
+    };
+    let first = 200.0 + PROJECT_HEADER_HEIGHT;
+    let row = PROJECT_HEADER_HEIGHT;
+    assert!(
+        drag(
+            100.0,
+            Point::new(100.0, first + 0.75 * row),
+            Point::new(100.0, first + 0.25 * row)
+        )
+        .is_empty(),
+        "dragging the first channel up below its unpinned header stays put",
+    );
+    let bottom = 100.0 + height;
+    assert!(
+        drag(
+            100.0,
+            Point::new(100.0, bottom - 8.0),
+            Point::new(100.0, bottom - 16.0)
+        )
+        .is_empty(),
+        "a row picked up at the bottom edge and moved up doesn't scroll down",
+    );
+    assert_eq!(
+        drag(
+            100.0,
+            Point::new(100.0, bottom - 60.0),
+            Point::new(100.0, bottom - 8.0)
+        ),
+        vec![SidebarAction::ScrollProjects(8.0)],
+        "moving a row to the list's bottom edge scrolls the list down",
+    );
+    // Scrolled to 250, the header is pinned at the top and covers the
+    // channels above 282.
+    let pinned = 250.0 + row;
+    assert!(
+        drag(
+            250.0,
+            Point::new(100.0, pinned + 20.0),
+            Point::new(100.0, pinned + 12.0)
+        )
+        .is_empty(),
+        "nudging the row under a pinned header up doesn't scroll the list",
+    );
+    assert_eq!(
+        drag(
+            250.0,
+            Point::new(100.0, pinned + 60.0),
+            Point::new(100.0, pinned + 8.0)
+        ),
+        vec![SidebarAction::ScrollProjects(-8.0)],
+        "moving a row up to a pinned header scrolls to the channels it covers",
+    );
+    // Scrolled to 130, the group ends at 424, inside the list's bottom zone.
+    assert!(
+        drag(130.0, Point::new(100.0, 340.0), Point::new(100.0, 416.0)).is_empty(),
+        "the list doesn't scroll past the end of the dragged row's group",
+    );
+}

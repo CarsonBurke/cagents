@@ -17777,6 +17777,26 @@ mod row_interaction {
         },
     }
 
+    /// How near a drag must come to the list's top or bottom to scroll it.
+    const DRAG_EDGE: f32 = 32.0;
+
+    /// Which of the list's edges a drag may scroll toward: those whose zone
+    /// it has been outside of since it began.
+    #[derive(Clone, Copy, Default)]
+    struct EdgesArmed {
+        top: bool,
+        bottom: bool,
+    }
+
+    impl EdgesArmed {
+        fn saw(self, point: Point, viewport: &Rectangle) -> Self {
+            Self {
+                top: self.top || point.y >= viewport.y + DRAG_EDGE,
+                bottom: self.bottom || point.y <= viewport.y + viewport.height - DRAG_EDGE,
+            }
+        }
+    }
+
     #[derive(Default)]
     struct State {
         modifiers: keyboard::Modifiers,
@@ -17785,6 +17805,7 @@ mod row_interaction {
         selection_area: Option<Rectangle>,
         origin: Option<(super::SelectionRow, Point)>,
         dragging: bool,
+        edges_armed: EdgesArmed,
         drop: Option<(Option<super::SelectionRow>, f32)>,
         hovered: bool,
         focused: bool,
@@ -18541,6 +18562,7 @@ mod row_interaction {
                         {
                             if !state.dragging && origin.distance(position) >= 6.0 {
                                 state.dragging = true;
+                                state.edges_armed = EdgesArmed::default().saw(origin, viewport);
                                 // Cancel the native button press before swallowing the drag.
                                 // An unavailable cursor cannot activate the pressed button.
                                 self.children[0].as_widget_mut().update(
@@ -18637,10 +18659,23 @@ mod row_interaction {
                 if state.dragging {
                     if let Some(position) = cursor.position() {
                         state.drop = hovered.then(|| self.drop_at(layout, position));
-                        let margin = 32.0;
-                        let direction = if position.y < viewport.y + margin {
+                        // A row picked up inside an edge's zone doesn't scroll
+                        // the list until the drag has left that zone and come
+                        // back, and the list stops once this row's group has
+                        // nothing more beyond that edge, so the rows can't run
+                        // out from under the pointer.
+                        state.edges_armed = state.edges_armed.saw(position, viewport);
+                        let bounds = layout.bounds();
+                        let bottom = viewport.y + viewport.height;
+                        let direction = if position.y < viewport.y + DRAG_EDGE
+                            && state.edges_armed.top
+                            && bounds.y < viewport.y
+                        {
                             -1.0
-                        } else if position.y > viewport.y + viewport.height - margin {
+                        } else if position.y > bottom - DRAG_EDGE
+                            && state.edges_armed.bottom
+                            && bounds.y + bounds.height > bottom
+                        {
                             1.0
                         } else {
                             0.0
@@ -18665,8 +18700,13 @@ mod row_interaction {
                 .next()
                 .unwrap()
                 .bounds();
-            // Members cannot receive pointer/touch events under the pinned header.
-            let members_viewport = if group {
+            // Members cannot receive pointer/touch events under the pinned
+            // header. A header in its own place covers no members, and its
+            // bottom is not an edge of the list: a members drag scrolls the
+            // list when it nears that edge, so clipping there would scroll
+            // the list away from a drag just below an unpinned header.
+            let pinned = header_bounds.y > layout.bounds().y + 0.5;
+            let members_viewport = if group && pinned {
                 let bottom = header_bounds.y + header_bounds.height;
                 Rectangle {
                     y: viewport.y.max(bottom),
