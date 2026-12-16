@@ -54,14 +54,14 @@ What it does:
 
 ## Install on Android
 
-No cagents release includes the APK yet, and the app isn't in an app store.
-Until a release does, [build the preview](#build): `mise run mobile:install`
-builds it and installs it on the connected phone. The
-[Android app page](https://cagents.carsonburke.com/mobile/#install) links the
-APK once a release carries it.
+Some cagents releases include the app as an APK; it isn't in an app store.
+The [Android app page](https://cagents.carsonburke.com/mobile/#install) links
+the APK from the newest release that has one, which may be older than the
+latest release. You can also [build the preview](#build): `mise run
+mobile:install` builds it and installs it on the connected phone.
 
-When a release includes it, open the release's `cagents-android-VERSION.apk`
-on your phone and tap the downloaded file. On Android 14 and later, if the
+Open the release's `cagents-android-VERSION.apk` on your phone and tap the
+downloaded file. On Android 14 and later, if the
 installer asks for permission, tap **Settings**, enable **Allow from this
 source**, then go back and tap **Install**. You can also find that permission
 under **Settings → Apps → Special app access → Install unknown apps**. Select

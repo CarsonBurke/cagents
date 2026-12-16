@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import { renderSitePage } from "../lib/page.js";
 import {
+  androidRelease,
   fetchReleases,
   loadCurated,
   publishedReleases,
@@ -120,6 +121,39 @@ test("drafts, prereleases and other tags are left out", () => {
   assert.deepEqual(publishedReleases(list), []);
   const tags = releaseNotes(curated, [...githubList, ...list]).map(({ tag }) => tag);
   assert.deepEqual(tags, curated.map(({ tag }) => tag));
+});
+
+test("the Android app comes from the newest published release that carries its APK", () => {
+  // A release carries the app with the versioned APK and its checksums.
+  const withApk = (tag, published_at, extra = {}) => published(tag, published_at, {
+    assets: [{ name: `cagents-android-${tag.slice(1)}.apk` }, { name: "SHA256SUMS-android" }],
+    ...extra,
+  });
+  const desktop = (tag, published_at) => published(tag, published_at, { assets: [{ name: "cagents-x86_64.AppImage" }] });
+  const latest = desktop("v0.2.20", "2026-12-20T00:00:00Z");
+  const list = [
+    latest,
+    withApk("v0.3.0", "2026-12-21T00:00:00Z", { draft: true }),
+    withApk("v0.2.21", "2026-12-21T00:00:00Z", { prerelease: true }),
+    desktop("v0.2.19", "2026-12-18T00:00:00Z"),
+    withApk("v0.2.18", "2026-12-16T00:00:00Z"),
+    published("v0.2.17", "2026-12-15T00:00:00Z", { assets: [{ name: "cagents-android-0.2.17.apk" }] }),
+    withApk("v0.2.10", "2026-12-01T00:00:00Z"),
+    // GitHub lists by creation, not by version.
+    withApk("v0.2.9", "2026-12-17T00:00:00Z"),
+  ];
+  assert.equal(androidRelease(list, latest).tag_name, "v0.2.18");
+  // A latest release with the APK wins, even when the list predates it.
+  const newest = withApk("v0.2.22", "2026-12-22T00:00:00Z");
+  assert.equal(androidRelease(list, newest), newest);
+  // A list without any APK offers none; so does one with only an unfinished upload.
+  assert.equal(androidRelease([latest], latest), null);
+  const uploading = withApk("v0.2.18", "2026-12-16T00:00:00Z", { assets: [{ name: "cagents-android-0.2.18.apk", state: "new" }, { name: "SHA256SUMS-android" }] });
+  assert.equal(androidRelease([latest, uploading], latest), null);
+  // Without the list, only the latest release is known.
+  assert.equal(androidRelease(null, latest), null);
+  assert.equal(androidRelease(null, newest), newest);
+  assert.equal(androidRelease(null, null), null);
 });
 
 test("a summary that lands before its release is published waits for it", () => {

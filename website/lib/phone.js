@@ -308,20 +308,29 @@ export function renderPhoneFigure() {
           <div class="phone-frame" role="img" aria-label="${escapeHtml(phoneAlt())}">${phoneScreen()}</div>`;
 }
 
-// How to get the app: the APK from the latest release when it carries one
-// (scripts/package-android), else the preview build from the repository,
-// which is how it ships until a release does.
-export function renderAndroidInstall(release) {
-  const download = androidDownload(release);
+// How to get the app: the APK from `android`, the newest release that
+// carries one (scripts/package-android; releases.js's androidRelease), else
+// the preview build from the repository. `latest` is the latest release,
+// which says whether the APK is from an older one.
+export function renderAndroidInstall(android, latest) {
+  const download = androidDownload(android);
   if (download) {
     const apk = `cagents-android-${download.version}.apk`;
+    const newest = releaseVersion(latest);
+    // Not every release carries the APK, so it can be older than the latest.
+    const source = newest && newest !== download.version
+      ? `Version ${escapeHtml(download.version)} of the app is in the cagents
+            ${escapeHtml(download.version)} release, as an APK for Android 10
+            or newer. Not every release includes the app, and the latest,
+            ${escapeHtml(newest)}, doesn't. The app isn't in an app store.`
+      : `Version ${escapeHtml(download.version)} of the app is in the latest
+            cagents release, as an APK for Android 10 or newer. It isn't in an
+            app store.`;
     return `<header class="section-head">
           <h2 id="install-title">Get the app</h2>
           <p class="section-lede">
-            Version ${escapeHtml(download.version)} of the app is in the
-            latest cagents release, as an APK for Android 10 or newer. It
-            isn't in an app store. To update, install a newer APK over it:
-            Android keeps your pairings.
+            ${source} To update, install a newer APK over it: Android keeps
+            your pairings.
           </p>
         </header>
         <div class="commands">
@@ -337,9 +346,9 @@ export function renderAndroidInstall(release) {
           </div>
         </div>`;
   }
-  const latest = releaseVersion(release);
-  const status = latest
-    ? `The latest cagents release, ${escapeHtml(latest)}, doesn't include the app yet, and it isn't in an app store.`
+  const version = releaseVersion(latest);
+  const status = version
+    ? `The latest cagents release, ${escapeHtml(version)}, doesn't include the app yet, and it isn't in an app store.`
     : `The app isn't in an app store. When a cagents release includes it, this page will link its APK.`;
   return `<header class="section-head">
           <h2 id="install-title">Build the app</h2>
@@ -368,4 +377,4 @@ export function renderAndroidInstall(release) {
 
 // The page's primary action: the APK when a release has one, the build
 // otherwise. Both lead to the install section.
-export const androidAction = (release) => ({ href: "#install", label: androidDownload(release) ? "Get the app" : "Build the app" });
+export const androidAction = ({ android }) => ({ href: "#install", label: androidDownload(android) ? "Get the app" : "Build the app" });

@@ -5,6 +5,7 @@ import { readFileSync } from "node:fs";
 import { SITE } from "./downloads.js";
 import { escapeHtml } from "./html.js";
 import { renderArrowLinks } from "./links.js";
+import { androidDownload } from "./release.js";
 import { pageMetadata } from "./seo.js";
 
 const repository = "https://github.com/CarsonBurke/cagents";
@@ -74,6 +75,15 @@ export function publishedReleases(list) {
       && typeof release.tag_name === "string" && STABLE_TAG.test(release.tag_name)
       && typeof release.published_at === "string" && !Number.isNaN(Date.parse(release.published_at)),
   );
+}
+
+// The release the Android app's page links: the newest published release
+// that carries the APK (androidDownload). Building the APK is costly, so only
+// some releases do. `published` is GitHub's list, or null when it couldn't be
+// read, when only `latest`, the latest release, is known to carry it or not.
+export function androidRelease(published, latest) {
+  const candidates = published === null ? [latest] : publishedReleases([latest, ...published]);
+  return candidates.filter(androidDownload).sort((a, b) => compareVersions(a.tag_name, b.tag_name))[0] ?? null;
 }
 
 // The releases the page lists, newest first. `published` is GitHub's list, or
