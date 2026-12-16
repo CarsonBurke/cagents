@@ -11,6 +11,7 @@ const ICONS = {
   phone: `<rect x="4" y="1.5" width="8" height="13" rx="1.75" /><path d="M7 12h2" />`,
   cli: `<path d="M2.5 4.5 5.5 8l-3 3.5M7.5 11.5h6" />`,
   agents: `<rect x="1.5" y="2.5" width="13" height="11" rx="1.5" /><path d="M6 2.5v11M10.25 2.5v11" />`,
+  download: `<path d="M8 2v8M4.75 7 8 10.25 11.25 7" /><path d="M2.75 11v1.75c0 .7.55 1.25 1.25 1.25h8c.7 0 1.25-.55 1.25-1.25V11" />`,
   chevron: `<path d="m4 6 4 4 4-4" />`,
   menu: `<path d="M2.5 4.5h11M2.5 8h11M2.5 11.5h11" />`,
   close: `<path d="m3.5 3.5 9 9M12.5 3.5l-9 9" />`,

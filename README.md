@@ -4,7 +4,7 @@
 
 <h1 align="center">cagents</h1>
 
-<p align="center"><strong>Your coding agents and accounts in one window</strong></p>
+<p align="center"><strong>All your agents and accounts in one window</strong></p>
 
 <p align="center">
   <a href="https://cagents.carsonburke.com/">Website</a> ·
@@ -20,9 +20,8 @@
   <img src="website/renders/hero-dark.webp" width="1245" alt="A cagents channel where Claude Code, working to its pinned plan, adds webhook retries with backoff while Codex reviews the change, beside the project sidebar and each account's remaining allowance.">
 </picture>
 
-The development environment built around agents. Run Claude Code,
-Codex and the rest side by side on every account you have, with
-their terminals, diffs and pull requests a keystroke away.
+Run Claude Code, Codex and the rest side by side on every account
+you have, with your terminals and PRs.
 
 Each account keeps its own allowance. Claude Code, Codex, Antigravity, Muse
 and Oh My Pi share one native app, across repositories and Git worktrees.
