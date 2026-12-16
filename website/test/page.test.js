@@ -411,3 +411,15 @@ test("a framed capture is capped at its natural size, keeping the figure's own s
   assert.equal(width('<figure class="shot" style="margin: 0"><!--screenshot:one--></figure>'), '<figure class="shot" style="margin: 0; --natural-width: 400px">');
   assert.equal(width('<figure data-class="shot"><!--screenshot:one--></figure>'), '<figure data-class="shot">');
 });
+
+test("a section's points split evenly into columns: three, four or six of them", () => {
+  let checked = 0;
+  for (const html of [page, ...otherPages]) {
+    for (const [, list] of html.matchAll(/<section class="section"[^>]*>\s*<header class="section-head">(?:(?!<\/section>)[\s\S])*?<ul class="points">([\s\S]*?)<\/ul>/g)) {
+      const count = list.match(/<li>/g).length;
+      assert.ok([3, 4, 6].includes(count), `a list of ${count} points leaves a lone column: ${list.slice(0, 80)}`);
+      checked += 1;
+    }
+  }
+  assert.ok(checked >= 20, `checked only ${checked} lists`);
+});

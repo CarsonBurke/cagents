@@ -56,7 +56,8 @@
   --band: var(--bg-deep);
   --glow: 9%;
   --shadow: 0 1px 0 rgb(255 255 255 / 0.04) inset, 0 24px 60px -20px rgb(0 0 0 / 0.7);
-  --radius: 12px;
+  /* The app's radii are 4, 6, 10 and 14px; cards and panels take 10. */
+  --radius: 10px;
   --page: min(1240px, 100% - 2 * var(--gutter));
   --gutter: clamp(1rem, 4vw, 2.5rem);
   --section-space: clamp(5rem, 10vw, 8rem);
@@ -91,6 +92,7 @@
     --stage-line: transparent;
     --band: #1c1d20;
     --glow: 0%;
+    --well: 0.065;
     --shadow: 0 1px 2px rgb(23 27 36 / 0.08), 0 24px 50px -24px rgb(23 27 36 / 0.4);
   }
 
@@ -217,19 +219,28 @@ pre {
   font-size: 0.88em;
 }
 
+/* As the app draws them: inline code on a borderless wash of the text
+   colour, and a key as a faintly outlined cap in the interface font. */
 :not(pre) > code,
 kbd {
-  padding: 0.1em 0.4em;
+  padding: 0.1em 0.35em;
   -webkit-box-decoration-break: clone;
   box-decoration-break: clone;
-  border: 1px solid var(--line-strong);
-  border-radius: 5px;
-  background: var(--surface-raised);
-  color: var(--code);
+  border-radius: 4px;
+}
+
+:not(pre) > code {
+  background: color-mix(in srgb, var(--text) 10%, transparent);
+  color: inherit;
 }
 
 kbd {
-  border-bottom-width: 2px;
+  padding-inline: 0.4em;
+  border: 1px solid color-mix(in srgb, var(--text) 28%, transparent);
+  background: color-mix(in srgb, var(--text) 6%, transparent);
+  color: var(--text);
+  font-family: var(--sans);
+  font-size: 0.8em;
   white-space: nowrap;
 }
 
@@ -430,10 +441,8 @@ kbd + kbd {
 .menu-heading {
   margin: 0 0 0.375rem 0.625rem;
   color: var(--muted);
-  font-size: 0.75rem;
-  font-weight: 700;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
+  font-size: 0.8125rem;
+  font-weight: 600;
 }
 
 .menu-group ul {
@@ -447,7 +456,7 @@ kbd + kbd {
   align-items: start;
   gap: 0.75rem;
   padding: 0.625rem;
-  border-radius: 10px;
+  border-radius: 6px;
   color: var(--text);
   text-decoration: none;
   transition: background-color 120ms ease;
@@ -522,8 +531,8 @@ kbd + kbd {
   min-width: 2.5rem;
   min-height: 2.5rem;
   padding: 0.3rem 0.6rem;
-  border: 1px solid var(--line-strong);
-  border-radius: 8px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
   background: var(--surface);
   color: var(--text);
   font: 600 0.9375rem/1 var(--sans);
@@ -689,9 +698,9 @@ html:has(.nav-sheet[open]) {
   justify-content: center;
   min-height: 2.75rem;
   padding: 0.6rem 1.35rem;
-  border: 1px solid var(--line-strong);
-  border-radius: 10px;
-  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--text) 7%, var(--bg));
   color: var(--text);
   font-weight: 600;
   text-decoration: none;
@@ -713,7 +722,6 @@ html:has(.nav-sheet[open]) {
 .button.compact {
   min-height: 2.25rem;
   padding: 0.3rem 0.9rem;
-  border-radius: 8px;
   font-size: 0.9375rem;
 }
 
@@ -852,8 +860,9 @@ html:has(.nav-sheet[open]) {
   display: inline-flex;
   padding: 3px;
   border: 1px solid var(--line);
-  border-radius: 999px;
-  background: var(--surface);
+  border-radius: 9px;
+  /* The app's recessed well: black at 30% in dark, 6.5% in light. */
+  background: rgb(0 0 0 / var(--well, 0.3));
 }
 
 .compare-switch[hidden] {
@@ -871,7 +880,7 @@ html:has(.nav-sheet[open]) {
   min-width: 6.5rem;
   padding: 0.4rem 1rem;
   border: 0;
-  border-radius: 999px;
+  border-radius: 6px;
   background: none;
   color: var(--muted);
   font: inherit;
@@ -882,6 +891,7 @@ html:has(.nav-sheet[open]) {
 }
 
 .compare-switch button:hover {
+  background: color-mix(in srgb, var(--text) 6%, transparent);
   color: var(--text);
 }
 
@@ -1027,8 +1037,8 @@ html:has(.screenshot-viewer[open]) {
 .viewer-controls button {
   min-height: 2.5rem;
   padding: 0.35rem 0.9rem;
-  border: 1px solid var(--line-strong);
-  border-radius: 8px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
   background: var(--surface-raised);
   color: var(--text);
   font: inherit;
@@ -1133,16 +1143,16 @@ html:has(.screenshot-viewer[open]) {
 }
 
 
+/* A status label, as the app draws one: its tone over an 18% wash of it,
+   with no border. */
 .tag {
-  padding: 0.05rem 0.45rem;
-  border: 1px solid var(--line-strong);
-  border-radius: 999px;
+  padding: 0.0625rem 0.375rem;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--muted) 18%, transparent);
   color: var(--muted);
-  font-size: 0.6875rem;
-  font-weight: 700;
-  letter-spacing: 0.06em;
-  line-height: 1.5;
-  text-transform: uppercase;
+  font-size: 0.75rem;
+  font-weight: 400;
+  line-height: 1.45;
 }
 
 /* The hero capture rises out of the page onto a full-width band. */
@@ -1345,10 +1355,8 @@ main > .section:has(+ .closing) {
   gap: 0.5rem;
   margin-bottom: 1rem;
   color: var(--accent-text);
-  font-size: 0.8125rem;
-  font-weight: 700;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
+  font-size: 0.9375rem;
+  font-weight: 600;
 }
 
 .eyebrow-icon {
@@ -1374,10 +1382,8 @@ main > .section:has(+ .closing) {
 .specs dt {
   margin-bottom: 0.5rem;
   color: var(--muted);
-  font-size: 0.75rem;
-  font-weight: 700;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
+  font-size: 0.8125rem;
+  font-weight: 600;
 }
 
 .specs dd {
@@ -1411,10 +1417,8 @@ main > .section:has(+ .closing) {
 
 .support-table thead th {
   color: var(--muted);
-  font-size: 0.75rem;
-  font-weight: 700;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
+  font-size: 0.8125rem;
+  font-weight: 600;
 }
 
 .support-table tbody th {
@@ -1799,7 +1803,8 @@ main > .section:has(+ .closing) {
 pre {
   margin: 0;
   padding: 1rem 1.15rem;
-  border-radius: 8px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
   background: var(--bg-deep);
   color: var(--code);
   line-height: 1.6;
@@ -1853,52 +1858,69 @@ pre {
   font-size: clamp(1.0625rem, 0.4vw + 1rem, 1.25rem);
 }
 
-/* A list of concrete things, each marked with the accent's check. */
-.checklist {
+/*
+ * The concrete things a section promises: each a short heading over a
+ * sentence or two, divided by hairlines. Beside a capture they stack; under
+ * a section heading they run in columns.
+ */
+.points {
   display: grid;
-  gap: 1px;
-  overflow: hidden;
-  border: 1px solid var(--line);
-  border-radius: var(--radius);
-  background: var(--line);
+  margin: 1.75rem 0 0;
+  padding: 0;
+  list-style: none;
 }
 
-.checklist li {
-  display: grid;
-  grid-template-columns: 1.25rem minmax(0, 1fr);
-  gap: 0.875rem;
-  padding: 1.125rem 1.375rem;
-  background: var(--surface);
+.points li {
+  padding-block: 1.125rem;
+  border-top: 1px solid var(--line);
+}
+
+.points h3 {
+  margin: 0 0 0.3rem;
+  color: var(--text);
+  font-size: 1.0625rem;
+  font-weight: 600;
+  line-height: 1.4;
+  letter-spacing: 0;
+}
+
+.points p {
+  margin: 0;
   color: var(--muted);
   font-size: 0.975rem;
 }
 
-.checklist li::before {
-  content: "";
-  grid-area: 1 / 1;
-  height: 1.25rem;
-  margin-top: 0.15rem;
-  border-radius: 50%;
-  background: color-mix(in srgb, var(--coral) 16%, transparent);
+/* Columns that divide the list evenly: three across, four as two then
+   four, six as two then three. The tests keep every list to one of these. */
+.section > .points {
+  gap: 1.75rem clamp(1.5rem, 3vw, 2.5rem);
+  margin-top: 0;
 }
 
-/* The check, drawn in the link colour over its tinted disc. */
-.checklist li::after {
-  content: "";
-  grid-area: 1 / 1;
-  height: 1.25rem;
-  margin-top: 0.15rem;
-  background: var(--link);
-  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20'%3E%3Cpath d='m6 10.5 2.75 2.5L14 7.5' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") center / contain no-repeat;
+@media (min-width: 40rem) {
+  .section > .points:has(> li:nth-child(4)) {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
 }
 
-.checklist li > span {
-  grid-area: 1 / 2;
+@media (min-width: 48rem) {
+  .section > .points:has(> li:nth-child(3):last-child) {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
 }
 
-.checklist strong {
-  color: var(--text);
-  font-weight: 600;
+@media (min-width: 64rem) {
+  .section > .points:has(> li:nth-child(4):last-child) {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+
+  .section > .points:has(> li:nth-child(6):last-child) {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+.section > .points li {
+  padding-block: 1.375rem 0;
 }
 
 /* Downloads */
@@ -1962,15 +1984,12 @@ pre {
   top: 0;
   right: 1rem;
   translate: 0 -50%;
-  padding: 0.1rem 0.5rem;
-  border-radius: 999px;
-  background: var(--coral);
-  color: var(--on-coral);
-  font-size: 0.6875rem;
-  font-weight: 700;
-  letter-spacing: 0.06em;
-  line-height: 1.5;
-  text-transform: uppercase;
+  padding: 0.0625rem 0.375rem;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--coral) 18%, var(--surface));
+  color: var(--accent-text);
+  font-size: 0.75rem;
+  line-height: 1.45;
 }
 
 .downloads-more {
@@ -2088,10 +2107,8 @@ pre {
 .platform-card h3 {
   margin-top: 0.5rem;
   color: var(--muted);
-  font-size: 0.75rem;
-  font-weight: 700;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
+  font-size: 0.8125rem;
+  font-weight: 600;
 }
 
 .file-list {
@@ -2160,8 +2177,8 @@ pre {
   right: 0.5rem;
   min-height: 2rem;
   padding: 0.2rem 0.75rem;
-  border: 1px solid var(--line-strong);
-  border-radius: 8px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
   background: var(--surface);
   color: var(--text);
   font: 600 0.8125rem var(--sans);
@@ -2340,9 +2357,8 @@ main:has(> .closing:last-child) + .footer {
 }
 
 .release-meta h2 .tag {
-  border-color: var(--coral);
+  background: color-mix(in srgb, var(--coral) 18%, transparent);
   color: var(--accent-text);
-  letter-spacing: 0.06em;
 }
 
 .release-meta time {
@@ -2543,7 +2559,7 @@ main:has(> .closing:last-child) + .footer {
   min-width: 0;
   height: 30px;
   padding: 0 11px;
-  border-radius: 7px;
+  border-radius: 8px;
   color: var(--t-muted);
   white-space: nowrap;
 }
@@ -2673,7 +2689,7 @@ main:has(> .closing:last-child) + .footer {
   align-items: center;
   height: 33px;
   padding: 0 9px;
-  border-radius: 7px;
+  border-radius: 8px;
 }
 
 .a-title {
@@ -2692,13 +2708,13 @@ main:has(> .closing:last-child) + .footer {
   display: inline-grid;
   place-items: center;
   min-width: 18px;
-  height: 18px;
+  height: 16px;
   padding: 0 5px;
-  border-radius: 9px;
+  border-radius: 8px;
   background: var(--t-accent);
   color: var(--t-bg);
-  font-size: 11px;
-  font-weight: 700;
+  font-size: 10.5px;
+  font-weight: 600;
 }
 
 .a-ask .i {
@@ -2767,7 +2783,7 @@ main:has(> .closing:last-child) + .footer {
 .a-chat code {
   padding: 1px 5px;
   border-radius: 4px;
-  background: var(--t-code);
+  background: color-mix(in srgb, var(--t-fg) 10%, var(--t-bg));
   font: 12.5px var(--mono);
 }
 
@@ -2801,9 +2817,9 @@ main:has(> .closing:last-child) + .footer {
 .a-user {
   align-self: flex-end;
   max-width: 82%;
-  padding: 8px 14px;
+  padding: 8px 12px;
   border-radius: 10px;
-  background: color-mix(in srgb, var(--t-accent) 16%, var(--t-bg));
+  background: color-mix(in srgb, var(--t-accent) 14%, var(--t-bg));
 }
 
 .a-tool {
@@ -2821,7 +2837,8 @@ main:has(> .closing:last-child) + .footer {
   margin: 0;
   color: var(--t-syn-plain);
   padding: 12px 15px;
-  border-radius: 8px;
+  border-radius: 6px;
+  box-shadow: 0 0 0 1px var(--t-line) inset;
   background: var(--t-code);
   font: 13px/1.55 var(--mono);
 }
@@ -2941,7 +2958,7 @@ main:has(> .closing:last-child) + .footer {
   display: grid;
   gap: 10px;
   padding: 12px 14px;
-  border-radius: 9px;
+  border-radius: 10px;
   background: var(--t-surface);
   box-shadow: 0 0 0 1px var(--t-line) inset;
 }
@@ -2965,7 +2982,7 @@ main:has(> .closing:last-child) + .footer {
 
 .a-field {
   padding: 8px 12px;
-  border-radius: 8px;
+  border-radius: 6px;
   background: var(--t-bg);
   box-shadow: 0 0 0 1px var(--t-line) inset;
   color: var(--t-muted);
@@ -3150,7 +3167,7 @@ main:has(> .closing:last-child) + .footer {
   box-shadow: 0 0 0 2px var(--t-surface);
   color: var(--t-fg);
   font-size: 9px;
-  font-weight: 700;
+  font-weight: 600;
 }
 
 .a-approval {
@@ -3175,8 +3192,8 @@ main:has(> .closing:last-child) + .footer {
 }
 
 .a-button {
-  padding: 5px 14px;
-  border-radius: 7px;
+  padding: 5px 12px;
+  border-radius: 6px;
   background: var(--t-selected);
   font-size: 13px;
   font-weight: 600;
@@ -3259,8 +3276,8 @@ main:has(> .closing:last-child) + .footer {
   display: grid;
   gap: 2px;
   width: 310px;
-  padding: 6px;
-  border-radius: 11px;
+  padding: 4px;
+  border-radius: 10px;
   background: color-mix(in srgb, var(--t-fg) 6%, var(--t-bg));
   box-shadow:
     0 0 0 1px var(--t-line),
@@ -3288,7 +3305,7 @@ main:has(> .closing:last-child) + .footer {
   gap: 10px;
   align-items: center;
   padding: 7px 10px;
-  border-radius: 7px;
+  border-radius: 6px;
 }
 
 .a-window .a-menu button:is(:hover, :focus) {
