@@ -5581,7 +5581,7 @@ impl Cagents {
         // The project the pane is shown in keeps its channels at hand; other
         // projects' channels are one picker away rather than lengthening the
         // menu with every project's.
-        let destinations = self.pane_move_destinations(id);
+        let destinations = self.pane_move_labeled_destinations(id, false);
         // A pane shown away from the project it works in can always go back,
         // even when that project has no channel left to take it.
         let back = self.pane_move_back_project(id).and_then(|project| {
@@ -5602,11 +5602,11 @@ impl Cagents {
         let shown_in = self.pane_move_shown_in(id);
         let (here, elsewhere): (Vec<_>, Vec<_>) = destinations
             .into_iter()
-            .partition(|channel| Some(channel.repository.as_path()) == shown_in);
+            .partition(|(channel, _)| Some(channel.repository.as_path()) == shown_in);
         if here.len() <= 5 {
-            entries.extend(here.into_iter().map(|channel| {
+            entries.extend(here.into_iter().map(|(channel, label)| {
                 widget::menu::Item::Button(
-                    format!("Move to {}", self.pane_move_destination_label(id, channel)),
+                    format!("Move to {label}"),
                     None,
                     PaneMenu(id, PaneMenuCommand::MoveTo(channel.id)),
                 )

@@ -416,30 +416,7 @@ fn entry_category(message: &Message) -> char {
 }
 
 fn entry_key(message: &Message) -> Option<String> {
-    match message {
-        Message::RunCommand(command) => SettingsField::SHORTCUTS
-            .iter()
-            .position(|field| field.shortcut_action() == Some(*command))
-            .and_then(|index| KeyboardShortcuts::action_names().get(index))
-            .map(|name| format!("command:{name}")),
-        Message::Palette(Action::FocusPane(id))
-        | Message::Slots(slots::Action::Choose { card: id, .. }) => Some(format!("pane:{id}")),
-        Message::Sidebar(SidebarAction::ActivateRow(activation)) => workspace_key(activation.row()),
-        Message::ResumeConversation(resume_ui::Action::Open) => {
-            Some("command:resume_conversation".into())
-        }
-        Message::Sidebar(SidebarAction::OpenWork) => Some("command:open_work".into()),
-        Message::Palette(Action::SavedCommand(command_run::Action::Choose(id))) => {
-            Some(format!("saved-command:{id}"))
-        }
-        Message::Palette(Action::SavedCommand(command_run::Action::New)) => {
-            Some("command:new_saved_command".into())
-        }
-        Message::Palette(Action::SavedCommand(command_run::Action::Manage)) => {
-            Some("command:manage_saved_commands".into())
-        }
-        _ => None,
-    }
+    RecentKey::from_message(message).map(RecentKey::to_key)
 }
 
 pub(super) fn workspace_key(row: SelectionRow) -> Option<String> {
@@ -448,6 +425,141 @@ pub(super) fn workspace_key(row: SelectionRow) -> Option<String> {
         SelectionRow::Channel(id) => Some(format!("channel:{id}")),
         SelectionRow::Project(id) => Some(format!("folder:{id}")),
         SelectionRow::Card(_) => None,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum RecentKey {
+    Command(Command),
+    Pane(CardId),
+    Worktree(crate::model::WorktreeId),
+    Channel(crate::model::ChannelId),
+    Folder(ProjectId),
+    ResumeConversation,
+    OpenWork,
+    SavedCommand(uuid::Uuid),
+    NewSavedCommand,
+    ManageSavedCommands,
+}
+
+impl RecentKey {
+    fn to_key(self) -> String {
+        match self {
+            Self::Command(command) => {
+                let index = SettingsField::SHORTCUTS
+                    .iter()
+                    .position(|field| field.shortcut_action() == Some(command))
+                    .expect("RecentKey::Command came from SettingsField::SHORTCUTS");
+                let name = KeyboardShortcuts::action_names()[index];
+                format!("command:{name}")
+            }
+            Self::Pane(id) => format!("pane:{id}"),
+            Self::Worktree(id) => format!("worktree:{id}"),
+            Self::Channel(id) => format!("channel:{id}"),
+            Self::Folder(id) => format!("folder:{id}"),
+            Self::ResumeConversation => "command:resume_conversation".into(),
+            Self::OpenWork => "command:open_work".into(),
+            Self::SavedCommand(id) => format!("saved-command:{id}"),
+            Self::NewSavedCommand => "command:new_saved_command".into(),
+            Self::ManageSavedCommands => "command:manage_saved_commands".into(),
+        }
+    }
+    fn from_message(message: &Message) -> Option<Self> {
+        match message {
+            Message::RunCommand(command) => SettingsField::SHORTCUTS
+                .iter()
+                .position(|field| field.shortcut_action() == Some(*command))
+                .and_then(|index| KeyboardShortcuts::action_names().get(index))
+                .map(|_| Self::Command(*command)),
+            Message::Palette(Action::FocusPane(id))
+            | Message::Slots(slots::Action::Choose { card: id, .. }) => Some(Self::Pane(*id)),
+            Message::Sidebar(SidebarAction::ActivateRow(activation)) => match activation.row() {
+                SelectionRow::Worktree(_, id) => Some(Self::Worktree(id)),
+                SelectionRow::Channel(id) => Some(Self::Channel(id)),
+                SelectionRow::Project(id) => Some(Self::Folder(id)),
+                SelectionRow::Card(_) => None,
+            },
+            Message::ResumeConversation(resume_ui::Action::Open) => Some(Self::ResumeConversation),
+            Message::Sidebar(SidebarAction::OpenWork) => Some(Self::OpenWork),
+            Message::Palette(Action::SavedCommand(command_run::Action::Choose(id))) => {
+                Some(Self::SavedCommand(*id))
+            }
+            Message::Palette(Action::SavedCommand(command_run::Action::New)) => {
+                Some(Self::NewSavedCommand)
+            }
+            Message::Palette(Action::SavedCommand(command_run::Action::Manage)) => {
+                Some(Self::ManageSavedCommands)
+            }
+            _ => None,
+        }
+    }
+
+    fn parse(key: &str) -> Option<Self> {
+        let parse_uuid = |value: &str| {
+            let id = uuid::Uuid::parse_str(value).ok()?;
+            (id.to_string() == value).then_some(id)
+        };
+        if let Some(name) = key.strip_prefix("command:") {
+            return match name {
+                "resume_conversation" => Some(Self::ResumeConversation),
+                "open_work" => Some(Self::OpenWork),
+                "new_saved_command" => Some(Self::NewSavedCommand),
+                "manage_saved_commands" => Some(Self::ManageSavedCommands),
+                _ => KeyboardShortcuts::action_names()
+                    .iter()
+                    .position(|candidate| *candidate == name)
+                    .and_then(|index| SettingsField::SHORTCUTS.get(index))
+                    .and_then(|field| field.shortcut_action())
+                    .map(Self::Command),
+            };
+        }
+        if let Some(id) = key.strip_prefix("pane:") {
+            return parse_uuid(id).map(CardId::from_uuid).map(Self::Pane);
+        }
+        if let Some(id) = key.strip_prefix("worktree:") {
+            return parse_uuid(id)
+                .map(crate::model::WorktreeId::from_uuid)
+                .map(Self::Worktree);
+        }
+        if let Some(id) = key.strip_prefix("channel:") {
+            return parse_uuid(id)
+                .map(crate::model::ChannelId::from_uuid)
+                .map(Self::Channel);
+        }
+        if let Some(id) = key.strip_prefix("folder:") {
+            return parse_uuid(id).map(ProjectId::from_uuid).map(Self::Folder);
+        }
+        if let Some(id) = key.strip_prefix("saved-command:") {
+            return parse_uuid(id).map(Self::SavedCommand);
+        }
+        None
+    }
+}
+
+/// Pre-parsed recent ranks (at most 24 entries) so ranking thousands of
+/// palette candidates never allocates per-entry formatted key strings.
+struct RecentRanks {
+    ranks: HashMap<RecentKey, usize>,
+}
+
+impl RecentRanks {
+    fn from_recents(recents: &[String]) -> Self {
+        let mut ranks = HashMap::with_capacity(recents.len());
+        for (index, key) in recents.iter().enumerate() {
+            if let Some(parsed) = RecentKey::parse(key) {
+                ranks.entry(parsed).or_insert(index);
+            }
+        }
+        Self { ranks }
+    }
+
+    fn rank(&self, message: &Message) -> usize {
+        if self.ranks.is_empty() {
+            return usize::MAX;
+        }
+        RecentKey::from_message(message)
+            .and_then(|key| self.ranks.get(&key).copied())
+            .unwrap_or(usize::MAX)
     }
 }
 
@@ -466,14 +578,18 @@ fn match_score(label: &str, query: &str) -> Option<usize> {
 
 #[cfg(test)]
 fn match_score_lowered(label: &str, lowered_query: &str) -> Option<usize> {
-    score_lowered(&matching::lowercase(label), lowered_query)
+    let prepared = crate::search_match::PreparedQuery::new(lowered_query);
+    score_prepared(&matching::lowercase(label), &prepared)
 }
 
-/// How well an entry's lowercased search text matches a lowercased query.
-fn score_lowered(lowered_label: &str, lowered_query: &str) -> Option<usize> {
+/// How well an entry's lowercased search text matches a compiled lowercased query.
+fn score_prepared(
+    lowered_label: &str,
+    query: &crate::search_match::PreparedQuery<'_>,
+) -> Option<usize> {
     #[cfg(test)]
     SCORES.with(|scores| scores.set(scores.get() + 1));
-    crate::search_match::score(lowered_label, lowered_query)
+    query.score(lowered_label)
 }
 
 /// A result's label: what choosing it does, such as "Focus pane: ", and
@@ -762,22 +878,18 @@ impl Cagents {
                     return Task::none();
                 }
                 let elsewhere = matches!(action, Action::MovePaneElsewhere(_));
-                let task = self.update_palette(Action::Open);
-                self.palette.move_pane = Some(card);
-                self.palette.move_elsewhere = elsewhere;
-                self.refresh_palette();
-                self.capture_first_palette_entry();
-                task
+                self.show_palette_page_with_mode(String::new(), |palette| {
+                    palette.move_pane = Some(card);
+                    palette.move_elsewhere = elsewhere;
+                })
             }
             Action::PickSlotPane(pick) => {
                 if self.workspace_inputs_blocked() || !self.slots_shown() {
                     return Task::none();
                 }
-                let task = self.update_palette(Action::Open);
-                self.palette.slot_pick = Some(pick);
-                self.refresh_palette();
-                self.capture_first_palette_entry();
-                task
+                self.show_palette_page_with_mode(String::new(), |palette| {
+                    palette.slot_pick = Some(pick);
+                })
             }
             Action::Close => {
                 self.set_command_run_aside();
@@ -1179,7 +1291,7 @@ impl Cagents {
                 return None;
             }
             if is_escape_press(event) {
-                return Some((self.cancel_palette_recording(), Projection::Full));
+                return Some((self.cancel_palette_recording(), self.palette_projection()));
             }
             // A pending Reassign is reached with the keyboard: Tab and
             // Shift+Tab move focus to it rather than being recorded, which
@@ -1288,13 +1400,16 @@ impl Cagents {
                 self.focused_pane(),
             )
         {
-            return Some((self.toggle_palette(command), Projection::Full));
+            return Some((self.toggle_palette(command), self.palette_projection()));
         }
         if let Some(answer) = self.command_run_key(event, captured) {
             return Some(answer);
         }
         if is_escape_press(event) {
-            return Some((self.update_palette(Action::Close), Projection::Full));
+            return Some((
+                self.update_palette(Action::Close),
+                self.palette_projection(),
+            ));
         }
         // Tab and Shift+Tab step the selection, as Down and Up do; focus
         // stays in the search field.
@@ -1458,13 +1573,33 @@ impl Cagents {
         self.return_recorder_focus()
     }
 
+    /// Palette-local transitions update only `self.palette` (and close any
+    /// chrome popup); unless the update tail must close or commit pending
+    /// work, they leave every projected workspace surface untouched.
+    pub(super) fn palette_projection(&self) -> Projection {
+        if self.update_tail_may_close_or_commit() {
+            Projection::Full
+        } else {
+            Projection::Unchanged
+        }
+    }
+
     /// Opens the palette's results on `query`, from closed or from any of
     /// its other pages, with the keyboard in its field.
     fn show_palette_page(&mut self, query: String) -> Task<Message> {
+        self.show_palette_page_with_mode(query, |_| {})
+    }
+
+    fn show_palette_page_with_mode(
+        &mut self,
+        query: String,
+        configure: impl FnOnce(&mut State),
+    ) -> Task<Message> {
         self.chrome_ui.close();
         self.set_command_run_aside();
         self.palette.open_page(query);
         self.palette.reset_mode();
+        configure(&mut self.palette);
         self.refresh_palette();
         self.capture_first_palette_entry();
         let field = widget::Id::new("palette.query");
@@ -1646,10 +1781,11 @@ impl Cagents {
             return;
         }
         let moving = self.palette_is_picker();
+        let recents = RecentRanks::from_recents(&self.settings.palette_recents);
         self.palette.entries = self
-            .palette_candidates()
+            .palette_candidates(true)
             .into_iter()
-            .map(|candidate| self.palette_entry(candidate, moving, true))
+            .map(|candidate| self.palette_entry(candidate, moving, true, &recents))
             .collect();
         self.filter_palette();
     }
@@ -1677,15 +1813,9 @@ impl Cagents {
         (label, detail, message): (String, Detail, Message),
         moving: bool,
         live_status: bool,
+        recents: &RecentRanks,
     ) -> Entry {
-        let recent = entry_key(&message)
-            .and_then(|key| {
-                self.settings
-                    .palette_recents
-                    .iter()
-                    .position(|recent| *recent == key)
-            })
-            .unwrap_or(usize::MAX);
+        let recent = recents.rank(&message);
         let common = match message {
             Message::RunCommand(Command::NewTerminal) => 0,
             Message::RunCommand(Command::NewThread) => 1,
@@ -1723,6 +1853,7 @@ impl Cagents {
         let (category, query) =
             palette_mode_query(self.palette.query.as_deref().unwrap_or(""), moving);
         let query = matching::lowercase(query);
+        let prepared = crate::search_match::PreparedQuery::new(&query);
         let mut scored: Vec<_> = entries
             .iter()
             .enumerate()
@@ -1730,7 +1861,7 @@ impl Cagents {
                 if category.is_some_and(|category| entry.category != category) {
                     return None;
                 }
-                let score = score_lowered(&entry.search, &query)?;
+                let score = score_prepared(&entry.search, &prepared)?;
                 Some(((score, entry.rank.0, entry.rank.1), index))
             })
             .collect();
@@ -1811,7 +1942,10 @@ impl Cagents {
         )
     }
 
-    fn palette_pane_rows(&self) -> Vec<(CardId, String, Cow<'static, str>, &'static str)> {
+    fn palette_pane_rows(
+        &self,
+        live_status: bool,
+    ) -> Vec<(CardId, String, Cow<'static, str>, Detail)> {
         // All lookups live for this immutable entry build. Preserve each
         // resolver's first match without scanning memberships for every pane.
         let mut cards = HashMap::new();
@@ -1930,18 +2064,23 @@ impl Cagents {
                 // A checkout names where a shell is, so its title need not.
                 let title = self.titled_beside_place(card, title, checkout).to_owned();
                 let place = place.unwrap_or(Cow::Borrowed("Global"));
-                (card.id, title, place, self.palette_pane_status(card.id))
+                let detail = if live_status {
+                    Detail::PaneStatus(card.id)
+                } else {
+                    self.palette_pane_status(card.id).into()
+                };
+                (card.id, title, place, detail)
             })
             .collect()
     }
 
-    fn palette_pane_entries(&self) -> Vec<(String, Detail, Message)> {
-        self.palette_pane_rows()
+    fn palette_pane_entries(&self, live_status: bool) -> Vec<(String, Detail, Message)> {
+        self.palette_pane_rows(live_status)
             .into_iter()
-            .map(|(id, title, place, status)| {
+            .map(|(id, title, place, detail)| {
                 (
                     format!("Focus pane: {title} · {place}"),
-                    status.into(),
+                    detail,
                     Message::Palette(Action::FocusPane(id)),
                 )
             })
@@ -1981,11 +2120,11 @@ impl Cagents {
     /// The results the query matches, best first, built afresh from the
     /// workspace rather than read from what the palette keeps.
     pub(super) fn palette_entries(&self) -> Vec<(String, String, Message)> {
-        self.filter_palette_entries(self.palette_candidates())
+        self.filter_palette_entries(self.palette_candidates(false))
     }
 
     /// Everything the palette can offer, unranked.
-    fn palette_candidates(&self) -> Vec<(String, Detail, Message)> {
+    fn palette_candidates(&self, live_status: bool) -> Vec<(String, Detail, Message)> {
         // The projection oracle's own full projection builds them too.
         #[cfg(test)]
         if !super::projection_oracle::verifying() {
@@ -1995,7 +2134,7 @@ impl Cagents {
             return self.pane_move_palette_entries(card);
         }
         if let Some(pick) = self.palette.slot_pick {
-            return self.slot_pick_palette_entries(pick);
+            return self.slot_pick_palette_entries(pick, live_status);
         }
         let mut entries: Vec<_> = workspace_widget::GLOBAL_SHORTCUT_DESCRIPTORS
             .iter()
@@ -2087,7 +2226,7 @@ impl Cagents {
             "Edit, remove and approve commands".into(),
             Message::Palette(Action::SavedCommand(command_run::Action::Manage)),
         ));
-        entries.extend(self.palette_pane_entries());
+        entries.extend(self.palette_pane_entries(live_status));
         if let Some(card) = self.workspace.focused() {
             entries.extend(self.pane_move_palette_entries(card));
         }
@@ -2122,10 +2261,14 @@ impl Cagents {
     /// The slot picker's results: every open pane no slot shows, with its
     /// title leading and its channel/project origin deduplicated so a primary
     /// chat never repeats its own channel name ("Title · Title · project").
-    fn slot_pick_palette_entries(&self, pick: slots::Pick) -> Vec<(String, Detail, Message)> {
-        self.palette_pane_rows()
+    fn slot_pick_palette_entries(
+        &self,
+        pick: slots::Pick,
+        live_status: bool,
+    ) -> Vec<(String, Detail, Message)> {
+        self.palette_pane_rows(live_status)
             .into_iter()
-            .filter_map(|(card, title, _place, status)| {
+            .filter_map(|(card, title, _place, detail)| {
                 if self.slots.contains(card) || self.closes_out_of_sight(card) {
                     return None;
                 }
@@ -2135,7 +2278,7 @@ impl Cagents {
                 };
                 Some((
                     formatted,
-                    status.into(),
+                    detail,
                     Message::Slots(slots::Action::Choose { pick, card }),
                 ))
             })
@@ -2210,17 +2353,12 @@ impl Cagents {
     }
 
     fn pane_move_palette_entries(&self, card: CardId) -> Vec<(String, Detail, Message)> {
-        let shown_in = self.pane_move_shown_in(card);
         let elsewhere = self.palette.move_pane == Some(card) && self.palette.move_elsewhere;
-        self.pane_move_destinations(card)
+        self.pane_move_labeled_destinations(card, elsewhere)
             .into_iter()
-            .filter(|channel| !elsewhere || Some(channel.repository.as_path()) != shown_in)
-            .map(|channel| {
+            .map(|(channel, label)| {
                 (
-                    format!(
-                        "Move pane to channel: {}",
-                        self.pane_move_destination_label(card, channel)
-                    ),
+                    format!("Move pane to channel: {label}"),
                     String::new().into(),
                     Message::MovePaneToChannel {
                         card,
@@ -2236,9 +2374,10 @@ impl Cagents {
         entries: Vec<(String, Detail, Message)>,
     ) -> Vec<(String, String, Message)> {
         let moving = self.palette_is_picker();
+        let recents = RecentRanks::from_recents(&self.settings.palette_recents);
         let entries: Vec<_> = entries
             .into_iter()
-            .map(|entry| self.palette_entry(entry, moving, false))
+            .map(|entry| self.palette_entry(entry, moving, false, &recents))
             .collect();
         let matches = self.palette_matches(&entries);
         let mut entries: Vec<_> = entries.into_iter().map(Some).collect();
@@ -2294,12 +2433,17 @@ impl Cagents {
         }
         let query = self.palette.query.as_ref()?;
         let selected = self.selected_palette_index();
+        let selected_entry =
+            selected.map(|index| &self.palette.entries[self.palette.matches[index]]);
         let moving = self.palette_is_picker();
         let (_, needle) = palette_mode_query(query, moving);
-        let highlighted = selected
-            .and_then(|index| self.palette.results().nth(index))
+        let highlighted = selected_entry
             .and_then(|entry| entry.identity.as_ref())
             .map(EntryIdentity::widget_id);
+        let selected_is_saved_command = matches!(
+            selected_entry.and_then(|entry| entry.identity.as_ref()),
+            Some(EntryIdentity::SavedCommand(_))
+        );
         let count = self.palette.matches.len();
         // Only the rows in and near view are built, so a palette of
         // thousands of panes and workspaces costs what one of ten does, on
@@ -2353,7 +2497,7 @@ impl Cagents {
             results_id(),
             "Results",
         );
-        let keys = if self.selected_saved_command().is_some() {
+        let keys = if selected_is_saved_command {
             crate::interaction::key_hints([
                 (&["Up", "Down"][..], "choose"),
                 (&["Enter"][..], "run"),
@@ -3737,6 +3881,7 @@ mod tests {
     fn the_keyboard_scrolls_the_results_it_builds_to_the_selection() {
         let mut app = super::super::tests::context_inspector_test_app(true);
         drop(app.update(Message::Palette(Action::Open)));
+        let recents = RecentRanks::from_recents(&app.settings.palette_recents);
         let entries: Vec<_> = (0..600)
             .map(|index| {
                 app.palette_entry(
@@ -3748,6 +3893,7 @@ mod tests {
                     ),
                     false,
                     false,
+                    &recents,
                 )
             })
             .collect();
@@ -3847,6 +3993,7 @@ mod tests {
         }
         let mut app = super::super::tests::context_inspector_test_app(true);
         drop(app.update(Message::Palette(Action::Open)));
+        let recents = RecentRanks::from_recents(&app.settings.palette_recents);
         let entries: Vec<_> = (0..5_000)
             .map(|index| {
                 app.palette_entry(
@@ -3857,6 +4004,7 @@ mod tests {
                     ),
                     false,
                     false,
+                    &recents,
                 )
             })
             .collect();
@@ -4089,6 +4237,7 @@ mod tests {
     fn typing_and_drawing_reuse_the_entries_the_palette_built() {
         super::super::projection_oracle::disable_settling();
         let mut app = settings_focus_fixture();
+        drop(app.project_workspace(false));
         drop(app.update(Message::Palette(Action::Open)));
         CANDIDATE_BUILDS.with(|builds| builds.set(0));
         for query in ["s", "se", "set", "se"] {
@@ -4603,7 +4752,7 @@ mod tests {
         durable.channels.push(named);
         app.worktree_owners.insert(primary, "/ignored-owner".into());
         let labels = |app: &Cagents| {
-            app.palette_pane_entries()
+            app.palette_pane_entries(false)
                 .into_iter()
                 .filter_map(|(label, _, message)| match message {
                     Message::Palette(Action::FocusPane(id))
@@ -5236,6 +5385,318 @@ mod tests {
         let entries = app.palette_entries();
         assert!(EntryIdentity::Workboard.matches(&entries[0].2));
         assert_eq!(app.palette.selected, Some(EntryIdentity::Workboard));
+    }
+
+    #[test]
+    fn opening_and_closing_palette_builds_candidates_once_without_full_projection() {
+        super::super::projection_oracle::disable_settling();
+        let mut app = settings_focus_fixture();
+        drop(app.project_workspace(false));
+
+        CANDIDATE_BUILDS.with(|builds| builds.set(0));
+        drop(app.update(Message::Palette(Action::OpenCommands)));
+        assert_eq!(
+            CANDIDATE_BUILDS.with(|builds| builds.get()),
+            1,
+            "OpenCommands builds palette candidates exactly once"
+        );
+        assert_eq!(app.palette.query.as_deref(), Some("/"));
+
+        CANDIDATE_BUILDS.with(|builds| builds.set(0));
+        for query in ["", "a", "open", ""] {
+            drop(app.update(Message::Palette(Action::Query(query.into()))));
+        }
+        assert_eq!(
+            CANDIDATE_BUILDS.with(|builds| builds.get()),
+            0,
+            "deleting '/' or typing queries reuses cached palette entries"
+        );
+
+        drop(app.update(Message::Palette(Action::Dismiss)));
+        assert!(!app.palette.is_open());
+        assert_eq!(CANDIDATE_BUILDS.with(|builds| builds.get()), 0);
+
+        drop(app.update(Message::Palette(Action::Open)));
+        assert_eq!(CANDIDATE_BUILDS.with(|builds| builds.get()), 1);
+
+        CANDIDATE_BUILDS.with(|builds| builds.set(0));
+        let escape = keyboard::Event::KeyPressed {
+            key: keyboard::Key::Named(keyboard::key::Named::Escape),
+            modified_key: keyboard::Key::Named(keyboard::key::Named::Escape),
+            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Escape),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::NONE,
+            text: None,
+            repeat: false,
+        };
+        drop(app.update(Message::KeyEvent {
+            event: escape,
+            captured: false,
+        }));
+        assert!(!app.palette.is_open());
+        assert_eq!(CANDIDATE_BUILDS.with(|builds| builds.get()), 0);
+
+        // RunCommand shortcuts also build candidates once without full projection.
+        drop(app.update(Message::RunCommand(Command::CommandPalette)));
+        assert_eq!(CANDIDATE_BUILDS.with(|builds| builds.get()), 1);
+        drop(app.update(Message::Palette(Action::Close)));
+        CANDIDATE_BUILDS.with(|builds| builds.set(0));
+        drop(app.update(Message::RunCommand(Command::RunSavedCommand)));
+        assert_eq!(CANDIDATE_BUILDS.with(|builds| builds.get()), 1);
+        assert_eq!(app.palette.query.as_deref(), Some("/"));
+    }
+
+    #[test]
+    fn recent_ranks_match_entry_key_for_every_entry_kind() {
+        let card = CardId::new();
+        let project = ProjectId::new();
+        let repository = RepositoryId::new();
+        let worktree = crate::model::WorktreeId::new();
+        let channel = crate::model::ChannelId::new();
+        let saved = uuid::Uuid::new_v4();
+        let mut sidebar_project = SidebarProject::new(
+            project,
+            repository,
+            "Repo".into(),
+            PathBuf::from("/tmp/recent-ranks-repo"),
+            Vec::new(),
+            Vec::new(),
+        );
+        sidebar_project.kind = ProjectKind::Folder;
+        let sidebar_worktree = SidebarWorktree::new(
+            worktree,
+            PathBuf::from("/tmp/recent-ranks-repo"),
+            Some("main".into()),
+            true,
+            false,
+            None,
+            None,
+            None,
+        );
+        let sidebar_channel =
+            SidebarChannel::new(channel, "Main".into(), false, None, false, 0, false, 1);
+        let messages = vec![
+            Message::RunCommand(Command::NewTerminal),
+            Message::RunCommand(Command::OpenSettings),
+            Message::Palette(Action::FocusPane(card)),
+            Message::Slots(slots::Action::Choose {
+                pick: slots::Pick::Add,
+                card,
+            }),
+            Message::Sidebar(SidebarAction::ActivateRow(Activation::open(
+                Current::Project(&sidebar_project),
+            ))),
+            Message::Sidebar(SidebarAction::ActivateRow(Activation::open(
+                Current::Worktree(&sidebar_project, &sidebar_worktree),
+            ))),
+            Message::Sidebar(SidebarAction::ActivateRow(Activation::open(
+                Current::Channel(&sidebar_project, &sidebar_channel),
+            ))),
+            Message::ResumeConversation(resume_ui::Action::Open),
+            Message::Sidebar(SidebarAction::OpenWork),
+            Message::Palette(Action::SavedCommand(command_run::Action::Choose(saved))),
+            Message::Palette(Action::SavedCommand(command_run::Action::New)),
+            Message::Palette(Action::SavedCommand(command_run::Action::Manage)),
+        ];
+        let recents: Vec<String> = messages.iter().filter_map(entry_key).collect();
+        let ranks = RecentRanks::from_recents(&recents);
+        for message in &messages {
+            let key = entry_key(message).expect("every message has an entry key");
+            let expected = recents.iter().position(|recent| recent == &key).unwrap();
+            assert_eq!(
+                ranks.rank(message),
+                expected,
+                "RecentRanks must match entry_key for {key}"
+            );
+        }
+        let uppercase = format!("pane:{}", card.to_string().to_uppercase());
+        assert_eq!(RecentKey::parse(&uppercase), None);
+        let simple = format!("pane:{}", card.as_uuid().simple());
+        assert_eq!(RecentKey::parse(&simple), None);
+        // Unknown or duplicate entries preserve first-occurrence indices.
+        let mut with_noise = vec!["unknown:entry".to_owned(), "pane:not-a-uuid".to_owned()];
+        with_noise.extend(recents.iter().cloned());
+        with_noise.push(recents[0].clone());
+        let noisy_ranks = RecentRanks::from_recents(&with_noise);
+        for message in &messages {
+            let key = entry_key(message).unwrap();
+            let expected = with_noise.iter().position(|recent| recent == &key).unwrap();
+            assert_eq!(noisy_ranks.rank(message), expected);
+        }
+    }
+
+    #[test]
+    fn pane_move_labeled_destinations_matches_per_channel_labels() {
+        let mut app = super::super::tests::context_inspector_test_app(true);
+        let card = app.workspace.focused().expect("focused pane");
+        let card_kind = app
+            .card_state(card)
+            .expect("focused card state")
+            .kind
+            .clone();
+        let repo_a = PathBuf::from("/tmp/palette-move-a");
+        let repo_b = PathBuf::from("/tmp/palette-move-b");
+        let ch_source = crate::model::ChannelId::new();
+        let ch_dup_1 = crate::model::ChannelId::new();
+        let ch_dup_2 = crate::model::ChannelId::new();
+        let ch_empty = crate::model::ChannelId::new();
+        let ch_other_1 = crate::model::ChannelId::new();
+        let ch_other_2 = crate::model::ChannelId::new();
+        app.workspace_model
+            .projects
+            .push(crate::workspace_model::ModelProject {
+                name: "Project A".into(),
+                repository: repo_a.clone(),
+                kind: ProjectKind::Git,
+                ordinal: 1,
+            });
+        app.workspace_model
+            .projects
+            .push(crate::workspace_model::ModelProject {
+                name: "Project B".into(),
+                repository: repo_b.clone(),
+                kind: ProjectKind::Git,
+                ordinal: 2,
+            });
+        for (id, repository, title, ordinal) in [
+            (ch_source, &repo_a, "Source", 1),
+            (ch_dup_1, &repo_a, "Shared", 2),
+            (ch_dup_2, &repo_a, "Shared", 3),
+            (ch_empty, &repo_a, "", 4),
+            (ch_other_1, &repo_b, "Feature", 1),
+            (ch_other_2, &repo_b, "Feature", 2),
+        ] {
+            app.workspace_model
+                .channels
+                .push(crate::workspace_model::ModelChannel {
+                    id,
+                    repository: repository.clone(),
+                    title: title.into(),
+                    ordinal,
+                    checkout: None,
+                    internal: false,
+                    title_source: crate::model::ChannelTitleSource::default(),
+                    agent_title: None,
+                });
+        }
+        app.workspace_model
+            .views
+            .push(crate::workspace_model::views::View {
+                scope: crate::workspace_model::views::Scope::Channel(ch_source),
+                revision: 1,
+                panes: vec![crate::workspace_model::views::Pane {
+                    id: card,
+                    title: "Shell".into(),
+                    user_title: None,
+                    agent_title: None,
+                    pending_terminal_start: false,
+                    width_fraction: 1.0,
+                    kind: card_kind,
+                    scope: Some(repo_a.clone()),
+                }],
+                retired: Vec::new(),
+                chat_pane_successions: Vec::new(),
+            });
+
+        let shown_in = app.pane_move_shown_in(card);
+        for elsewhere in [false, true] {
+            let expected: Vec<_> = app
+                .pane_move_destinations(card)
+                .into_iter()
+                .filter(|channel| !elsewhere || Some(channel.repository.as_path()) != shown_in)
+                .map(|channel| {
+                    (
+                        channel.id,
+                        app.pane_move_destination_label(card, channel).into_owned(),
+                    )
+                })
+                .collect();
+            let actual: Vec<_> = app
+                .pane_move_labeled_destinations(card, elsewhere)
+                .into_iter()
+                .map(|(channel, label)| (channel.id, label.into_owned()))
+                .collect();
+            assert_eq!(actual, expected, "elsewhere={elsewhere}");
+            assert!(!actual.is_empty());
+        }
+    }
+
+    #[test]
+    fn deleting_slash_on_large_workspace_virtualizes_results_without_rebuilding_candidates() {
+        super::super::projection_oracle::disable_settling();
+        let mut app = settings_focus_fixture();
+        let project_id = ProjectId::new();
+        let mut project = SidebarProject::new(
+            project_id,
+            RepositoryId::new(),
+            "LargeRepo".into(),
+            PathBuf::from("/tmp/palette-large-repo"),
+            Vec::new(),
+            Vec::new(),
+        );
+        for index in 0..600 {
+            project.worktrees.push(SidebarWorktree::new(
+                crate::model::WorktreeId::new(),
+                PathBuf::from(format!("/tmp/palette-large-repo/.worktrees/wt-{index:04}")),
+                Some(format!("branch-{index:04}")),
+                false,
+                false,
+                None,
+                None,
+                None,
+            ));
+        }
+        app.sidebar_model.projects.push(project);
+        drop(app.project_workspace(false));
+
+        CANDIDATE_BUILDS.with(|builds| builds.set(0));
+        drop(app.update(Message::Palette(Action::OpenCommands)));
+        assert_eq!(CANDIDATE_BUILDS.with(|builds| builds.get()), 1);
+        let slash_count = app.palette.matches.len();
+        assert!(
+            slash_count < 20,
+            "expected few '/' commands, got {slash_count}"
+        );
+
+        CANDIDATE_BUILDS.with(|builds| builds.set(0));
+        drop(app.update(Message::Palette(Action::Query(String::new()))));
+        assert_eq!(CANDIDATE_BUILDS.with(|builds| builds.get()), 0);
+        assert!(
+            app.palette.matches.len() >= 600,
+            "expected >= 600 matches on empty query, got {}",
+            app.palette.matches.len()
+        );
+
+        let built = ROWS.built(0.0, RESULTS_HEIGHT, app.palette.matches.len());
+        assert!(
+            built.len() <= 24,
+            "virtualized palette should build a bounded window of rows, built {}",
+            built.len()
+        );
+        let mut surface = app.palette_surface().expect("open palette surface");
+        let renderer = super::super::tests::headless_renderer();
+        use iced::{Size, advanced::widget::Tree};
+        let mut tree = Tree::new(surface.as_widget());
+        let _layout = surface.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &iced::advanced::layout::Limits::new(Size::ZERO, Size::new(PALETTE_WIDTH, 600.0)),
+        );
+        let mut buttons = 0usize;
+        fn count_row_widgets(tree: &Tree, buttons: &mut usize) {
+            if tree.tag == iced::advanced::widget::tree::Tag::of::<EntryIdentity>() {
+                *buttons += 1;
+            }
+            for child in &tree.children {
+                count_row_widgets(child, buttons);
+            }
+        }
+        count_row_widgets(&tree, &mut buttons);
+        assert_eq!(
+            buttons,
+            built.len(),
+            "only the virtualized viewport window of rows should mount"
+        );
     }
 }
 
