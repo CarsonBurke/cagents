@@ -939,8 +939,9 @@ without the `development` feature, and contacts no provider.
 ## An interrupted chat cache read
 
 Start a native-evidence session with the offline Claude fixture. Open a chat
-and its **Files changed** panel, then arm either refusal before choosing
-**Refresh files**, **More files**, or a file's edit history:
+and its **Files changed** panel, then arm either refusal before the panel next
+reads: choosing **More files** or a file's edit history, or a new edit the
+panel follows by itself:
 
 ```sh
 # Refuse a read as though the requesting view was hidden.
@@ -952,9 +953,12 @@ scripts/native-evidence env touch '{fixture}/refuse-chat-cache-read-attachment-c
 
 The development daemon consumes the marker on the next visible, attached
 Files changed read; text copies, which also run in the background for long
-messages, leave it alone. Capture the notice with the chat still visible. Choose **Reload files**, **Reload more files**, or **Reload edits**
-to retry. The fixture leaves the cached data, visibility, and attachment in
-place.
+messages, leave it alone. The panel sends a refused read again at once, so a
+single marker shows no notice: the refusal is recovered from before it is
+drawn. Arm both markers to see the notice the second refusal leaves, with
+**Try again**; the panel also reads again by itself with the next edit or
+when the chat is next shown. The fixture leaves the cached data, visibility,
+and attachment in place.
 
 To give the offline chat a file to review, configure a successful `Edit` in
 the synthetic provider's `fixture-tools.jsonl` and send a prompt before opening
