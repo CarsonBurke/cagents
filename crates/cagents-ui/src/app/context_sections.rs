@@ -888,7 +888,12 @@ impl Cagents {
         let mut rows: Vec<Element<'_, Message>> = Vec::with_capacity(3);
         let detail = |icon: Icon, text: String, trailing: Option<String>| -> Element<'_, Message> {
             let mut row: Vec<Element<'_, Message>> = vec![
-                crate::ui_controls::passive_icon(icon.handle(), design::COMPACT_ICON_SIZE),
+                widget::container(crate::ui_controls::passive_icon(
+                    icon.handle(),
+                    design::ROW_ICON_SIZE,
+                ))
+                .center_x(Length::Fixed(design::list::ICON))
+                .into(),
                 widget::container(crate::ui_controls::fade_text(text))
                     .width(Length::Fill)
                     .into(),
@@ -904,7 +909,7 @@ impl Cagents {
                 );
             }
             widget::row::with_children(row)
-                .spacing(space::XS)
+                .spacing(design::list::GAP)
                 .align_y(Alignment::Center)
                 .height(design::DENSE_ROW_HEIGHT)
                 .into()
@@ -921,7 +926,7 @@ impl Cagents {
                         crate::ui_controls::FadeText::caption(place.path)
                             .class(cosmic::theme::Text::Custom(design::muted_text)),
                     )
-                    .padding(Padding::ZERO.left(design::COMPACT_ICON_SIZE as f32 + space::XS))
+                    .padding(Padding::ZERO.left(design::list::ICON + design::list::GAP))
                     .width(Length::Fill)
                     .into(),
                 );

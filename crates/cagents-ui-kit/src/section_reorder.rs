@@ -355,12 +355,18 @@ where
                             shell.publish((self.moved)(drag.source, before));
                         }
                     }
-                    // The grip saw the press; its release ends it unpressed.
+                    // The grip saw the press. A click is its own, which
+                    // focuses it for the keyboard; a drag's release ends it
+                    // unpressed.
                     self.content.as_widget_mut().update(
                         &mut tree.children[0],
                         event,
                         layout,
-                        mouse::Cursor::Unavailable,
+                        if drag.moved {
+                            mouse::Cursor::Unavailable
+                        } else {
+                            cursor
+                        },
                         renderer,
                         clipboard,
                         shell,
@@ -840,11 +846,11 @@ mod tests {
             "the block's own button keeps its press"
         );
         let clicked = surface.drag(Point::new(10.0, 20.0), Point::new(11.0, 21.0));
+        assert_eq!(clicked, vec![Action::Pressed], "a click is the grip's own");
+        let dragged = surface.drag(Point::new(10.0, 20.0), Point::new(10.0, 110.0));
         assert!(
-            !clicked
-                .iter()
-                .any(|action| matches!(action, Action::Moved(..))),
-            "{clicked:?}"
+            !dragged.contains(&Action::Pressed),
+            "a drag's release presses nothing: {dragged:?}"
         );
     }
 }
