@@ -44,4 +44,16 @@ class PatchHeadersTest {
             headers.toList(),
         )
     }
+
+    @Test
+    fun aPureAddEndsAfterItsAddedLinesAndAnEmptyLineIsContext() {
+        val lines = listOf("@@ -0,0 +1,2 @@", "+a", "+b", "--- a/next", "@@ -1,2 +1,2 @@", "", "-x", "+y")
+        assertEquals(listOf(true, false, false, true, true, false, false, false), patchHeaders(lines).toList())
+    }
+
+    @Test
+    fun aMalformedOrOversizedHunkRunsToTheNextHunk() {
+        val lines = listOf("@@ nonsense @@", "--- x", "@@ -1,99999999999 +1 @@", "+++ y", "@@ -1 +1 @@", "-a", "+b", "--- a/z")
+        assertEquals(listOf(true, false, true, false, true, false, false, true), patchHeaders(lines).toList())
+    }
 }

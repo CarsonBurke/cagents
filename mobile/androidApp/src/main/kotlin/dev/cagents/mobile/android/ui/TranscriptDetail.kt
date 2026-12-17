@@ -319,10 +319,11 @@ internal fun patchHeaders(lines: List<String>, withinHunk: Boolean = false): Boo
         val line = lines[index]
         when {
             line.startsWith("@@") -> {
-                val sizes = HUNK.find(line)
-                unsized = sizes == null
-                old = sizes?.groupValues?.get(1)?.ifEmpty { "1" }?.toInt() ?: 0
-                new = sizes?.groupValues?.get(2)?.ifEmpty { "1" }?.toInt() ?: 0
+                // A size too large to count reads as a header without one.
+                val sizes = HUNK.find(line)?.groupValues?.drop(1)?.map { it.ifEmpty { "1" }.toIntOrNull() }
+                unsized = sizes == null || sizes.any { it == null }
+                old = if (unsized) 0 else sizes!![0]!!
+                new = if (unsized) 0 else sizes!![1]!!
                 true
             }
             line.startsWith("diff ") -> {
