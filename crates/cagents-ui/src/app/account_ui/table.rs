@@ -3197,7 +3197,8 @@ pub(in crate::app) mod tests {
                     !labels.contains(&"Check now"),
                     "{provider:?} {width}: {labels:?}"
                 );
-                for label in ["Try again"] {
+                {
+                    let label = "Try again";
                     let (_, bounds, enabled) = nodes
                         .iter()
                         .find(|(name, _, _)| name == label)
