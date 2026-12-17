@@ -788,9 +788,7 @@ impl Cagents {
                     Some(CardRuntime::Chat(runtime)) => {
                         runtime.handle().is_some_and(|handle| handle.is_connected())
                     }
-                    Some(CardRuntime::Terminal(handle)) => {
-                        handle.current_attachment().ok().flatten().is_some()
-                    }
+                    Some(CardRuntime::Terminal(handle)) => handle.has_current_attachment(),
                     _ => false,
                 },
             })

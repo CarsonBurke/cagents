@@ -168,6 +168,7 @@ fn hibernated_startup_waits_for_fresh_exact_ack_after_socket_eof() {
     assert!(surface.snapshot().detached);
     let mut first = accept(&listener);
     assert_eq!(surface.current_attachment(), Ok(None));
+    assert!(!surface.has_current_attachment());
     connect(&mut first, Vec::new());
     let request = attach(&mut first, &session);
     assert_eq!(terminal_surface_ready(&session, &surface), Ok(false));
@@ -175,6 +176,7 @@ fn hibernated_startup_waits_for_fresh_exact_ack_after_socket_eof() {
     acknowledge(&mut first, &request, &session);
     wait_ready(&surface, &session);
     assert_eq!(surface.current_attachment(), Ok(Some(proof())));
+    assert!(surface.has_current_attachment());
     assert!(
         surface.snapshot().detached,
         "hibernation itself stays detached"
@@ -194,6 +196,7 @@ fn hibernated_startup_waits_for_fresh_exact_ack_after_socket_eof() {
     );
     handle.wait_until_attached(Duration::ZERO).unwrap();
     assert_eq!(surface.current_attachment(), Ok(None));
+    assert!(!surface.has_current_attachment());
     assert_eq!(terminal_surface_ready(&session, &surface), Ok(false));
     connect(&mut second, Vec::new());
     let request = attach(&mut second, &session);
@@ -228,6 +231,7 @@ fn hibernated_startup_waits_for_fresh_exact_ack_after_socket_eof() {
     wait_ready(&surface, &session); // Real exact-ID resumed acceptance is sufficient.
     surface.stop_for_test();
     assert!(surface.current_attachment().is_err());
+    assert!(!surface.has_current_attachment());
     drop(third);
 }
 
@@ -251,6 +255,7 @@ fn another_resumed_terminal_cannot_hide_the_actual_attach_refusal() {
     connect(&mut stream, vec![descriptor(&other)]);
     let request = attach(&mut stream, &session);
     assert_eq!(surface.current_attachment(), Ok(None));
+    assert!(!surface.has_current_attachment());
     assert_eq!(terminal_surface_ready(&session, &surface), Ok(false));
     send(
         &mut stream,
@@ -272,6 +277,7 @@ fn another_resumed_terminal_cannot_hide_the_actual_attach_refusal() {
     let reason = surface.attachment_failure().unwrap();
     assert!(reason.contains("exact terminal refused"));
     assert_eq!(surface.current_attachment(), Err(reason.clone()));
+    assert!(!surface.has_current_attachment());
     assert_eq!(
         terminal_surface_ready(&session, &surface),
         Err(Unready::Failed(reason.clone()))
