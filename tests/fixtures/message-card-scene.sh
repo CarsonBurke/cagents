@@ -37,7 +37,8 @@
 #           open), message-menu (that message's context menu),
 #           message-refused-hover (the refused message's tooltip) and
 #           message-failed (the refused message and the one to an unlisted
-#           agent)
+#           agent), then message-open (the first message pressed, which
+#           opens its detail as any step's row does)
 #   narrow  narrow-message-cards and narrow-message-failed, for a session
 #           started at --width 900, the narrowest window the app allows
 #   long    long-message-cards and long-message-failed: the agent named by a
@@ -49,9 +50,10 @@
 #           rows by keyboard: keyboard-focus (the long
 #           message focused), keyboard-menu (its menu from the Menu key),
 #           keyboard-refused-open and keyboard-refused-closed (Enter twice
-#           on the refused message, its detail - the message in full, then
-#           its tool call - opening and closing while the row keeps focus)
-#           and keyboard-enter (Enter on the started agent, which opens it)
+#           on the refused message, its detail - how it went, the message in
+#           full, then its tool call - opening and closing while the row
+#           keeps focus) and keyboard-enter (Enter on the started agent,
+#           which opens its detail and the way into the agent)
 #
 #   runs    message-runs, message-runs-hover, message-runs-menu and
 #           message-runs-open: the conversation of
@@ -79,16 +81,21 @@ fixture=$CAGENTS_EVIDENCE_TASK/fixture
 config=$fixture/home/.claude
 
 log() { printf '== %s %s %s\n' "$(date +%T)" "$scene" "$*"; }
+# The observed text runs read from the screen, without the targets the
+# accessibility tree names, whose labels repeat the rows' words.
+runs() {
+    "$ne" drive observe 2>/dev/null | grep -E '^ *\[t[0-9]+\]'
+}
 # The centre of the last observed text run whose text matches the extended
 # regular expression $1, as X,Y.
 locate() {
-    "$ne" drive observe 2>/dev/null | grep -E -- "$1" | tail -1 |
+    runs | grep -E -- "$1" | tail -1 |
         sed -E 's/^ *\[t[0-9]+\] +([0-9]+), +([0-9]+) +([0-9]+)x([0-9]+).*/\1 \2 \3 \4/' |
         awk '{printf "%d,%d", $1 + $3 / 2, $2 + $4 / 2}'
 }
 # The same, for the topmost such run.
 locate_top() {
-    "$ne" drive observe 2>/dev/null | grep -E -- "$1" |
+    runs | grep -E -- "$1" |
         sed -E 's/^ *\[t[0-9]+\] +([0-9]+), +([0-9]+) +([0-9]+)x([0-9]+).*/\2 \1 \3 \4/' |
         sort -n | head -1 |
         awk '{printf "%d,%d", $2 + $3 / 2, $1 + $4 / 2}'
@@ -150,17 +157,14 @@ sleep 2
 # The conversation opens from its channel's row in the sidebar once its turn
 # has answered.
 opened=
-# A busy host can take a minute or two to answer the first turn.
-for _ in $(seq 20); do
+# A busy host can take a few minutes to answer the first turn.
+for _ in $(seq 40); do
     sleep 4
     "$ne" drive hover 1,1 >/dev/null 2>&1
     sleep 1
-    # The screen reading splits the row's title at any space.
-    row=$("$ne" drive observe 2>/dev/null | grep -E 'New channel|t3code|Tell the other' | head -1 |
-        sed -E 's/^ *\[t[0-9]+\] +([0-9]+), +([0-9]+) +([0-9]+)x([0-9]+).*/\1 \2 \3 \4/' |
-        awk '{printf "%d,%d", $1 + $3 / 2, $2 + $4 / 2}')
-    [ -n "$row" ] || continue
-    "$ne" drive click "$row" >/dev/null 2>&1
+    # The fixture's one channel, by the name the accessibility tree gives
+    # its row.
+    "$ne" drive click 'Open channel' >/dev/null 2>&1 || continue
     sleep 3
     "$ne" drive observe 2>/dev/null | grep -qE "$reply" || continue
     opened=1
@@ -292,4 +296,16 @@ if [ "$scene" = cards ]; then
 fi
 scroll "$transcript" 30
 shot "${prefix}message-failed"
+if [ "$scene" = cards ]; then
+    # The first message pressed, by the start of its text.
+    scroll "$transcript" -30
+    first=$(locate_top 'The repo is now|repo is now')
+    if [ -n "$first" ]; then
+        "$ne" drive click "$first" >/dev/null 2>&1 || log "click failed"
+        sleep 2
+        shot message-open
+    else
+        log "not found: the first message"
+    fi
+fi
 log done

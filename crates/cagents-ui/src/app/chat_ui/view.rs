@@ -9438,7 +9438,7 @@ impl Runtime {
                         let mut row = virtualized::Row::once(
                             key,
                             revision,
-                            step::GAP_XS + lines as f32 * TIMELINE_ROW,
+                            lines as f32 * (TIMELINE_ROW + step::GAP_XS),
                             Some(scroll::item_id(&id)),
                             // The air above each row, so the strip's
                             // rows keep the pitch of the rows around
@@ -10689,13 +10689,17 @@ impl Runtime {
             &heading,
         );
         // An agent's report is told by its glyph and outcome, so its row
-        // names the agent as every row of the timeline does, by weight,
-        // without the "Agent" and quotes the provider's heading wraps it in.
+        // names the agent as every row of the timeline does, in the row's
+        // own words, without the "Agent" and quotes the provider's heading
+        // wraps it in.
         let headline = match report
             .then(|| delivery_report_name(title, &mut heading))
             .flatten()
         {
-            Some(name) => disclosure::Headline::Name(name),
+            Some(name) => disclosure::Headline::Line {
+                kept: name.clone(),
+                text: name,
+            },
             None => disclosure::Headline::Text(title.chars().take(1024).collect()),
         };
         let disclosure = delivery_opens(

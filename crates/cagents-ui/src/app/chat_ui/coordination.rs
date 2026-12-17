@@ -1,13 +1,14 @@
 //! Drawing what an agent did to work with other agents, or with the person.
 //!
 //! A message one agent sends another, and an agent one starts, is routine
-//! activity, so each is one row of the step list: "Message to Relocate the
-//! repo", the start of what it said, and how it went. The row opens the
-//! agent; its tooltip gives the start of the whole message, and its context
-//! menu copies it and opens the row's detail: the message in full, what came
-//! back, and the command or tool call behind it. What the agent did is in its
-//! transcript. Every other coordinating step stays one line of the
-//! step strip, but says what it did - "Waited for reviewer" - rather than
+//! activity, so each is one row of the step list, drawn as every other
+//! step's row is: "Message to Relocate the repo: The repo is now at…", how
+//! it went beside its time, and the disclosure arrow. Pressed, it opens to
+//! how it went, the message in full, what came back, and the command or tool
+//! call behind it, with the way into the agent it reached; its context menu
+//! copies the message and opens the agent too. What the agent did is in its
+//! transcript. Every other coordinating step stays one line of the step
+//! strip, but says what it did - "Waited for reviewer" - rather than
 //! reprinting the command that did it.
 //!
 //! A plan Claude proposed is a row too: its title and how the person
@@ -1078,6 +1079,19 @@ impl MessageRun {
         tip
     }
 
+    /// What the row says, as a single message's row says it: the verb and
+    /// how many, which a state's words give way to, then the words they
+    /// share or whom they went to.
+    fn headline(&self) -> disclosure::Headline {
+        let kept = format!("{} {}", self.verb, self.count);
+        let text = match (self.preview.is_empty(), self.shared) {
+            (true, _) => kept.clone(),
+            (false, true) => format!("{kept}: {}", self.preview),
+            (false, false) => format!("{kept} {}", self.preview),
+        };
+        disclosure::Headline::Line { text, kept }
+    }
+
     /// The row as one line of plain text.
     pub(super) fn line(&self) -> String {
         let joint = if self.shared { ":" } else { "" };
@@ -1171,7 +1185,9 @@ fn message_state(
             detail: Some(failure(reading, output).to_owned()).filter(|why| !why.is_empty()),
             ..RowStatus::error("Not sent")
         },
-        _ if answered => RowStatus::plain("Answered").marked(disclosure::Mark::Finished),
+        _ if answered => RowStatus::plain("Answered")
+            .marked(disclosure::Mark::Finished)
+            .quiet(),
         (_, Some(receipt)) => received(receipt.arrival),
         _ => match (reading.outcome.delivery, reading.outcome.run.as_ref()) {
             (Some(delivery), _) => RowStatus {
@@ -1180,17 +1196,19 @@ fn message_state(
                     .then(|| delivered(delivery).to_owned()),
                 ..match delivery {
                     Delivery::Queued => RowStatus::plain("Queued"),
-                    Delivery::Resumed => {
-                        RowStatus::plain("Resumed").marked(disclosure::Mark::Finished)
-                    }
-                    Delivery::Inbox | Delivery::Sent => {
-                        RowStatus::plain("Delivered").marked(disclosure::Mark::Finished)
-                    }
+                    Delivery::Resumed => RowStatus::plain("Resumed")
+                        .marked(disclosure::Mark::Finished)
+                        .quiet(),
+                    Delivery::Inbox | Delivery::Sent => RowStatus::plain("Delivered")
+                        .marked(disclosure::Mark::Finished)
+                        .quiet(),
                 }
             },
             // A prompt to an agent starts a run of it.
             (None, Some(run)) => run_status(run),
-            (None, None) => RowStatus::plain("Delivered").marked(disclosure::Mark::Finished),
+            (None, None) => RowStatus::plain("Delivered")
+                .marked(disclosure::Mark::Finished)
+                .quiet(),
         },
     }
 }
@@ -1243,7 +1261,9 @@ fn received(arrival_of: Arrival) -> RowStatus {
             | Arrival::User
             | Arrival::Started
             | Arrival::Ended
-            | Arrival::Read => RowStatus::plain("Delivered").marked(disclosure::Mark::Finished),
+            | Arrival::Read => RowStatus::plain("Delivered")
+                .marked(disclosure::Mark::Finished)
+                .quiet(),
             Arrival::Unknown => RowStatus::warning("Not confirmed"),
         }
     }
@@ -1401,10 +1421,8 @@ pub(super) const REPORT_PART: &str = "report";
 /// where it runs short; this bounds only the text shaped for it.
 const ROW_NAME_CHARS: usize = 80;
 
-/// The room a row keeps at its trailing edge for the open arrow: the glyph
-/// and the gap before it, as a step row keeps for its chevron, so statuses
-/// end in line with step durations.
-const ARROW_ROOM: f32 = design::COMPACT_ICON_SIZE as f32 + step::GAP_S;
+/// How much of an agent's name the way into it, in a row's detail, shows.
+const OPEN_LABEL_CHARS: usize = 40;
 /// How much of a message a row's tooltip shows.
 const TIP_CHARS: usize = 600;
 const TIP_LINES: usize = 12;
@@ -1607,6 +1625,9 @@ struct Row {
     /// The start of what was said or the task a CLI agent was given, after
     /// any destination, or the agents a step started.
     preview: String,
+    /// Whether the preview is what was said, which follows the name after a
+    /// colon rather than as another of the row's terms.
+    quoted: bool,
     /// A single started agent's type, where its name is not already it.
     agent_type: Option<AgentType>,
     /// The whole of it, for the tooltip.
@@ -1616,8 +1637,9 @@ struct Row {
     /// time: an agent's, which runs on after the step that started it, and
     /// is none where its transcript carries no times. `None` for the step's.
     elapsed: Option<Option<disclosure::Elapsed>>,
-    /// What opening the row does, where this conversation can open the agent.
-    open: Option<Action>,
+    /// The agent the step reached, where this conversation can open it:
+    /// from the row's detail and its context menu.
+    open: Option<Opens>,
     /// Where it cannot, why: there is none, or there are several.
     several: bool,
     /// The menu's name for copying what the step said.
@@ -1655,18 +1677,70 @@ impl AgentType {
     }
 }
 
-/// What a row that opens no agent does when pressed, said where the
-/// tooltip and a screen reader can tell it apart from one that does.
-const OPENS_DETAIL: &str = "No agent to open; pressing shows it in full with its tool call.";
-/// The same, for a step that reached several agents, each with its own row
-/// in the inspector's Agents section.
-const OPENS_DETAIL_OF_SEVERAL: &str = "Open each agent from the inspector's Agents section; \
-                                       pressing shows this in full with its tool call.";
+/// Where a step reached several agents, where each of them opens.
+const OPENS_SEVERAL: &str = "Open each agent from the inspector's Agents section.";
+
+/// The agent or session a row's step reached, which this conversation can
+/// open.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Opens {
+    /// A subagent this conversation lists, by its ID.
+    Subagent(String),
+    /// Another session, by its ID.
+    Session(String),
+    /// An agent the CLI started, by its ID.
+    Agent(String),
+}
+
+impl Opens {
+    fn action(&self, target: Target) -> Action {
+        match self {
+            Self::Subagent(id) => Action::SelectSubagent(target, Some(id.clone())),
+            Self::Session(id) => Action::OpenSession(id.clone()),
+            Self::Agent(id) => Action::OpenAgent(id.clone()),
+        }
+    }
+
+    /// The control's words, beside the row that names what it opens.
+    fn label(&self) -> &'static str {
+        match self {
+            Self::Subagent(_) | Self::Agent(_) => "Open agent",
+            Self::Session(_) => "Open session",
+        }
+    }
+}
 
 impl Row {
+    /// What the row says, as every step's row says it, in one run of the
+    /// row's words: the verb and whom, then any agent type, then the start
+    /// of what was said or done. The verb and the name, with the tag that
+    /// tells it apart, are what a state's words give way to.
+    fn headline(&self) -> disclosure::Headline {
+        let join = |verb: &str, name: &str| {
+            [verb, name]
+                .into_iter()
+                .filter(|part| !part.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let kept = join(
+            &self.verb,
+            &(Runtime::short_description(&self.shown, LABEL_CHARS) + &self.tag),
+        );
+        let mut text = join(&self.verb, &(self.shown.clone() + &self.tag));
+        if let Some(kind) = self.agent_type.as_ref().and_then(AgentType::drawn) {
+            text = join(&text, &kind);
+        }
+        if !self.preview.is_empty() {
+            text.push_str(if self.quoted { ": " } else { " · " });
+            text.push_str(&self.preview);
+        }
+        disclosure::Headline::Line { text, kept }
+    }
+
     /// What the tooltip and a screen reader give whole: the agent's whole
-    /// name where the row cut it, the outcome's reason, what pressing does
-    /// where it opens no agent, and then the message or prompt.
+    /// name where the row cut it, the outcome's reason, where a step that
+    /// reached several agents opens them, and then the message or prompt.
     fn described(&self) -> (crate::interaction::RichTip<'static>, String) {
         // A warning or a failure names itself, as a narrow row keeps only
         // its mark; a plain state is either drawn or the working dot.
@@ -1679,24 +1753,14 @@ impl Row {
             (_, None) => Some(self.state.text.to_string()),
         }
         .filter(|reason| !reason.trim().is_empty());
-        let pressing = match (&self.open, self.several) {
-            (Some(_), _) => "Opens the agent",
-            (None, false) => OPENS_DETAIL,
-            (None, true) => OPENS_DETAIL_OF_SEVERAL,
-        };
         // The row fades its name where the pane runs short, so the tooltip
         // names it whole.
-        let mut tip =
-            crate::interaction::RichTip::new(if matches!(&self.open, Some(Action::OpenAgent(_))) {
-                format!("Open {}", self.label)
-            } else {
-                format!("{} {}", self.verb, self.label)
-            });
+        let mut tip = crate::interaction::RichTip::new(format!("{} {}", self.verb, self.label));
         if let Some(reason) = reason {
             tip = tip.note_in(reason, self.state.tip_tone());
         }
-        if self.open.is_none() {
-            tip = tip.note(pressing);
+        if self.several {
+            tip = tip.note(OPENS_SEVERAL);
         }
         if !self.full.is_empty() {
             tip = tip.note_in(bounded(&self.full), crate::interaction::TipTone::Primary);
@@ -1705,11 +1769,6 @@ impl Row {
             format!("{} {}", self.verb, self.label),
             self.state.text.to_string(),
             self.state.detail.clone().unwrap_or_default(),
-            if matches!(&self.open, Some(Action::OpenAgent(_))) {
-                format!("Open {}", self.label)
-            } else {
-                pressing.to_owned()
-            },
             self.preview.clone(),
             self.agent_type
                 .as_ref()
@@ -1824,6 +1883,24 @@ impl RowStatus {
         }
     }
 
+    /// The state in a sentence, as the row's open detail says it: its
+    /// reason, which goes on from its words, as "Queued for its next step"
+    /// does from "Queued", or else the words and the reason after them.
+    fn told(&self) -> String {
+        let detail = self
+            .detail
+            .as_deref()
+            .map(str::trim)
+            .filter(|detail| !detail.is_empty());
+        match detail {
+            Some(detail) if self.text.is_empty() || detail.starts_with(&*self.text) => {
+                detail.to_owned()
+            }
+            Some(detail) => format!("{}: {detail}", self.text),
+            None => self.text.to_string(),
+        }
+    }
+
     /// The state's tone in a tooltip's note.
     fn tip_tone(&self) -> crate::interaction::TipTone {
         match self.tone {
@@ -1854,25 +1931,35 @@ fn run_status(run: &Run) -> RowStatus {
     status
 }
 
-/// A coordination row's context menu entry, for the item `id`.
+/// A coordination row's context menu entry, for the item `row`.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct RowCommand<'a> {
     target: Target,
     row: &'a RowTarget,
     /// The row's place among its item's steps, where it took several.
     place: Option<usize>,
-    copy: bool,
+    entry: RowEntry<'a>,
+}
+
+/// What a coordination row's context menu entry does.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RowEntry<'a> {
+    Copy,
+    Toggle,
+    Open(&'a Opens),
 }
 
 impl widget::menu::Action for RowCommand<'_> {
     type Message = Message;
 
     fn message(&self) -> Message {
-        action(if self.copy {
-            let part = self.place.map_or(CopyPart::Text, CopyPart::Step);
-            Action::Copy(self.target, self.row.clone(), part)
-        } else {
-            Action::Toggle(self.target, self.row.clone())
+        action(match self.entry {
+            RowEntry::Copy => {
+                let part = self.place.map_or(CopyPart::Text, CopyPart::Step);
+                Action::Copy(self.target, self.row.clone(), part)
+            }
+            RowEntry::Toggle => Action::Toggle(self.target, self.row.clone()),
+            RowEntry::Open(opens) => opens.action(self.target),
         })
     }
 }
@@ -1920,97 +2007,6 @@ enum Tone {
     Warning,
     /// It did not go.
     Error,
-}
-
-/// A row's words after its glyph, and what of them its state gives way to.
-///
-/// The words are the verb, the name with the `tag` that tells it apart kept
-/// whole after it, and the preview. The name takes its room before the
-/// preview has any, and a preview that is one term, an agent's type, is left
-/// out whole rather than cut, so the name fades only once nothing follows it.
-/// `term` is that type as drawn, in place of the preview.
-/// What must not be cut for the state's sake, the second element, is the
-/// verb, as much of the name as [`LABEL_CHARS`] allows and the tag, measured
-/// and never drawn: past that, a long name fades rather than hide the state.
-fn row_words(
-    verb: impl Into<Cow<'static, str>>,
-    name: String,
-    tag: String,
-    preview: String,
-    term: Option<String>,
-) -> (Element<'static, Message>, Element<'static, Message>) {
-    let verb = verb.into();
-    let measured = Runtime::short_description(&name, LABEL_CHARS);
-    let title = crate::ui_controls::FadeText::transcript(name).font(design::transcript_name_font());
-    let tagged =
-        |tag: String| design::transcript_name(tag).wrapping(iced::widget::text::Wrapping::None);
-    let title: Element<'static, Message> = if tag.is_empty() {
-        title.into()
-    } else {
-        crate::ui_controls::trailing(title, tagged(tag.clone()), 0.0)
-    };
-    let whole = term.is_some();
-    let preview = crate::ui_controls::FadeText::transcript(term.unwrap_or(preview))
-        .class(cosmic::theme::Text::Custom(design::muted_text))
-        .width(Length::Fill);
-    let words = widget::row::with_children(vec![
-        design::transcript(verb.clone())
-            .class(cosmic::theme::Text::Custom(design::muted_text))
-            .wrapping(iced::widget::text::Wrapping::None)
-            .into(),
-        title,
-        if whole { preview.whole() } else { preview }.into(),
-    ])
-    .spacing(step::GAP_S)
-    .align_y(Alignment::Center)
-    .width(Length::Fill);
-    let kept = widget::row::with_children(vec![
-        design::transcript(verb)
-            .wrapping(iced::widget::text::Wrapping::None)
-            .into(),
-        widget::row::with_children(vec![
-            design::transcript_name(measured)
-                .wrapping(iced::widget::text::Wrapping::None)
-                .into(),
-            tagged(tag).into(),
-        ])
-        .into(),
-    ])
-    .spacing(step::GAP_S);
-    (words.into(), kept.into())
-}
-
-/// A row's glyph, its words and its status, on the step list's grid: the
-/// glyph in the error colour where it failed, and after the words, as every
-/// transcript row has, the state's mark and the time, with any words the
-/// state still needs before them, muted, so they never outweigh the row's.
-/// The trailing column stays whole while the words fade, down to what of
-/// them must stay, and then keeps only its mark.
-fn row_content(
-    glyph: Icon,
-    (words, kept): (Element<'static, Message>, Element<'static, Message>),
-    state: &RowStatus,
-    elapsed: Option<disclosure::Elapsed>,
-) -> Element<'static, Message> {
-    let lead: Element<'static, Message> = if state.tone == Tone::Error {
-        widget::icon(Icon::Error.handle())
-            .size(design::LEADING_ICON_SIZE)
-            .class(cosmic::theme::Svg::Custom(std::rc::Rc::new(|theme| {
-                cosmic::iced::widget::svg::Style {
-                    color: Some(design::destructive_color(theme)),
-                }
-            })))
-            .into()
-    } else {
-        muted_glyph(glyph, design::LEADING_ICON_SIZE)
-    };
-    let (column, compact) = state.trailing(elapsed).view();
-    let content = crate::ui_controls::yielding(words, kept, column, compact, step::GAP_S);
-    widget::row::with_children(vec![lead, content])
-        .spacing(step::GAP_S)
-        .align_y(Alignment::Center)
-        .width(Length::Fill)
-        .into()
 }
 
 /// A tracked task's state is independent of the tool that launched it.
@@ -2136,8 +2132,9 @@ impl Runtime {
 
     /// A message or a started agent, drawn as one row of the step list: what
     /// was done and to whom, the start of what was said, and how it went.
-    /// The row opens the agent; its context menu copies the message and
-    /// opens the detail, which `raw` then draws beneath it.
+    /// The row opens to its detail, which `raw` draws beneath it, as a
+    /// step's row does; its context menu copies the message and opens the
+    /// agent.
     pub(super) fn coordination_card<'a>(
         &self,
         item: &chat::Item,
@@ -2156,61 +2153,91 @@ impl Runtime {
         raw: Option<Element<'a, Message>>,
         page_heads: Vec<Option<Element<'a, Message>>>,
     ) -> Element<'a, Message> {
-        let several = coordinated.steps().len() > 1;
         let mut page_heads = page_heads
             .into_iter()
             .chain(std::iter::repeat_with(|| None));
         // A row for each step, in the order the item took them; one that only
         // looked something up is a line among them where it ran beside
         // others, and nothing of its own where it is the item's one step.
-        let mut children: Vec<Element<'a, Message>> = Vec::new();
+        let mut rows: Vec<Element<'a, Message>> = Vec::new();
+        for ((step, row), page_head) in self.step_rows(item, coordinated).zip(page_heads.by_ref()) {
+            match (row, step.shown_page()) {
+                (Some(row), _) => rows.push(self.row_view(item, row)),
+                (None, Some(shown)) => rows.push(match page_head {
+                    Some(head) => head,
+                    None => self.artifact_view(item, shown, step.place),
+                }),
+                (None, None) => {}
+            }
+        }
+        if rows.is_empty() {
+            return widget::Space::new().into();
+        }
+        let mut children: Vec<Element<'a, Message>> = vec![
+            widget::column::with_children(rows)
+                .spacing(step::GAP_XS)
+                .width(Length::Fill)
+                .into(),
+        ];
+        // The rows keep their place in the widget tree whether or not their
+        // detail is open, so the row pressed to open it keeps keyboard
+        // focus. Open, it is framed and set out as a step's row is.
+        let open = raw.is_some();
+        if let Some(raw) = raw {
+            children.push(step::hairline_divider());
+            children.push(
+                widget::container(view::message_actions(
+                    raw,
+                    self.message_copy(item),
+                    Alignment::Start,
+                    self.row_copy_note_shown(item),
+                ))
+                .padding(iced::Padding::from([step::GAP_S, step::GAP_M]).bottom(step::GAP_M))
+                .width(Length::Fill)
+                .into(),
+            );
+        }
+        step::expanded_row_container(
+            widget::column::with_children(children).width(Length::Fill),
+            open,
+        )
+    }
+
+    /// Each step of `item`'s coordination with the row it draws, in the
+    /// order it took them: `None` for a page the daemon kept, which draws
+    /// its own card, and for the lone step of an item that only looked
+    /// something up, which draws nothing of its own.
+    fn step_rows<'c>(
+        &self,
+        item: &chat::Item,
+        coordinated: &'c Coordinated,
+    ) -> impl Iterator<Item = (&'c Step, Option<Row>)> {
+        let several = coordinated.steps().len() > 1;
         // Whether a step before this one is still going.
         let mut behind = false;
-        for (step, page_head) in coordinated.steps().iter().zip(page_heads.by_ref()) {
+        coordinated.steps().iter().map(move |step| {
             let (status, output) = reported(item, step);
             let unreached = unreached(step, status, output, behind);
             behind |= status == ToolStatus::Running;
-            let head = match (&step.reading.kind, &step.reading.outcome.artifact) {
-                (Kind::Artifact(_), Some(shown)) => match page_head {
-                    Some(head) => head,
-                    None => self.artifact_view(item, shown, step.place),
-                },
-                (kind, _) => {
-                    let row = match kind {
-                        Kind::Message(message) => self.message_row(step, message, status, output),
-                        Kind::Spawn(spawn) => self.spawn_row(step, spawn, status, output),
-                        Kind::Plan(plan) => Self::plan_row(step, plan, status, output),
-                        Kind::Artifact(artifact) => {
-                            Self::artifact_row(step, artifact, status, output)
-                        }
-                        Kind::Act(_) if several => self.act_row(step, status, output),
-                        Kind::Act(_) => continue,
-                    };
-                    let row = match unreached {
-                        Some(state) => Row { state, ..row },
-                        None => row,
-                    };
-                    self.row_view(item, row)
+            let row = match (&step.reading.kind, &step.reading.outcome.artifact) {
+                (Kind::Artifact(_), Some(_)) => None,
+                (Kind::Message(message), _) => {
+                    Some(self.message_row(step, message, status, output))
                 }
+                (Kind::Spawn(spawn), _) => Some(self.spawn_row(step, spawn, status, output)),
+                (Kind::Plan(plan), _) => Some(Self::plan_row(step, plan, status, output)),
+                (Kind::Artifact(artifact), None) => {
+                    Some(Self::artifact_row(step, artifact, status, output))
+                }
+                (Kind::Act(_), _) if several => Some(self.act_row(step, status, output)),
+                (Kind::Act(_), _) => None,
             };
-            children.push(head);
-        }
-        if children.is_empty() {
-            return widget::Space::new().into();
-        }
-        // The rows keep their place in the widget tree whether or not their
-        // tool call is open, so the row pressed to open it keeps keyboard
-        // focus.
-        children.extend(raw.map(|raw| {
-            widget::container(raw)
-                .padding(iced::Padding::from([0.0, step::GAP_S]).bottom(step::GAP_S))
-                .width(Length::Fill)
-                .into()
-        }));
-        widget::column::with_children(children)
-            .spacing(step::GAP_XS)
-            .width(Length::Fill)
-            .into()
+            let row = row.map(|row| match unreached {
+                Some(state) => Row { state, ..row },
+                None => row,
+            });
+            (step, row)
+        })
     }
 
     fn message_row(
@@ -2240,16 +2267,17 @@ impl Runtime {
             }
             _ => (drawn.shown(), String::new()),
         };
-        // A session the CLI refused to send to may not exist, so its row
-        // opens the reason and the command instead.
+        // A session the CLI refused to send to may not exist, so there is
+        // no way into it; the row's detail gives the reason and the command.
         let refused = status == ToolStatus::Failed && reading.outcome.receipt.is_none();
         let open = match (listed.as_slice(), &recipient_whole.session) {
-            ([agent], _) => Some(Action::SelectSubagent(self.target, Some(agent.id.clone()))),
+            ([agent], _) => Some(Opens::Subagent(agent.id.clone())),
             (_, Some(session)) if recipient_whole.live && !refused => {
-                Some(Action::OpenSession(session.clone()))
+                Some(Opens::Session(session.clone()))
             }
             _ => None,
         };
+        let quoted = matches!(message.body, Text::Inline(_));
         let (preview, full) = match &message.body {
             Text::Inline(_) => {
                 let body = step.plain.said.first().cloned().unwrap_or_default();
@@ -2266,7 +2294,8 @@ impl Runtime {
         };
         let state = message_state(reading, message, status, output);
         // What it answered is in the open detail, and in the agent's
-        // transcript; where the row cannot open one, the tooltip gives it too.
+        // transcript; where there is no agent to open, the tooltip gives it
+        // too.
         let mut full = vec![full];
         if open.is_none() {
             full.extend(step.plain.collected(reading));
@@ -2279,6 +2308,7 @@ impl Runtime {
             shown,
             tag,
             preview,
+            quoted,
             agent_type: None,
             full: full.join("\n\n").trim().to_owned(),
             state,
@@ -2314,6 +2344,7 @@ impl Runtime {
             shown: Self::short_description(&plan.title, LABEL_CHARS),
             tag: String::new(),
             preview,
+            quoted: false,
             agent_type: None,
             full: said.trim().to_owned(),
             state: plan_state(plan, status, output),
@@ -2344,8 +2375,15 @@ impl Runtime {
                     "Stopped"
                 })
             },
-            ToolStatus::Denied => RowStatus::plain("Denied").marked(disclosure::Mark::Denied),
-            _ => RowStatus::plain("Done").marked(disclosure::Mark::Finished),
+            ToolStatus::Denied => RowStatus {
+                detail: Some(failure(&step.reading, output).to_owned())
+                    .filter(|why| !why.is_empty()),
+                ..RowStatus::plain("Denied").marked(disclosure::Mark::Denied)
+            },
+            // As any step's row says it, by the mark alone.
+            _ => RowStatus::plain("Done")
+                .marked(disclosure::Mark::Finished)
+                .quiet(),
         };
         Row {
             place: step.place,
@@ -2356,6 +2394,7 @@ impl Runtime {
             label,
             tag: String::new(),
             preview: String::new(),
+            quoted: false,
             agent_type: None,
             state,
             elapsed: None,
@@ -2413,6 +2452,7 @@ impl Runtime {
             label: title.clone(),
             tag: String::new(),
             preview,
+            quoted: false,
             agent_type: None,
             full: title,
             state,
@@ -2563,17 +2603,17 @@ impl Runtime {
         };
         let (target, menu_owner) = (self.target, owner.clone());
         let menu = move || {
-            let command = |copy| RowCommand {
+            let command = |entry| RowCommand {
                 target,
                 row: &menu_owner,
                 place,
-                copy,
+                entry,
             };
             widget::menu::items(
                 &HashMap::new(),
                 vec![
-                    widget::menu::Item::Button("Copy title", None, command(true)),
-                    widget::menu::Item::Button(source, None, command(false)),
+                    widget::menu::Item::Button("Copy title", None, command(RowEntry::Copy)),
+                    widget::menu::Item::Button(source, None, command(RowEntry::Toggle)),
                 ],
             )
         };
@@ -2715,7 +2755,7 @@ impl Runtime {
         let run = reading.outcome.run.as_ref();
         // A launch refused before its agent did anything, such as one past
         // the provider's limit of agents at once: there is no agent to open,
-        // so pressing the row shows why in its tool call. The CLI names the
+        // and the row's detail shows why in its tool call. The CLI names the
         // agent it started; a native agent that started has a transcript.
         // One the person denied never ran, whether or not it is listed.
         let unstarted = match status {
@@ -2777,14 +2817,15 @@ impl Runtime {
         };
         let open = if reading.cli {
             run.filter(|run| !run.agent.is_empty())
-                .map(|run| Action::OpenAgent(run.agent.clone()))
+                .map(|run| Opens::Agent(run.agent.clone()))
         } else {
             listed
                 .filter(|_| !unstarted)
-                .map(|agent| Action::SelectSubagent(self.target, Some(agent.id.clone())))
+                .map(|agent| Opens::Subagent(agent.id.clone()))
         };
         // What it reported is in the open detail, and in the agent's
-        // transcript; where the row cannot open one, the tooltip gives it too.
+        // transcript; where there is no agent to open, the tooltip gives it
+        // too.
         // A refused launch's report is only the reason it already gives.
         if open.is_none() && !unstarted {
             full.extend(step.plain.collected(reading));
@@ -2802,6 +2843,7 @@ impl Runtime {
             shown,
             tag,
             preview,
+            quoted: false,
             agent_type,
             full: full.join("\n\n"),
             state,
@@ -2823,91 +2865,107 @@ impl Runtime {
         }
     }
 
-    /// One coordination row, on the step list's grid.
+    /// One coordination row, drawn as a step's row is: its glyph, its
+    /// words, how it stands beside its time, and the disclosure arrow.
     fn row_view<'a>(&self, item: &chat::Item, row: Row) -> Element<'a, Message> {
         let (tip, name) = row.described();
-        let words = row_words(
-            row.verb.clone(),
-            row.shown.clone(),
-            row.tag.clone(),
-            row.preview.clone(),
-            row.agent_type.as_ref().and_then(AgentType::drawn),
-        );
         let elapsed = row
             .elapsed
+            .clone()
             .unwrap_or_else(|| disclosure::item_elapsed(item, &self.shared_source_clock));
-        let content = row_content(row.glyph, words, &row.state, elapsed);
-        let open_tool = self.row_expanded(item);
-        // The detail holds what was said and reported in full, then the
-        // command or tool call that carried it.
-        let source = if open_tool {
+        let trailing = row.state.trailing(elapsed);
+        // The time, as a step's accessible name ends with it.
+        let name = match trailing
+            .elapsed
+            .as_ref()
+            .and_then(disclosure::Elapsed::static_text)
+        {
+            Some(elapsed) => format!("{name} · {elapsed}"),
+            None => name,
+        };
+        let expanded = self.row_expanded(item);
+        let owner = self.row_target(item);
+        let line = disclosure::row_named(
+            row.headline(),
+            name,
+            row.glyph,
+            (row.state.tone == Tone::Error).then_some(ToolStatus::Failed.into()),
+            trailing,
+            Some(expanded),
+            Some(Action::Toggle(self.target, owner.clone())),
+        );
+        let line = crate::interaction::tooltip(line, tip);
+        let source = if expanded {
             "Hide details"
         } else {
             "Show details"
         };
-        let owner = self.row_target(item);
-        let (target, menu_owner, copy, place) = (self.target, owner.clone(), row.copy, row.place);
+        let (target, menu_owner, copy, place, opens) =
+            (self.target, owner.clone(), row.copy, row.place, row.open);
         let menu = move || {
-            let command = |copy| RowCommand {
+            let command = |entry| RowCommand {
                 target,
                 row: &menu_owner,
                 place,
-                copy,
+                entry,
             };
-            widget::menu::items(
-                &HashMap::new(),
-                vec![
-                    widget::menu::Item::Button(copy, None, command(true)),
-                    widget::menu::Item::Button(source, None, command(false)),
-                ],
-            )
+            let mut entries = vec![
+                widget::menu::Item::Button(copy, None, command(RowEntry::Copy)),
+                widget::menu::Item::Button(source, None, command(RowEntry::Toggle)),
+            ];
+            if let Some(opens) = &opens {
+                entries.push(widget::menu::Item::Button(
+                    opens.label(),
+                    None,
+                    command(RowEntry::Open(opens)),
+                ));
+            }
+            widget::menu::items(&HashMap::new(), entries)
         };
-        let tipped =
-            |content: Element<'static, Message>| crate::interaction::tooltip(content, tip.clone());
-        // Every row keeps room for the open arrow at its trailing edge, so
-        // the statuses end in line whether or not a row opens.
-        let padding = iced::Padding {
-            top: step::GAP_XS,
-            bottom: step::GAP_XS,
-            left: step::GAP_S,
-            right: step::GAP_S + ARROW_ROOM,
-        };
-        // A row that cannot open an agent opens its tool call instead, so the
-        // keyboard reaches it, its menu and its outcome all the same.
-        let opens = row.open.is_some();
-        let pressed = row
-            .open
-            .unwrap_or_else(|| Action::Toggle(self.target, self.row_target(item)));
-        let mut button = widget::button::custom(content)
-            .name(name)
-            .class(crate::ui_controls::control_style(false, None))
-            .padding(padding)
-            .width(Length::Fill)
-            .on_press(action(pressed));
-        if !opens {
-            // As a step row says whether pressing it shows or hides its detail.
-            button = button.description(if open_tool {
-                "Collapse details"
-            } else {
-                "Expand details"
-            });
+        crate::ui_controls::owned(owner, crate::interaction::context_menu_lazy(line, menu))
+    }
+
+    /// What a row's open detail says first: how its step went, in a
+    /// sentence, and the way into the agent or session it reached.
+    fn outcome_view(&self, row: &Row) -> Option<Element<'static, Message>> {
+        let told = row.state.told();
+        if told.is_empty() && row.open.is_none() {
+            return None;
         }
-        let button = crate::interaction::a11y_target(button);
-        let row: Element<'static, Message> = if opens {
-            // The way in, drawn inside the row's highlight while the pointer
-            // or keyboard focus is on it.
-            super::agents::opens_elsewhere(tipped(button))
+        let mut cells: Vec<Element<'static, Message>> = Vec::new();
+        cells.push(if told.is_empty() {
+            widget::Space::new().width(Length::Fill).into()
         } else {
-            tipped(button)
-        };
-        crate::ui_controls::owned(owner, crate::interaction::context_menu_lazy(row, menu))
+            design::caption(told)
+                .class(cosmic::theme::Text::Custom(design::muted_text))
+                .width(Length::Fill)
+                .into()
+        });
+        // Named, as the detail of a command that reached several agents
+        // holds a way into each.
+        if let Some(opens) = &row.open {
+            cells.push(
+                widget::button::link(format!(
+                    "Open {}",
+                    Self::short_description(&row.label, OPEN_LABEL_CHARS)
+                ))
+                .on_press(action(opens.action(self.target)))
+                .into(),
+            );
+        }
+        Some(
+            widget::row::with_children(cells)
+                .spacing(step::GAP_S)
+                .align_y(Alignment::Center)
+                .width(Length::Fill)
+                .into(),
+        )
     }
 
     /// The row a group of messages folds into: how many went to whom, the
     /// words they share or whom they went to, and how they stand, drawn as
-    /// each message's own row is with the group's disclosure arrow in place
-    /// of the way into an agent. `None` while a step is not yet read as a
-    /// message.
+    /// each message's own row is, its disclosure arrow showing or hiding
+    /// the messages. `None` while a step is not yet read as a message.
     pub(super) fn message_run_row(
         &self,
         turn: &turn::Turn,
@@ -2931,13 +2989,6 @@ impl Runtime {
             coordinated.steps().iter().map(move |step| (item, step))
         });
         let run = MessageRun::of(sent, &|id| self.listed_agent_name(id))?;
-        let words = row_words(
-            run.verb,
-            run.count.clone(),
-            String::new(),
-            run.preview.clone(),
-            None,
-        );
         // The messages' time together, as a strip of steps counts its own.
         let elapsed = if turn.running {
             turn.started_at()
@@ -2945,31 +2996,14 @@ impl Runtime {
         } else {
             turn.duration_label(0).map(disclosure::Elapsed::Static)
         };
-        let content = row_content(Icon::Send, words, &run.state, elapsed);
-        let arrow = crate::ui_controls::passive_icon(
-            if open {
-                Icon::ChevronDown
-            } else {
-                Icon::ChevronRight
-            },
-            design::COMPACT_ICON_SIZE,
-        );
-        let line = widget::row::with_children(vec![content, arrow])
-            .spacing(step::GAP_S)
-            .align_y(Alignment::Center)
-            .width(Length::Fill);
-        let button = crate::interaction::a11y_target(
-            widget::button::custom(line)
-                .name(run.line())
-                .description(if open {
-                    "Collapse details"
-                } else {
-                    "Expand details"
-                })
-                .class(crate::ui_controls::control_style(false, None))
-                .width(Length::Fill)
-                .padding([step::GAP_XS as u16, step::GAP_S as u16])
-                .on_press(action(toggle)),
+        let button = disclosure::row_named(
+            run.headline(),
+            run.line(),
+            Icon::Send,
+            (run.state.tone == Tone::Error).then_some(ToolStatus::Failed.into()),
+            run.state.trailing(elapsed),
+            Some(open),
+            Some(toggle),
         );
         let row = crate::interaction::tooltip(button, run.tip());
         // As each message's row does: copy the words they share, and show
@@ -3051,10 +3085,11 @@ impl Runtime {
         }
     }
 
-    /// What a one-row step's open detail draws above its tool call: the
-    /// message or prompts in full, formatted, and what came back. A refused
-    /// message has no transcript to read it in, and an answer to a question
-    /// is its outcome, so neither is left to the tool call's raw text.
+    /// What a one-row step's open detail draws above its tool call: how it
+    /// went and the way into the agent it reached, then the message or
+    /// prompts in full, formatted, and what came back. A refused message
+    /// has no transcript to read it in, and an answer to a question is its
+    /// outcome, so neither is left to the tool call's raw text.
     pub(super) fn row_detail(
         &self,
         item: &chat::Item,
@@ -3062,9 +3097,14 @@ impl Runtime {
         coordinated: &Coordinated,
         settings: markdown::Settings,
     ) -> Vec<Element<'static, Message>> {
-        let steps = coordinated.steps();
-        if let [step] = steps {
-            let mut rows = self.coordination_step_detail(item, cached, step, settings);
+        let outcomes: Vec<_> = self.step_rows(item, coordinated).collect();
+        if let [(step, row)] = outcomes.as_slice() {
+            let mut rows: Vec<_> = row
+                .as_ref()
+                .and_then(|row| self.outcome_view(row))
+                .into_iter()
+                .collect();
+            rows.extend(self.coordination_step_detail(item, cached, step, settings));
             rows.extend(self.folded_report_block(item, step, settings));
             return rows;
         }
@@ -3072,14 +3112,17 @@ impl Runtime {
         // command ran them.
         let listed = |id: &str| self.listed_agent_name(id);
         let mut rows = Vec::new();
-        for step in steps {
+        for (step, row) in outcomes {
             rows.push(
                 design::caption(step.summary_naming(&listed))
                     .class(cosmic::theme::Text::Custom(design::muted_text))
                     .into(),
             );
+            let outcome = row.as_ref().and_then(|row| self.outcome_view(row));
+            let told = outcome.is_some();
+            rows.extend(outcome);
             let detail = self.coordination_step_detail(item, cached, step, settings);
-            if detail.is_empty() {
+            if detail.is_empty() && !told {
                 let (status, output) = reported(item, step);
                 let said = match status {
                     ToolStatus::Failed | ToolStatus::Stopped | ToolStatus::Denied => {
@@ -4014,7 +4057,6 @@ mod identity_tests {
                 assert_eq!(row.state.text, "", "the verb says it failed");
                 assert!(row.open.is_none(), "there is no agent to open");
                 assert!(accessible.starts_with("Couldn't start "), "{accessible}");
-                assert!(tip.contains(OPENS_DETAIL), "{tip}");
                 assert_eq!(tip.matches(refusal).count(), 1, "the reason once: {tip}");
                 // A state with no words gives its bare reason, not ": reason",
                 // after what could not start.
@@ -4185,84 +4227,118 @@ mod identity_tests {
         }
     }
 
-    /// Where a row runs short, its agent's type goes first, whole. The name
-    /// keeps its width until nothing follows it, then fades, and the number
-    /// that tells two agents of one name apart stays whole after it. What the
-    /// row's state gives way to is the verb, the name and the number, whole.
+    /// A row says what its step did as every step's row does, in one run
+    /// of the row's words: the verb and whom, any agent type, then what was
+    /// said after a colon, or what else it did after the row's separator.
+    /// What the row's state gives way to is the verb, the name and the
+    /// number that tells two agents of one name apart, never what follows
+    /// them, and a long name only as far as a recipient's would be kept.
     #[test]
-    fn a_rows_name_has_room_before_its_agents_type() {
-        use iced::advanced::{layout, widget::Tree};
-
-        let renderer = crate::app::tests::headless_renderer();
-        let lay = |element: Element<'static, Message>, width: f32| {
-            let mut element = element;
-            let mut tree = Tree::new(element.as_widget());
-            element.as_widget_mut().layout(
-                &mut tree,
-                &renderer,
-                &layout::Limits::new(iced::Size::ZERO, iced::Size::new(width, 100.0)),
-            )
+    fn a_rows_words_are_one_line_whose_start_its_state_gives_way_to() {
+        let row = |shown: &str, tag: &str, preview: &str, quoted: bool| Row {
+            place: None,
+            glyph: Icon::Agent,
+            verb: "Started".into(),
+            label: shown.to_owned(),
+            shown: shown.to_owned(),
+            tag: tag.to_owned(),
+            preview: preview.to_owned(),
+            quoted,
+            agent_type: None,
+            full: String::new(),
+            state: RowStatus::plain("Queued"),
+            elapsed: None,
+            open: None,
+            several: false,
+            copy: "Copy prompt",
         };
-        let words = |tag: &str, width: f32| {
-            let (words, _) = row_words(
-                "Started",
-                "Review restart safety".into(),
-                tag.into(),
-                String::new(),
-                Some("· Explore".into()),
-            );
-            lay(words, width)
+        let line = |row: &Row| match row.headline() {
+            disclosure::Headline::Line { text, kept } => (text, kept),
+            _ => panic!("a row is one line"),
         };
-        let parts = |node: &layout::Node| {
-            node.children()
-                .iter()
-                .map(|child| child.size().width)
-                .collect::<Vec<_>>()
-        };
-        let gap = step::GAP_S;
-        // With room to spare, each part is laid out at its own width.
-        let wide = parts(&words("", 4000.0));
-        let (verb, name, kind) = (wide[0], wide[1], wide[2]);
-        assert!(verb > 0.0 && name > 0.0 && kind > 0.0, "{wide:?}");
-        // Room for the name but not the type: the type has only what is
-        // left, which is too little to draw it whole.
-        let short = parts(&words("", verb + name + 2.0 * gap + 20.0));
-        assert_eq!((short[0], short[1]), (verb, name), "{short:?}");
-        assert!(short[2] <= 20.0, "{short:?}");
-        // Less room: the type is gone and the name fades.
-        let room = verb + gap + name / 2.0;
-        let narrow = parts(&words("", room));
-        assert_eq!(narrow[0], verb, "{narrow:?}");
-        assert!(narrow[1] < name, "the name fades: {narrow:?}");
-        // The number stays whole where the name fades before it.
-        let number = |width: f32| parts(&words(" 2", width).children()[1]);
-        let whole = number(4000.0);
-        let cut = number(room);
-        assert!(whole[1] > 0.0, "{whole:?}");
-        assert_eq!(cut[1], whole[1], "the number keeps its room: {cut:?}");
-        assert!(cut[0] < whole[0], "the name fades before it: {cut:?}");
-        // The state gives way to the verb, the name and the number whole,
-        // however long the type that follows them.
-        let (_, kept) = row_words(
-            "Started",
-            "Review restart safety".into(),
-            " 2".into(),
-            "general-purpose ".repeat(40),
-            None,
-        );
-        let kept = lay(kept, 4000.0).size().width;
-        assert_eq!(kept, verb + gap + whole[0] + whole[1]);
-        // A long name is kept only as far as a recipient's would be: past
-        // that it fades, and the state keeps its place beside it.
-        let long = "Confirm every supported upgrade path still migrates from the oldest release";
-        let kept = |name: &str| {
-            let (_, kept) = row_words("Started", name.into(), String::new(), String::new(), None);
-            lay(kept, 4000.0).size().width
+        let typed = Row {
+            agent_type: Some(AgentType::of(Provider::Claude, "Explore")),
+            ..row("Review restart safety", " 2", "", false)
         };
         assert_eq!(
-            kept(long),
-            kept(&Runtime::short_description(long, LABEL_CHARS))
+            line(&typed),
+            (
+                "Started Review restart safety 2 · Explore".to_owned(),
+                "Started Review restart safety 2".to_owned()
+            )
         );
+        // Claude's default type tells the reader nothing, so is left off.
+        let default = Row {
+            agent_type: Some(AgentType::of(Provider::Claude, AgentType::CLAUDE_DEFAULT)),
+            ..row("Review restart safety", "", "", false)
+        };
+        assert_eq!(line(&default).0, "Started Review restart safety");
+        // What was said follows a colon; anything else the separator.
+        let said = Row {
+            verb: "Message to".into(),
+            ..row("reviewer", "", "The repo moved", true)
+        };
+        assert_eq!(line(&said).0, "Message to reviewer: The repo moved");
+        assert_eq!(
+            line(&row("Docs", "", "in another channel", false)).0,
+            "Started Docs · in another channel"
+        );
+        // A long name is kept only as far as a recipient's would be.
+        let long = "Confirm every supported upgrade path still migrates from the oldest release";
+        assert_eq!(
+            line(&row(long, "", "", false)).1,
+            format!("Started {}", Runtime::short_description(long, LABEL_CHARS))
+        );
+        // A row with no name, as a plan with no title, is its verb and text.
+        let untitled = Row {
+            verb: PLAN_VERB.into(),
+            ..row("", "", "Move the parser", false)
+        };
+        assert_eq!(
+            line(&untitled),
+            (
+                format!("{PLAN_VERB} · Move the parser"),
+                PLAN_VERB.to_owned()
+            )
+        );
+    }
+
+    /// A row's detail opens with how its step went, in one sentence: the
+    /// reason goes on from the state's words, or follows them.
+    #[test]
+    fn a_rows_detail_tells_how_it_went_in_a_sentence() {
+        let queued = RowStatus {
+            detail: Some("Queued for its next step".into()),
+            ..RowStatus::plain("Queued")
+        };
+        assert_eq!(queued.told(), "Queued for its next step");
+        let refused = RowStatus {
+            detail: Some("No agent named 'docs' is reachable.".into()),
+            ..RowStatus::error("Not sent")
+        };
+        assert_eq!(
+            refused.told(),
+            "Not sent: No agent named 'docs' is reachable."
+        );
+        let unstarted = RowStatus {
+            detail: Some("Too many agents.".into()),
+            ..RowStatus::error("")
+        };
+        assert_eq!(unstarted.told(), "Too many agents.");
+        assert_eq!(RowStatus::plain("Delivered").told(), "Delivered");
+    }
+
+    /// A delivered message says so as a finished step does, by its mark
+    /// beside the time alone; one still waiting for its recipient keeps its
+    /// word there, in the same muted caption.
+    #[test]
+    fn a_delivered_message_is_marked_as_a_finished_step_and_a_queued_one_says_so() {
+        let delivered = received(Arrival::Started).trailing(None);
+        assert_eq!(delivered.detail, None);
+        assert_eq!(delivered.mark, Some(disclosure::Mark::Finished));
+        let queued = received(Arrival::WhenIdle).trailing(None);
+        assert_eq!(queued.detail.as_deref(), Some("queued"));
+        assert_eq!(queued.mark, None);
     }
 
     /// Claude addresses an agent by the agent ID it gave it, never by the
@@ -4648,8 +4724,8 @@ mod identity_tests {
     }
 
     #[test]
-    fn a_rows_tooltip_names_a_cut_agent_whole_and_says_what_a_row_without_one_does() {
-        let row = |label: &str, shown: &str, open: Option<Action>, state: RowStatus| Row {
+    fn a_rows_tooltip_names_a_cut_agent_whole_and_where_several_agents_open() {
+        let row = |label: &str, shown: &str, open: Option<Opens>, state: RowStatus| Row {
             place: None,
             glyph: Icon::Send,
             verb: "Message to".into(),
@@ -4657,6 +4733,7 @@ mod identity_tests {
             shown: shown.to_owned(),
             tag: String::new(),
             preview: "The repo is now at /srv".to_owned(),
+            quoted: true,
             agent_type: None,
             full: "The repo is now at /srv/repos/t3code.".to_owned(),
             state,
@@ -4670,7 +4747,7 @@ mod identity_tests {
         let opens = row(
             long,
             &shown,
-            Some(Action::OpenSession("95fcd1b9".into())),
+            Some(Opens::Session("95fcd1b9".into())),
             RowStatus::plain("Queued"),
         );
         let (tip, name) = opens.described();
@@ -4681,7 +4758,7 @@ mod identity_tests {
         );
         assert_eq!(
             name,
-            format!("Message to {long} · Queued · Opens the agent · The repo is now at /srv")
+            format!("Message to {long} · Queued · The repo is now at /srv")
         );
         // A short name is named whole too: the row may still fade it where
         // the pane runs short.
@@ -4698,7 +4775,7 @@ mod identity_tests {
             "Message to reviewer\nThe repo is now at /srv/repos/t3code."
         );
 
-        // A row with no agent to open says so, after the outcome's reason.
+        // A row with no agent to open gives the outcome's reason.
         let refused = || RowStatus {
             detail: Some("No agent named 'release-notes' is reachable.".into()),
             ..RowStatus::error("Not sent")
@@ -4707,18 +4784,14 @@ mod identity_tests {
         let tip = tip.plain();
         assert_eq!(
             tip,
-            format!(
-                "Message to release-notes\n\
-                 Not sent: No agent named 'release-notes' is reachable.\n{OPENS_DETAIL}\n\
-                 The repo is now at /srv/repos/t3code."
-            )
+            "Message to release-notes\n\
+             Not sent: No agent named 'release-notes' is reachable.\n\
+             The repo is now at /srv/repos/t3code."
         );
         assert_eq!(
             name,
-            format!(
-                "Message to release-notes · Not sent · No agent named 'release-notes' is \
-                 reachable. · {OPENS_DETAIL} · The repo is now at /srv"
-            )
+            "Message to release-notes · Not sent · No agent named 'release-notes' is \
+             reachable. · The repo is now at /srv"
         );
         // One that reached several agents does not claim there is none.
         let several = Row {
@@ -4730,13 +4803,7 @@ mod identity_tests {
                 RowStatus::plain("Delivered"),
             )
         };
-        assert!(
-            several
-                .described()
-                .0
-                .plain()
-                .contains(OPENS_DETAIL_OF_SEVERAL)
-        );
+        assert!(several.described().0.plain().contains(OPENS_SEVERAL));
     }
 
     /// A row names an agent as its tab does, so two whose tasks a tab cuts

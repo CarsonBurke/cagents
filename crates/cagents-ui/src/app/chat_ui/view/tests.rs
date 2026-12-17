@@ -8947,13 +8947,13 @@ fn cli_spawn_step_stays_one_row_and_discloses_its_launch_at_narrow_width() {
                     && node
                         .node()
                         .label()
-                        .is_some_and(|label| label.contains("Open reviewer"))
+                        .is_some_and(|label| label.contains("Started reviewer"))
             })
             .collect();
         assert_eq!(
             buttons.len(),
             1,
-            "the shared row is the one named way to open this reviewer"
+            "the step is one row, which opens to its launch as a step's does"
         );
         let bounds = buttons[0].node().bounds().unwrap();
         assert!(
@@ -8976,15 +8976,29 @@ fn cli_spawn_step_stays_one_row_and_discloses_its_launch_at_narrow_width() {
         Some(runtime.step_detail(&item, cached, settings)),
     );
     let mut tree = Tree::new(&open);
-    let size = open
-        .as_widget_mut()
-        .layout(
-            &mut tree,
-            &renderer,
-            &layout::Limits::new(iced::Size::ZERO, iced::Size::new(280.0, 4000.0)),
-        )
-        .size();
+    let node = open.as_widget_mut().layout(
+        &mut tree,
+        &renderer,
+        &layout::Limits::new(iced::Size::ZERO, iced::Size::new(280.0, 4000.0)),
+    );
+    let size = node.size();
     assert!(size.height > 60.0, "expanded launch details: {size:?}");
+    // The agent it started opens from its detail.
+    let accessible = open.as_widget().a11y_nodes(
+        iced::advanced::Layout::new(&node),
+        &tree,
+        iced::mouse::Cursor::Unavailable,
+    );
+    assert_eq!(
+        a11y_nodes(&accessible)
+            .filter(|node| {
+                node.node().role() == iced_accessibility::accesskit::Role::Button
+                    && node.node().label() == Some("Open reviewer")
+            })
+            .count(),
+        1,
+        "the started agent opens from the detail"
+    );
     assert!(
         size.width <= 280.0,
         "expanded launch fits the pane: {size:?}"
@@ -14217,12 +14231,6 @@ fn a_timeline_keeps_one_pitch_and_one_size_down_to_the_reply() {
             .size()
             .width
     };
-    let verb = width_at(design::transcript("Started").into());
-    assert_ne!(
-        verb,
-        width_at(design::body("Started").into()),
-        "the sizes differ"
-    );
     let mut pitches = Vec::new();
     let mut reply_gaps = Vec::new();
     for (scenario, items, open, width) in scenarios {
@@ -14241,7 +14249,7 @@ fn a_timeline_keeps_one_pitch_and_one_size_down_to_the_reply() {
             .texts
             .iter()
             .filter(|(text, _)| {
-                text == "Started"
+                text.starts_with("Started ")
                     || text.starts_with("Sidebar direction ")
                     || text.starts_with("Thought")
                     || text.starts_with("Thinking")
@@ -14257,18 +14265,19 @@ fn a_timeline_keeps_one_pitch_and_one_size_down_to_the_reply() {
             )) + 2 * usize::from(open)
                 + 2 * usize::from(scenario.starts_with("agents reporting"));
         assert_eq!(rows.len(), expected, "{scenario}: {rows:?}");
-        // A report names its agent as a row names any agent, without the
-        // provider's "Agent" and quotes, and the name keeps its room: where
-        // the pane is too narrow for it and the outcome both, the outcome
-        // gives way, and so does a started agent's state.
+        // A report names its agent as a row names any agent, in the row's
+        // own words, without the provider's "Agent" and quotes, and the
+        // name keeps its room: where the pane is too narrow for it and the
+        // outcome both, the outcome gives way, and so does a started
+        // agent's state.
         let narrow = width < 300.0;
         for (text, bounds) in &probe.texts {
-            // Wide, every agent's name is whole; narrow, a report's still
-            // is, its outcome having given way.
+            // Wide, every row's words are whole; narrow, a report's name
+            // still is, its outcome having given way.
             if text.starts_with("Sidebar direction ")
-                || !narrow && text.starts_with("Design agent-")
+                || !narrow && text.starts_with("Started Design agent-")
             {
-                let natural = width_at(design::transcript_name(text.clone()).into());
+                let natural = width_at(design::transcript(text.clone()).into());
                 assert!(
                     bounds.width + 0.5 >= natural,
                     "{scenario}: {text:?} is cut to {} of {natural}",
@@ -14297,14 +14306,6 @@ fn a_timeline_keeps_one_pitch_and_one_size_down_to_the_reply() {
                     bounds.height,
                     design::LINE_TRANSCRIPT,
                     "{scenario}: {text:?} sits in the transcript's line box"
-                );
-            }
-        }
-        for (text, bounds) in &rows {
-            if text == "Started" {
-                assert_eq!(
-                    bounds.width, verb,
-                    "{scenario}: the verb is at transcript size"
                 );
             }
         }
@@ -14535,17 +14536,24 @@ fn a_run_of_messages_opens_over_the_message_the_reader_opened() {
     assert!(runtime.item_expanded("toolu_m1"));
     // The run's row, then both messages, the first with its detail open.
     let texts = turn_texts(runtime);
+    // Each in one run of words, as any step's row; delivered, as a
+    // finished step is, by the mark beside its time alone, and in words
+    // where the opened message says how it went.
     assert_eq!(
-        texts[..4],
-        // How they stand reads on from the row's words, muted.
-        ["Messaged", "2 agents", "Main is green again.", "delivered"],
+        texts[..2],
+        ["Messaged 2 agents: Main is green again.", "1s"],
         "{texts:?}"
     );
-    let first = texts.iter().position(|text| text == "docs-review");
+    let first = texts
+        .iter()
+        .position(|text| text == "Message to docs-review: Main is green again.");
+    let went = texts.iter().position(|text| text == "Delivered");
     let detail = texts.iter().position(|text| text == "Input");
-    let second = texts.iter().position(|text| text == "perf-audit");
+    let second = texts
+        .iter()
+        .position(|text| text == "Message to perf-audit: Main is green again.");
     assert!(
-        first < detail && detail < second && first.is_some(),
+        first.is_some() && first < went && went < detail && detail < second,
         "{texts:?}"
     );
 }
