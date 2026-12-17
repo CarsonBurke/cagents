@@ -824,8 +824,14 @@ impl Cagents {
         if let Some(body) = body {
             column = column.push(body);
         }
+        // Starting on the row's label column sets it beneath that row, apart
+        // from the section headers on the list's edge.
         widget::container(column)
-            .padding(Padding::ZERO.bottom(space::XS))
+            .padding(
+                Padding::ZERO
+                    .left(design::list::TEXT_INDENT)
+                    .bottom(space::XS),
+            )
             .width(Length::Fill)
             .into()
     }

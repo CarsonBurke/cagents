@@ -540,17 +540,23 @@ impl State {
     }
 
     /// Chooses `key` to show, unfolding its details. Choosing it again while
-    /// it is `shown_open` folds or unfolds them instead.
-    pub(super) fn choose(&self, choices: &mut Choices, key: WorkKey, shown_open: bool) {
+    /// it is `shown_open` folds or unfolds them instead. Returns whether its
+    /// details are unfolded now, so a press that folds them asks for nothing
+    /// more.
+    pub(super) fn choose(&self, choices: &mut Choices, key: WorkKey, shown_open: bool) -> bool {
         let Some(conversation) = self.conversation else {
-            return;
+            return false;
         };
         match choices.0.get_mut(&conversation) {
-            Some(chosen) if chosen.key == key && shown_open => chosen.details = !chosen.details,
+            Some(chosen) if chosen.key == key && shown_open => {
+                chosen.details = !chosen.details;
+                chosen.details
+            }
             _ => {
                 choices
                     .0
                     .insert(conversation, Chosen { key, details: true });
+                true
             }
         }
     }
@@ -825,9 +831,18 @@ fn merged(work: &Work<'_>) -> bool {
 pub(crate) fn matches(work: &Work<'_>, query: &str) -> bool {
     let holds = |text: &str| text.to_lowercase().contains(query);
     if let Some(row) = work.pull_request() {
-        let number = query.strip_prefix('#').unwrap_or(query);
+        // Digits find a number by its start; with a # they find only that.
+        let (number, only) = match query.strip_prefix('#') {
+            Some(number) => (number, true),
+            None => (query, false),
+        };
         if !number.is_empty() && number.chars().all(|c| c.is_ascii_digit()) {
-            return row.number.to_string().starts_with(number);
+            if row.number.to_string().starts_with(number) {
+                return true;
+            }
+            if only {
+                return false;
+            }
         }
         if row
             .pull_request
@@ -1176,10 +1191,9 @@ struct RowParts<'a> {
     marks: Vec<(Element<'a, Action>, String)>,
     /// The worktree's uncommitted changes, read out.
     uncommitted: Option<String>,
-    /// Whether they are marked at the row's end, for a pull request's
+    /// Whether they are marked on the second line, for a pull request's
     /// worktree, whose second line counts the pull request's changes rather
-    /// than these. The mark stays while the pointer is on the row, so its
-    /// tooltip can be read.
+    /// than these.
     uncommitted_mark: bool,
     /// Said when the worktree is not in Projects, which its folder's
     /// tooltip explains.
@@ -1189,13 +1203,18 @@ struct RowParts<'a> {
 impl RowParts<'_> {
     /// The row's accessible name, which says what the row draws and what it
     /// shows on hover. Pressing a shown pull request again folds or unfolds
-    /// its details, which nothing on the row draws, so it says which.
+    /// its details, which nothing on the row draws, so it says which; only
+    /// the press that unfolds them opens it for review again.
     fn described(&self, work: Work<'_>, marked: bool, details: bool) -> String {
         let spoken = &self.spoken;
         let shown = match work.pull_request() {
             Some(row) if marked && lists_checks(row) => {
-                let verb = if details { "hide" } else { "list" };
-                format!("{spoken}, shown below, press to {verb} its checks")
+                let press = if details {
+                    "hide its checks"
+                } else {
+                    "review it and list its checks"
+                };
+                format!("{spoken}, shown below, press to {press}")
             }
             _ if marked => format!("{spoken}, shown below"),
             _ => format!("Show {spoken}"),
@@ -1427,6 +1446,16 @@ fn work_row<'a>(
         None => element,
     };
     let label = tipped(crate::ui_controls::row_label(name), label_tip);
+    // A pull request's worktree marks its uncommitted changes after the
+    // pull request's own marks, left of the number, so hover actions never
+    // cover it.
+    let mut marks = marks;
+    if let Some(said) = uncommitted.filter(|_| uncommitted_mark) {
+        marks.push((
+            crate::ui_controls::uncommitted_glyph(said.clone(), design::COMPACT_ICON_SIZE),
+            said,
+        ));
+    }
     let subtitle = subtitle(subtitle_diff, files, marks, subtitle_number)
         .map(|subtitle| tipped(subtitle, faint_tip));
     let mut row = crate::ui_controls::list_row(None, "")
@@ -1484,15 +1513,6 @@ fn work_row<'a>(
             &region,
             crate::app::pane_inspector::inspector_ground,
         );
-    }
-    // The changes mark comes last on every row, so it lines up down the
-    // list, and stays while the pointer is on the row so its tooltip can be
-    // read.
-    if let Some(said) = uncommitted.filter(|_| uncommitted_mark) {
-        row = row.trailing(crate::ui_controls::uncommitted_glyph(
-            said,
-            design::COMPACT_ICON_SIZE,
-        ));
     }
     let row: Element<'a, Action> = row.into();
     let row = if revealing {
@@ -2558,6 +2578,7 @@ mod tests {
             .collect();
         let mut merged: Vec<_> = (10..=14).map(merged_pull_request).collect();
         merged[2].pull_request.as_mut().unwrap().title = "Bound the Retry budget".into();
+        merged[0].pull_request.as_mut().unwrap().title = "Drop the 2024 cache".into();
         let checkout = worktree("/repo/docs-locale", None);
         let mut work: Vec<Work<'_>> = open
             .iter()
@@ -2576,6 +2597,9 @@ mod tests {
             ["#1", "#10", "#11", "#12", "#13", "#14"]
         );
         assert_eq!(labels(&entries(&work, None, Some("13"), false)), ["#13"]);
+        // Bare digits find a title holding them too; with # only a number.
+        assert_eq!(labels(&entries(&work, None, Some("2024"), false)), ["#10"]);
+        assert!(entries(&work, None, Some("#2024"), false).is_empty());
         // A worktree by its branch or folder.
         assert_eq!(
             entries(&work, None, Some("docs-loc"), false).len(),
@@ -2741,7 +2765,7 @@ mod tests {
             additions: 120,
             deletions: 30,
         });
-        for (pull_request, marked, has_diff) in [(long(1), false, false), (checked, true, true)] {
+        for (pull_request, has_diff) in [(long(1), false), (checked, true)] {
             let title = pull_request
                 .pull_request
                 .as_ref()
@@ -2824,9 +2848,8 @@ mod tests {
                 (subtitle_num.x + subtitle_num.width - content_end).abs() < 0.5,
                 "number {subtitle_num:?} ends the second line at {content_end}"
             );
-            // Its marks are on the second line, so the title, marked or
-            // not, runs the full row.
-            let _ = marked;
+            // Its marks are on the second line, so the title, with marks or
+            // without, runs the full row.
             assert!(
                 (resting.x + resting.width - content_end).abs() < 0.5,
                 "{title:?} {resting:?} takes the full row up to {content_end}"
@@ -2957,12 +2980,15 @@ mod tests {
             state.details_open(choices, work[0])
         };
         assert!(!open(&state, &choices), "shown by default, folded");
-        state.choose(&mut choices, key.clone(), true);
+        assert!(state.choose(&mut choices, key.clone(), true), "unfolded");
         assert!(open(&state, &choices));
-        state.choose(&mut choices, key.clone(), true);
+        assert!(
+            !state.choose(&mut choices, key.clone(), true),
+            "a press that folds asks for nothing more"
+        );
         assert!(!open(&state, &choices), "chosen again while shown folds");
         // Choosing it while its changes are closed is asking to see it all.
-        state.choose(&mut choices, key.clone(), false);
+        assert!(state.choose(&mut choices, key.clone(), false));
         assert!(open(&state, &choices));
     }
 
@@ -3257,7 +3283,7 @@ mod tests {
         );
         assert_eq!(
             parts.described(work, true, false),
-            "Change 9, draft, #9, shown below, press to list its checks, \
+            "Change 9, draft, #9, shown below, press to review it and list its checks, \
              4 files changed, Checks: 1 running, Review required, 2 uncommitted changes, +8 −17, +120 −30 lines in the pull request"
         );
         assert_eq!(

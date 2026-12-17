@@ -392,20 +392,25 @@ impl Cagents {
             Action::SaveMemory => self.pull_request_memory.save(),
             Action::MemorySaved(saved) => self.pull_request_memory.saved(saved),
             Action::Choose { card, key } => {
-                let review = self.review_work(card, &key);
-                Task::batch([self.show_work(card, key, true), review])
+                let (show, unfolded) = self.show_work(card, key.clone(), true);
+                // Pressing shown work again only folds its details; it
+                // opened where it is reviewed when they unfolded.
+                if !unfolded {
+                    return show;
+                }
+                Task::batch([show, self.review_work(card, &key)])
             }
             Action::ToggleMerged(_) => {
                 self.context_sections.merged_shown = !self.context_sections.merged_shown;
                 self.save_settings_task(false)
             }
             Action::SearchWork(card) => {
-                let searches = &mut self.pull_request_inspector.searches;
-                if searches.get(&card).is_some_and(String::is_empty) {
-                    searches.remove(&card);
-                    return Task::none();
-                }
-                searches.entry(card).or_default();
+                // An open search is focused again; one left empty closed as
+                // the press took focus from it, so this opens it anew.
+                self.pull_request_inspector
+                    .searches
+                    .entry(card)
+                    .or_default();
                 // Searching a folded Work section opens it.
                 let open = if self
                     .context_sections
@@ -445,7 +450,7 @@ impl Cagents {
                 .map(cosmic::Action::App)
             }
             Action::ShowChanges { card, key } => {
-                let show = self.show_work(card, key, false);
+                let (show, _) = self.show_work(card, key, false);
                 if self.active_folder_scope() {
                     // The panel still shows the plain folder it was bound to,
                     // which has no source control; the end of this update
@@ -604,16 +609,17 @@ impl Cagents {
 
     /// Shows `key`'s changes and files in `card`'s inspector, focusing the
     /// pane and expanding Workspace. Choosing work already shown there
-    /// folds or unfolds its details when `toggle` is set.
-    fn show_work(&mut self, card: CardId, key: WorkKey, toggle: bool) -> Task<Message> {
+    /// folds or unfolds its details when `toggle` is set; the flag returned
+    /// says whether they are unfolded now.
+    fn show_work(&mut self, card: CardId, key: WorkKey, toggle: bool) -> (Task<Message>, bool) {
         let shown_open = self
             .context_sections
             .is_open(context_sections::Section::Workspace);
         let inspector = &mut self.pull_request_inspector;
         let Some(state) = inspector.conversations.get(&card) else {
-            return Task::none();
+            return (Task::none(), false);
         };
-        state.choose(&mut inspector.choices, key, toggle && shown_open);
+        let unfolded = state.choose(&mut inspector.choices, key, toggle && shown_open);
         // Choosing work is asking to see it, here: a pane not focused
         // is focused, so its inspector draws the changes and files.
         let focus = if self.workspace.focused() == Some(card) {
@@ -622,11 +628,14 @@ impl Cagents {
             self.focus_workspace_card(card)
         };
         if shown_open {
-            return focus;
+            return (focus, unfolded);
         }
         self.context_sections
             .set_open(context_sections::Section::Workspace, true);
-        Task::batch([focus, self.save_settings_task(false)])
+        (
+            Task::batch([focus, self.save_settings_task(false)]),
+            unfolded,
+        )
     }
 
     /// The conversation a chat pane holds.
@@ -714,9 +723,14 @@ impl Cagents {
             conversations.retain(|card, _| self.workspace.card(*card).is_some());
         }
         let workspace = &self.workspace;
-        self.pull_request_inspector
+        let inspector = &mut self.pull_request_inspector;
+        inspector
             .searches
             .retain(|card, _| workspace.card(*card).is_some());
+        // A review waiting on a closed pane's read has nowhere to open.
+        inspector
+            .unread_review
+            .take_if(|(card, _)| workspace.card(*card).is_none());
     }
 
     /// The worktree `card`'s conversation runs in, as Projects knows it.
@@ -945,15 +959,34 @@ impl Cagents {
         } else {
             conversation.work(here.as_deref(), &openable)
         };
-        let query = self.work_query(card);
+        self.list_entries(card, &rows, Some(shown), mentions)
+            .iter()
+            .any(|entry| matches!(entry, conversation::Entry::Work(work) if work.key() == *shown))
+    }
+
+    /// The rows `card`'s Work section, or its Mentioned section when
+    /// `mentions`, draws of `rows`. Only Work is searched and folds its
+    /// merged pull requests; what was mentioned is listed whole.
+    fn list_entries<'w>(
+        &self,
+        card: CardId,
+        rows: &[conversation::Work<'w>],
+        shown: Option<&WorkKey>,
+        mentions: bool,
+    ) -> Vec<conversation::Entry<'w>> {
+        if mentions {
+            return rows
+                .iter()
+                .copied()
+                .map(conversation::Entry::Work)
+                .collect();
+        }
         conversation::entries(
-            &rows,
-            Some(shown),
-            query.as_deref(),
+            rows,
+            shown,
+            self.work_query(card).as_deref(),
             self.context_sections.merged_shown,
         )
-        .iter()
-        .any(|entry| matches!(entry, conversation::Entry::Work(work) if work.key() == *shown))
     }
 
     /// `card`'s Work search, lowercased, while it holds text.
@@ -988,13 +1021,7 @@ impl Cagents {
         } else {
             conversation.work(here.as_deref(), &openable)
         };
-        let query = (!mentions).then(|| self.work_query(card)).flatten();
-        let entries = conversation::entries(
-            &rows,
-            summary.shown.as_ref(),
-            query.as_deref(),
-            self.context_sections.merged_shown,
-        );
+        let entries = self.list_entries(card, &rows, summary.shown.as_ref(), mentions);
         let (rows, after_shown) = conversation::view(
             card,
             conversation,
@@ -1023,7 +1050,7 @@ impl Cagents {
         let mut column = widget::column::with_capacity(2).width(Length::Fill);
         if !mentions && let Some(text) = self.pull_request_inspector.searches.get(&card) {
             column = column.push(self.work_search_field(card, text));
-            if query.is_some() && entries.is_empty() {
+            if self.work_query(card).is_some() && entries.is_empty() {
                 column = column.push(
                     widget::container(
                         design::caption("No work matches")
@@ -1290,6 +1317,58 @@ mod tests {
             app.pull_request_inspector.unread_review, None,
             "its own read settles it, here with nothing read to open"
         );
+    }
+
+    /// Pressing shown work again folds its details and asks for no review;
+    /// the press that unfolds them asks again. A closed pane's waiting
+    /// review is dropped.
+    #[test]
+    fn only_the_press_that_unfolds_work_reviews_it() {
+        let (
+            mut app,
+            Panes {
+                conversation, chat, ..
+            },
+        ) = conversation_app();
+        app.sync_pull_request_inspector();
+        drop(app.handle_pull_request_ui(listed(conversation, 1, &[(5, Relation::Pushed)], true)));
+        let key = WorkKey::PullRequest {
+            repository: GitHubRepoKey::new("listed-inspector.invalid", None, "o", "r").unwrap(),
+            number: 5,
+        };
+        let press = |app: &mut Cagents| {
+            drop(app.handle_pull_request_ui(Action::Choose {
+                card: chat,
+                key: key.clone(),
+            }));
+        };
+        // A review left waiting by an earlier press stands in for what a
+        // review would replace.
+        let waiting = sidebar::ActiveWorktreeKey {
+            project_id: ProjectId::new(),
+            worktree_id: crate::model::WorktreeId::new(),
+            canonical_path: PathBuf::from("/repo/notes"),
+        };
+        press(&mut app);
+        app.pull_request_inspector.unread_review = Some((chat, waiting.clone()));
+        press(&mut app);
+        assert_eq!(
+            app.pull_request_inspector.unread_review,
+            Some((chat, waiting.clone())),
+            "folding its details reviews nothing"
+        );
+        press(&mut app);
+        assert_eq!(
+            app.pull_request_inspector.unread_review, None,
+            "unfolding them reviews it again"
+        );
+
+        app.pull_request_inspector.unread_review = Some((chat, waiting));
+        let durable = Arc::make_mut(&mut app.durable);
+        durable.cards.retain(|card| card.id != chat);
+        app.workspace = Cagents::rebuild_workspace(&app.durable);
+        app.sync_pull_request_inspector();
+        assert_eq!(app.pull_request_inspector.unread_review, None);
     }
 
     /// The chosen work's changes sit beneath its row, rather than in a
