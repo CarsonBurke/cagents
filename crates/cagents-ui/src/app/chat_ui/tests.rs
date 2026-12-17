@@ -29270,8 +29270,13 @@ fn failed_resume_retains_history_and_refusal_when_a_stale_connected_handle_canno
             );
         } else {
             // One the pane's Try again answers reads as a line of the
-            // conversation, which opens to its details.
+            // conversation; when the raw diagnostic matches the inline summary,
+            // it hides the redundant expand toggle and Copy details drawer (#8204).
             assert!(labels.iter().any(|label| label == reason), "{labels:?}");
+            assert!(
+                !labels.iter().any(|label| label.contains("Copy")),
+                "{labels:?}"
+            );
             runtime
                 .failure_ui
                 .expanded
@@ -29281,7 +29286,7 @@ fn failed_resume_retains_history_and_refusal_when_a_stale_connected_handle_canno
             let incident = runtime.failure_ui.incidents.last().unwrap();
             let labels = recovery_labels(runtime.failure_view(incident));
             assert!(
-                labels.iter().any(|label| label.contains("Copy")),
+                !labels.iter().any(|label| label.contains("Copy")),
                 "{labels:?}"
             );
         }
