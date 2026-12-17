@@ -359,7 +359,8 @@ fi
 # Whether the cached report of what takes the space is about this directory
 # and at most ten minutes old.
 fresh_usage() {
-    [ -n "$(find "$usage_report" -mmin -10 2>/dev/null)" ] && [ "$(head -n 1 -- "$usage_report")" = "$heading" ]
+    [ -n "$(find "$usage_report" -mmin -10 2>/dev/null)" ] &&
+        [ "$(head -n 1 -- "$usage_report" 2>/dev/null)" = "$heading" ]
 }
 
 explain() {
@@ -371,20 +372,27 @@ explain() {
     # at idle priority, answers them all for a few minutes.
     usage_report=$pruner_state.usage
     heading=$(printf '%s: what takes the space on %s:' "$program" "$directory")
+    command -v ionice >/dev/null 2>&1 && low='ionice -c 3' || low=
     if ! fresh_usage; then
         (
-            exec 8>>"$usage_report.lock" 7>&-
+            { command exec 8>>"$usage_report.lock"; } 2>/dev/null || exit 0
+            exec 7>&-
             flock -w 30 8 || exit 0
             fresh_usage && exit 0
-            command -v ionice >/dev/null 2>&1 && low='ionice -c 3' || low=
             { printf '%s\n' "$heading"
               nice -n 19 $low "$pruner" --usage "$directory" ${checkout:+--keep-checkout "$checkout"} \
-                  --budget 15 </dev/null 2>&1; } >"$usage_report.$$" && mv -f -- "$usage_report.$$" "$usage_report"
-            rm -f -- "$usage_report.$$"
-        )
+                  --budget 15 </dev/null 2>&1; } >"$usage_report.$$" 2>/dev/null &&
+                mv -f -- "$usage_report.$$" "$usage_report" 2>/dev/null
+        ) || :
+        rm -f -- "$usage_report.$$" 2>/dev/null || :
     fi
     if fresh_usage; then
-        cat -- "$usage_report" >&2
+        cat -- "$usage_report" >&2 || :
+    else
+        # Nowhere to keep it, as when the file system cannot write: say it anyway.
+        printf '%s\n' "$heading" >&2
+        nice -n 19 $low "$pruner" --usage "$directory" ${checkout:+--keep-checkout "$checkout"} \
+            --budget 15 </dev/null >&2 7>&- || :
     fi
     # The run under way has yet to finish; the one before it has.
     last=$(grep -h '^removed .* build directories' "$pruner_state.log" "$pruner_state.log.1" 2>/dev/null |

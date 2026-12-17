@@ -47,17 +47,21 @@ and the remote route keeps three checkouts of the repository for it, in its
 refs/native-evidence/NAME/ROLE names. A worktree with such a name counts as
 one only while it is exactly that: one on a branch, at another commit,
 locked, or holding any change, untracked or ignored file is somebody's work
-and stays. Once nothing in the task or those checkouts was written within
+and stays, and its use keeps the task. Once nothing in the task or those
+checkouts was written within
 --evidence-task-days, no process uses them or names the task with --task,
 nothing is mounted in them, and neither the task's session locks nor the
 remote route's lock on it are held, all but its screenshots go. Under those
 locks, Git's records of the checkouts are locked so no `git worktree prune`
 drops them, the task's contents move into one renamed directory beside it
 and the checkouts are renamed aside, then checked again as a build directory
-is; anything used or written meanwhile is put back whole. Still under the
-locks, the checkouts' records and the task's refs go, each ref only if it
-still names the commit it did, and a `reclaimed` note says what went; the
-renamed copies are removed after. Its shots/ and marker stay until the
+is; anything used or written meanwhile is put back, merged into what a
+command made meanwhile and never replacing it, and what cannot go back is
+kept as .NAME.cagents-unrestored-PID. Still under the locks, the checkouts'
+records go, and the task's refs but those of checkouts that stay, each only
+if it still names the commit it did at the first look; a `reclaimed` note
+says what went. The renamed copies are removed after, and what an
+interrupted run left, by the next. Its shots/ and marker stay until the
 task's owner cleans it: a task's owner may come back to the task by any
 host, and the screenshots are small. The remote route's checkouts of a task
 that no longer exists go after the same time.
@@ -250,15 +254,43 @@ def lock_record(admin: Path) -> None:
         locked.write(f"{CHECKOUT_LOCK}{os.getpid()}\n")
 
 
-def remote_checkouts(repositories: list[Path]) -> tuple[dict[str, list[Checkout]], list[tuple[Path, Path]]]:
+def route_checkout(path: Path, match: re.Match, repository: Path, worktrees: Path,
+                   refs: dict[str, str], stale: list[Path]) -> Checkout | None:
+    """The checkout at path, if it is one the route left as it leaves one;
+    a record an ended removal left locked goes in stale."""
+    with contextlib.suppress(OSError, ValueError):
+        info = path.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid():
+            return None
+        admin = worktree_record(path, worktrees)
+        if admin is None:
+            return None
+        if os.path.lexists(admin / "locked"):
+            if not interrupted(admin):
+                return None
+            stale.append(admin)
+        head = (admin / "HEAD").read_text().strip()
+        ref = f"refs/native-evidence/{match['name']}/{match['role']}"
+        if re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", head) and refs.get(ref) == head:
+            return Checkout(path, repository, admin, head, ref)
+    return None
+
+
+def remote_checkouts(repositories: list[Path]) -> tuple[dict[str, list[Checkout]], dict[str, list[Path]],
+                                                        list[tuple[Path, Path]], list[Path]]:
     """The checkouts native-evidence-remote keeps for each task name in the
     repositories' .worktrees, and the renamed copies an interrupted removal
-    left there, with their repository's worktree records. A worktree counts only as the route
+    left there, with their repository's worktree records, and the records of
+    checkouts still in place that such a removal left locked; and, by task
+    name, the worktrees that have a checkout's name but are not one, whose
+    use keeps the task. A worktree counts only as the route
     leaves one: owned by this user, not locked, its HEAD detached at the
     commit refs/native-evidence/NAME/ROLE names. One on a branch, or at any
     other commit, is somebody's own work that happens to share the name."""
     found: dict[str, list[Checkout]] = {}
+    others: dict[str, list[Path]] = {}
     leftovers: list[tuple[Path, Path]] = []
+    stale: list[Path] = []
     for repository in repositories:
         try:
             with os.scandir(repository / ".worktrees") as entries:
@@ -280,21 +312,12 @@ def remote_checkouts(repositories: list[Path]) -> tuple[dict[str, list[Checkout]
             match = REMOTE_CHECKOUT.match(entry.name)
             if not match:
                 continue
-            with contextlib.suppress(OSError, ValueError):
-                info = entry.stat(follow_symlinks=False)
-                if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid():
-                    continue
-                checkout = Path(entry.path)
-                admin = worktree_record(checkout, worktrees)
-                if admin is None or (os.path.lexists(admin / "locked")
-                                     and not interrupted(admin)):
-                    continue
-                head = (admin / "HEAD").read_text().strip()
-                ref = f"refs/native-evidence/{match['name']}/{match['role']}"
-                if re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", head) and refs.get(ref) == head:
-                    found.setdefault(match["name"], []).append(
-                        Checkout(checkout, repository, admin, head, ref))
-    return found, leftovers
+            checkout = route_checkout(Path(entry.path), match, repository, worktrees, refs, stale)
+            if checkout is not None:
+                found.setdefault(match["name"], []).append(checkout)
+            else:
+                others.setdefault(match["name"], []).append(Path(entry.path))
+    return found, others, leftovers, stale
 
 
 def pristine(checkout: Path) -> bool:
@@ -536,6 +559,31 @@ def put_back(aside: Path, directory: Path) -> bool:
               f"put it back as {directory}: {error}", file=sys.stderr, flush=True)
         return False
     return True
+
+
+def merge_back(aside: Path, path: Path) -> bool:
+    """Put a renamed entry back where it was. Where a command made a
+    directory of that name meanwhile, as `mkdir -p logs session` does, what
+    is inside goes back into it, never replacing anything there. Returns
+    whether all of it went back."""
+    try:
+        rename_noreplace(aside, path)
+        return True
+    except FileExistsError:
+        pass
+    except OSError:
+        return False
+    try:
+        if not (stat.S_ISDIR(aside.lstat().st_mode) and stat.S_ISDIR(path.lstat().st_mode)):
+            return False
+        with os.scandir(aside) as entries:
+            names = [entry.name for entry in entries]
+    except OSError:
+        return False
+    whole = all([merge_back(aside / name, path / name) for name in names])
+    with contextlib.suppress(OSError):
+        aside.rmdir()
+    return whole
 
 
 def rustc_holds(crate: Path) -> bool:
@@ -1056,7 +1104,13 @@ def main() -> int:
 
     # The remote route's checkouts by task name, as the run starts; each is
     # looked at again before it goes.
-    checkouts_of, checkout_leftovers = remote_checkouts(repositories)
+    checkouts_of, namesakes, checkout_leftovers, stale_locks = remote_checkouts(repositories)
+    # A run that ended between locking a checkout's record and moving the
+    # checkout left it locked, which `git worktree remove` would refuse.
+    for admin in stale_locks if arguments.apply else []:
+        if interrupted(admin):
+            with contextlib.suppress(FileNotFoundError):
+                (admin / "locked").unlink()
 
     def remove_record(admin: Path, checkout: Path) -> None:
         """Remove Git's record of a removed checkout, which this locked, so
@@ -1074,7 +1128,8 @@ def main() -> int:
 
     def task_refs(task: Path) -> list[tuple[Path, str, str]]:
         """The remote route's refs for a task, which keep the commits its
-        checkouts were made from: repository, ref and commit."""
+        checkouts were made from: repository, ref and commit, as they are
+        at the first look, so one a build pushes after it is kept."""
         if task.parent != arguments.evidence_tasks:
             return []
         found = []
@@ -1106,9 +1161,11 @@ def main() -> int:
             return  # Reclaimed already, or empty.
         sizes = {}
         # Anything written in it within the time keeps it all, its
-        # screenshots included; the note this writes does not count.
+        # screenshots included; the note this writes does not count. So does
+        # a worktree named as its checkout that is somebody's, which stays.
+        related = namesakes.get(task.name, []) if task.parent == arguments.evidence_tasks else []
         for path in [Path(entry.path) for entry in entries if entry.name != EVIDENCE_NOTE] + \
-                [checkout.path for checkout in checkouts]:
+                [checkout.path for checkout in checkouts] + related:
             try:
                 info = path.lstat()
             except OSError:
@@ -1137,6 +1194,7 @@ def main() -> int:
         reason = f"{what}, unused for {days} days; its shots stay"
         label = task if entries else ", ".join(map(str, paths))
         users = [task, *paths]
+        refs = task_refs(task)
         if not arguments.apply:
             user = in_use(users, task)
             if user is not None:
@@ -1167,17 +1225,30 @@ def main() -> int:
         marked: list[Path] = []
 
         def restore(why):
-            """Put everything back, refusing to replace what a command made
-            meanwhile; a later run removes what could not go back."""
-            nonlocal kept
+            """Put everything back, never replacing what a command made
+            meanwhile. What cannot go back is kept beside the task under a
+            name no run removes, and reported."""
+            nonlocal kept, failed
             kept += 1
-            returned = {path for path, aside in reversed(moved) if put_back(aside, path)}
-            for checkout in checkouts:
-                if checkout.admin in marked and (checkout.path in returned
-                                                 or checkout.path not in dict(moved)):
-                    unlock(checkout.admin)
+            for path, aside in reversed(moved):
+                if not merge_back(aside, path):
+                    unrestored = path.with_name(f".{path.name}.cagents-unrestored-{os.getpid()}")
+                    with contextlib.suppress(OSError):
+                        rename_noreplace(aside, unrestored)
+                    print(f"could not put {aside} back as {path}; kept it as {unrestored}",
+                          file=sys.stderr, flush=True)
+                    failed = True
+            for admin in marked:
+                unlock(admin)
             with contextlib.suppress(OSError):
                 staging.rmdir()
+            if os.path.lexists(staging):
+                unrestored = task.with_name(f".{task.name}.cagents-unrestored-{os.getpid()}")
+                with contextlib.suppress(OSError):
+                    rename_noreplace(staging, unrestored)
+                print(f"could not put all of {task} back; kept the rest in {unrestored}",
+                      file=sys.stderr, flush=True)
+                failed = True
             note(f"keep {label}: {why}")
 
         with held(locks) as free:
@@ -1193,6 +1264,17 @@ def main() -> int:
             mount = mounts_within(users)
             if mount is not None:
                 note(f"keep {label}: {mount} is mounted in it")
+                kept += 1
+                return
+            # A checkout switched or committed to since the first look
+            # leaves no trace in its files.
+            for checkout in checkouts:
+                with contextlib.suppress(OSError):
+                    if worktree_record(checkout.path, checkout.admin.parent) == checkout.admin and \
+                            (checkout.admin / "HEAD").read_text().strip() == checkout.head and \
+                            not os.path.lexists(checkout.admin / "locked"):
+                        continue
+                note(f"keep {label}: {checkout.path} changed since it was looked at")
                 kept += 1
                 return
             try:
@@ -1235,8 +1317,13 @@ def main() -> int:
             # pushing a new one keeps that.
             for checkout in checkouts:
                 remove_record(checkout.admin, checkout.path)
-            for repository, ref, commit in task_refs(task):
-                git(repository, "update-ref", "-d", ref, commit)
+            # A ref goes with its checkout, or when it has none; a kept
+            # checkout keeps its own.
+            gone = {(checkout.repository, checkout.ref) for checkout in checkouts}
+            for repository, ref, commit in refs:
+                if (repository, ref) in gone or not os.path.lexists(
+                        repository / ".worktrees" / f"cev-{task.name}-{ref.rsplit('/', 1)[-1]}"):
+                    git(repository, "update-ref", "-d", ref, commit)
             if entries:
                 with contextlib.suppress(OSError):
                     (task / EVIDENCE_NOTE).write_text(
@@ -1259,7 +1346,11 @@ def main() -> int:
     # What an interrupted removal of a checkout left: its renamed copy, and
     # Git's record of it, which that removal locked.
     for aside, worktrees in checkout_leftovers if arguments.apply else []:
-        if alive(int(PRUNED.match(aside.name)["pid"])):
+        try:
+            if alive(int(PRUNED.match(aside.name)["pid"])) or aside.lstat().st_uid != os.geteuid() \
+                    or in_use(aside) is not None:
+                continue
+        except OSError:
             continue
         with contextlib.suppress(OSError, ValueError):
             gitdir = (aside / ".git").read_text().strip().removeprefix("gitdir: ")

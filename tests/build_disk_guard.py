@@ -377,6 +377,20 @@ class BuildDiskGuard(unittest.TestCase):
         self.assertIn(f"what takes the space on {self.root}:\n     99 GiB  /stand-in/cev", again.stderr)
         self.assertEqual(len(self.recorded_calls(Path(f"{calls}.usage"))), 1)
 
+    def test_a_refusal_says_what_fills_the_disk_with_nowhere_to_keep_the_report(self):
+        guard, calls = self.stand_in_pruner()
+        # A state directory that cannot be written, as on a file system out
+        # of metadata space.
+        self.env["CAGENTS_BUILD_PRUNE_STATE"] = str(self.root / "missing/pruner")
+        result = subprocess.run(
+            [str(guard), str(self.root)],
+            env={**self.env, "CAGENTS_BUILD_FREE_FLOOR_GIB": str(10**9)},
+            capture_output=True, text=True, timeout=HANG_GUARD)
+        self.reap()
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn(f"what takes the space on {self.root}:\n     99 GiB  /stand-in/cev", result.stderr)
+        self.assertEqual(len(self.recorded_calls(Path(f"{calls}.usage"))), 1)
+
     def test_under_pressure_the_schedule_starts_nothing_more(self):
         guard, calls = self.stand_in_pruner()
         self.env["CAGENTS_BUILD_PRUNE_INTERVAL_HOURS"] = "6"

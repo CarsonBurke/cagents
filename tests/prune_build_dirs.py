@@ -2,6 +2,7 @@
 """Exercise scripts/prune-build-dirs on private directories only."""
 
 import contextlib
+import importlib.machinery
 import fcntl
 import json
 import os
@@ -11,6 +12,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import types
 import threading
 import time
 import unittest
@@ -1081,6 +1083,19 @@ sys.exit(pruner.main())
         self.assertIn(f"keep {changed}: it holds changes to its commit", output)
         self.assertEqual(self.refs("baz"), ["refs/native-evidence/baz/before"])
 
+    def test_a_namesake_worktree_in_use_keeps_the_task(self):
+        repository = self.repository()
+        task = self.full_task(self.roots / "cev/task")
+        branch = repository / ".worktrees/cev-task-after"
+        subprocess.run(self.git + ["worktree", "add", "-q", "-b", "mine", str(branch)], check=True)
+        self.real_idle()
+        self.settle()
+        (branch / "wip.txt").write_text("work\n")
+        output = self.reclaim("--keep-checkout", str(repository))
+        self.assertIn(f"keep {branch}: written within", output)
+        self.assertTrue((task / "fixture-seed").exists())
+        self.assertTrue((branch / "wip.txt").exists())
+
     def test_a_reclaimed_task_takes_its_refs_even_without_checkouts(self):
         repository = self.repository()
         task = self.full_task(self.roots / "cev/task")
@@ -1134,6 +1149,68 @@ sys.exit(pruner.main())
         self.assertFalse(locked_only.exists())
         self.assertNotIn("cev-gone-", self.worktrees_listed())
         self.assertEqual(self.refs("gone"), [])
+
+    def test_a_checkout_that_stays_keeps_its_ref(self):
+        repository = self.repository()
+        task = self.full_task(self.roots / "cev/task")
+        before = self.checkout(repository, "task", "before")
+        tool = self.checkout(repository, "task", "tool")
+        (tool / "notes.txt").write_text("notes\n")
+        # A ref whose checkout is already gone.
+        subprocess.run(self.git + ["update-ref", "refs/native-evidence/task/after", "HEAD"], check=True)
+        self.settle()
+        self.reclaim("--keep-checkout", str(repository))
+        self.assertFalse((task / "fixture-seed").exists())
+        self.assertFalse(before.exists())
+        self.assertTrue((tool / "notes.txt").exists())
+        self.assertEqual(self.refs("task"), ["refs/native-evidence/task/tool"])
+
+    def test_a_record_an_ended_run_left_locked_is_unlocked(self):
+        repository = self.repository()
+        task = self.full_task(self.roots / "cev/task")
+        checkout = self.checkout(repository, "task", "tool")
+        ended = subprocess.Popen(["true"])
+        ended.wait()
+        admin = Path(subprocess.run(["git", "-C", str(checkout), "rev-parse", "--absolute-git-dir"],
+                                    capture_output=True, text=True, check=True).stdout.strip())
+        (admin / "locked").write_text(f"scripts/prune-build-dirs is removing this native-evidence "
+                                      f"checkout, process {ended.pid}\n")
+        # Somebody else's lock stays.
+        other = self.checkout(repository, "other", "tool")
+        subprocess.run(self.git + ["worktree", "lock", "--reason", "mine", str(other)], check=True)
+        # The task is in use, so its checkout stays, but `clean` can remove it again.
+        self.reclaim("--keep-checkout", str(repository), "--evidence-task-days", "7")
+        self.assertTrue((task / "fixture-seed").exists())
+        self.assertFalse((admin / "locked").exists())
+        self.assertIn("locked mine", self.worktrees_listed())
+        subprocess.run(self.git + ["worktree", "remove", "--force", str(checkout)], check=True)
+
+    def test_what_a_command_made_meanwhile_is_merged_with_never_replaced(self):
+        loader = importlib.machinery.SourceFileLoader("prune_build_dirs", str(PRUNER))
+        sys.path.insert(0, str(PRUNER.parent))
+        self.addCleanup(sys.path.remove, str(PRUNER.parent))
+        pruner = types.ModuleType(loader.name)
+        pruner.__file__ = str(PRUNER)
+        loader.exec_module(pruner)
+        task = self.roots / "task"
+        staging = self.roots / ".task.cagents-pruned-1"
+        (staging / "logs").mkdir(parents=True)
+        (staging / "logs/old.log").write_text("old\n")
+        (staging / "logs/both.log").write_text("aside\n")
+        (staging / "session").mkdir()
+        (staging / "session/instance").write_text("1\n")
+        # select_task made these again while the task was aside.
+        (task / "logs").mkdir(parents=True)
+        (task / "logs/both.log").write_text("new\n")
+        (task / "session").mkdir()
+        self.assertTrue(pruner.merge_back(staging / "session", task / "session"))
+        self.assertEqual((task / "session/instance").read_text(), "1\n")
+        self.assertFalse(pruner.merge_back(staging / "logs", task / "logs"))
+        self.assertEqual((task / "logs/old.log").read_text(), "old\n")
+        self.assertEqual((task / "logs/both.log").read_text(), "new\n")
+        self.assertEqual((staging / "logs/both.log").read_text(), "aside\n")
+        with self.assertRaises(FileExistsError):
+            pruner.rename_noreplace(staging / "logs", task / "session")
 
     def test_it_reports_what_takes_the_space(self):
         repository = self.repository()
