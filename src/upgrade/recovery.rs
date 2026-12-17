@@ -2376,13 +2376,25 @@ impl ReadyPlanEvidence<'_> {
     }
 
     #[cfg(feature = "host")]
-    pub(crate) fn verify_parked_workspace_initialization(&self) -> Result<(), String> {
+    pub(crate) fn selected_parked_workspace_replay(
+        &self,
+    ) -> Result<Option<ParkedInitializationReplay>, String> {
         let (first, _) = self.first_claim()?;
-        verify_ready_initialization(&self.authority, &first, false)?;
-        if ready_evidence_exists(&self.authority, "retry-claim")? {
-            verify_ready_initialization(&self.authority, &self.latest_claim()?, true)?;
+        let initialization = if ready_evidence_exists(&self.authority, "retry-claim")? {
+            read_ready_initialization(&self.authority, &first, false)?.require_finished()?;
+            read_ready_initialization(&self.authority, &self.latest_claim()?, true)?
+        } else {
+            read_ready_initialization(&self.authority, &first, false)?
+        };
+        if initialization == ReadyInitialization::Interrupted
+            && !ready_evidence_exists(&self.authority, "restore")?
+        {
+            return Ok(Some(ParkedInitializationReplay {
+                restore: ready_evidence_path(&self.authority, "restore")?,
+            }));
         }
-        Ok(())
+        initialization.require_finished()?;
+        Ok(None)
     }
 
     fn exact_checkpoint(&self) -> Result<File, String> {
@@ -5566,8 +5578,7 @@ impl ReadyAdmission {
 
     fn record_workspace_stage(&self, stage: &str) -> io::Result<()> {
         let path = ready_evidence_path(&self.authority, stage).map_err(io::Error::other)?;
-        let evidence = serde_json::to_vec(&ReadyWorkspaceStage::new(stage, &self.successor))?;
-        crate::update::persist_ready_evidence(&path, &evidence).map_err(io::Error::other)
+        persist_workspace_stage(&path, stage, &self.successor)
     }
 
     pub fn checkpoint_digest(&self) -> &str {
@@ -5753,6 +5764,26 @@ impl ReadyWorkspaceStage {
     }
 }
 
+#[cfg(all(target_os = "macos", feature = "host"))]
+fn persist_workspace_stage(path: &Path, stage: &str, owner: &HostSessionProof) -> io::Result<()> {
+    let evidence = serde_json::to_vec(&ReadyWorkspaceStage::new(stage, owner))?;
+    crate::update::persist_ready_evidence(path, &evidence).map_err(io::Error::other)
+}
+
+/// Permission to finish initializing an already-selected, still-parked daemon.
+#[cfg(all(target_os = "macos", feature = "host"))]
+pub struct ParkedInitializationReplay {
+    restore: PathBuf,
+}
+
+#[cfg(all(target_os = "macos", feature = "host"))]
+impl ParkedInitializationReplay {
+    /// Close the initialization replay before the first holder can be granted.
+    pub fn begin_restore(self, serving: &HostSessionProof) -> io::Result<()> {
+        persist_workspace_stage(&self.restore, "restore", serving)
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn verify_ready_workspace_retry(authority: &Authority, claim: &ReadyClaim) -> Result<(), String> {
     if ready_evidence_exists(authority, "retry-claim")?
@@ -5761,15 +5792,34 @@ fn verify_ready_workspace_retry(authority: &Authority, claim: &ReadyClaim) -> Re
     {
         return Err("The installed successor began restoring or already used its retry".into());
     }
-    verify_ready_initialization(authority, claim, false)
+    read_ready_initialization(authority, claim, false)?.require_finished()
 }
 
 #[cfg(target_os = "macos")]
-fn verify_ready_initialization(
+#[derive(PartialEq, Eq)]
+enum ReadyInitialization {
+    Settled,
+    Interrupted,
+}
+
+#[cfg(target_os = "macos")]
+impl ReadyInitialization {
+    fn require_finished(self) -> Result<(), String> {
+        match self {
+            Self::Settled => Ok(()),
+            Self::Interrupted => {
+                Err("The installed successor did not finish workspace initialization".into())
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn read_ready_initialization(
     authority: &Authority,
     claim: &ReadyClaim,
     retry: bool,
-) -> Result<(), String> {
+) -> Result<ReadyInitialization, String> {
     let claimant = claim
         .successor_proof
         .as_ref()
@@ -5796,10 +5846,14 @@ fn verify_ready_initialization(
     let effects = read(effects)?;
     let start = read(start)?;
     let complete = read(complete)?;
-    if start != complete || (!effects && start) {
+    if (complete && !start) || (start && !effects) {
         return Err("The installed successor did not finish workspace initialization".into());
     }
-    Ok(())
+    Ok(if start && !complete {
+        ReadyInitialization::Interrupted
+    } else {
+        ReadyInitialization::Settled
+    })
 }
 
 /// Both attempts leave an immutable record before taking workspace ownership.

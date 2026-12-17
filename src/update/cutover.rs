@@ -69,6 +69,7 @@ pub enum StartupCheckpoint {
     ParkedReady {
         source: HostSessionProof,
         digest: String,
+        initialization_replay: Option<crate::upgrade::recovery::ParkedInitializationReplay>,
     },
     Unsettled,
 }
@@ -90,18 +91,14 @@ pub fn startup_checkpoint() -> Result<StartupCheckpoint, UpdateError> {
     match checkpoint {
         Ok(None) => Ok(StartupCheckpoint::Absent),
         Ok(Some((checkpoint, saved_digest, ready_digest))) => {
-            let source = checkpoint.proof.clone();
             if checkpoint.phase == Phase::Ready
-                && let Some(ready_digest) = selected_parked_checkpoint(&checkpoint, &saved_digest)?
+                && let Some(parked) = selected_parked_checkpoint(&checkpoint, &saved_digest)?
             {
-                return Ok(StartupCheckpoint::ParkedReady {
-                    source,
-                    digest: ready_digest,
-                });
+                return Ok(parked);
             }
             match ready_digest {
                 Some(ready_digest) => Ok(StartupCheckpoint::AdoptionOnly {
-                    source,
+                    source: checkpoint.proof,
                     saved_digest,
                     ready_digest,
                 }),
@@ -116,7 +113,7 @@ pub fn startup_checkpoint() -> Result<StartupCheckpoint, UpdateError> {
 fn selected_parked_checkpoint(
     checkpoint: &crate::upgrade::handoff::Checkpoint,
     digest: &str,
-) -> Result<Option<String>, UpdateError> {
+) -> Result<Option<StartupCheckpoint>, UpdateError> {
     let executable = crate::process::current_executable()?;
     let layout = match locate(&executable) {
         Ok(layout) => layout,
@@ -164,10 +161,12 @@ fn selected_parked_checkpoint(
         ));
     }
     intent.verify_exited_claim(&ready)?;
-    ready
-        .verify_parked_workspace_initialization()
-        .map_err(invalid)?;
-    Ok(Some(intent.checkpoint_digest))
+    let initialization_replay = ready.selected_parked_workspace_replay().map_err(invalid)?;
+    Ok(Some(StartupCheckpoint::ParkedReady {
+        source: intent.source,
+        digest: intent.checkpoint_digest,
+        initialization_replay,
+    }))
 }
 
 /// Verify the exact carried inventory before retiring a parked checkpoint.
@@ -1201,7 +1200,7 @@ pub(super) fn finish(
                     ready_digest,
                     ..
                 } => source == intent.source && ready_digest == intent.checkpoint_digest,
-                StartupCheckpoint::ParkedReady { source, digest } => {
+                StartupCheckpoint::ParkedReady { source, digest, .. } => {
                     intent.recorded_parked(state)?
                         && source == intent.source
                         && digest == intent.checkpoint_digest
