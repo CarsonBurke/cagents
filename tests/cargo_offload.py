@@ -4050,12 +4050,15 @@ class Trim(unittest.TestCase):
         output.write_text("old")
         os.utime(output, (100, 100))
 
+        # A directory this does not know that holds anything; an empty one
+        # is passed over.
         unsupported = profile / "unknown-units"
         unsupported.mkdir()
+        (unsupported / "unit").write_text("")
         self.assertEqual(sweep(str(self.slot), 200), 0)
         self.assertTrue(fingerprint.is_dir())
         self.assertTrue(output.is_file())
-        unsupported.rmdir()
+        shutil.rmtree(unsupported)
 
         with patch.dict(sweep.__globals__, {"evict": unittest.mock.Mock(side_effect=OSError)}):
             self.assertEqual(sweep(str(self.slot), 200), 0)
