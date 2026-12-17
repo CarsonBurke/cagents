@@ -1744,9 +1744,9 @@ impl widget::menu::Action for MenuAction<'_> {
 /// and opening its worktree. Only what the row has is offered: no worktree
 /// entries for a pull request checked out nowhere here, and no branch to copy
 /// from a detached head, or for a pull request whose branch neither its
-/// worktree nor GitHub has named, which `named_branch` says. In a window on `device`, the worktree is on that
-/// device, so its folder opens in the device's files rather than in this
-/// computer's file manager.
+/// worktree nor GitHub has named, which `named_branch` says. In a window
+/// on `device`, the worktree is on that device, so its folder opens in the
+/// device's files rather than in this computer's file manager.
 fn menu_entries(
     card: CardId,
     work: Work<'_>,
