@@ -4988,24 +4988,44 @@ impl Runtime {
             }
         }
         // What a coordinating step said and collected is drawn only in its
-        // open detail.
+        // open detail: a card's, under each step's row that is open, its
+        // call only where that is unfolded too.
+        let card = cached
+            .coordination
+            .as_deref()
+            .filter(|coordinated| coordinated.is_card());
+        let open = card.map(|coordinated| self.card_disclosure(item, coordinated));
         if let Some(coordinated) = &cached.coordination
             && detail
-            && self.row_expanded(item)
         {
-            for (index, content) in coordinated.contents().enumerate() {
-                builder.markdown(&item.id, &[1, index as u32], content.snapshot_items());
+            let mut index = 0;
+            for (place, step) in coordinated.steps().iter().enumerate() {
+                let shown = match &open {
+                    Some(open) => open[place],
+                    None => self.row_expanded(item),
+                };
+                for content in step.contents() {
+                    if shown {
+                        builder.markdown(&item.id, &[1, index as u32], content.snapshot_items());
+                    }
+                    index += 1;
+                }
             }
             // What its agent reported, drawn there from the report's own
             // document once that is parsed.
-            if let Some((report, reported)) = self.folded_report(item)
+            if self.row_expanded(item)
+                && let Some((report, reported)) = self.folded_report(item)
                 && reported.document.is_some()
                 && !reported.placeholder
             {
                 builder.markdown(&report.id, &[0], reported.markdown.snapshot_items());
             }
         }
-        if detail && self.row_expanded(item) {
+        let raw = match &open {
+            Some(open) => open.last().copied().unwrap_or(false),
+            None => self.row_expanded(item),
+        };
+        if detail && raw {
             if let Some(input) = &cached.tool_input {
                 builder.indexed(
                     &item.id,
@@ -5093,10 +5113,11 @@ impl Runtime {
         self.row_copy_feedback(item)
             .map(|feedback| (&feedback.key, feedback.refusal.as_deref()))
             .hash(&mut revision);
-        if cached.coordination.is_some() {
+        if let Some(coordinated) = cached.coordination.as_deref() {
             let mut unfolded: Vec<_> = self.row_unfolded_parts(item).collect();
             unfolded.sort_unstable();
             unfolded.hash(&mut revision);
+            self.card_disclosure(item, coordinated).hash(&mut revision);
         }
         revision.finish()
     }
@@ -5384,9 +5405,6 @@ impl Runtime {
                                     .as_deref()
                                     .filter(|coordinated| coordinated.is_card())
                                 {
-                                    let raw = self
-                                        .row_expanded(item)
-                                        .then(|| self.step_detail(item, cached, markdown_settings));
                                     // Other child rows build their content for each
                                     // view. Keep this card's head and geometry
                                     // when only another page's preview arrives.
@@ -5403,8 +5421,9 @@ impl Runtime {
                                         .collect();
                                     self.coordination_card_with_page_head(
                                         item,
+                                        cached,
                                         coordinated,
-                                        raw,
+                                        markdown_settings,
                                         page_heads,
                                     )
                                 } else {
@@ -9401,6 +9420,11 @@ impl Runtime {
                                 self.row_owners.identity(item),
                                 self.row_expanded(item),
                                 self.stopped_turn_caption(item),
+                                cached
+                                    .coordination
+                                    .as_deref()
+                                    .filter(|coordinated| coordinated.is_card())
+                                    .map(|coordinated| self.card_disclosure(item, coordinated)),
                             )
                                 .hash(&mut revision);
                             revision.finish()
@@ -9420,10 +9444,7 @@ impl Runtime {
                                 settings,
                             ),
                             Some(coordinated) if turn.messages => {
-                                let raw = self
-                                    .row_expanded(item)
-                                    .then(|| self.step_detail(item, cached, settings));
-                                self.coordination_card(item, coordinated, raw)
+                                self.coordination_card(item, cached, coordinated, settings)
                             }
                             _ => self.step_view(item, cached, settings),
                         };
@@ -9476,10 +9497,7 @@ impl Runtime {
                 };
                 let body = match (&cached.coordination, &item.content) {
                     (Some(coordinated), _) if part == TurnPart::Card(prose) => {
-                        let raw = self
-                            .row_expanded(item)
-                            .then(|| self.step_detail(item, cached, settings));
-                        self.coordination_card(item, coordinated, raw)
+                        self.coordination_card(item, cached, coordinated, settings)
                     }
                     // A thought is a row of the timeline, whose glyph sits
                     // where the words around it start.

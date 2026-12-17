@@ -3736,7 +3736,7 @@ mod tests {
         // them; what did not go leads how they stand.
         assert_eq!(
             turns[1].summary,
-            format!("Messaged 2 of 3 agents: {FYI} · not sent to perf-ui · 2 queued")
+            format!("Messaged 2 of 3 agents: {FYI} · 1 not sent · 2 queued")
         );
         assert_eq!(
             turns[1].glyph(),
@@ -3946,7 +3946,7 @@ mod tests {
         let turns = group(&items, &unasked(), coordinated);
         assert_eq!(
             turns[1].summary,
-            "Sent 1 of 2 messages to main: Rebase first. · not sent to main · 1 queued"
+            "Sent 1 of 2 messages to main: Rebase first. · 1 not sent · 1 queued"
         );
     }
 
@@ -4027,9 +4027,7 @@ mod tests {
         assert!(
             turns[1]
                 .summary
-                .starts_with(
-                    "Sent 1 of 2 messages to Fix the sidebar: Rebase first. · not sent to Fix the sidebar"
-                ),
+                .starts_with("Sent 1 of 2 messages to Fix the sidebar: Rebase first. · 1 not sent"),
             "{}",
             turns[1].summary
         );

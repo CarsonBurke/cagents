@@ -51,9 +51,17 @@
 #           message focused), keyboard-menu (its menu from the Menu key),
 #           keyboard-refused-open and keyboard-refused-closed (Enter twice
 #           on the refused message, its detail - how it went, the message in
-#           full, then its tool call - opening and closing while the row
+#           full, then its folded tool call - opening and closing while the row
 #           keeps focus) and keyboard-enter (Enter on the started agent,
 #           which opens its detail and the way into the agent)
+#
+#   multi   multi-cards, multi-open and multi-command: the conversation of
+#           message-card-scene/multi.jsonl instead, one Bash call that runs
+#           three cagents invocations: a send that is queued, an ask that is
+#           answered and a send to a session that does not exist. The
+#           ask's row is pressed, which opens its detail alone, beneath it,
+#           and then the command that detail keeps folded. For a session at
+#           --width 1200.
 #
 #   runs    message-runs, message-runs-hover, message-runs-menu and
 #           message-runs-open: the conversation of
@@ -73,7 +81,7 @@ set -u
 require_fixture_home HOME "${CAGENTS_EVIDENCE_TASK:+$CAGENTS_EVIDENCE_TASK/fixture/home}"
 require_fixture_home CLAUDE_CONFIG_DIR "$CAGENTS_EVIDENCE_TASK/fixture/home/.claude"
 
-scene=${1:?usage: message-card-scene.sh cards|narrow|long|keys|runs}
+scene=${1:?usage: message-card-scene.sh cards|narrow|long|keys|runs|multi}
 here=$(cd "$(dirname "$0")" && pwd)
 ne=$here/../../scripts/native-evidence
 : "${CAGENTS_EVIDENCE_TASK:?name the native-evidence task}"
@@ -135,6 +143,8 @@ elif [ "$scene" = keys ]; then
         "$here/message-card-scene/frames.jsonl" >"$config/fixture-frames.jsonl"
 elif [ "$scene" = runs ]; then
     cp "$here/message-card-scene/runs.jsonl" "$config/fixture-frames.jsonl"
+elif [ "$scene" = multi ]; then
+    cp "$here/message-card-scene/multi.jsonl" "$config/fixture-frames.jsonl"
 else
     cp "$here/message-card-scene/frames.jsonl" "$config/fixture-frames.jsonl"
 fi
@@ -147,6 +157,11 @@ if [ "$scene" = runs ]; then
     prompt="Tell the other agents main's ui lane is broken, and when it is green."
     printf '%s\n' 'Every agent knows main is green again.' >"$config/fixture-reply.md"
     reply='Every agent|agent knows|is green again'
+fi
+if [ "$scene" = multi ]; then
+    prompt="Tell the agents main's ui lane is green, and ask perf-audit about its fix."
+    printf '%s\n' 'Two agents have the news; triage has no session.' >"$config/fixture-reply.md"
+    reply='Two agents|have the news|has no session'
 fi
 # A fresh fixture has no project open yet; opening one again is harmless.
 "$ne" cli project open "$fixture/home/project" >/dev/null 2>&1 || log "project open failed"
@@ -181,7 +196,7 @@ prefix=
 [ "$scene" = narrow ] && prefix=narrow-
 [ "$scene" = long ] && prefix=long-
 case $scene in
-    cards | narrow | long | keys | runs) ;;
+    cards | narrow | long | keys | runs | multi) ;;
     *) log "unknown scene"; exit 2 ;;
 esac
 # The transcript opens at its end; the first message is above it.
@@ -213,6 +228,24 @@ if [ "$scene" = runs ]; then
         log "not found: the run with the refused message"
     fi
     shot message-runs-open
+    log done
+    exit 0
+fi
+if [ "$scene" = multi ]; then
+    scroll "$transcript" -6
+    # The command's messages may fold into one group, by its count.
+    click '3 messages' || :
+    shot multi-cards
+    # The ask, by the start of its question.
+    asked=$(locate 'frame-cost|Is the frame')
+    if [ -n "$asked" ]; then
+        "$ne" drive click "$asked" >/dev/null 2>&1 || log "click failed"
+        sleep 2
+        shot multi-open
+        click 'Command' && shot multi-command
+    else
+        log "not found: the ask"
+    fi
     log done
     exit 0
 fi
@@ -304,6 +337,8 @@ if [ "$scene" = cards ]; then
         "$ne" drive click "$first" >/dev/null 2>&1 || log "click failed"
         sleep 2
         shot message-open
+        # The raw call the detail keeps folded beneath the message.
+        click 'Tool call' && shot message-tool-call
     else
         log "not found: the first message"
     fi

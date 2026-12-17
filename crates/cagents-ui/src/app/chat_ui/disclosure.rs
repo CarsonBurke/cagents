@@ -188,6 +188,13 @@ pub(super) enum Mark {
     Stopped,
     WaitingOnBackgroundWork,
     Denied,
+    /// Taken in, but not yet by whom it is for, such as a message queued
+    /// for its agent's next step: a clock, which a narrow row keeps where
+    /// its words give way.
+    Pending,
+    /// Known only from a listing, its own record not loaded: the mark the
+    /// inspector gives such an agent.
+    NotLoaded,
     /// Something for the person to look at, such as a message not yet
     /// confirmed: a still dot in the warning colour.
     Attention,
@@ -218,6 +225,8 @@ impl Mark {
             Self::Stopped => "stopped",
             Self::WaitingOnBackgroundWork => "waiting on background work",
             Self::Denied => "denied",
+            Self::Pending => "pending",
+            Self::NotLoaded => "not loaded",
             Self::Attention => "needs attention",
             Self::Waiting(_) => "waiting",
         }
@@ -252,6 +261,8 @@ impl Mark {
                 crate::ui_controls::passive_icon(Icon::AgentBackground, size)
             }
             Self::Denied => crate::ui_controls::passive_icon(Icon::Unavailable, size),
+            Self::Pending => crate::ui_controls::passive_icon(Icon::Pending, size),
+            Self::NotLoaded => crate::ui_controls::passive_icon(Icon::History, size),
         }
     }
 }

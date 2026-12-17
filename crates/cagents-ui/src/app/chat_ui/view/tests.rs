@@ -8931,7 +8931,7 @@ fn cli_spawn_step_stays_one_row_and_discloses_its_launch_at_narrow_width() {
             .coordination
             .as_deref()
             .expect("recognized CLI spawn");
-        let mut closed = runtime.coordination_card(&item, coordinated, None);
+        let mut closed = runtime.coordination_card(&item, cached, coordinated, settings);
         let mut tree = Tree::new(&closed);
         let limits = layout::Limits::new(iced::Size::ZERO, iced::Size::new(width, 2000.0));
         let node = closed.as_widget_mut().layout(&mut tree, &renderer, &limits);
@@ -8972,8 +8972,9 @@ fn cli_spawn_step_stays_one_row_and_discloses_its_launch_at_narrow_width() {
     let cached = &runtime.cache[&item.id];
     let mut open = runtime.coordination_card(
         &item,
+        cached,
         cached.coordination.as_deref().unwrap(),
-        Some(runtime.step_detail(&item, cached, settings)),
+        settings,
     );
     let mut tree = Tree::new(&open);
     let node = open.as_widget_mut().layout(
@@ -9003,6 +9004,87 @@ fn cli_spawn_step_stays_one_row_and_discloses_its_launch_at_narrow_width() {
         size.width <= 280.0,
         "expanded launch fits the pane: {size:?}"
     );
+}
+
+/// #8210: in a command that sent several messages, each row opens its own
+/// message under itself, and the command they share - which repeats the
+/// messages and says how they went by their IDs - stays folded at the
+/// card's foot until asked for.
+#[test]
+fn each_step_of_a_multi_message_card_opens_its_own_detail_and_the_call_folds() {
+    let item = chat::Item {
+        id: "multi".into(),
+        role: chat::Role::Assistant,
+        content: ItemContent::Command {
+            label: String::new(),
+            command: "cagents send docs-review 'Rebase when you are ready.'\n\
+                      cagents send perf-audit 'The frame-cost fix is in.'"
+                .into(),
+            working_directory: "/project".into(),
+            action: chat::CommandAction::Run,
+            status: chat::ToolStatus::Succeeded,
+            exit_code: Some(0),
+            duration_ms: Some(20),
+            output: "Sent 24aaf6b8 to session 5b1e0c2a \"docs-review\"; it arrives as soon \
+                     as that conversation is idle\nSent 9c0ffee1 to session 7c3d9e41 \
+                     \"perf-audit\"; it arrives as soon as that conversation is idle"
+                .into(),
+        },
+        started_at: None,
+        at: None,
+    };
+    let (runtime, _handle) = frame_cost::live_runtime(std::slice::from_ref(&item));
+    let target = runtime.target;
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    app.cards
+        .insert(target.card, CardRuntime::Chat(Box::new(runtime)));
+    let press = |app: &mut Cagents, part: &str| {
+        drop(app.handle_chat_ui(Action::Unfold(target, "multi".into(), part.into())));
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        preparation::drain_fixture(runtime);
+    };
+    let disclosure = |runtime: &Runtime| {
+        let cached = &runtime.cache[&item.id];
+        runtime.card_disclosure(&item, cached.coordination.as_deref().expect("a card"))
+    };
+    let selectable = |runtime: &Runtime| {
+        let mut catalog = selection::Source::default();
+        runtime.selection_item(&mut catalog, &item, turn::Slot::Card, true);
+        catalog
+            .build(None)
+            .search_blocks()
+            .into_iter()
+            .map(|(_, text)| text.to_string())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    assert_eq!(
+        disclosure(app.chat_runtime_mut(target).unwrap()),
+        [false, false, false]
+    );
+    // The second row opens the second message, and only it, which opens
+    // the item's detail as a one-step card's row does.
+    press(&mut app, "1/open");
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    assert_eq!(disclosure(runtime), [false, true, false]);
+    assert!(runtime.row_expanded(&item));
+    let open = selectable(runtime);
+    assert!(open.contains("The frame-cost fix is in."), "{open}");
+    assert!(!open.contains("Rebase when you are ready."), "{open}");
+    assert!(
+        !open.contains("9c0ffee1"),
+        "no transport IDs by default: {open}"
+    );
+    // The command opens on request, once for the card, prepared to read.
+    press(&mut app, "call");
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    assert_eq!(disclosure(runtime), [false, true, true]);
+    assert!(selectable(runtime).contains("9c0ffee1"));
+    // Closing the last open step closes the item's detail, call and all.
+    press(&mut app, "1/open");
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    assert_eq!(disclosure(runtime), [false, false, false]);
+    assert!(!runtime.row_expanded(&item));
 }
 
 #[test]
@@ -14538,7 +14620,7 @@ fn a_run_of_messages_opens_over_the_message_the_reader_opened() {
     let texts = turn_texts(runtime);
     // Each in one run of words, as any step's row; delivered, as a
     // finished step is, by the mark beside its time alone, and in words
-    // where the opened message says how it went.
+    // where the opened message says how it went, its call folded beneath.
     assert_eq!(
         texts[..2],
         ["Messaged 2 agents: Main is green again.", "1s"],
@@ -14548,10 +14630,14 @@ fn a_run_of_messages_opens_over_the_message_the_reader_opened() {
         .iter()
         .position(|text| text == "Message to docs-review: Main is green again.");
     let went = texts.iter().position(|text| text == "Delivered");
-    let detail = texts.iter().position(|text| text == "Input");
+    let detail = texts.iter().position(|text| text == "Tool call");
     let second = texts
         .iter()
         .position(|text| text == "Message to perf-audit: Main is green again.");
+    assert!(
+        texts.iter().all(|text| text != "Input"),
+        "the call stays folded: {texts:?}"
+    );
     assert!(
         first.is_some() && first < went && went < detail && detail < second,
         "{texts:?}"
