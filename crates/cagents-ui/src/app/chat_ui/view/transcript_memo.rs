@@ -655,10 +655,7 @@ impl Runtime {
                     rows as f32 * TIMELINE_ROW
                 }
                 (_, Some(item)) => row_estimate(item, rhythm, footer, content_width),
-                (_, None) => {
-                    let lines = self.thoughts_after_lone_step(turn).count() as f32;
-                    TIMELINE_ROW + lines * (step::GAP_XS + TIMELINE_ROW)
-                }
+                (_, None) => self.steps_row_estimate(turn),
             };
             if rows == 0 {
                 push_notices(&mut draft, 0);

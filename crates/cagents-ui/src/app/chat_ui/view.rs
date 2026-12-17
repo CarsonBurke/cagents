@@ -8435,6 +8435,18 @@ impl Runtime {
         );
     }
 
+    /// Estimated height for a `TurnPart::Steps` row before measurement.
+    /// A flat turn draws every visible step/thought and each non-leading
+    /// hidden-thinking pause directly; a grouped strip starts at its one-line
+    /// header height.
+    pub(super) fn steps_row_estimate(&self, turn: &turn::Turn) -> f32 {
+        if !self.flat_steps(turn) {
+            return TIMELINE_ROW;
+        }
+        let rows = (self.strip_steps(turn).len() + self.flat_pauses(turn).count()).max(1);
+        rows as f32 * TIMELINE_ROW + (rows - 1) as f32 * step::GAP_XS
+    }
+
     fn push_turn_rows_with<'a>(
         &'a self,
         transcript: &mut VirtualRows<'a>,
@@ -8583,11 +8595,9 @@ impl Runtime {
                     rows as f32 * TIMELINE_ROW
                 }
                 (_, Some(item)) => row_estimate(item, rhythm, footer, content_width),
-                // A lone step's row, and a line for each thought after it.
-                (_, None) => {
-                    let lines = self.thoughts_after_lone_step(turn).count() as f32;
-                    TIMELINE_ROW + lines * (step::GAP_XS + TIMELINE_ROW)
-                }
+                // A flat turn draws every visible row directly; a grouped
+                // strip starts at its single summary line.
+                (_, None) => self.steps_row_estimate(turn),
             };
             if rows == 0 {
                 push_notices(transcript, 0);
@@ -8784,26 +8794,14 @@ impl Runtime {
                 .iter()
                 .filter_map(|placed| items.get(placed.index))
         };
-        // A step shown as a failure is drawn as one rather than on the
-        // strip, and succeeded file edits are always drawn once via
-        // `TurnPart::Edits` directly beneath the strip (never duplicated
-        // inside the tool group). The strip is drawn while it has other work
-        // to show, or when an edit-only turn carries thinking rows so those
-        // thoughts and their live spinner are never lost.
-        let work = || {
-            turn.work()
-                .filter_map(|placed| items.get(placed.index))
-                .filter(|item| !turn::is_carded_edit(item))
-        };
-        let has_strip_work = work().any(|item| self.failure_ui.item(&item.id).is_none());
-        let has_carded_edit = steps().any(|item| turn::is_carded_edit(item));
-        let has_strip_thoughts = turn.steps.iter().any(|placed| {
-            placed.slot == turn::Slot::Thinking
-                && items
-                    .get(placed.index)
-                    .is_some_and(|item| self.failure_ui.item(&item.id).is_none())
-        });
-        if has_strip_work || (has_carded_edit && has_strip_thoughts) {
+        // A step shown as a failure is drawn as one rather than in
+        // `TurnPart::Steps`, and succeeded file edits are always drawn once via
+        // `TurnPart::Edits` directly beneath it (never duplicated). Emit
+        // `TurnPart::Steps` whenever at least one non-omitted step or thought
+        // remains.
+        let has_visible_steps = steps()
+            .any(|item| !turn::is_carded_edit(item) && self.failure_ui.item(&item.id).is_none());
+        if has_visible_steps {
             visit(Placement::Row(TurnPart::Steps, None));
         } else {
             steps()
@@ -8936,7 +8934,7 @@ impl Runtime {
                 (&turn.summary, self.strip_status(turn)).hash(&mut hasher);
                 self.opened.get(&turn.key).hash(&mut hasher);
                 self.tool_groups_expanded.hash(&mut hasher);
-                (turn.thinking, &turn.pauses).hash(&mut hasher);
+                (self.flat_steps(turn), turn.thinking, &turn.pauses).hash(&mut hasher);
                 // A running group's live timer reads the shared clock on redraw
                 // without rebuilding the row; a finished one hashes its settled
                 // duration.
@@ -9217,38 +9215,52 @@ impl Runtime {
                 scroll::item(&item.id, body)
             }
             TurnPart::Steps => {
-                // When an edit-only turn has thinking rows among its steps,
-                // draw those thoughts directly without wrapping them in a
-                // collapsible tool-group strip (which would have an empty title)
-                // or routing them through `step_row`.
-                if self.strip_work(turn).is_empty() {
-                    let visible = self.strip_steps(turn);
+                // Turns with at most one visible work step (outside message
+                // runs and the live hidden-thinking `strip_stands_for_step`
+                // placeholder) render their visible thoughts, single work step,
+                // and non-leading hidden-thinking pauses flat on the timeline
+                // in chronological order — never wrapped in a collapsible group
+                // strip that would have an empty title or repeat the lone step.
+                if self.flat_steps(turn) {
                     let mut first_id: Option<&str> = None;
-                    let mut thoughts: Vec<Element<'static, Message>> =
-                        Vec::with_capacity(visible.len());
-                    for placed_step in visible {
+                    let mut rows: Vec<Element<'static, Message>> =
+                        Vec::with_capacity(turn.steps.len() + turn.pauses.len());
+                    let mut pauses = self.flat_pauses(turn).peekable();
+                    let mut push_pauses =
+                        |rows: &mut Vec<Element<'static, Message>>, before: usize| {
+                            while let Some(pause) = pauses.next_if(|pause| pause.after <= before) {
+                                rows.push(pause_text_line(pause.millis));
+                            }
+                        };
+                    for (at, placed_step) in turn.steps.iter().enumerate() {
+                        push_pauses(&mut rows, at);
                         let Some((item, cached)) = placed(placed_step.index) else {
                             continue;
                         };
-                        if self.failure_ui.item(&item.id).is_some() {
+                        if self.omitted_from_strip(item) {
                             continue;
                         }
                         if first_id.is_none() {
                             first_id = Some(item.id.as_str());
                         }
-                        let row = self.text_view(
-                            placed_step.index,
-                            item,
-                            cached,
-                            turn::Slot::Thinking,
-                            settings,
-                        );
-                        thoughts.push(scroll::item(&item.id, row));
+                        let row = if placed_step.slot == turn::Slot::Thinking {
+                            self.text_view(
+                                placed_step.index,
+                                item,
+                                cached,
+                                turn::Slot::Thinking,
+                                settings,
+                            )
+                        } else {
+                            self.lone_step_view(turn, item, cached, settings)
+                        };
+                        rows.push(scroll::item(&item.id, row));
                     }
-                    let body: Element<'static, Message> = match thoughts.len() {
+                    push_pauses(&mut rows, turn.steps.len());
+                    let body: Element<'static, Message> = match rows.len() {
                         0 => return widget::Space::new().into(),
-                        1 => thoughts.pop().unwrap(),
-                        _ => widget::column::with_children(thoughts)
+                        1 => rows.pop().unwrap(),
+                        _ => widget::column::with_children(rows)
                             .spacing(step::GAP_XS)
                             .width(Length::Fill)
                             .into(),
@@ -9257,33 +9269,6 @@ impl Runtime {
                         Some(id) => widget::container(body).id(scroll::steps_id(id)).into(),
                         None => body,
                     };
-                }
-                // A group of one step is that step. `for_each_turn_part`
-                // places the strip only when a step is not drawn as a
-                // failure, so a lone one here is drawn as a row.
-                if let Some(only) = self.lone_step(turn)
-                    && let Some((item, cached)) = placed(only.index)
-                {
-                    let row = widget::container(scroll::item(
-                        &item.id,
-                        self.lone_step_view(turn, item, cached, settings),
-                    ))
-                    .id(scroll::steps_id(&item.id));
-                    // Thinking after it with nothing to read follows the
-                    // row as its own line, where the agent was said to be
-                    // thinking, as a thought with something to read would.
-                    let after: Vec<_> = self
-                        .thoughts_after_lone_step(turn)
-                        .map(|pause| pause_line(pause.millis))
-                        .collect();
-                    if after.is_empty() {
-                        return row.into();
-                    }
-                    return widget::column::with_children(
-                        std::iter::once(row.into()).chain(after).collect::<Vec<_>>(),
-                    )
-                    .width(Length::Fill)
-                    .into();
                 }
                 let strip = self.step_strip(turn, || {
                     let mut rows = Vec::with_capacity(turn.steps.len() + turn.pauses.len());
@@ -9302,7 +9287,7 @@ impl Runtime {
                         let Some((item, cached)) = placed(placed_step.index) else {
                             continue;
                         };
-                        if turn::is_carded_edit(item) || self.failure_ui.item(&item.id).is_some() {
+                        if self.omitted_from_strip(item) {
                             continue;
                         }
                         let key = if self.colliding_row_ids.contains(&item.id) {
@@ -10929,20 +10914,29 @@ fn pause_row<'a>(id: &str, millis: u64) -> virtualized::Row<'a, Message> {
 }
 
 /// A finished thought with nothing to read: a muted line that only its time
-/// names, of a step row's height and the air above it.
-fn pause_line(millis: u64) -> Element<'static, Message> {
+/// names, of a step row's height, without leading air (used inside a spaced
+/// flat column).
+fn pause_text_line(millis: u64) -> Element<'static, Message> {
     let label = format!("Thought for {}", disclosure::duration(millis));
     let name = format!("Reasoning: {label}");
     let line = disclosure::row(label, name, Icon::Reasoning, None, None, None, None);
     widget::container(line)
         .width(Length::Fill)
-        .padding(iced::Padding::ZERO.top(step::GAP_XS))
         .class(cosmic::theme::Container::custom(|theme| {
             widget::container::Style {
                 text_color: Some(design::timeline_color(theme)),
                 ..Default::default()
             }
         }))
+        .into()
+}
+
+/// A finished thought with nothing to read, plus the air above it for rows
+/// inside an open strip's virtualized column.
+fn pause_line(millis: u64) -> Element<'static, Message> {
+    widget::container(pause_text_line(millis))
+        .width(Length::Fill)
+        .padding(iced::Padding::ZERO.top(step::GAP_XS))
         .into()
 }
 

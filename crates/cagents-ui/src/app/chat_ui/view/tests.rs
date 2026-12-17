@@ -2804,9 +2804,14 @@ fn a_working_turn_shows_one_activity_indicator_on_its_newest_live_row() {
         )
         .into();
     };
+    let done = command("c0", chat::ToolStatus::Succeeded);
     let running = command("c1", chat::ToolStatus::Running);
-    let (mut runtime, _handle) =
-        frame_cost::live_runtime(&[prompt.clone(), running.clone(), thought.clone()]);
+    let (mut runtime, _handle) = frame_cost::live_runtime(&[
+        prompt.clone(),
+        done.clone(),
+        running.clone(),
+        thought.clone(),
+    ]);
     Arc::make_mut(&mut runtime.snapshot).busy = true;
     regroup(&mut runtime);
     let closing = |runtime: &Runtime| {
@@ -2817,9 +2822,9 @@ fn a_working_turn_shows_one_activity_indicator_on_its_newest_live_row() {
     };
     let blank = None;
     let turn = runtime.turns.last().unwrap();
-    // A command still running while the agent thinks: the thought is the
-    // newest work, listed in the closed strip, so the strip carries the
-    // indicator and no redundant closing row is emitted.
+    // Two commands with one still running while the agent thinks: the thought
+    // is the newest work, listed in the closed multi-step strip, so the strip
+    // carries the indicator and no redundant closing row is emitted.
     assert_eq!(turn.glyph(), Some(chat::ToolStatus::Running.into()));
     assert!(!turn.summary.contains(" · working"));
     assert_eq!(
@@ -2842,7 +2847,7 @@ fn a_working_turn_shows_one_activity_indicator_on_its_newest_live_row() {
         "no phantom blank row is emitted when the newest step already spins"
     );
     assert_eq!(
-        runtime.step_status(&runtime.snapshot.items[1]),
+        runtime.step_status(&runtime.snapshot.items[2]),
         None,
         "a step inside a strip leaves the indicator to the strip"
     );
@@ -2943,7 +2948,7 @@ fn a_working_turn_shows_one_activity_indicator_on_its_newest_live_row() {
 
     // Between steps nothing in the transcript is live, so the closing
     // line says what the agent is doing, and no strip spins beside it.
-    Arc::make_mut(&mut runtime.snapshot).items[4] =
+    Arc::make_mut(&mut runtime.snapshot).items[5] =
         Arc::new(command("c2", chat::ToolStatus::Succeeded));
     regroup(&mut runtime);
     assert!(!runtime.work_shown(None));
@@ -16629,5 +16634,519 @@ fn edit_only_turn_with_thinking_preserves_thoughts_and_live_spinner() {
             .iter()
             .any(|text| text.contains("Second thought after edit")),
         "expected second thought in {said3:?}"
+    );
+}
+
+#[test]
+fn single_command_with_surrounding_thoughts_renders_flat_without_duplicate_strip() {
+    let settings = design::markdown_settings(&cosmic::theme::active(), design::TEXT_TRANSCRIPT);
+    let prompt = chat::Item {
+        id: "u1".into(),
+        role: chat::Role::User,
+        content: ItemContent::Text {
+            text: "Check channel and repo status".into(),
+            thinking: false,
+            phase: chat::Phase::Final,
+        },
+        started_at: Some(0),
+        at: Some(0),
+    };
+    let thought1 = chat::Item {
+        id: "t1".into(),
+        role: chat::Role::Assistant,
+        content: ItemContent::Text {
+            text: "Checking the channel and repository status first.".into(),
+            thinking: true,
+            phase: chat::Phase::Commentary,
+        },
+        started_at: Some(1_000),
+        at: Some(6_000),
+    };
+    let cmd = chat::Item {
+        id: "c1".into(),
+        role: chat::Role::Assistant,
+        content: ItemContent::Command {
+            label: String::new(),
+            command:
+                "cagents ls --channel 2>&1 | grep -v WARN | head -20; git status --short | head -30"
+                    .into(),
+            working_directory: "/project".into(),
+            action: chat::CommandAction::Run,
+            status: chat::ToolStatus::Succeeded,
+            exit_code: Some(0),
+            duration_ms: Some(1_500),
+            output: "M crates/cagents-ui/src/app/chat_ui/step.rs\n".into(),
+        },
+        started_at: Some(6_000),
+        at: Some(7_500),
+    };
+    let thought2 = chat::Item {
+        id: "t2".into(),
+        role: chat::Role::Assistant,
+        content: ItemContent::Text {
+            text: "Another agent is optimizing speed in this same checkout.".into(),
+            thinking: true,
+            phase: chat::Phase::Commentary,
+        },
+        started_at: Some(7_500),
+        at: Some(8_500),
+    };
+    let (runtime, _handle) = frame_cost::live_runtime(&[prompt, thought1, cmd, thought2]);
+    let target = runtime.target;
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    app.cards
+        .insert(target.card, CardRuntime::Chat(Box::new(runtime)));
+
+    let runtime = app.chat_runtime(target).unwrap();
+    let turn = &runtime.turns[0];
+    assert!(runtime.flat_steps(turn));
+    assert!(runtime.steps_shown(turn));
+    assert!(!runtime.strip_stands_for_step(turn));
+    assert_eq!(
+        runtime.steps_row_estimate(turn),
+        3.0 * TIMELINE_ROW + 2.0 * step::GAP_XS
+    );
+
+    let mut view = runtime.turn_part_view(turn, TurnPart::Steps, settings);
+    let said = texts(&mut view, iced::Size::new(800.0, 400.0));
+    let cmd_lines: Vec<_> = said
+        .iter()
+        .filter(|text| text.contains("cagents ls --channel"))
+        .collect();
+    assert_eq!(
+        cmd_lines.len(),
+        1,
+        "single command must appear exactly once with no duplicate outer strip header: {said:?}"
+    );
+    let t1_at = said
+        .iter()
+        .position(|text| text.contains("Checking the channel and repository status first."))
+        .unwrap_or_else(|| panic!("missing leading thought: {said:?}"));
+    let cmd_at = said
+        .iter()
+        .position(|text| text.contains("cagents ls --channel"))
+        .unwrap_or_else(|| panic!("missing command row: {said:?}"));
+    let t2_at = said
+        .iter()
+        .position(|text| text.contains("Another agent is optimizing speed"))
+        .unwrap_or_else(|| panic!("missing trailing thought: {said:?}"));
+    assert!(
+        t1_at < cmd_at && cmd_at < t2_at,
+        "rows must render in chronological order: {said:?}"
+    );
+    assert!(
+        !said
+            .iter()
+            .any(|text| text == "Command" || text == "Output"),
+        "command detail stays collapsed until clicked: {said:?}"
+    );
+
+    // One click on the command row opens its output directly — no outer group
+    // toggle needed.
+    drop(app.handle_chat_ui(Action::Toggle(target, "c1".into())));
+    let runtime = app.chat_runtime(target).unwrap();
+    assert!(runtime.item_expanded("c1"));
+    let mut expanded_view = runtime.turn_part_view(&runtime.turns[0], TurnPart::Steps, settings);
+    let expanded_said = texts(&mut expanded_view, iced::Size::new(800.0, 600.0));
+    assert!(
+        expanded_said.iter().any(|text| text == "Command")
+            && expanded_said.iter().any(|text| text == "Output"),
+        "1-click toggle must expand command and output surfaces directly: {expanded_said:?}"
+    );
+    let ran_headers: Vec<_> = expanded_said
+        .iter()
+        .filter(|text| text.starts_with("Ran cagents ls --channel"))
+        .collect();
+    assert_eq!(
+        ran_headers.len(),
+        1,
+        "expanded command must still have no duplicate outer header: {expanded_said:?}"
+    );
+}
+
+#[test]
+fn single_work_step_with_thoughts_across_tools_edits_pauses_and_failures_renders_flat() {
+    let settings = design::markdown_settings(&cosmic::theme::active(), design::TEXT_TRANSCRIPT);
+    let make_thought = |id: &str, text: &str, start: u64, end: u64| chat::Item {
+        id: id.into(),
+        role: chat::Role::Assistant,
+        content: ItemContent::Text {
+            text: text.into(),
+            thinking: true,
+            phase: chat::Phase::Commentary,
+        },
+        started_at: Some(start),
+        at: Some(end),
+    };
+    let read = chat::Item {
+        id: "r1".into(),
+        role: chat::Role::Assistant,
+        content: ItemContent::Tool {
+            name: "Read".into(),
+            input: r#"{"file_path":"/project/src/app.rs"}"#.into(),
+            output: "fn main() {}".into(),
+            status: chat::ToolStatus::Succeeded,
+        },
+        started_at: Some(3_000),
+        at: Some(4_000),
+    };
+    let edit = chat::Item {
+        id: "e1".into(),
+        role: chat::Role::Assistant,
+        content: ItemContent::Changes {
+            changes: vec![chat::FileChange {
+                path: "/project/src/app.rs".into(),
+                kind: chat::ChangeKind::Updated,
+                diff: "@@ -1,1 +1,2 @@\n fn main() {}\n+fn helper() {}\n".into(),
+                lines: chat::LineOrigin::default(),
+            }],
+            status: chat::ToolStatus::Succeeded,
+        },
+        started_at: Some(4_000),
+        at: Some(5_000),
+    };
+
+    // Case A: Thought + Read + carded Edit + Thought leaves 1 strip work step
+    // (Read) + 2 thoughts -> renders flat, no outer wrapper strip.
+    let (rt, _h) = frame_cost::live_runtime(&[
+        make_thought("t1", "Inspecting app.rs before editing", 1_000, 3_000),
+        read.clone(),
+        edit,
+        make_thought("t2", "Verified the edit compiles cleanly", 5_000, 6_000),
+    ]);
+    let turn = &rt.turns[0];
+    assert!(rt.flat_steps(turn));
+    assert!(rt.steps_shown(turn));
+    let mut view = rt.turn_part_view(turn, TurnPart::Steps, settings);
+    let said = texts(&mut view, iced::Size::new(640.0, 400.0));
+    let read_lines: Vec<_> = said.iter().filter(|text| *text == "src/app.rs").collect();
+    assert_eq!(
+        read_lines.len(),
+        1,
+        "lone Read beside carded edit must appear once, flat: {said:?}"
+    );
+    assert!(
+        said.iter()
+            .any(|text| text.contains("Inspecting app.rs before editing"))
+            && said
+                .iter()
+                .any(|text| text.contains("Verified the edit compiles cleanly")),
+        "both thoughts must render flat: {said:?}"
+    );
+
+    // Case B: Command + hidden-thinking pause (5s) + visible Thought renders in
+    // exact chronological order: Command, "Thought for 5s", Thought.
+    let cmd = chat::Item {
+        id: "c1".into(),
+        role: chat::Role::Assistant,
+        content: ItemContent::Command {
+            label: String::new(),
+            command: "cargo check".into(),
+            working_directory: "/project".into(),
+            action: chat::CommandAction::Run,
+            status: chat::ToolStatus::Succeeded,
+            exit_code: Some(0),
+            duration_ms: Some(1_000),
+            output: "ok".into(),
+        },
+        started_at: Some(1_000),
+        at: Some(2_000),
+    };
+    let hidden_pause = chat::Item {
+        id: "p1".into(),
+        role: chat::Role::Assistant,
+        content: ItemContent::Text {
+            text: String::new(),
+            thinking: true,
+            phase: chat::Phase::Commentary,
+        },
+        started_at: Some(2_000),
+        at: Some(7_000),
+    };
+    let (rt_pause, _h_pause) = frame_cost::live_runtime(&[
+        cmd,
+        hidden_pause,
+        make_thought("t3", "Summarizing check results", 7_000, 8_000),
+    ]);
+    let turn_pause = &rt_pause.turns[0];
+    assert!(rt_pause.flat_steps(turn_pause));
+    assert_eq!(
+        rt_pause.steps_row_estimate(turn_pause),
+        3.0 * TIMELINE_ROW + 2.0 * step::GAP_XS
+    );
+    let mut pause_view = rt_pause.turn_part_view(turn_pause, TurnPart::Steps, settings);
+    let pause_said = texts(&mut pause_view, iced::Size::new(640.0, 400.0));
+    let c_at = pause_said
+        .iter()
+        .position(|text| text.contains("cargo check"))
+        .unwrap_or_else(|| panic!("missing command: {pause_said:?}"));
+    let p_at = pause_said
+        .iter()
+        .position(|text| text == "Thought for 5s")
+        .unwrap_or_else(|| panic!("missing pause line: {pause_said:?}"));
+    let t_at = pause_said
+        .iter()
+        .position(|text| text.contains("Summarizing check results"))
+        .unwrap_or_else(|| panic!("missing trailing thought: {pause_said:?}"));
+    assert!(
+        c_at < p_at && p_at < t_at,
+        "hidden pause must stay chronologically between command and trailing thought: {pause_said:?}"
+    );
+}
+
+#[test]
+fn two_work_steps_with_thoughts_still_group_under_collapsible_strip() {
+    let settings = design::markdown_settings(&cosmic::theme::active(), design::TEXT_TRANSCRIPT);
+    let make_thought = |id: &str, text: &str, start: u64, end: u64| chat::Item {
+        id: id.into(),
+        role: chat::Role::Assistant,
+        content: ItemContent::Text {
+            text: text.into(),
+            thinking: true,
+            phase: chat::Phase::Commentary,
+        },
+        started_at: Some(start),
+        at: Some(end),
+    };
+    let make_cmd = |id: &str, command: &str, start: u64, end: u64| chat::Item {
+        id: id.into(),
+        role: chat::Role::Assistant,
+        content: ItemContent::Command {
+            label: String::new(),
+            command: command.into(),
+            working_directory: "/project".into(),
+            action: chat::CommandAction::Run,
+            status: chat::ToolStatus::Succeeded,
+            exit_code: Some(0),
+            duration_ms: Some(end - start),
+            output: "ok".into(),
+        },
+        started_at: Some(start),
+        at: Some(end),
+    };
+    let (mut runtime, _handle) = frame_cost::live_runtime(&[
+        make_thought("t1", "Planning the first check", 1_000, 2_000),
+        make_cmd("c1", "cargo test alpha", 2_000, 3_000),
+        make_thought("t2", "Now checking beta", 3_000, 4_000),
+        make_cmd("c2", "cargo test beta", 4_000, 5_000),
+    ]);
+    let turn = &runtime.turns[0];
+    assert!(!runtime.flat_steps(turn));
+    assert!(!runtime.steps_shown(turn));
+    assert_eq!(runtime.steps_row_estimate(turn), TIMELINE_ROW);
+
+    let mut collapsed = runtime.turn_part_view(turn, TurnPart::Steps, settings);
+    let collapsed_said = texts(&mut collapsed, iced::Size::new(640.0, 400.0));
+    assert!(
+        collapsed_said.iter().any(|text| text == "Ran 2 commands"),
+        "expected grouped summary header: {collapsed_said:?}"
+    );
+    assert!(
+        !collapsed_said
+            .iter()
+            .any(|text| text.contains("Planning the first check")),
+        "thoughts stay hidden inside closed 2-step group: {collapsed_said:?}"
+    );
+
+    // Expanding the group reveals both thoughts and both commands in order.
+    let key = runtime.turns[0].key.clone();
+    runtime.opened.edit().insert(key, true);
+    assert!(runtime.steps_shown(&runtime.turns[0]));
+    let mut expanded = runtime.turn_part_view(&runtime.turns[0], TurnPart::Steps, settings);
+    let expanded_said = texts(&mut expanded, iced::Size::new(640.0, 500.0));
+    assert!(
+        expanded_said.iter().any(|text| text == "Ran 2 commands"),
+        "expanded group keeps its header: {expanded_said:?}"
+    );
+    assert!(
+        expanded_said
+            .iter()
+            .any(|text| text.contains("Planning the first check"))
+            && expanded_said
+                .iter()
+                .any(|text| text.contains("cargo test alpha"))
+            && expanded_said
+                .iter()
+                .any(|text| text.contains("Now checking beta"))
+            && expanded_said
+                .iter()
+                .any(|text| text.contains("cargo test beta")),
+        "expanded 2-step group lists both thoughts and commands: {expanded_said:?}"
+    );
+}
+
+#[test]
+fn flat_single_step_with_thought_carries_open_state_when_second_step_arrives() {
+    let prompt = chat::Item {
+        id: "u1".into(),
+        role: chat::Role::User,
+        content: ItemContent::Text {
+            text: "Run checks".into(),
+            thinking: false,
+            phase: chat::Phase::Final,
+        },
+        started_at: Some(0),
+        at: Some(0),
+    };
+    let thought = chat::Item {
+        id: "t1".into(),
+        role: chat::Role::Assistant,
+        content: ItemContent::Text {
+            text: "Checking first target".into(),
+            thinking: true,
+            phase: chat::Phase::Commentary,
+        },
+        started_at: Some(1_000),
+        at: Some(2_000),
+    };
+    let cmd1 = chat::Item {
+        id: "c1".into(),
+        role: chat::Role::Assistant,
+        content: ItemContent::Command {
+            label: String::new(),
+            command: "cargo test one".into(),
+            working_directory: "/project".into(),
+            action: chat::CommandAction::Run,
+            status: chat::ToolStatus::Succeeded,
+            exit_code: Some(0),
+            duration_ms: Some(1_000),
+            output: "passed 1".into(),
+        },
+        started_at: Some(2_000),
+        at: Some(3_000),
+    };
+    let cmd2 = chat::Item {
+        id: "c2".into(),
+        role: chat::Role::Assistant,
+        content: ItemContent::Command {
+            label: String::new(),
+            command: "cargo test two".into(),
+            working_directory: "/project".into(),
+            action: chat::CommandAction::Run,
+            status: chat::ToolStatus::Succeeded,
+            exit_code: Some(0),
+            duration_ms: Some(1_000),
+            output: "passed 2".into(),
+        },
+        started_at: Some(3_000),
+        at: Some(4_000),
+    };
+    let (runtime, handle) = frame_cost::live_runtime(&[prompt, thought, cmd1]);
+    let target = runtime.target;
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    app.cards
+        .insert(target.card, CardRuntime::Chat(Box::new(runtime)));
+
+    // Expand the lone command while the turn is flat (thought + 1 command).
+    assert!(
+        app.chat_runtime(target)
+            .unwrap()
+            .flat_steps(&app.chat_runtime(target).unwrap().turns[0])
+    );
+    drop(app.handle_chat_ui(Action::Toggle(target, "c1".into())));
+    assert!(app.chat_runtime(target).unwrap().item_expanded("c1"));
+    assert!(
+        app.chat_runtime(target)
+            .unwrap()
+            .group_open(&app.chat_runtime(target).unwrap().turns[0]),
+        "opening a row in a flat turn records group_open for streaming growth"
+    );
+
+    // When a second work step arrives and turns it into a 2-command group strip,
+    // the strip stays open over the command the reader was inspecting.
+    let mut snapshot = (*handle.snapshot()).clone();
+    snapshot.generation += 1;
+    snapshot.items.push(Arc::new(cmd2));
+    handle.publish_delta_snapshot_for_test(snapshot);
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    runtime.refresh();
+    preparation::drain_fixture(runtime);
+    assert!(!runtime.flat_steps(&runtime.turns[0]));
+    assert!(runtime.group_open(&runtime.turns[0]));
+    assert!(runtime.steps_shown(&runtime.turns[0]));
+    assert!(runtime.item_expanded("c1"));
+}
+
+#[test]
+fn flat_single_finished_command_with_streaming_trailing_thought_renders_flat_and_live() {
+    let settings = design::markdown_settings(&cosmic::theme::active(), design::TEXT_TRANSCRIPT);
+    let prompt = chat::Item {
+        id: "u1".into(),
+        role: chat::Role::User,
+        content: ItemContent::Text {
+            text: "Inspect status".into(),
+            thinking: false,
+            phase: chat::Phase::Final,
+        },
+        started_at: Some(0),
+        at: Some(0),
+    };
+    let thought1 = chat::Item {
+        id: "t1".into(),
+        role: chat::Role::Assistant,
+        content: ItemContent::Text {
+            text: "Checking repository state".into(),
+            thinking: true,
+            phase: chat::Phase::Commentary,
+        },
+        started_at: Some(1_000),
+        at: Some(2_000),
+    };
+    let cmd = chat::Item {
+        id: "c1".into(),
+        role: chat::Role::Assistant,
+        content: ItemContent::Command {
+            label: String::new(),
+            command: "git status --short".into(),
+            working_directory: "/project".into(),
+            action: chat::CommandAction::Run,
+            status: chat::ToolStatus::Succeeded,
+            exit_code: Some(0),
+            duration_ms: Some(1_000),
+            output: "M src/lib.rs\n".into(),
+        },
+        started_at: Some(2_000),
+        at: Some(3_000),
+    };
+    let thought2 = chat::Item {
+        id: "t2".into(),
+        role: chat::Role::Assistant,
+        content: ItemContent::Text {
+            text: "Reviewing the modified files now".into(),
+            thinking: true,
+            phase: chat::Phase::Commentary,
+        },
+        started_at: Some(3_000),
+        at: None,
+    };
+    let (mut runtime, handle) = frame_cost::live_runtime(&[prompt, thought1, cmd, thought2]);
+    let mut snap = (*handle.snapshot()).clone();
+    snap.generation += 1;
+    snap.busy = true;
+    handle.publish_delta_snapshot_for_test(snap);
+    runtime.refresh();
+    preparation::drain_fixture(&mut runtime);
+
+    let turn = &runtime.turns[0];
+    assert!(turn.running);
+    assert!(runtime.flat_steps(turn));
+    assert!(runtime.steps_shown(turn));
+    assert!(runtime.work_shown(None));
+
+    let mut view = runtime.turn_part_view(turn, TurnPart::Steps, settings);
+    let said = texts(&mut view, iced::Size::new(640.0, 400.0));
+    let cmd_lines: Vec<_> = said
+        .iter()
+        .filter(|text| text.contains("git status --short"))
+        .collect();
+    assert_eq!(
+        cmd_lines.len(),
+        1,
+        "command must appear once flat while trailing thought streams: {said:?}"
+    );
+    assert!(
+        said.iter()
+            .any(|text| text.contains("Reviewing the modified files now")),
+        "streaming trailing thought must be visible flat: {said:?}"
     );
 }

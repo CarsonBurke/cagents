@@ -451,9 +451,21 @@ impl Runtime {
         self.strip_headline(turn).plain()
     }
 
-    /// The steps of `turn` drawn inside its strip, excluding succeeded file
-    /// edits that already appear directly beneath the strip as canonical
-    /// `TurnPart::Edits` diff cards.
+    /// Whether `item` is omitted from `TurnPart::Steps` because it is already
+    /// drawn elsewhere: either as a canonical `TurnPart::Edits` diff card or
+    /// as a failure notice.
+    pub(super) fn omitted_from_strip(&self, item: &chat::Item) -> bool {
+        if turn::is_carded_edit(item) {
+            return true;
+        }
+        match self.selected_subagent.as_deref() {
+            Some(child) => self.failure_ui.child_item(child, &item.id).is_some(),
+            None => self.failure_ui.item(&item.id).is_some(),
+        }
+    }
+
+    /// The steps of `turn` drawn in `TurnPart::Steps`, excluding succeeded file
+    /// edits (drawn in `TurnPart::Edits`) and items drawn as failure notices.
     pub(super) fn strip_steps(&self, turn: &turn::Turn) -> Vec<turn::Placed> {
         let items = self.step_items();
         turn.steps
@@ -462,12 +474,13 @@ impl Runtime {
             .filter(|placed| {
                 items
                     .get(placed.index)
-                    .is_some_and(|item| !turn::is_carded_edit(item))
+                    .is_some_and(|item| !self.omitted_from_strip(item))
             })
             .collect()
     }
 
-    /// The work steps of `turn` (excluding thinking and carded edits).
+    /// The work steps of `turn` (excluding thinking, carded edits, and failure
+    /// notices).
     pub(super) fn strip_work(&self, turn: &turn::Turn) -> Vec<turn::Placed> {
         let items = self.step_items();
         turn.work()
@@ -475,7 +488,7 @@ impl Runtime {
             .filter(|placed| {
                 items
                     .get(placed.index)
-                    .is_some_and(|item| !turn::is_carded_edit(item))
+                    .is_some_and(|item| !self.omitted_from_strip(item))
             })
             .collect()
     }
@@ -560,34 +573,39 @@ impl Runtime {
             .unwrap_or(self.tool_groups_expanded)
     }
 
-    /// Carries the reader opening or closing a group's only step, drawn as
-    /// its own row, to the group: when a second step joins it, the strip the
-    /// two share opens over the step the reader was reading, and closing
-    /// that step later folds only the step.
+    /// Carries the reader opening or closing a row of a flat turn (at most one
+    /// work step, drawn directly on the timeline without a group strip) to the
+    /// group: when a second work step joins it, the strip the steps share opens
+    /// over the row the reader was reading, and closing the last expanded row
+    /// clears that carried open choice.
     pub(super) fn follow_lone_step(&mut self, id: &str, open: bool) {
-        let items = &self.snapshot.items;
-        let Some(key) = self
-            .turns
-            .iter()
-            .find(|turn| {
-                let mut visible = turn.steps.iter().filter(|placed| {
-                    items
-                        .get(placed.index)
-                        .is_some_and(|item| !turn::is_carded_edit(item))
-                });
-                match (visible.next(), visible.next()) {
-                    (Some(only), None) if only.slot != turn::Slot::Thinking => {
-                        items.get(only.index).is_some_and(|item| item.id == id)
-                    }
-                    _ => false,
-                }
-            })
-            .map(|turn| turn.key.clone())
-        else {
+        let found = self.turns.iter().find_map(|turn| {
+            if turn.messages || self.strip_work(turn).len() > 1 {
+                return None;
+            }
+            let visible = self.strip_steps(turn);
+            let contains = visible.iter().any(|placed| {
+                self.snapshot
+                    .items
+                    .get(placed.index)
+                    .is_some_and(|item| item.id == id)
+            });
+            if !contains {
+                return None;
+            }
+            let any_expanded = visible.iter().any(|placed| {
+                self.snapshot
+                    .items
+                    .get(placed.index)
+                    .is_some_and(|item| self.row_expanded(item))
+            });
+            Some((turn.key.clone(), any_expanded))
+        });
+        let Some((key, any_expanded)) = found else {
             return;
         };
         self.find_disclosure.manual_turn(&key);
-        if open {
+        if open || any_expanded {
             self.opened.edit().insert(key, true);
         } else {
             self.opened.edit().remove(&key);
@@ -619,17 +637,32 @@ impl Runtime {
         (!turn.thinking || open()).then_some(*only)
     }
 
-    /// The thinking with nothing to read that follows a group drawn as its
-    /// only step's row, each drawn as a line under that row. Thinking before
-    /// the step is left out, as a closed strip leaves it.
-    pub(super) fn thoughts_after_lone_step<'t>(
+    /// Whether `TurnPart::Steps` renders its visible steps and thoughts
+    /// directly on the timeline without a collapsible outer group strip.
+    ///
+    /// Never wrap zero or one work step in a group strip: zero work steps
+    /// would have an empty header, and one work step would repeat its own icon
+    /// and headline above itself. The only single-work-step exception is
+    /// [`Self::strip_stands_for_step`], where a closed strip stands in for a
+    /// collapsed lone work step while hidden thinking counts on after it.
+    pub(super) fn flat_steps(&self, turn: &turn::Turn) -> bool {
+        if turn.messages || self.strip_stands_for_step(turn) {
+            return false;
+        }
+        self.strip_work(turn).len() <= 1 && !self.strip_steps(turn).is_empty()
+    }
+
+    /// The thinking with nothing to read shown inside a flat `TurnPart::Steps`
+    /// layout, in chronological position among its steps. Thinking before the
+    /// first step (`after == 0`) is left out, as a closed strip leaves it.
+    pub(super) fn flat_pauses<'t>(
         &self,
         turn: &'t turn::Turn,
     ) -> impl Iterator<Item = &'t turn::Pause> + 't {
-        let lone = self.lone_step(turn).is_some();
+        let flat = self.flat_steps(turn);
         turn.pauses
             .iter()
-            .filter(move |pause| lone && pause.after > 0)
+            .filter(move |pause| flat && pause.after > 0)
     }
 
     /// Whether a group's strip stands for its only step, as it does while
@@ -641,14 +674,11 @@ impl Runtime {
             && self.lone_step(turn).is_none()
     }
 
-    /// Whether a group's steps are on screen: a lone step always is, as its
-    /// own row, thought-only rows in an edit-only turn always are, and the
-    /// steps of several when their strip is open.
+    /// Whether a group's steps are on screen: flat single-work-step and
+    /// thought-only turns always are, and multi-step or message-run groups are
+    /// when their strip is open.
     pub(super) fn steps_shown(&self, turn: &turn::Turn) -> bool {
-        let thought_only = self.strip_work(turn).is_empty() && !self.strip_steps(turn).is_empty();
-        thought_only
-            || self.lone_step(turn).is_some()
-            || !self.strip_stands_for_step(turn) && self.group_open(turn)
+        self.flat_steps(turn) || !self.strip_stands_for_step(turn) && self.group_open(turn)
     }
 
     /// One group's activity: a summary line and how long the work took,
@@ -772,9 +802,10 @@ impl Runtime {
         )
     }
 
-    /// A group's only step, drawn in place of the group. A strip over one
-    /// row would repeat that row's title and icon above it, so the row
-    /// stands alone, and carries the activity indicator the strip would have.
+    /// A group's only work step, drawn directly on the timeline. A strip over
+    /// one work step would repeat that row's title and icon above it, so the
+    /// row stands flat, and carries the activity indicator the strip would have
+    /// while that step itself is running.
     pub(super) fn lone_step_view(
         &self,
         turn: &turn::Turn,
@@ -782,12 +813,18 @@ impl Runtime {
         cached: &CachedItem,
         settings: markdown::Settings,
     ) -> Element<'static, Message> {
-        // Thinking after the step leaves it as it ended; the closing line
-        // says the agent is still at work.
-        let status = if turn.thinking {
-            turn.outcome.map(Into::into)
-        } else {
+        // Once the step itself has finished, trailing thinking or a running
+        // card must not overwrite its settled outcome with a working mark.
+        let status = if item.content.status() == Some(ToolStatus::Running) {
             self.strip_status(turn)
+        } else {
+            item.content.status().map(|status| {
+                cached
+                    .coordination
+                    .as_deref()
+                    .map_or(status, |coordinated| coordinated.status(status))
+                    .into()
+            })
         };
         self.step_row(item, cached, settings, status)
     }
