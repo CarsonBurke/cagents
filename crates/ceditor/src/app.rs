@@ -2842,12 +2842,9 @@ impl Editor {
     }
 
     fn reconcile_completion_intent(&mut self, id: CardId) {
-        let pending = self.tab_mut(id).and_then(|tab| {
-            let intent = tab.runtime.editor_completion_intent();
-            tab.attachment.reconcile_completion_intent(intent)
-        });
-        if let Some(request) = pending {
-            self.lsp.cancel(request);
+        if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) {
+            tab.attachment
+                .reconcile_runtime_completion(&mut self.lsp, &tab.runtime);
         }
     }
 
@@ -2903,17 +2900,17 @@ impl Editor {
                 }
                 LspIntent::Change { version, text } => {
                     if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) {
-                        let pending =
-                            tab.attachment
-                                .synchronize_change(&mut self.lsp, version, &edits, text);
-                        tab.refresh_editor_diagnostics();
+                        tab.attachment.synchronize_runtime_change(
+                            &mut self.lsp,
+                            &mut tab.runtime,
+                            version,
+                            &edits,
+                            text,
+                        );
                         // Undo, Replace and an accepted completion change the
                         // text without a caret action: the information described
                         // the text before them.
                         tab.runtime.set_editor_hover(None, None);
-                        if let Some(request) = pending {
-                            self.lsp.cancel(request);
-                        }
                     }
                 }
                 LspIntent::Save { text } => {
@@ -5669,20 +5666,17 @@ impl Application for Editor {
                     };
                     self.reconcile_completion_intent(id);
                     if matches!(message, Message::Complete) {
-                        let request = self.lsp.request_completion(doc, at);
-                        if let Some(tab) = self.tab_mut(id) {
-                            tab.attachment.completion_requested(request, at);
+                        if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) {
+                            let _ = tab
+                                .attachment
+                                .request_completion_for(&mut self.lsp, doc, at);
                         }
                         return Task::none();
                     }
-                    let request = self.lsp.request_hover(doc, at);
                     let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) else {
                         return Task::none();
                     };
-                    if let Some(previous) = tab.attachment.take_hover_request() {
-                        self.lsp.cancel(previous);
-                    }
-                    tab.attachment.hover_requested(request, at);
+                    let _ = tab.attachment.request_hover_for(&mut self.lsp, doc, at);
                     // The information replaces the completion list, and opens
                     // beside the caret, where Escape dismisses it: give the
                     // buffer back the keyboard the toolbar button took.

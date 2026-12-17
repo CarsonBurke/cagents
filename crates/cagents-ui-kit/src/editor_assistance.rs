@@ -180,6 +180,19 @@ impl AttachmentState {
         self.completion_request.take().map(|(request, _)| request)
     }
 
+    /// Reconcile the editor's current completion intent and cancel any
+    /// superseded request at the manager boundary.
+    pub fn reconcile_runtime_completion(
+        &mut self,
+        manager: &mut LspManager,
+        runtime: &RepositoryRuntime,
+    ) {
+        if let Some(request) = self.reconcile_completion_intent(runtime.editor_completion_intent())
+        {
+            manager.cancel(request);
+        }
+    }
+
     /// Drops every answer that describes text the buffer no longer holds.
     ///
     /// Diagnostics are kept and re-dated instead of dropped: the server
@@ -214,6 +227,22 @@ impl AttachmentState {
         }
         let synchronized = self.document.and_then(|doc| manager.document_version(doc));
         self.document_changed(previous, synchronized, edits)
+    }
+
+    /// Synchronize a buffer edit with the manager, cancel any obsolete
+    /// completion request, and update the runtime's diagnostics.
+    pub fn synchronize_runtime_change(
+        &mut self,
+        manager: &mut LspManager,
+        runtime: &mut RepositoryRuntime,
+        version: i32,
+        edits: &[LspTextEdit],
+        text: LspChangeText,
+    ) {
+        if let Some(request) = self.synchronize_change(manager, version, edits, text) {
+            manager.cancel(request);
+        }
+        runtime.set_editor_diagnostics(self.results.diagnostics.clone());
     }
 
     /// Rebase only a current standing set through exact edits. An inexact
@@ -255,14 +284,47 @@ impl AttachmentState {
         self.completion_request = Some((request, at));
     }
 
+    /// Issue a completion request at `at` and record it on this attachment.
+    pub fn request_completion_for(
+        &mut self,
+        manager: &mut LspManager,
+        doc: LspDocumentId,
+        at: LspPosition,
+    ) -> LspRequestId {
+        let request = manager.request_completion(doc, at);
+        self.completion_requested(request, at);
+        request
+    }
+
     /// Retire the pending hover so the shell can cancel it before asking again.
     pub fn take_hover_request(&mut self) -> Option<LspRequestId> {
         self.hover_request.take().map(|(request, _)| request)
     }
 
+    /// Cancel any pending hover request at the manager boundary.
+    pub fn cancel_hover(&mut self, manager: &mut LspManager) {
+        if let Some(request) = self.take_hover_request() {
+            manager.cancel(request);
+        }
+    }
+
     /// Record the hover request answering the pointer at `at`.
     pub fn hover_requested(&mut self, request: LspRequestId, at: LspPosition) {
         self.hover_request = Some((request, at));
+    }
+
+    /// Cancel any previous hover request, issue a new hover request at `at`,
+    /// and record it on this attachment.
+    pub fn request_hover_for(
+        &mut self,
+        manager: &mut LspManager,
+        doc: LspDocumentId,
+        at: LspPosition,
+    ) -> LspRequestId {
+        self.cancel_hover(manager);
+        let request = manager.request_hover(doc, at);
+        self.hover_requested(request, at);
+        request
     }
 
     /// Record the definition request whose answer may move the caret.
