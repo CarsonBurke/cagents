@@ -1260,6 +1260,21 @@ impl HostedTerminalHandle {
         Ok(attachment.current_proof.clone())
     }
 
+    /// Whether this handle currently holds a live attachment proof, without
+    /// cloning [`HostSessionProof`] or an error string.
+    pub fn has_current_attachment(&self) -> bool {
+        if self.inner.stop.is_requested() {
+            return false;
+        }
+        let attachment = self
+            .inner
+            .published
+            .attachment
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        attachment.failure.is_none() && attachment.current_proof.is_some()
+    }
+
     /// Waits for a successful terminal attach, spawn, or reconnect resume.
     /// Semantic events remain queued for the UI; authenticating the daemon alone
     /// does not confirm that it accepted this terminal.
@@ -1323,7 +1338,7 @@ impl HostedTerminalHandle {
     /// replays this request with the terminal's output-observation epoch.
     pub fn acknowledge_conversation_attention(&self) -> Result<(), TerminalSendError> {
         let read_at = Instant::now();
-        if !matches!(self.current_attachment(), Ok(Some(_))) {
+        if !self.has_current_attachment() {
             return Err(TerminalSendError::Closed);
         }
         self.try_command(ClientCommand::AcknowledgeConversation(read_at))
