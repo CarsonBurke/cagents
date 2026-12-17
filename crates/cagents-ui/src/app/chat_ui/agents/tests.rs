@@ -806,7 +806,7 @@ fn a_row_opens_the_transcript_and_the_header_or_escape_returns() {
         runtime.child_ordinals.observe(&runtime.snapshot.subagents);
     }
     let runtime = app.chat_runtime(target).unwrap();
-    assert!(runtime.subagent_header(800.0, true).is_none());
+    assert!(runtime.subagent_bar(true).is_none());
     for back in [
         Message::ChatUi(Action::SelectSubagent(target, None)),
         Message::KeyEvent {
@@ -817,7 +817,7 @@ fn a_row_opens_the_transcript_and_the_header_or_escape_returns() {
         drop(app.handle_chat_ui(Action::SelectSubagent(target, Some("scout".into()))));
         let runtime = app.chat_runtime(target).unwrap();
         assert_eq!(runtime.selected_subagent.as_deref(), Some("scout"));
-        assert!(runtime.subagent_header(800.0, true).is_some());
+        assert!(runtime.subagent_bar(true).is_some());
         drop(app.update(back));
         assert_eq!(
             app.chat_runtime(target).unwrap().selected_subagent,

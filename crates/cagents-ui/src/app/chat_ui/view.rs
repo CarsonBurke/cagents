@@ -5474,23 +5474,12 @@ impl Runtime {
                     self.push_notice(&mut transcript, incident, reset_controls.as_ref());
                 }
             }
-            // While it works, the closing line says what it is doing; once it
-            // has ended, its transcript closes with how, as the lead's closes
-            // with its finished stamp, rather than leaving that to its tab.
-            if !child_has_activity && !agent.is_live() {
-                let icon = match agent.status {
-                    chat::ToolStatus::Failed => Icon::Error,
-                    chat::ToolStatus::Stopped | chat::ToolStatus::Ended => Icon::Ended,
-                    _ => Icon::Check,
-                };
-                transcript.push_line(turn_state_row(
-                    TurnStateGlyph::Icon(icon),
-                    self.child_outcome(agent),
-                    None,
-                    None,
-                ));
-            }
+            // While it works, the closing line says what it is doing, unless
+            // that is only how it stands, which the bar under the transcript
+            // says already. How it ended, the bar says alone.
             if let Some((glyph, label)) = self.closing_activity(transitioning, Some(agent))
+                && label != self.native_child_status(agent)
+                && label != self.subagent_state(agent).0
                 && let Some(row) = self.closing_row(glyph, label, None, Some(agent))
             {
                 transcript.push_line(row);
@@ -5938,40 +5927,12 @@ impl Runtime {
                 .as_ref()
                 .map(|gallery| gallery.pane_view(target, transcript_clearance)),
         );
-        // A subagent's transcript says whose it is, above it, and leads back
-        // to the conversation's. The header has a slot of its own in the
-        // transcript's, empty while the conversation's transcript is shown,
-        // so going to a subagent and back never moves the transcripts' trees
-        // and nothing kept in them is built again.
-        let header: Element<'_, Message> = match self.subagent_header(content_width, available) {
-            Some(header) => {
-                let first = !has_above;
-                widget::container(
-                    widget::container(header)
-                        .padding(
-                            iced::Padding::from([0.0, step::GAP_M])
-                                .top(if first { step::GAP_M } else { space::S })
-                                .right(if first {
-                                    step::GAP_M.max(transcript_clearance)
-                                } else {
-                                    step::GAP_M
-                                }),
-                        )
-                        .width(Length::Fill)
-                        .max_width(super::layout::READING_COLUMN),
-                )
-                .center_x(Length::Fill)
-                .into()
-            }
-            None => widget::Space::new().into(),
-        };
         // Keep the retained transcript subtree pinned at fixed sibling slot 1
         // so opening or closing optional chrome above it (Find, Changes, Plan,
         // Title, or Markdown errors) never shifts its tree index and wipes its
-        // scroll, selection, or measured row heights.
-        let transcript_slot: Element<'_, Message> = widget::column![header, transcript_layer]
-            .height(Length::Fill)
-            .into();
+        // scroll, selection, or measured row heights. Whose transcript it is,
+        // when it is a subagent's, the bar over the composer says.
+        let transcript_slot = transcript_layer;
         // A draft starting for its first message says so on the message
         // itself.
         // An explicit resume says so on its own stopped control, whereas a
@@ -6733,9 +6694,26 @@ impl Runtime {
         // surface, so the composer reads as one place to type rather than a
         // field with a toolbar bolted under it. The `+` menu opens above it,
         // over the timeline, leaving the composer where it is.
+        // While a subagent's transcript is shown, the composer's surface
+        // opens with the bar that says whose it is and leads back, set off
+        // from the rest by the queue's rule. Its slot is always there, empty
+        // while the conversation's own transcript is shown, so going to a
+        // subagent and back never moves the draft's tree.
+        let subagent_bar: Element<'_, Message> = match self.subagent_bar(available) {
+            Some(bar) => widget::column![
+                widget::container(bar)
+                    .padding([step::GAP_XS, step::GAP_S])
+                    .width(Length::Fill),
+                queue_hairline(),
+            ]
+            .width(Length::Fill)
+            .into(),
+            None => iced::widget::Space::new().height(0).into(),
+        };
         content.push(crate::interaction::composer_popover(
             widget::container(
                 widget::column::with_children(vec![
+                    subagent_bar,
                     widget::column::with_children(
                         self.queue_view(transitioning)
                             .into_iter()

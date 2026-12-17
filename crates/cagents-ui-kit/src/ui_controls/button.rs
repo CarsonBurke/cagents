@@ -428,6 +428,13 @@ pub fn quiet_class() -> cosmic::theme::Button {
     style(Weight::Quiet)
 }
 
+/// The soft weight's look for a control with content of its own, such as
+/// a way back that carries a status mark and a key cap beside its label:
+/// [`design::soft_lift`] without an edge, deepening under the pointer.
+pub fn soft_class() -> cosmic::theme::Button {
+    style(Weight::Soft)
+}
+
 fn style(weight: Weight) -> cosmic::theme::Button {
     let appearance = move |status: Status, focused: bool, theme: &cosmic::Theme| {
         let Paint { fill, edge, ink } = paint(weight, status, theme);
