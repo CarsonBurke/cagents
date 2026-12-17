@@ -487,6 +487,53 @@ class CodexToolRowsFixture(unittest.TestCase):
                 [f"turn-{earlier.thread}.json",
                  next(name for name in kept if name.startswith("rollout-"))]))
 
+    def test_a_resumed_thread_serves_its_every_turn_with_thread_history(self):
+        import json
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as directory:
+            Path(directory, ".cagents-fixture-root").touch()
+            home = Path(directory, "home")
+            home.mkdir()
+            Path(home, "fixture-rollouts").touch()
+            Path(home, "fixture-thread-history").touch()
+            played = PEER["Scenario"]()
+            played.request({"id": 1, "method": "thread/start", "params": {"cwd": directory}},
+                           str(home))
+            answers = ["First answer.", "Second answer."]
+            for number, answer in enumerate(answers, 2):
+                Path(home, "fixture-turn.json").write_text(json.dumps(
+                    {"name": "History", "items": [], "answer": answer}))
+                for reply in played.request({"id": number, "method": "turn/start", "params": {
+                        "threadId": played.thread}}, str(home)):
+                    if "_sleep" not in reply:
+                        played.observe(reply)
+                self.assertEqual(played.latest["status"], "completed")
+
+            def said(turns):
+                return [item["text"] for turn in turns for item in turn["items"]
+                        if item["type"] == "agentMessage"]
+
+            resume = {"id": 9, "method": "thread/resume", "params": {"threadId": played.thread}}
+            later = PEER["Scenario"]()
+            [resumed] = later.request(resume, str(home))
+            # Newest first, as Codex pages a resumed thread.
+            self.assertEqual(said(resumed["result"]["initialTurnsPage"]["data"]),
+                             list(reversed(answers)))
+            [listed] = later.request({"id": 10, "method": "thread/turns/list", "params": {
+                "threadId": played.thread}}, str(home))
+            self.assertEqual(said(listed["result"]["data"]), list(reversed(answers)))
+            # Without it, only the last turn comes back, as before, and a
+            # thread keeps no earlier turns.
+            Path(home, "fixture-thread-history").unlink()
+            [last] = PEER["Scenario"]().request(resume, str(home))
+            self.assertEqual(said(last["result"]["initialTurnsPage"]["data"]), answers[1:])
+            Path(home, "fixture-turn.json").write_text(json.dumps(
+                {"name": "History", "items": [], "answer": "Third answer."}))
+            for reply in played.request({"id": 11, "method": "turn/start", "params": {
+                    "threadId": played.thread}}, str(home)):
+                if "_sleep" not in reply:
+                    played.observe(reply)
+            self.assertEqual(len(played.earlier), 1, "only turns kept while it asked")
+
     def test_a_finished_turn_is_appended_to_the_rollout_with_its_edits(self):
         import json
         with tempfile.TemporaryDirectory(dir="/var/tmp") as directory:

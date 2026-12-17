@@ -34,7 +34,9 @@ resume a thread it doesn't know adopts it when its own home has that rollout,
 as after an account switch copied it there. The home that played the thread
 also keeps its last finished turn beside the rollout, which the peer that next
 resumes the thread there replays, as Codex replays a rollout: a conversation
-whose server died with its daemon comes back with what it had said. Each
+whose server died with its daemon comes back with what it had said. With
+CODEX_HOME/fixture-thread-history also present, it keeps and serves the
+thread's every finished turn, newest first, rather than only the last. Each
 finished turn is also appended to that rollout as Codex records it: the
 prompt and answer, an apply_patch call for each fileChange item, and the
 turn's command and file-change items, so a reader of the rollout alone, such
@@ -433,6 +435,9 @@ class Scenario:
         # parent.
         self.loaded = set()
         self.latest = None
+        # The main thread's finished turns before its latest, oldest first,
+        # which CODEX_HOME/fixture-thread-history has a resumed thread serve.
+        self.earlier = []
         self.child_latest = None
         # Each subagent's turns, oldest first, as its thread/turns/list serves
         # them. Only this process's playback adds to them.
@@ -469,7 +474,7 @@ class Scenario:
                                   "grandchild": self.grandchild,
                                   "second": self.second, "second_latest": self.second_latest,
                                   "latest": self.latest, "child_latest": self.child_latest,
-                                  "child_turns": self.child_turns,
+                                  "child_turns": self.child_turns, "earlier": self.earlier,
                                   "model": self.model, "reasoning": self.reasoning,
                                   "interrupting": sorted(self.interrupting)})
 
@@ -486,6 +491,7 @@ class Scenario:
         self.latest = copy.deepcopy(state["latest"])
         self.child_latest = copy.deepcopy(state.get("child_latest"))
         self.child_turns = copy.deepcopy(state.get("child_turns", {}))
+        self.earlier = copy.deepcopy(state.get("earlier", []))
         self.model = state.get("model", "fixture-mini")
         self.reasoning = state.get("reasoning")
         self.interrupting = set(map(tuple, state.get("interrupting", ())))
@@ -515,7 +521,7 @@ class Scenario:
             else:
                 turns[known] = copy.deepcopy(turn)
         if thread == self.thread:
-            self.latest = copy.deepcopy(turn)
+            self._set_latest(turn)
         elif thread == self.second:
             self.second_latest = copy.deepcopy(turn)
         else:
@@ -523,6 +529,23 @@ class Scenario:
         if self.home and self.latest and self.latest["status"] != "inProgress" \
                 and (Path(self.home) / "fixture-rollouts").is_file():
             save_state(self.home, self.state())
+
+    def _set_latest(self, turn):
+        """`turn` as the main thread's latest, keeping the one it follows
+        where CODEX_HOME/fixture-thread-history asks for every turn."""
+        if self.latest and self.latest["id"] != turn["id"] and self.home \
+                and (Path(self.home) / "fixture-thread-history").is_file():
+            self.earlier.append(self.latest)
+        self.latest = copy.deepcopy(turn)
+
+    def _main_turns(self, codex_home, latest):
+        """The main thread's turns, newest first, as Codex pages them: every
+        one with CODEX_HOME/fixture-thread-history, else only the latest."""
+        if latest is None:
+            return []
+        if (Path(codex_home) / "fixture-thread-history").is_file():
+            return [latest, *reversed(self.earlier)]
+        return [latest]
 
     def _child_state(self, item):
         """A parent tool's history cannot overwrite its child's actual outcome."""
@@ -967,7 +990,7 @@ class Scenario:
                 if saved:
                     self._restore(saved)
                 else:
-                    self.thread, self.latest = thread, None
+                    self.thread, self.latest, self.earlier = thread, None, []
             nested = thread == self.grandchild and (Path(codex_home) / "fixture-nested-child").is_file()
             if thread not in self._threads() and not nested:
                 return [{"id": identifier, "error": {"code": -32602, "message": "Unknown fixture thread"}}]
@@ -997,7 +1020,8 @@ class Scenario:
             result = {"thread": self.metadata(thread), "model": self.model,
                       "reasoningEffort": self.reasoning,
                       "approvalPolicy": "on-request", "sandbox": {"type": "readOnly"},
-                      "initialTurnsPage": {"data": [latest] if latest else [], "nextCursor": None}}
+                      "initialTurnsPage": {"data": self._main_turns(codex_home, latest) if thread == self.thread
+                                           else [latest] if latest else [], "nextCursor": None}}
             if adopted_idle:
                 self._store(thread, {**latest, "status": "completed"})
                 after = [{"method": "thread/status/changed", "params": {
@@ -1047,7 +1071,9 @@ class Scenario:
             latest = self._latest(thread)
             # Newest first, as Codex pages them; a subagent's every turn, so
             # each report its parent shows finds the answer it gave.
-            turns = list(reversed(self.child_turns.get(thread, []))) or ([latest] if latest else [])
+            turns = list(reversed(self.child_turns.get(thread, []))) or (
+                self._main_turns(codex_home, latest) if thread == self.thread
+                else [latest] if latest else [])
             result = {"data": turns, "nextCursor": None}
         elif method == "thread/prediction/request":
             # Prediction is optional; a successful request can produce no next
@@ -1115,7 +1141,7 @@ class Scenario:
             result = {"turn": {"id": turn, "status": "inProgress", "items": []}}
             self.prompts[turn] = "\n".join(part.get("text", "") for part in params.get("input", [])
                                             if part.get("type") == "text")
-            self.latest = copy.deepcopy(result["turn"])
+            self._set_latest(result["turn"])
             self._advance(self.thread)
             home = Path(codex_home)
             if (home / "fixture-enforce-usage").is_file():

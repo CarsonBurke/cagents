@@ -864,6 +864,69 @@ fn relayed_original(
     )))
 }
 
+/// What a message names a session by. As in a directory listing, a
+/// delegated agent without a title of its own is named by the channel its
+/// prompt titled, and a terminal agent that neither names by its terminal's
+/// title.
+fn session_title(
+    live: &[directory::Live],
+    model: &crate::workspace_model::WorkspaceModel,
+    id: TerminalId,
+) -> Option<String> {
+    let entry = live.iter().find(|entry| entry.id == id);
+    entry
+        .and_then(|entry| entry.title.clone())
+        .or_else(|| {
+            let agent = model.agents.iter().find(|agent| {
+                agent
+                    .session
+                    .as_ref()
+                    .is_some_and(|session| session.id() == id)
+            })?;
+            agent
+                .channel()
+                .and_then(|channel| model.channel(channel))
+                .map(|channel| channel.title.clone())
+        })
+        .or_else(|| entry.and_then(|entry| entry.terminal_title.clone()))
+        .filter(|title| !title.is_empty())
+}
+
+/// The prompt of a run that `session`, of `lineage`, gave an agent it
+/// started, with `body`: sealed in a frame that names the session, as a
+/// message's run is, so that the agent and every window know the session
+/// wrote it, not the person. `None` without a seal to make one with, or
+/// without the record of delivered frames that lets history recognise it:
+/// a sealed frame no window can recognise would show its seal.
+pub(super) fn owner_run_prompt(
+    host: &SharedHost,
+    session: TerminalId,
+    lineage: Option<Lineage>,
+    body: &str,
+) -> Option<String> {
+    let seal = {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        state.delivered_frames.as_ref()?;
+        state.mailbox_seal.clone()?
+    };
+    let live = directory::live_sessions(host);
+    let title = registry(host).ok().and_then(|registry| {
+        let model = registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .model()
+            .ok()?;
+        session_title(&live, &model, session)
+    });
+    let from = Party {
+        lineage,
+        session: Some(session),
+        title,
+        device: None,
+    };
+    Some(seal.seal_owner_run(&from, body))
+}
+
 /// Who leaves a message: the caller `authority` was issued to, or a linked
 /// computer's session, whose title and computer this daemon's link names.
 struct Sender {
@@ -912,28 +975,7 @@ fn leave_as(
         let model = registry.model()?;
         let lineages = routing_lineages(&registry, &live, session)?;
         let lineage_of = |id: TerminalId| lineages.get(&id).copied().unwrap_or(Lineage(id));
-        // As in a directory listing, a delegated agent without a title of its
-        // own is named by the channel its prompt titled, and a terminal agent
-        // that neither names by its terminal's title.
-        let title_of = |id: TerminalId| {
-            let entry = live.iter().find(|entry| entry.id == id);
-            entry
-                .and_then(|entry| entry.title.clone())
-                .or_else(|| {
-                    let agent = model.agents.iter().find(|agent| {
-                        agent
-                            .session
-                            .as_ref()
-                            .is_some_and(|session| session.id() == id)
-                    })?;
-                    agent
-                        .channel()
-                        .and_then(|channel| model.channel(channel))
-                        .map(|channel| channel.title.clone())
-                })
-                .or_else(|| entry.and_then(|entry| entry.terminal_title.clone()))
-                .filter(|title| !title.is_empty())
-        };
+        let title_of = |id: TerminalId| session_title(&live, &model, id);
         let from = Party {
             lineage: session.map(lineage_of).or(linked(&origin, session)),
             session,

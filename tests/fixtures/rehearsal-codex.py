@@ -160,7 +160,7 @@ def scenario_class(peer, storage, listener):
             if (not isinstance(state, dict)
                     or not {"thread", "child", "latest"} <= set(state)
                     or set(state) - {"thread", "child", "grandchild", "second", "latest",
-                                     "child_latest", "second_latest", "child_turns", "interrupting",
+                                     "child_latest", "second_latest", "child_turns", "earlier", "interrupting",
                                      "model", "reasoning"}):
                 raise ValueError("invalid persisted rehearsal app-server state")
             model = state.get("model", "fixture-mini")
@@ -184,6 +184,9 @@ def scenario_class(peer, storage, listener):
                 raise ValueError("invalid persisted rehearsal subagent turns")
             for thread in child_turns:
                 thread_path(thread)
+            earlier = state.get("earlier", [])
+            if not isinstance(earlier, list) or not all(isinstance(turn, dict) for turn in earlier):
+                raise ValueError("invalid persisted rehearsal earlier turns")
             self.restore(state)
 
         def save(self):

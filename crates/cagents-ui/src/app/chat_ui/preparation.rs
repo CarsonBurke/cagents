@@ -1369,6 +1369,7 @@ pub(super) struct Prepared {
     links: Arc<[pull_request_links::Named]>,
     document: prose_document::Data,
     reasoning: Option<super::reasoning::Preview>,
+    message_preview: Option<String>,
     prompt: Option<Box<prompt::Prepared>>,
     literal: Option<literal_content::Prepared>,
     coordination: Option<coordination::Prepared>,
@@ -1478,6 +1479,7 @@ impl Prepared {
             retire_document,
         ));
         cached.reasoning = self.reasoning;
+        cached.message_preview = self.message_preview;
         cached.literal = self.literal.map(literal_content::Prepared::install);
         drop(previous_literal);
         cached.coordination = self
@@ -2263,6 +2265,7 @@ fn execute(shared: Arc<Shared>, permit: impl Into<Permit>) -> Result<Prepared, S
             parsed: Parsed::default(),
             document: prose_document::Data::snapshot(&markdown::Content::default()),
             reasoning: None,
+            message_preview: None,
             prompt: Some(prompt),
             literal: None,
             links: Arc::default(),
@@ -2441,6 +2444,7 @@ fn execute(shared: Arc<Shared>, permit: impl Into<Permit>) -> Result<Prepared, S
         *shared.canonical.lock().unwrap_or_else(|e| e.into_inner()) = Some(canonical);
     }
     let reasoning = super::reasoning::Preview::of(&item.content);
+    let message_preview = super::coordination::delivery_preview(&item.content);
     let parsed_in = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
     shared.parsed_in.store(parsed_in.max(1), Ordering::Relaxed);
     Ok(Prepared {
@@ -2448,6 +2452,7 @@ fn execute(shared: Arc<Shared>, permit: impl Into<Permit>) -> Result<Prepared, S
         parsed,
         document,
         reasoning,
+        message_preview,
         prompt,
         literal,
         links,

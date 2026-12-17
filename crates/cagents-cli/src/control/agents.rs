@@ -4054,6 +4054,16 @@ mod tests {
                 .unwrap_err()
                 .contains("reserved for messages")
         );
+        // Nor can a client claim a session's message as its own.
+        request.idempotency_key =
+            cagents::agent_execution::owner_run_key(cagents::model::TerminalId::new(), "retry-1");
+        assert!(request.validate().is_ok());
+        assert!(
+            request
+                .validate_client()
+                .unwrap_err()
+                .contains("reserved for messages")
+        );
         request.idempotency_key = "retry-1".into();
         assert!(request.validate_client().is_ok());
     }

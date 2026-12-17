@@ -478,12 +478,25 @@ fn accept(
     accept_with_acknowledgment(host, authority, request, interrupt, None, None)
 }
 
+/// The key a follow-up's run is kept under. One an agent session wrote is
+/// that session's message, so its run keeps which session, and is delivered
+/// as one ([`crate::agent_execution::owner_run_key`]). The person, on their
+/// own connection or in a shell they opened, has no session, and a sign-in
+/// retry gives the agent's first task again, not new words: their keys stay
+/// as they came.
+fn follow_up_key(session: Option<TerminalId>, login_retry: bool, key: String) -> String {
+    match session {
+        Some(session) if !login_retry => crate::agent_execution::owner_run_key(session, &key),
+        _ => key,
+    }
+}
+
 /// Accepts `request` and starts it. A follow-up that could not start is
 /// still accepted, and its run records why; the error says so too.
 fn accept_with_acknowledgment(
     host: &SharedHost,
     authority: &Authority,
-    request: Submit,
+    mut request: Submit,
     interrupt: bool,
     acknowledge_interrupted: Option<RunId>,
     login_retry: Option<&resume::InitialLoginRetry>,
@@ -492,7 +505,12 @@ fn accept_with_acknowledgment(
     let Destination::Existing(agent) = request.destination else {
         return Err("Only an existing agent takes a follow-up prompt".into());
     };
-    let origin = origin(host, authority)?;
+    let (origin, session) = caller(host, authority)?;
+    // The person typing in a shell they opened acts under its authority, but
+    // writes their own words, as on their own connection.
+    let session = session.filter(|session| !presenter::person_in(authority, *session));
+    request.idempotency_key =
+        follow_up_key(session, login_retry.is_some(), request.idempotency_key);
     // While a confirmed update holds new turns, a prompt for an existing
     // agent waits for it like any queued prompt. Once it installs, refuse it.
     if mailbox::refuses_for_update(host) {
@@ -1866,6 +1884,8 @@ fn dispatch(
         .starts_with(crate::agent_execution::MESSAGE_RUN_KEY)
     {
         mailbox::deliver_run(host, session.id, run, &handle, request.prompt)
+    } else if let Some(prompt) = owner_run_prompt(host, accepted, &request, &handle) {
+        mailbox::deliver_run(host, session.id, run, &handle, prompt)
     } else {
         submit_work(Some(host), session.id, &handle, || {
             handle.command_for_run(
@@ -1892,6 +1912,34 @@ fn dispatch(
         chat::runtime::Rejection::Unacknowledged(error) => (State::Interrupted, error),
     })?;
     Ok(())
+}
+
+/// The prompt of a run an agent session gave an agent it started, framed
+/// as that session's message; `None` keeps the prompt as it came.
+///
+/// Which session asked was decided when the run was accepted, where the
+/// caller is known, and kept in its key ([`owner_run_key`]): console input,
+/// a sign-in retry, a saved command's run and the person's own follow-ups
+/// carry no session and keep their words as they are. A conversation whose
+/// helper predates the frame would show it whole, as the person's message,
+/// so it is given the words alone.
+///
+/// [`owner_run_key`]: crate::agent_execution::owner_run_key
+fn owner_run_prompt(
+    host: &SharedHost,
+    accepted: &Accepted,
+    request: &Submit,
+    handle: &chat::runtime::Handle,
+) -> Option<String> {
+    let session = crate::agent_execution::owner_run_session(&request.idempotency_key)?;
+    if !matches!(request.destination, Destination::Existing(_)) || !handle.accepts_owner_frames() {
+        return None;
+    }
+    let lineage = match accepted.agent.origin {
+        Origin::Child { parent } => Some(parent),
+        _ => None,
+    };
+    mailbox::owner_run_prompt(host, session, lineage, &request.prompt)
 }
 
 /// Saves a daemon-hosted Codex or ACP conversation's provider-confirmed ID

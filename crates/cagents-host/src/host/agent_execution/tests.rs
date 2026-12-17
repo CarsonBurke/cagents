@@ -2755,6 +2755,195 @@ fn retained_old_alias_preflights_current_agent_before_real_holder_release() {
     assert!(!owner.root.is_current());
 }
 
+/// A session that started an agent and gives it more work is named as the
+/// sender of that prompt, to the agent and in its conversation, rather than
+/// passed off as the person's. The task it started the agent with, and
+/// what the person's own CLI sends, stay the prompt as written.
+#[test]
+fn an_owning_sessions_follow_up_arrives_as_its_message() {
+    use crate::agent_execution::mailbox::short;
+    if isolated("an_owning_sessions_follow_up_arrives_as_its_message").is_some() {
+        return;
+    }
+    let (host, request, path) = fixture();
+    let root = path.parent().unwrap();
+    std::fs::write(root.join("capture-user-frames"), "").unwrap();
+    let frames = || std::fs::read_to_string(root.join("user-frames")).unwrap();
+    let parent = submit(&host, &Authority::default(), request.clone()).unwrap();
+    assert_eq!(settled(&host, parent.run.id).state, State::Succeeded);
+    let parent_session = registry(&host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .agent(parent.agent.id)
+        .unwrap()
+        .session
+        .unwrap()
+        .id();
+    let authority = registry(&host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .retained_agent_authority(parent_session)
+        .unwrap();
+    let child = submit(
+        &host,
+        &authority,
+        Submit {
+            prompt: "Measure the gate".into(),
+            idempotency_key: "child".into(),
+            ..request.clone()
+        },
+    )
+    .unwrap();
+    assert_eq!(settled(&host, child.run.id).state, State::Succeeded);
+    let follow_up = |authority: &Authority, agent, prompt: &str, key: &str| {
+        let accepted = submit(
+            &host,
+            authority,
+            Submit {
+                name: None,
+                destination: Destination::Existing(agent),
+                prompt: prompt.into(),
+                idempotency_key: key.into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(settled(&host, accepted.run.id).state, State::Succeeded);
+    };
+    follow_up(
+        &authority,
+        child.agent.id,
+        "Build on the review",
+        "owner-follow-up",
+    );
+    follow_up(
+        &Authority::default(),
+        parent.agent.id,
+        "Carry on yourself",
+        "person-follow-up",
+    );
+    // What a person types into the agent's console is accepted under the
+    // agent's own origin, as the console accepts it, and is theirs.
+    let typed = registry(&host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .submit_agent(
+            &child.agent.origin,
+            &Submit {
+                name: None,
+                destination: Destination::Existing(child.agent.id),
+                prompt: "Typed at the console".into(),
+                idempotency_key: "console-input".into(),
+            },
+            now(),
+        )
+        .unwrap();
+    dispatch_accepted(&host, typed.clone()).unwrap();
+    assert_eq!(settled(&host, typed.run.id).state, State::Succeeded);
+
+    let sent = frames();
+    let sent: Vec<_> = sent.lines().collect();
+    assert_eq!(sent.len(), 5, "{sent:?}");
+    let parent_short = short(parent_session);
+    assert!(
+        sent[1].contains("\"Measure the gate\"") && !sent[1].contains("[cagents "),
+        "the task is the agent's own: {}",
+        sent[1]
+    );
+    // Named by the session's title where it has one, after its ID.
+    assert!(
+        sent[2].contains(&format!("[cagents message from session {parent_short}"))
+            && sent[2].contains(
+                "; it started you as its agent]\\nBuild on the review\\n[Your final answer this turn is the result they read]"
+            ),
+        "{}",
+        sent[2]
+    );
+    assert!(!sent[2].contains(" · seal "), "{}", sent[2]);
+    assert!(
+        sent[3].contains("\"Carry on yourself\"") && !sent[3].contains("[cagents "),
+        "the person's own prompt: {}",
+        sent[3]
+    );
+    assert!(
+        sent[4].contains("\"Typed at the console\"") && !sent[4].contains("[cagents "),
+        "console input is the person's: {}",
+        sent[4]
+    );
+
+    let session = registry(&host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .agent(child.agent.id)
+        .unwrap()
+        .session
+        .unwrap()
+        .id();
+    let handle = host.lock().unwrap().chats[&session].handle.clone();
+    let snapshot = handle.snapshot(None).unwrap();
+    let prompts: Vec<_> = snapshot
+        .items
+        .iter()
+        .filter(|item| item.role == chat::Role::User)
+        .map(|item| item.content.clone())
+        .collect();
+    assert!(
+        matches!(&prompts[0], chat::ItemContent::Text { text, .. } if text == "Measure the gate"),
+        "{prompts:?}"
+    );
+    let chat::ItemContent::Delivery {
+        kind: chat::DeliveryKind::Message,
+        from,
+        sender,
+        summary,
+        body,
+    } = &prompts[1]
+    else {
+        panic!("the follow-up is the owner's message: {prompts:?}");
+    };
+    // The exact session that sent it.
+    assert_eq!(*sender, parent_short, "{from:?}");
+    assert_eq!(
+        (summary.as_str(), body.as_str()),
+        ("", "Build on the review")
+    );
+    assert!(
+        matches!(&prompts[2], chat::ItemContent::Text { text, .. } if text == "Typed at the console"),
+        "{prompts:?}"
+    );
+}
+
+/// Only an agent session's own follow-up is kept as its message: the
+/// person's has no session, and a sign-in retry repeats the agent's first
+/// task, whoever asked for it.
+#[test]
+fn only_a_sessions_own_follow_up_is_kept_as_its_message() {
+    use crate::agent_execution::{OWNER_RUN_KEY, owner_run_session};
+    let session = TerminalId::new();
+    let owned = follow_up_key(Some(session), false, "follow-up".into());
+    assert!(owned.starts_with(OWNER_RUN_KEY), "{owned}");
+    assert_eq!(owner_run_session(&owned), Some(session));
+    // The same request maps to the same key, so a retry finds its run.
+    assert_eq!(
+        owned,
+        follow_up_key(Some(session), false, "follow-up".into())
+    );
+    assert_eq!(follow_up_key(None, false, "typed".into()), "typed");
+    let retry = format!("resume-sign-in:{}", RunId::new());
+    assert_eq!(follow_up_key(Some(session), true, retry.clone()), retry);
+    assert_eq!(owner_run_session(&retry), None);
+    // A key too long to keep beside the session is kept by its digest.
+    let long = "k".repeat(256);
+    let kept = follow_up_key(Some(session), false, long.clone());
+    assert!(kept.len() <= 256, "{}", kept.len());
+    assert_eq!(owner_run_session(&kept), Some(session));
+    assert_eq!(kept, follow_up_key(Some(session), false, long));
+    assert_ne!(kept, follow_up_key(Some(session), false, "k".repeat(255)));
+}
+
 #[test]
 fn committed_native_dispatch_is_idempotent_and_children_have_real_scoped_authority() {
     if isolated("committed_native_dispatch_is_idempotent_and_children_have_real_scoped_authority")

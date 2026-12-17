@@ -3147,6 +3147,8 @@ struct CachedItem {
     reference_rows: Option<std::sync::Weak<logical_prose::ReferenceRows>>,
     markdown: markdown::Content,
     reasoning: Option<reasoning::Preview>,
+    /// What an incoming message's row previews of its body.
+    message_preview: Option<String>,
     document: Option<prose_document::Document>,
     prompt: Option<Box<prompt::Prepared>>,
     literal: Option<literal_content::Content>,
@@ -3824,6 +3826,7 @@ impl CachedItem {
             reference_rows: None,
             markdown: markdown::Content::new(),
             reasoning: reasoning::Preview::of(content),
+            message_preview: coordination::delivery_preview(content),
             document: None,
             prompt: None,
             literal,
