@@ -47,7 +47,7 @@ and the remote route keeps three checkouts of the repository for it, in its
 refs/native-evidence/NAME/ROLE names. A worktree with such a name counts as
 one only while it is exactly that: one on a branch, at another commit,
 locked, or holding any change, untracked or ignored file is somebody's work
-and stays, and its use keeps the task. Once nothing in the task or those
+and stays, and a write in it within the time keeps the task. Once nothing in the task or those
 checkouts was written within
 --evidence-task-days, no process uses them or names the task with --task,
 nothing is mounted in them, and neither the task's session locks nor the
@@ -57,7 +57,8 @@ drops them, the task's contents move into one renamed directory beside it
 and the checkouts are renamed aside, then checked again as a build directory
 is; anything used or written meanwhile is put back, merged into what a
 command made meanwhile and never replacing it, and what cannot go back is
-kept as .NAME.cagents-unrestored-PID. Still under the locks, the checkouts'
+kept as .NAME.cagents-unrestored-PID, which no run removes as such: inside a
+task it is the task's, and goes with it after another idle time. Still under the locks, the checkouts'
 records go, and the task's refs but those of checkouts that stay, each only
 if it still names the commit it did at the first look; a `reclaimed` note
 says what went. The renamed copies are removed after, and what an
@@ -1224,29 +1225,54 @@ def main() -> int:
         moved: list[tuple[Path, Path]] = []
         marked: list[Path] = []
 
+        def set_aside(aside: Path, beside: Path) -> Path | None:
+            """Rename what cannot go back to a name no run removes beside
+            beside, or None if no such name can be had."""
+            for attempt in range(100):
+                suffix = f"-{attempt}" if attempt else ""
+                unrestored = beside.with_name(f".{beside.name}.cagents-unrestored-{os.getpid()}{suffix}")
+                try:
+                    rename_noreplace(aside, unrestored)
+                    return unrestored
+                except FileExistsError:
+                    continue
+                except OSError:
+                    break
+            return None
+
         def restore(why):
             """Put everything back, never replacing what a command made
-            meanwhile. What cannot go back is kept beside the task under a
-            name no run removes, and reported."""
+            meanwhile. What cannot go back is kept under a name no run
+            removes, and reported. A checkout goes back whole or not at all:
+            its files are never merged into a directory someone made at its
+            path, and its record stays locked while its copy cannot be had
+            by that name."""
             nonlocal kept, failed
             kept += 1
+            stuck = set()
             for path, aside in reversed(moved):
-                if not merge_back(aside, path):
-                    unrestored = path.with_name(f".{path.name}.cagents-unrestored-{os.getpid()}")
-                    with contextlib.suppress(OSError):
-                        rename_noreplace(aside, unrestored)
-                    print(f"could not put {aside} back as {path}; kept it as {unrestored}",
-                          file=sys.stderr, flush=True)
-                    failed = True
-            for admin in marked:
-                unlock(admin)
+                if path in paths:
+                    try:
+                        rename_noreplace(aside, path)
+                        continue
+                    except OSError:
+                        pass
+                elif merge_back(aside, path):
+                    continue
+                unrestored = set_aside(aside, path)
+                if unrestored is None:
+                    stuck.add(path)
+                print(f"could not put {aside} back as {path}; kept it as {unrestored or aside}",
+                      file=sys.stderr, flush=True)
+                failed = True
+            for checkout in checkouts:
+                if checkout.admin in marked and checkout.path not in stuck:
+                    unlock(checkout.admin)
             with contextlib.suppress(OSError):
                 staging.rmdir()
             if os.path.lexists(staging):
-                unrestored = task.with_name(f".{task.name}.cagents-unrestored-{os.getpid()}")
-                with contextlib.suppress(OSError):
-                    rename_noreplace(staging, unrestored)
-                print(f"could not put all of {task} back; kept the rest in {unrestored}",
+                unrestored = set_aside(staging, task)
+                print(f"could not put all of {task} back; kept the rest in {unrestored or staging}",
                       file=sys.stderr, flush=True)
                 failed = True
             note(f"keep {label}: {why}")
@@ -1319,10 +1345,13 @@ def main() -> int:
                 remove_record(checkout.admin, checkout.path)
             # A ref goes with its checkout, or when it has none; a kept
             # checkout keeps its own.
-            gone = {(checkout.repository, checkout.ref) for checkout in checkouts}
+            gone = {(checkout.repository, checkout.ref): checkout.head for checkout in checkouts}
             for repository, ref, commit in refs:
-                if (repository, ref) in gone or not os.path.lexists(
-                        repository / ".worktrees" / f"cev-{task.name}-{ref.rsplit('/', 1)[-1]}"):
+                if (repository, ref) in gone:
+                    # At the commit its checkout was verified at, so a push
+                    # since keeps it.
+                    git(repository, "update-ref", "-d", ref, gone[repository, ref])
+                elif not os.path.lexists(repository / ".worktrees" / f"cev-{task.name}-{ref.rsplit('/', 1)[-1]}"):
                     git(repository, "update-ref", "-d", ref, commit)
             if entries:
                 with contextlib.suppress(OSError):
