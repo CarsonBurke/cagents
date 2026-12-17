@@ -850,10 +850,9 @@ pub(super) fn pane_inspector_toggle_view(
             .label,
     )
     .shortcut_maybe(toggle_shortcut.map(str::to_owned));
-    // Open, it takes the selected fill with its glyph in the ink, as the
-    // chrome's other toggles do.
-    // Pressed rather than selected, so an open inspector still shows it
-    // while a dialog disables the toggle, and is announced as pressed.
+    // A pressed toggle, as the chrome's others are: open, it takes the
+    // selected fill with its glyph in the ink, keeps it while a dialog
+    // disables it, and is announced as pressed.
     crate::ui_controls::icon_button(Icon::SplitPanel, label)
         .pressed(open)
         .on_press_maybe((!modal_open).then_some(Message::TogglePaneInspector(card)))
@@ -1153,10 +1152,10 @@ impl Cagents {
         );
         Some(
             // The tooltip says what a press does; the name stays put while
-            // the pressed state says whether they are shown.
+            // the pressed state says whether any is shown.
             crate::ui_controls::icon_button(Icon::SplitPanel, label)
                 .id(widget::Id::new(ALL_INSPECTORS_CONTROL_ID))
-                .name("Show all inspectors")
+                .name("Inspectors")
                 .pressed(open)
                 .on_press_maybe((!self.modal_is_open()).then_some(Message::RunCommand(
                     workspace_widget::GlobalShortcut::ToggleAllInspectors,
