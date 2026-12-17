@@ -7254,7 +7254,11 @@ impl Runtime {
             Some(instead) if !stopping => tooltip.note(instead),
             _ => tooltip,
         };
+        // Stop stands where Send does once there is a draft, so it wears the
+        // same soft body: a filled square on the composer's lift, not a bare
+        // glyph beside the microphone.
         let mut control = crate::ui_controls::icon_button(Icon::Stop, tooltip)
+            .soft()
             .id(card_control_id(target.card, "chat-stop"))
             .on_press_maybe((available && !stopping).then(|| action(Action::Interrupt(target))));
         if armed {
