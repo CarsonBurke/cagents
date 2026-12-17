@@ -249,11 +249,13 @@ AGY_MODES = [
     ("auto", "Auto", "Approve edits and safe commands; ask before irreversible actions."),
     ("plan", "Plan", "Plan carefully before executing a task."),
 ]
+# Real identifiers, which routing and levels key on, under names that say
+# they are the fixture's.
 AGY_MODELS = [
-    ("gemini-3.8-flash", "Gemini 3.8 Flash"),
-    ("gemini-4-neon", "Gemini 4 Neon"),
-    ("gemini-pro-orchestrator-neon", "Orchestrator (Neon)"),
-    ("gpt-oss-120b-medium", "GPT-OSS 120B (Medium)"),
+    ("gemini-3.8-flash", "Fixture Flash"),
+    ("gemini-4-neon", "Fixture Neon"),
+    ("gemini-pro-orchestrator-neon", "Fixture Orchestrator"),
+    ("gpt-oss-120b-medium", "Fixture GPT-OSS"),
 ]
 AGY_LEVELS = [("low", "Low"), ("medium", "Medium"), ("high", "High"), ("xhigh", "Extra")]
 # As agy 1.x lists them: its thinking option names every level, but each
@@ -270,9 +272,9 @@ MUSE_MODES = [
     ("onRequest", "Ask on request", "Ask for approval only when the action requires it"),
     ("denyUnmatched", "Deny unmatched actions", "Refuse any action no permission rule covers"),
 ]
-MUSE_MODELS = [("muse-spark-1.2", "muse-spark-1.2"), ("muse-spark-1.2-contributor",
-                                                    "muse-spark-1.2-contributor"),
-               ("muse-wonder-1.0", "muse-wonder-1.0")]
+MUSE_MODELS = [("muse-spark-1.2", "Fixture Spark"),
+               ("muse-spark-1.2-contributor", "Fixture Spark Contributor"),
+               ("muse-wonder-1.0", "Fixture Wonder")]
 # Muse 1.4.24 offers a reasoning option only for some models, listing just
 # the tiers its catalog describes, with the description as the name.
 MUSE_LEVELS = {

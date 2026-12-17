@@ -1287,7 +1287,7 @@ class Scenario:
                 raise ValueError("every fixture-models.json model must have a nonempty model ID")
             return catalog
         return {"data": [{"id": "fixture-mini", "model": "fixture-mini",
-                          "displayName": "Offline fixture"}], "nextCursor": None}
+                          "displayName": "Fixture Codex"}], "nextCursor": None}
 
 
 def serve(connection, codex_home, scenario, request_lock, notifications=None):

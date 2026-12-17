@@ -5,7 +5,9 @@ For how fixtures fit together and how to add a behaviour, see [Fixtures](fixture
 `tests/fixtures/chat-composer-claude.sh` is a fake Claude stream-json executable
 for native UI checks. It requires `jq` and bash 5 (on macOS, a newer bash than
 `/bin/bash` ahead of it on `PATH`), makes no network requests, and uses a
-synthetic account. It advertises asynchronous message support, holds its first
+synthetic account. Its model is named **Fixture Claude**, so a
+screenshot of it can't pass for a real provider. It advertises asynchronous
+message support, holds its first
 turn busy, acknowledges queued-message removal, and settles on interrupt.
 Later turns complete immediately. Busy messages stay queued while the first
 turn holds; they start only once it ends by itself (see

@@ -149,7 +149,7 @@ class Scenario:
             result = {"thread": self.metadata(params["threadId"])}
         elif method == "model/list":
             result = {"data": [{"id": "fixture-mini", "model": "fixture-mini",
-                       "displayName": "Offline fixture"}], "nextCursor": None}
+                       "displayName": "Fixture Codex"}], "nextCursor": None}
         elif method == "thread/list":
             result = {"data": [self.metadata(t) for t in (self.child, self.sibling)], "nextCursor": None}
         elif method == "thread/turns/list":

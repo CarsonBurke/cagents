@@ -161,8 +161,8 @@ project=$CAGENTS_EVIDENCE_TASK/fixture/home/project
 "$ne" drive wait switching --timeout 30 >/dev/null
 "$ne" drive click switching >/dev/null
 "$ne" drive key ctrl+m >/dev/null
-"$ne" drive wait 'Offline fixture' --timeout 20 >/dev/null
-"$ne" drive click 'Offline fixture' >/dev/null
+"$ne" drive wait 'Fixture Codex' --timeout 20 >/dev/null
+"$ne" drive click 'Fixture Codex' >/dev/null
 "$ne" drive wait 'Whichever its settings choose' --gone --timeout 20 >/dev/null
 if "$ne" drive observe 2>/dev/null | rg -F 'Source control' >/dev/null; then
     "$ne" drive key alt+i >/dev/null
