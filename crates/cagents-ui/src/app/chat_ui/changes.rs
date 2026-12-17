@@ -219,7 +219,11 @@ impl State {
         self.waiting.clear();
         self.list_followed = None;
         self.edits_followed = None;
-        self.reseek();
+        // An edit being sought starts over from the file's first page.
+        if self.seek.is_some() {
+            self.reseek();
+            self.edits_restart = true;
+        }
     }
 
     pub(super) fn back(&mut self) {
@@ -2344,6 +2348,17 @@ mod tests {
                 files: Some((None, Load::Follow)),
                 edits: Some((None, Load::Follow)),
             }
+        );
+
+        // So is an edit sought by name, from the file's first page.
+        runtime.changes.select_edit(key("a.rs"), "edit".into());
+        runtime.changes.edits_followed = Some((Some(2), 2));
+        runtime.changes.request(Read::Edits, Load::Shown);
+        assert_eq!(runtime.changes.due(&reported, Follow::Changed).edits, None);
+        runtime.changes.reconnected();
+        assert_eq!(
+            runtime.changes.due(&reported, Follow::Changed).edits,
+            Some((None, Load::Shown))
         );
     }
 
