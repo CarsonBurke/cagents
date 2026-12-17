@@ -44,7 +44,7 @@ use cagents::terminal::{
 use cagents_terminal_client::TerminalSurface;
 
 use cagents::{
-    design::{SCROLLBAR_GUTTER, SCROLLBAR_MARGIN, SCROLLBAR_THUMB_WIDTH},
+    layout_metrics::{SCROLLBAR_GUTTER, SCROLLBAR_MARGIN, SCROLLBAR_THUMB_WIDTH},
     settings::{LinkOpenGesture, TerminalCursorStyle},
 };
 

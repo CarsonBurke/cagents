@@ -5421,10 +5421,7 @@ impl Runtime {
             .and_then(|id| snapshot.subagents.iter().find(|agent| &agent.id == id));
         // Overscan can still build a pane after its transcript was hidden.
         let show_transcript = self.is_visible();
-        let transcript_part = crate::performance::ui_trace::part(
-            crate::performance::ui_trace::Phase::View,
-            "transcript",
-        );
+        let transcript_part = crate::ui_trace::part(crate::ui_trace::Phase::View, "transcript");
         let unloaded = if selected.is_none() {
             self.unloaded_history()
         } else {
@@ -6081,7 +6078,7 @@ impl Runtime {
             )
         };
         drop(transcript_part);
-        let transcript_layer = crate::performance::ui_trace::region("transcript", transcript_layer);
+        let transcript_layer = crate::ui_trace::region("transcript", transcript_layer);
         let transcript_layer = crate::interaction::layer(
             transcript_layer,
             self.history_retry_view(transitioning)

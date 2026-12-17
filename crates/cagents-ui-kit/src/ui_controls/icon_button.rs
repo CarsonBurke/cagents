@@ -856,7 +856,7 @@ mod tests {
         let over = |surface: iced::Color, fill: iced::Color| design::mix(surface, fill, fill.a);
         let system = cosmic::Theme::dark();
         for app_theme in AppTheme::ALL {
-            let theme = app_theme.resolve(&system);
+            let theme = crate::theme::resolve_theme(app_theme, &system);
             let container = theme.current_container();
             for surface in [container.base.into(), container.component.base.into()] {
                 let lift = |fill| design::contrast(over(surface, fill), surface);
@@ -990,7 +990,7 @@ mod tests {
         let over = |surface: iced::Color, fill: iced::Color| design::mix(surface, fill, fill.a);
         let system = cosmic::Theme::dark();
         for app_theme in AppTheme::ALL {
-            let theme = app_theme.resolve(&system);
+            let theme = crate::theme::resolve_theme(app_theme, &system);
             let container = theme.current_container();
             let name = app_theme.label();
             for pane in [container.base.into(), container.component.base.into()] {

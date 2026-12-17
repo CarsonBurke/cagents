@@ -7201,7 +7201,7 @@ impl RepositoryRuntime {
         }
         document.sync_markdown(self.syntax_theme);
         let target_heading = (!fragment.is_empty())
-            .then(|| crate::document_link::heading_index(&document.markdown_items, fragment))
+            .then(|| crate::markdown_links::heading_index(&document.markdown_items, fragment))
             .flatten();
         self.set_surface_mode(SourceSurface::Editor, MarkdownMode::Preview);
         if fragment.is_empty() {
@@ -7219,9 +7219,9 @@ impl RepositoryRuntime {
             ]);
         }
         let scroll = target_heading.map_or_else(Task::none, |index| {
-            crate::document_link::scroll_to_heading(
+            crate::markdown_links::scroll_to_heading(
                 self.preview_scroll_id.clone(),
-                crate::document_link::heading_id(card, index),
+                crate::markdown_links::heading_id(card, index),
             )
         });
         Task::batch([scroll, self.diagram_task(card)])
@@ -15001,7 +15001,7 @@ fn editable_document_view<'a>(
                             )
                             .map(move |uri| RepositoryAction::MarkdownLink { card, uri });
                             widget::container(content)
-                                .id(crate::document_link::heading_id(card, index))
+                                .id(crate::markdown_links::heading_id(card, index))
                                 .into()
                         })
                         .collect::<Vec<_>>(),

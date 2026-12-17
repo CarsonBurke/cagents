@@ -1,5 +1,3 @@
-#![cfg(feature = "ui")]
-
 //! Exercise named-tree reconciliation through the UI's actual vendored iced.
 //! No renderer, native window, timing recorder or application runtime is started.
 
@@ -13,4 +11,4 @@ use iced::advanced::{
 };
 type Renderer = cosmic::Renderer;
 
-include!("../support/iced_tree.rs");
+include!("../../../tests/support/iced_tree.rs");

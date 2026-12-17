@@ -660,15 +660,13 @@ impl Cagents {
         focused: bool,
         env: &Rc<GlobalPaneEnv>,
     ) -> CardElement<'_, Message> {
-        let tracing = crate::performance::ui_trace::enabled();
+        let tracing = crate::ui_trace::enabled();
         let label = if tracing {
             self.card_trace_label(id)
         } else {
             ""
         };
-        let _part = tracing.then(|| {
-            crate::performance::ui_trace::part(crate::performance::ui_trace::Phase::View, label)
-        });
+        let _part = tracing.then(|| crate::ui_trace::part(crate::ui_trace::Phase::View, label));
 
         let element = if let Some(CardRuntime::Terminal(handle)) = self.cards.get(&id)
             && self.saved_terminal_view(id).is_none()

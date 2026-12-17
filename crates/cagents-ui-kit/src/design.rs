@@ -146,12 +146,7 @@ pub const WINDOW_RESIZE_BORDER: f32 = 8.0;
 /// `SCROLLBAR_THUMB_WIDTH` and sits centred in that rail. Content is inset by
 /// the full rail, so a floating thumb never overlaps a label, icon, badge, or
 /// interactive target even at fractional display scales.
-pub const SCROLLBAR_GUTTER: f32 = 8.0;
-pub const SCROLLBAR_THUMB_WIDTH: f32 = 4.0;
-/// Centres the thumb in the rail. Native scrollbars occupy
-/// `width + margin * 2`, which this makes exactly `SCROLLBAR_GUTTER`, so a
-/// native surface and a custom-drawn one reserve the same space.
-pub const SCROLLBAR_MARGIN: f32 = (SCROLLBAR_GUTTER - SCROLLBAR_THUMB_WIDTH) / 2.0;
+pub use crate::layout_metrics::{SCROLLBAR_GUTTER, SCROLLBAR_MARGIN, SCROLLBAR_THUMB_WIDTH};
 pub const BORDER_WIDTH: f32 = 1.0;
 
 pub fn scrollbar() -> iced::widget::scrollable::Scrollbar {

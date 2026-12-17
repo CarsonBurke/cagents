@@ -50,8 +50,6 @@ pub use cagents_os::descriptor_frame;
 /// The open-descriptor limit of a process that holds many daemon connections:
 /// the daemon, and any process connected to a device through SSH.
 pub mod descriptor_limit;
-#[cfg(feature = "ui")]
-pub mod design;
 pub mod device;
 use cagents_os::device_selection;
 pub mod device_service;
@@ -83,8 +81,6 @@ pub use cagents_os::git_marker;
 pub mod github;
 pub use cagents_repository::github_identity;
 pub use cagents_repository::github_status;
-#[cfg(feature = "ui")]
-pub mod input_trace;
 #[doc(hidden)]
 pub mod install_guard;
 use cagents_os::instance_identity;
@@ -125,13 +121,9 @@ pub mod revision;
 #[doc(hidden)]
 pub use cagents_os::secure_file;
 mod selected_file_path;
-#[cfg(feature = "ui")]
-mod separator;
 #[cfg(feature = "host")]
 pub mod session_environment;
 pub mod settings;
-#[cfg(feature = "ui")]
-pub mod splitter;
 pub mod terminal;
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]

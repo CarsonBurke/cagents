@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use cagents::{
-    agent, design, notifications,
+    agent, notifications,
     settings::{
         self, AppSettings, AppTheme, KeyboardShortcuts, LinkOpenDestination, LinkOpenGesture,
         PullRequestOpenTarget, TerminalCursorStyle,
@@ -9,7 +9,7 @@ use cagents::{
     terminal, work,
 };
 use cagents_ui_kit::{
-    ui_controls::sentence, workspace, workspace_widget::GlobalShortcut as Command,
+    design, ui_controls::sentence, workspace, workspace_widget::GlobalShortcut as Command,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

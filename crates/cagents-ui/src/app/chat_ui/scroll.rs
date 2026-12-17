@@ -1192,8 +1192,8 @@ impl Operation for ItemBounds<'_> {
 }
 
 /// Times one stage of the transcript's layout when tracing (`--ui-trace`).
-fn layout_part(label: &'static str) -> crate::performance::ui_trace::Scope {
-    crate::performance::ui_trace::part(crate::performance::ui_trace::Phase::Layout, label)
+fn layout_part(label: &'static str) -> crate::ui_trace::Scope {
+    crate::ui_trace::part(crate::ui_trace::Phase::Layout, label)
 }
 
 struct Anchored<'a> {

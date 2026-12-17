@@ -1038,11 +1038,11 @@ mod tests {
         for app_theme in crate::settings::AppTheme::ALL {
             themes.push((
                 format!("{} (dark sys)", app_theme.label()),
-                app_theme.resolve(&system_dark),
+                crate::theme::resolve_theme(app_theme, &system_dark),
             ));
             themes.push((
                 format!("{} (light sys)", app_theme.label()),
-                app_theme.resolve(&system_light),
+                crate::theme::resolve_theme(app_theme, &system_light),
             ));
         }
         for (name, theme) in themes {

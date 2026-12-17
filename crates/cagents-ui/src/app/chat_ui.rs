@@ -11569,7 +11569,7 @@ impl Cagents {
     /// repositories or the worktree rows changed, it compares a revision per
     /// project and a stamp per chat and does nothing else.
     pub(super) fn sync_pull_request_labels(&mut self) {
-        use crate::performance::ui_trace::{Phase, part};
+        use crate::ui_trace::{Phase, part};
         let board_part = part(Phase::Projection, "labels board refresh");
         let now = unix_ms();
         let pull_requests_lapse_at = self.hold_pull_requests(now);
@@ -11690,10 +11690,8 @@ impl Cagents {
     /// Builds one chat's labels from the window's index and what the
     /// inspector listed for its conversation.
     fn relabel_chat(&mut self, card: CardId, built_from: LabelSources, now: u64) {
-        let _part = crate::performance::ui_trace::part(
-            crate::performance::ui_trace::Phase::Projection,
-            "labels relabel chat",
-        );
+        let _part =
+            crate::ui_trace::part(crate::ui_trace::Phase::Projection, "labels relabel chat");
         // The project whose repository the chat works in, whatever channel it
         // is filed under: the sidebar's channel filing is not where it works.
         let project = self.card_state(card).and_then(|state| {
@@ -23654,17 +23652,13 @@ impl Cagents {
                         let before = Arc::clone(&runtime.snapshot);
                         let previous_limit = runtime.failure_ui.limit_occurrence;
                         let rehydrating = runtime.presentation_evicted;
-                        let refresh_part = crate::performance::ui_trace::part(
-                            crate::performance::ui_trace::Phase::Update,
-                            "wake refresh",
-                        );
+                        let refresh_part =
+                            crate::ui_trace::part(crate::ui_trace::Phase::Update, "wake refresh");
                         runtime.refresh();
                         let draft_echo_settled = std::mem::take(&mut runtime.draft_echo_settled);
                         drop(refresh_part);
-                        let rest_part = crate::performance::ui_trace::part(
-                            crate::performance::ui_trace::Phase::Update,
-                            "wake rest",
-                        );
+                        let rest_part =
+                            crate::ui_trace::part(crate::ui_trace::Phase::Update, "wake rest");
                         // An exit can be reported after what answered the
                         // last send, as the daemon reports one that happened
                         // while it was busy only once it is free. Sending
@@ -23681,10 +23675,8 @@ impl Cagents {
                         if runtime.snapshot.exited {
                             runtime.side_question_stopped();
                         }
-                        let settle_part = crate::performance::ui_trace::part(
-                            crate::performance::ui_trace::Phase::Update,
-                            "wake settle",
-                        );
+                        let settle_part =
+                            crate::ui_trace::part(crate::ui_trace::Phase::Update, "wake settle");
                         let settled = runtime.settle_streaming_answer();
                         drop(settle_part);
                         // First hydration can load historical provider errors
@@ -23766,10 +23758,8 @@ impl Cagents {
                         }
                         let refresh_limits = self.refresh_chat_limit_accounts();
                         drop(rest_part);
-                        let _tasks_part = crate::performance::ui_trace::part(
-                            crate::performance::ui_trace::Phase::Update,
-                            "wake tasks",
-                        );
+                        let _tasks_part =
+                            crate::ui_trace::part(crate::ui_trace::Phase::Update, "wake tasks");
                         return Task::batch([
                             self.observe_update_resume_advance(target.card),
                             settled,
