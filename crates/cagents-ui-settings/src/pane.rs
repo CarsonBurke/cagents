@@ -51,6 +51,7 @@ pub enum Action {
     CopyInstallerCommand,
     ReviewUpdate,
     CheckForUpdates,
+    OpenUpdateLog,
     #[cfg(target_os = "linux")]
     ImportBrowserLogins,
     CancelDictationDownload,
@@ -73,7 +74,12 @@ pub struct UpdateSummary {
     pub status: String,
     /// Whether `status` reports a failed check or update.
     pub failed: bool,
-    /// Whether "Check for updates" can run now.
+    /// The check button's label, when the page offers one: only to recover
+    /// from a failure, or to check while automatic checks are off.
+    pub check_label: Option<&'static str>,
+    /// Whether the page offers the log of an update that failed.
+    pub open_log: bool,
+    /// Whether the check button can run now.
     pub can_check: bool,
     /// A newer release: its version and release notes.
     pub available: Option<(String, String)>,
@@ -508,16 +514,24 @@ fn settings_category_controls<'a>(
                         .into(),
                 );
             } else {
-                update_row.push(
-                    ui_controls::button::secondary("Check for updates")
-                        .id(widget::Id::new("settings.updates.check"))
-                        .on_press_maybe(
-                            updates
-                                .can_check
-                                .then_some(Action::CheckForUpdates),
-                        )
-                        .into(),
-                );
+                if updates.open_log {
+                    update_row.push(
+                        ui_controls::button::secondary("Open update log")
+                            .id(widget::Id::new("settings.updates.log"))
+                            .on_press(Action::OpenUpdateLog)
+                            .into(),
+                    );
+                }
+                if let Some(label) = updates.check_label {
+                    update_row.push(
+                        ui_controls::button::secondary(label)
+                            .id(widget::Id::new("settings.updates.check"))
+                            .on_press_maybe(
+                                updates.can_check.then_some(Action::CheckForUpdates),
+                            )
+                            .into(),
+                    );
+                }
             }
             let mut fields = vec![setting_field(
                 "Window version",
@@ -570,7 +584,7 @@ fn settings_category_controls<'a>(
             fields.push(
                 settings_widgets::toggle(
                     "Check for updates automatically",
-                    "Look for a new release at startup and every six hours. A check that cannot reach the server is retried quietly; only one you ask for reports a failure.",
+                    "Look for a new release at startup, every six hours, and when you open About and the last check is over 15 minutes old. A check that cannot reach the server is retried quietly.",
                     draft.check_for_updates,
                     |enabled| Action::SettingsChanged {
                         field: SettingsField::CheckForUpdates,
@@ -2851,6 +2865,8 @@ mod keyboard_table_tests {
             updates: UpdateSummary {
                 status: String::new(),
                 failed: false,
+                check_label: None,
+                open_log: false,
                 can_check: false,
                 available: None,
                 installer: None,
