@@ -873,7 +873,6 @@ impl Cagents {
         Task::batch([
             // A request that arrived while away is offered on return.
             self.read_owed_automation_requests(),
-            self.automations_focus_regained(),
             // Coming back to the window is coming back to the pane in use.
             self.focus_pane_keyboard_on_activation(),
             self.refresh(true),

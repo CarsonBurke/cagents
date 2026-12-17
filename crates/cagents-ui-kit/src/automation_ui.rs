@@ -117,9 +117,11 @@ pub enum Action {
     Browse,
     /// Leaves the open run for the automation or history it was opened from.
     CloseRun,
+    /// Reads what is shown again, in the background: the daemon said
+    /// automations changed, or a read failed and is tried again.
     Tick,
-    /// Reads what is shown again at once, where a read failed: the poll
-    /// would read it too, but the person is waiting on it.
+    /// Reads what is shown again at once, where a read failed: it is tried
+    /// again by itself too, but the person is waiting on it.
     Refresh,
     More,
     Search(String),
@@ -1113,9 +1115,26 @@ pub struct State {
     launch_settings_open: Option<Uuid>,
     draft: Option<Draft>,
     discard_draft: Option<(u64, Action)>,
-    /// The list is to be read by the next poll, behind an automation opened
-    /// from elsewhere before it; see [`State::read_list_later`].
+    /// The list is to be read by the next background read, behind an
+    /// automation opened from elsewhere before it; see
+    /// [`State::read_list_later`].
     list_wanted: bool,
+    /// What is shown may be out of date: the daemon said automations
+    /// changed, a read failed, or one was set aside, since the last
+    /// background read began; see [`State::read_owed`].
+    changed: bool,
+    /// The list's loaded rows past those a background read just read are
+    /// owed, and read by the next [`Action::Tick`] before anything else, so
+    /// a long list doesn't read the open automation again for each page. A
+    /// change told meanwhile stays in `changed`, for a read from the top.
+    list_pages_owed: bool,
+    /// Passes that failed in a row, for how long to wait before trying
+    /// again. A pass is the chain of reads that ends with nothing more
+    /// asked, as one [`Action::Tick`] starts, so a later read in it
+    /// succeeding doesn't hide an earlier one failing.
+    read_failures: u32,
+    /// A read in the current pass failed.
+    pass_failed: bool,
     discard_generation: u64,
     confirmation: Option<Confirmation>,
     history: Vec<Firing>,
@@ -1169,11 +1188,47 @@ impl State {
         self.run.as_ref().and_then(RunRead::from_detail) == Some(read)
     }
 
-    /// Has the next poll read the list, unless one already has: for an
-    /// automation opened from elsewhere in the window, whose own read goes
-    /// first so that the list cannot hold it back.
+    /// Has the next background read read the list, unless one already has:
+    /// for an automation opened from elsewhere in the window, whose own read
+    /// goes first so that the list cannot hold it back.
     pub fn read_list_later(&mut self) {
-        self.list_wanted = true;
+        if matches!(self.list_status, ListStatus::Unread) {
+            self.list_wanted = true;
+            self.changed = true;
+        }
+    }
+
+    /// Automations may have changed while nothing could say so, such as
+    /// while the window couldn't watch the daemon, so what is shown is read
+    /// again once nothing holds that back, as soon as failed reads allow.
+    pub fn changed(&mut self) {
+        self.changed = true;
+    }
+
+    /// The daemon says automations, their runs or their receipts changed,
+    /// so what is shown is read again once nothing holds that back. The
+    /// daemon answering is reason to read now rather than wait out earlier
+    /// failures.
+    pub fn told_changed(&mut self) {
+        self.changed = true;
+        self.read_failures = 0;
+    }
+
+    /// Whether what is shown is to be read again with [`Action::Tick`] now:
+    /// it may be out of date, and no read is in flight, nor an editor or a
+    /// question open, which a read would wait for anyway.
+    pub fn read_owed(&self) -> bool {
+        (self.changed || self.list_pages_owed)
+            && self.pending.is_none()
+            && self.draft.is_none()
+            && self.discard_draft.is_none()
+            && self.confirmation.is_none()
+    }
+
+    /// Background passes that failed in a row since the last that read
+    /// everything it asked for.
+    pub fn read_failures(&self) -> u32 {
+        self.read_failures
     }
     pub fn has_draft(&self) -> bool {
         self.draft.is_some()
@@ -1642,7 +1697,8 @@ impl State {
                 return None;
             }
         };
-        // Only one older page is issued per Tick. If it fails or foreground
+        // Only one older page is issued per Tick; the next Tick follows
+        // while loaded runs remain to be read. If it fails or foreground
         // input supersedes it, resume below this actual loaded candidate on a
         // later Tick. It stays visible/unconfirmed and is revisited on wrap;
         // a persistently failing first row cannot starve every later row.
@@ -1974,22 +2030,46 @@ impl State {
                 ))
             ) if *sequence == expected && result.is_ok()
         );
-        // Only the poll reads the list beside an open automation; anything
-        // the person does in between settles what it owed.
+        // Only a background read reads the list beside an open automation;
+        // anything the person does in between settles what it owed.
         if !matches!(action, Action::Tick | Action::Received { .. }) {
             self.list_owed = false;
+        }
+        // A read that failed is tried again by itself, later each time it
+        // fails again; nothing else would tell the pane to.
+        let read_answered = match (&action, self.pending) {
+            (Action::Received { sequence, result }, Some((expected, pending)))
+                if *sequence == expected && !pending.command() =>
+            {
+                Some(result.is_ok())
+            }
+            _ => None,
+        };
+        if read_answered == Some(false) {
+            self.pass_failed = true;
+            self.changed = true;
         }
         let effect = self.apply(action);
         // A reply the view refused leaves its error to be read, not
         // replaced by a read of its own.
-        if !completes_detail
+        let effect = if !completes_detail
             || effect.is_some()
             || self.pending.is_some()
             || matches!(self.history_status, HistoryStatus::Failed(_))
         {
-            return effect;
+            effect
+        } else {
+            self.read_pause_cause()
+        };
+        // A read answered with nothing asked after it ends the pass.
+        if read_answered.is_some() && self.pending.is_none() {
+            self.read_failures = if std::mem::take(&mut self.pass_failed) {
+                self.read_failures.saturating_add(1)
+            } else {
+                0
+            };
         }
-        self.read_pause_cause()
+        effect
     }
 
     /// Reads, once the open automation's own reads are done, why the system
@@ -2125,7 +2205,15 @@ impl State {
             }
             if let Pending::RefreshOlderHistory { refresh, before } = pending {
                 match result {
-                    Ok(Response::History(page)) => self.accept_older_history(refresh, before, page),
+                    Ok(Response::History(page)) => {
+                        self.accept_older_history(refresh, before, page);
+                        // The rest of the loaded runs still settling are read
+                        // by the next background read, which nothing else
+                        // would ask for.
+                        if self.history_refresh.is_some() {
+                            self.changed = true;
+                        }
+                    }
                     result => {
                         let error = result.err().unwrap_or_else(|| {
                             "The older run history reply was inconsistent".into()
@@ -2186,6 +2274,9 @@ impl State {
                         // The pass removes a listed range's missing rows, the
                         // open automation's among them.
                         self.notice_selected_removed(None, true);
+                        // The rest of the loaded rows are read next, by
+                        // themselves, which nothing else would ask for.
+                        self.list_pages_owed = self.loaded_list_refresh.is_some();
                     }
                     result => {
                         let error = result
@@ -2236,6 +2327,7 @@ impl State {
                         self.rows.clear();
                     }
                     self.loaded_list_refresh = None;
+                    self.list_pages_owed = false;
                     for row in rows {
                         // The list is authoritative but does not carry the latest
                         // firing identity. Retire our earlier detail-read fence.
@@ -2506,13 +2598,20 @@ impl State {
                 return None;
             }
             // User input owns the next request. Its sequence (or no pending
-            // request) fences off the superseded read's eventual response.
+            // request) fences off the superseded read's eventual response;
+            // what that read was for is read once the input's own is done.
             self.pending = None;
+            self.changed = true;
         }
         if matches!(action, Action::Tick) {
             if self.draft.is_some() || self.confirmation.is_some() {
                 return None;
             }
+            self.pass_failed = false;
+            if std::mem::take(&mut self.list_pages_owed) && self.loaded_list_refresh.is_some() {
+                return self.read_list();
+            }
+            self.changed = false;
             // An automation opened from elsewhere in the window is read
             // before the list, which the next poll reads once, so the list
             // beside it holds every automation rather than that one.
@@ -5184,8 +5283,113 @@ mod tests {
         );
         assert!(!state.has_draft());
     }
+    /// A pass whose first read fails waits before trying again, though the
+    /// read after it succeeds; a pass that reads everything clears the wait.
     #[test]
-    fn an_automation_opened_before_the_list_reads_the_list_on_the_next_poll() {
+    fn a_pass_with_a_failed_read_backs_off_though_a_later_read_succeeds() {
+        let mut state = State {
+            selected: Some(automation()),
+            ..State::default()
+        };
+        for (failures, show) in [
+            (1, Err("The daemon is busy".to_owned())),
+            (2, Err("The daemon is busy".to_owned())),
+        ] {
+            state.changed();
+            let Some(Effect::Request { sequence, .. }) = state.update(Action::Tick) else {
+                panic!("the open automation is read");
+            };
+            let Some(Effect::Request {
+                sequence: list,
+                request: Request::List { .. },
+            }) = state.update(Action::Received {
+                sequence,
+                result: std::sync::Arc::new(show),
+            })
+            else {
+                panic!("the list beside it is read after it");
+            };
+            assert_eq!(
+                state.read_failures(),
+                failures - 1,
+                "the pass is unfinished"
+            );
+            state.update(Action::Received {
+                sequence: list,
+                result: std::sync::Arc::new(Ok(Response::Listed(vec![
+                    state.selected.as_ref().unwrap().summary(None),
+                ]))),
+            });
+            assert_eq!(state.read_failures(), failures);
+            assert!(state.read_owed(), "what failed is read again");
+        }
+        let mut sequence = match state.update(Action::Tick) {
+            Some(Effect::Request { sequence, .. }) => sequence,
+            _ => panic!("the open automation is read again"),
+        };
+        let automation = state.selected.clone().unwrap();
+        let mut result = Ok(Response::Automation(Box::new(automation.clone())));
+        while let Some(Effect::Request {
+            sequence: next,
+            request,
+        }) = state.update(Action::Received {
+            sequence,
+            result: std::sync::Arc::new(result),
+        }) {
+            sequence = next;
+            result = Ok(match request {
+                Request::List { .. } => Response::Listed(vec![automation.summary(None)]),
+                Request::History { .. } => Response::History(crate::automations::HistoryPage {
+                    firings: Vec::new(),
+                    next: None,
+                }),
+                Request::Audit { .. } => Response::Audit(crate::automations::LifecyclePage {
+                    events: Vec::new(),
+                    next: None,
+                    earlier_events_unavailable: false,
+                }),
+                request => panic!("unexpected read {request:?}"),
+            });
+        }
+        assert_eq!(state.read_failures(), 0);
+        assert!(!state.read_owed());
+    }
+
+    #[test]
+    fn a_change_is_read_once_nothing_holds_it_back() {
+        let mut state = State::default();
+        assert!(!state.read_owed());
+        state.changed();
+        assert!(state.read_owed());
+        let Some(Effect::Request { sequence, .. }) = state.update(Action::Tick) else {
+            panic!("the change is read");
+        };
+        assert!(!state.read_owed(), "a read is in flight");
+        // The person's own read sets the background one aside, which is
+        // owed again once theirs is done.
+        let Some(Effect::Request {
+            sequence: theirs, ..
+        }) = state.update(Action::Browse)
+        else {
+            panic!("browsing reads the list");
+        };
+        assert_ne!(sequence, theirs);
+        assert!(!state.read_owed());
+        state.update(Action::Received {
+            sequence: theirs,
+            result: std::sync::Arc::new(Ok(Response::Listed(Vec::new()))),
+        });
+        assert!(state.read_owed());
+        assert_eq!(state.read_failures(), 0);
+        // An open editor holds the read back until it closes.
+        state.update(Action::New);
+        assert!(state.has_draft() && !state.read_owed());
+        state.update(Action::CancelEdit);
+        assert!(state.read_owed());
+    }
+
+    #[test]
+    fn an_automation_opened_before_the_list_reads_the_list_after_it() {
         let mut state = State::default();
         let opened = automation();
         let id = opened.id;
@@ -5194,8 +5398,10 @@ mod tests {
             state.update(Action::Select(id)),
             Some(Effect::Request { request: Request::Show { id: shown }, .. }) if shown == id
         ));
+        assert!(!state.read_owed(), "the automation's own read goes first");
         state.pending = None;
         state.selected = Some(opened.clone());
+        assert!(state.read_owed(), "then the list's");
         assert!(matches!(
             state.update(Action::Tick),
             Some(Effect::Request {
@@ -5211,6 +5417,7 @@ mod tests {
             result: std::sync::Arc::new(Ok(Response::Listed(vec![opened.summary(None)]))),
         });
         assert_eq!(state.selected.as_ref().map(|shown| shown.id), Some(id));
+        assert!(!state.read_owed(), "everything shown was read");
         assert!(matches!(
             state.update(Action::Tick),
             Some(Effect::Request {
@@ -5218,6 +5425,12 @@ mod tests {
                 ..
             })
         ));
+
+        // Opened from elsewhere again, beside a list already read, nothing
+        // more is read than the automation itself.
+        state.pending = None;
+        state.read_list_later();
+        assert!(!state.read_owed());
     }
     #[test]
     fn automation_draft_edit_and_new_replacement_preserve_work_until_confirmed() {
@@ -8886,6 +9099,10 @@ mod tests {
         first[0].blocked = Some("Fixture cleanup needs inspection".into());
         first[0].last_state = Some(crate::automations::FiringState::Failed);
         receive_list(&mut state, sequence, first.clone());
+        assert!(
+            state.read_owed(),
+            "the loaded rows past the first page are read next"
+        );
         assert!(!state.rows[0].enabled);
         assert_eq!(
             state.rows[0].last_state,
@@ -8924,6 +9141,7 @@ mod tests {
         let beyond = list_refresh_rows(PAGE + 2).pop().unwrap();
         receive_list(&mut state, sequence, vec![last, beyond.clone()]);
         assert!(state.loaded_list_refresh.is_none());
+        assert!(!state.read_owed(), "every loaded row was read");
         assert_eq!(
             state.rows[PAGE].last_state,
             Some(crate::automations::FiringState::Succeeded)
@@ -9146,6 +9364,58 @@ mod tests {
         assert!(
             matches!(state.update(messages.remove(0)), Some(Effect::Request { request: Request::Show { id }, .. }) if id == rows[2].id)
         );
+    }
+
+    /// Beside an open automation, the rest of a long list is read page by
+    /// page without reading the automation again, and a change told
+    /// meanwhile is read from the top once the pages are done.
+    #[test]
+    fn a_long_list_beside_an_open_automation_reads_its_pages_by_themselves() {
+        let rows = list_refresh_rows(PAGE * 2);
+        let mut state = State::default();
+        let Some(Effect::Request { sequence, .. }) = state.update(Action::Refresh) else {
+            panic!()
+        };
+        receive_list(&mut state, sequence, rows[..PAGE].to_vec());
+        let Some(Effect::Request { sequence, .. }) = state.update(Action::More) else {
+            panic!()
+        };
+        receive_list(&mut state, sequence, rows[PAGE..].to_vec());
+        let mut open = automation();
+        open.id = rows[0].id;
+        state.selected = Some(open);
+        state.list_owed = true;
+        let Some(Effect::Request {
+            sequence,
+            request: Request::List { after: None, .. },
+        }) = state.read_list_beside()
+        else {
+            panic!("the list beside it is read from the top");
+        };
+        receive_list(&mut state, sequence, rows[..PAGE].to_vec());
+        assert!(state.read_owed(), "its second page is owed");
+        let Some(Effect::Request { sequence, request }) = state.update(Action::Tick) else {
+            panic!()
+        };
+        assert_eq!(
+            request,
+            Request::List {
+                after: Some(rows[PAGE - 1].id),
+                limit: PAGE
+            },
+            "not the open automation again"
+        );
+        // Told of a change while the last page is read.
+        state.told_changed();
+        receive_list(&mut state, sequence, rows[PAGE..].to_vec());
+        assert!(state.read_owed());
+        assert!(matches!(
+            state.update(Action::Tick),
+            Some(Effect::Request {
+                request: Request::Show { .. },
+                ..
+            })
+        ));
     }
 
     #[test]
@@ -9733,6 +10003,11 @@ mod tests {
                 "fresh newest rows are not requested twice"
             );
             receive_budget_page(&mut state, sequence, &before, &backend);
+            assert_eq!(
+                state.read_owed(),
+                state.history_refresh.is_some(),
+                "the next batch is read next, and only while one remains"
+            );
             assert_eq!(
                 state
                     .history

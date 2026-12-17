@@ -21,6 +21,12 @@ pub enum Action {
     /// The pending automation requests of this project changed, or of any
     /// project while the window was not watching.
     AutomationRequestsChanged(Option<std::path::PathBuf>),
+    /// The daemon says automations, their runs or their receipts changed,
+    /// or the window started watching for that.
+    AutomationsChanged,
+    /// Automations might have changed while the window could not watch the
+    /// daemon.
+    AutomationsUnwatched,
     /// The saved commands changed, or the window started watching them.
     CommandsChanged,
     /// The commands agents asked to save changed.
@@ -417,6 +423,7 @@ fn observe(
     // Changes made before watching were not pushed to this window.
     for action in [
         Action::AutomationRequestsChanged(None),
+        Action::AutomationsChanged,
         Action::CommandsChanged,
         Action::CommandRequestsChanged,
     ] {
@@ -438,6 +445,7 @@ fn observe(
             Update::AutomationProposalsChanged(repository) => {
                 Action::AutomationRequestsChanged(Some(repository))
             }
+            Update::AutomationsChanged => Action::AutomationsChanged,
             Update::CommandsChanged => Action::CommandsChanged,
             Update::CommandProposalsChanged => Action::CommandRequestsChanged,
             // Browser runs that need consent are not offered in windows yet.
@@ -615,6 +623,7 @@ impl Cagents {
                         // Unwatched, a change goes untold: each attempt to
                         // watch again stands in for what it would have said.
                         let _ = observer.try_send(Action::AutomationRequestsChanged(None));
+                        let _ = observer.try_send(Action::AutomationsUnwatched);
                     }
                     thread::sleep(crate::daemon_health::retry_delay());
                 }
@@ -1095,6 +1104,14 @@ impl Cagents {
             }
             Action::AutomationRequestsChanged(repository) => {
                 self.automation_requests_changed(repository.as_deref())
+            }
+            Action::AutomationsChanged => {
+                self.automations_changed(true);
+                Task::none()
+            }
+            Action::AutomationsUnwatched => {
+                self.automations_changed(false);
+                Task::none()
             }
             Action::CommandsChanged => self.update_commands(super::command_ui::Action::Changed),
             Action::CommandRequestsChanged => {

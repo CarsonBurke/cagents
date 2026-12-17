@@ -24,7 +24,7 @@ use crate::{
     automations::{Firing, FiringState, SessionMode, Trigger},
     host::{
         agent_execution,
-        model::{Claimed, SlotRetry},
+        model::{AutomationsChanged, Claimed, SlotRetry},
         state::{HostLock, SharedHost},
     },
 };
@@ -145,6 +145,8 @@ impl Drop for PendingLaunch<'_> {
 pub(in crate::host) struct Broker {
     handle: Handle,
     thread: Option<JoinHandle<()>>,
+    /// Tells windows when automations change, for as long as this broker runs.
+    _notices: Option<super::changes::Notices>,
 }
 
 /// How often the scheduler rechecks while it holds an active firing or a
@@ -173,6 +175,17 @@ impl Broker {
     pub(super) fn start(host: &SharedHost, root: PathBuf) -> Result<Self, String> {
         let cleanup = open_precheck_census(&root).map_err(|error| error.to_string())?;
         let registry = agent_execution::registry(host)?;
+        let database = registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .path()
+            .to_owned();
+        let changed = AutomationsChanged::for_database(&database);
+        let notices = super::changes::Notices::start(Arc::downgrade(host), changed, database)
+            .inspect_err(|error| {
+                tracing::warn!(%error, "windows will not see automations change until they are read again");
+            })
+            .ok();
         // Registry admission already succeeded. Optional history housekeeping
         // must not prevent durable delivery or normal coordinator startup.
         let now = service::now()?;
@@ -204,6 +217,7 @@ impl Broker {
         Ok(Self {
             handle,
             thread: Some(thread),
+            _notices: notices,
         })
     }
     pub(super) fn handle(&self) -> Handle {

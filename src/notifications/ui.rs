@@ -192,6 +192,7 @@ impl Observer {
                                 Update::Activated(target) => Action::Activated(target),
                                 // Automation requests are offered by the windows.
                                 Update::AutomationProposalsChanged(_)
+                                | Update::AutomationsChanged
                                 | Update::CommandsChanged
                                 | Update::CommandProposalsChanged
                                 | Update::CommandRunConfirmation(_) => continue,

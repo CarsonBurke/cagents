@@ -1582,6 +1582,9 @@ impl ControlClient {
                         repository,
                     ));
                 }
+                ServerMessage::AutomationsChanged => {
+                    return Ok(crate::notifications::Update::AutomationsChanged);
+                }
                 ServerMessage::CommandsChanged => {
                     return Ok(crate::notifications::Update::CommandsChanged);
                 }
@@ -3953,6 +3956,12 @@ impl ControlClient {
                     self.observed_notifications.push_back(update);
                 }
             }
+            ServerMessage::AutomationsChanged => {
+                let update = crate::notifications::Update::AutomationsChanged;
+                if !self.observed_notifications.contains(&update) {
+                    self.observed_notifications.push_back(update);
+                }
+            }
             ServerMessage::CommandsChanged => {
                 let update = crate::notifications::Update::CommandsChanged;
                 if !self.observed_notifications.contains(&update) {
@@ -4239,6 +4248,7 @@ fn message_targets(message: &ServerMessage, expected: TerminalId) -> bool {
         | ServerMessage::ChatLimit { .. }
         | ServerMessage::ChatAgentAddresses { .. }
         | ServerMessage::AutomationProposalsChanged { .. }
+        | ServerMessage::AutomationsChanged
         | ServerMessage::CommandsChanged
         | ServerMessage::CommandProposalsChanged
         | ServerMessage::CommandRunConfirmation { .. }
@@ -4279,6 +4289,7 @@ fn message_name(message: &ServerMessage) -> &'static str {
         ServerMessage::DeviceStats { .. } => "device_stats",
         ServerMessage::ConversationPullRequests { .. } => "conversation_pull_requests",
         ServerMessage::AutomationProposalsChanged { .. } => "automation_proposals_changed",
+        ServerMessage::AutomationsChanged => "automations_changed",
         ServerMessage::CommandsChanged => "commands_changed",
         ServerMessage::CommandProposalsChanged => "command_proposals_changed",
         ServerMessage::CommandRunConfirmation { .. } => "command_run_confirmation",

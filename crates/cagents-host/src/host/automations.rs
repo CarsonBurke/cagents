@@ -2,6 +2,7 @@
 //! stay outside HostState and SQLite transactions.
 
 mod builtins;
+mod changes;
 mod notification_event;
 mod notifications;
 pub(super) mod precheck;
