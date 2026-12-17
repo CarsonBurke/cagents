@@ -3116,6 +3116,98 @@ fn rejected_reload_preserves_foreground_focus_until_the_editor_is_visible() {
     );
 }
 
+/// While a Reload reads the file, the buffer it keeps on screen takes the
+/// caret but no typing, which the text about to change would misplace: it
+/// reads as read-only until the read lands, and blocks nothing meanwhile.
+#[test]
+fn a_reload_takes_the_caret_but_no_typing_until_its_read_lands() {
+    let card = CardId::new();
+    let (directory, mut runtime, _) = reload_read_fixture(card);
+    drop(runtime.update(RepositoryAction::Reload { card }));
+    std::fs::write(
+        directory.path().join("notes.txt"),
+        "original line\nsecond line, changed\n",
+    )
+    .unwrap();
+    for action in [
+        text_editor::Action::Move(text_editor::Motion::End),
+        text_editor::Action::Edit(text_editor::Edit::Insert('!')),
+    ] {
+        drop(runtime.update(RepositoryAction::EditorAction { card, action }));
+    }
+    assert!(runtime.retains_reload_buffer());
+    assert!(!runtime.blocks_navigation(), "a clean read holds nothing");
+    let current = runtime.current_identity(card, "notes.txt".into());
+    finish_reload_read(&mut runtime, current);
+    assert_eq!(
+        runtime.editor_text().as_deref(),
+        Some("original line\nsecond line, changed\n")
+    );
+    assert_eq!(
+        runtime.cursor_position(),
+        Some(LspPosition::new(0, 13)),
+        "the caret moved during the read"
+    );
+    assert!(!runtime.is_dirty());
+}
+
+/// During a Reload's read the kept buffer still copies, but Cut neither
+/// copies nor deletes, and the label saying why it takes no typing waits
+/// for this read's own delay rather than flashing for a fast one.
+#[test]
+fn a_reload_copies_but_does_not_cut_and_labels_only_a_slow_read() {
+    let card = CardId::new();
+    let (_directory, mut runtime, stale) = reload_read_fixture(card);
+    drop(runtime.update(RepositoryAction::Reload { card }));
+    drop(runtime.update(RepositoryAction::EditorAction {
+        card,
+        action: text_editor::Action::SelectAll,
+    }));
+    let selection = runtime.selected_text();
+    assert!(selection.is_some(), "the kept selection is copyable");
+    assert!(runtime.clipboard(card, ClipboardOp::Copy).units() > 0);
+    assert_eq!(
+        runtime.clipboard(card, ClipboardOp::Cut).units(),
+        0,
+        "Cut would copy text the read leaves in place"
+    );
+    assert_eq!(runtime.selected_text(), selection);
+    assert!(!runtime.reading_shown);
+    drop(runtime.update(RepositoryAction::ReadingDue { identity: stale }));
+    assert!(
+        !runtime.reading_shown,
+        "an earlier read's delay labels nothing"
+    );
+    let current = runtime.current_identity(card, "notes.txt".into());
+    drop(runtime.update(RepositoryAction::ReadingDue {
+        identity: current.clone(),
+    }));
+    assert!(runtime.reading_shown);
+    finish_reload_read(&mut runtime, current.clone());
+    assert!(!runtime.retains_reload_buffer());
+    drop(runtime.update(RepositoryAction::Reload { card }));
+    assert!(!runtime.reading_shown, "each read waits out its own delay");
+}
+
+/// A clean buffer being read again holds nothing the reader could lose, so
+/// opening another file meanwhile opens it.
+#[test]
+fn a_clean_reload_lets_another_file_open_during_the_read() {
+    let card = CardId::new();
+    let (directory, mut runtime, _) = reload_read_fixture(card);
+    std::fs::write(directory.path().join("other.txt"), "other file\n").unwrap();
+    drop(runtime.update(RepositoryAction::Reload { card }));
+    assert!(runtime.retains_reload_buffer());
+    assert!(!runtime.blocks_navigation());
+    drop(runtime.update(RepositoryAction::OpenFile {
+        card,
+        path: "other.txt".into(),
+    }));
+    let current = runtime.current_identity(card, "other.txt".into());
+    finish_reload_read(&mut runtime, current);
+    assert_eq!(runtime.editor_text().as_deref(), Some("other file\n"));
+}
+
 #[test]
 fn successful_reload_still_replaces_clean_and_explicitly_reloaded_dirty_documents() {
     for dirty in [false, true] {
@@ -3148,9 +3240,19 @@ fn successful_reload_still_replaces_clean_and_explicitly_reloaded_dirty_document
         let DocumentState::Editable(document) = &runtime.document else {
             panic!()
         };
-        assert!(!document.history.can_undo() && !document.history.can_redo());
+        // The reloaded buffer, clean or not, took the file as an edit of its
+        // own, which Undo takes back without writing over the file.
+        assert!(document.history.can_undo());
         drop(runtime.update(RepositoryAction::Undo { card }));
-        assert_eq!(runtime.editor_text().as_deref(), Some("replacement text\n"));
+        let restored = runtime.editor_text().unwrap();
+        assert_ne!(restored, "replacement text\n");
+        assert_eq!(restored.starts_with('x'), dirty, "{restored:?}");
+        // The file still holds what the Reload took, so the reader is asked
+        // which to keep, and autosave waits for the answer rather than
+        // writing the old text over it.
+        assert!(runtime.is_dirty() && runtime.has_save_conflict());
+        runtime.auto_save = true;
+        assert_eq!(runtime.auto_save_revision(), None);
         assert_eq!(
             std::fs::read_to_string(directory.path().join("notes.txt")).unwrap(),
             "replacement text\n"
@@ -15618,4 +15720,81 @@ fn tall_screenshot_defaults_to_fit_width_and_supports_zoom_controls() {
         detail.contains("images are limited to"),
         "unexpected oversize image detail: {detail}"
     );
+}
+
+/// Reload reads the file again, and used to bring the buffer back with the
+/// caret on the first line, after showing a spinner in its place. The
+/// buffer, clean or edited, now stays on screen while the file is read,
+/// still taking the caret meanwhile, and takes the file as an edit that
+/// Undo reverses; the reader's mode stays as it was.
+#[test]
+fn reload_keeps_the_readers_place_and_the_buffer_on_screen() {
+    for (dirty, preview) in [(false, false), (true, false), (false, true)] {
+        let card = CardId::new();
+        let (directory, mut runtime, _) = reload_read_fixture(card);
+        let place = text_editor::Cursor {
+            position: caret(1, 6),
+            selection: Some(caret(1, 0)),
+        };
+        if dirty {
+            move_to_start(&mut runtime, card);
+            drop(runtime.update(RepositoryAction::EditorAction {
+                card,
+                action: text_editor::Action::Edit(text_editor::Edit::Insert('x')),
+            }));
+        }
+        let DocumentState::Editable(document) = &mut runtime.document else {
+            unreachable!();
+        };
+        document.content.set_cursor(place);
+        std::fs::write(
+            directory.path().join("notes.txt"),
+            "original line\nsecond line, changed\n",
+        )
+        .unwrap();
+        let before = runtime.editor_text().unwrap();
+        if preview {
+            runtime.markdown_mode = MarkdownMode::Preview;
+        }
+        drop(runtime.update(RepositoryAction::Reload { card }));
+        assert!(
+            runtime.retains_reload_buffer(),
+            "a kept buffer is what the reader sees while the file is read"
+        );
+        // The caret moves meanwhile.
+        let place = if preview {
+            place
+        } else {
+            drop(runtime.update(RepositoryAction::EditorAction {
+                card,
+                action: text_editor::Action::Move(text_editor::Motion::Home),
+            }));
+            text_editor::Cursor {
+                position: caret(1, 0),
+                selection: None,
+            }
+        };
+        let current = runtime.current_identity(card, "notes.txt".into());
+        finish_reload_read(&mut runtime, current);
+        assert_eq!(
+            runtime.editor_text().as_deref(),
+            Some("original line\nsecond line, changed\n")
+        );
+        assert_eq!(
+            runtime.markdown_mode,
+            if preview {
+                MarkdownMode::Preview
+            } else {
+                MarkdownMode::Edit
+            }
+        );
+        let DocumentState::Editable(document) = &mut runtime.document else {
+            panic!("the reload did not finish");
+        };
+        assert_eq!(document.content.cursor(), place, "dirty: {dirty}");
+        assert!(document.history.can_undo(), "dirty: {dirty}");
+        runtime.markdown_mode = MarkdownMode::Edit;
+        drop(runtime.update(RepositoryAction::Undo { card }));
+        assert_eq!(runtime.editor_text().unwrap(), before, "dirty: {dirty}");
+    }
 }

@@ -242,6 +242,13 @@ struct Tab {
     mutation: Option<MutationKind>,
     snapshot_loading: bool,
     snapshot_refresh_pending: bool,
+    /// The problems panel has opened for this file, and stays open until
+    /// the file closes, so diagnostics clearing and returning as the reader
+    /// types, saves and reloads don't grow and shrink the editor above it.
+    problems_shown: bool,
+    /// The file the language server was last given, which a Reload that
+    /// keeps its buffer gives it again.
+    lsp_path: Option<PathBuf>,
     /// Closing waits on the save started for it, and finishes when it lands.
     close_when_saved: bool,
     /// The pull request review behind the sidebar's Pull requests panel. It
@@ -1101,6 +1108,7 @@ fn repository_action_allowed_while_modal(action: &RepositoryAction) -> bool {
             | RepositoryAction::DiagramsRendered { .. }
             | RepositoryAction::MarkdownDue { .. }
             | RepositoryAction::AutoSaveDue { .. }
+            | RepositoryAction::ReadingDue { .. }
             | RepositoryAction::Save { .. }
             | RepositoryAction::Reload { .. }
     )
@@ -2089,6 +2097,8 @@ impl Editor {
             note: untitled,
             attachment: AttachmentState::default(),
             lsp_error: None,
+            problems_shown: false,
+            lsp_path: None,
             mutation,
             snapshot_loading: false,
             snapshot_refresh_pending: false,
@@ -2782,7 +2792,10 @@ impl Editor {
             .attachment
             .apply_event(&self.lsp, event, || tab.runtime.cursor_position());
         match update {
-            Some(DocumentUpdate::Diagnostics) => tab.refresh_editor_diagnostics(),
+            Some(DocumentUpdate::Diagnostics) => {
+                tab.problems_shown |= !tab.attachment.results.diagnostics.is_empty();
+                tab.refresh_editor_diagnostics();
+            }
             Some(DocumentUpdate::Completions(items)) => {
                 tab.runtime.set_editor_completion_list(items);
                 tab.attachment.results.completions = tab.runtime.editor_completion_targets(tab.id);
@@ -2857,6 +2870,12 @@ impl Editor {
                     // The intent names the file the bytes belong to. A link's
                     // buffer is the target, which is not the row that was clicked.
                     self.close_document(id);
+                    if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id)
+                        && tab.lsp_path.as_ref() != Some(&absolute_path)
+                    {
+                        tab.problems_shown = false;
+                        tab.lsp_path = Some(absolute_path.clone());
+                    }
                     if !self.language_server_assistance {
                         continue;
                     }
@@ -2905,11 +2924,26 @@ impl Editor {
                 LspIntent::Close => self.close_document(id),
             }
         }
+        // The panel holds its room for a file the server holds, or one a
+        // Reload is reading back; with neither, nothing will refill it.
+        if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id)
+            && tab.attachment.document.is_none()
+            && !tab.runtime.retains_reload_buffer()
+        {
+            tab.problems_shown = false;
+        }
         Task::batch([autosave, working_diff])
     }
 
     fn close_document(&mut self, id: CardId) {
         if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) {
+            // A Reload that keeps the buffer gives the server the same file
+            // again once it is read; any other close, turning the language
+            // server off included, ends the file the panel was for.
+            if tab.attachment.document.is_some() && !tab.runtime.retains_reload_buffer() {
+                tab.problems_shown = false;
+                tab.lsp_path = None;
+            }
             tab.attachment.close_document(&mut self.lsp);
             tab.runtime.set_lsp_document(None);
             tab.attachment.invalidate_answers();
@@ -3069,6 +3103,11 @@ impl Editor {
         } else {
             for id in ids {
                 self.close_document(id);
+            }
+            // No server will report on any open file, a Reload's included.
+            for tab in &mut self.tabs {
+                tab.problems_shown = false;
+                tab.lsp_path = None;
             }
             // Re-enabling assistance waits for these outgoing processes before
             // launching replacements under a new admission cap.
@@ -5959,7 +5998,15 @@ impl Application for Editor {
             } else {
                 0
             };
-            if completions != 0 || !tab.attachment.results.diagnostics.is_empty() {
+            // A file with no problems gives the panel no room; one that has
+            // had some keeps it until the file closes.
+            // A Reload that lands as something other than text leaves no
+            // file for the panel to be about.
+            if completions != 0
+                || !tab.attachment.results.diagnostics.is_empty()
+                || (tab.problems_shown
+                    && (tab.attachment.document.is_some() || tab.runtime.retains_reload_buffer()))
+            {
                 let mut results = Vec::new();
                 for index in 0..completions {
                     if let Some(row) = completion_row(tab, index) {
@@ -6007,6 +6054,19 @@ impl Application for Editor {
                         design::caption(cagents_ui_kit::inspector::withheld_diagnostics_label(
                             withheld,
                         ))
+                        .into(),
+                    );
+                }
+                if results.is_empty() {
+                    // Only a publication says the file is clean, which a
+                    // reopened file waits for again.
+                    let published = tab.attachment.diagnostics_version().is_some();
+                    results.push(
+                        design::caption(if published {
+                            "No problems"
+                        } else {
+                            "Checking for problems\u{2026}"
+                        })
                         .into(),
                     );
                 }
@@ -10437,6 +10497,103 @@ mod tests {
         assert!(
             crate::preferences::load_language_server_assistance(&second.settings_path).unwrap()
         );
+    }
+
+    /// The problems panel takes no room from a file with no problems, opens
+    /// with the first, and then stays through problems clearing and a
+    /// Reload that keeps the buffer, until the file closes.
+    #[test]
+    fn the_problems_panel_opens_once_and_holds_its_room_until_the_file_closes() {
+        use cagents_ui_kit::lsp::{LspRange, LspSeverity};
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _entered = runtime.enter();
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(directory.path().join("a.rs"), "first\nsecond\n").unwrap();
+        let opened = || {
+            let mut app = editor();
+            app.language_server_assistance = true;
+            app.lsp = LspManager::new(app.settings.language_servers.clone());
+            let id = add(&mut app, directory.path().to_str().unwrap(), Some("a.rs"));
+            file_loaded(&mut app, id, directory.path(), "a.rs");
+            let doc = app.tab(id).unwrap().runtime.lsp_document().unwrap();
+            (app, id, doc)
+        };
+        let publish = |app: &mut Editor, doc, problems: usize| {
+            let generation = app.lsp.generation();
+            let version = app.lsp.document_version(doc).unwrap();
+            let items = (0..problems)
+                .map(|_| {
+                    LspDiagnostic::new(
+                        LspRange::new(LspPosition::new(0, 0), LspPosition::new(0, 3)),
+                        LspSeverity::Error,
+                        "standing error".into(),
+                        None,
+                        None,
+                    )
+                })
+                .collect();
+            drop(app.update(Message::Lsp(
+                generation,
+                Some(LspEvent::Diagnostics {
+                    doc,
+                    version,
+                    items,
+                }),
+            )));
+        };
+
+        let (mut app, id, doc) = opened();
+        publish(&mut app, doc, 0);
+        assert!(!app.tab(id).unwrap().problems_shown);
+        publish(&mut app, doc, 1);
+        assert!(app.tab(id).unwrap().problems_shown);
+        publish(&mut app, doc, 0);
+        assert!(app.tab(id).unwrap().problems_shown);
+        app.close_document(id);
+        assert!(!app.tab(id).unwrap().problems_shown);
+
+        let (mut app, id, doc) = opened();
+        publish(&mut app, doc, 1);
+        drop(app.update(Message::Repository(RepositoryAction::Reload { card: id })));
+        let tab = app.tab(id).unwrap();
+        assert!(tab.runtime.retains_reload_buffer());
+        assert!(tab.attachment.document.is_none());
+        assert!(tab.problems_shown);
+        // The read lands and the server is given the same file again: the
+        // panel keeps its room while the server checks it.
+        drop(
+            app.update(Message::Repository(RepositoryAction::FileLoaded {
+                identity: AsyncIdentity {
+                    card: id,
+                    worktree: directory.path().to_path_buf(),
+                    path: "a.rs".into(),
+                    generation: 2,
+                },
+                result: cagents_ui_kit::editor::load_file(
+                    directory.path(),
+                    Path::new("a.rs"),
+                    cagents_ui_kit::editor::PdfTone::Original,
+                ),
+            })),
+        );
+        let tab = app.tab(id).unwrap();
+        assert!(!tab.runtime.retains_reload_buffer());
+        assert!(tab.attachment.document.is_some());
+        assert!(tab.problems_shown);
+
+        // Turning assistance off during a Reload's read ends the panel too:
+        // no server will be given the file once it lands.
+        let (mut app, id, doc) = opened();
+        publish(&mut app, doc, 1);
+        drop(app.update(Message::Repository(RepositoryAction::Reload { card: id })));
+        drop(app.set_language_server_assistance(false));
+        let tab = app.tab(id).unwrap();
+        assert!(tab.runtime.retains_reload_buffer());
+        assert!(!tab.problems_shown && tab.lsp_path.is_none());
     }
 
     #[test]
