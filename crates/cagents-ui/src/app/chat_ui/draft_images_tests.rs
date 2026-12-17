@@ -21,6 +21,13 @@ fn draft_with_images(app: &mut Cagents, prefix: &str, images: &[Attachment]) -> 
     target
 }
 
+/// The id of the `occurrence`th chip of the draft's `index`th attachment.
+fn chip_id(app: &Cagents, target: Target, index: usize, occurrence: usize) -> iced::widget::Id {
+    let runtime = chat_runtime(app, target.card);
+    let reference = runtime.attachments[index].reference.as_ref().unwrap();
+    view::inline_chip_id(target.card, reference.number, occurrence)
+}
+
 fn token(image: &Attachment) -> String {
     image.reference.as_ref().unwrap().token()
 }
@@ -189,7 +196,7 @@ fn a_key_keeps_the_keyboard_in_the_tray_and_the_x_returns_it_to_the_message() {
         // Delete on the first image's chip moves the keyboard to the chip of
         // the image that took its place, so the next Delete removes that.
         let task = app.handle_chat_ui(Action::RemoveAttachment(target, 0, Removal::Key));
-        let chip = view::inline_chip_id(target.card, 0, 0);
+        let chip = chip_id(&app, target, 0, 0);
         assert_eq!(task_focuses(task, &chip), (true, false));
 
         // A press of the × leaves the tray to the pointer: the next key
@@ -449,14 +456,14 @@ fn a_read_only_drafts_tiles_neither_remove_nor_step_its_history() {
         };
 
         // An editable draft's tile removes and undoes.
-        let (sent, description) = tile_keys(&app, card, view::inline_chip_id(card, 0, 0), &keys);
+        let (sent, description) = tile_keys(&app, card, chip_id(&app, target, 0, 0), &keys);
         assert!(removes(&sent[0]) && undoes(&sent[1]));
         assert!(description.unwrap().contains("Delete removes it"));
 
         // A refused saved conversation that can't start fresh fixes it.
         let runtime = app.chat_runtime_mut(target).unwrap();
         runtime.start_blocked = Some(blocked_recovery::Reopen::UpdateStopped);
-        let (sent, description) = tile_keys(&app, card, view::inline_chip_id(card, 0, 0), &keys);
+        let (sent, description) = tile_keys(&app, card, chip_id(&app, target, 0, 0), &keys);
         assert!(!removes(&sent[0]), "Delete removes nothing");
         assert!(!undoes(&sent[1]), "Ctrl+Z is left to the workspace");
         assert!(
@@ -1460,7 +1467,7 @@ fn chips_stand_at_their_references_numbered_from_one_per_message() {
         assert_eq!(draft.matches(&token(&second)).count(), 2);
 
         let chip = |index, occurrence| {
-            chip_node(&app, card, view::inline_chip_id(card, index, occurrence))
+            chip_node(&app, card, chip_id(&app, target, index, occurrence))
                 .unwrap_or_else(|| panic!("chip {index}.{occurrence} is laid out"))
         };
         let node_of = |id| chip_node(&app, card, id);
@@ -1470,7 +1477,7 @@ fn chips_stand_at_their_references_numbered_from_one_per_message() {
         assert_eq!(second_label.as_deref(), Some("Image 1, second.png"));
         assert_eq!(again_label, second_label);
         assert_eq!(third_label.as_deref(), Some("Image 2, third.png"));
-        assert!(node_of(view::inline_chip_id(card, 1, 1)).is_none());
+        assert!(node_of(chip_id(&app, target, 1, 1)).is_none());
         // In text order on one line, none overlapping the next.
         assert!(second_at.x1 <= third_at.x0 && third_at.x1 <= again_at.x0);
         for at in [second_at, third_at, again_at] {
@@ -1508,7 +1515,7 @@ fn chips_count_in_the_order_the_text_names_them() {
         assert!(text.find(&token(&earlier)) < text.find(&token(&later)));
         assert_eq!(runtime.attachments, [later, earlier]);
         let label = |index| {
-            chip_node(&app, card, view::inline_chip_id(card, index, 0))
+            chip_node(&app, card, chip_id(&app, target, index, 0))
                 .and_then(|(label, _)| label)
                 .unwrap()
         };
@@ -1517,82 +1524,171 @@ fn chips_count_in_the_order_the_text_names_them() {
     });
 }
 
-/// A press on a chip opens its image and leaves the keyboard in the text:
-/// the next Backspace edits the message rather than removing the image.
+/// A press on a chip opens its image and leaves the keyboard in the text,
+/// wherever the keyboard was: the next Backspace edits the message rather
+/// than removing the image.
 #[test]
 fn a_chip_press_opens_its_image_and_keeps_the_keyboard_in_the_text() {
-    use iced::advanced::{Layout, Shell, clipboard};
     let _admission = attachment_draft::test_admission();
     chat::attachment_assets::with_test_image(|image| {
         let mut app = crate::app::tests::context_inspector_test_app(false);
         let target = draft_with_images(&mut app, "Look ", &[image]);
         let card = target.card;
-        let (_, at) = chip_node(&app, card, view::inline_chip_id(card, 0, 0)).unwrap();
-        let renderer = crate::app::tests::headless_renderer();
-        let viewport = iced::Rectangle::with_size(iced::Size::new(720.0, 720.0));
-        let mut element = app.chat_view(card);
-        let (mut tree, node) = laid_out(&mut element, &renderer, viewport.size());
-        operated(
-            &mut element,
-            &mut tree,
-            &node,
-            &renderer,
-            iced::advanced::widget::operation::focusable::focus::<()>(card_control_id(
-                card,
-                "chat-composer",
-            )),
-        );
-        let pointer = iced::mouse::Cursor::Available(crate::app::chat_ui::test_support::centre(at));
-        let mut send = |event: iced::Event| {
-            let mut messages = Vec::new();
-            element.as_widget_mut().update(
-                &mut tree,
-                &event,
-                Layout::new(&node),
+        let (_, at) = chip_node(&app, card, chip_id(&app, target, 0, 0)).unwrap();
+        let pointer = crate::app::chat_ui::test_support::centre(at);
+        for focused in [
+            card_control_id(card, "chat-composer"),
+            chip_id(&app, target, 0, 0),
+        ] {
+            let mut chat = KeptChat::new(&app, card);
+            chat.focus(&app, focused.clone());
+            chat.send(
+                &app,
+                iced::Event::Mouse(iced::mouse::Event::CursorMoved { position: pointer }),
                 pointer,
-                &renderer,
-                &mut clipboard::Null,
-                &mut Shell::new(&mut messages),
-                &viewport,
             );
-            messages
-        };
-        send(iced::Event::Mouse(iced::mouse::Event::CursorMoved {
-            position: pointer.position().unwrap(),
-        }));
-        let pressed = send(iced::Event::Mouse(iced::mouse::Event::ButtonPressed(
-            iced::mouse::Button::Left,
-        )));
+            let pressed = chat.send(
+                &app,
+                iced::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left)),
+                pointer,
+            );
+            assert!(
+                pressed.iter().any(|message| matches!(
+                    message,
+                    Message::ChatUi(Action::OpenAttachment(found, 0)) if *found == target
+                )),
+                "{focused:?}: {pressed:?}"
+            );
+            chat.send(
+                &app,
+                iced::Event::Mouse(iced::mouse::Event::ButtonReleased(
+                    iced::mouse::Button::Left,
+                )),
+                pointer,
+            );
+            let typed = chat.send(&app, key(iced::keyboard::key::Named::Backspace), pointer);
+            assert!(
+                !typed.iter().any(|message| matches!(
+                    message,
+                    Message::ChatUi(Action::RemoveAttachment(..))
+                )),
+                "{focused:?}: {typed:?}"
+            );
+            assert!(
+                typed.iter().any(
+                    |message| matches!(message, Message::ChatUi(Action::Composer(found, _)) if *found == target)
+                ),
+                "{focused:?}: the message takes the key: {typed:?}"
+            );
+        }
+    });
+}
+
+/// A chip keeps its own keyboard focus when a chip before it goes, rather
+/// than handing it to whichever chip now stands in its place.
+#[test]
+fn a_focused_chip_keeps_its_focus_when_an_earlier_one_goes() {
+    let _admission = attachment_draft::test_admission();
+    chat::attachment_assets::with_test_image(|first| {
+        let second = chat::attachment_assets::test_image("second.png");
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let target = draft_with_images(&mut app, "Look ", &[first, second]);
+        let card = target.card;
+        let mut chat = KeptChat::new(&app, card);
+        chat.focus(&app, chip_id(&app, target, 1, 0));
+        drop(app.handle_chat_ui(Action::RemoveAttachment(target, 0, Removal::Pointer)));
+        let removed = chat.send(
+            &app,
+            key(iced::keyboard::key::Named::Delete),
+            iced::Point::ORIGIN,
+        );
         assert!(
-            pressed.iter().any(|message| matches!(
+            removed.iter().any(|message| matches!(
                 message,
-                Message::ChatUi(Action::OpenAttachment(found, 0)) if *found == target
+                Message::ChatUi(Action::RemoveAttachment(found, 0, Removal::Key)) if *found == target
             )),
-            "{pressed:?}"
-        );
-        send(iced::Event::Mouse(iced::mouse::Event::ButtonReleased(
-            iced::mouse::Button::Left,
-        )));
-        let typed = send(iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
-            key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Backspace),
-            modified_key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Backspace),
-            physical_key: iced::keyboard::key::Physical::Code(iced::keyboard::key::Code::Backspace),
-            location: iced::keyboard::Location::Standard,
-            modifiers: iced::keyboard::Modifiers::empty(),
-            text: None,
-            repeat: false,
-        }));
-        assert!(
-            !typed
-                .iter()
-                .any(|message| matches!(message, Message::ChatUi(Action::RemoveAttachment(..)))),
-            "{typed:?}"
-        );
-        assert!(
-            typed
-                .iter()
-                .any(|message| matches!(message, Message::ChatUi(Action::Composer(found, _)) if *found == target)),
-            "the message takes the key: {typed:?}"
+            "the second image's chip still has the keyboard: {removed:?}"
         );
     });
+}
+
+fn key(named: iced::keyboard::key::Named) -> iced::Event {
+    let code = match named {
+        iced::keyboard::key::Named::Delete => iced::keyboard::key::Code::Delete,
+        _ => iced::keyboard::key::Code::Backspace,
+    };
+    iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+        key: iced::keyboard::Key::Named(named),
+        modified_key: iced::keyboard::Key::Named(named),
+        physical_key: iced::keyboard::key::Physical::Code(code),
+        location: iced::keyboard::Location::Standard,
+        modifiers: iced::keyboard::Modifiers::empty(),
+        text: None,
+        repeat: false,
+    })
+}
+
+/// A chat's widget state kept across events and rebuilds, so that what
+/// its widgets remember, such as focus, carries over as the app changes.
+struct KeptChat {
+    card: CardId,
+    tree: iced::advanced::widget::Tree,
+    renderer: cosmic::Renderer,
+}
+
+const VIEWPORT: iced::Size = iced::Size::new(720.0, 720.0);
+
+impl KeptChat {
+    fn new(app: &Cagents, card: CardId) -> Self {
+        let renderer = crate::app::tests::headless_renderer();
+        let mut element = app.chat_view(card);
+        let (tree, _) = laid_out(&mut element, &renderer, VIEWPORT);
+        Self {
+            card,
+            tree,
+            renderer,
+        }
+    }
+
+    /// `app`'s chat as it is now, on the kept state, and its layout.
+    fn current<'a>(
+        &mut self,
+        app: &'a Cagents,
+    ) -> (Element<'a, Message>, iced::advanced::layout::Node) {
+        let mut element = app.chat_view(self.card);
+        self.tree.diff(&mut element);
+        let node = element.as_widget_mut().layout(
+            &mut self.tree,
+            &self.renderer,
+            &iced::advanced::layout::Limits::new(iced::Size::ZERO, VIEWPORT),
+        );
+        (element, node)
+    }
+
+    fn focus(&mut self, app: &Cagents, id: iced::widget::Id) {
+        let (mut element, node) = self.current(app);
+        operated(
+            &mut element,
+            &mut self.tree,
+            &node,
+            &self.renderer,
+            iced::advanced::widget::operation::focusable::focus::<()>(id),
+        );
+    }
+
+    fn send(&mut self, app: &Cagents, event: iced::Event, pointer: iced::Point) -> Vec<Message> {
+        let (mut element, node) = self.current(app);
+        let mut messages = Vec::new();
+        element.as_widget_mut().update(
+            &mut self.tree,
+            &event,
+            iced::advanced::Layout::new(&node),
+            iced::mouse::Cursor::Available(pointer),
+            &self.renderer,
+            &mut iced::advanced::clipboard::Null,
+            &mut iced::advanced::Shell::new(&mut messages),
+            &iced::Rectangle::with_size(VIEWPORT),
+        );
+        messages
+    }
 }

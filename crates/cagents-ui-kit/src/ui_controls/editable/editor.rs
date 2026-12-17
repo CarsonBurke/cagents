@@ -588,7 +588,8 @@ impl<Message: Clone + 'static> Widget<Message, Theme, Renderer> for TextEditor<'
             renderer,
             operation,
         );
-        // The chips follow the text in the focus order.
+        // The chips follow the text in the focus order, in the order the
+        // caller gives them.
         for ((chip, tree), layout) in self
             .chips
             .iter_mut()
@@ -841,6 +842,23 @@ impl<Message: Clone + 'static> Widget<Message, Theme, Renderer> for TextEditor<'
             );
         }
         if !captured && shell.is_event_captured() {
+            // A press on a chip opens it and leaves the keyboard in the
+            // text, even when the keyboard was on that chip.
+            let pressed = matches!(
+                event,
+                Event::Mouse(mouse::Event::ButtonPressed(_))
+                    | Event::Touch(cosmic::iced::touch::Event::FingerPressed { .. })
+            );
+            if pressed && self.on_action.is_some() {
+                use cosmic::iced::advanced::widget::operation::Focusable;
+                let editor = tree.children[0]
+                    .state
+                    .downcast_mut::<text_editor::State<PlainText>>();
+                if !editor.is_focused() {
+                    editor.focus();
+                    shell.request_redraw();
+                }
+            }
             return;
         }
         self.inner.update(

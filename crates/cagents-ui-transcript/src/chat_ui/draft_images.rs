@@ -186,7 +186,7 @@ impl ReferenceCounts {
     }
 
     /// The previous presence of each number whose count changed, or `None`
-    /// when the edit added or removed no reference.
+    /// when the edit added, removed and reordered no reference.
     fn replace_window(
         &mut self,
         left: &str,
@@ -204,6 +204,10 @@ impl ReferenceCounts {
         }
 
         let mut counts: HashMap<u64, (usize, usize)> = HashMap::new();
+        // Each window's references in order: an edit that only reorders
+        // them, as a paste of the same references swapped over them does,
+        // changes no count but still the order the chips count in.
+        let mut sequences: [Vec<u64>; 2] = Default::default();
         let mut window = String::new();
         for (text, inserted) in [(&change.removed, false), (&change.inserted, true)] {
             window.clear();
@@ -211,6 +215,7 @@ impl ReferenceCounts {
             window.push_str(text);
             window.push_str(right);
             for (_, number) in numbered_spans(&window) {
+                sequences[usize::from(inserted)].push(number);
                 let (old, new) = counts.entry(number).or_default();
                 if inserted {
                     *new += 1;
@@ -219,10 +224,10 @@ impl ReferenceCounts {
                 }
             }
         }
-        counts.retain(|_, (old, new)| old != new);
-        if counts.is_empty() {
+        if sequences[0] == sequences[1] {
             return None;
         }
+        counts.retain(|_, (old, new)| old != new);
         let previous = counts
             .into_iter()
             .filter_map(|(number, (old, new))| {
@@ -897,6 +902,63 @@ mod tests {
             assert_eq!(indexed.0, ReferenceCounts::read(&content).0);
             assert_eq!(indexed.order(), ReferenceCounts::read(&content).order());
         }
+    }
+
+    /// The order the draft first names its references follows edits that
+    /// move, drop or swap them, with or without changing how many there
+    /// are, as a fresh read of the draft does.
+    #[test]
+    fn the_order_references_are_named_in_follows_edits() {
+        // Selects `range` of the single-line draft and applies `edit`.
+        fn apply(
+            content: &mut Content,
+            indexed: &mut ReferenceCounts,
+            range: Range<usize>,
+            edit: text_editor::Edit,
+        ) {
+            let position = |column| Position { line: 0, column };
+            super::super::attachment_draft::move_to(
+                content,
+                Cursor {
+                    position: position(range.end),
+                    selection: (!range.is_empty()).then(|| position(range.start)),
+                },
+            );
+            let change = super::super::attachment_draft::edit(content, edit).unwrap();
+            indexed.update(content, &change);
+            assert_eq!(indexed.order(), ReferenceCounts::read(content).order());
+        }
+        let paste = |text: &str| text_editor::Edit::Paste(Arc::new(text.to_owned()));
+
+        // A reference cut and pasted after another.
+        let mut content = Content::with_text("[Image 1] a [Image 2] b");
+        let mut indexed = ReferenceCounts::read(&content);
+        assert_eq!(indexed.order(), [1, 2]);
+        apply(&mut content, &mut indexed, 0..9, text_editor::Edit::Delete);
+        assert_eq!(indexed.order(), [2]);
+        let end = content.text().len();
+        apply(&mut content, &mut indexed, end..end, paste("[Image 1]"));
+        assert_eq!(indexed.order(), [2, 1]);
+
+        // The first of a duplicate deleted.
+        let mut content = Content::with_text("[Image 1] [Image 2] [Image 1]");
+        let mut indexed = ReferenceCounts::read(&content);
+        assert_eq!(indexed.order(), [1, 2]);
+        apply(&mut content, &mut indexed, 0..9, text_editor::Edit::Delete);
+        assert_eq!(indexed.order(), [2, 1]);
+
+        // The same references pasted over themselves, swapped: no count
+        // changes, but the order does.
+        let mut content = Content::with_text("[Image 1] x [Image 2]");
+        let mut indexed = ReferenceCounts::read(&content);
+        apply(
+            &mut content,
+            &mut indexed,
+            0..21,
+            paste("[Image 2] x [Image 1]"),
+        );
+        assert_eq!(indexed.order(), [2, 1]);
+        assert_eq!(indexed.0, HashMap::from([(1, 1), (2, 1)]));
     }
 
     #[test]

@@ -224,10 +224,12 @@ pub(super) fn attachment_tile_id(card: CardId, index: usize) -> iced::widget::Id
     card_control_id(card, &format!("chat-attachment-{index}"))
 }
 
-/// The keyboard's stop on the `occurrence`th chip of the draft's `index`th
-/// attachment, an image standing in its text.
-pub(super) fn inline_chip_id(card: CardId, index: usize, occurrence: usize) -> iced::widget::Id {
-    card_control_id(card, &format!("chat-image-chip-{index}-{occurrence}"))
+/// The keyboard's stop on the `occurrence`th chip of the image whose
+/// reference is numbered `reference`, standing in the draft's text. It
+/// follows the image rather than its place among the attachments, so a chip
+/// keeps its focus when an image before it goes.
+pub(super) fn inline_chip_id(card: CardId, reference: u64, occurrence: usize) -> iced::widget::Id {
+    card_control_id(card, &format!("chat-image-chip-{reference}-{occurrence}"))
 }
 
 /// Whether the tray shows `attachment` as a picture that opens, rather than
@@ -7421,10 +7423,11 @@ impl Runtime {
     }
 
     /// The draft's images as chips at their references in the text,
-    /// numbered from 1 in the order the text first names each, which is
-    /// also their order for the keyboard and assistive tools. The number is
-    /// the message's own; the reference, and the image it names, are
-    /// unchanged.
+    /// numbered from 1 in the order the text first names each. The keyboard
+    /// and assistive tools take them grouped by image in that order, every
+    /// chip of one image before the next image's, rather than strictly by
+    /// position when an image is named twice. The number is the message's
+    /// own; the reference, and the image it names, are unchanged.
     pub(super) fn inline_chips(
         &self,
         target: Target,
@@ -7473,7 +7476,7 @@ impl Runtime {
                 |how| (!fixed).then(|| action(Action::RemoveAttachment(target, index, how)));
             for occurrence in 0..occurrences {
                 let tile = attachment_tile::tile(
-                    inline_chip_id(target.card, index, occurrence),
+                    inline_chip_id(target.card, reference.number, occurrence),
                     inline_chip_face(self.thumbnails.handle(&attachment.path), number, !fixed),
                     inline_chip_close(removal(Removal::Pointer)),
                     name.clone(),

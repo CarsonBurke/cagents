@@ -26578,10 +26578,12 @@ impl Cagents {
                 let len = runtime.attachments.len();
                 let id = match removal {
                     Removal::Key if len > 0 => {
-                        let next = index.min(len - 1);
-                        match runtime.inline_occurrences(&runtime.attachments[next]) {
-                            Some(_) => view::inline_chip_id(target.card, next, 0),
-                            None => view::attachment_tile_id(target.card, next),
+                        let next = &runtime.attachments[index.min(len - 1)];
+                        match (runtime.inline_occurrences(next), &next.reference) {
+                            (Some(_), Some(reference)) => {
+                                view::inline_chip_id(target.card, reference.number, 0)
+                            }
+                            _ => view::attachment_tile_id(target.card, index.min(len - 1)),
                         }
                     }
                     _ => card_control_id(target.card, "chat-composer"),
