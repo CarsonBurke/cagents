@@ -602,7 +602,9 @@ impl Renderer {
         let measures = if measured.len() == columns.len() {
             measured
         } else {
-            unmeasured = vec![prose_document::Measure::default(); columns.len()];
+            // Not expected; columns then want about the width they all had
+            // before they were measured.
+            unmeasured = vec![prose_document::Measure { line: 30, word: 12 }; columns.len()];
             &unmeasured
         };
         let widths = table_layout::Columns::new(measures, settings.text_size.0, 2.0 * padding[1]);
@@ -613,6 +615,9 @@ impl Renderer {
             for alignment in alignments.iter() {
                 std::mem::discriminant(alignment).hash(&mut style);
             }
+            // A streamed row can widen a column and narrow the others, which
+            // changes how every row wraps, so its measured height with them.
+            measures.hash(&mut style);
             style
         };
         let descriptors = (0..=rows.len())

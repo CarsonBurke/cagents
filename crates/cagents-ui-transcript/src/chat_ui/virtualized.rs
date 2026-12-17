@@ -1834,10 +1834,15 @@ impl<'a, Message: 'static> Widget<Message, cosmic::Theme, cosmic::Renderer>
         let cross = match self.axis {
             Axis::Vertical if limits.max().width.is_finite() => width,
             Axis::Vertical => measured_cross.unwrap_or(0.0),
-            // A table row is as tall as its tallest measured cell. Its
-            // estimate stands in only until one is; one that guessed high
-            // would otherwise leave a gap under the row.
-            Axis::Horizontal => measured_cross.unwrap_or(width),
+            // A table row is as tall as its tallest cell once every cell is
+            // measured; an estimate that guessed high would otherwise leave
+            // a gap under the row. Until then, as when a wide table has
+            // cells past its scroll viewport, the estimate stands in for
+            // them so the row doesn't grow as they scroll into view.
+            Axis::Horizontal if state.heights.len() >= state.positions.len() => {
+                measured_cross.unwrap_or(width)
+            }
+            Axis::Horizontal => measured_cross.map_or(width, |measured| measured.max(width)),
         };
         layout::Node::with_children(self.axis.size(total, cross), nodes)
     }
@@ -2719,6 +2724,22 @@ mod tests {
                 "estimated {estimate}"
             );
         }
+        // Cells past the scroll viewport aren't measured yet: the estimate
+        // stands in for them, so the row doesn't grow as they scroll in.
+        let cells = (0..40)
+            .map(|at| {
+                Row::new(at + 1, 1, 100.0, None, || {
+                    widget::Space::new().width(100.0).height(20.0).into()
+                })
+            })
+            .collect();
+        let mut element: Element<'static, Message> = row(cells, 90.0, Default::default());
+        let mut tree = Tree::new(&element);
+        let limits = layout::Limits::new(Size::ZERO, Size::new(f32::INFINITY, f32::INFINITY));
+        let node = element
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &limits);
+        assert_eq!(node.size().height, 90.0);
     }
 
     #[test]

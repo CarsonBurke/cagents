@@ -137,6 +137,13 @@ impl<Message> Widget<Message, cosmic::Theme, cosmic::Renderer> for Sized<'_, Mes
         }
     }
 
+    fn size_hint(&self) -> Size<Length> {
+        match self.part {
+            Part::Table => self.content.as_widget().size_hint(),
+            Part::Column(_) | Part::Body => self.size(),
+        }
+    }
+
     fn layout(
         &mut self,
         tree: &mut Tree,

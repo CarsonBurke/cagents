@@ -104,7 +104,7 @@ struct Metadata {
 /// How much room a table column's text wants, in terminal columns (a CJK
 /// character counts two): its widest line set unwrapped, and its widest run
 /// that cannot wrap, such as a long word, path or URL.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Measure {
     pub line: usize,
     pub word: usize,
@@ -170,8 +170,9 @@ pub fn column_widths(
     padding: f32,
     available: f32,
 ) -> Vec<f32> {
-    // A terminal column of prose averages a little over half an em.
-    let advance = text_size * 0.55;
+    // A terminal column of prose averages about half an em, and of inline
+    // code, which the measures don't tell apart, six tenths.
+    let advance = text_size * 0.6;
     // Fonts set some glyphs wider than the average a terminal column
     // stands for; one more keeps a short cell from wrapping its last word.
     let text = |columns: usize| advance * (columns.max(1) + 1) as f32;
@@ -1226,7 +1227,7 @@ mod tests {
         let measure = |line, word| Measure { line, word };
         let short = [measure(2, 2), measure(10, 10), measure(8, 8)];
         let wide = column_widths(&short, 10.0, 20.0, 720.0);
-        let text = |columns: f32| 20.0 + 5.5 * (columns + 1.0);
+        let text = |columns: f32| 20.0 + 6.0 * (columns + 1.0);
         assert_eq!(
             wide,
             [text(2.0), text(10.0), text(8.0)],
@@ -1268,7 +1269,7 @@ mod tests {
         // A URL past two dozen columns wraps by glyph instead.
         assert_eq!(
             column_widths(&[measure(90, 90)], 10.0, 20.0, 100.0),
-            [20.0 + 5.5 * 24.0]
+            [20.0 + 6.0 * 24.0]
         );
     }
 
