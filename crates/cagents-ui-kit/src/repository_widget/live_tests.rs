@@ -1737,3 +1737,36 @@ async fn changes_between_shared_lines_keep_the_caret_in_crlf_text() {
     text(card, &mut runtime, changed).await;
     assert_eq!(caret(&runtime), at(3, 4));
 }
+
+/// The lines both texts share are found on bytes, and a shared run of bytes
+/// can end inside a character: `é` and `è` share their first byte, `中` and
+/// `席` their last two, `é` and `©` their last one. None of them may split a
+/// character, and the caret stays on its text through each.
+#[tokio::test]
+async fn changes_inside_multibyte_characters_reload_in_place() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("live.txt");
+    std::fs::write(&path, "café\nx\n中").unwrap();
+    let (card, mut runtime) = opened(root.path(), "live.txt").await;
+    let at = text_editor::Cursor {
+        position: text_editor::Position { line: 1, column: 1 },
+        selection: None,
+    };
+    if let DocumentState::Editable(document) = &mut runtime.document {
+        document.content.set_cursor(at);
+    }
+    for changed in [
+        // Differs after a shared first byte, at the start.
+        "cafè\nx\n中",
+        // Differs before shared last bytes, at the end.
+        "cafè\nx\n席",
+        "cafè\nx\né",
+        "cafè\nx\n©",
+        // Both, around the caret's line.
+        "cafe\u{301}\nx\n©\n",
+    ] {
+        write_atomically(&path, changed);
+        text(card, &mut runtime, changed).await;
+        assert_eq!(caret(&runtime), at, "{changed:?}");
+    }
+}

@@ -242,9 +242,10 @@ struct Tab {
     mutation: Option<MutationKind>,
     snapshot_loading: bool,
     snapshot_refresh_pending: bool,
-    /// The language server had the file when a Reload that keeps the buffer
-    /// on screen closed it, and reopens it once the read lands.
-    lsp_reopening: bool,
+    /// The problems panel has opened for this file, and stays open until
+    /// the file closes, so diagnostics clearing and returning as the reader
+    /// types, saves and reloads don't grow and shrink the editor above it.
+    problems_shown: bool,
     /// Closing waits on the save started for it, and finishes when it lands.
     close_when_saved: bool,
     /// The pull request review behind the sidebar's Pull requests panel. It
@@ -2092,7 +2093,7 @@ impl Editor {
             note: untitled,
             attachment: AttachmentState::default(),
             lsp_error: None,
-            lsp_reopening: false,
+            problems_shown: false,
             mutation,
             snapshot_loading: false,
             snapshot_refresh_pending: false,
@@ -2786,7 +2787,10 @@ impl Editor {
             .attachment
             .apply_event(&self.lsp, event, || tab.runtime.cursor_position());
         match update {
-            Some(DocumentUpdate::Diagnostics) => tab.refresh_editor_diagnostics(),
+            Some(DocumentUpdate::Diagnostics) => {
+                tab.problems_shown |= !tab.attachment.results.diagnostics.is_empty();
+                tab.refresh_editor_diagnostics();
+            }
             Some(DocumentUpdate::Completions(items)) => {
                 tab.runtime.set_editor_completion_list(items);
                 tab.attachment.results.completions = tab.runtime.editor_completion_targets(tab.id);
@@ -2914,8 +2918,10 @@ impl Editor {
 
     fn close_document(&mut self, id: CardId) {
         if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) {
-            tab.lsp_reopening =
-                tab.attachment.document.is_some() && tab.runtime.retains_reload_buffer();
+            // A Reload that keeps the buffer reopens the same file.
+            if !tab.runtime.retains_reload_buffer() {
+                tab.problems_shown = false;
+            }
             tab.attachment.close_document(&mut self.lsp);
             tab.runtime.set_lsp_document(None);
             tab.attachment.invalidate_answers();
@@ -5965,15 +5971,11 @@ impl Application for Editor {
             } else {
                 0
             };
-            // Reserved for as long as a language server has the file, and
-            // through a Reload that keeps the buffer on screen while the
-            // server reopens it, so diagnostics arriving or clearing as the
-            // reader types, saves and reloads don't grow and shrink the
-            // editor above it.
+            // A file with no problems gives the panel no room; one that has
+            // had some keeps it until the file closes.
             if completions != 0
                 || !tab.attachment.results.diagnostics.is_empty()
-                || tab.attachment.document.is_some()
-                || (tab.lsp_reopening && tab.runtime.retains_reload_buffer())
+                || tab.problems_shown
             {
                 let mut results = Vec::new();
                 for index in 0..completions {
@@ -6026,11 +6028,16 @@ impl Application for Editor {
                     );
                 }
                 if results.is_empty() {
-                    // Only a publication says the file is clean; until the
-                    // server sends one, the reserved space claims nothing.
+                    // Only a publication says the file is clean, which a
+                    // reopened file waits for again.
                     let published = tab.attachment.diagnostics_version().is_some();
                     results.push(
-                        design::caption(if published { "No problems" } else { "Problems" }).into(),
+                        design::caption(if published {
+                            "No problems"
+                        } else {
+                            "Checking for problems\u{2026}"
+                        })
+                        .into(),
                     );
                 }
                 if stale {
@@ -10460,6 +10467,72 @@ mod tests {
         assert!(
             crate::preferences::load_language_server_assistance(&second.settings_path).unwrap()
         );
+    }
+
+    /// The problems panel takes no room from a file with no problems, opens
+    /// with the first, and then stays through problems clearing and a
+    /// Reload that keeps the buffer, until the file closes.
+    #[test]
+    fn the_problems_panel_opens_once_and_holds_its_room_until_the_file_closes() {
+        use cagents_ui_kit::lsp::{LspRange, LspSeverity};
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _entered = runtime.enter();
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(directory.path().join("a.rs"), "first\nsecond\n").unwrap();
+        let opened = || {
+            let mut app = editor();
+            app.language_server_assistance = true;
+            app.lsp = LspManager::new(app.settings.language_servers.clone());
+            let id = add(&mut app, directory.path().to_str().unwrap(), Some("a.rs"));
+            file_loaded(&mut app, id, directory.path(), "a.rs");
+            let doc = app.tab(id).unwrap().runtime.lsp_document().unwrap();
+            (app, id, doc)
+        };
+        let publish = |app: &mut Editor, doc, problems: usize| {
+            let generation = app.lsp.generation();
+            let version = app.lsp.document_version(doc).unwrap();
+            let items = (0..problems)
+                .map(|_| {
+                    LspDiagnostic::new(
+                        LspRange::new(LspPosition::new(0, 0), LspPosition::new(0, 3)),
+                        LspSeverity::Error,
+                        "standing error".into(),
+                        None,
+                        None,
+                    )
+                })
+                .collect();
+            drop(app.update(Message::Lsp(
+                generation,
+                Some(LspEvent::Diagnostics {
+                    doc,
+                    version,
+                    items,
+                }),
+            )));
+        };
+
+        let (mut app, id, doc) = opened();
+        publish(&mut app, doc, 0);
+        assert!(!app.tab(id).unwrap().problems_shown);
+        publish(&mut app, doc, 1);
+        assert!(app.tab(id).unwrap().problems_shown);
+        publish(&mut app, doc, 0);
+        assert!(app.tab(id).unwrap().problems_shown);
+        app.close_document(id);
+        assert!(!app.tab(id).unwrap().problems_shown);
+
+        let (mut app, id, doc) = opened();
+        publish(&mut app, doc, 1);
+        drop(app.update(Message::Repository(RepositoryAction::Reload { card: id })));
+        let tab = app.tab(id).unwrap();
+        assert!(tab.runtime.retains_reload_buffer());
+        assert!(tab.attachment.document.is_none());
+        assert!(tab.problems_shown);
     }
 
     #[test]

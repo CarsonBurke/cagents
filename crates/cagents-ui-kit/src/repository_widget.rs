@@ -1980,6 +1980,12 @@ impl EditorDocument {
         edits
     }
 
+    /// Whether the buffer holds something the file on disk does not, which
+    /// a Reload that cannot read the file must not throw away.
+    fn holds_edits(&self) -> bool {
+        self.dirty || self.conflict || self.durability_warning().is_some()
+    }
+
     /// Forgets the disconnected saves that can no longer publish: a
     /// revision never recurs, so only those held to `current`, the file's
     /// version now, still can.
@@ -2149,7 +2155,12 @@ impl EditorDocument {
             .zip(text.bytes())
             .take_while(|(left, right)| left == right)
             .count();
-        let start = current[..common].rfind('\n').map_or(0, |at| at + 1);
+        // On bytes: the shared run can end inside a character, but a line
+        // break never does.
+        let start = current.as_bytes()[..common]
+            .iter()
+            .rposition(|&byte| byte == b'\n')
+            .map_or(0, |at| at + 1);
         let tail = current[start..]
             .bytes()
             .rev()
@@ -2157,8 +2168,11 @@ impl EditorDocument {
             .take_while(|(left, right)| left == right)
             .count();
         // The shared ending, from just after a break both texts share.
-        let shared = &current[current.len() - tail..];
-        let tail = shared.find('\n').map_or(0, |at| tail - at - 1);
+        let shared = &current.as_bytes()[current.len() - tail..];
+        let tail = shared
+            .iter()
+            .position(|&byte| byte == b'\n')
+            .map_or(0, |at| tail - at - 1);
         let skipped = old_starts.partition_point(|&line| line < start) as u32;
         let input = InternedInput::new(
             &current[start..current.len() - tail],
@@ -5080,6 +5094,12 @@ impl RepositoryRuntime {
             // The host tracks mutations per worktree, and this pane has left
             // the one it was told about.
             self.index_mutation_in_flight = false;
+            // The same path there names another file, which no Reload of
+            // this buffer may take as an edit of it.
+            if matches!(self.document, DocumentState::Editable(_)) {
+                self.push_lsp_close();
+                self.document = DocumentState::None;
+            }
         }
         self.descriptor = view;
         self.retained_viewports.clear();
@@ -5171,9 +5191,8 @@ impl RepositoryRuntime {
     /// Refreshes Git's status and mutable comparisons without replacing the
     /// open buffer or changing the identity of its loads and saves.
     pub fn refresh_after_mutation(&mut self, card: CardId) -> Task<RepositoryAction> {
-        // A file pane lists no files and compares against nothing, so there
-        // is no status to refresh, and no file list would ever arrive to
-        // settle one: a pending refresh would stay pending and reopen the
+        // A file pane lists no files, so there is no status to refresh, and
+        // no file list would ever arrive to settle one: a pending refresh would stay pending and reopen the
         // file, caret, history and all, after every later save. What the
         // mutation may have done to the file itself, such as a discard, is
         // read in the background and taken as an edit like any other change
@@ -5181,7 +5200,14 @@ impl RepositoryRuntime {
         if self.descriptor.selected_file.is_some() {
             if matches!(self.document, DocumentState::Editable(_)) {
                 self.document_reload_pending = true;
-                return self.reload_changed_document(card);
+                // A comparison it shows against the index or `HEAD` may have
+                // moved with the mutation; the one on screen stays until
+                // Git's replaces it.
+                self.drop_mutable_diffs();
+                return Task::batch([
+                    self.reload_changed_document(card),
+                    self.ensure_current_diff(card),
+                ]);
             }
             return self.initial_load(card);
         }
@@ -9925,6 +9951,22 @@ impl RepositoryRuntime {
                 Task::none()
             }
             RepositoryAction::EditorAction { card, action } => {
+                // While a Reload reads the file, the buffer it keeps on screen
+                // still scrolls and takes the caret and selection, which the
+                // read then carries through as it lands as an edit. Typing
+                // waits for it, as the text it would change is about to.
+                if let DocumentState::Loading {
+                    predecessor: Some(document),
+                } = &mut self.document
+                {
+                    if self.source_surface == SourceSurface::Editor
+                        && self.markdown_mode != MarkdownMode::Preview
+                        && !matches!(action, text_editor::Action::Edit(_))
+                    {
+                        let _ = document.apply(action);
+                    }
+                    return Task::none();
+                }
                 // No buffer is mounted outside Edit, so an action arriving
                 // from any other surface is a stale message about a surface
                 // that has already been replaced.
@@ -11455,9 +11497,11 @@ impl RepositoryRuntime {
             self.retain_current_file_history();
         }
         self.preview_scroll_seen.set(None);
-        let retain_buffer = reopening
-            && matches!(&self.document, DocumentState::Editable(document)
-                if document.dirty || document.conflict || document.durability_warning().is_some());
+        // Every Reload of an open buffer keeps it on screen while the file
+        // is read, and takes the read as an edit of it, so the caret,
+        // selection, view and history stay with their text. Only one that
+        // holds edits also survives a read that cannot replace it.
+        let retain_buffer = reopening && matches!(&self.document, DocumentState::Editable(_));
         // A retained Reload proposes replacement; its Find state still belongs
         // to the predecessor if the disk read fails. Close only the protocol.
         if retain_buffer {
@@ -11496,7 +11540,10 @@ impl RepositoryRuntime {
             DiffBasis::HeadToIndex
         };
         self.source_surface = SourceSurface::Editor;
-        self.markdown_mode = MarkdownMode::Edit;
+        // A Reload keeps the reader in the mode they read the file in.
+        if !retain_buffer {
+            self.markdown_mode = MarkdownMode::Edit;
+        }
         self.document_tone = pdf_tone(&cosmic::theme::active());
         let identity = self.next_identity(card, path);
         // A watch is on this computer's files; a device's are not here.
@@ -11954,8 +12001,8 @@ impl RepositoryRuntime {
         matches!(
             &self.document,
             DocumentState::Loading {
-                predecessor: Some(_)
-            }
+                predecessor: Some(document)
+            } if document.holds_edits()
         ) && !matches!(
             result,
             Ok(LoadedFile {
@@ -13312,9 +13359,18 @@ pub fn selected_file_toolbar_mapped_with<'a, M: 'a>(
         .width(Length::FillPortion(1))
         .max_width(220)
     });
-    // Noneditable load/error states
+    // Noneditable and failed files
     // still expose file information, so inspecting a binary diff is reversible.
-    let file_information = !editable && !matches!(runtime.document, DocumentState::Image { .. });
+    //
+    // A file still on its way is shown as the text it almost always is, Edit
+    // selected and nothing pressable, rather than as file information for a
+    // moment.
+    let opening = matches!(
+        runtime.document,
+        DocumentState::Loading { predecessor: None }
+    );
+    let file_information =
+        !editable && !opening && !matches!(runtime.document, DocumentState::Image { .. });
     let preview = icon_button(
         Icon::Preview,
         if file_information {
@@ -13351,7 +13407,7 @@ pub fn selected_file_toolbar_mapped_with<'a, M: 'a>(
         preview.id(focus_restore_id(card))
     };
     let edit = icon_button(Icon::Edit, "Edit file")
-        .selected(editable && editing)
+        .selected((editable || opening) && editing)
         .on_press_maybe(runtime.can_apply_markdown_mode(false).then(|| {
             RepositoryAction::ApplyMarkdownMode {
                 card,
@@ -13408,10 +13464,11 @@ pub fn selected_file_toolbar_mapped_with<'a, M: 'a>(
         );
         // A note is saved from its buffer, so a write of it under way does
         // not hold Save as back.
-        let save_as = runtime.note.then_some(RepositoryAction::Save {
-            card,
-            overwrite: false,
-        });
+        let save_as = (runtime.note && matches!(runtime.document, DocumentState::Editable(_)))
+            .then_some(RepositoryAction::Save {
+                card,
+                overwrite: false,
+            });
         controls.push(if runtime.note {
             icon_button(Icon::Save, "Save as…")
                 .chord(chords.save.clone())
@@ -14459,6 +14516,11 @@ fn disk_notice<'a>(
     document: &'a EditorDocument,
 ) -> Option<Element<'a, RepositoryAction>> {
     use crate::ui_controls::button;
+    // The reader chose Reload, and the read answers the notice: taken, it
+    // clears it, and refused, it says why in its place.
+    if runtime.retains_reload_buffer() {
+        return None;
+    }
     let choosable = !runtime.is_saving() && !runtime.has_editor_recovery();
     let reload = (!runtime.is_saving()).then_some(RepositoryAction::Reload { card });
     let (heading, detail, actions): (Option<&str>, &str, Vec<Element<'a, RepositoryAction>>) =
