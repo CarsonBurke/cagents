@@ -16138,7 +16138,8 @@ fn a_waiting_subagents_bar_says_what_it_waits_for() {
 }
 
 /// However long what a running subagent waits for, its name stays in view
-/// beside it, and the state ends before the bar's Stop.
+/// beside it, and the state ends before the bar's Stop, which says so in
+/// words at every width.
 #[test]
 fn a_waiting_subagents_name_stays_beside_a_long_state() {
     use iced::advanced::widget::Operation;
@@ -16190,12 +16191,12 @@ fn a_waiting_subagents_name_stays_beside_a_long_state() {
             state.x >= name.x + name.width,
             "{width}: {state:?} after {name:?}"
         );
-        if let Some((_, stop)) = placed.iter().find(|(text, _)| text == "Stop") {
-            assert!(
-                state.x + state.width <= stop.x,
-                "{width}: {state:?} before {stop:?}"
-            );
-        }
+        // Stop says so in words at every width, apart from the composer's.
+        let stop = find("Stop");
+        assert!(
+            state.x + state.width <= stop.x,
+            "{width}: {state:?} before {stop:?}"
+        );
     }
 }
 

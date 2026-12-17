@@ -1316,8 +1316,9 @@ impl Runtime {
         let parent = self.parent_tab_state();
         let fit = BarFit::for_width(width);
         let (state, asks) = self.subagent_state(child);
-        let elapsed = child
-            .is_live()
+        // While the subagent waits on the reader, what it waits for takes
+        // the room its time would.
+        let elapsed = (child.is_live() && !asks)
             .then(|| view::agent_elapsed(child, &self.shared_source_clock))
             .flatten();
 
@@ -1437,40 +1438,28 @@ impl Runtime {
             description,
         ));
 
-        // Its Stop is named in words where there is room, so it is not
-        // taken for the composer's, which stops the whole turn, below it.
+        // Its Stop says so in words at every width, so it is not taken for
+        // the composer's, which stops the whole turn, just below it.
         if self.stoppable(child) {
-            let tip = crate::interaction::RichTip::new(format!("Stop {label}"))
-                .note("The conversation and its other subagents carry on");
-            let stop: Element<'_, Message> = if fit >= BarFit::Normal {
-                let mut button = crate::ui_controls::button::quiet("Stop")
-                    .icon(Icon::Stop)
-                    .compact()
-                    .name(format!("Stop {label}"))
-                    .id(card_control_id(target.card, HEADER_STOP_CONTROL));
-                if available {
-                    button = button.on_press(action(Action::Command(
-                        target,
-                        Command::StopSubagent {
-                            id: child.id.clone(),
-                        },
-                    )));
-                }
-                crate::interaction::tooltip(button, tip)
-            } else {
-                crate::ui_controls::icon_button(Icon::Stop, tip)
-                    .compact()
-                    .id(card_control_id(target.card, HEADER_STOP_CONTROL))
-                    .on_press_maybe(available.then(|| {
-                        action(Action::Command(
-                            target,
-                            Command::StopSubagent {
-                                id: child.id.clone(),
-                            },
-                        ))
-                    }))
-                    .into()
-            };
+            const CARRY_ON: &str = "The conversation and its other subagents carry on";
+            let mut button = crate::ui_controls::button::quiet("Stop")
+                .icon(Icon::Stop)
+                .compact()
+                .name(format!("Stop {label}"))
+                .description(CARRY_ON)
+                .id(card_control_id(target.card, HEADER_STOP_CONTROL));
+            if available {
+                button = button.on_press(action(Action::Command(
+                    target,
+                    Command::StopSubagent {
+                        id: child.id.clone(),
+                    },
+                )));
+            }
+            let stop = crate::interaction::tooltip(
+                button,
+                crate::interaction::RichTip::new(format!("Stop {label}")).note(CARRY_ON),
+            );
             row.push(stop);
         }
 
@@ -1487,10 +1476,10 @@ impl Runtime {
 /// How much the subagent bar spells out at the width it is laid out at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum BarFit {
-    /// The way back says only "Back", and Stop is its glyph alone.
+    /// The way back says only "Back".
     Tight,
-    /// The way back shows its key, the bar says "Subagent" where its state
-    /// leaves room, and Stop says so in words.
+    /// The way back shows its key, and the bar says "Subagent" where its
+    /// state leaves room.
     Normal,
     /// The way back says where it goes.
     Roomy,

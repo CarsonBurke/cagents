@@ -6549,7 +6549,7 @@ impl Runtime {
                     }
                     // A subagent's transcript is shown in the conversation's
                     // place, and goes back to it before the turn is
-                    // interrupted, as its header's way back does.
+                    // interrupted, as its bar's way back does.
                     if subagent_shown
                         && !picking
                         && matches!(completion_key(&press), Some(CompletionKey::Dismiss))
