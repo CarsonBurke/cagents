@@ -832,6 +832,9 @@ pub struct ConversationPullRequest {
     /// Its head's checks, failing first, when GitHub listed them.
     #[serde(default)]
     pub checks: Vec<Check>,
+    /// How many files the pull request changes, when GitHub said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changed_files: Option<u64>,
 }
 
 impl ConversationPullRequest {

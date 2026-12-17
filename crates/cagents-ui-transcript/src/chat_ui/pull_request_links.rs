@@ -1877,6 +1877,7 @@ pub mod fixture {
             observed_at_unix_ms: Some(u64::MAX),
             diff: None,
             checks: Vec::new(),
+            changed_files: None,
         }
     }
 

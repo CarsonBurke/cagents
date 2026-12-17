@@ -774,7 +774,7 @@ impl Drop for HangUpOnDrop {
 }
 
 /// Between the list's rows.
-const ROW_SPACING: f32 = space::XXS;
+pub(super) const ROW_SPACING: f32 = space::XXS;
 /// Above and below the list's notes.
 const NOTE_PADDING: f32 = space::XS;
 
@@ -793,29 +793,134 @@ fn row_key(work: Work<'_>, part: &[u8]) -> [u8; 32] {
     *hash.finalize().as_bytes()
 }
 
-/// `card`'s list of `work`, the Work section's or the Mentioned section's, with
-/// the `shown` row expanded, and marked while `shown_open` says its changes
-/// or files are open beneath, then the list's notes when `with_note` asks
-/// for them. `openable` says whether Projects lists a worktree, so it can be
-/// shown.
+/// The merged pull requests a Work list folds into one row, so they don't
+/// crowd out the work still going: only once at least this many have
+/// merged...
+const FOLD_MERGED_AT: usize = 5;
+/// ...in a list of at least this many rows. A short list stays flat.
+const FOLD_LIST_AT: usize = 8;
+
+/// One row of a Work or Mentioned list: a piece of work, or the row the
+/// merged pull requests fold into.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Entry<'w> {
+    Work(Work<'w>),
+    /// `count` merged pull requests, listed after it while `open`.
+    Merged {
+        count: usize,
+        open: bool,
+    },
+}
+
+/// Whether `work` is a pull request that merged, as last read.
+fn merged(work: &Work<'_>) -> bool {
+    work.pull_request()
+        .and_then(|row| row.pull_request.as_ref())
+        .is_some_and(|pull_request| pull_request.state == crate::work::PullRequestState::Merged)
+}
+
+/// Whether `work` matches the search `query`, already lowercased: its
+/// title, number, branch or folder name holds it. A query of digits, with
+/// or without `#`, finds the pull request by number.
+pub(crate) fn matches(work: &Work<'_>, query: &str) -> bool {
+    let holds = |text: &str| text.to_lowercase().contains(query);
+    if let Some(row) = work.pull_request() {
+        let number = query.strip_prefix('#').unwrap_or(query);
+        if !number.is_empty() && number.chars().all(|c| c.is_ascii_digit()) {
+            return row.number.to_string().starts_with(number);
+        }
+        if row
+            .pull_request
+            .as_ref()
+            .is_some_and(|pull_request| holds(&pull_request.title))
+        {
+            return true;
+        }
+    }
+    work.branch().is_some_and(holds)
+        || work
+            .worktree()
+            .and_then(Path::file_name)
+            .is_some_and(|name| holds(&name.to_string_lossy()))
+        || holds(&work.scope_label())
+}
+
+/// The rows a list of `work` draws. With a `query`, already lowercased,
+/// only the work it matches, folded or not, so a search finds merged pull
+/// requests too. Otherwise, when many have merged in a long list, they fold
+/// into one row after the rest, listed beneath it while `merged_open`; the
+/// work `shown` stays among the rest, so what the inspector shows is never
+/// folded away.
+pub(crate) fn entries<'w>(
+    work: &[Work<'w>],
+    shown: Option<&WorkKey>,
+    query: Option<&str>,
+    merged_open: bool,
+) -> Vec<Entry<'w>> {
+    if let Some(query) = query.filter(|query| !query.is_empty()) {
+        return work
+            .iter()
+            .filter(|work| matches(work, query))
+            .map(|work| Entry::Work(*work))
+            .collect();
+    }
+    let folds = |work: &&Work<'_>| merged(work) && !shown.is_some_and(|key| work.is(key));
+    let count = work.iter().filter(folds).count();
+    if count < FOLD_MERGED_AT || work.len() < FOLD_LIST_AT {
+        return work.iter().map(|work| Entry::Work(*work)).collect();
+    }
+    let mut entries: Vec<Entry<'w>> = work
+        .iter()
+        .filter(|work| !folds(work))
+        .map(|work| Entry::Work(*work))
+        .collect();
+    entries.push(Entry::Merged {
+        count,
+        open: merged_open,
+    });
+    if merged_open {
+        entries.extend(work.iter().filter(folds).map(|work| Entry::Work(*work)));
+    }
+    entries
+}
+
+/// `card`'s list of `entries`, the Work section's or the Mentioned
+/// section's, with the `shown` row expanded, and marked while `shown_open`
+/// says its changes or files are open beneath, then the list's notes when
+/// `with_note` asks for them. `openable` says whether Projects lists a
+/// worktree, so it can be shown.
+///
+/// Returns the keyed rows, and where after them what the shown work's
+/// changes go, when the list shows it.
 ///
 /// Every row is a [`list_row`](crate::ui_controls::list_row) on the shared
-/// list grid, so [`height`] can say exactly how tall the list is.
+/// list grid.
 pub(super) fn view<'a>(
     card: CardId,
     state: &State,
     choices: &Choices,
-    work: &[Work<'_>],
+    entries: &[Entry<'_>],
     shown: Option<&WorkKey>,
     shown_open: bool,
     with_note: bool,
     openable: &dyn Fn(&Path) -> bool,
     reviewable: &dyn Fn(&GitHubRepoKey, u64) -> bool,
     candidate: &dyn Fn(&Path) -> Option<CandidateLink>,
-) -> Element<'a, Action> {
-    let mut children = Vec::with_capacity(work.len() + 2);
+) -> (Vec<([u8; 32], Element<'a, Action>)>, Option<usize>) {
+    let mut children = Vec::with_capacity(entries.len() + 2);
+    let mut after_shown = None;
     let list = state.list.as_deref();
-    for item in work {
+    for entry in entries {
+        let item = match entry {
+            Entry::Work(item) => item,
+            Entry::Merged { count, open } => {
+                children.push((
+                    *blake3::hash(b"merged").as_bytes(),
+                    merged_row(card, *count, *open),
+                ));
+                continue;
+            }
+        };
         let chosen = shown.is_some_and(|key| item.is(key));
         let details = chosen && state.details_open(choices, *item);
         let review = item
@@ -838,11 +943,50 @@ pub(super) fn view<'a>(
         if details && let Some(details) = item.pull_request().and_then(chosen_details) {
             children.push((row_key(*item, b"details\0"), details));
         }
+        if chosen {
+            after_shown = Some(children.len());
+        }
     }
     if with_note && let Some(note) = list.and_then(note) {
         children.push((*blake3::hash(b"note").as_bytes(), note));
     }
-    crate::interaction::keyed_list_rows_with_spacing(children, ROW_SPACING)
+    (children, after_shown)
+}
+
+/// The row `count` merged pull requests fold into, which lists them beneath
+/// it while `open`.
+fn merged_row<'a>(card: CardId, count: usize, open: bool) -> Element<'a, Action> {
+    let chevron = if open {
+        Icon::ChevronDown
+    } else {
+        Icon::ChevronRight
+    };
+    let label = widget::row::with_children(vec![
+        crate::ui_controls::fade_text("Merged").into(),
+        crate::ui_controls::count_badge(count.to_string(), crate::ui_controls::CountTone::Neutral),
+        iced::widget::Space::new().width(Length::Fill).into(),
+    ])
+    .spacing(space::XS)
+    .align_y(Alignment::Center)
+    .width(Length::Fill);
+    crate::ui_controls::list_row(None, "")
+        .label(label)
+        .icon_element(crate::ui_controls::pull_request_state_glyph(
+            Some(crate::sidebar::WorktreePullRequestState::Merged),
+            design::ROW_ICON_SIZE,
+        ))
+        .trailing(crate::ui_controls::passive_icon(
+            chevron.handle(),
+            design::COMPACT_ICON_SIZE,
+        ))
+        .name(format!(
+            "{count} merged pull request{}, {}",
+            if count == 1 { "" } else { "s" },
+            if open { "shown" } else { "folded" }
+        ))
+        .dense()
+        .on_press(Action::ToggleMerged(card))
+        .into()
 }
 
 /// Why the list may be incomplete or out of date, when it may be.
@@ -902,12 +1046,15 @@ fn uncommitted(worktree: &ConversationWorktree) -> Option<String> {
     ))
 }
 
-/// A lone worktree's uncommitted changes as its row says them in faint
-/// text after its name: `4 uncommitted`. [`uncommitted`] says them in full
-/// on hover.
-fn uncommitted_count(worktree: &ConversationWorktree) -> Option<String> {
-    let count = worktree.changed_paths.filter(|count| *count > 0)?;
-    Some(format!("{count} uncommitted"))
+/// How many files a row's second line counts, with what that count is in
+/// words, for its tooltip and the row's accessible name.
+fn files_said(count: u64, uncommitted: bool) -> String {
+    let files = if count == 1 { "file" } else { "files" };
+    if uncommitted {
+        format!("{count} {files} with uncommitted changes")
+    } else {
+        format!("{count} {files} changed")
+    }
 }
 
 /// What a pull request's number says on hover: its size, and how old its
@@ -995,31 +1142,31 @@ fn pull_request_marks<'a>(
 
 /// What a row of the Work list draws and says.
 ///
-/// A pull request row uses two lines: the title takes the full top line, and
-/// a muted second line shows its number and line counts (`+added −removed`)
-/// when available, with checks, review and uncommitted marks at the row's end.
-/// A lone worktree row stays one dense line with its uncommitted count.
-/// Folders and staleness details are on hover.
+/// The title takes the whole top line. A compact second line beneath it
+/// gives, in order, the lines changed (`+added −removed`), a files glyph
+/// with how many files, the status marks (checks, review, how the worktree
+/// differs from the pull request), and, at the far end, the pull request's
+/// number. A pull request counts its own changes; a lone worktree counts its
+/// uncommitted ones. A row with none of these stays one dense line. Folders
+/// and staleness details are on hover.
 struct RowParts<'a> {
     glyph: Element<'a, Action>,
     name: String,
     /// The name read out: a pull request's adds its state and number, which
     /// its glyph and subtitle draw.
     spoken: String,
-    /// Faint text after the name on the first line, used for a lone
-    /// worktree's uncommitted count.
-    faint: Option<String>,
-    /// Muted pull request number shown on the second line beneath the title,
-    /// after its repository when that is not the conversation's.
+    /// Muted pull request number at the end of the second line, after its
+    /// repository when that is not the conversation's.
     subtitle_number: Option<String>,
-    /// Pull request diff line counts (`+120 −30`) shown on the second line
-    /// beside the number when available.
+    /// Line counts (`+120 −30`) leading the second line when known.
     subtitle_diff: Option<String>,
+    /// How many files the second line counts, and that count in words.
+    files: Option<(u64, String)>,
     /// What the row's name says of the pull request beyond its marks: its
     /// size, and how old its state is.
     number_detail: Vec<String>,
-    /// What the faint text or subtitle says on hover: the pull request's
-    /// details, or the worktree's uncommitted changes in full.
+    /// What the subtitle says on hover: the pull request's details, or the
+    /// worktree's uncommitted changes in full.
     faint_tip: Option<String>,
     /// What the label says on hover: the worktree's folder.
     label_tip: Option<String>,
@@ -1028,8 +1175,9 @@ struct RowParts<'a> {
     /// The worktree's uncommitted changes, read out.
     uncommitted: Option<String>,
     /// Whether they are marked at the row's end, for a pull request's
-    /// worktree, rather than in the faint text. The mark stays while the
-    /// pointer is on the row, so its tooltip can be read.
+    /// worktree, whose second line counts the pull request's changes rather
+    /// than these. The mark stays while the pointer is on the row, so its
+    /// tooltip can be read.
     uncommitted_mark: bool,
     /// Said when the worktree is not in Projects, which its folder's
     /// tooltip explains.
@@ -1051,6 +1199,12 @@ impl RowParts<'_> {
             _ => format!("Show {spoken}"),
         };
         std::iter::once(shown)
+            .chain(
+                self.files
+                    .as_ref()
+                    .filter(|_| self.uncommitted_mark || self.uncommitted.is_none())
+                    .map(|(_, said)| said.clone()),
+            )
             .chain(self.marks.iter().map(|(_, said)| said.clone()))
             .chain(self.uncommitted.clone())
             .chain(self.unlisted.map(str::to_owned))
@@ -1141,6 +1295,10 @@ fn row_parts<'a>(
                     None,
                 )
             };
+            let files = row
+                .changed_files
+                .filter(|count| *count > 0)
+                .map(|count| (count, files_said(count, false)));
             RowParts {
                 // The row's spoken name already says the state, so the
                 // glyph says it in words on hover only.
@@ -1157,9 +1315,9 @@ fn row_parts<'a>(
                 ),
                 name,
                 spoken,
-                faint: None,
                 subtitle_number,
                 subtitle_diff,
+                files,
                 number_detail,
                 faint_tip,
                 label_tip,
@@ -1171,6 +1329,17 @@ fn row_parts<'a>(
         }
         Work::Worktree(worktree) => {
             let name = worktree_branch(worktree);
+            let changed = worktree.changed_paths.filter(|count| *count > 0);
+            let subtitle_diff = worktree
+                .diff
+                .filter(|_| changed.is_some())
+                .and_then(|diff| {
+                    let counts = crate::repository::line_change_counts(
+                        Some(diff.additions),
+                        Some(diff.deletions),
+                    );
+                    (!counts.is_empty()).then_some(counts)
+                });
             RowParts {
                 glyph: crate::ui_controls::passive_icon(
                     crate::sidebar::worktree_icon(),
@@ -1178,9 +1347,9 @@ fn row_parts<'a>(
                 ),
                 spoken: name.clone(),
                 name,
-                faint: uncommitted_count(worktree),
                 subtitle_number: None,
-                subtitle_diff: None,
+                subtitle_diff,
+                files: changed.map(|count| (u64::from(count), files_said(u64::from(count), true))),
                 number_detail: Vec::new(),
                 faint_tip: uncommitted(worktree),
                 label_tip: Some(folder(&worktree.path)),
@@ -1199,9 +1368,9 @@ fn row_parts<'a>(
                 ),
                 spoken: format!("{name}, where this conversation runs"),
                 name,
-                faint: None,
                 subtitle_number: None,
                 subtitle_diff: None,
+                files: None,
                 number_detail: Vec::new(),
                 faint_tip: None,
                 label_tip: Some(format!(
@@ -1238,9 +1407,9 @@ fn work_row<'a>(
     let RowParts {
         glyph,
         name,
-        faint,
         subtitle_number,
         subtitle_diff,
+        files,
         faint_tip,
         label_tip,
         marks,
@@ -1248,44 +1417,15 @@ fn work_row<'a>(
         uncommitted_mark,
         ..
     } = parts;
-    // The tooltips sit on the name and the faint/subtitle text rather than
-    // the whole row, so none of them covers another's, or the marks'.
+    // The tooltips sit on the name and the second line rather than the
+    // whole row, so neither covers the other's text.
     let tipped = |element: Element<'a, Action>, tip: Option<String>| match tip {
         Some(tip) => crate::interaction::tooltip(element, tip),
         None => element,
     };
-    let label = match faint {
-        Some(faint) => crate::ui_controls::trailing(
-            tipped(crate::ui_controls::fade_text(name).into(), label_tip),
-            tipped(
-                crate::ui_controls::FadeText::caption(faint).into(),
-                faint_tip.clone(),
-            ),
-            space::S,
-        ),
-        None => tipped(crate::ui_controls::row_label(name), label_tip),
-    };
-    let subtitle = {
-        let number = subtitle_number.map(|number| {
-            crate::ui_controls::FadeText::caption(number)
-                .line_height(iced::widget::text::LineHeight::Absolute(
-                    list::CAPTION_LINE.into(),
-                ))
-                .into()
-        });
-        let diff = subtitle_diff
-            .as_deref()
-            .map(crate::ui_controls::change_counts);
-        match (number, diff) {
-            (Some(number), Some(diff)) => {
-                Some(crate::ui_controls::trailing(number, diff, space::S))
-            }
-            (Some(number), None) => Some(number),
-            (None, Some(diff)) => Some(diff),
-            (None, None) => None,
-        }
-        .map(|subtitle| tipped(subtitle, faint_tip))
-    };
+    let label = tipped(crate::ui_controls::row_label(name), label_tip);
+    let subtitle = subtitle(subtitle_diff, files, marks, subtitle_number)
+        .map(|subtitle| tipped(subtitle, faint_tip));
     let mut row = crate::ui_controls::list_row(None, "")
         .label(label)
         .icon_element(glyph)
@@ -1298,21 +1438,6 @@ fn work_row<'a>(
         });
     if let Some(subtitle) = subtitle {
         row = row.caption_element(subtitle);
-    }
-    let idle = (!marks.is_empty()).then(|| -> Element<'a, Action> {
-        widget::row::with_children(marks.into_iter().map(|(mark, _)| mark).collect::<Vec<_>>())
-            .spacing(space::XS)
-            .align_y(Alignment::Center)
-            .into()
-    });
-    // A pull request's actions show over the end of its row while the
-    // pointer is on it or a button has focus, hiding its marks: reviewing it
-    // here, where Projects can, and opening it on GitHub, which a merged or
-    // closed one is mostly opened for. Pressing the rest of the row still
-    // shows its changes here. At rest the title runs up to the marks, or to
-    // the row's end without them, keeping no room for the hidden actions.
-    if let Some(idle) = idle {
-        row = row.marks(idle);
     }
     let opens = work.pull_request().and_then(|row| {
         let browser = Url::parse(&row.url()).ok()?;
@@ -1393,6 +1518,56 @@ fn work_row<'a>(
         }
         widget::menu::items(&HashMap::new(), entries)
     })
+}
+
+/// A Work row's second line: the lines changed, the files glyph and count,
+/// the status marks, then, pushed to the far end, the pull request's
+/// number. `None` when there is nothing to put on it.
+fn subtitle<'a>(
+    diff: Option<String>,
+    files: Option<(u64, String)>,
+    marks: Vec<(Element<'a, Action>, String)>,
+    number: Option<String>,
+) -> Option<Element<'a, Action>> {
+    if diff.is_none() && files.is_none() && marks.is_empty() && number.is_none() {
+        return None;
+    }
+    let mut line: Vec<Element<'a, Action>> = Vec::with_capacity(marks.len() + 4);
+    if let Some(diff) = diff {
+        line.push(crate::ui_controls::change_counts(&diff));
+    }
+    if let Some((count, _)) = files {
+        line.push(
+            widget::row::with_children(vec![
+                crate::ui_controls::passive_icon(Icon::Files.handle(), design::COMPACT_ICON_SIZE),
+                crate::ui_controls::FadeText::caption(count.to_string())
+                    .whole()
+                    .into(),
+            ])
+            .spacing(space::XXS)
+            .align_y(Alignment::Center)
+            .into(),
+        );
+    }
+    line.extend(marks.into_iter().map(|(mark, _)| mark));
+    line.push(iced::widget::Space::new().width(Length::Fill).into());
+    if let Some(number) = number {
+        line.push(
+            crate::ui_controls::FadeText::caption(number)
+                .line_height(iced::widget::text::LineHeight::Absolute(
+                    list::CAPTION_LINE.into(),
+                ))
+                .whole()
+                .into(),
+        );
+    }
+    Some(
+        widget::row::with_children(line)
+            .spacing(space::S)
+            .align_y(Alignment::Center)
+            .width(Length::Fill)
+            .into(),
+    )
 }
 
 /// What opening a pull request from its row does, said on its button.
@@ -1735,6 +1910,7 @@ mod tests {
             observed_at_unix_ms: None,
             diff: None,
             checks: Vec::new(),
+            changed_files: None,
         }
     }
 
@@ -2286,6 +2462,157 @@ mod tests {
         );
     }
 
+    fn merged_row(number: u64) -> ConversationPullRequest {
+        let mut merged = row(number, Relation::Created);
+        merged.pull_request.as_mut().unwrap().state = PullRequestState::Merged;
+        merged
+    }
+
+    /// The numbers `entries` lists, with `merged` for the row the merged
+    /// pull requests fold into.
+    fn labels(entries: &[Entry<'_>]) -> Vec<String> {
+        entries
+            .iter()
+            .map(|entry| match entry {
+                Entry::Work(work) => work
+                    .pull_request()
+                    .map_or_else(|| work.scope_label(), |row| format!("#{}", row.number)),
+                Entry::Merged { count, open } => format!("merged {count} {open}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_long_list_folds_its_many_merged_pull_requests_and_a_short_one_stays_flat() {
+        let open: Vec<_> = (1..=3)
+            .map(|number| row(number, Relation::Created))
+            .collect();
+        let merged: Vec<_> = (10..=14).map(merged_row).collect();
+        fn work(rows: &[ConversationPullRequest]) -> Vec<Work<'_>> {
+            rows.iter()
+                .map(|row| Work::PullRequest {
+                    row,
+                    worktree: None,
+                })
+                .collect()
+        }
+        // Five merged of seven stays flat: the list is short.
+        let short: Vec<_> = open[..2].iter().chain(&merged).cloned().collect();
+        let short = work(&short);
+        assert_eq!(entries(&short, None, None, false).len(), 7);
+        // Four merged of eight stays flat: too few have merged.
+        let few: Vec<_> = open
+            .iter()
+            .chain(&merged[..4])
+            .cloned()
+            .chain([row(4, Relation::Created)])
+            .collect();
+        let few = work(&few);
+        assert_eq!(entries(&few, None, None, false).len(), 8);
+        // Five merged of eight fold into one row after the rest...
+        let long: Vec<_> = open.iter().chain(&merged).cloned().collect();
+        let long = work(&long);
+        assert_eq!(
+            labels(&entries(&long, None, None, false)),
+            ["#1", "#2", "#3", "merged 5 false"]
+        );
+        // ...which lists them beneath it while open.
+        assert_eq!(
+            labels(&entries(&long, None, None, true)),
+            [
+                "#1",
+                "#2",
+                "#3",
+                "merged 5 true",
+                "#10",
+                "#11",
+                "#12",
+                "#13",
+                "#14"
+            ]
+        );
+        // The work the inspector shows is never folded away; the rest of
+        // the merged ones still fold while enough remain.
+        let more: Vec<_> = long
+            .iter()
+            .map(|work| work.pull_request().unwrap().clone())
+            .chain([merged_row(15)])
+            .collect();
+        let more = work(&more);
+        let shown = more[4].key();
+        assert_eq!(
+            labels(&entries(&more, Some(&shown), None, false)),
+            ["#1", "#2", "#3", "#11", "merged 5 false"]
+        );
+        // With four left, they stay listed.
+        let shown = long[4].key();
+        assert_eq!(entries(&long, Some(&shown), None, false).len(), 8);
+    }
+
+    #[test]
+    fn a_search_finds_folded_work_by_title_number_or_branch() {
+        let open: Vec<_> = (1..=3)
+            .map(|number| row(number, Relation::Created))
+            .collect();
+        let mut merged: Vec<_> = (10..=14).map(merged_row).collect();
+        merged[2].pull_request.as_mut().unwrap().title = "Bound the Retry budget".into();
+        let checkout = worktree("/repo/docs-locale", None);
+        let mut work: Vec<Work<'_>> = open
+            .iter()
+            .chain(&merged)
+            .map(|row| Work::PullRequest {
+                row,
+                worktree: None,
+            })
+            .collect();
+        work.push(Work::Worktree(&checkout));
+        // The query arrives lowercased, and matches the folded #12.
+        assert_eq!(labels(&entries(&work, None, Some("retry"), false)), ["#12"]);
+        // Digits, with or without #, find a number by its start.
+        assert_eq!(
+            labels(&entries(&work, None, Some("#1"), false)),
+            ["#1", "#10", "#11", "#12", "#13", "#14"]
+        );
+        assert_eq!(labels(&entries(&work, None, Some("13"), false)), ["#13"]);
+        // A worktree by its branch or folder.
+        assert_eq!(
+            entries(&work, None, Some("docs-loc"), false).len(),
+            1,
+            "the worktree, by its folder"
+        );
+        assert!(entries(&work, None, Some("nothing like it"), false).is_empty());
+    }
+
+    #[test]
+    fn a_worktree_with_its_pull_request_is_one_row() {
+        let mut state = State::default();
+        let conversation = TerminalId::new();
+        state.retarget(Some(conversation));
+        state.update(
+            with_worktrees(
+                conversation,
+                1,
+                vec![row(7, Relation::Created)],
+                vec![
+                    worktree("/repo/fix", Some(7)),
+                    worktree("/repo/notes", None),
+                ],
+            ),
+            &Observations::default(),
+        );
+        let work = state.work(None, &|_| true);
+        assert_eq!(work.len(), 2, "{work:?}");
+        assert!(work.iter().any(|work| matches!(
+            work,
+            Work::PullRequest { row, worktree: Some(worktree) }
+                if row.number == 7 && worktree.path == Path::new("/repo/fix")
+        )));
+        assert!(
+            work.iter()
+                .any(|work| matches!(work, Work::Worktree(worktree) if worktree.path == Path::new("/repo/notes")))
+        );
+    }
+
     #[test]
     fn releasing_after_a_work_row_moves_does_not_choose_the_row_that_replaced_it() {
         use cosmic::iced::{
@@ -2300,18 +2627,20 @@ mod tests {
         let docs = worktree("/docs", None);
         let cache = worktree("/cache", None);
         let render = |work: &[Work<'_>]| {
-            view(
+            let entries: Vec<Entry<'_>> = work.iter().copied().map(Entry::Work).collect();
+            let (rows, _) = view(
                 card,
                 &state,
                 &choices,
-                work,
+                &entries,
                 None,
                 false,
                 false,
                 &|_| true,
                 &|_, _| false,
                 &|_| None,
-            )
+            );
+            crate::interaction::keyed_list_rows_with_spacing(rows, ROW_SPACING)
         };
         let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
         let viewport = Rectangle::with_size(Size::new(260.0, 400.0));
@@ -2424,11 +2753,12 @@ mod tests {
                 &Observations::default(),
             );
             let work = state.work(None, &|_| true);
-            let mut element = view(
+            let entries: Vec<Entry<'_>> = work.iter().copied().map(Entry::Work).collect();
+            let (rows, _) = view(
                 card,
                 &state,
                 &choices,
-                &work,
+                &entries,
                 None,
                 false,
                 false,
@@ -2436,6 +2766,7 @@ mod tests {
                 &|_, _| true,
                 &|_| None,
             );
+            let mut element = crate::interaction::keyed_list_rows_with_spacing(rows, ROW_SPACING);
             let mut tree = Tree::new(&element);
             let node = element.as_widget_mut().layout(
                 &mut tree,
@@ -2484,32 +2815,32 @@ mod tests {
                 subtitle_num.y >= resting.y + resting.height - 0.5,
                 "number {subtitle_num:?} sits on the second line below title {resting:?}"
             );
-            assert!(
-                (subtitle_num.x - resting.x).abs() < 0.5,
-                "number {subtitle_num:?} aligns on the title column {resting:?}"
-            );
             let content_end = row.x + row.width - list::INSET;
-            if marked {
-                assert!(
-                    resting.x + resting.width < content_end - design::COMPACT_ICON_SIZE as f32,
-                    "{title:?} {resting:?} runs under its checks mark"
-                );
-            } else {
-                assert!(
-                    (resting.x + resting.width - content_end).abs() < 0.5,
-                    "{title:?} {resting:?} takes the full row up to {content_end}"
-                );
-            }
+            assert!(
+                (subtitle_num.x + subtitle_num.width - content_end).abs() < 0.5,
+                "number {subtitle_num:?} ends the second line at {content_end}"
+            );
+            // Its marks are on the second line, so the title, marked or
+            // not, runs the full row.
+            let _ = marked;
+            assert!(
+                (resting.x + resting.width - content_end).abs() < 0.5,
+                "{title:?} {resting:?} takes the full row up to {content_end}"
+            );
             if has_diff {
                 let added = added.expect("added LOC shown on second line");
                 let removed = removed.expect("removed LOC shown on second line");
                 assert!(
-                    added.x >= subtitle_num.x + subtitle_num.width,
-                    "LOC {added:?} follows number {subtitle_num:?}"
+                    (added.x - resting.x).abs() < 0.5,
+                    "LOC {added:?} leads the second line under the title {resting:?}"
                 );
                 assert!(
                     removed.x >= added.x + added.width,
                     "removed LOC {removed:?} follows added LOC {added:?}"
+                );
+                assert!(
+                    subtitle_num.x >= removed.x + removed.width,
+                    "number {subtitle_num:?} follows the LOC {removed:?}"
                 );
             } else {
                 assert!(added.is_none() && removed.is_none());
@@ -2884,14 +3215,16 @@ mod tests {
             additions: 8,
             deletions: 17,
         });
+        draft.changed_files = Some(4);
         let work = Work::PullRequest {
             row: &draft,
             worktree: Some(&checked_out),
         };
         let parts = row_parts(list, 0, work, &|_| true);
         assert_eq!(
-            parts.faint, None,
-            "title line is not crammed with PR number"
+            parts.files,
+            Some((4, "4 files changed".to_owned())),
+            "the pull request's files are counted on the second line, not the worktree's"
         );
         assert_eq!(
             parts.subtitle_number.as_deref(),
@@ -2916,18 +3249,18 @@ mod tests {
         assert!(parts.uncommitted_mark, "its worktree's changes are a mark");
         assert_eq!(
             parts.described(work, false, false),
-            "Show Change 9, draft, #9, Checks: 1 running, Review required, \
-             2 uncommitted changes, +8 −17, +120 −30 lines in the pull request"
+            "Show Change 9, draft, #9, 4 files changed, Checks: 1 running, \
+             Review required, 2 uncommitted changes, +8 −17, +120 −30 lines in the pull request"
         );
         assert_eq!(
             parts.described(work, true, false),
             "Change 9, draft, #9, shown below, press to list its checks, \
-             Checks: 1 running, Review required, 2 uncommitted changes, +8 −17, +120 −30 lines in the pull request"
+             4 files changed, Checks: 1 running, Review required, 2 uncommitted changes, +8 −17, +120 −30 lines in the pull request"
         );
         assert_eq!(
             parts.described(work, true, true),
             "Change 9, draft, #9, shown below, press to hide its checks, \
-             Checks: 1 running, Review required, 2 uncommitted changes, +8 −17, +120 −30 lines in the pull request"
+             4 files changed, Checks: 1 running, Review required, 2 uncommitted changes, +8 −17, +120 −30 lines in the pull request"
         );
 
         // A merged one lists no checks, so pressing it unfolds nothing.
@@ -3009,9 +3342,12 @@ mod tests {
             listed.described(work, true, false),
             "repo/notes, shown below, 1 uncommitted change"
         );
-        // A lone worktree says its changes in faint text after its name,
+        // A lone worktree counts its uncommitted files on its second line,
         // in full on hover, rather than marking them.
-        assert_eq!(listed.faint.as_deref(), Some("1 uncommitted"));
+        assert_eq!(
+            listed.files,
+            Some((1, "1 file with uncommitted changes".to_owned()))
+        );
         assert_eq!(listed.faint_tip.as_deref(), Some("1 uncommitted change"));
         assert!(!listed.uncommitted_mark);
         assert!(
@@ -3025,7 +3361,8 @@ mod tests {
         let mut clean = edited.clone();
         clean.changed_paths = Some(0);
         assert_eq!(uncommitted(&clean), None);
-        assert_eq!(uncommitted_count(&clean), None);
+        let clean_parts = row_parts(list, 0, Work::Worktree(&clean), &|_| true);
+        assert_eq!(clean_parts.files, None);
     }
 
     #[test]

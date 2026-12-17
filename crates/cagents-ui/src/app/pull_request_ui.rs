@@ -51,6 +51,21 @@ pub enum Action {
     /// Open a row's worktree in the file manager, or in a device window,
     /// in the device's files.
     OpenFolder(PathBuf),
+    /// Show or fold the merged pull requests `card`'s Work list folds into
+    /// one row.
+    ToggleMerged(CardId),
+    /// Open `card`'s Work search, or close it while it is open and empty,
+    /// from the Work header's search button.
+    SearchWork(CardId),
+    /// The text of `card`'s Work search changed.
+    SearchWorkInput {
+        card: CardId,
+        query: String,
+    },
+    /// The keyboard left `card`'s Work search: an empty one closes.
+    SearchWorkLeft(CardId),
+    /// Escape in `card`'s Work search: clear and close it.
+    CloseWorkSearch(CardId),
     /// Open the page of the candidate filed from a row's worktree.
     OpenCandidate(crate::candidates::CandidateId),
     /// What the store held of the conversations' lists, read after the
@@ -155,6 +170,47 @@ impl WorkScope {
     }
 }
 
+/// Where pressing a piece of work opens it for review.
+#[derive(Debug)]
+enum Review {
+    /// The review pane, on the pull request in the open project that has it.
+    PullRequest { project: ProjectId, number: u64 },
+    /// The diff editor, on a worktree's change.
+    Change(sidebar::SidebarAction),
+}
+
+/// Where `key` opens for review: a pull request `reviewable` in a project,
+/// or a worktree whose changes, as `digest` reads them, have a change to
+/// start a review at. `None` for work with neither.
+fn review_route(
+    key: &WorkKey,
+    reviewable: impl FnOnce(&GitHubRepoKey, u64) -> Option<ProjectId>,
+    digest: impl FnOnce(&std::path::Path) -> Option<sidebar::ChangesDigest>,
+) -> Option<Review> {
+    match key {
+        WorkKey::PullRequest { repository, number } => {
+            reviewable(repository, *number).map(|project| Review::PullRequest {
+                project,
+                number: *number,
+            })
+        }
+        WorkKey::Worktree(path) => {
+            let digest = digest(path)?;
+            let (area, path) = digest.first?;
+            Some(Review::Change(sidebar::SidebarAction::OpenChange {
+                key: digest.key,
+                path,
+                area,
+            }))
+        }
+    }
+}
+
+/// The control ID of `card`'s Work search field.
+pub(super) fn work_search_id(card: CardId) -> widget::Id {
+    super::card_control_id(card, "inspector.work.search")
+}
+
 /// Above and below the Work and Mentioned sections' lists.
 pub(super) const WORK_LIST_PADDING: f32 = space::XS;
 
@@ -179,6 +235,9 @@ pub struct State {
     conversations: HashMap<CardId, conversation::State>,
     /// The work chosen in each conversation, whichever pane chose it.
     choices: conversation::Choices,
+    /// The text of each pane's open Work search, empty while it waits for
+    /// some.
+    searches: HashMap<CardId, String>,
 }
 
 impl State {
@@ -310,7 +369,59 @@ impl Cagents {
             Action::MemoryLoaded(Err(failure)) => self.pull_request_memory.load_failed(failure),
             Action::SaveMemory => self.pull_request_memory.save(),
             Action::MemorySaved(saved) => self.pull_request_memory.saved(saved),
-            Action::Choose { card, key } => self.show_work(card, key, true),
+            Action::Choose { card, key } => {
+                let review = self.review_work(card, &key);
+                Task::batch([self.show_work(card, key, true), review])
+            }
+            Action::ToggleMerged(_) => {
+                self.context_sections.merged_shown = !self.context_sections.merged_shown;
+                self.save_settings_task(false)
+            }
+            Action::SearchWork(card) => {
+                let searches = &mut self.pull_request_inspector.searches;
+                if searches.get(&card).is_some_and(String::is_empty) {
+                    searches.remove(&card);
+                    return Task::none();
+                }
+                searches.entry(card).or_default();
+                // Searching a folded Work section opens it.
+                let open = if self
+                    .context_sections
+                    .is_open(context_sections::Section::Work)
+                {
+                    Task::none()
+                } else {
+                    self.context_sections
+                        .set_open(context_sections::Section::Work, true);
+                    self.save_settings_task(false)
+                };
+                Task::batch([
+                    open,
+                    iced::widget::operation::focus(work_search_id(card)).map(cosmic::Action::App),
+                ])
+            }
+            Action::SearchWorkInput { card, query } => {
+                self.pull_request_inspector.searches.insert(card, query);
+                Task::none()
+            }
+            Action::SearchWorkLeft(card) => {
+                let searches = &mut self.pull_request_inspector.searches;
+                if searches
+                    .get(&card)
+                    .is_some_and(|query| query.trim().is_empty())
+                {
+                    searches.remove(&card);
+                }
+                Task::none()
+            }
+            Action::CloseWorkSearch(card) => {
+                self.pull_request_inspector.searches.remove(&card);
+                iced::widget::operation::focus(context_sections::section_header_id(
+                    card,
+                    context_sections::Section::Work,
+                ))
+                .map(cosmic::Action::App)
+            }
             Action::ShowChanges { card, key } => {
                 let show = self.show_work(card, key, false);
                 if self.active_folder_scope() {
@@ -373,6 +484,32 @@ impl Cagents {
             })?
             .id;
         self.pull_request_target(project, number).map(|_| project)
+    }
+
+    /// Opens `key`'s work where it is reviewed, as its row's press does: a
+    /// pull request in the review pane, when the settings send pull requests
+    /// there and an open project's GitHub state lists it, and a worktree's
+    /// uncommitted changes in the diff editor, from the change a review of
+    /// them starts at. Work with neither opens nothing more; its changes
+    /// still show beneath its row.
+    fn review_work(&mut self, card: CardId, key: &WorkKey) -> Task<Message> {
+        let route = review_route(
+            key,
+            |repository, number| self.reviewable_project(repository, number),
+            |path| {
+                let worktree = self.sidebar_model.worktree_at(path)?;
+                self.changes_digest_for(card, self.source_control_model(&worktree)?)
+            },
+        );
+        match route {
+            Some(Review::PullRequest { project, number }) => {
+                self.review_pull_request(project, number)
+            }
+            Some(Review::Change(open)) => {
+                Task::done(cosmic::Action::App(Message::InspectorSidebar(card, open)))
+            }
+            None => Task::none(),
+        }
     }
 
     /// Shows `key`'s changes and files in `card`'s inspector, focusing the
@@ -486,6 +623,10 @@ impl Cagents {
         {
             conversations.retain(|card, _| self.workspace.card(*card).is_some());
         }
+        let workspace = &self.workspace;
+        self.pull_request_inspector
+            .searches
+            .retain(|card, _| workspace.card(*card).is_some());
     }
 
     /// The worktree `card`'s conversation runs in, as Projects knows it.
@@ -670,26 +811,82 @@ impl Cagents {
         }
     }
 
-    /// `card`'s Work section's list.
-    pub(super) fn work_section(&self, card: CardId, summary: &WorkSummary) -> Element<'_, Message> {
-        self.work_list(card, summary, false)
-    }
-
-    /// `card`'s Mentioned section's list.
-    pub(super) fn mentioned_section(
-        &self,
+    /// `card`'s Work section's list, with `inline`, what the shown work's
+    /// changes and files are, beneath its row.
+    pub(super) fn work_section<'a>(
+        &'a self,
         card: CardId,
         summary: &WorkSummary,
-    ) -> Element<'_, Message> {
-        self.work_list(card, summary, true)
+        inline: Option<Element<'a, Message>>,
+    ) -> Element<'a, Message> {
+        self.work_list(card, summary, false, inline)
     }
 
-    fn work_list(
+    /// `card`'s Mentioned section's list, with `inline` as for
+    /// [`Self::work_section`].
+    pub(super) fn mentioned_section<'a>(
+        &'a self,
+        card: CardId,
+        summary: &WorkSummary,
+        inline: Option<Element<'a, Message>>,
+    ) -> Element<'a, Message> {
+        self.work_list(card, summary, true, inline)
+    }
+
+    /// Whether `summary`'s shown work is a row of `card`'s Work list or of
+    /// its Mentioned list, `mentions`, as drawn now, so its changes go
+    /// beneath that row.
+    pub(super) fn lists_shown_work(
         &self,
         card: CardId,
         summary: &WorkSummary,
         mentions: bool,
-    ) -> Element<'_, Message> {
+    ) -> bool {
+        let (Some(conversation), Some(shown)) = (
+            self.pull_request_inspector.conversation(card),
+            summary.shown.as_ref(),
+        ) else {
+            return false;
+        };
+        let here = self.inspected_here(card);
+        let openable = |path: &std::path::Path| self.lists_worktree(path);
+        let rows = if mentions {
+            conversation.mentioned(self.settings.show_mentioned_pull_requests)
+        } else {
+            conversation.work(here.as_deref(), &openable)
+        };
+        let query = self.work_query(card);
+        conversation::entries(
+            &rows,
+            Some(shown),
+            query.as_deref(),
+            self.context_sections.merged_shown,
+        )
+        .iter()
+        .any(|entry| matches!(entry, conversation::Entry::Work(work) if work.key() == *shown))
+    }
+
+    /// `card`'s Work search, lowercased, while it holds text.
+    fn work_query(&self, card: CardId) -> Option<String> {
+        self.pull_request_inspector
+            .searches
+            .get(&card)
+            .map(|query| query.trim().to_lowercase())
+            .filter(|query| !query.is_empty())
+    }
+
+    /// Whether `card`'s Work search is open.
+    pub(super) fn work_search_open(&self, card: CardId) -> bool {
+        self.pull_request_inspector.searches.contains_key(&card)
+    }
+
+    fn work_list<'a>(
+        &'a self,
+        card: CardId,
+        summary: &WorkSummary,
+        mentions: bool,
+        inline: Option<Element<'a, Message>>,
+    ) -> Element<'a, Message> {
         let Some(conversation) = self.pull_request_inspector.conversation(card) else {
             return iced::widget::Space::new().into();
         };
@@ -701,11 +898,18 @@ impl Cagents {
         } else {
             conversation.work(here.as_deref(), &openable)
         };
-        let list = conversation::view(
+        let query = (!mentions).then(|| self.work_query(card)).flatten();
+        let entries = conversation::entries(
+            &rows,
+            summary.shown.as_ref(),
+            query.as_deref(),
+            self.context_sections.merged_shown,
+        );
+        let (rows, after_shown) = conversation::view(
             card,
             conversation,
             &self.pull_request_inspector.choices,
-            &rows,
+            &entries,
             summary.shown.as_ref(),
             self.context_sections
                 .is_open(context_sections::Section::Workspace),
@@ -718,13 +922,61 @@ impl Cagents {
                     .map(conversation::CandidateLink::of)
             },
         );
+        let mut rows: Vec<([u8; 32], Element<'a, Message>)> = rows
+            .into_iter()
+            .map(|(key, row)| (key, row.map(Message::PullRequestUi)))
+            .collect();
+        if let (Some(at), Some(inline)) = (after_shown, inline) {
+            rows.insert(at, (*blake3::hash(b"shown changes").as_bytes(), inline));
+        }
+        let mut column = widget::column::with_capacity(2).width(Length::Fill);
+        if !mentions && let Some(text) = self.pull_request_inspector.searches.get(&card) {
+            column = column.push(self.work_search_field(card, text));
+            if query.is_some() && entries.is_empty() {
+                column = column.push(
+                    widget::container(
+                        design::caption("No work matches")
+                            .class(cosmic::theme::Text::Custom(design::muted_text)),
+                    )
+                    .padding([space::XS, design::list::INSET]),
+                );
+            }
+        }
         // At its own height: the inspector card scrolls it with the
         // sections around it.
-        let content: Element<'_, Action> = widget::container(list)
+        column = column.push(crate::interaction::keyed_list_rows_with_spacing(
+            rows,
+            conversation::ROW_SPACING,
+        ));
+        widget::container(column)
             .padding(design::list::scroll_padding(WORK_LIST_PADDING))
             .width(Length::Fill)
-            .into();
-        content.map(Message::PullRequestUi)
+            .into()
+    }
+
+    /// `card`'s Work search field, holding `text`: Escape clears and closes
+    /// it, and leaving it empty closes it.
+    fn work_search_field<'a>(&self, card: CardId, text: &'a str) -> Element<'a, Message> {
+        let message = move |action: Action| Message::PullRequestUi(action);
+        let mut input = crate::ui_controls::field::search("Search work", text)
+            .id(work_search_id(card))
+            .on_unfocus(message(Action::SearchWorkLeft(card)))
+            .width(Length::Fill);
+        if !text.is_empty() {
+            input = input.trailing_icon(crate::ui_controls::field::clear(message(
+                Action::SearchWorkInput {
+                    card,
+                    query: String::new(),
+                },
+            )));
+        }
+        let input = input.on_input(move |query| message(Action::SearchWorkInput { card, query }));
+        widget::container(crate::interaction::focused_escape(input, move || {
+            message(Action::CloseWorkSearch(card))
+        }))
+        .padding(Padding::ZERO.bottom(space::XS))
+        .width(Length::Fill)
+        .into()
     }
 }
 
@@ -835,6 +1087,7 @@ mod tests {
                         observed_at_unix_ms: None,
                         diff: None,
                         checks: Vec::new(),
+                        changed_files: None,
                     })
                     .collect(),
                 transcript: crate::work::TranscriptCoverage::Complete,
@@ -843,6 +1096,111 @@ mod tests {
             }),
             first,
         })
+    }
+
+    #[test]
+    fn pressing_work_opens_it_where_it_is_reviewed() {
+        use crate::repository::{ChangeArea, RepoPath};
+        let repository = GitHubRepoKey::new("github.com", None, "me", "repo").unwrap();
+        let project = ProjectId::new();
+        let pull_request = WorkKey::PullRequest {
+            repository: repository.clone(),
+            number: 7,
+        };
+        let no_digest = |_: &std::path::Path| -> Option<sidebar::ChangesDigest> {
+            panic!("a pull request reads no worktree")
+        };
+        assert!(matches!(
+            review_route(&pull_request, |_, number| (number == 7).then_some(project), no_digest),
+            Some(Review::PullRequest { project: opened, number: 7 }) if opened == project
+        ));
+        assert!(
+            review_route(&pull_request, |_, _| None, no_digest).is_none(),
+            "one no open project has, or with pull requests opened in the browser, only shows"
+        );
+        let checkout = PathBuf::from("/repo/notes");
+        let key = sidebar::ActiveWorktreeKey {
+            project_id: project,
+            worktree_id: crate::model::WorktreeId::new(),
+            canonical_path: checkout.clone(),
+        };
+        let first = RepoPath::from_bytes(b"src/cache.rs").unwrap();
+        let digest = |first: Option<(ChangeArea, RepoPath)>| sidebar::ChangesDigest {
+            key: key.clone(),
+            files: 1,
+            added: 8,
+            removed: 0,
+            unmeasured: 0,
+            untracked: 0,
+            untracked_omitted: false,
+            chat: None,
+            first,
+            next: sidebar::NextStep::Commit,
+            branch: sidebar::NextStep::Publish,
+        };
+        let worktree = WorkKey::Worktree(checkout.clone());
+        let opened = review_route(
+            &worktree,
+            |_, _| panic!("a worktree is no pull request"),
+            |path| {
+                assert_eq!(path, checkout);
+                Some(digest(Some((ChangeArea::Unstaged, first.clone()))))
+            },
+        );
+        assert!(matches!(
+            opened,
+            Some(Review::Change(sidebar::SidebarAction::OpenChange { key: opened, path, area: ChangeArea::Unstaged }))
+                if opened == key && path == first
+        ));
+        assert!(
+            review_route(&worktree, |_, _| None, |_| Some(digest(None))).is_none(),
+            "a clean worktree has nothing to review"
+        );
+        assert!(
+            review_route(&worktree, |_, _| None, |_| None).is_none(),
+            "nor one whose changes are not read"
+        );
+    }
+
+    /// The chosen work's changes sit beneath its row, rather than in a
+    /// Workspace section repeating it, only while the list draws that row:
+    /// not when a search leaves it out, nor when the merged pull requests
+    /// fold away, which they never do to the chosen one.
+    #[test]
+    fn the_chosen_work_is_listed_while_its_row_is_drawn() {
+        let (
+            mut app,
+            Panes {
+                conversation, chat, ..
+            },
+        ) = conversation_app();
+        app.sync_pull_request_inspector();
+        let rows = [(4, Relation::Created), (5, Relation::Pushed)];
+        drop(app.handle_pull_request_ui(listed(conversation, 1, &rows, true)));
+        let lists = |app: &Cagents| app.lists_shown_work(chat, &app.work_summary(chat), false);
+        drop(app.handle_pull_request_ui(Action::Choose {
+            card: chat,
+            key: WorkKey::PullRequest {
+                repository: GitHubRepoKey::new("listed-inspector.invalid", None, "o", "r").unwrap(),
+                number: 5,
+            },
+        }));
+        assert!(lists(&app), "its changes go beneath #5");
+        drop(app.handle_pull_request_ui(Action::SearchWorkInput {
+            card: chat,
+            query: "#4".into(),
+        }));
+        assert!(
+            !lists(&app),
+            "a search without #5 leaves its changes a section of their own"
+        );
+        drop(app.handle_pull_request_ui(Action::SearchWorkInput {
+            card: chat,
+            query: "#5".into(),
+        }));
+        assert!(lists(&app));
+        drop(app.handle_pull_request_ui(Action::CloseWorkSearch(chat)));
+        assert!(lists(&app));
     }
 
     /// The work chosen in a conversation belongs to the conversation, not
