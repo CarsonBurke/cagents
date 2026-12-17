@@ -8,7 +8,7 @@ use cagents::{
     control::{ControlClient, ControlError, unexpected_response},
     model::TerminalId,
     terminal_ipc::{ClientRequest, ServerMessage, ServerResponse},
-    work::{Board, Column, ConversationPullRequests, ItemKey, Request, Response, Scope},
+    work::{Board, Column, ConversationPullRequests, ItemKey, Request, Response},
 };
 
 /// How long a board may wait on its first scan or a fresh rescan, on top of
@@ -25,20 +25,6 @@ pub fn request(
         ServerResponse::Work(response) => Ok(response),
         response => Err(unexpected_response("Work board", &response)),
     }
-}
-
-/// Rescans every open project and polls for pull requests. Watching
-/// connections receive the resulting board as well.
-pub fn refresh_work_board(client: &mut ControlClient) -> Result<(), ControlError> {
-    request(
-        client,
-        Request::Board {
-            scope: Scope::All,
-            fresh: true,
-        },
-        FRESH_BOARD_TIMEOUT,
-    )
-    .map(drop)
 }
 
 /// Pins the exact card selected on the board and returns the saved revision.

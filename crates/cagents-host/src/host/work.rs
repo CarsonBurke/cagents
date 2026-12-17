@@ -63,9 +63,13 @@ const SCAN_RETRY: Duration = Duration::from_secs(30);
 /// every other worktree and the worktree list.
 const ACTIVE_POLL: Duration = Duration::from_secs(15);
 const IDLE_POLL: Duration = Duration::from_secs(120);
-/// A window that starts watching the board has every worktree whose files
-/// are not watched read again once its status is this old.
-const SHOWN_STALE: Duration = Duration::from_secs(15 * 60);
+/// A window that starts watching the board, as it comes into view or its
+/// window regains focus, has every worktree whose files are not watched read
+/// again once its status is this old, so the board a person looks at is
+/// current without a rescan they ask for. A project whose bookkeeping cannot
+/// be watched reads every worktree at this cadence all the time; this reads
+/// only the unwatched ones, and only when someone looks.
+const SHOWN_STALE: Duration = IDLE_POLL;
 const SESSION_SAMPLE: Duration = Duration::from_secs(15);
 /// While a window watches the board, sessions are sampled this often, so a
 /// card's session state follows within it.
@@ -701,6 +705,24 @@ impl Shared {
                 ..git_watch::Change::default()
             },
         })
+    }
+
+    /// Brings each project's GitHub poll that is backing off after failures
+    /// forward to one watched interval after the last attempt, as a window
+    /// starts watching the board: someone coming back to look is the moment
+    /// an outage that has ended should stop showing, and the interval keeps
+    /// a window that comes and goes from asking a failing GitHub more often
+    /// than a watched board polls a healthy one. A rate limit keeps its
+    /// reset, which GitHub named.
+    fn retry_failed_polls(&mut self) {
+        for tracked in self.projects.values_mut() {
+            if tracked.failures == 0 || tracked.paused() || tracked.forge == Forge::NotGitHub {
+                continue;
+            }
+            if let Some(last) = tracked.last_poll {
+                tracked.next_poll = tracked.next_poll.min(last + forge::WATCHED_INTERVAL);
+            }
+        }
     }
 
     /// Asks for a read of each worktree whose files are not watched and
@@ -1554,6 +1576,7 @@ impl Handle {
         let stale = {
             let mut shared = self.shared();
             shared.set_watching(true);
+            shared.retry_failed_polls();
             shared.read_stale(Instant::now())
         };
         if stale {
@@ -3237,6 +3260,43 @@ mod tests {
         assert!(tracked.read(false));
         assert_eq!(tracked.next_poll, last + forge::interval(true, 2));
         assert!(!tracked.poll_requested);
+    }
+
+    /// A window that starts watching brings a failing poll forward to one
+    /// watched interval after its last attempt, however far its backoff had
+    /// grown, but never ahead of a rate limit's reset or a healthy deadline.
+    #[test]
+    fn a_window_coming_to_look_retries_a_failing_poll_but_not_a_rate_limit() {
+        let handle = polling_handle();
+        let mut shared = handle.shared();
+        let last = Instant::now() - forge::WATCHED_INTERVAL;
+        let failing = shared.track(Path::new("/fixture/failing"), "failing", 0, None);
+        failing.last_poll = Some(last);
+        failing.failures = 6;
+        failing.next_poll = last + forge::interval(true, 6);
+        let limited = shared.track(Path::new("/fixture/limited"), "limited", 1, None);
+        limited.last_poll = Some(last);
+        limited.paused_until = Some(crate::github::polling::now() + 600);
+        limited.next_poll = pause_ends(limited.paused_until.unwrap());
+        let limited_deadline = limited.next_poll;
+        let healthy = shared.track(Path::new("/fixture/healthy"), "healthy", 2, None);
+        healthy.last_poll = Some(last);
+        healthy.next_poll = last + forge::interval(true, 0);
+        let healthy_deadline = healthy.next_poll;
+        shared.retry_failed_polls();
+        let project = |path: &str| &shared.projects[Path::new(path)];
+        assert_eq!(
+            project("/fixture/failing").next_poll,
+            last + forge::WATCHED_INTERVAL
+        );
+        assert_eq!(
+            project("/fixture/failing").failures,
+            6,
+            "the backoff resumes if it fails again"
+        );
+        assert!(!project("/fixture/failing").poll_requested);
+        assert_eq!(project("/fixture/limited").next_poll, limited_deadline);
+        assert_eq!(project("/fixture/healthy").next_poll, healthy_deadline);
     }
 
     fn rate_limited(reset_in: Duration) -> forge::Outcome {

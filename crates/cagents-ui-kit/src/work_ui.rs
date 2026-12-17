@@ -229,9 +229,6 @@ pub enum Action {
     /// The card filter; [`SearchEvent::Open`] is also Find in pane.
     Filter(SearchEvent),
     Layout(Layout),
-    /// Rescans every project and polls GitHub now.
-    Refresh,
-    Refreshed(uuid::Uuid, Result<(), String>),
     /// The card's main action: its worktree, else its pull request.
     Open(CardRef, Option<Destination>),
     /// Opens a card's actions from its actions control, or closes them.
@@ -251,17 +248,13 @@ impl Action {
     /// Whether the action arrives without the user doing anything, so it
     /// must not count as interaction with the window.
     pub fn background(&self) -> bool {
-        matches!(
-            self,
-            Self::Watched(..) | Self::Tick | Self::Refreshed(..) | Self::Pinned(..)
-        )
+        matches!(self, Self::Watched(..) | Self::Tick | Self::Pinned(..))
     }
 }
 
 /// What only the application can do for this pane.
 #[derive(Debug, Clone)]
 pub enum Effect {
-    Refresh(uuid::Uuid),
     /// Put the keyboard on this control.
     Focus(widget::Id),
     /// Hand the keyboard back to this control, which opened a popover just
@@ -324,9 +317,8 @@ pub struct State {
     /// Whether the card's menu opened from a right click on the card,
     /// rather than from its actions control.
     menu_from_card: bool,
-    refreshing: Option<uuid::Uuid>,
     pins: HashMap<CardRef, Pin>,
-    /// The last refresh or pin that failed.
+    /// The last pin that failed.
     error: Option<String>,
     now_unix_ms: u64,
     /// The moment the pull requests' states were last held to (see
@@ -586,22 +578,6 @@ impl State {
                 self.fold_filter_off_board();
                 None
             }
-            Action::Refresh => {
-                if self.refreshing.is_some() {
-                    return None;
-                }
-                let operation = uuid::Uuid::new_v4();
-                self.refreshing = Some(operation);
-                self.error = None;
-                Some(Effect::Refresh(operation))
-            }
-            Action::Refreshed(operation, result) if self.refreshing == Some(operation) => {
-                self.refreshing = None;
-                if let Err(error) = result {
-                    self.error = Some(error);
-                }
-                None
-            }
             Action::Open(card, destination) => {
                 if primary_destination(self.item(&card)?) != destination {
                     return None;
@@ -739,7 +715,7 @@ impl State {
                 self.apply_pins();
                 effect
             }
-            Action::Rendered(..) | Action::Watched(..) | Action::Refreshed(..) => None,
+            Action::Rendered(..) | Action::Watched(..) => None,
         }
     }
 
@@ -1014,20 +990,6 @@ impl State {
         shortcuts: &'a crate::settings::KeyboardShortcuts,
     ) -> Element<'a, Action> {
         let layout = layout_switch(self.layout, !self.hides_candidates);
-        let refresh: Element<'_, Action> = if self.refreshing.is_some() {
-            crate::interaction::tooltip(
-                widget::container(crate::ui_controls::activity_spinner(
-                    14.0,
-                    design::muted_color,
-                ))
-                .center(Length::Fixed(design::PRIMARY_CONTROL_SIZE)),
-                "Rescanning projects and polling GitHub…",
-            )
-        } else {
-            icon_button(Icon::Refresh, "Rescan projects and poll GitHub")
-                .on_press_maybe(self.board.is_some().then_some(Action::Refresh))
-                .into()
-        };
         // The filter is the toolbar's one flexible element, between the
         // picker and the layout switch.
         let filter = self.filter.view(
@@ -1041,7 +1003,6 @@ impl State {
             .push(self.scope_picker())
             .push_flexible(filter, crate::ui_controls::search_toggle::MIN_WIDTH)
             .push(layout)
-            .push(refresh)
             .spacing(space::S)
             .line_spacing(space::XS)
             .line_height(design::PRIMARY_CONTROL_SIZE);
@@ -1164,7 +1125,7 @@ impl State {
             ));
         }
         if let Some(error) = &self.error {
-            // A refresh or a pin the user asked for, which they may retry.
+            // A pin the user asked for, which they may make again.
             parts.push(
                 widget::container(notice(error.clone(), design::warning_text))
                     .width(Length::FillPortion(1))
@@ -3142,12 +3103,14 @@ mod tests {
             state.pane(),
             Watch::Lost("the daemon closed the socket".into()),
         ));
-        let Some(Effect::Refresh(operation)) = state.update(Action::Refresh) else {
-            panic!("refresh")
+        let card = CardRef::of(&state.board.as_ref().unwrap().items[0]);
+        let Some(Effect::Pin { ticket, .. }) = state.update(Action::Pin(card, Some(Column::Stale)))
+        else {
+            panic!("pin")
         };
-        state.update(Action::Refreshed(
-            operation,
-            Err("GitHub did not answer the refresh".into()),
+        state.update(Action::Pinned(
+            ticket,
+            Err("The daemon did not save the pin".into()),
         ));
         let laid_out = laid_out(state.status().unwrap(), 400.0);
         let bounds = |wanted: &str| {
@@ -3167,7 +3130,7 @@ mod tests {
         // The summary fades in what is left, and the error beside it too.
         let summary = bounds(&format!("Pull requests may be out of date: {RATE_LIMIT}"));
         assert!(summary.width > 0.0, "{laid_out:?}");
-        assert!(bounds("GitHub did not answer the refresh").width > 0.0);
+        assert!(bounds("The daemon did not save the pin").width > 0.0);
     }
 
     #[test]
@@ -3685,9 +3648,6 @@ mod tests {
         let original = board(vec![a.clone(), b.clone()]);
         connected(&mut state, 1, original.clone());
         let pane = state.pane();
-        let Some(Effect::Refresh(refresh)) = state.update(Action::Refresh) else {
-            panic!("refresh")
-        };
         a.worktree.as_mut().unwrap().path = "/repos/replacement".into();
         watched(&mut state, 2, board(vec![a, b.clone()]));
         assert!(
@@ -3705,9 +3665,6 @@ mod tests {
 
         state.reset();
         connected(&mut state, 1, board(vec![b]));
-        let Some(Effect::Refresh(current)) = state.update(Action::Refresh) else {
-            panic!("new refresh")
-        };
         state.update(Action::Watched(
             pane,
             Watch::Board {
@@ -3716,13 +3673,11 @@ mod tests {
                 first: true,
             },
         ));
-        state.update(Action::Refreshed(refresh, Err("old refresh".into())));
         state.update(Action::Rendered(
             pane,
             Box::new(Action::Scope(Some(other.project.clone()))),
         ));
         state.update(Action::Scope(Some(card.project)));
-        assert_eq!(state.refreshing, Some(current));
         assert!(state.scope.is_none());
         assert!(state.error.is_none());
         assert_eq!(state.visible().count(), 1);
