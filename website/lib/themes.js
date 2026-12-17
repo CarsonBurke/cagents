@@ -129,33 +129,163 @@ const terminalColours = ({ fg, bg, ansi }) => ({
   "term-blue": ansi[4], "term-magenta": ansi[5], "term-cyan": ansi[6],
 });
 
+// --- Edit cards' colours ---------------------------------------------------
+//
+// How the app colours an edit card's lines (diff_view.rs's DiffPalette and
+// styled_line_spans): an added or removed row is the surface mixed 22% of
+// the way toward the success or destructive colour, a replaced line's
+// changed words lie on that tint mixed a further 24% (18% on a light theme)
+// toward it, and each token's syntax colour, or the theme's text where its
+// syntax gives none, moves toward black or white only as far as it takes to
+// read at 4.5:1 on whichever ground it is drawn on.
+
+const TEXT_CONTRAST = 4.5;
+const rgb = (colour) => channels(colour).map((channel) => channel / 255);
+const hexOf = (values) => `#${values.map((value) => Math.round(Math.min(Math.max(value, 0), 1) * 255).toString(16).padStart(2, "0")).join("")}`;
+// `over` mixed into `under` by `amount`, in sRGB, as design::mix does.
+const mixed = (under, over, amount) => under.map((channel, index) => channel * (1 - amount) + over[index] * amount);
+
+// syntax_theme::readable: `foreground` moved toward black or white,
+// whichever the first ground contrasts with more, only as far as it takes
+// to read on every ground; found by halving the share twelve times. In
+// single precision, as the app works it out, so each colour lands on the
+// same byte.
+const f32 = Math.fround;
+const linear32 = (u) => (u < 0.04045 ? f32(u / 12.92) : f32(f32(f32(u + 0.055) / 1.055) ** 2.4));
+const luminance32 = (values) => {
+  const [r, g, b] = values.map(linear32);
+  return f32(f32(f32(f32(0.2126) * r) + f32(f32(0.7152) * g)) + f32(f32(0.0722) * b));
+};
+const contrast32 = (a, b) => {
+  const [x, y] = [luminance32(a), luminance32(b)];
+  return f32(f32(Math.max(x, y) + 0.05) / f32(Math.min(x, y) + 0.05));
+};
+const toward32 = (from, to, amount) => from.map((channel, index) => f32(channel + f32(f32(to[index] - channel) * amount)));
+function readable(foreground, grounds) {
+  [foreground, ...grounds] = [foreground, ...grounds].map((colour) => colour.map(f32));
+  const legible = (colour) => grounds.every((ground) => contrast32(colour, ground) >= TEXT_CONTRAST);
+  if (legible(foreground)) return foreground;
+  const target = contrast32([0, 0, 0], grounds[0]) >= contrast32([1, 1, 1], grounds[0]) ? [0, 0, 0] : [1, 1, 1];
+  let [short, enough] = [0, 1];
+  for (let step = 0; step < 12; step += 1) {
+    const share = f32(f32(short + enough) * 0.5);
+    if (legible(toward32(foreground, target, share))) enough = share;
+    else short = share;
+  }
+  return toward32(foreground, target, enough);
+}
+
+// Each scope lib/edit-card.js names, as [colour, bold, italic]; a missing
+// colour draws in the theme's text. syntect's base16-ocean.dark and
+// InspiredGitHub, which Match app picks for Dark and Light, colour them so.
+const OCEAN = {
+  storage: ["#b48ead"], keyword: ["#b48ead"], operator: ["#c0c5ce"], self: ["#bf616a"], method: ["#96b5b4"],
+  definition: ["#8fa1b3"], number: ["#d08770"], comment: ["#65737e"], quote: ["#c0c5ce"], string: ["#a3be8c"],
+  parameter: ["#bf616a"], attribute: ["#bf616a"], builtin: [],
+};
+const INSPIRED_GITHUB = {
+  storage: ["#a71d5d", true], keyword: ["#a71d5d", true], operator: ["#a71d5d", true], self: ["#323232"], method: ["#62a35c"],
+  definition: ["#795da3", true], number: ["#0086b3"], comment: ["#969896", false, true], quote: ["#183691"], string: ["#183691"],
+  parameter: ["#323232"], attribute: ["#323232"], builtin: ["#0086b3"],
+};
+
+// The palette Match app generates from a named theme's terminal palette
+// (syntax_theme.rs's from_palette): each role takes an ANSI colour, moved
+// just far enough to read on the pane and on code's raised surfaces, each
+// channel rounded the way it moved.
+export function generatedSyntax({ fg, bg, ansi }) {
+  const [foreground, background] = [rgb(fg), rgb(bg)];
+  // Mixed to whole bytes, as syntax_theme.rs mixes.
+  const grounds = [background, rgb(hexOf(mixed(background, foreground, 0.1)))];
+  const role = (wanted) => {
+    const read = readable(wanted, grounds);
+    if (read.every((value, index) => value === f32(wanted[index]))) return hexOf(wanted);
+    return `#${read.map((value, index) => Math.min(Math.max(value > wanted[index] ? Math.ceil(value * 255) : Math.floor(value * 255), 0), 255).toString(16).padStart(2, "0")).join("")}`;
+  };
+  const [keyword, fn, type, constant, string] = [5, 4, 6, 3, 2].map((index) => role(rgb(ansi[index])));
+  const plain = role(foreground);
+  return {
+    storage: [keyword], keyword: [keyword], self: [keyword], operator: [plain], method: [fn], definition: [fn],
+    number: [constant], comment: [role(rgb(hexOf(mixed(foreground, background, 0.45)))), false, true], quote: [string], string: [string],
+    parameter: [], attribute: [], builtin: [type],
+  };
+}
+
+export const EDIT_SCOPES = ["plain", ...Object.keys(OCEAN)];
+// The grounds a card's code is drawn on: added and removed rows, the words a
+// replaced line changed on each, and a new file's plain rows.
+export const EDIT_GROUNDS = ["add", "del", "add-em", "del-em", "code"];
+
+// A theme's colours with its edit cards' added: their surfaces, row tints,
+// and each scope's colour, with its correction on each ground where it
+// needs one.
+function editCardColours({ light, colours, syntax }) {
+  const [bg, fg, success, danger] = [colours.bg, colours.fg, colours.success, colours.danger].map(rgb);
+  const row = (hue) => mixed(bg, hue, 0.22);
+  const emphasis = (hue) => mixed(row(hue), hue, light ? 0.18 : 0.24);
+  const grounds = { add: row(success), del: row(danger), "add-em": emphasis(success), "del-em": emphasis(danger), code: bg };
+  const added = {
+    raised: hexOf(mixed(bg, fg, 0.045)),
+    hairline: hexOf(mixed(bg, fg, 0.12 * 0.8)),
+    "diff-add": hexOf(grounds.add), "diff-del": hexOf(grounds.del),
+    "diff-add-em": hexOf(grounds["add-em"]), "diff-del-em": hexOf(grounds["del-em"]),
+  };
+  // Every theme sets every one of these, since a window that changes theme
+  // keeps whatever the theme before it set and this one left alone.
+  for (const scope of EDIT_SCOPES) {
+    const [colour, bold, italic] = syntax[scope] ?? [];
+    const base = colour ?? colours.fg;
+    added[`b-${scope}`] = bold ? "700" : "400";
+    added[`i-${scope}`] = italic ? "italic" : "normal";
+    for (const [name, ground] of Object.entries(grounds)) added[`${name}-${scope}`] = hexOf(readable(rgb(base), [ground]));
+  }
+  return added;
+}
+
+const withEditCards = (list) => list.map((theme) => ({ ...theme, colours: { ...theme.colours, ...editCardColours(theme) } }));
+
+// The rules that draw each scope in its theme's colour on each ground,
+// which every window carries.
+export const editCardRules = () => EDIT_SCOPES.map((scope) => [
+  `.a-diff .s-${scope}{font-weight:var(--t-b-${scope});font-style:var(--t-i-${scope})}`,
+  ...EDIT_GROUNDS.map((ground) => {
+    const [row, em] = ground.split("-");
+    const selector = ground === "code" ? `.a-plain .s-${scope}` : em ? `.a-${row} .a-em.s-${scope}` : `.a-${row} .s-${scope}:not(.a-em)`;
+    return `${selector}{color:var(--t-${ground}-${scope})}`;
+  }),
+]).flat().join("");
+
 export function themes(palettes = terminalPalettes(), accents = defaultAccents()) {
   const palette = (name) => {
     if (!palettes[name]) throw new Error(`theme.rs has no ${name} palette`);
     return palettes[name];
   };
-  return [
+  return withEditCards([
     {
       key: "dark", name: "Dark", light: false,
       colours: {
         bg: "#1b1b1b", fg: "#e2e2e2", surface: "#272727", selected: "#3d3d3d", code: "#131313",
-        accent: accents.dark, success: "#7ed383", warning: "#f7e062", danger: "#ff8686",
+        // COSMIC's bright green and red (cosmic-theme's dark.ron).
+        accent: accents.dark, success: "#5edb8c", warning: "#f7e062", danger: "#ffa09a",
         // syntect's base16 Ocean, which Match app picks on a dark tone.
         "syn-plain": "#c0c5ce", "syn-keyword": "#b48ead", "syn-fn": "#8fa1b3", "syn-method": "#8fa1b3",
         "syn-type": "#c0c5ce", "syn-number": "#d08770", "syn-self": "#bf616a",
         ...terminalColours(onPane(palette("Dark"), { bg: "#1b1b1b", fg: "#e2e2e2" })),
       },
+      syntax: OCEAN,
     },
     {
       key: "light", name: "Light", light: true,
       colours: {
         bg: "#d7d7d7", fg: "#1b1b1b", surface: "#ebebeb", selected: "#d5d5d5", code: "#cbcbcb",
-        accent: accents.light, success: "#1f6b2b", warning: "#8e5f00", danger: "#a3192e",
+        // COSMIC's bright green and red (cosmic-theme's light.ron).
+        accent: accents.light, success: "#00572c", warning: "#8e5f00", danger: "#890418",
         // syntect's InspiredGitHub, which Match app picks on a light tone.
         "syn-plain": "#323232", "syn-keyword": "#a71d5d", "syn-fn": "#795da3", "syn-method": "#63a35c",
         "syn-type": "#0086b3", "syn-number": "#0086b3", "syn-self": "#323232",
         ...terminalColours(onPane(palette("Light"), { bg: "#d7d7d7", fg: "#1b1b1b" })),
       },
+      syntax: INSPIRED_GITHUB,
     },
     ...NAMED_THEMES.map(([key, name, variant]) => {
       const { fg, bg, ansi, light } = palette(variant);
@@ -168,9 +298,10 @@ export function themes(palettes = terminalPalettes(), accents = defaultAccents()
           "syn-type": ansi[6], "syn-number": ansi[3], "syn-self": ansi[5],
           ...terminalColours(palette(variant)),
         },
+        syntax: generatedSyntax(palette(variant)),
       };
     }),
-  ];
+  ]);
 }
 
 // The app's icons as <symbol>s, recoloured to follow the text where the app
@@ -212,6 +343,7 @@ export function renderThemeShowcase(head, list = themes()) {
         <div class="theme-showcase">
 ${head}
           <style>
+            ${editCardRules()}
             .theme-showcase .theme-frame {${style(initial.colours)}}
             ${rules}
           </style>
@@ -227,7 +359,7 @@ ${head}
 export function renderHeroWindow(list = themes()) {
   const [dark, light] = ["dark", "light"].map((key) => list.find((theme) => theme.key === key));
   return `${iconSprite(ICONS)}
-          <style>.theme-frame.hero-frame{${style(dark.colours)}}@media (prefers-color-scheme: light){.theme-frame.hero-frame{${style(light.colours)}}}</style>
+          <style>${editCardRules()}.theme-frame.hero-frame{${style(dark.colours)}}@media (prefers-color-scheme: light){.theme-frame.hero-frame{${style(light.colours)}}}</style>
           <div class="theme-frame hero-frame" role="group" aria-label="A preview of cagents you can click through: a channel where Claude Code builds a change while Codex reviews it" aria-describedby="hero-window-keys">${windowHtml(HERO, { interactive: true })}</div>
           <p id="hero-window-keys" class="visually-hidden">The window is one stop for the Tab key; arrow keys move between its controls.</p>`;
 }

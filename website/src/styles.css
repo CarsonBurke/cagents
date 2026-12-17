@@ -3068,48 +3068,123 @@ main:has(> .closing:last-child) + .footer {
   color: var(--t-syn-self);
 }
 
+/* An edit card, at the app's metrics (edit_card.rs): a raised surface in a
+   hairline, a 28px heading, then 20px lines of 13px code beside a 16px
+   column for their + and − marks. The row tints, the changed words' grounds
+   and the code's colours on each are the theme's (lib/themes.js). */
 .a-diff {
+  flex: none;
   overflow: hidden;
-  border: 1px solid var(--t-line);
-  border-radius: 8px;
-  font: 12.5px/1.75 var(--mono);
+  border: 1px solid var(--t-hairline);
+  border-radius: 6px;
+  background: var(--t-raised);
 }
 
 .a-diff-head {
   display: flex;
   gap: 8px;
   align-items: center;
-  padding: 4px 12px;
-  background: var(--t-surface);
-  font-family: var(--sans);
+  height: 28px;
+  padding: 0 8px;
+  font-size: 13px;
 }
 
-.a-diff-head span:first-of-type {
+.a-window .a-diff-head .i {
+  width: 14px;
+  height: 14px;
+}
+
+.a-path {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+/* The app's muted ink: its text at 88%. */
+.a-diff-head small {
+  flex: 1;
+  color: color-mix(in srgb, var(--t-fg) 88%, transparent);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.a-path:has(+ .a-plus, + .a-minus),
+.a-path:last-child {
   flex: 1;
 }
 
 .a-plus,
-.a-add {
+.a-minus {
+  font-size: 11px;
+}
+
+.a-plus,
+.a-add .a-sign {
   color: var(--t-success);
 }
 
 .a-minus,
-.a-del {
+.a-del .a-sign {
   color: var(--t-danger);
 }
 
-.a-add,
-.a-del {
-  padding: 0 12px;
-  white-space: pre;
+/* The site ships Noto Sans Mono upright in one weight, so the bold and
+   italic a syntax palette gives some tokens are drawn by the browser. */
+.a-line {
+  display: flex;
+  gap: 4px;
+  height: 20px;
+  padding-right: 8px;
+  font: 13px/20px var(--mono);
+  font-synthesis: weight style;
 }
 
+/* Each tinted row reaches half a pixel into the next, so the scaled window
+   shows no seam between two rows of one tint. */
 .a-add {
-  background: color-mix(in srgb, var(--t-success) 13%, transparent);
+  background: var(--t-diff-add);
+  box-shadow: 0 0.5px 0 var(--t-diff-add);
 }
 
 .a-del {
-  background: color-mix(in srgb, var(--t-danger) 12%, transparent);
+  background: var(--t-diff-del);
+  box-shadow: 0 0.5px 0 var(--t-diff-del);
+}
+
+.a-sign {
+  flex: none;
+  width: 16px;
+  text-align: center;
+}
+
+/* A line too long for the card fades out at its end, as FadeText does. */
+.a-text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  mask-image: linear-gradient(to left, transparent, #000 24px);
+}
+
+.a-add .a-em {
+  background: var(--t-diff-add-em);
+}
+
+.a-del .a-em {
+  background: var(--t-diff-del-em);
+}
+
+/* Between two hunks' lines: a strip of the card with a hairline through it. */
+.a-hunk {
+  height: 1px;
+  margin: 4px 0;
+  background: var(--t-hairline);
+}
+
+.a-more {
+  padding-left: 20px;
+  color: color-mix(in srgb, var(--t-fg) 88%, transparent);
+  font-size: 11px;
+  line-height: 20px;
 }
 
 /* The plan pinned above the transcript, beside a rail: the step in hand in
