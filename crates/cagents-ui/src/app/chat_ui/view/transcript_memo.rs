@@ -1153,7 +1153,14 @@ impl Runtime {
             preview_request_hash,
             figures_version: self.figures.version(),
             page_previews_version: self.page_previews.version(),
-            edit_previews_version: edit_card::previews_version(),
+            // Edit cards anywhere read and style their previews in the
+            // background, bumping one shared version; a transcript drawing
+            // none of them has nothing to rebuild when they land.
+            edit_previews_version: if memo.turns.iter().any(|turn| turn.has_edits) {
+                edit_card::previews_version()
+            } else {
+                0
+            },
             closing_answer_hash,
             live_tail,
             strip_global,
