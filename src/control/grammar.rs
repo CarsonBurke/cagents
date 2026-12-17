@@ -37,7 +37,7 @@ pub use providers::ProviderCommand;
 pub use resume::ResumeArgs;
 pub use sessions::SessionsArgs;
 pub use transcript::TranscriptArgs;
-pub use work::{WorkCommand, WorkListArgs};
+pub use work::{WorkCommand, WorkListArgs, WorkSetupCommand};
 
 use crate::model::{ChannelId, TerminalId};
 

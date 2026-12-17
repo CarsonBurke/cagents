@@ -346,7 +346,6 @@ pub struct CommandSpec {
     // child opens its independent SH description after fork and retains it across exec.
     pub inherited_lease: Option<i32>,
     inherited_files: Vec<InheritedFile>,
-    #[cfg(any(feature = "host", feature = "ui"))]
     held_directory: Option<InheritedFile>,
     #[cfg(any(feature = "host", feature = "ui"))]
     checkout_input: Option<CheckoutInput>,
@@ -366,7 +365,6 @@ impl CommandSpec {
             stderr_limit: DEFAULT_STDERR_LIMIT,
             inherited_lease: None,
             inherited_files: Vec::new(),
-            #[cfg(any(feature = "host", feature = "ui"))]
             held_directory: None,
             #[cfg(any(feature = "host", feature = "ui"))]
             checkout_input: None,
@@ -389,10 +387,7 @@ impl CommandSpec {
 
     pub fn cwd(mut self, path: impl Into<PathBuf>) -> Self {
         self.current_dir = Some(path.into());
-        #[cfg(any(feature = "host", feature = "ui"))]
-        {
-            self.held_directory = None;
-        }
+        self.held_directory = None;
         self
     }
 
@@ -450,7 +445,6 @@ impl CommandSpec {
     /// Darwin's /dev/fd duplicates the descriptor but cannot traverse it.
     /// Resolve the executable before changing cwd so relative PATH entries
     /// cannot take a different program from the retained directory.
-    #[cfg(any(feature = "host", feature = "ui"))]
     pub fn cwd_held(mut self, directory: Arc<std::fs::File>) -> io::Result<Self> {
         if !self.program.is_absolute() {
             return Err(io::Error::new(
@@ -500,7 +494,6 @@ impl CommandSpec {
                     });
                 }
             }
-            #[cfg(any(feature = "host", feature = "ui"))]
             if let Some(directory) = &self.held_directory {
                 let directory = directory.clone();
                 // SAFETY: fchdir is async-signal-safe and the captured File

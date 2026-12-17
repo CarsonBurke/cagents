@@ -2,20 +2,7 @@
 
 use super::*;
 
-/// Exact configuration reviewed for one creation. Execution still reloads and
-/// verifies this snapshot through `worktree_setup` before preparing commands.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WorktreeSetupPlan {
-    pub copy: Vec<String>,
-    pub commands: Vec<String>,
-    pub fingerprint: String,
-}
-
-impl WorktreeSetupPlan {
-    pub fn requires_trust(&self) -> bool {
-        !self.commands.is_empty()
-    }
-}
+pub use crate::worktree_setup::SetupPlan as WorktreeSetupPlan;
 
 /// Retained intent is evidence for explicit recovery, never permission to
 /// replay shell effects automatically after an uncertain result or restart.

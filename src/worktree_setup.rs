@@ -6,8 +6,8 @@
 
 use crate::{
     fs_safety,
+    git_lock::{self, GitFileLock},
     process::{CancellationToken, ProcessExecutor, SystemProcessExecutor},
-    repository::{GitFileLock, RepositoryService},
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -271,8 +271,7 @@ impl SetupCheckout {
     #[allow(clippy::unnecessary_wraps)] // The Darwin backend prepares retained descriptors.
     fn git(&self, index: &SetupIndex) -> Result<crate::process::CommandSpec, SetupError> {
         let target = self.target.process_path();
-        Ok(RepositoryService::system("git")
-            .git_base(&target, true)
+        Ok(git_lock::git_base("git", &target, true)
             .arg(format!("--git-dir={}", self.admin.process_path().display()))
             .arg(format!("--work-tree={}", target.display()))
             .env("GIT_COMMON_DIR", self.common.process_path())
@@ -292,10 +291,8 @@ impl SetupCheckout {
         let directory = Arc::new(self.target.retained_directory().map_err(error)?);
         // Resolve lookup in the parent's cwd. A relative PATH entry after
         // fchdir would let a checkout supply the Git that inspects it.
-        let executable =
-            crate::repository::resolved_git_executable(Path::new("git")).map_err(error)?;
-        RepositoryService::system(executable)
-            .git_base(Path::new("."), true)
+        let executable = git_lock::resolved_git_executable(Path::new("git")).map_err(error)?;
+        git_lock::git_base(executable, Path::new("."), true)
             .cwd_held(directory)
             .map_err(error)?
             .arg(git_dir)
@@ -381,7 +378,26 @@ struct Config {
     setup: Option<Commands>,
 }
 
-pub use crate::repository::WorktreeSetupPlan as SetupPlan;
+/// Exact configuration reviewed for one creation. Execution still reloads and
+/// verifies this snapshot through `worktree_setup` before preparing commands.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetupPlan {
+    pub copy: Vec<String>,
+    pub commands: Vec<String>,
+    pub fingerprint: String,
+}
+
+impl SetupPlan {
+    pub fn requires_trust(&self) -> bool {
+        !self.commands.is_empty()
+    }
+}
+
+/// Resolves the primary (non-bare) checkout of the Git repository containing `path`.
+pub fn primary_checkout(path: &Path, cancel: &CancellationToken) -> Result<PathBuf, SetupError> {
+    check_cancel(cancel)?;
+    git_lock::primary_checkout(path, cancel).map_err(error)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SkippedCopy {
@@ -460,8 +476,7 @@ fn git(
     check_cancel(cancel)?;
     // Share the repository service's invocation boundary: inherited Git
     // redirection variables must never select another clone or index.
-    let spec = RepositoryService::system("git")
-        .git_base(primary, true)
+    let spec = git_lock::git_base("git", primary, true)
         .args(["-c", "core.hooksPath=/dev/null"])
         .args(args);
     SystemProcessExecutor.execute(&spec, cancel).map_err(error)
@@ -676,8 +691,7 @@ fn prepare_with_checkpoints(
     if !is_trusted(primary, plan, cancel)? {
         return Err(SetupError::TrustRequired);
     }
-    let service = RepositoryService::system("git");
-    let common = service.common_dir(primary, cancel).map_err(error)?;
+    let common = git_lock::common_dir(primary, cancel).map_err(error)?;
     if fs::canonicalize(primary).map_err(error)? == fs::canonicalize(destination).map_err(error)? {
         return Err(error(
             "setup source and destination must be different checkouts of the same repository",
@@ -1006,18 +1020,14 @@ mod tests {
         assert_eq!(result.skipped_paths[0].path, PathBuf::from("tracked"));
         assert_eq!(result.missing_patterns, ["missing/local.toml"]);
         assert!(result.command.is_none());
-        let admin = RepositoryService::system("git")
-            .git_dir(&fixture.destination, &CancellationToken::new())
-            .unwrap();
+        let admin = git_lock::git_dir(&fixture.destination, &CancellationToken::new()).unwrap();
         assert!(!admin.join("index.lock").exists());
     }
 
     #[test]
     fn retained_checkout_rejects_a_named_symlink_to_the_same_directory() {
         let fixture = Fixture::new();
-        let common = RepositoryService::system("git")
-            .common_dir(&fixture.primary, &CancellationToken::new())
-            .unwrap();
+        let common = git_lock::common_dir(&fixture.primary, &CancellationToken::new()).unwrap();
         let checkout = SetupCheckout::capture(&fixture.destination, &common).unwrap();
         let moved = fixture.destination.with_file_name("moved");
         fs::rename(&fixture.destination, &moved).unwrap();
@@ -1047,9 +1057,8 @@ mod tests {
         // would prove B while its retained target still wrote into A.
         unrelated.git(&["rm", "tracked"]);
         let foreign = fs::read(unrelated.destination.join(".git")).unwrap();
-        let foreign_admin = RepositoryService::system("git")
-            .git_dir(&unrelated.destination, &CancellationToken::new())
-            .unwrap();
+        let foreign_admin =
+            git_lock::git_dir(&unrelated.destination, &CancellationToken::new()).unwrap();
         // Ensure the linked foreign index, too, lacks the candidate.
         let foreign_index = fs::read(unrelated.primary.join(".git/index")).unwrap();
         fs::write(foreign_admin.join("index"), foreign_index).unwrap();
@@ -1080,8 +1089,7 @@ mod tests {
     fn pinned_index_reads_original_tracked_set_and_refuses_replaced_index_or_backlink() {
         let fixture = Fixture::new();
         let cancel = CancellationToken::new();
-        let service = RepositoryService::system("git");
-        let common = service.common_dir(&fixture.primary, &cancel).unwrap();
+        let common = git_lock::common_dir(&fixture.primary, &cancel).unwrap();
         let checkout = SetupCheckout::capture(&fixture.destination, &common).unwrap();
         let _lock =
             GitFileLock::acquire_at(&checkout.admin, std::ffi::OsStr::new("index")).unwrap();
@@ -1131,8 +1139,7 @@ mod tests {
     fn setup_git_starts_in_the_retained_worktree_and_reads_the_retained_index() {
         let fixture = Fixture::new();
         let cancel = CancellationToken::new();
-        let service = RepositoryService::system("git");
-        let common = service.common_dir(&fixture.primary, &cancel).unwrap();
+        let common = git_lock::common_dir(&fixture.primary, &cancel).unwrap();
         let checkout = SetupCheckout::capture(&fixture.destination, &common).unwrap();
         let index = SetupIndex::capture(&checkout.admin).unwrap();
         let git = checkout.git(&index).unwrap().env("PATH", ".");
