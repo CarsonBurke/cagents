@@ -3454,12 +3454,16 @@ impl Cagents {
         let now = now_ms();
         let focused = self.refresh_ui.focused;
         let antigravity = self.antigravity_probes_needed();
-        let due = self.account_ui.accounts.iter().any(|state| {
-            !state.account.is_brokered()
-                && (state.account.provider != Provider::Antigravity || antigravity)
-                && (state.queued_forced_check().is_some()
-                    || state.probe.due(Trigger::Focus, now, focused))
-        });
+        // Omp's accounts are read together, from its record.
+        let omp_due =
+            self.account_ui.registry_ready && self.account_ui.omp.due(Trigger::Focus, now, focused);
+        let due = omp_due
+            || self.account_ui.accounts.iter().any(|state| {
+                !state.account.is_brokered()
+                    && (state.account.provider != Provider::Antigravity || antigravity)
+                    && (state.queued_forced_check().is_some()
+                        || state.probe.due(Trigger::Focus, now, focused))
+            });
         if !due {
             return Task::none();
         }
