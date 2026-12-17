@@ -224,7 +224,8 @@ const CHANGES = {
 // Leading spaces a hunk's non-blank lines share, which the card leaves off.
 function cuts(lines) {
   const indent = (text) => text.length - text.replace(/^ +/, "").length;
-  const common = Math.min(...lines.filter(([, text]) => text.trim()).map(([, text]) => indent(text))) || 0;
+  const indents = lines.filter(([, text]) => text.trim()).map(([, text]) => indent(text));
+  const common = indents.length ? Math.min(...indents) : 0;
   return lines.map(([, text]) => Math.min(common, indent(text)));
 }
 
