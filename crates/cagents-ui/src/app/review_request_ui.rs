@@ -349,15 +349,27 @@ impl Cagents {
             )
             .map(cosmic::Action::App)
         };
-        for project in &mut self.sidebar_model.projects {
-            let snapshot = self.review_watches.get(&project.id).and_then(|watch| {
-                self.refresh_ui
-                    .review_requests
+        let (watches, requests) = (&self.review_watches, &self.refresh_ui.review_requests);
+        let snapshot = |project: ProjectId| {
+            watches.get(&project).and_then(|watch| {
+                requests
                     .snapshots()
                     .find(|(key, _)| key.same_repository(&watch.repository))
                     .map(|(key, snapshot)| (key, snapshot.as_ref()))
-            });
-            project.apply_review_requests(snapshot);
+            })
+        };
+        // Writing through the shared project list copies it and renews its
+        // revision, which redraws the sidebar, so a read that changed no
+        // row's flags leaves it alone.
+        if self
+            .sidebar_model
+            .projects
+            .iter()
+            .any(|project| project.review_requests_differ(snapshot(project.id)))
+        {
+            for project in &mut self.sidebar_model.projects {
+                project.apply_review_requests(snapshot(project.id));
+            }
         }
         for runtime in self.cards.values_mut() {
             if let CardRuntime::PullRequests(pane) = runtime {
