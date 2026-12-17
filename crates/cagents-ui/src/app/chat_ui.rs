@@ -6027,7 +6027,15 @@ impl Runtime {
         if old != self.attachments {
             self.mutate_attachment_draft(draft_input::Mutation::Attachments);
         }
-        self.forget_unused_reference_counts();
+        // The counts follow the text alone, so ones already read still hold;
+        // a draft given its images after its text, as a restored one is,
+        // reads them now, or its images would stand in the tray rather than
+        // as chips until the first edit.
+        if self.reference_counts.is_some() {
+            self.forget_unused_reference_counts();
+        } else {
+            self.refresh_reference_counts();
+        }
         self.sync_thumbnails();
         old
     }

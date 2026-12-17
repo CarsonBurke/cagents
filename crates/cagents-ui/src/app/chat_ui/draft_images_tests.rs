@@ -1491,6 +1491,26 @@ fn chips_stand_at_their_references_numbered_from_one_per_message() {
     });
 }
 
+/// A draft restored with its images, as after a relaunch, shows them as
+/// chips at once rather than in the tray until the first edit.
+#[test]
+fn a_restored_draft_shows_its_images_as_chips() {
+    let _admission = attachment_draft::test_admission();
+    chat::attachment_assets::with_test_image(|image| {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let written = draft_with_images(&mut app, "Look ", &[image]);
+        let runtime = chat_runtime(&app, written.card);
+        let (text, attachments) = (runtime.composer.text(), runtime.attachments.clone());
+        let card = draft_chat(&mut app);
+        let target = chat_runtime(&app, card).target;
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        runtime.replace_draft(text_editor::Content::with_text(&text));
+        runtime.replace_attachments(attachments);
+        assert!(chip_node(&app, card, chip_id(&app, target, 0, 0)).is_some());
+        assert!(chip_node(&app, card, view::attachment_tile_id(card, 0)).is_none());
+    });
+}
+
 /// Chips count in the order the text names their images, not the order the
 /// images came: one pasted ahead of another is 1, and the other 2.
 #[test]
