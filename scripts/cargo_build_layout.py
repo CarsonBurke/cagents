@@ -13,6 +13,7 @@ caller, including revalidation before deleting anything.
 
 from dataclasses import dataclass
 import json
+import os
 from pathlib import Path
 import re
 import stat
@@ -26,7 +27,9 @@ HASHED_LIBRARY = re.compile(r"lib.+-[0-9a-f]{16}\.(rlib|rmeta)")
 # The scratch directory rustc writes crate metadata through beside its output
 # (tempfile's "rmeta" prefix and six random letters or digits). One whose
 # rustc was killed outlives it.
-RUSTC_SCRATCH = re.compile(r"rmeta[0-9A-Za-z]{6}")
+# The other, where it assembles an rlib or staticlib (tempfile's ".tmp"
+# prefix and six random letters or digits, then ".temp-archive").
+RUSTC_SCRATCH = re.compile(r"rmeta[0-9A-Za-z]{6}|\.tmp[0-9A-Za-z]{6}\.temp-archive")
 PROFILE_PARTS = (".fingerprint", "deps", "build")
 PROFILE_MARKERS = {*PROFILE_PARTS, "incremental"}
 PROFILE_LOCKS = (".cargo-lock", ".cargo-artifact-lock", ".cargo-build-lock")
@@ -111,6 +114,11 @@ def _has_unit_directories(profile):
                for unit in children):
             return True
     return False
+
+
+def _empty(directory):
+    with os.scandir(directory) as entries:
+        return next(entries, None) is None
 
 
 def _profile_paths(build, *, skip_unsafe=False):
@@ -225,7 +233,8 @@ class BuildProfile:
         per-unit out/*.d. Build-script output means only Cargo's output or
         run/stdout file, never similarly named files inside an OUT_DIR.
         A caller handling old build debris may allow recognizable outputs
-        with missing fingerprints, and rustc's scratch directories in deps/.
+        with missing fingerprints, rustc's scratch directories in deps/, and
+        empty directories of other names beside the profile's own.
         They are never members of an evictable unit and do not by themselves
         establish a known layout.
         """
@@ -239,7 +248,11 @@ class BuildProfile:
             entries = _entries(build, parents_checked=True)
             for entry in entries:
                 if (stat.S_ISDIR(entry.lstat().st_mode)
-                        and entry.name not in PROFILE_MARKERS | {"examples"}):
+                        and entry.name not in PROFILE_MARKERS | {"examples"}
+                        # An empty one, such as the `extensions/` a program
+                        # run from the profile made beside itself, holds
+                        # nothing of Cargo's for a caller handling debris.
+                        and not (allow_unfingerprinted and _empty(entry))):
                     return unknown
             seed_parts = tuple(entry for entry in entries if entry.name in PROFILE_PARTS)
             fingerprints = build / ".fingerprint"

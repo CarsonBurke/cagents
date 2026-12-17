@@ -3917,6 +3917,32 @@ class Trim(unittest.TestCase):
         self.assertEqual([path.exists() for path in (stale, library, abandoned, recent, writing)],
                          [False, False, False, True, True])
 
+    def test_an_empty_stray_directory_does_not_hide_the_profile_and_an_unreadable_one_is_named(self):
+        profile = self.slot / "src/target/debug"
+        stale = profile / ".fingerprint/old-crate-1a/lib-old_crate"
+        library = profile / "deps/libold_crate-1a.rlib"
+        archive = profile / "deps/.tmp7vnekn.temp-archive/lib.rmeta"
+        for path in (stale, library, archive):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"output")
+            os.utime(path, (time.time() - 4 * 86400,) * 2)
+        os.utime(archive.parent, (time.time() - 4 * 86400,) * 2)
+        (profile / "extensions").mkdir()
+        # Another tool's directory in target/ is no profile to report.
+        (self.slot / "src/target/cargo-timings").mkdir()
+        (self.slot / "src/target/cargo-timings/cargo-timing.html").write_text("")
+        record = self.slot / self.agent["UNREADABLE_PROFILES"]
+        # Something in it that this does not know hides it, and says so.
+        (profile / "extensions/manifest.json").write_text("{}")
+        self.assertEqual(self.agent["sweep_dependencies"](str(self.slot), time.time() - 3 * 86400), 0)
+        self.assertTrue(stale.exists())
+        self.assertEqual(record.read_text(), f"{profile.resolve()}\n")
+        (profile / "extensions/manifest.json").unlink()
+        self.assertGreater(self.agent["sweep_dependencies"](str(self.slot), time.time() - 3 * 86400), 0)
+        self.assertEqual([path.exists() for path in (stale, library, archive.parent)], [False] * 3)
+        self.assertTrue((profile / "extensions").is_dir())
+        self.assertFalse(record.exists())
+
     def test_a_workspace_members_unit_goes_after_two_days_unread(self):
         profile = self.slot / "src/target/debug"
         def written(path, days, text="output"):
@@ -4090,6 +4116,12 @@ class Trim(unittest.TestCase):
         self.assertIn("out of 1 idle build slots", result.stdout)
         # It waited for the removal.
         self.assertEqual(list((idle / "evicted").iterdir()), [])
+        # A profile a sweep could not read is named in each trim's report.
+        (leased / "unreadable-profiles").write_text(f"{leased}/src/target/debug\n")
+        result = subprocess.run([*offloading, "0"], env=environment,
+                                capture_output=True, text=True, timeout=HANG_GUARD)
+        self.assertIn(f"cannot read the build layout of {leased}/src/target/debug, so its unused "
+                      "compiled units stay", result.stdout)
         for arguments in ([], ["x"], ["0", "--later"]):
             with self.subTest(arguments=arguments):
                 result = subprocess.run([*offloading, *arguments], env=environment,
