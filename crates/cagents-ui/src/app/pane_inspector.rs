@@ -850,10 +850,11 @@ pub(super) fn pane_inspector_toggle_view(
             .label,
     )
     .shortcut_maybe(toggle_shortcut.map(str::to_owned));
-    // Open, it takes the selected fill with its glyph in the ink, as the
-    // chrome's other toggles do.
+    // A pressed toggle, as the chrome's others are: open, it takes the
+    // selected fill with its glyph in the ink, keeps it while a dialog
+    // disables it, and is announced as pressed.
     crate::ui_controls::icon_button(Icon::SplitPanel, label)
-        .selected(open)
+        .pressed(open)
         .on_press_maybe((!modal_open).then_some(Message::TogglePaneInspector(card)))
         .id(id)
         .into()
@@ -1150,9 +1151,12 @@ impl Cagents {
             },
         );
         Some(
+            // The tooltip says what a press does; the name stays put while
+            // the pressed state says whether any is shown.
             crate::ui_controls::icon_button(Icon::SplitPanel, label)
                 .id(widget::Id::new(ALL_INSPECTORS_CONTROL_ID))
-                .selected(open)
+                .name("Inspectors")
+                .pressed(open)
                 .on_press_maybe((!self.modal_is_open()).then_some(Message::RunCommand(
                     workspace_widget::GlobalShortcut::ToggleAllInspectors,
                 )))
@@ -1635,6 +1639,47 @@ impl Cagents {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+
+    /// A pane's inspector toggle is a pressed toggle with a fixed name: an
+    /// open inspector stays announced, and drawn, as on while a dialog
+    /// disables the toggle.
+    #[test]
+    fn the_inspector_toggle_stays_pressed_while_a_dialog_disables_it() {
+        use iced_accessibility::accesskit::Toggled;
+        let card = CardId::new();
+        for modal_open in [false, true] {
+            for (open, toggled) in [(true, Toggled::True), (false, Toggled::False)] {
+                let nodes = super::super::tests::accessible_nodes(
+                    &mut pane_inspector_toggle_view(
+                        card,
+                        widget::Id::new("inspector.toggle"),
+                        open,
+                        None,
+                        modal_open,
+                    ),
+                    &crate::ui_controls::accessibility_probe::headless_renderer(),
+                    iced::Size::new(200.0, 200.0),
+                );
+                let toggle = nodes
+                    .iter()
+                    .map(|node| node.node())
+                    .find(|node| node.toggled().is_some())
+                    .expect("a toggle");
+                assert_eq!(
+                    toggle.toggled(),
+                    Some(toggled),
+                    "open {open}, dialog {modal_open}"
+                );
+                assert!(
+                    toggle
+                        .label()
+                        .is_some_and(|name| name.starts_with("Toggle inspector")),
+                    "open {open}: {:?}",
+                    toggle.label()
+                );
+            }
+        }
+    }
 
     /// What a card is, for [`an_incremental_sync_reaches_what_a_full_one_does`].
     #[derive(Clone, Copy, PartialEq)]
