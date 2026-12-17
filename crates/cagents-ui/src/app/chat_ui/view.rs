@@ -10548,13 +10548,17 @@ impl Runtime {
             &heading,
         );
         // An agent's report is told by its glyph and outcome, so its row
-        // names the agent as every row of the timeline does, by weight,
-        // without the "Agent" and quotes the provider's heading wraps it in.
+        // names the agent as every row of the timeline does, in the row's
+        // own words, without the "Agent" and quotes the provider's heading
+        // wraps it in.
         let headline = match report
             .then(|| delivery_report_name(title, &mut heading))
             .flatten()
         {
-            Some(name) => disclosure::Headline::Name(name),
+            Some(name) => disclosure::Headline::Line {
+                kept: name.clone(),
+                text: name,
+            },
             None => disclosure::Headline::Text(title.chars().take(1024).collect()),
         };
         let disclosure = delivery_opens(

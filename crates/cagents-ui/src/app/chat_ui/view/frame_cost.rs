@@ -1073,10 +1073,11 @@ fn retained_coordination_cards_refresh_child_model_and_waiting_metadata() {
     // One row: what was done to whom, and how it stands. Its tool call and
     // the agent's transcript are reached from the row, not a footer.
     assert!(
-        initial.iter().any(|label| label == "Started"),
+        initial
+            .iter()
+            .any(|label| label.starts_with("Started Scout")),
         "{initial:?}"
     );
-    assert!(initial.iter().any(|label| label == "Scout"), "{initial:?}");
     assert!(
         !initial
             .iter()

@@ -37,7 +37,8 @@
 #           open), message-menu (that message's context menu),
 #           message-refused-hover (the refused message's tooltip) and
 #           message-failed (the refused message and the one to an unlisted
-#           agent)
+#           agent), then message-open (the first message pressed, which
+#           opens its detail as any step's row does)
 #   narrow  narrow-message-cards and narrow-message-failed, for a session
 #           started at --width 900, the narrowest window the app allows
 #   long    long-message-cards and long-message-failed: the agent named by a
@@ -49,9 +50,10 @@
 #           rows by keyboard: keyboard-focus (the long
 #           message focused), keyboard-menu (its menu from the Menu key),
 #           keyboard-refused-open and keyboard-refused-closed (Enter twice
-#           on the refused message, its detail - the message in full, then
-#           its tool call - opening and closing while the row keeps focus)
-#           and keyboard-enter (Enter on the started agent, which opens it)
+#           on the refused message, its detail - how it went, the message in
+#           full, then its tool call - opening and closing while the row
+#           keeps focus) and keyboard-enter (Enter on the started agent,
+#           which opens its detail and the way into the agent)
 #
 #   runs    message-runs, message-runs-hover, message-runs-menu and
 #           message-runs-open: the conversation of
@@ -292,4 +294,16 @@ if [ "$scene" = cards ]; then
 fi
 scroll "$transcript" 30
 shot "${prefix}message-failed"
+if [ "$scene" = cards ]; then
+    # The first message pressed, by the start of its text.
+    scroll "$transcript" -30
+    first=$(locate_top 'The repo is now|repo is now')
+    if [ -n "$first" ]; then
+        "$ne" drive click "$first" >/dev/null 2>&1 || log "click failed"
+        sleep 2
+        shot message-open
+    else
+        log "not found: the first message"
+    fi
+fi
 log done

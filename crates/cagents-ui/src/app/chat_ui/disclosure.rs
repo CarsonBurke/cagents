@@ -609,9 +609,14 @@ pub(super) const STATUS_CHARS: usize = super::view::AGENT_CAPTION_CHARS;
 /// start of the path give way instead, behind a verb that always shows.
 pub(super) enum Headline {
     Text(String),
-    /// Who a row is about, such as the agent that reported: emphasised by
-    /// weight, as an agent's name is wherever a row names one.
-    Name(String),
+    /// Words whose start, `kept`, tells the row apart, such as the verb and
+    /// whom a message went to before what it said: drawn as one run, as
+    /// [`Self::Text`] is, but any words the row's state needs give way to
+    /// that start rather than to the whole of it.
+    Line {
+        text: String,
+        kept: String,
+    },
     Path {
         verb: String,
         path: String,
@@ -633,11 +638,7 @@ impl Headline {
         match self {
             // The fade is in the glyphs themselves, so it is right on the
             // row's resting, hovered, pressed and focused paint alike.
-            Self::Text(text) => line(text).width(Length::Fill).into(),
-            Self::Name(name) => crate::ui_controls::FadeText::transcript(name)
-                .font(design::transcript_name_font())
-                .width(Length::Fill)
-                .into(),
+            Self::Text(text) | Self::Line { text, .. } => line(text).width(Length::Fill).into(),
             Self::Path { verb, path } => {
                 // Uniform middle elision across every path-bearing tool row
                 // and edit card: keeps both the leading path prefix (`~/`,
@@ -663,7 +664,7 @@ impl Headline {
     /// What the headline says, as one line of plain text.
     pub(super) fn plain(&self) -> String {
         match self {
-            Self::Text(text) | Self::Name(text) => text.clone(),
+            Self::Text(text) | Self::Line { text, .. } => text.clone(),
             Self::Path { verb, path } => format!("{verb} {path}"),
         }
     }
@@ -676,7 +677,7 @@ impl Headline {
         };
         match self {
             Self::Text(text) => line(text).into(),
-            Self::Name(name) => line(name).font(design::transcript_name_font()).into(),
+            Self::Line { kept, .. } => line(kept).into(),
             Self::Path { verb, path } => {
                 widget::row::with_children(vec![line(verb).into(), line(path).into()])
                     .spacing(space::XS)
@@ -766,11 +767,11 @@ pub(super) fn row_named(
     let mut cells = vec![indicator];
     if trailing.is_empty() {
         cells.push(label.view());
-    } else if trailing.detail.is_some() || matches!(label, Headline::Name(_)) {
-        // Words about the state, and the time beside an agent's name, give
-        // way to the headline where both no longer fit: the row's name is
-        // what a reader needs. Its mark stays, and the words stay in the
-        // row's accessible name and tooltip.
+    } else if trailing.detail.is_some() || matches!(label, Headline::Line { .. }) {
+        // Words about the state, and the time beside a line's start, give
+        // way to the headline where both no longer fit: what the row is
+        // about is what a reader needs. Its mark stays, and the words stay
+        // in the row's accessible name and tooltip.
         let measure = label.measure();
         let (column, compact) = trailing.view();
         cells.push(crate::ui_controls::yielding(
@@ -994,7 +995,10 @@ mod tests {
         let renderer = crate::app::tests::headless_renderer();
         let drawn = |width: f32| {
             let mut element = row_named(
-                Headline::Name("Consolidate the directions".into()),
+                Headline::Line {
+                    text: "Consolidate the directions".into(),
+                    kept: "Consolidate the directions".into(),
+                },
                 "Agent \"Consolidate the directions\" waiting on scripts/check".into(),
                 Icon::Chat,
                 None,

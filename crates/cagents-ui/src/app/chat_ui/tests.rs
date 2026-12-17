@@ -9799,8 +9799,12 @@ fn a_codex_agents_later_report_answers_the_message_before_it() {
         ["Report from fixture"],
         "{shown:?}"
     );
-    let message = shown.iter().position(|text| text == "Message to").unwrap();
-    assert_eq!(shown[message + 1], "fixture", "{shown:?}");
+    assert!(
+        shown
+            .iter()
+            .any(|text| text.starts_with("Message to fixture")),
+        "{shown:?}"
+    );
     assert!(
         !shown.iter().any(|text| text.contains("thread-a")),
         "{shown:?}"
