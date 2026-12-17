@@ -1123,10 +1123,15 @@ pub struct State {
     /// changed, a read failed, or one was set aside, since the last
     /// background read began; see [`State::read_owed`].
     changed: bool,
-    /// Background passes that failed in a row, for how long to wait before
-    /// trying again. A pass is the chain of reads one [`Action::Tick`]
-    /// starts, so a later read in it succeeding doesn't hide an earlier one
-    /// failing.
+    /// The list's loaded rows past those a background read just read are
+    /// owed, and read by the next [`Action::Tick`] before anything else, so
+    /// a long list doesn't read the open automation again for each page. A
+    /// change told meanwhile stays in `changed`, for a read from the top.
+    list_pages_owed: bool,
+    /// Passes that failed in a row, for how long to wait before trying
+    /// again. A pass is the chain of reads that ends with nothing more
+    /// asked, as one [`Action::Tick`] starts, so a later read in it
+    /// succeeding doesn't hide an earlier one failing.
     read_failures: u32,
     /// A read in the current pass failed.
     pass_failed: bool,
@@ -1213,7 +1218,7 @@ impl State {
     /// it may be out of date, and no read is in flight, nor an editor or a
     /// question open, which a read would wait for anyway.
     pub fn read_owed(&self) -> bool {
-        self.changed
+        (self.changed || self.list_pages_owed)
             && self.pending.is_none()
             && self.draft.is_none()
             && self.discard_draft.is_none()
@@ -2269,11 +2274,9 @@ impl State {
                         // The pass removes a listed range's missing rows, the
                         // open automation's among them.
                         self.notice_selected_removed(None, true);
-                        // The rest of the loaded rows are read by the next
-                        // background read, which nothing else would ask for.
-                        if self.loaded_list_refresh.is_some() {
-                            self.changed = true;
-                        }
+                        // The rest of the loaded rows are read next, by
+                        // themselves, which nothing else would ask for.
+                        self.list_pages_owed = self.loaded_list_refresh.is_some();
                     }
                     result => {
                         let error = result
@@ -2324,6 +2327,7 @@ impl State {
                         self.rows.clear();
                     }
                     self.loaded_list_refresh = None;
+                    self.list_pages_owed = false;
                     for row in rows {
                         // The list is authoritative but does not carry the latest
                         // firing identity. Retire our earlier detail-read fence.
@@ -2603,8 +2607,11 @@ impl State {
             if self.draft.is_some() || self.confirmation.is_some() {
                 return None;
             }
-            self.changed = false;
             self.pass_failed = false;
+            if std::mem::take(&mut self.list_pages_owed) && self.loaded_list_refresh.is_some() {
+                return self.read_list();
+            }
+            self.changed = false;
             // An automation opened from elsewhere in the window is read
             // before the list, which the next poll reads once, so the list
             // beside it holds every automation rather than that one.
@@ -5275,8 +5282,10 @@ mod tests {
     /// read after it succeeds; a pass that reads everything clears the wait.
     #[test]
     fn a_pass_with_a_failed_read_backs_off_though_a_later_read_succeeds() {
-        let mut state = State::default();
-        state.selected = Some(automation());
+        let mut state = State {
+            selected: Some(automation()),
+            ..State::default()
+        };
         for (failures, show) in [
             (1, Err("The daemon is busy".to_owned())),
             (2, Err("The daemon is busy".to_owned())),
@@ -9350,6 +9359,58 @@ mod tests {
         assert!(
             matches!(state.update(messages.remove(0)), Some(Effect::Request { request: Request::Show { id }, .. }) if id == rows[2].id)
         );
+    }
+
+    /// Beside an open automation, the rest of a long list is read page by
+    /// page without reading the automation again, and a change told
+    /// meanwhile is read from the top once the pages are done.
+    #[test]
+    fn a_long_list_beside_an_open_automation_reads_its_pages_by_themselves() {
+        let rows = list_refresh_rows(PAGE * 2);
+        let mut state = State::default();
+        let Some(Effect::Request { sequence, .. }) = state.update(Action::Refresh) else {
+            panic!()
+        };
+        receive_list(&mut state, sequence, rows[..PAGE].to_vec());
+        let Some(Effect::Request { sequence, .. }) = state.update(Action::More) else {
+            panic!()
+        };
+        receive_list(&mut state, sequence, rows[PAGE..].to_vec());
+        let mut open = automation();
+        open.id = rows[0].id;
+        state.selected = Some(open);
+        state.list_owed = true;
+        let Some(Effect::Request {
+            sequence,
+            request: Request::List { after: None, .. },
+        }) = state.read_list_beside()
+        else {
+            panic!("the list beside it is read from the top");
+        };
+        receive_list(&mut state, sequence, rows[..PAGE].to_vec());
+        assert!(state.read_owed(), "its second page is owed");
+        let Some(Effect::Request { sequence, request }) = state.update(Action::Tick) else {
+            panic!()
+        };
+        assert_eq!(
+            request,
+            Request::List {
+                after: Some(rows[PAGE - 1].id),
+                limit: PAGE
+            },
+            "not the open automation again"
+        );
+        // Told of a change while the last page is read.
+        state.told_changed();
+        receive_list(&mut state, sequence, rows[PAGE..].to_vec());
+        assert!(state.read_owed());
+        assert!(matches!(
+            state.update(Action::Tick),
+            Some(Effect::Request {
+                request: Request::Show { .. },
+                ..
+            })
+        ));
     }
 
     #[test]

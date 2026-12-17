@@ -116,6 +116,15 @@ const AGENT_CHANGES: &str = r#"
                 WHERE id = NEW.agent AND origin LIKE '{"Automation":%') BEGIN
         UPDATE automation_agent_changes SET count = count + 1;
     END;
+    CREATE TEMP TRIGGER automation_run_delete AFTER DELETE ON main.agent_runs
+    WHEN EXISTS(SELECT 1 FROM main.agents
+                WHERE id = OLD.agent AND origin LIKE '{"Automation":%') BEGIN
+        UPDATE automation_agent_changes SET count = count + 1;
+    END;
+    CREATE TEMP TRIGGER automation_agent_delete AFTER DELETE ON main.agents
+    WHEN OLD.origin LIKE '{"Automation":%' BEGIN
+        UPDATE automation_agent_changes SET count = count + 1;
+    END;
 "#;
 
 /// Counts `db`'s commits that change automations in `signal`.
@@ -217,10 +226,12 @@ mod tests {
             4,
             "only the automation's run and agent"
         );
+        db.execute("DELETE FROM agent_runs", []).unwrap();
+        assert_eq!(signal.generation(), 5, "its run, expired");
         // A stored origin that isn't JSON fails no write.
         db.execute("INSERT INTO agents (id, origin) VALUES ('old', 'user')", [])
             .unwrap();
-        assert_eq!(signal.generation(), 4);
+        assert_eq!(signal.generation(), 5);
     }
 
     #[test]
