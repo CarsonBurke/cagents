@@ -20,16 +20,16 @@ enum Read<'a> {
 
 impl Read<'_> {
     /// What a read that stopped when the chat view changed says, and the
-    /// read that starts it again.
-    fn interrupted(self, target: Target) -> (&'static str, Action) {
+    /// name of the control that sends it again.
+    fn interrupted(self) -> (&'static str, &'static str) {
         match self {
-            Self::Files(after) => (
+            Self::Files(_) => (
                 "Loading files stopped when the chat view changed.",
-                Action::ChangeFiles(target, after.cloned()),
+                "Try loading files again",
             ),
             Self::Edits => (
                 "Loading edits stopped when the chat view changed.",
-                Action::ChangePatches(target, None),
+                "Try loading edits again",
             ),
         }
     }
@@ -341,16 +341,20 @@ impl State {
         if !self.open {
             return due;
         }
-        let failed = |error: &Option<LoadError>, last: Load| match error {
-            Some(LoadError::Interrupted) => {
-                (follow != Follow::Answered || last != Load::Retry).then_some(Load::Retry)
-            }
-            Some(LoadError::Other(_)) => (follow == Follow::Shown).then_some(Load::Follow),
-            None => None,
+        // A stopped read is sent again at once, once, and otherwise as the
+        // chat comes into view or its edits move, as another failure is.
+        let failed = |error: &Option<LoadError>, last: Load, moved: bool| match error {
+            Some(LoadError::Interrupted) => match follow {
+                Follow::Answered => (last != Load::Retry).then_some(Load::Retry),
+                Follow::Shown => Some(Load::Retry),
+                Follow::Changed => moved.then_some(Load::Retry),
+            },
+            Some(LoadError::Other(_)) => (follow == Follow::Shown || moved).then_some(Load::Follow),
+            None => moved.then_some(Load::Follow),
         };
         if !self.in_flight(self.list_request) {
-            due.files = failed(&self.files_error, self.list_load)
-                .or_else(|| (self.list_followed != Some(snapshot.revision)).then_some(Load::Follow))
+            let moved = self.list_followed != Some(snapshot.revision);
+            due.files = failed(&self.files_error, self.list_load, moved)
                 .map(|load| (self.list_after.clone(), load));
         }
         if self.selected.is_some() && self.seek.is_none() && !self.in_flight(self.patch_request) {
@@ -363,11 +367,14 @@ impl State {
                 });
             due.edits = if self.edits_restart {
                 Some((None, self.patch_load))
-            } else if let Some(load) = failed(&self.edits_error, self.patch_load) {
-                Some((None, load))
+            } else if self.edits_error.is_some() {
+                // From where the failed read started, as Try again does.
+                failed(&self.edits_error, self.patch_load, moved)
+                    .map(|load| (self.patch_cursor.clone(), load))
             } else {
                 // The page shown is read again where it starts.
-                moved.then(|| (self.page().and(self.patch_cursor.clone()), Load::Follow))
+                failed(&None, self.patch_load, moved)
+                    .map(|load| (self.page().and(self.patch_cursor.clone()), load))
             };
         }
         due
@@ -455,7 +462,10 @@ impl State {
                 self.sync();
                 return Some(load);
             }
-            Ok(_) => LoadError::Other("The requested edits were not returned.".into()),
+            Ok(_) if self.patch_request == Some(id) => {
+                LoadError::Other("The requested edits were not returned.".into())
+            }
+            Ok(_) => LoadError::Other("The requested files were not returned.".into()),
             Err(error) => error.into(),
         };
         if self.patch_request == Some(id) {
@@ -880,14 +890,29 @@ impl Runtime {
                 files.push(design::caption("No file edits have been reported.").into());
             }
             let after = summary.files.last().map(|file| file.key.clone());
+            let mut pages = Vec::new();
+            // A later page follows the edits there; the first is a press
+            // away, as new files are listed on it.
+            if self.changes.list_after.is_some() {
+                pages.push(
+                    crate::ui_controls::button::quiet("First files")
+                        .on_press_maybe(readable.then(|| action(Action::ChangeFiles(target, None))))
+                        .disabled_reason(UNREADABLE)
+                        .into(),
+                );
+            }
             if !retry_more && summary.has_more {
-                files.push(
+                pages.push(
                     crate::ui_controls::button::quiet("More files")
                         .on_press_maybe(
                             readable.then(|| action(Action::ChangeFiles(target, after))),
                         )
+                        .disabled_reason(UNREADABLE)
                         .into(),
                 );
+            }
+            if !pages.is_empty() {
+                files.push(widget::row::with_children(pages).spacing(space::XS).into());
             }
         }
         // Both lists stop at the card's inset; what passes that edge fades
@@ -943,7 +968,11 @@ impl Runtime {
                 !narrow || self.changes.selected.is_some(),
             ),
         ] {
-            let (message, retry) = read.interrupted(target);
+            let (message, name) = read.interrupted();
+            let retry = match read {
+                Read::Files(after) => Action::ChangeFiles(target, after.cloned()),
+                Read::Edits => Action::ChangePatches(target, self.changes.patch_cursor.clone()),
+            };
             let message = match error {
                 Some(LoadError::Interrupted) if shown => message,
                 Some(LoadError::Other(message)) => message.as_str(),
@@ -956,6 +985,7 @@ impl Runtime {
             if shown {
                 notice.push(
                     crate::ui_controls::button::quiet("Try again")
+                        .name(name)
                         .on_press_maybe(readable.then(|| action(retry)))
                         .disabled_reason(UNREADABLE)
                         .into(),
@@ -994,7 +1024,8 @@ impl Runtime {
         let Some(key) = &self.changes.selected else {
             return design::caption("Choose a file to review its reported edits.").into();
         };
-        let interrupted = matches!(self.changes.edits_error, Some(LoadError::Interrupted));
+        // A failed read offers Try again beneath the panel instead.
+        let failed = self.changes.edits_error.is_some();
         let path = design::body(self.shown_change_path(&key.path))
             .font(iced::Font::MONOSPACE)
             .width(Length::Fill);
@@ -1115,7 +1146,7 @@ impl Runtime {
                 .into(),
             );
         }
-        if !interrupted {
+        if !failed {
             rows.push(
                 widget::row::with_children(vec![
                     crate::ui_controls::button::quiet("First edits")
@@ -2073,7 +2104,8 @@ mod tests {
         ));
         state.patch_index = 1;
         state.sync();
-        let loaded = state.loaded_patch;
+        state.patch_view.apply(patch_view::Event::ShowMore);
+        let folds = state.patch_view.clone();
 
         // Another file's edit leaves this one's edits alone.
         let other = summary(3, &[("a.rs", 2), ("b.rs", 3)]);
@@ -2103,7 +2135,8 @@ mod tests {
         assert_eq!(state.patch_index, 1);
         assert_eq!(state.page().map(|page| page.patches.len()), Some(3));
         assert_eq!(state.loaded_patch, Some((id, 1)));
-        assert_ne!(state.loaded_patch, loaded);
+        assert_eq!(state.patch_view, folds);
+        assert_ne!(state.patch_view, patch_view::ViewState::default());
         assert_eq!(state.due(&own, Follow::Answered).edits, None);
     }
 
@@ -2117,7 +2150,6 @@ mod tests {
         use chat::failure::cache_read;
 
         let (mut runtime, _handle) = live_runtime(crate::agent::Provider::Claude, Vec::new());
-        let target = runtime.target;
         let current = summary(1, &[("src/lib.rs", 1)]);
         runtime.changes.show();
         runtime.changes.list_followed = Some(1);
@@ -2168,18 +2200,20 @@ mod tests {
         );
         assert_eq!(
             buttons(&runtime, 960.0),
-            ["Close files changed", "Try again", "Try again"]
+            [
+                "Close files changed",
+                "Try loading files again",
+                "Try loading edits again"
+            ]
         );
         // Narrow, each shows where its own pane is.
         assert_eq!(
             buttons(&runtime, 360.0),
-            ["Back to files", "Close files changed", "Try again"]
-        );
-        assert!(
-            matches!(Read::Files(None).interrupted(target).1, Action::ChangeFiles(t, None) if t == target)
-        );
-        assert!(
-            matches!(Read::Edits.interrupted(target).1, Action::ChangePatches(t, None) if t == target)
+            [
+                "Back to files",
+                "Close files changed",
+                "Try loading edits again"
+            ]
         );
 
         // A busy agent's failure is read again with the next revision.
@@ -2198,6 +2232,63 @@ mod tests {
         assert_eq!(
             runtime.changes.due(&moved, Follow::Changed).files,
             Some((None, Load::Follow))
+        );
+    }
+
+    /// Through the app: opening reads the list as it follows, and edits
+    /// reported while that read was answered are read once its reply
+    /// arrives, then nothing more.
+    #[test]
+    fn an_answered_read_is_followed_by_one_read_of_what_was_reported_meanwhile() {
+        use super::super::tests::{chat_runtime, chat_runtime_mut, live_app_for};
+
+        let (mut app, card, target) = live_app_for(crate::agent::Provider::Claude, Some("edits"));
+        chat_runtime_mut(&mut app, card).set_visible(true).unwrap();
+        drop(app.handle_chat_ui(Action::ChangesPicker(target, true)));
+        let runtime = chat_runtime_mut(&mut app, card);
+        let first = runtime
+            .changes
+            .list_request
+            .expect("opening reads the list");
+        assert!(runtime.changes.in_flight(Some(first)));
+        assert_eq!(runtime.changes.list_load, Load::Follow);
+        let opened = runtime.snapshot.file_changes.revision;
+        Arc::make_mut(&mut Arc::make_mut(&mut runtime.snapshot).file_changes).revision = opened + 1;
+        let theme = runtime.syntax_theme;
+        let reply = |id: u64, revision: u64| {
+            Ok(chat::FileChangeReply::Files(chat::FileChangesSummary {
+                request_id: id,
+                revision,
+                ..Default::default()
+            }))
+        };
+
+        drop(app.handle_chat_ui(Action::ChangesLoaded(
+            target,
+            first,
+            reply(first, opened),
+            Arc::from([]),
+            theme,
+        )));
+        let changes = &chat_runtime(&app, card).changes;
+        let second = changes.list_request.expect("the new revision is read");
+        assert_ne!(second, first);
+        assert!(changes.in_flight(Some(second)));
+        assert_eq!(changes.list_followed, Some(opened + 1));
+
+        drop(app.handle_chat_ui(Action::ChangesLoaded(
+            target,
+            second,
+            reply(second, opened + 1),
+            Arc::from([]),
+            theme,
+        )));
+        let changes = &chat_runtime(&app, card).changes;
+        assert_eq!(changes.list_request, Some(second));
+        assert!(!changes.in_flight(changes.list_request));
+        assert_eq!(
+            changes.list.as_ref().map(|list| list.revision),
+            Some(opened + 1)
         );
     }
 
@@ -2230,7 +2321,8 @@ mod tests {
             .as_widget()
             .a11y_nodes(layout, &tree, Cursor::Unavailable);
         assert!(button_bounds(&accessible, "More files").is_none());
-        let retry = button_bounds(&accessible, "Try again").unwrap();
+        assert!(button_bounds(&accessible, "First files").is_some());
+        let retry = button_bounds(&accessible, "Try loading files again").unwrap();
         let mut messages = Vec::new();
         click(
             &mut panel,

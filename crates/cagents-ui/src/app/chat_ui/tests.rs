@@ -9033,7 +9033,10 @@ fn live_app(session_id: Option<&str>) -> (Cagents, CardId, Target) {
 }
 
 /// [`app_with`] a [`live_chat_for_provider`].
-fn live_app_for(provider: Provider, session_id: Option<&str>) -> (Cagents, CardId, Target) {
+pub(super) fn live_app_for(
+    provider: Provider,
+    session_id: Option<&str>,
+) -> (Cagents, CardId, Target) {
     app_with(|app| live_chat_for_provider(app, provider, session_id))
 }
 
