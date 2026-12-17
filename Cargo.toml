@@ -51,7 +51,6 @@ host = [
     "dep:yaml-rust",
     "dep:croner",
     "dep:jiff",
-    "dep:ashpd",
     "dep:hmac",
     "dep:image",
     "dep:ksni",
@@ -68,17 +67,9 @@ ui = [
     "cagents-os/ui",
     "cagents-repository/ui",
     "cagents-source-control/ui",
-    "dep:ashpd",
     "dep:async-channel",
     "dep:blake3",
     "dep:croner",
-    "dep:image",
-    "image/jpeg",
-    "image/gif",
-    "image/webp",
-    "image/bmp",
-    "image/ico",
-    "image/tiff",
     "dep:jiff",
     "dep:rusqlite",
     "dep:tokio",
@@ -166,9 +157,7 @@ url = { version = "2.5", features = ["serde"] }
 uuid = { version = "1.18", features = ["serde", "v4"] }
 zstd = { version = "0.13", default-features = false, optional = true }
 [target.'cfg(target_os = "linux")'.dependencies]
-# Desktop integration over D-Bus: portals, notifications and the tray. macOS
-# opens with open(1) and has no tray yet.
-ashpd = { version = "0.12.3", default-features = false, features = ["tokio", "wayland"], optional = true }
+# System tray over D-Bus. macOS has no tray yet.
 ksni = { version = "0.3.6", optional = true }
 
 [target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]

@@ -1464,7 +1464,7 @@ impl Cagents {
                             Message::TerminalFailure(Action::Revealed {
                                 card,
                                 operation,
-                                result: transcript.reveal().await,
+                                result: crate::file_manager::reveal_transcript(transcript).await,
                             })
                         })
                     }
