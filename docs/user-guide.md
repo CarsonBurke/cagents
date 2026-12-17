@@ -535,8 +535,11 @@ The pane shows one column per state below, or every card in one list newest
 first. The scope menu narrows it to one project, and search matches branches,
 projects, worktree paths, pull request titles and numbers, and Linear tickets.
 The daemon pushes each changed board to open panes, so a commit, an edited file
-or a merged pull request moves its card without a refresh. Refresh rescans
-every project and polls GitHub at once. Clicking a card opens its worktree, or
+or a merged pull request moves its card on its own. While the pane is in view
+GitHub is checked every 30 seconds, and every pass while a check is running;
+bringing the pane back into view reads again any worktree whose files are not
+watched once its status is two minutes old, and asks GitHub again soon after a
+failed read. Clicking a card opens its worktree, or
 its pull request when it has no worktree. Its menu, also on right-click, opens
 either one or its Linear issue, copies the branch, and pins or unpins the card.
 A pin shows at once. A card's sessions are buttons that focus the session in
@@ -554,7 +557,7 @@ cagents work --all                # every open project
 cagents work --project redact     # one project, by name or path
 cagents work --column in-review   # one column
 cagents work --limit 0            # every card
-cagents work --fresh              # rescan and poll GitHub first, up to 20 s
+cagents work --fresh              # rescan and poll GitHub first, up to 30 s
 cagents work --json               # the cards listed, as JSON, with their projects and scope
 cagents work --fields card,column # only these fields of each card, as JSON
 ```

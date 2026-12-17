@@ -942,15 +942,23 @@ const UNWATCHED_INTERVAL: Duration = Duration::from_secs(10 * 60);
 /// is rare and the next read of the board notices it within the hour.
 pub(super) const NOT_GITHUB_INTERVAL: Duration = Duration::from_secs(60 * 60);
 
+/// The longest a failing poll waits while someone reads its project, so the
+/// board stops showing an outage within minutes of its end without a retry
+/// button. One request per project per two minutes is a quarter of a healthy
+/// watched project's.
+const WATCHED_BACKOFF_CAP: Duration = Duration::from_secs(2 * 60);
+/// The longest a failing poll waits while nobody reads its project.
+const UNWATCHED_BACKOFF_CAP: Duration = Duration::from_secs(30 * 60);
+
 /// When the next poll is due: sooner while someone is reading the project,
 /// later after each consecutive failure.
 pub(super) fn interval(watched: bool, failures: u32) -> Duration {
-    let base = if watched {
-        WATCHED_INTERVAL
+    let (base, cap) = if watched {
+        (WATCHED_INTERVAL, WATCHED_BACKOFF_CAP)
     } else {
-        UNWATCHED_INTERVAL
+        (UNWATCHED_INTERVAL, UNWATCHED_BACKOFF_CAP)
     };
-    (base * 2u32.saturating_pow(failures.min(6))).min(Duration::from_secs(30 * 60))
+    (base * 2u32.saturating_pow(failures.min(6))).min(cap)
 }
 
 #[cfg(test)]
@@ -1945,6 +1953,11 @@ mod tests {
     fn polling_backs_off_and_quickens_while_watched() {
         assert_eq!(interval(true, 0), Duration::from_secs(30));
         assert_eq!(interval(true, 1), Duration::from_secs(60));
+        assert_eq!(
+            interval(true, 40),
+            Duration::from_secs(2 * 60),
+            "a watched outage is retried within minutes"
+        );
         assert_eq!(interval(false, 0), Duration::from_secs(10 * 60));
         assert_eq!(interval(false, 40), Duration::from_secs(30 * 60));
     }

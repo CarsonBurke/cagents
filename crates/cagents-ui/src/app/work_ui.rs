@@ -79,18 +79,12 @@ impl Cagents {
             Effect::ReturnFocus(opener) => {
                 crate::ui_controls::return_focus(opener).map(cosmic::Action::App)
             }
-            Effect::Refresh(operation) => control(
-                transport::Purpose::Read,
-                work_client::refresh_work_board,
-                move |result| Action::Refreshed(operation, result),
-            ),
             Effect::Pin {
                 ticket,
                 project,
                 item,
                 column,
-            } => control(
-                transport::Purpose::Mutation,
+            } => mutation(
                 move |client| {
                     let revision = work_client::pin_work_card(client, project, item, column)?;
                     Ok(BoardVersion {
@@ -164,9 +158,8 @@ impl Cagents {
     }
 }
 
-/// Runs one blocking daemon request off the UI thread.
-fn control<T: Send + 'static>(
-    purpose: transport::Purpose,
+/// Runs one blocking daemon mutation off the UI thread.
+fn mutation<T: Send + 'static>(
     request: impl FnOnce(&mut crate::control::ControlClient) -> Result<T, crate::control::ControlError>
     + Send
     + 'static,
@@ -176,14 +169,11 @@ fn control<T: Send + 'static>(
     let scoped = context.is_scoped();
     cosmic::task::future(async move {
         let result = tokio::task::spawn_blocking(move || {
-            let mut client = context.connect(true, purpose)?;
+            let mut client = context.connect(true, transport::Purpose::Mutation)?;
             request(&mut client).map_err(|error| {
                 super::request_failure::message(
                     error,
-                    match purpose {
-                        transport::Purpose::Read => super::request_failure::Activity::ViewWork,
-                        transport::Purpose::Mutation => super::request_failure::Activity::PinWork,
-                    },
+                    super::request_failure::Activity::PinWork,
                     scoped,
                 )
             })

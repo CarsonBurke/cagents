@@ -423,8 +423,8 @@ through the forge's `fixture-forge-graphql-reset` switch, as many agents
 sharing one GitHub account do, until the start of the hour after next, so a
 Before and an After session in the same hour show the same reset time.
 `rate-limit off` gives it back. The board reports it once it reads GitHub
-again: press its refresh button, run `cagents work --all --fresh`, or wait
-for its next reread. Projects read
+again: run `cagents work --all --fresh`, or wait for its next reread while
+the board is in view. Projects read
 before the limit keep their pull requests and say they may be out of date.
 
 ```sh
