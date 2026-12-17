@@ -2469,7 +2469,12 @@ pub(super) mod tests {
             iced::widget::operation::focus_next(),
             &[],
         );
-        assert_ne!(focused, Some(app.pane_inspector_toggle_id(card)));
+        assert!(
+            focused
+                .as_ref()
+                .is_some_and(|id| *id != app.pane_inspector_toggle_id(card)),
+            "{focused:?} is not a control of the overlay"
+        );
 
         // The handler's own task, without the window save the update owes.
         let hide = app.toggle_all_pane_inspectors();
