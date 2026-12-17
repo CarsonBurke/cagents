@@ -17743,10 +17743,13 @@ fn a_pull_request_browser_coming_into_view_catches_up_at_once() {
     if let Some(CardRuntime::PullRequests(pane)) = app.cards.get_mut(&browser) {
         crate::pull_request_review::test_support::ready_due_browser(&mut pane.review);
     }
-    drop(app.new_native_chat(crate::agent::Provider::Codex, Some("/repo".into())));
+    for _ in 0..3 {
+        drop(app.new_native_chat(crate::agent::Provider::Codex, Some("/repo".into())));
+    }
     app.refresh_ui.focused = true;
+    // Narrow, and scrolled to the chats at the strip's end.
     app.workspace.resize_viewport(600.0);
-    app.workspace.native_scroll(0.0, 600.0);
+    app.workspace.native_scroll(100_000.0, 600.0);
     assert_ne!(
         app.workspace.visibility(browser),
         Some(VisibilityClass::Visible)
@@ -17794,6 +17797,8 @@ fn the_candidates_view_catches_up_when_the_window_returns() {
     drop(app.update(Message::RunCommand(
         workspace_widget::GlobalShortcut::OpenCandidates,
     )));
+    app.workspace.resize_viewport(2400.0);
+    app.workspace.native_scroll(0.0, 2400.0);
     assert!(app.candidates_on_screen());
     let answer = |app: &mut Cagents| {
         let ticket = app
