@@ -650,11 +650,13 @@ impl Cagents {
     ) -> Element<'a, Message> {
         let mut button = crate::ui_controls::icon_button(
             Icon::Grip,
+            // Alt with an arrow key is the grip's own, not a shortcut the
+            // reader can rebind, so it is described rather than shown.
             crate::interaction::RichTip::new(format!("Move {spoken}"))
-                .note("Drag to reorder, or press Alt+Up or Alt+Down."),
+                .note("Drag to reorder, or press Alt with an arrow key."),
         )
         .id(section_grip_id(card, section))
-        .name(format!("Move {spoken} section, Alt+Up or Alt+Down"))
+        .name(format!("Move {spoken} section, Alt with an arrow key"))
         .on_press_maybe(
             (!self.modal_is_open())
                 .then_some(Message::ContextSection(Action::Grip { card, section })),
