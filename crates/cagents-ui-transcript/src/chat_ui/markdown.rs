@@ -1415,6 +1415,10 @@ impl Text {
     pub fn is_empty(&self) -> bool {
         self.spans.text.is_empty()
     }
+    /// `read` of the text, without keeping the copy [`Self::plain`] shares.
+    pub fn with_str<R>(&self, read: impl FnOnce(&str) -> R) -> R {
+        read(&self.spans.text)
+    }
 
     /// Feeds `state` everything this text draws or copies as: its text, how
     /// each run is set and where it links, its pull request labels and its

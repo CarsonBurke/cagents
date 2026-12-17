@@ -58,6 +58,7 @@ unicase = "2.9"
 unicode-casefold = "0.2"
 unicode-linebreak = "0.1"
 unicode-segmentation = "1.13.3"
+unicode-width = "0.2.2"
 url = { version = "2.5", features = ["serde"] }
 uuid = { version = "1.18", features = ["serde", "v4"] }
 

@@ -96,6 +96,130 @@ struct Metadata {
     outline: std::ops::Range<usize>,
     children: Vec<Metadata>,
     code_lines: Option<virtualized::LineRanges>,
+    /// A table's columns, measured with it so a view sizes them without
+    /// reading every cell's text.
+    columns: Box<[Measure]>,
+}
+
+/// How much room a table column's text wants, in terminal columns (a CJK
+/// character counts two): its widest line set unwrapped, and its widest run
+/// that cannot wrap, such as a long word, path or URL.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Measure {
+    pub line: usize,
+    pub word: usize,
+}
+impl Measure {
+    fn of_text(text: &str) -> Self {
+        use unicode_width::UnicodeWidthStr;
+        let line = text.lines().map(str::width).max().unwrap_or(0);
+        let mut word = 0;
+        let mut start = 0;
+        for (end, _) in unicode_linebreak::linebreaks(text) {
+            word = word.max(text[start..end].trim_end().width());
+            start = end;
+        }
+        Self { line, word }
+    }
+    /// A cell's content: a table cell holds inline text, which the parser
+    /// gives as paragraphs, and at most an image among it.
+    fn of_items(items: &[markdown::Item]) -> Self {
+        let mut measure = Self::default();
+        for item in items {
+            let next = match item {
+                markdown::Item::Paragraph(text) | markdown::Item::Heading(_, text) => {
+                    text.with_str(Self::of_text)
+                }
+                markdown::Item::Image { alt, .. } => alt.with_str(Self::of_text),
+                markdown::Item::CodeBlock { code, .. } => Self::of_text(code),
+                markdown::Item::Quote(items) => Self::of_items(items),
+                markdown::Item::List { bullets, .. } => bullets
+                    .iter()
+                    .map(|bullet| {
+                        let (markdown::Bullet::Point { items }
+                        | markdown::Bullet::Task { items, .. }) = bullet;
+                        Self::of_items(items)
+                    })
+                    .fold(Self::default(), Self::max),
+                markdown::Item::Rule | markdown::Item::Table { .. } => Self::default(),
+            };
+            measure = measure.max(next);
+        }
+        measure
+    }
+    fn max(self, other: Self) -> Self {
+        Self {
+            line: self.line.max(other.line),
+            word: self.word.max(other.word),
+        }
+    }
+}
+
+/// The width of each of a table's columns, `measures`, set at `text_size`
+/// in cells that add `padding` to their text.
+///
+/// Like a browser's automatic table layout, the columns take the width
+/// their text wants when the table fits in `available`. Otherwise each
+/// keeps the width of its longest unbreakable run, which a cell can't
+/// wrap, and shares the room left with the others that want more. Only
+/// when even those widths do not fit does the table grow wider than
+/// `available`, to scroll.
+pub fn column_widths(
+    measures: &[Measure],
+    text_size: f32,
+    padding: f32,
+    available: f32,
+) -> Vec<f32> {
+    // A terminal column of prose averages about half an em, and of inline
+    // code, which the measures don't tell apart, six tenths.
+    let advance = text_size * 0.6;
+    // Fonts set some glyphs wider than the average a terminal column
+    // stands for; one more keeps a short cell from wrapping its last word.
+    let text = |columns: usize| advance * (columns.max(1) + 1) as f32;
+    // A path or URL wraps by glyph past this, rather than making its
+    // column, and so the table, wider than most of its text needs.
+    let longest_word = advance * 24.0;
+    let natural: Vec<f32> = measures
+        .iter()
+        .map(|measure| padding + text(measure.line))
+        .collect();
+    let least: Vec<f32> = measures
+        .iter()
+        .zip(&natural)
+        .map(|(measure, natural)| (padding + text(measure.word).min(longest_word)).min(*natural))
+        .collect();
+    let wanted: f32 = natural.iter().sum();
+    let needed: f32 = least.iter().sum();
+    if wanted <= available {
+        return natural;
+    }
+    if needed >= available {
+        return least;
+    }
+    // The room left goes to every column still wanting more in equal
+    // shares, each taking no more than it wants, so a short column such as
+    // a PR or a date gets all of its text on one line before the longest
+    // text takes the rest.
+    let mut spare = available - needed;
+    let mut gained = vec![0.0f32; least.len()];
+    let mut open: Vec<usize> = (0..least.len())
+        .filter(|&column| natural[column] > least[column])
+        .collect();
+    while spare >= 1.0 && !open.is_empty() {
+        let share = spare / open.len() as f32;
+        open.retain(|&column| {
+            let wants = natural[column] - least[column] - gained[column];
+            let given = wants.min(share);
+            gained[column] += given;
+            spare -= given;
+            wants > share
+        });
+    }
+    least
+        .iter()
+        .zip(gained)
+        .map(|(least, gained)| least + gained.floor())
+        .collect()
 }
 /// A fingerprint of `value`, hashed alike in every run.
 fn fingerprint(value: impl Hash) -> u64 {
@@ -151,6 +275,7 @@ impl Metadata {
             outline: start..outline.len(),
             children,
             code_lines: None,
+            columns: Box::default(),
         }
     }
     fn text(bytes: usize, fingerprint: u64, path: &[u32], outline: &mut Vec<Leaf>) -> Self {
@@ -174,6 +299,7 @@ impl Metadata {
             outline: start..outline.len(),
             children: vec![],
             code_lines: None,
+            columns: Box::default(),
         }
     }
     fn item(item: &markdown::Item, path: &mut Vec<u32>, outline: &mut Vec<Leaf>) -> Self {
@@ -245,10 +371,12 @@ impl Metadata {
                     outline: start..outline.len(),
                     children,
                     code_lines: None,
+                    columns: Box::default(),
                 }
             }
             Item::Table { columns, rows } => {
                 let mut stats = Stats::default();
+                let mut measures = vec![Measure::default(); columns.len()];
                 let children: Vec<_> = (0..=rows.len())
                     .map(|row| {
                         path.push(row as u32);
@@ -266,6 +394,7 @@ impl Metadata {
                                         .get(column)
                                         .map_or(&[][..], Vec::as_slice)
                                 };
+                                measures[column] = measures[column].max(Measure::of_items(items));
                                 path.push(column as u32);
                                 let metadata = Self::items(items, path, outline);
                                 path.pop();
@@ -283,6 +412,7 @@ impl Metadata {
                             outline: row_start..outline.len(),
                             children: cells,
                             code_lines: None,
+                            columns: Box::default(),
                         }
                     })
                     .collect();
@@ -300,6 +430,7 @@ impl Metadata {
                     outline: start..outline.len(),
                     children,
                     code_lines: None,
+                    columns: measures.into(),
                 }
             }
             Item::Image {
@@ -342,6 +473,7 @@ impl Metadata {
                     outline: start..outline.len(),
                     children,
                     code_lines: None,
+                    columns: Box::default(),
                 }
             }
             Item::Rule => Self {
@@ -356,6 +488,7 @@ impl Metadata {
                 outline: start..start,
                 children: vec![],
                 code_lines: None,
+                columns: Box::default(),
             },
         }
     }
@@ -675,6 +808,13 @@ impl Document {
         }
         data.metadata(path)
             .map_or_else(Stats::default, |(_, metadata)| metadata.stats)
+    }
+    /// The measures of the columns of the table at `path`: none for another
+    /// node.
+    pub fn columns(&self, path: &[u32]) -> &[Measure] {
+        self.data()
+            .metadata(path)
+            .map_or(&[], |(_, metadata)| &metadata.columns)
     }
     /// A hash of everything the node at `path` draws, computed with the
     /// document off the UI thread. It is the same for the same content in
@@ -1081,6 +1221,75 @@ mod tests {
             virtualized::logical_identity(&first_id, &[0, 1, 0]),
         );
         assert_eq!(after.bindings(), 2);
+    }
+
+    #[test]
+    fn a_table_measures_each_column_by_its_widest_line_and_word() {
+        let source = "| # | Draft PR | What it fixes |\n|---|---|---|\n| 1 | [#17752](https://github.com/o/r/pull/17752) | Batches deletes |\n| 12 | `MAIN-11849` | 表を直す supercalifragilistic words |\n";
+        let document = Document::new(Data::snapshot(&markdown::Content::parse(source)), drop);
+        assert_eq!(
+            document.columns(&[0]),
+            [
+                Measure { line: 2, word: 2 },
+                Measure { line: 10, word: 10 },
+                // A wide character counts two.
+                Measure { line: 35, word: 20 },
+            ],
+        );
+        assert!(document.columns(&[0, 1]).is_empty(), "a row is no table");
+    }
+
+    #[test]
+    fn columns_take_what_their_text_wants_and_share_what_is_left_when_it_does_not_fit() {
+        let measure = |line, word| Measure { line, word };
+        let short = [measure(2, 2), measure(10, 10), measure(8, 8)];
+        let wide = column_widths(&short, 10.0, 20.0, 720.0);
+        let text = |columns: f32| 20.0 + 6.0 * (columns + 1.0);
+        assert_eq!(
+            wide,
+            [text(2.0), text(10.0), text(8.0)],
+            "a short table hugs its text"
+        );
+
+        // The screenshot's table: a description wider than the reading measure.
+        let long = [
+            measure(2, 2),
+            measure(18, 6),
+            measure(10, 10),
+            measure(300, 12),
+        ];
+        for available in [720.0, 420.0] {
+            let widths = column_widths(&long, 10.0, 20.0, available);
+            assert!(
+                widths.iter().sum::<f32>() <= available,
+                "{widths:?} fit {available}"
+            );
+            assert_eq!(
+                widths[0],
+                text(2.0),
+                "{available}: a column without slack keeps its width"
+            );
+            assert_eq!(
+                widths[2],
+                text(10.0),
+                "{available}: an identifier never wraps"
+            );
+            assert!(
+                widths[3] > widths[1],
+                "{available}: the long text takes the room"
+            );
+        }
+        let widths = column_widths(&long, 10.0, 20.0, 720.0);
+        assert_eq!(widths[1], text(18.0), "a short column gets its line first");
+
+        // Narrower than the columns' longest words, the table scrolls.
+        let narrow = column_widths(&long, 10.0, 20.0, 100.0);
+        assert_eq!(narrow, [text(2.0), text(6.0), text(10.0), text(12.0)]);
+        // A URL past two dozen columns wraps by glyph instead.
+        assert_eq!(
+            column_widths(&[measure(90, 90)], 10.0, 20.0, 100.0),
+            [20.0 + 6.0 * 24.0]
+        );
     }
 
     #[test]
