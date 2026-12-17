@@ -572,6 +572,18 @@ impl State {
         self.read()
     }
 
+    /// A read of the open page, when its last read started more than
+    /// `max_age` ago.
+    pub fn freshen_page(&mut self, max_age: std::time::Duration) -> Vec<Effect> {
+        self.page
+            .as_mut()
+            .map(|page| page.freshen(max_age))
+            .unwrap_or_default()
+            .into_iter()
+            .map(Effect::Page)
+            .collect()
+    }
+
     /// Whether a list read is in flight.
     pub fn reading(&self) -> bool {
         self.reading.is_some()

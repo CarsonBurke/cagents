@@ -899,6 +899,26 @@ fn dismissing_asks_once_then_deletes_the_worktrees_of_those_dismissed() {
     ));
 }
 
+/// Catching the view up reads the open page only once its last read is as
+/// old as asked, so closing a dialog doesn't read it every time.
+#[test]
+fn catching_up_reads_the_open_page_only_when_due() {
+    let mut state = page_on(candidate(1, "Fix", 100), Vec::new());
+    assert!(
+        state
+            .freshen_page(std::time::Duration::from_secs(5))
+            .is_empty(),
+        "just read"
+    );
+    assert!(
+        state
+            .freshen_page(std::time::Duration::ZERO)
+            .iter()
+            .any(|effect| matches!(effect, Effect::Page(page::Effect::Show { .. }))),
+        "due"
+    );
+}
+
 /// A later read that fails keeps the candidates read earlier, says why and
 /// offers Try again, as a list that never loaded does.
 #[test]

@@ -196,8 +196,8 @@ impl Cagents {
 
     /// Catches the view up when it comes back in front of the reader, as
     /// the window regains focus or the pane comes into view: the list when
-    /// it is older than its poll, and the open page, rather than at the
-    /// poll's first tick, which starts over then.
+    /// it is older than its poll, and the open page when older than its
+    /// own, rather than at the poll's first tick, which starts over then.
     pub(super) fn candidates_caught_up(&mut self) -> Task<Message> {
         if !self.candidates_on_screen() || self.modal_is_open() {
             return Task::none();
@@ -205,7 +205,7 @@ impl Cagents {
         self.refresh_candidates_pane();
         let mut effects: Vec<Effect> = self.candidates_ui.freshen(LIST_POLL).into_iter().collect();
         if self.work_ui.shows_candidates() {
-            effects.extend(self.candidates_ui.update(Action::RefreshPage));
+            effects.extend(self.candidates_ui.freshen_page(PAGE_POLL));
         }
         Task::batch(
             effects

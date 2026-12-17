@@ -5629,18 +5629,26 @@ pub(crate) mod tests {
             "{pressed:?}"
         );
         // A rate limit holds the retry too, so it isn't offered meanwhile.
+        // The limit is scoped to this check, so the read below still runs.
         let host = state.target.as_ref().unwrap().repository.authority();
-        crate::github::polling::failed(
-            &host,
-            &crate::github::GitHubError::RateLimited {
-                limit: crate::github::polling::RateLimit::secondary(
-                    crate::github::polling::now() + 120,
-                ),
-            },
-        );
-        assert!(press_named(|| state.notice(false), "Try again").is_none());
-        crate::github::polling::succeeded(&host);
+        crate::github::polling::with_scope("review-read-retry-limited", || {
+            crate::github::polling::failed(
+                &host,
+                &crate::github::GitHubError::RateLimited {
+                    limit: crate::github::polling::RateLimit::secondary(
+                        crate::github::polling::now() + 120,
+                    ),
+                },
+            );
+            assert!(press_named(|| state.notice(false), "Try again").is_none());
+        });
+        let load = state.load_generation;
         drop(state.update(Action::Refresh));
+        assert_eq!(
+            state.load_generation,
+            load + 1,
+            "Try again reads the review"
+        );
         finish_load(&mut state, loaded(Vec::new(), Vec::new()));
         assert!(state.read_error.is_none());
         assert!(element_texts(state.notice(false)).is_empty());
