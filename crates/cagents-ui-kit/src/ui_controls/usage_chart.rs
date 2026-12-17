@@ -260,7 +260,8 @@ fn label_width(text: &str) -> f32 {
 
 /// Where each of `labels`, each at a time, is centred along a row as wide
 /// as the chart: under or over its time, moved in where it would cross the
-/// chart's edge, and left out where it would touch one already placed, as
+/// chart's right edge or reach under the percentages at its left, and left
+/// out where it would touch one already placed, as
 /// on a narrow card, so the rest stay whole and legible. Times outside the
 /// plot are left out.
 fn place_labels<'a>(
@@ -275,7 +276,9 @@ fn place_labels<'a>(
             continue;
         }
         let half = label_width(text) / 2.0;
-        let centre = x.clamp(half, (size.width - half).max(half));
+        // Clear of the percentages at the left, and inside the right edge.
+        let least = plot.area.x - LABEL_GAP + half;
+        let centre = x.clamp(least, (size.width - half).max(least));
         let clear = placed.iter().all(|&(other, other_half, _)| {
             (centre - other).abs() >= half + other_half + LABEL_SIZE * 0.5
         });
@@ -1019,7 +1022,7 @@ mod tests {
         let within = |placed: &[(f32, &str)]| {
             placed.iter().all(|&(centre, text)| {
                 let half = label_width(text) / 2.0;
-                centre - half >= 0.0 && centre + half <= size.width
+                centre - half >= AXIS_LEFT - LABEL_GAP - 0.01 && centre + half <= size.width + 0.01
             })
         };
         let ticks = place_labels(

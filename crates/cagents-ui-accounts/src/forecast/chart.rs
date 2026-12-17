@@ -61,7 +61,7 @@ pub struct Plot {
     pub start: u64,
     pub now: u64,
     pub end: u64,
-    /// Each member's next reset after now, in time order, without repeats.
+    /// Each reset after now within the span, in time order, without repeats.
     pub resets: Vec<u64>,
     pub samples: Vec<(u64, Sample)>,
 }
@@ -153,33 +153,50 @@ fn began(history: Option<&WindowHistory>) -> Option<u64> {
 /// time before it keeps the width.
 const AFTER_RESET: u64 = 10;
 
-/// `forecast`'s first reset after `now`, if it has one.
-fn next_reset(forecast: &WindowForecast, now: u64) -> Option<u64> {
-    let reset = forecast.resets_at?;
-    if reset > now {
-        return Some(reset);
-    }
+/// How far past now a reset may lie and still set the span: a little over
+/// a weekly period, the longest a window runs, so a reset reported far off
+/// cannot stretch the chart, and its samples, without bound.
+const RESET_HORIZON: u64 = 8 * 86_400;
+
+/// `forecast`'s resets after `now`, through `until`, in time order.
+fn resets_after(forecast: &WindowForecast, now: u64, until: u64) -> impl Iterator<Item = u64> {
     let period = forecast.period.max(1);
-    Some(reset + ((now - reset) / period + 1) * period)
+    let first = forecast.resets_at.map(|reset| {
+        if reset > now {
+            reset
+        } else {
+            let periods = ((now - reset) / period).saturating_add(1);
+            reset.saturating_add(periods.saturating_mul(period))
+        }
+    });
+    std::iter::successors(first, move |reset| reset.checked_add(period))
+        .take_while(move |reset| *reset <= until)
 }
 
 /// Samples `members` from `now - past`, Unix seconds, with now taken at its
-/// last whole step, through the latest of their next resets and a tenth of
-/// the span beyond, or to `now + ahead` where none has a reset.
+/// last whole step, through the latest of their next resets within
+/// [`RESET_HORIZON`] and a tenth of the span beyond, or to `now + ahead`
+/// where none has one.
 pub fn plot(members: &[Member<'_>], now: u64, past: u64, ahead: u64) -> Plot {
     let step = (past.saturating_add(ahead) / SAMPLES).max(1);
     let now = now / step * step;
     let start = now.saturating_sub(past);
+    let horizon = now.saturating_add(RESET_HORIZON.max(ahead));
+    let last_reset = members
+        .iter()
+        .filter_map(|member| resets_after(member.forecast, now, horizon).next())
+        .max();
+    let end = match last_reset {
+        Some(last) => last.saturating_add((last - start) / AFTER_RESET),
+        None => now.saturating_add(ahead),
+    };
+    // Every reset the span reaches, a member's second among them.
     let mut resets: Vec<u64> = members
         .iter()
-        .filter_map(|member| next_reset(member.forecast, now))
+        .flat_map(|member| resets_after(member.forecast, now, end))
         .collect();
     resets.sort_unstable();
     resets.dedup();
-    let end = match resets.last() {
-        Some(&last) => last.saturating_add((last - start) / AFTER_RESET),
-        None => now.saturating_add(ahead),
-    };
     let mut samples = Vec::new();
 
     // The past, on the grid, then exactly now.
