@@ -2868,14 +2868,17 @@ fn failed_or_noneditable_reload_keeps_unsaved_text_selection_and_history() {
         assert!(runtime.editor_focus_target(card).is_none());
         assert_eq!(runtime.take_lsp_intents(), vec![LspIntent::Close]);
 
-        // Repeat Reload, navigation and history callbacks may not replace or
-        // mutate the predecessor while its read is pending. Typing waits for
-        // the read; `typing_during_a_reload_lands_after_it` follows it.
+        // Repeat Reload, navigation, typing and history callbacks may not
+        // replace or mutate the predecessor while its read is pending.
         for action in [
             RepositoryAction::Reload { card },
             RepositoryAction::OpenFile {
                 card,
                 path: "other.txt".into(),
+            },
+            RepositoryAction::EditorAction {
+                card,
+                action: text_editor::Action::Edit(text_editor::Edit::Insert('q')),
             },
             RepositoryAction::Undo { card },
             RepositoryAction::DiscardEdits { card },
@@ -3113,48 +3116,39 @@ fn rejected_reload_preserves_foreground_focus_until_the_editor_is_visible() {
     );
 }
 
-/// What the reader types while a Reload reads the file waits for the read
-/// and is then typed into whatever buffer the read leaves: the reloaded
-/// text, or, when the file can no longer be read, the buffer it was typed
-/// into, which then holds it as unsaved edits. Until then the pane holds
-/// on to it like any unsaved edit.
+/// While a Reload reads the file, the buffer it keeps on screen takes the
+/// caret but no typing, which the text about to change would misplace: it
+/// reads as read-only until the read lands, and blocks nothing meanwhile.
 #[test]
-fn typing_during_a_reload_lands_after_it() {
-    for readable in [true, false] {
-        let card = CardId::new();
-        let (directory, mut runtime, _) = reload_read_fixture(card);
-        let file = directory.path().join("notes.txt");
-        drop(runtime.update(RepositoryAction::Reload { card }));
-        if readable {
-            std::fs::write(&file, "original line\nsecond line, changed\n").unwrap();
-        } else {
-            std::fs::remove_file(&file).unwrap();
-        }
-        assert!(!runtime.blocks_navigation(), "a clean read holds nothing");
-        for action in [
-            text_editor::Action::Move(text_editor::Motion::End),
-            text_editor::Action::Edit(text_editor::Edit::Insert('!')),
-            text_editor::Action::Move(text_editor::Motion::Home),
-            text_editor::Action::Edit(text_editor::Edit::Insert('#')),
-        ] {
-            drop(runtime.update(RepositoryAction::EditorAction { card, action }));
-        }
-        assert!(runtime.blocks_navigation(), "typing waits like an edit");
-        let current = runtime.current_identity(card, "notes.txt".into());
-        finish_reload_read(&mut runtime, current);
-        let second = if readable {
-            "second line, changed"
-        } else {
-            "second line"
-        };
-        assert_eq!(
-            runtime.editor_text().unwrap(),
-            format!("#original line!\n{second}\n"),
-            "readable: {readable}"
-        );
-        assert!(runtime.is_dirty());
-        assert!(!runtime.retains_reload_buffer());
+fn a_reload_takes_the_caret_but_no_typing_until_its_read_lands() {
+    let card = CardId::new();
+    let (directory, mut runtime, _) = reload_read_fixture(card);
+    drop(runtime.update(RepositoryAction::Reload { card }));
+    std::fs::write(
+        directory.path().join("notes.txt"),
+        "original line\nsecond line, changed\n",
+    )
+    .unwrap();
+    for action in [
+        text_editor::Action::Move(text_editor::Motion::End),
+        text_editor::Action::Edit(text_editor::Edit::Insert('!')),
+    ] {
+        drop(runtime.update(RepositoryAction::EditorAction { card, action }));
     }
+    assert!(runtime.retains_reload_buffer());
+    assert!(!runtime.blocks_navigation(), "a clean read holds nothing");
+    let current = runtime.current_identity(card, "notes.txt".into());
+    finish_reload_read(&mut runtime, current);
+    assert_eq!(
+        runtime.editor_text().as_deref(),
+        Some("original line\nsecond line, changed\n")
+    );
+    assert_eq!(
+        runtime.cursor_position(),
+        Some(LspPosition::new(0, 13)),
+        "the caret moved during the read"
+    );
+    assert!(!runtime.is_dirty());
 }
 
 /// A clean buffer being read again holds nothing the reader could lose, so

@@ -3874,10 +3874,10 @@ pub struct RepositoryRuntime {
     find_input_focused: bool,
     last_editor_input: EditorInput,
     reload_input: Option<EditorInput>,
-    /// What the reader typed while a Reload read the file under the buffer
-    /// it keeps on screen, and everything they did after it, replayed in
-    /// order once the read lands, so nothing typed meanwhile is lost.
-    reload_typing: Vec<text_editor::Action>,
+    /// Whether the read a Reload keeps its buffer on screen through began
+    /// from a buffer the original read attested, so leaving during the
+    /// read can still keep that buffer's history.
+    kept_read_attested: bool,
     replace_open: bool,
     replace_query: String,
     toolbar_overflow_open: bool,
@@ -4146,7 +4146,7 @@ impl RepositoryRuntime {
             find_input_focused: false,
             last_editor_input: EditorInput::Source,
             reload_input: None,
-            reload_typing: Vec::new(),
+            kept_read_attested: false,
             replace_open: false,
             replace_query: String::new(),
             toolbar_overflow_open: false,
@@ -5943,31 +5943,18 @@ impl RepositoryRuntime {
         true
     }
 
-    /// Plays what the reader typed during a Reload into the buffer the read
-    /// landed in, as if typed now: each action at the caret the read carried
-    /// through, in order.
-    fn replay_reload_typing(&mut self, card: CardId) -> Task<RepositoryAction> {
-        let typing = std::mem::take(&mut self.reload_typing);
-        Task::batch(
-            typing
-                .into_iter()
-                .map(|action| self.update_inner(RepositoryAction::EditorAction { card, action }))
-                .collect::<Vec<_>>(),
-        )
-    }
-
     /// Whether the buffer a Reload keeps on screen holds something the file
-    /// on disk does not: unsaved edits, a disk problem, or typing that waits
-    /// for the read. A read that cannot replace such a buffer leaves it, and
-    /// nothing may navigate it away meanwhile. A clean one is only the file
-    /// being read, and blocks nothing.
+    /// on disk does not: unsaved edits or a disk problem. A read that cannot
+    /// replace such a buffer leaves it, and nothing may navigate it away
+    /// meanwhile. A clean one is only the file being read, and blocks
+    /// nothing.
     fn reload_holds_edits(&self) -> bool {
         matches!(
             &self.document,
             DocumentState::Loading {
                 predecessor: Some(document)
             } if document.holds_edits()
-        ) || !self.reload_typing.is_empty()
+        )
     }
 
     /// Whether the pending explicit Reload still owns its predecessor.
@@ -9509,11 +9496,6 @@ impl RepositoryRuntime {
                             source,
                             content: FileContent::ReadOnly(reason),
                         }) => read_only_detail(source, reason),
-                        Ok(LoadedFile {
-                            content: FileContent::Editable { .. },
-                            ..
-                        }) => "The link now points to a different file; Reload again to open it."
-                            .into(),
                         Ok(_) => "The file no longer opens as editable text.".into(),
                     };
                     let DocumentState::Loading { predecessor } = &mut self.document else {
@@ -9538,8 +9520,12 @@ impl RepositoryRuntime {
                     self.pending_fragment = None;
                     self.push_lsp_open(&identity.worktree);
                     self.refresh_find_matches();
-                    let typing = self.replay_reload_typing(identity.card);
-                    return Task::batch([self.restore_visible_scroll(), typing]);
+                    // The kept comparison is asked for again, as on any
+                    // landing.
+                    return Task::batch([
+                        self.restore_visible_scroll(),
+                        self.ensure_current_diff(identity.card),
+                    ]);
                 }
                 // A Reload of the buffer it kept on screen takes the file's
                 // text as an edit of that buffer, as a change on disk is
@@ -9596,7 +9582,6 @@ impl RepositoryRuntime {
                         .map_or_else(Task::none, |fragment| {
                             self.preview_fragment(identity.card, &fragment)
                         });
-                    let typing = self.replay_reload_typing(identity.card);
                     // The open asked Git again for the comparison it kept on
                     // screen, as the reader asked for a fresh read.
                     return Task::batch([
@@ -9606,7 +9591,6 @@ impl RepositoryRuntime {
                         self.markdown_task(identity.card),
                         self.diagram_task(identity.card),
                         fragment,
-                        typing,
                     ]);
                 }
                 // A kept buffer this read does not continue goes the way any
@@ -9619,6 +9603,8 @@ impl RepositoryRuntime {
                 ) {
                     self.pending_diff_source = None;
                     self.clear_find();
+                    // Nor is the comparison it kept on screen this file's.
+                    self.stale_diff = None;
                 }
                 // Captured coordinates belong to the old buffer, even when
                 // both documents have revision zero. Keep an active scope so
@@ -10037,8 +10023,8 @@ impl RepositoryRuntime {
             RepositoryAction::EditorAction { card, action } => {
                 // While a Reload reads the file, the buffer it keeps on screen
                 // still scrolls and takes the caret and selection, which the
-                // read then carries through as it lands as an edit. Typing
-                // waits for it, as the text it would change is about to.
+                // read then carries through as it lands as an edit. It takes
+                // no typing meanwhile, and says so on screen.
                 if let DocumentState::Loading {
                     predecessor: Some(document),
                 } = &mut self.document
@@ -10048,12 +10034,9 @@ impl RepositoryRuntime {
                     {
                         return Task::none();
                     }
-                    // Once something is typed, what follows it waits too,
-                    // so the replay is the reader's input in its order.
-                    if matches!(action, text_editor::Action::Edit(_))
-                        || !self.reload_typing.is_empty()
-                    {
-                        self.reload_typing.push(action);
+                    // The text is about to change under any edit, so the
+                    // buffer reads as read-only until the read lands.
+                    if matches!(action, text_editor::Action::Edit(_)) {
                         return Task::none();
                     }
                     let moved = !matches!(action, text_editor::Action::Scroll { .. });
@@ -11538,10 +11521,16 @@ impl RepositoryRuntime {
     }
 
     fn retain_current_file_history(&mut self) {
-        let DocumentState::Editable(document) = &mut self.document else {
-            return;
+        // A clean buffer left while a Reload reads it is still the buffer
+        // its first read attested.
+        let (document, attested) = match &mut self.document {
+            DocumentState::Editable(document) => (document, self.original_read_attested),
+            DocumentState::Loading {
+                predecessor: Some(document),
+            } => (document, self.kept_read_attested),
+            _ => return,
         };
-        if !self.original_read_attested
+        if !attested
             || document.dirty
             || document.conflict
             || document.active_save.is_some()
@@ -11618,9 +11607,12 @@ impl RepositoryRuntime {
         if retain_buffer {
             // The kept buffer already shows the reader's place.
             self.pending_editor_navigation = None;
-        } else {
-            self.reload_typing.clear();
         }
+        self.kept_read_attested = match &self.document {
+            DocumentState::Editable(_) => retain_buffer && self.original_read_attested,
+            // Read again while being read: the first read's attestation.
+            _ => retain_buffer && self.kept_read_attested,
+        };
         // A retained Reload proposes replacement; its Find state still belongs
         // to the predecessor if the disk read fails. Close only the protocol.
         if retain_buffer {
@@ -12124,26 +12116,14 @@ impl RepositoryRuntime {
     }
 
     fn rejects_reload_replacement(&self, result: &Result<LoadedFile, FileIoError>) -> bool {
-        let DocumentState::Loading {
-            predecessor: Some(document),
-        } = &self.document
-        else {
-            return false;
-        };
-        let editable = matches!(
-            result,
-            Ok(LoadedFile {
-                content: FileContent::Editable { .. },
-                ..
-            })
-        );
-        let continued = matches!(result, Ok(LoadedFile {
-            source,
-            content: FileContent::Editable { .. },
-        }) if *source == document.source);
-        // Typing that waits for the read lands only on the buffer it was
-        // typed into.
-        (document.holds_edits() && !editable) || (!self.reload_typing.is_empty() && !continued)
+        self.reload_holds_edits()
+            && !matches!(
+                result,
+                Ok(LoadedFile {
+                    content: FileContent::Editable { .. },
+                    ..
+                })
+            )
     }
 
     fn next_identity(&mut self, card: CardId, path: PathBuf) -> AsyncIdentity {
@@ -15252,6 +15232,30 @@ fn editable_document_view<'a>(
         let editor =
             editor.on_action(move |action| RepositoryAction::EditorAction { card, action });
         crate::interaction::context_menu(editor, editor_context_menu(card, document))
+    };
+    // While a Reload reads the file, the buffer stays on screen and takes no
+    // typing; a label over its corner says why, without moving the text.
+    let content = if runtime.retains_reload_buffer() {
+        let label = widget::container(crate::design::caption("Reading the file\u{2026}"))
+            .padding([space::XXS, space::S])
+            .class(cosmic::theme::Container::custom(|theme| {
+                iced::widget::container::Style {
+                    background: Some(iced::Background::Color(crate::design::raised(theme))),
+                    border: iced::Border {
+                        radius: theme.cosmic().corner_radii.radius_s.into(),
+                        width: 1.0,
+                        color: crate::design::hairline(theme),
+                    },
+                    ..Default::default()
+                }
+            }));
+        let overlay = widget::container(label)
+            .width(Length::Fill)
+            .align_x(Alignment::End)
+            .padding(space::S);
+        iced::widget::Stack::with_children([content, overlay.into()]).into()
+    } else {
+        content
     };
     // Below the editor, in a slot of its own: a notice that comes and goes
     // takes room from the bottom of the view, and the text the reader is

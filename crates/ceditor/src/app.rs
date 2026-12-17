@@ -2920,18 +2920,7 @@ impl Editor {
                         tab.attachment.save_document(&mut self.lsp, &text);
                     }
                 }
-                LspIntent::Close => {
-                    // A Reload that keeps the buffer gives the server the
-                    // same file again once it is read; anything else closes
-                    // the file the panel was for.
-                    if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id)
-                        && !tab.runtime.retains_reload_buffer()
-                    {
-                        tab.problems_shown = false;
-                        tab.lsp_path = None;
-                    }
-                    self.close_document(id);
-                }
+                LspIntent::Close => self.close_document(id),
             }
         }
         Task::batch([autosave, working_diff])
@@ -2939,6 +2928,13 @@ impl Editor {
 
     fn close_document(&mut self, id: CardId) {
         if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) {
+            // A Reload that keeps the buffer gives the server the same file
+            // again once it is read; any other close, turning the language
+            // server off included, ends the file the panel was for.
+            if tab.attachment.document.is_some() && !tab.runtime.retains_reload_buffer() {
+                tab.problems_shown = false;
+                tab.lsp_path = None;
+            }
             tab.attachment.close_document(&mut self.lsp);
             tab.runtime.set_lsp_document(None);
             tab.attachment.invalidate_answers();
