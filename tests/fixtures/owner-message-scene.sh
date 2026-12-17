@@ -95,6 +95,20 @@ await_idle() {
     done
 }
 
+# Wait up to $2 seconds until the Codex peer has recorded text $1 in a
+# finished turn: a session can read idle before its first turn starts.
+await_recorded() {
+    local waited=0
+    until grep -rqsF -- "$1" "$codex_home/sessions"; do
+        if [ "$waited" -ge "$2" ]; then
+            log "no turn recorded $1 within ${2}s"
+            exit 1
+        fi
+        sleep 2
+        waited=$((waited + 2))
+    done
+}
+
 shot() {
     evidence drive hover 1,1 >/dev/null
     sleep 1
@@ -146,9 +160,11 @@ if [ "${OWNER_SCENE_RESUMED:-0}" != 1 ]; then
     sleep 2
     printf '%s\n' 2 >"$config/fixture-first-turn-seconds"
     rm -f "$config/fixture-frames.jsonl" "$config/fixture-run-once"
-    jq -n --arg answer 'Measured: the gate opens on 24% of samples, mostly where the critic under-values the state.' \
+    first='Measured: the gate opens on 24% of samples, mostly where the critic under-values the state.'
+    jq -n --arg answer "$first" \
         '{name: "Gate measurement", items: [], answer: $answer}' >"$codex_home/fixture-turn.json"
-    touch "$codex_home/fixture-user-items" "$codex_home/fixture-rollouts"
+    # A restarted conversation reads its every turn back, as from Codex.
+    touch "$codex_home/fixture-user-items" "$codex_home/fixture-rollouts" "$codex_home/fixture-thread-history"
     cat >"$note" <<'NOTE'
 Update from the review of the gate in the delight runs. Findings:
 
@@ -169,6 +185,7 @@ NOTE
     evidence cli agent spawn --provider claude --surface chat --name coordinator \
         --project "$project" 'Coordinate the gate study.' >/dev/null
     await_idle 'Gate measurement' 120
+    await_recorded "$first" 120
 
     log 'the coordinator passes on the review'
     jq -n --arg answer "$answer" '{name: "Gate measurement", items: [], answer: $answer}' \
