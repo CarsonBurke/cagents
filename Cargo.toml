@@ -43,7 +43,7 @@ latency-harness = ["ui"]
 full = []
 # Test fixtures that the UI and daemon crates' tests share with this
 # library's. Only a dev-dependency selects it.
-test-support = ["cagents-os/test-support", "cagents-repository/test-support"]
+test-support = ["cagents-os/test-support", "cagents-repository/test-support", "dep:png"]
 host = [
     "cagents-os/host",
     "cagents-repository/host",
@@ -120,8 +120,8 @@ libc = "0.2.189"
 notify.workspace = true
 p256 = { version = "0.13", default-features = false, features = ["arithmetic", "ecdsa"] }
 percent-encoding = { version = "2.3", optional = true }
-# The mobile bridge validates PNG bytes before staging an attachment.
-png = "0.18"
+# Used only by test fixtures in `chat::attachment_assets`; `cagents-cli` depends on `png` directly.
+png = { version = "0.18", optional = true }
 # Binary IPC codec. The terminal snapshot protocol is a per-frame, per-cell
 # binary payload; a self-describing text format costs ~24x more bytes and one
 # heap allocation per character cell on both sides. postcard is already in the
@@ -170,6 +170,7 @@ cagents-os = { path = "crates/cagents-os", features = ["test-support"] }
 cagents-repository = { path = "crates/cagents-repository", features = ["test-support"] }
 # The real Git contracts share the production source-control runner.
 cagents-source-control = { path = "crates/cagents-source-control", default-features = false }
+png = "0.18"
 tokio = { version = "1.47", features = ["test-util"] }
 # Match the features tracing-subscriber selects in focused UI tests.
 tracing-log = { version = "0.2", default-features = false, features = ["log-tracer", "std"] }
