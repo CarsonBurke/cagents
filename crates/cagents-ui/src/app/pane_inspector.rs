@@ -3723,6 +3723,34 @@ pub(super) mod tests {
         assert!(app.saved_open_inspectors().is_empty());
     }
 
+    /// Focusing a review pane selects its repository's main checkout in the
+    /// sidebar, unlike a page, which selects nothing. A terminal's open
+    /// inspector still keeps source control and the panels on the
+    /// terminal's worktree, and the shortcut on the review pane leaves it
+    /// alone.
+    #[test]
+    fn a_review_pane_leaves_another_panes_open_inspector_its_worktree() {
+        let size = iced::Size::new(1200.0, 800.0);
+        let (mut app, terminal) = worktree_app();
+        app.open_pane_inspector_now(terminal);
+        let (review, _) = app.add_pull_requests_card(MAIN.into());
+        drop(app.workspace.resize_viewport(1200.0));
+        drop(app.workspace.focus(review));
+        app.sync_pane_inspectors();
+        drop(app.rebind_source_control());
+        assert!(matches!(
+            app.sidebar_focus(),
+            crate::sidebar::SidebarFocus::Repository { worktree } if worktree == Path::new(MAIN)
+        ));
+
+        assert_eq!(app.pane_inspectors.source_control(), Some(terminal));
+        assert_eq!(app.inspector_panel_pin().as_deref(), Some(Path::new(FIX)));
+        assert_eq!(active_worktree(&app).as_deref(), Some(Path::new(FIX)));
+        assert!(mounted_toggle(&app, terminal, size).is_some());
+        drop(app.update(Message::ToggleContextInspector));
+        assert!(app.pane_inspectors.is_open(terminal));
+    }
+
     #[test]
     fn closing_a_pane_forgets_its_inspector() {
         let panes = cards(2);
