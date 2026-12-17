@@ -14,7 +14,7 @@ mod memory;
 pub(super) use memory::Memory as PullRequestMemory;
 use memory::can_label_links;
 
-pub(super) use conversation::{Phase as WorkPhase, WorkKey};
+pub(super) use conversation::WorkKey;
 // The inspected conversation's chats label their links from the same list.
 pub(super) use conversation::Watch as ConversationWatch;
 pub(super) use conversation::copy_menu;
@@ -805,15 +805,15 @@ impl Cagents {
         }
     }
 
-    /// The panes on screen whose inspectors are drawn, docked, over the
-    /// pane or collapsed to its rail. An inspector the strip has scrolled
-    /// away keeps its state but watches nothing, so many panes cost only
-    /// what is in view.
+    /// The panes on screen whose inspectors are drawn, docked or over the
+    /// pane. An inspector the strip has scrolled away, or one deferred for
+    /// want of room, keeps its state but watches nothing, so many panes cost
+    /// only what is in view.
     fn mounted_inspectors(&self) -> impl Iterator<Item = CardId> + '_ {
         self.workspace
             .mounted_visibility()
             .map(|(card, _)| card)
-            .filter(|card| self.pane_inspectors.watches(*card))
+            .filter(|card| self.pane_inspectors.is_visible(*card))
     }
 
     /// The conversations of the mounted inspectors that the daemon can be
@@ -960,28 +960,6 @@ impl Cagents {
     /// [`Self::work_shown`] says of Work, is only once there are mentions.
     pub(super) fn mentions_shown(&self, card: CardId, summary: &WorkSummary) -> bool {
         self.tracks_mentions(card) && summary.mentioned > 0
-    }
-
-    /// Where `card`'s conversation's list is: a pane whose inspector has not
-    /// followed its conversation yet is still reading it, as is one whose
-    /// chat is still starting, and a draft has done nothing.
-    pub(super) fn work_phase(&self, card: CardId) -> conversation::Phase {
-        if let Some(conversation) = self.pane_conversation(card)
-            && self.chat_unhosted(card, conversation) == Some(chat_ui::Unhosted::Unstarted)
-        {
-            return conversation::Phase::Unstarted;
-        }
-        self.pull_request_inspector
-            .conversation(card)
-            .map_or(conversation::Phase::Reading, conversation::State::phase)
-    }
-
-    /// How many rows `card`'s Work section lists, as counted when its
-    /// conversation's list arrived.
-    pub(super) fn work_count(&self, card: CardId) -> usize {
-        self.pull_request_inspector
-            .conversation(card)
-            .map_or(0, conversation::State::work_count)
     }
 
     /// What `card`'s Work and Mentioned sections and the section beneath
@@ -1853,13 +1831,11 @@ mod tests {
         // While its list is on its way, and once it arrives empty, the chat
         // has no Work section at all: no header and no placeholder.
         assert!(app.tracks_work(chat));
-        assert_eq!(app.work_phase(chat), WorkPhase::Reading);
         assert_eq!(
             app.context_section_order(chat),
             [Section::Environment, Section::Workspace]
         );
         drop(app.handle_pull_request_ui(listed(conversation, 1, &[], false)));
-        assert_eq!(app.work_phase(chat), WorkPhase::Listed);
         assert!(!app.work_shown(chat, &app.work_summary(chat)));
         assert_eq!(
             app.context_section_order(chat),
@@ -1950,7 +1926,6 @@ mod tests {
         // Mounted and watched, but not yet followed by a projection.
         assert!(app.pull_request_inspector.conversation(chat).is_none());
         drop(app.handle_pull_request_ui(listed(conversation, 1, &[(4, Relation::Created)], true)));
-        assert_eq!(app.work_phase(chat), WorkPhase::Listed);
         assert_eq!(app.work_summary(chat).count, 1);
     }
 
@@ -2162,7 +2137,7 @@ mod tests {
     }
 
     #[test]
-    fn a_rail_counts_the_work_from_its_list_without_building_it_each_frame() {
+    fn a_deferred_inspector_watches_no_work_until_it_is_shown() {
         let (
             mut app,
             Panes {
@@ -2170,56 +2145,37 @@ mod tests {
             },
         ) = conversation_app();
         app.sync_pull_request_inspector();
-        // Two pull requests worked on, one only mentioned, a worktree that
-        // heads one of them and another that heads none.
-        drop(app.handle_pull_request_ui(listed_with(
+        drop(app.handle_pull_request_ui(listed(
             conversation,
             1,
-            &[
-                (4, Relation::Created),
-                (5, Relation::Pushed),
-                (6, Relation::Mentioned),
-            ],
-            vec![
-                edited("/repo/retry-budget", Some(4)),
-                edited("/repo/fix-sidebar", None),
-            ],
+            &[(4, Relation::Created), (5, Relation::Pushed)],
             true,
         )));
-        assert_eq!(app.work_summary(chat).count, 3, "as the Work header counts");
+        assert!(app.inspector_watches(conversation));
         drop(app.update(Message::Viewport {
             generation: app.workspace_view_generation,
             event: WorkspaceViewportEvent::Resized(500.0),
         }));
-        assert!(app.pane_inspectors.is_railed(chat));
+        assert!(app.pane_inspectors.is_deferred(chat));
         assert!(
-            app.inspector_watches(conversation),
-            "the rail keeps the list arriving"
+            !app.inspector_watches(conversation),
+            "nothing shows the list while the pane has no room for it"
         );
-        assert_eq!(app.inspector_rail_summary(chat).work, Some(3));
 
         let builds = || conversation::WORK_BUILDS.with(std::cell::Cell::get);
         let before = builds();
         for _ in 0..3 {
             drop(app.card_view(chat, true, false));
         }
-        assert_eq!(builds(), before, "drawing the rail never builds the list");
-        // The docked inspector does, so the count above means something.
-        drop(app.update(Message::Viewport {
-            generation: app.workspace_view_generation,
-            event: WorkspaceViewportEvent::Resized(1600.0),
-        }));
-        assert!(app.pane_inspectors.is_open(chat));
+        assert_eq!(builds(), before, "drawing the pane never builds the list");
+
+        // Shown over the content, it watches again, and builds the list.
+        drop(app.update(Message::TogglePaneInspector(chat)));
+        app.settle_pane_inspectors();
+        assert!(app.pane_inspectors.is_expanded(chat));
+        assert!(app.inspector_watches(conversation));
         drop(app.card_view(chat, true, false));
         assert!(builds() > before);
-
-        // Back to the rail, a new list's count replaces the old one.
-        drop(app.update(Message::Viewport {
-            generation: app.workspace_view_generation,
-            event: WorkspaceViewportEvent::Resized(500.0),
-        }));
-        drop(app.handle_pull_request_ui(listed(conversation, 2, &[(4, Relation::Created)], false)));
-        assert_eq!(app.inspector_rail_summary(chat).work, Some(1));
     }
 
     fn edited(path: &str, pull_request: Option<u64>) -> crate::work::ConversationWorktree {

@@ -1,88 +1,8 @@
-//! What a chat's or terminal's agent is doing, which its collapsed inspector
-//! rail shows, and where the pane works, which the inspector's quick actions
-//! name. A chat's subagents are not counted here: the inspector's Agents
-//! section lists each one and opens its transcript. While they alone are at
-//! work, the status says so rather than Ready, as the chat's tab, sidebar
-//! row and Work card still spin.
+//! Where a pane works, which the inspector's quick actions name.
 
 use super::*;
 
-/// What the rail an inspector collapses to says the pane's agent is doing.
-pub(super) struct Status {
-    pub(super) glyph: Icon,
-    pub(super) label: String,
-}
-
 impl Cagents {
-    /// What `card`'s agent is doing, as its chat or terminal reports it;
-    /// none for a pane with no agent to describe. It reads only what the
-    /// pane already holds, so drawing it on every frame costs nothing more.
-    pub(super) fn activity_status(&self, card: CardId, state: &CardState) -> Option<Status> {
-        match (&state.kind, self.cards.get(&card)) {
-            (CardKind::Chat(_), _) if self.is_retained_chat_copy(card) => Some(Status {
-                glyph: Icon::Chat,
-                label: "Saved draft".to_owned(),
-            }),
-            (CardKind::Chat(_), Some(CardRuntime::Chat(runtime))) => {
-                let (glyph, label) = runtime.inspector_status();
-                Some(Status {
-                    glyph: glyph.unwrap_or(Icon::Chat),
-                    label: if label.trim().is_empty() {
-                        "Ready".to_owned()
-                    } else {
-                        label
-                    },
-                })
-            }
-            (CardKind::Chat(_), _) => Some(Status {
-                glyph: Icon::Chat,
-                label: "Connecting…".to_owned(),
-            }),
-            (CardKind::Terminal(_), _) => Some(self.terminal_status(card)),
-            _ => None,
-        }
-    }
-
-    /// What a terminal's agent is doing, as its pane reports it, or that it
-    /// is a terminal without one.
-    fn terminal_status(&self, card: CardId) -> Status {
-        use crate::agent::ActivityState;
-        if self.sidebar_state.card_attention(card).state() == Some(sidebar::AttentionState::Limited)
-        {
-            return Status {
-                glyph: Icon::UsageLimit,
-                label: "Stopped by a usage limit".to_owned(),
-            };
-        }
-        match self.sidebar_state.card_activity(card) {
-            Some(activity) => match activity.state {
-                ActivityState::Working => Status {
-                    glyph: Icon::AgentWorking,
-                    label: format!("{} working", activity.provider.label()),
-                },
-                waiting @ (ActivityState::Waiting
-                | ActivityState::Approval
-                | ActivityState::Question
-                | ActivityState::Plan) => {
-                    let state = sidebar::AttentionState::of_activity(waiting)
-                        .expect("a wait is an attention state");
-                    Status {
-                        glyph: state.glyph().expect("a wait has a glyph"),
-                        label: state.look().label.to_owned(),
-                    }
-                }
-                ActivityState::Idle | ActivityState::Unknown => Status {
-                    glyph: Icon::Agent,
-                    label: format!("{} ready", activity.provider.label()),
-                },
-            },
-            None => Status {
-                glyph: Icon::Terminal,
-                label: "Terminal".to_owned(),
-            },
-        }
-    }
-
     /// Where `card` works: its branch and project, as Projects lists them,
     /// else its folder, with the full path, home as `~`, which its quick
     /// actions name in their tooltips.
@@ -210,11 +130,6 @@ fn folders(projects: &[sidebar::SidebarProject]) -> HashMap<PathBuf, Listed> {
         }
     }
     folders
-}
-
-/// A status's glyph, in its state's look where it names one.
-pub(super) fn status_mark<'a>(glyph: Icon) -> Element<'a, Message> {
-    sidebar::status_glyph(glyph, design::ROW_ICON_SIZE)
 }
 
 #[cfg(test)]
