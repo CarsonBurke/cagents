@@ -295,7 +295,10 @@ impl Claude {
     fn discard_unfinished_calls(&mut self, parent: &str, calls: Vec<String>, step: &mut Step) {
         let ids: Vec<String> = calls
             .into_iter()
-            .filter(|id| !self.tools.contains_key(&ScopedId::new(Some(parent), id)))
+            .filter(|id| {
+                let key = ScopedId::new(Some(parent), id);
+                !self.tools.contains_key(&key) && !self.evicted_launches.contains_key(&key)
+            })
             .collect();
         if ids.is_empty() {
             return;
