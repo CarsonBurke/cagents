@@ -2,9 +2,10 @@
 //!
 //! Replaces stock `cosmic::widget::dropdown` across the application so every
 //! select control shares the workbench's visual language:
-//! - A tactile, hairline-bordered trigger at [`design::DENSE_ROW_HEIGHT`] with
-//!   the bundled [`Icon::ChevronDown`] glyph (never depending on a desktop icon
-//!   theme).
+//! - A trigger at [`design::DENSE_ROW_HEIGHT`] drawn as an ordinary
+//!   command is, with the same borderless fill, padding, radius and focus
+//!   ring as a secondary button, and the bundled [`Icon::ChevronDown`] glyph
+//!   (never depending on a desktop icon theme).
 //! - An elevated floating menu separated from its trigger by [`space::XS`] with
 //!   a crisp border, theme-calibrated drop shadow, and concentric corner radii
 //!   (`RADIUS_M - POPOVER_INSET == RADIUS_S`).
@@ -40,7 +41,8 @@ static CHEVRON_DOWN: LazyLock<svg::Handle> =
 static CHECK_MARK: LazyLock<svg::Handle> =
     LazyLock::new(|| svg::Handle::from_memory(Icon::Check.svg()));
 
-const TRIGGER_PAD_LEFT: f32 = space::S + space::XXS;
+/// A secondary button's own padding, so its label and the select's line up.
+const TRIGGER_PAD_LEFT: f32 = space::M;
 const TRIGGER_PAD_RIGHT: f32 = space::S;
 const TRIGGER_CHEVRON_SIZE: f32 = design::COMPACT_ICON_SIZE as f32;
 const TRIGGER_CHEVRON_GAP: f32 = space::S;
@@ -433,34 +435,40 @@ where
         let on: Color = theme.current_container().on.into();
 
         let background = if disabled {
-            design::base(theme)
-        } else if hovered || state.is_open {
-            design::control_surface_hover_fill(theme)
+            super::button::disabled_fill(theme)
         } else {
-            design::control_surface_fill(theme)
+            super::button::secondary_fill(theme, hovered, state.is_open)
         };
 
-        let border_color = if state.is_open || (state.focused && state.focus_visible) {
-            design::accent_color(theme)
-        } else if hovered && !disabled {
-            design::mix(design::base(theme), on, 0.24)
-        } else {
-            design::control_surface_border(theme)
-        };
-
-        let border_width = if state.focused && state.focus_visible {
-            design::BORDER_WIDTH * 1.5
-        } else {
-            design::BORDER_WIDTH
-        };
-
+        // Keyboard focus is the ring every button draws, outside the
+        // control, rather than an edge that changes its size.
+        if state.focused && state.focus_visible && !disabled {
+            let ring = design::BORDER_WIDTH;
+            renderer.fill_quad(
+                renderer::Quad {
+                    bounds: Rectangle {
+                        x: bounds.x - ring,
+                        y: bounds.y - ring,
+                        width: bounds.width + 2.0 * ring,
+                        height: bounds.height + 2.0 * ring,
+                    },
+                    border: Border {
+                        color: design::accent_color(theme),
+                        width: ring,
+                        radius: design::RADIUS_S.into(),
+                    },
+                    shadow: Shadow::default(),
+                    snap: true,
+                },
+                Color::TRANSPARENT,
+            );
+        }
         renderer.fill_quad(
             renderer::Quad {
                 bounds,
                 border: Border {
-                    color: border_color,
-                    width: border_width,
                     radius: design::RADIUS_S.into(),
+                    ..Border::default()
                 },
                 shadow: Shadow::default(),
                 snap: true,

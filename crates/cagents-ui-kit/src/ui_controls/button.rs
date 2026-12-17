@@ -317,7 +317,7 @@ fn paint(weight: Weight, status: Status, theme: &cosmic::Theme) -> Paint {
                 Weight::Quiet => None,
                 // Its surface stays, as the controls beside it keep theirs.
                 Weight::Soft => Some(design::soft_lift(theme)),
-                _ => Some(lift(0.05)),
+                _ => Some(disabled_fill(theme)),
             },
             edge: None,
             ink: design::disabled_color(theme),
@@ -339,12 +339,12 @@ fn paint(weight: Weight, status: Status, theme: &cosmic::Theme) -> Paint {
         Weight::Primary => filled(&cosmic.accent_button),
         Weight::Destructive => filled(&cosmic.destructive_button),
         Weight::Secondary => Paint {
-            fill: Some(lift(match status {
-                Status::Hovered => 0.11,
-                Status::Pressed => 0.15,
-                Status::Active | Status::Disabled => 0.07,
-            })),
-            edge: Some(design::hairline(theme)),
+            fill: Some(secondary_fill(
+                theme,
+                matches!(status, Status::Hovered),
+                matches!(status, Status::Pressed),
+            )),
+            edge: None,
             ink: on,
         },
         Weight::Soft => Paint {
@@ -366,6 +366,32 @@ fn paint(weight: Weight, status: Status, theme: &cosmic::Theme) -> Paint {
             ink: on,
         },
     }
+}
+
+/// The surface of an ordinary command, and of the select beside it, in each
+/// state: a soft fill without an edge, so a select and a button in one
+/// toolbar read as one family of controls. Keyboard focus is the shared ring
+/// outside the control, never a border of its own.
+pub(crate) fn secondary_fill(theme: &cosmic::Theme, hovered: bool, pressed: bool) -> iced::Color {
+    let container = theme.current_container();
+    design::mix(
+        container.base.into(),
+        container.on.into(),
+        if pressed {
+            0.15
+        } else if hovered {
+            0.11
+        } else {
+            0.07
+        },
+    )
+}
+
+/// The surface of a disabled control: still there, as the controls beside it
+/// keep theirs, but flatter.
+pub(crate) fn disabled_fill(theme: &cosmic::Theme) -> iced::Color {
+    let container = theme.current_container();
+    design::mix(container.base.into(), container.on.into(), 0.05)
 }
 
 /// COSMIC's stock text button, showing `label`, that keeps the room of each
