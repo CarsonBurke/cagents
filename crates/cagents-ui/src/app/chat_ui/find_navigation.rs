@@ -1335,11 +1335,22 @@ fn raw_scan_inner(
                         .as_ref()
                         .map(|run| ("result".into(), run.result.as_str())),
                 );
+                let mut opens = place.is_some();
                 for (part, text) in texts {
                     if matches_checked(text, &pattern, current)? || labelled(text)? {
                         let part = super::coordination::step_part(place, &part);
                         charge(item.id.len().checked_add(part.len())?.checked_add(128)?)?;
                         parts.push(format!("{}#{part}", item.id));
+                        // One of several steps opens on its own, under
+                        // its row.
+                        if std::mem::take(&mut opens) {
+                            charge(item.id.len().checked_add(128)?)?;
+                            let open = super::coordination::step_part(
+                                place,
+                                super::coordination::OPEN_PART,
+                            );
+                            parts.push(format!("{}#{open}", item.id));
+                        }
                     }
                 }
             }
@@ -1356,11 +1367,23 @@ fn raw_scan_inner(
             }
             let raw_disclosure =
                 !matches!(&item.content, ItemContent::Delivery { .. }) && raw.raw_disclosure;
-            // A one-row step draws its parts only in its open detail.
-            let row_parts = coordinated
+            let card = coordinated
                 .iter()
-                .any(chat::coordination::Coordination::is_card)
-                && !parts.is_empty();
+                .any(chat::coordination::Coordination::is_card);
+            // A card folds its call beneath what its steps said, which a
+            // match there opens, where it is not in what they said: as
+            // their first step's detail, where it took several.
+            if card && matched && raw_disclosure && parts.is_empty() {
+                charge(item.id.len().checked_add(256)?)?;
+                if coordinated.len() > 1 {
+                    let open =
+                        super::coordination::step_part(Some(0), super::coordination::OPEN_PART);
+                    parts.push(format!("{}#{open}", item.id));
+                }
+                parts.push(format!("{}#{}", item.id, super::coordination::CALL_PART));
+            }
+            // A one-row step draws its parts only in its open detail.
+            let row_parts = card && !parts.is_empty();
             let delivery = match &item.content {
                 ItemContent::Delivery {
                     kind: chat::DeliveryKind::Report,
@@ -2735,6 +2758,57 @@ mod tests {
         let (groups, _, _, _) = raw_scan(&input, "NEEDLE", &|| true).unwrap();
         assert!(groups[0].1[0].expand);
         assert_eq!(groups[0].1[0].parts, vec!["spawn#prompt-0"]);
+    }
+
+    /// #8210: a match in one of several messages opens that message alone,
+    /// under its own row; one only in the command they share opens its
+    /// fold, at the first step's detail.
+    #[test]
+    fn a_match_in_a_multi_step_card_opens_its_own_step_or_the_call() {
+        let item = Arc::new(chat::Item {
+            id: "multi".into(),
+            role: chat::Role::Assistant,
+            content: ItemContent::Command {
+                label: String::new(),
+                command: "cagents send docs-review 'Rebase when ready.'\n\
+                          cagents send perf-audit 'The NEEDLE fix is in.'"
+                    .into(),
+                working_directory: "/project".into(),
+                action: chat::CommandAction::Run,
+                status: chat::ToolStatus::Succeeded,
+                exit_code: Some(0),
+                duration_ms: None,
+                output: "Sent 24aaf6b8 to session 5b1e0c2a \"docs-review\"; it arrives as \
+                         soon as that conversation is idle\nSent 9c0ffee1 to session \
+                         7c3d9e41 \"perf-audit\"; it arrives as soon as that \
+                         conversation is idle"
+                    .into(),
+            },
+            at: None,
+            started_at: None,
+        });
+        let parts = |query: &str| {
+            let input = RawInput {
+                query: query.into(),
+                provider: Provider::Claude,
+                labels: Arc::default(),
+                directory: std::path::PathBuf::new(),
+                metadata: metadata_capacity(),
+                groups: vec![(
+                    "group".into(),
+                    vec![RawItem {
+                        item: item.clone(),
+                        raw_disclosure: true,
+                        tools: Vec::new(),
+                        report: None,
+                    }],
+                )],
+            };
+            let (groups, _, _, _) = raw_scan(&input, query, &|| true).unwrap();
+            groups[0].1[0].parts.clone()
+        };
+        assert_eq!(parts("NEEDLE"), ["multi#1/body", "multi#1/open"]);
+        assert_eq!(parts("9c0ffee1"), ["multi#0/open", "multi#call"]);
     }
 
     #[test]

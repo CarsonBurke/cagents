@@ -131,6 +131,7 @@ icons! {
     OpenFile => "open-file",
     OpenFolder => "open-folder",
     PartlyFailed => "partly-failed",
+    Pending => "pending",
     Permission => "permission",
     Phone => "phone",
     Plan => "plan",

@@ -115,7 +115,7 @@ const THREAD_RAIL_OFFSET: f32 =
 /// The glyph that stands for what a step was doing, so a reader scanning the
 /// left edge of a strip can tell reading from running from editing without
 /// reading any text.
-fn kind_glyph(content: &ItemContent) -> Icon {
+pub(super) fn kind_glyph(content: &ItemContent) -> Icon {
     match content {
         _ if chat::is_stopped_notice(content) => Icon::Ended,
         ItemContent::Text { .. } => Icon::Reasoning,
@@ -1275,17 +1275,37 @@ impl Runtime {
         settings: markdown::Settings,
     ) -> Element<'static, Message> {
         let mut rows: Vec<Element<'static, Message>> = Vec::new();
-        // What a coordinating step said and collected reads as messages,
-        // ahead of the command and output they were printed in.
-        if let Some(coordinated) = cached.coordination.as_deref() {
-            if coordinated.is_card() {
-                rows.extend(self.row_detail(item, cached, coordinated, settings));
-            } else {
-                for step in coordinated.steps() {
-                    rows.extend(self.arrived(item, cached, step, "From", settings));
-                }
+        // What a coordinating step collected reads as messages, ahead of the
+        // command and output they were printed in. A card draws its steps'
+        // details itself, under their rows.
+        if let Some(coordinated) = cached
+            .coordination
+            .as_deref()
+            .filter(|coordinated| !coordinated.is_card())
+        {
+            for step in coordinated.steps() {
+                rows.extend(self.arrived(item, cached, step, "From", settings));
             }
         }
+        rows.extend(self.raw_detail(item, cached, settings));
+        // Commands, output and tool inputs keep their own copy controls;
+        // the expanded step adds whole-message actions beneath this detail.
+        widget::column::with_children(rows)
+            .spacing(space::S)
+            .width(Length::Fill)
+            .into()
+    }
+
+    /// What a step ran and what came back, as its provider recorded them:
+    /// the command or the tool's input, and its output. A coordination card
+    /// keeps these folded beneath what its steps said, which they repeat.
+    pub(super) fn raw_detail(
+        &self,
+        item: &chat::Item,
+        cached: &CachedItem,
+        settings: markdown::Settings,
+    ) -> Vec<Element<'static, Message>> {
+        let mut rows: Vec<Element<'static, Message>> = Vec::new();
         match &item.content {
             // A notice's body is a log line or a raw result, drawn verbatim.
             ItemContent::Delivery {
@@ -1462,12 +1482,7 @@ impl Runtime {
                 }
             }
         }
-        // Commands, output and tool inputs keep their own copy controls;
-        // the expanded step adds whole-message actions beneath this detail.
-        widget::column::with_children(rows)
-            .spacing(space::S)
-            .width(Length::Fill)
-            .into()
+        rows
     }
 }
 

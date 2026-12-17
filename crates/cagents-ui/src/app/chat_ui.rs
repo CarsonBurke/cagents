@@ -26180,6 +26180,9 @@ impl Cagents {
                             runtime.row_unfolded.edit().insert(choice);
                         }
                         runtime.note_disclosure_item(&item);
+                        if runtime.steps_open_differ(&item) {
+                            return self.handle_chat_ui(Action::Toggle(target, row));
+                        }
                         return Task::none();
                     }
                     let key = runtime.fold_key(item, &part);
@@ -26201,6 +26204,9 @@ impl Cagents {
                         unfolded.insert(key);
                     }
                     runtime.note_disclosure_item(&item);
+                    if runtime.steps_open_differ(&item) {
+                        return self.handle_chat_ui(Action::Toggle(target, row));
+                    }
                 }
             }
             Action::OpenSession(prefix) => {
