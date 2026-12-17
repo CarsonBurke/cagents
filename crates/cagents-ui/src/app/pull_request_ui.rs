@@ -500,14 +500,25 @@ impl Cagents {
                     format.unwrap_or_else(|| self.settings.pull_request_copy_format.into());
                 let header = copying == Copying::Work;
                 let Some((text, notice)) = self.copy_pull_requests(card, &copying, format) else {
-                    self.status = Some(TransientNotice::warning(match format {
-                        CopyAs::Branch => "GitHub hasn't named a branch for these pull requests",
-                        _ => "No pull requests to copy",
-                    }));
+                    // Said over the status bar, where the copy's own notice
+                    // would have been.
+                    let one = matches!(copying, Copying::One(_));
+                    self.status = Some(
+                        TransientNotice::warning(match format {
+                            CopyAs::Branch if one => {
+                                "GitHub hasn't named this pull request's branch"
+                            }
+                            CopyAs::Branch => "GitHub hasn't named these pull requests' branches",
+                            _ => "No pull requests to copy",
+                        })
+                        .answering_gesture(),
+                    );
                     return Task::none();
                 };
                 chat_ui::invalidate_copy_intent();
-                self.status = Some(TransientNotice::success(notice));
+                // A menu closes as it copies, so the status bar says so
+                // briefly; the header's button turns to a check as well.
+                self.status = Some(TransientNotice::success(notice).answering_gesture());
                 let written = iced::clipboard::write(text);
                 if !header {
                     return written;
