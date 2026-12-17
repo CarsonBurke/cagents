@@ -49,7 +49,6 @@ cagents-terminal-host = { path = "../cagents-terminal-host", default-features = 
 clap = { version = "4.5", features = ["derive"] }
 crossbeam-channel = "0.5"
 directories = "6.0"
-diesel = { version = "2.3.13", default-features = false, features = ["sqlite", "returning_clauses_for_sqlite_3_35"] }
 futures-util = "0.3"
 aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc"] }
 base64 = "0.22"

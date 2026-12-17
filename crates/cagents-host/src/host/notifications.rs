@@ -5682,7 +5682,6 @@ mod tests {
 
     #[test]
     fn preview_revocation_withdraws_rich_notice_even_when_sqlite_cannot_rewrite_it() {
-        use diesel::{Connection, connection::SimpleConnection};
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("attention.sqlite3");
         let mut journal = journal::Journal::open(&path).unwrap();
@@ -5705,9 +5704,8 @@ mod tests {
             notices: journal.list().unwrap(),
             diagnostic: None,
         };
-        let mut blocker =
-            diesel::sqlite::SqliteConnection::establish(path.to_str().unwrap()).unwrap();
-        blocker.batch_execute("BEGIN IMMEDIATE").unwrap();
+        let blocker = rusqlite::Connection::open(&path).unwrap();
+        blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
         let mut withdrawals = Withdrawals::default();
         revoke_previews(&mut snapshot, &mut withdrawals);
         assert!(
@@ -5718,7 +5716,7 @@ mod tests {
         assert!(snapshot.notices[0].event.content.is_none());
         assert_eq!(snapshot.notices[0].id, notice.id);
         assert!(!snapshot.notices[0].acknowledged);
-        blocker.batch_execute("ROLLBACK").unwrap();
+        blocker.execute_batch("ROLLBACK").unwrap();
         assert!(
             journal.list().unwrap()[0].event.content.is_some(),
             "desktop/UI revocation must not rely on persisted content being cleared"
