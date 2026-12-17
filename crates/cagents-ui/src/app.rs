@@ -14344,10 +14344,10 @@ impl Cagents {
             CardKind::Chat(session) => SidebarFocus::Terminal {
                 working_directory: session.launch.recipe.working_directory.clone(),
             },
-            // The repository whose pull requests it lists, so its inspector
-            // shows that repository's work rather than another's. A project
-            // is keyed by its Git directory, which on a device is no
-            // checkout, so the pane shows the project's main checkout.
+            // The repository whose pull requests it lists, so the sidebar
+            // selects its row. A project is keyed by its Git directory,
+            // which on a device names no row, so the row is the project's
+            // main checkout.
             CardKind::PullRequests(view) => SidebarFocus::Repository {
                 worktree: self
                     .sidebar_model
