@@ -197,6 +197,6 @@ shot owner-message-open
 if [ "${OWNER_SCENE_RESTART:-1}" = 1 ]; then
     log 'restart'
     evidence stop >/dev/null
-    evidence start "$SIDE" --codex tool-rows --width 1200 9>&-
+    evidence start "$SIDE" --keep-state --codex tool-rows --width 1200 9>&-
     OWNER_SCENE_RESUMED=1 SIDE=$SIDE CAGENTS_EVIDENCE_TASK=$task bash "${BASH_SOURCE[0]}"
 fi
