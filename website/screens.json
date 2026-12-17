@@ -1,6 +1,6 @@
 {
   "accounts": {
-    "alt": "The Accounts pane with Claude Code on Automatic and its weekly usage history. A dashed ring marks Personal, the account Automatic chose, and Work's week is forecast to run out Thursday night.",
+    "alt": "The Accounts pane with Claude Code on Automatic and its weekly usage history. A dashed ring marks Personal, the account Automatic chose, and Work's week is forecast to run out Friday night.",
     "themes": ["dark"],
     "full": "full/accounts.webp",
     "origin": [1548, 90]
