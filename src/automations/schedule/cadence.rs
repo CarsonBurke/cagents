@@ -3,6 +3,8 @@
 //! expression with no short wording has none, and its reader says so in its
 //! own way, keeping the expression itself for whoever asks for it.
 
+use croner::parser::{CronParser, Seconds};
+
 /// The values a field matches, one bit each, and whether it was written as
 /// `*`, which for the day fields means "unrestricted" rather than "every
 /// value": cron runs on either day field's matches when both are
@@ -133,7 +135,8 @@ impl Days {
             }
             // Either field's matches run when both are restricted.
             (false, false) => None,
-            (false, true) => day.single().map(Self::Month),
+            // Days past the 28th skip the months too short for them.
+            (false, true) => day.single().filter(|day| *day <= 28).map(Self::Month),
         }
     }
 
@@ -214,6 +217,12 @@ pub fn cadence(expression: &str) -> Option<String> {
         "@monthly" => "0 0 1 * *",
         expression => expression,
     };
+    // Say nothing for what the scheduler itself would refuse.
+    CronParser::builder()
+        .seconds(Seconds::Disallowed)
+        .build()
+        .parse(expression)
+        .ok()?;
     let [minute, hour, day, month, weekday] = expression
         .split_whitespace()
         .collect::<Vec<_>>()
@@ -290,7 +299,6 @@ mod tests {
             ("*/30 * * * *", "Every 30 min"),
             // A loop's jittered half hour reads as how often it runs.
             ("17,47 * * * *", "Every 30 min"),
-            ("2/15 * * * *", "Every 15 min"),
             ("0 * * * *", "Every hour"),
             ("17 * * * *", "Every hour at :17"),
             ("@hourly", "Every hour"),
@@ -303,6 +311,7 @@ mod tests {
             ("0 9,13,17 * * *", "Every day at 09:00, 13:00 and 17:00"),
             ("0 9 * * 1-5", "Weekdays at 09:00"),
             ("0 9 * * MON-FRI", "Weekdays at 09:00"),
+            ("0 9 ? * MON-FRI", "Weekdays at 09:00"),
             ("30 10 * * 0,6", "Weekends at 10:30"),
             ("30 10 * * 6,7", "Weekends at 10:30"),
             ("0 12 * * 1", "Every Monday at 12:00"),
@@ -337,6 +346,9 @@ mod tests {
             // Both day fields: either matches.
             "0 9 1 * 1",
             "0 9 1-31 * 1",
+            // A day some months lack.
+            "0 9 31 * *",
+            "0 9 29 * *",
             // Several days of the month.
             "0 9 1,15 * *",
             // Irregular minutes.
@@ -350,6 +362,9 @@ mod tests {
             "61 * * * *",
             "0 9 * * 8",
             "5-1 * * * *",
+            "2/15 * * * *",
+            "? * * * *",
+            "+5 * * * *",
             "L * * * *",
             "0 9 * *",
             "0 9 * * * *",

@@ -18,8 +18,8 @@
 # them, with times taken from the clock when the turn is sent:
 #
 #   1  CronCreate: a job that checks CI every 10 minutes, then the reply.
-#      Shots: loop-footer (the footer's mark), loop-details (the inspector's
-#      Scheduled section, which the mark opens).
+#      Shots: loop-footer (the footer, with no mark by default), loop-details
+#      (the inspector's Scheduled section).
 #   2  ScheduleWakeup: a self-paced loop's wakeup in 20 minutes, on top.
 #      Shots: loop-several, loop-several-details.
 #   3  The prompt Stop all sends: the turn holds, then cancels both with
@@ -131,6 +131,13 @@ press() {
     "$ne" drive click "$at" >/dev/null 2>&1
     sleep 2
 }
+# Opens the inspector, where the Scheduled section sits, unless it is open:
+# the footer keeps no mark of the schedule by default to press instead.
+open_scheduled() {
+    "$ne" drive observe 2>/dev/null | grep -q 'Source control' && return 0
+    "$ne" drive key alt+i >/dev/null 2>&1
+    sleep 2
+}
 send() {
     local at
     at=$(locate 'Message \[entry\]')
@@ -214,7 +221,7 @@ EOF
     send 'Wait for the release build to finish.'
     sleep 8
     rm -f "$config/fixture-frames.jsonl"
-    press 'Scheduled: ' && wait_for 'Stop all' 10
+    open_scheduled && wait_for 'Stop all' 10
     # Just before the turn ends, past when the wakeup, due for over 10
     # minutes, used to lapse.
     sleep $((set_at + 705 - $(date +%s)))
@@ -256,9 +263,7 @@ EOF
     # while the agent had exited waits for the reader.
     wait_for 'Missed at' 150
     shot loop-missed
-    if ! press 'Missed at'; then
-        press 'Scheduled: '
-    fi
+    press 'Missed at' || open_scheduled
     wait_for 'Discard' 10
     shot loop-missed-details
     "$ne" drive key alt+i >/dev/null 2>&1
@@ -426,15 +431,15 @@ sleep 2
     >/dev/null || log "spawn failed"
 open_conversation 'Open channel Check CI' 'check the CI run|the CI run every' || exit 1
 
-# The inspector leaves the chat a narrow pane; without it the footer has
-# room to say what is scheduled. Pressing the footer's mark opens it again on
-# its Scheduled section, which Alt+I closes after each look.
+# The inspector leaves the chat a narrow pane, so the footer is shot without
+# it. Alt+I opens it again on its Scheduled section and closes it after each
+# look.
 if "$ne" drive observe 2>/dev/null | grep -q 'Source control'; then
     "$ne" drive key alt+i >/dev/null 2>&1
     sleep 2
 fi
 shot loop-footer
-press 'Scheduled: ' && wait_for 'repeats' 10
+open_scheduled && wait_for 'repeats' 10
 shot loop-details
 "$ne" drive key alt+i >/dev/null 2>&1
 sleep 1
@@ -453,7 +458,7 @@ reply "I'll look at the release build again in 20 minutes."
 send 'Also keep an eye on the release build.'
 wait_for 'release build again' 30
 shot loop-several
-press 'Scheduled: ' && wait_for 'Stop all' 10
+open_scheduled && wait_for 'Stop all' 10
 shot loop-several-details
 "$ne" drive key alt+i >/dev/null 2>&1
 sleep 1
@@ -469,10 +474,7 @@ EOF
     sleep 8
     rm -f "$config/fixture-frames.jsonl"
     shot loop-exited
-    if ! press 'Scheduled: '; then
-        "$ne" drive key alt+i >/dev/null 2>&1
-        sleep 2
-    fi
+    open_scheduled
     shot loop-exited-details
     if [ "$owned" = true ]; then
         press 'Stop all'
@@ -511,7 +513,7 @@ else
 fi
 press 'Open channel Check CI'
 wait_for 'release build again' 10
-press 'Scheduled: ' && wait_for 'Stop all' 10
+open_scheduled && wait_for 'Stop all' 10
 
 if [ "$owned" = true ]; then
     # A turn of the person's own holds while Stop all is pressed; cagents
