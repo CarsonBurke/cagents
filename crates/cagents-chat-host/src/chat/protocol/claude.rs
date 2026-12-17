@@ -1649,7 +1649,9 @@ impl Claude {
     /// Claude. One unanswered past [`PERMISSION_READ_GRACE`] is retired, so a
     /// lost reply cannot hold the settings back for good; should it come
     /// after all, its request is no longer known and it is passed over.
-    fn asking_permissions(&mut self) -> bool {
+    /// A change the retired request carried is reported as unconfirmed in
+    /// `step`, rather than dropped unsaid.
+    fn asking_permissions(&mut self, step: &mut Step) -> bool {
         if !self.controls.values().any(permission_control) {
             return false;
         }
@@ -1659,8 +1661,20 @@ impl Claude {
         {
             return true;
         }
-        self.controls
-            .retain(|_, request| !permission_control(request));
+        let mut changed = false;
+        self.controls.retain(|_, request| {
+            let retired = permission_control(request);
+            changed |= retired
+                && (request.get("_cagents_permission_update").is_some()
+                    || request.get("_cagents_deferred_update").is_some());
+            !retired
+        });
+        if changed {
+            step.events.push(Event::Error {
+                message: "Claude didn't confirm the permission settings change; the panel shows the settings it reports now".into(),
+                fatal: false,
+            });
+        }
         self.permissions_asked = None;
         false
     }
@@ -6511,13 +6525,16 @@ impl Adapter for Claude {
             Command::RefreshPermissions => {
                 // A read or change already asked for reports the settings as
                 // they are once it is answered, so asking again adds nothing.
-                if self.asking_permissions() {
-                    return Ok(Step::default());
+                let mut step = Step::default();
+                if !self.asking_permissions(&mut step) {
+                    let read = self.ask_permissions(json!({"subtype":"get_settings"}))?;
+                    step.writes.extend(read.writes);
                 }
-                self.ask_permissions(json!({"subtype":"get_settings"}))
+                Ok(step)
             }
             Command::UpdatePermissionSettings { update } => {
-                let asking = self.asking_permissions();
+                let mut step = Step::default();
+                let asking = self.asking_permissions(&mut step);
                 let mut pending = self
                     .controls
                     .iter_mut()
@@ -6532,7 +6549,7 @@ impl Adapter for Claude {
                             && read.get("_cagents_deferred_update").is_none() =>
                     {
                         read["_cagents_deferred_update"] = json!(update);
-                        Ok(Step::default())
+                        Ok(step)
                     }
                     Some(_) if asking => Err(
                         "Wait for Claude to confirm the previous permission settings change".into(),
@@ -6543,7 +6560,9 @@ impl Adapter for Claude {
                             .as_ref()
                             .ok_or("Claude hasn't reported its permission settings yet")?
                             .update(&update)?;
-                        self.ask_permissions(json!({"subtype":"apply_flag_settings", "settings":settings, "_cagents_permissions":true, "_cagents_permission_update":update}))
+                        let change = self.ask_permissions(json!({"subtype":"apply_flag_settings", "settings":settings, "_cagents_permissions":true, "_cagents_permission_update":update}))?;
+                        step.writes.extend(change.writes);
+                        Ok(step)
                     }
                 }
             }

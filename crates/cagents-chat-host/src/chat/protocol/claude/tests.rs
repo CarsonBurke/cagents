@@ -1820,6 +1820,25 @@ fn an_unanswered_permission_settings_read_is_retired_after_its_grace() {
         .unwrap();
     assert!(late.events.is_empty() && late.writes.is_empty());
     assert!(adapter.permissions.is_none());
+
+    // A change that goes unconfirmed as long is said to, not dropped unsaid.
+    let deferred = adapter
+        .command(Command::UpdatePermissionSettings {
+            update: chat::PermissionSettingsUpdate::AddEnvironment {
+                text: "This is a disposable checkout.".into(),
+            },
+        })
+        .unwrap();
+    assert!(deferred.writes.is_empty() && deferred.events.is_empty());
+    adapter.permissions_asked =
+        Some(Instant::now() - PERMISSION_READ_GRACE - Duration::from_millis(1));
+    let retried = adapter.command(Command::RefreshPermissions).unwrap();
+    assert_eq!(retried.writes[0]["request"]["subtype"], "get_settings");
+    assert!(matches!(
+        retried.events.as_slice(),
+        [Event::Error { message, fatal: false }]
+            if message.starts_with("Claude didn't confirm the permission settings change")
+    ));
 }
 
 /// A read that fails says so plainly and leaves the settings last reported
