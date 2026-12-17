@@ -174,6 +174,7 @@ pub struct TextEditor<
     max_height: f32,
     padding: Padding,
     overscan: (f32, f32),
+    inline_boxes: Option<text::editor::InlineTokens>,
     wrapping: Wrapping,
     ellipsize: text::Ellipsize,
     class: Theme::Class<'a>,
@@ -208,6 +209,7 @@ where
             max_height: f32::INFINITY,
             padding: Padding::new(5.0),
             overscan: (0.0, 0.0),
+            inline_boxes: None,
             wrapping: Wrapping::default(),
             class: <Theme as Catalog>::default(),
             ellipsize: Ellipsize::default(),
@@ -322,6 +324,15 @@ where
         self
     }
 
+    /// cagents: lays each of `tokens`' texts out as an atomic box of its
+    /// width in EM, for the caller to draw over; see
+    /// [`Content::inline_boxes`]. An editor that never sets any leaves its
+    /// content's boxes as they are.
+    pub fn inline_boxes(mut self, tokens: text::editor::InlineTokens) -> Self {
+        self.inline_boxes = Some(tokens);
+        self
+    }
+
     /// The text area extended by the overscan: where text is drawn.
     fn drawn_bounds(
         &self,
@@ -400,6 +411,7 @@ where
             max_height: self.max_height,
             padding: self.padding,
             overscan: self.overscan,
+            inline_boxes: self.inline_boxes,
             wrapping: self.wrapping,
             ellipsize: self.ellipsize,
             class: self.class,
@@ -626,6 +638,12 @@ where
     pub fn caret(&self) -> Option<Rectangle> {
         self.inner.borrow().editor.caret()
     }
+
+    /// cagents: the inline boxes the [`TextEditor`] that last laid it out
+    /// drew, relative to its text area; see [`TextEditor::inline_boxes`].
+    pub fn inline_boxes(&self) -> Vec<text::editor::InlineBox> {
+        self.inner.borrow().editor.inline_boxes()
+    }
 }
 
 impl<Renderer> Clone for Content<Renderer>
@@ -815,6 +833,9 @@ where
 
         let (above, below) = self.clamped_overscan();
         internal.editor.set_overscan(above, below);
+        if let Some(tokens) = &self.inline_boxes {
+            internal.editor.set_inline_boxes(tokens);
+        }
 
         internal.editor.update(
             limits.shrink(self.padding).max(),

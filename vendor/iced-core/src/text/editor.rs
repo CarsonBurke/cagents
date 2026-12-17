@@ -102,6 +102,36 @@ pub trait Editor: Sized + Default {
     fn caret(&self) -> Option<Rectangle> {
         None
     }
+
+    /// cagents: lays every occurrence of each of `tokens`' texts out as one
+    /// atomic box of its width in EM, like an inline replaced element, so a
+    /// caller can draw something else over it with [`Self::inline_boxes`].
+    /// The text stays the text: it is still selected, copied and edited as
+    /// written, and its glyphs are drawn transparent. Applies to an editor
+    /// without a [`Highlighter`], whose spans would replace the boxes.
+    fn set_inline_boxes(&mut self, _tokens: &InlineTokens) {}
+
+    /// cagents: the boxes [`Self::set_inline_boxes`] laid out on the lines
+    /// drawn, as each one's line, its byte range in that line, and where
+    /// it is relative to the [`Editor`]'s bounds.
+    fn inline_boxes(&self) -> Vec<InlineBox> {
+        Vec::new()
+    }
+}
+
+/// cagents: texts an [`Editor`] lays out as atomic boxes, each with its
+/// width in EM; see [`Editor::set_inline_boxes`].
+pub type InlineTokens = std::sync::Arc<[(String, f32)]>;
+
+/// cagents: one box an [`Editor`] laid out for an inline token.
+#[derive(Debug, Clone, PartialEq)]
+pub struct InlineBox {
+    /// The line it is on.
+    pub line: usize,
+    /// Its byte range in that line.
+    pub range: std::ops::Range<usize>,
+    /// Where it is drawn, relative to the editor's bounds.
+    pub bounds: Rectangle,
 }
 
 /// An interaction with an [`Editor`].

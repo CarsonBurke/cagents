@@ -20,6 +20,12 @@ use iced_accessibility::accesskit::{Action as A11yAction, Node, Rect, Role};
 const CLOSE_INSET: f32 = 3.0;
 /// The focus ring's width and its gap outside the tile.
 const RING: f32 = 2.0;
+/// How far an inline chip's × sits in from its end.
+const INLINE_CLOSE_INSET: f32 = 1.0;
+/// An inline chip's focus ring, kept close: the text runs on either side.
+const INLINE_RING: f32 = 1.0;
+/// An inline chip's corner.
+pub const INLINE_RADIUS: f32 = 5.0;
 
 pub struct Tile<'a, Message> {
     id: widget::Id,
@@ -27,6 +33,7 @@ pub struct Tile<'a, Message> {
     children: [Element<'a, Message>; 2],
     name: String,
     marked: bool,
+    inline: bool,
     on_open: Option<Message>,
     on_remove: Option<Message>,
     /// The message's undo and redo, which a focused tile passes on so the
@@ -47,6 +54,7 @@ pub fn tile<'a, Message: Clone + 'a>(
         children: [face.into(), close.into()],
         name,
         marked: false,
+        inline: false,
         on_open: None,
         on_remove,
         on_undo: None,
@@ -66,6 +74,14 @@ impl<'a, Message> Tile<'a, Message> {
     pub fn on_history(mut self, undo: Option<Message>, redo: Option<Message>) -> Self {
         self.on_undo = undo;
         self.on_redo = redo;
+        self
+    }
+
+    /// A chip standing in the text, in place of the attachment's reference:
+    /// its × is always shown, beside the face rather than over it, and the
+    /// tile draws its own soft fill, which deepens under the pointer.
+    pub fn inline(mut self) -> Self {
+        self.inline = true;
         self
     }
 
@@ -99,7 +115,7 @@ const CLOSE: usize = 1;
 
 impl<Message> Tile<'_, Message> {
     fn revealed(&self, state: &State) -> bool {
-        state.hovered || state.focused || self.marked
+        self.inline || state.hovered || state.focused || self.marked
     }
 }
 
@@ -153,10 +169,19 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for Tile<'_, Message> {
             &layout::Limits::new(Size::ZERO, size),
         );
         let close_size = close.size();
-        let close = close.move_to(Point::new(
-            (size.width - close_size.width - CLOSE_INSET).max(0.0),
-            CLOSE_INSET,
-        ));
+        let close = if self.inline {
+            // The face leaves room at its end for the ×, which is centred
+            // on the line there.
+            close.move_to(Point::new(
+                (size.width - close_size.width - INLINE_CLOSE_INSET).max(0.0),
+                ((size.height - close_size.height) / 2.0).max(0.0),
+            ))
+        } else {
+            close.move_to(Point::new(
+                (size.width - close_size.width - CLOSE_INSET).max(0.0),
+                CLOSE_INSET,
+            ))
+        };
         layout::Node::with_children(size, vec![face, close])
     }
 
@@ -233,7 +258,9 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for Tile<'_, Message> {
         match event {
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
                 if hovered {
-                    state.focused = true;
+                    // A chip in the message opens its image but leaves the
+                    // keyboard in the text, so the next key edits it.
+                    state.focused = !self.inline;
                     if let Some(open) = &self.on_open {
                         shell.publish(open.clone());
                     }
@@ -333,6 +360,25 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for Tile<'_, Message> {
         let mut parts = layout.children();
         let face = parts.next().expect("a tile's face");
         let close = parts.next().expect("a tile's ×");
+        if self.inline {
+            renderer.fill_quad(
+                renderer::Quad {
+                    bounds,
+                    border: Border {
+                        radius: INLINE_RADIUS.into(),
+                        ..Border::default()
+                    },
+                    ..Default::default()
+                },
+                // The caret beside its reference marks it as hover does:
+                // Backspace or Delete there takes it.
+                if state.hovered || self.marked {
+                    crate::design::soft_lift_hovered(theme)
+                } else {
+                    crate::design::soft_lift(theme)
+                },
+            );
+        }
         // The face is clipped to the tile's rounded square by its own
         // container; the × and ring draw over it.
         self.children[FACE].as_widget().draw(
@@ -347,6 +393,8 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for Tile<'_, Message> {
         let revealed = self.revealed(state);
         let ring = if state.focused {
             Some(crate::design::accent_color(theme))
+        } else if self.inline {
+            None
         } else if state.hovered || self.marked {
             Some(Color {
                 a: 0.5,
@@ -358,7 +406,11 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for Tile<'_, Message> {
         if !revealed && ring.is_none() {
             return;
         }
-        let outset = if state.focused { RING } else { 0.0 };
+        let outset = match (state.focused, self.inline) {
+            (false, _) => 0.0,
+            (true, false) => RING,
+            (true, true) => INLINE_RING,
+        };
         let ringed = Rectangle {
             x: bounds.x - outset,
             y: bounds.y - outset,
@@ -388,8 +440,17 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for Tile<'_, Message> {
                         bounds: ringed,
                         border: Border {
                             color,
-                            width: if state.focused { RING } else { 1.0 },
-                            radius: (crate::design::RADIUS_S + outset).into(),
+                            width: if state.focused && !self.inline {
+                                RING
+                            } else {
+                                1.0
+                            },
+                            radius: (if self.inline {
+                                INLINE_RADIUS
+                            } else {
+                                crate::design::RADIUS_S
+                            } + outset)
+                                .into(),
                         },
                         ..Default::default()
                     },

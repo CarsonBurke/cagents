@@ -6,7 +6,7 @@
 
 #[cfg(any(test, feature = "test-support"))]
 pub use super::editable::padding_fade_geometry;
-pub use super::editable::{TextEditor, TextInput};
+pub use super::editable::{InlineChip, TextEditor, TextInput};
 use std::borrow::Cow;
 
 use cosmic::{

@@ -6027,7 +6027,15 @@ impl Runtime {
         if old != self.attachments {
             self.mutate_attachment_draft(draft_input::Mutation::Attachments);
         }
-        self.forget_unused_reference_counts();
+        // The counts follow the text alone, so ones already read still hold;
+        // a draft given its images after its text, as a restored one is,
+        // reads them now, or its images would stand in the tray rather than
+        // as chips until the first edit.
+        if self.reference_counts.is_some() {
+            self.forget_unused_reference_counts();
+        } else {
+            self.refresh_reference_counts();
+        }
         self.sync_thumbnails();
         old
     }
@@ -26579,9 +26587,18 @@ impl Cagents {
                 // tile that took the removed one's place. The × returns it to
                 // the message, where the next key edits text and Ctrl+Z can
                 // take the removal back; so does a tray left empty.
-                let id = match (removal, runtime.attachments.len()) {
-                    (Removal::Key, len) if len > 0 => {
-                        view::attachment_tile_id(target.card, index.min(len - 1))
+                // An image the text names stands in it as a chip, so the
+                // keyboard goes to that chip rather than to a tray tile.
+                let len = runtime.attachments.len();
+                let id = match removal {
+                    Removal::Key if len > 0 => {
+                        let next = &runtime.attachments[index.min(len - 1)];
+                        match (runtime.inline_occurrences(next), &next.reference) {
+                            (Some(_), Some(reference)) => {
+                                view::inline_chip_id(target.card, reference.number, 0)
+                            }
+                            _ => view::attachment_tile_id(target.card, index.min(len - 1)),
+                        }
                     }
                     _ => card_control_id(target.card, "chat-composer"),
                 };
