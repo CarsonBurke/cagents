@@ -1412,15 +1412,26 @@ impl AccountState {
                         UsageStatus::Ok | UsageStatus::Warning | UsageStatus::Limited
                     ) =>
             {
-                // The provider's verdict is about the account as a whole,
-                // which means the window it leads with. Any other window
-                // speaks for itself by its own figure: a week with 80% left
-                // is not running low because the session is. Nor is a
-                // model's own allowance, which stands apart.
+                // The provider's warning is about one window: the one it
+                // marked, else the one the account leads with. Every other
+                // window speaks for itself by its own figure, so a week with
+                // 80% left is not running low because the session is. A
+                // warning another window's own figure already explains, such
+                // as a model's allowance, is that window's, not the lead's.
                 let status = summary_status(snapshot, now);
+                let warned = snapshot
+                    .windows
+                    .iter()
+                    .find(|warned| warned.binding && warned.kind != account::WindowKind::Scoped)
+                    .or_else(|| lead_window(snapshot, now));
+                let explained_elsewhere = snapshot
+                    .windows
+                    .iter()
+                    .any(|other| other != window && other.used > design::BUDGET_WARNING);
                 let status = if status == UsageStatus::Warning
                     && (window.kind == account::WindowKind::Scoped
-                        || lead_window(snapshot, now).is_none_or(|lead| lead != window))
+                        || warned.is_none_or(|warned| warned != window)
+                        || explained_elsewhere)
                 {
                     UsageStatus::Ok
                 } else {

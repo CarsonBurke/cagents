@@ -1500,9 +1500,12 @@ fn problem_cell<'a>(problem: Problem) -> Element<'a, Message> {
     };
     let mut items = vec![state, iced::widget::Space::new().width(Length::Fill).into()];
     if let Some((label, press)) = problem.remedy {
+        // A remedy that can't be pressed yet says why, as the refresh
+        // control it stands in for did.
         items.push(
             crate::ui_controls::button::secondary(label)
                 .on_press_maybe(press)
+                .disabled_reason("Checked moments ago")
                 .into(),
         );
     }
@@ -1577,7 +1580,11 @@ fn meter<'a>(
             cagents_ui_accounts::forecast::approximate_moment(at, now_seconds)
         )),
         Some(Verdict::MayRunOut { .. }) => Some("may run out".to_owned()),
-        Some(Verdict::LastsUntilReset { .. } | Verdict::Idle) => None,
+        Some(Verdict::Exhausted { .. }) => Some("out now".to_owned()),
+        _ if window.used >= 1.0 && !dim => Some("out now".to_owned()),
+        // A forecast that has it last until its reset even at its fastest
+        // pace needs no warning. An idle one makes no such promise.
+        Some(Verdict::LastsUntilReset { .. }) => None,
         _ if low => Some("low".to_owned()),
         _ => None,
     };
@@ -3012,6 +3019,31 @@ pub(in crate::app) mod tests {
         };
         assert!(label(session).contains("Running low"), "{}", label(session));
         assert!(!label(week).contains("Running low"), "{}", label(week));
+
+        // A warning a model's own allowance explains is not the session's.
+        let mut account = account_with(Provider::Claude, 2, Some((0.1, resets_at)));
+        {
+            let snapshot = account.usage_for_test().snapshot.as_mut().unwrap();
+            snapshot.status = UsageStatus::Warning;
+            snapshot.windows.push(UsageWindow {
+                key: "model-week".into(),
+                kind: account::WindowKind::Scoped,
+                label: "Model week".into(),
+                used: 0.8,
+                resets_at: Some(resets_at + 86_400),
+                span_secs: None,
+                binding: false,
+            });
+        }
+        let snapshot = figures(&account).unwrap();
+        assert_eq!(
+            account.usage_tone(&snapshot.windows[0], 1_000),
+            ChipTone::Current
+        );
+        assert_eq!(
+            account.usage_tone(&snapshot.windows[1], 1_000),
+            ChipTone::Low
+        );
     }
 
     #[test]
