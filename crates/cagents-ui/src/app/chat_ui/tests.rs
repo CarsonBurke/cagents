@@ -3547,6 +3547,108 @@ fn messages_taken_back_together_survive_edits_while_others_are_on_their_way() {
     );
 }
 
+/// A second Ctrl+Up while the first one's messages are still coming back
+/// joins it: what it brings back goes after them, whatever order the
+/// provider lets go of them in.
+#[test]
+fn a_second_take_back_of_the_queue_keeps_the_order_the_first_began() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let (card, target, handle) = provider_queue(
+        &mut app,
+        vec![
+            provider_message("p0", "zero"),
+            provider_message("p1", "one"),
+            provider_message("p2", "two"),
+        ],
+    );
+    app.chat_runtime_mut(target)
+        .unwrap()
+        .replace_draft(text_editor::Content::with_text("draft"));
+    drop(app.handle_chat_ui(Action::TakeBackAllQueued(target)));
+    for _ in 0..3 {
+        settle(&mut app, card, Ok(()));
+    }
+    provider_drops(&mut app, target, &handle, "p0", Some(true));
+    assert_eq!(chat_runtime(&app, card).composer.text(), "zero\n\ndraft");
+    // Another arrives, and the reader presses again before the rest are back.
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot
+            .queued_messages
+            .push(provider_message("p3", "three"));
+    });
+    drop(app.handle_chat_ui(Action::TakeBackAllQueued(target)));
+    let runtime = chat_runtime(&app, card);
+    assert!(runtime.is_recalling("p3"));
+    assert_eq!(
+        runtime.composer_note(),
+        None,
+        "a press that takes something back says nothing"
+    );
+    settle(&mut app, card, Ok(()));
+    for id in ["p3", "p2", "p1"] {
+        provider_drops(&mut app, target, &handle, id, Some(true));
+    }
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(
+        runtime.composer.text(),
+        "zero\n\none\n\ntwo\n\nthree\n\ndraft"
+    );
+    assert!(runtime.recalling.is_empty() && runtime.recall_batch.is_none());
+
+    // With nothing left that can come back, a press says why rather than
+    // doing nothing.
+    let mut steered = provider_message("steered", "with the agent");
+    steered.delivery = chat::QueueDelivery::WithAgent;
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.queued_messages = vec![steered];
+    });
+    assert!(chat_runtime(&app, card).take_back_all_answers());
+    drop(app.handle_chat_ui(Action::TakeBackAllQueued(target)));
+    assert_eq!(
+        chat_runtime(&app, card).composer_note(),
+        Some("Those messages are already with Codex, so they can't be taken back.")
+    );
+}
+
+/// A press while every message is still coming back leaves them coming
+/// back in order, and says so.
+#[test]
+fn a_take_back_of_the_queue_with_nothing_new_leaves_the_pending_one_alone() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let (card, target, handle) = provider_queue(
+        &mut app,
+        vec![
+            provider_message("a", "alpha"),
+            provider_message("b", "beta"),
+        ],
+    );
+    drop(app.handle_chat_ui(Action::TakeBackAllQueued(target)));
+    settle(&mut app, card, Ok(()));
+    settle(&mut app, card, Ok(()));
+    provider_drops(&mut app, target, &handle, "a", Some(true));
+    drop(app.handle_chat_ui(Action::TakeBackAllQueued(target)));
+    assert_eq!(
+        chat_runtime(&app, card).composer_note(),
+        Some("Those messages are already on their way back to the composer.")
+    );
+    provider_drops(&mut app, target, &handle, "b", Some(true));
+    assert_eq!(chat_runtime(&app, card).composer.text(), "alpha\n\nbeta");
+}
+
+/// A folded queue opens again once it is empty, so the next messages are
+/// not hidden as they arrive.
+#[test]
+fn a_folded_queue_opens_once_it_empties() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let (card, target, handle) = provider_queue(&mut app, vec![provider_message("a", "alpha")]);
+    drop(app.handle_chat_ui(Action::ToggleQueue(target)));
+    assert!(chat_runtime(&app, card).queue_collapsed);
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.queued_messages.clear();
+    });
+    assert!(!chat_runtime(&app, card).queue_collapsed);
+}
+
 /// What can't come back stays queued: a message already with the agent,
 /// one too large to edit here, and one already on its way back, which is
 /// not asked for twice. A refused one stays too, and the rest still come.

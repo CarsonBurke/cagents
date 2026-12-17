@@ -6479,7 +6479,7 @@ impl Runtime {
             // the queue, and is not left to fall through to that walk.
             let take_back =
                 !recall_newer && (self.newest_take_back().is_some() || !self.recalling.is_empty());
-            let take_back_all = self.can_take_back_all();
+            let take_back_all = self.take_back_all_answers();
             let viewing = self.image_viewer.is_some();
             let side_question = self.side_question.is_some();
             let subagent_shown = self.selected_subagent.is_some();
@@ -9949,6 +9949,17 @@ impl Runtime {
             (status, _) => status,
         };
         let collapsed = self.queue_collapsed;
+        // Folded, the queue still says when a message needs the reader: one
+        // the agent never confirmed waits for a retry or a dismissal.
+        let unconfirmed = rows
+            .iter()
+            .filter(|row| matches!(row.timing, QueueTiming::Unconfirmed(_)))
+            .count();
+        let status = match (collapsed && unconfirmed > 0, status) {
+            (true, Some(status)) => Some(format!("{status} · {unconfirmed} not confirmed")),
+            (true, None) => Some(format!("{unconfirmed} not confirmed")),
+            (false, status) => status,
+        };
         let toggle = widget::button::custom(
             widget::row::with_children(vec![
                 crate::ui_controls::passive_icon(

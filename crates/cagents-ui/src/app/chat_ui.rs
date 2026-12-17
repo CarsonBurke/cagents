@@ -6431,29 +6431,71 @@ impl Runtime {
         }
     }
 
-    /// Whether any waiting message can come back to the composer now, or is
-    /// already on its way there, which a take-back of them all then says.
+    /// Whether any waiting message can come back to the composer now.
+    #[cfg(test)]
     fn can_take_back_all(&self) -> bool {
-        !self.recalling.is_empty()
-            || self
-                .followups
-                .iter()
-                .any(|followup| !self.followup_sending(followup.id))
+        self.followups
+            .iter()
+            .any(|followup| !self.followup_sending(followup.id))
             || self.snapshot.queued_messages.iter().any(|message| {
                 !self.queue_taken_back(&message.id) && self.provider_take_back(message)
             })
+    }
+
+    /// Whether Ctrl+Up is the queue's: anything waits or is coming back, so
+    /// a press either takes them back or says why it can't.
+    pub(super) fn take_back_all_answers(&self) -> bool {
+        !self.recalling.is_empty()
+            || !self.followups.is_empty()
+            || self
+                .snapshot
+                .queued_messages
+                .iter()
+                .any(|message| !self.queue_taken_back(&message.id))
+    }
+
+    /// Why a take-back of every waiting message brought nothing back.
+    fn take_back_all_refusal(&self) -> String {
+        let label = self.session.launch.provider.label();
+        let waiting: Vec<&chat::QueuedMessage> = self
+            .snapshot
+            .queued_messages
+            .iter()
+            .filter(|message| !self.queue_taken_back(&message.id))
+            .collect();
+        if self.recalling.iter().any(|recall| recall.returns) {
+            "Those messages are already on their way back to the composer.".into()
+        } else if !self.recalling.is_empty() {
+            "Those messages are being removed from the queue, so they can't be taken back.".into()
+        } else if !waiting.is_empty() && self.provider_stopped() {
+            format!("{label} isn't running, so the queued messages can't be taken back now.")
+        } else if !waiting.is_empty()
+            && waiting
+                .iter()
+                .all(|message| message.delivery == chat::QueueDelivery::WithAgent)
+        {
+            format!("Those messages are already with {label}, so they can't be taken back.")
+        } else if !waiting.is_empty() && !self.snapshot.capabilities.queue_remove {
+            format!("{label} can't give queued messages back.")
+        } else if !waiting.is_empty() && waiting.iter().all(|message| !message.editable) {
+            "Those messages are too large to edit here, so they can't be taken back.".into()
+        } else if !self.followups.is_empty() {
+            "Those messages are already being sent, so they can't be taken back.".into()
+        } else {
+            "None of the queued messages can be taken back now.".into()
+        }
     }
 
     /// Starts taking back every waiting message that can come back, in the
     /// order they wait: what the provider holds, then the follow-ups held
     /// here, which go after it. The follow-ups come back now, ahead of the
     /// draft; returns the provider's, each with its place in the batch, for
-    /// the caller to ask back. One already with the agent, on its way to it
-    /// or back, or too large to edit here stays where it is.
-    fn begin_take_back_all(&mut self) -> (u64, Vec<(usize, chat::QueuedMessage)>) {
-        self.recall_batches = self.recall_batches.wrapping_add(1);
-        let id = self.recall_batches;
-        self.recall_batch = Some(RecallBatch::new(id));
+    /// the caller to ask back, or nothing when none can come. One already
+    /// with the agent, on its way to it or back, or too large to edit here
+    /// stays where it is. While an earlier take-back of them all is still
+    /// coming back, these join it, after its last, so a second press keeps
+    /// the order the first began.
+    fn begin_take_back_all(&mut self) -> Option<(u64, Vec<(usize, chat::QueuedMessage)>)> {
         let provider: Vec<chat::QueuedMessage> = self
             .snapshot
             .queued_messages
@@ -6469,7 +6511,28 @@ impl Runtime {
             .filter(|followup| !self.followup_sending(followup.id))
             .map(|followup| followup.id)
             .collect();
-        let first_held = provider.len();
+        if provider.is_empty() && held.is_empty() {
+            return None;
+        }
+        let pending = self.recall_batch.as_ref().and_then(|batch| {
+            let members = self
+                .recalling
+                .iter()
+                .filter_map(|recall| recall.batch)
+                .filter(|member| member.batch == batch.id)
+                .map(|member| member.place);
+            let placed = batch.placed.iter().map(|placed| placed.place);
+            members.chain(placed).max().map(|last| (batch.id, last + 1))
+        });
+        let (id, first) = match pending {
+            Some(joined) => joined,
+            None => {
+                self.recall_batches = self.recall_batches.wrapping_add(1);
+                self.recall_batch = Some(RecallBatch::new(self.recall_batches));
+                (self.recall_batches, 0)
+            }
+        };
+        let first_held = first + provider.len();
         for (offset, followup_id) in held.into_iter().enumerate() {
             let Some(index) = self
                 .followups
@@ -6489,7 +6552,14 @@ impl Runtime {
                 PromptMode::Queue,
             );
         }
-        (id, provider.into_iter().enumerate().collect())
+        Some((
+            id,
+            provider
+                .into_iter()
+                .enumerate()
+                .map(|(offset, message)| (first + offset, message))
+                .collect(),
+        ))
     }
 
     /// Puts a message of the batch `member` names back in the draft: after
@@ -6607,6 +6677,9 @@ impl Runtime {
         });
         self.replace_edited_draft(composer);
         self.replace_attachments(files);
+        // The text and images both changed: what `[Image N]` names is read
+        // again from both, so deleting one's reference lets the image go.
+        self.refresh_reference_counts();
         self.resend = batch.resend.map(|(_, mode)| mode);
         self.recall_batch = Some(batch);
     }
@@ -9502,6 +9575,11 @@ impl Runtime {
         });
         self.scroll_memory.retain_children(&snapshot.subagents);
         self.settle_recalls(&snapshot);
+        // A queue folded while it held messages opens again once it holds
+        // none, so the next ones are not hidden as they arrive.
+        if snapshot.queued_messages.is_empty() && self.followups.is_empty() {
+            self.queue_collapsed = false;
+        }
         if self.settle_commands(&snapshot, true) {
             self.prepare_local_prompt();
         }
@@ -24242,23 +24320,14 @@ impl Cagents {
                     return Task::none();
                 };
                 let held = runtime.followups.len();
-                let (batch, provider) = runtime.begin_take_back_all();
-                let returned_held = held != runtime.followups.len();
-                if provider.is_empty() && !returned_held {
-                    runtime.recall_batch = None;
-                    // Everything left is on its way somewhere already.
-                    if runtime.recalling.iter().any(|recall| recall.returns) {
-                        runtime.note_attempt(
-                            "Those messages are already on their way back to the composer.",
-                        );
-                    } else if !runtime.recalling.is_empty() {
-                        runtime.note_attempt(
-                            "Those messages are being removed from the queue, so they can't be taken back.",
-                        );
-                    }
+                let Some((batch, provider)) = runtime.begin_take_back_all() else {
+                    // Nothing new can come back; a take-back of them all
+                    // still coming back goes on as it was.
+                    let refusal = runtime.take_back_all_refusal();
+                    runtime.note_attempt(refusal);
                     return Task::none();
-                }
-                if returned_held {
+                };
+                if held != runtime.followups.len() {
                     let _ = runtime.present();
                 }
                 let mut tasks = vec![
