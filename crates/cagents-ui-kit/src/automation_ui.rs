@@ -118,6 +118,8 @@ pub enum Action {
     /// Leaves the open run for the automation or history it was opened from.
     CloseRun,
     Tick,
+    /// Reads what is shown again at once, where a read failed: the poll
+    /// would read it too, but the person is waiting on it.
     Refresh,
     More,
     Search(String),
@@ -174,6 +176,8 @@ pub enum Action {
     History,
     AllHistory,
     MoreHistory,
+    /// Shows or hides the open automation's lifecycle receipts, which are
+    /// read as they open and kept current while they show.
     Lifecycle,
     MoreLifecycle,
     Run(Uuid),
@@ -312,7 +316,7 @@ impl RunRead {
     }
 }
 
-/// A request in flight. `Reload` rereads the open automation for Refresh,
+/// A request in flight. `Reload` rereads the open automation for a retry,
 /// then replaces its history with the newest page.
 #[derive(Clone, Copy)]
 enum Pending {
@@ -342,6 +346,11 @@ enum Pending {
     RefreshHistory {
         scope: Option<Uuid>,
     },
+    /// The newest lifecycle receipts of the open automation whose receipts
+    /// show, read again by the poll.
+    RefreshLifecycle {
+        id: Uuid,
+    },
     RefreshRun {
         background: bool,
     },
@@ -370,6 +379,7 @@ impl Pending {
                 | Self::PauseCause { .. }
                 | Self::RefreshAutomation
                 | Self::RefreshHistory { .. }
+                | Self::RefreshLifecycle { .. }
                 | Self::RefreshRun { background: true }
                 | Self::RefreshOlderHistory { .. }
                 | Self::Decisions { .. }
@@ -1096,7 +1106,6 @@ pub struct State {
     more: bool,
     after: Option<Uuid>,
     loaded_list_refresh: Option<LoadedListRefresh>,
-    list_changed: bool,
     search: String,
     selected: Option<Automation>,
     /// The automation whose instructions and launch settings are shown. Any
@@ -1111,6 +1120,8 @@ pub struct State {
     confirmation: Option<Confirmation>,
     history: Vec<Firing>,
     lifecycle: Option<crate::automations::LifecyclePage>,
+    /// The automation whose lifecycle receipts are shown.
+    lifecycle_open: Option<Uuid>,
     /// Why the system paused an automation, as of its last change, read
     /// from its newest lifecycle receipts by themselves; `None` inside when
     /// they named no system cause or couldn't be read, so each pause is read
@@ -1119,7 +1130,6 @@ pub struct State {
     pause_cause: Option<PauseCause>,
     history_status: HistoryStatus,
     history_next: Option<HistoryCursor>,
-    history_newer: bool,
     history_refresh: Option<HistoryRefresh>,
     all_history: bool,
     run: Option<RunDetail>,
@@ -1462,38 +1472,36 @@ impl State {
         } else {
             last.expect("a full page has a final UUID")
         };
-        // Foreground Save/More can leave a non-prefix display order. Keep its
-        // slots: only the response is ordered, not necessarily our loaded Vec.
-        // Missing or new IDs request Refresh, never automatic removal/growth.
-        let covered_count = self
-            .rows
-            .iter()
-            .filter(|row| refresh.after.is_none_or(|after| row.id > after) && row.id <= covered)
-            .count();
-        let mut matched = 0;
+        // The reply lists every automation in (after, covered], so a loaded
+        // row in that range it leaves out was removed. Foreground Save/More
+        // can leave a non-prefix display order; rows keep their slots.
+        let in_range = |id: Uuid| refresh.after.is_none_or(|after| id > after) && id <= covered;
+        let listed: std::collections::HashSet<Uuid> = rows.iter().map(|row| row.id).collect();
+        self.rows
+            .retain(|row| !in_range(row.id) || listed.contains(&row.id));
         for row in rows {
-            if row.id > refresh.through {
-                // A returned addition beyond the old tail still needs a
-                // refresh cue once the manual list was exhausted. Otherwise
-                // this can simply be an already-unloaded page.
-                self.list_changed |= !self.more;
-                continue;
-            }
             self.forget_slot_wait(&row);
             if let Some(current) = self.rows.iter_mut().find(|loaded| loaded.id == row.id) {
                 self.last_firings.remove(&row.id);
                 *current = row;
-                matched += 1;
-            } else {
-                // A Show reply may have added a known non-prefix row. When
-                // more pages remain, unknown IDs beyond the manual cursor
-                // need not be new; they are not a membership census.
-                self.list_changed |= !self.more || self.after.is_some_and(|after| row.id <= after);
+                continue;
             }
+            // An automation the reader would have loaded is new, and joins
+            // the list in order: within the pages read, or anywhere once
+            // every page has been. One beyond them belongs to a page not yet
+            // read, whatever a Show reply added past it.
+            if self.more && self.after.is_none_or(|after| row.id > after) {
+                continue;
+            }
+            let at = self
+                .rows
+                .iter()
+                .position(|loaded| loaded.id > row.id)
+                .unwrap_or(self.rows.len());
+            self.rows.insert(at, row);
         }
-        if matched != covered_count {
-            self.list_changed = true;
-        }
+        self.last_firings
+            .retain(|id, _| self.rows.iter().any(|row| row.id == *id));
         self.list_status = ListStatus::Loaded;
         self.loaded_list_refresh = (!complete).then_some(LoadedListRefresh {
             after: last,
@@ -1501,7 +1509,10 @@ impl State {
         });
     }
 
-    fn note_missing_settled_history(
+    /// Drops the settled runs a complete page through their range no longer
+    /// lists, which the daemon compacted or let expire. A run still active,
+    /// or releasing its agent, stays until a read says how it ended.
+    fn drop_missing_settled_history(
         &mut self,
         before: Option<HistoryKey>,
         page: &crate::automations::HistoryPage,
@@ -1512,35 +1523,49 @@ impl State {
             .next
             .as_ref()
             .map(|cursor| (cursor.created_ms, cursor.id));
-        // A complete, validated page can reveal compaction or expiry inside
-        // its cursor range. Preserve the reader's snapshot until explicit
-        // refresh; missing active ownership never becomes terminal evidence.
-        self.history_newer |= self.history.iter().any(|firing| {
-            !firing.state.is_active()
-                && !firing.release_pending
-                && before.is_none_or(|before| history_key(firing) < before)
-                && through.is_none_or(|through| history_key(firing) >= through)
-                && !returned.contains(&firing.id)
+        self.history.retain(|firing| {
+            firing.state.is_active()
+                || firing.release_pending
+                || before.is_some_and(|before| history_key(firing) >= before)
+                || through.is_some_and(|through| history_key(firing) < through)
+                || returned.contains(&firing.id)
         });
     }
 
-    fn merge_history_rows(&mut self, rows: Vec<Firing>) {
-        // Build once per bounded page, rather than re-finding every loaded
-        // row for every full RunDetail response. No insertion or reordering.
+    /// Takes the newest page of runs into the loaded history: each run it
+    /// lists replaces the one shown, and a run new since joins it in order,
+    /// so the runs already loaded keep their pages beneath. When more runs
+    /// arrived than one page holds, the page no longer reaches the runs
+    /// shown, and it replaces them.
+    fn merge_newest_history(&mut self, page: crate::automations::HistoryPage) {
+        let newest = self.history.iter().map(history_key).max();
+        let reaches = page.next.is_none()
+            || page
+                .firings
+                .iter()
+                .map(history_key)
+                .min()
+                .zip(newest)
+                .is_none_or(|(oldest, newest)| oldest <= newest);
+        if !reaches {
+            self.history = page.firings;
+            self.history_next = page.next;
+            return;
+        }
         let indices: HashMap<_, _> = self
             .history
             .iter()
             .enumerate()
             .map(|(index, firing)| (firing.id, index))
             .collect();
-        let newest = self.history.iter().map(history_key).max();
-        for firing in rows {
-            if let Some(&index) = indices.get(&firing.id) {
-                self.history[index] = firing;
-            } else if newest.is_some_and(|newest| history_key(&firing) > newest) {
-                self.history_newer = true;
+        for firing in page.firings {
+            match indices.get(&firing.id) {
+                Some(&index) => self.history[index] = firing,
+                None => self.history.push(firing),
             }
         }
+        self.history
+            .sort_unstable_by_key(|firing| std::cmp::Reverse(history_key(firing)));
     }
 
     fn refresh_older_history(&mut self, newest: Option<HistoryKey>, more: bool) -> Option<Effect> {
@@ -1669,7 +1694,7 @@ impl State {
             return;
         }
         self.history_status = HistoryStatus::Loaded;
-        self.note_missing_settled_history(before, &page);
+        self.drop_missing_settled_history(before, &page);
         // A valid response replaces the failure fallback with its actual
         // strict cursor. Empty/exhausted/past-horizon responses end this pass;
         // absent loaded rows never become terminal or disappear.
@@ -1710,6 +1735,65 @@ impl State {
 
     /// Reads the selected automation's latest decisions about permission
     /// prompts, or all it kept, if a permission prompt starts it.
+    /// Reads the newest lifecycle receipts again while they show, after the
+    /// poll's other reads of the open automation.
+    fn read_lifecycle(&mut self) -> Option<Effect> {
+        let id = self.selected.as_ref()?.id;
+        if self.lifecycle_open != Some(id)
+            || self.lifecycle_notice.is_some()
+            || self.draft.is_some()
+            || self.confirmation.is_some()
+        {
+            return None;
+        }
+        self.request(
+            Pending::RefreshLifecycle { id },
+            Request::Audit {
+                id,
+                before: None,
+                limit: PAGE,
+            },
+        )
+    }
+
+    /// Takes the newest lifecycle receipts into those shown: a receipt new
+    /// since joins them at the top, so older pages read stay beneath. When
+    /// more arrived than one page holds, the page replaces them.
+    fn merge_newest_lifecycle(&mut self, page: crate::automations::LifecyclePage) {
+        let Some(current) = &mut self.lifecycle else {
+            self.lifecycle = Some(page);
+            return;
+        };
+        let newest = current.events.iter().map(|event| event.sequence).max();
+        let reaches = page.next.is_none()
+            || page
+                .events
+                .iter()
+                .map(|event| event.sequence)
+                .min()
+                .zip(newest)
+                .is_none_or(|(oldest, newest)| oldest <= newest);
+        if !reaches {
+            *current = page;
+            return;
+        }
+        for event in page.events {
+            if !current
+                .events
+                .iter()
+                .any(|existing| existing.sequence == event.sequence)
+            {
+                current.events.push(event);
+            }
+        }
+        current
+            .events
+            .sort_unstable_by_key(|event| std::cmp::Reverse(event.sequence));
+        current
+            .events
+            .truncate(crate::automations::MAX_LIFECYCLE_EVENTS);
+    }
+
     fn read_decisions(&mut self) -> Option<Effect> {
         let id = self
             .selected
@@ -1951,7 +2035,7 @@ impl State {
                         Err(error) => decisions.error = Some(error),
                     }
                 }
-                return None;
+                return self.read_lifecycle();
             }
             if let Pending::PauseCause { id, updated_ms } = pending {
                 // A cause that couldn't be read leaves the header as it was;
@@ -2015,7 +2099,6 @@ impl State {
                     self.after = rows.last().map(|row| row.id);
                     if !matches!(pending, Pending::List { append: true }) {
                         self.rows.clear();
-                        self.list_changed = false;
                     }
                     self.loaded_list_refresh = None;
                     for row in rows {
@@ -2057,7 +2140,6 @@ impl State {
                         self.draft = None;
                         self.all_history = false;
                         self.history.clear();
-                        self.history_newer = false;
                         self.history_status = HistoryStatus::Unrequested;
                         self.history_next = None;
                         self.notice = Some(
@@ -2088,26 +2170,24 @@ impl State {
                     }
                     self.history_status = HistoryStatus::Loaded;
                     if matches!(pending, Pending::RefreshHistory { .. }) {
-                        // Keep the reader's paginated snapshot stable. Automatically
-                        // inserting every new run would grow the mounted list forever
-                        // and create gaps between its newest and older pages.
+                        // New runs join the loaded pages at the top; older
+                        // pages are read again below for runs still settling.
                         let newest = page.firings.iter().map(history_key).min();
                         let more = page.next.is_some();
-                        self.note_missing_settled_history(None, &page);
+                        self.drop_missing_settled_history(None, &page);
                         if self.history.is_empty() {
                             self.history = page.firings;
                             self.history_next = page.next;
-                            self.history_newer = false;
                         } else {
-                            self.merge_history_rows(page.firings);
+                            self.merge_newest_history(page);
                         }
                         return self
                             .refresh_older_history(newest, more)
-                            .or_else(|| self.read_decisions());
+                            .or_else(|| self.read_decisions())
+                            .or_else(|| self.read_lifecycle());
                     }
                     if !matches!(pending, Pending::History { append: true }) {
                         self.history.clear();
-                        self.history_newer = false;
                     }
                     for firing in page.firings {
                         if let Some(current) = self
@@ -2125,8 +2205,16 @@ impl State {
                     });
                     self.history_next = page.next;
                     if matches!(pending, Pending::History { append: false }) {
-                        return self.read_decisions();
+                        return self.read_decisions().or_else(|| self.read_lifecycle());
                     }
+                }
+                Ok(Response::Audit(page))
+                    if matches!(pending, Pending::RefreshLifecycle { id }
+                        if self.lifecycle_open == Some(id)
+                            && self.selected.as_ref().is_some_and(|selected| selected.id == id)
+                            && page.events.iter().all(|event| event.automation == id)) =>
+                {
+                    self.merge_newest_lifecycle(page);
                 }
                 Ok(Response::Audit(mut page)) => {
                     if let Pending::Lifecycle { id, append } = pending
@@ -2244,7 +2332,6 @@ impl State {
             self.all_history = false;
             self.run = None;
             self.history.clear();
-            self.history_newer = false;
             self.history_next = None;
             return self.request(Pending::ViewRun, Request::ShowRun { run });
         }
@@ -2494,7 +2581,6 @@ impl State {
                     self.decisions = None;
                 }
                 self.history.clear();
-                self.history_newer = false;
                 self.history_status = HistoryStatus::Unrequested;
                 self.history_next = None;
                 self.run = None;
@@ -2727,6 +2813,13 @@ impl State {
                 if let Some(selected) = &self.selected {
                     let id = selected.id;
                     let append = matches!(action, Action::MoreLifecycle);
+                    if !append {
+                        if self.lifecycle_open == Some(id) {
+                            self.lifecycle_open = None;
+                            return None;
+                        }
+                        self.lifecycle_open = Some(id);
+                    }
                     let before = if append {
                         self.lifecycle.as_ref().and_then(|page| page.next)
                     } else {
@@ -2752,7 +2845,6 @@ impl State {
                     }
                     self.all_history = true;
                     self.history.clear();
-                    self.history_newer = false;
                     self.history_next = None;
                     self.history_status = HistoryStatus::Unrequested;
                     self.selected = None;
@@ -2970,15 +3062,17 @@ impl State {
                     .into()
             };
             // Tabs that need the room keep it: the controls move beneath.
-            let toolbar = crate::ui_controls::pane_toolbar(crate::ui_controls::nested_view_tabs(
-                self.view_tabs(busy),
-                compact,
-            ))
-            .push(self.refresh_control(progress))
-            .push(button)
-            .spacing(space::S)
-            .line_spacing(space::XS)
-            .line_height(crate::design::PRIMARY_CONTROL_SIZE);
+            let mut toolbar = crate::ui_controls::pane_toolbar(
+                crate::ui_controls::nested_view_tabs(self.view_tabs(busy), compact),
+            );
+            if let Some(progress) = progress {
+                toolbar = toolbar.push(progress_indicator(progress));
+            }
+            let toolbar = toolbar
+                .push(button)
+                .spacing(space::S)
+                .line_spacing(space::XS)
+                .line_height(crate::design::PRIMARY_CONTROL_SIZE);
             return widget::container(toolbar)
                 .padding([space::S, space::L])
                 .width(Length::Fill)
@@ -2986,46 +3080,11 @@ impl State {
         };
         row = row.push(trail);
         if let Some(progress) = progress {
-            row = row.push(crate::interaction::tooltip(
-                widget::container(crate::ui_controls::activity_spinner(
-                    14.0,
-                    crate::design::muted_color,
-                ))
-                .center(Length::Fixed(crate::design::PRIMARY_CONTROL_SIZE)),
-                progress,
-            ));
+            row = row.push(progress_indicator(progress));
         }
         widget::container(row)
             .padding([space::S, space::L])
             .width(Length::Fill)
-            .into()
-    }
-
-    /// Refresh, which stays the same control while any foreground request
-    /// is in flight, whether Refresh started it or not ("Opening agent…"):
-    /// disabled, with progress in place of its glyph and the request as its
-    /// name, so a keyboard user's focus stays on it. While disabled, its
-    /// tooltip says what it is waiting for.
-    fn refresh_control(&self, progress: Option<&'static str>) -> Element<'_, Action> {
-        let label = progress.unwrap_or(if self.run.is_some() {
-            "Refresh run"
-        } else if self.all_history {
-            "Refresh run history"
-        } else if self.list_changed {
-            "Automation list changed; refresh to show additions or removals"
-        } else {
-            "Refresh automations"
-        });
-        let control = match progress {
-            Some(_) => {
-                crate::ui_controls::activity_button(crate::design::muted_color, label).focus_stop()
-            }
-            None => crate::ui_controls::icon_button(crate::ui_controls::Icon::Refresh, label)
-                .on_press(Action::Refresh),
-        };
-        control
-            .id(refresh_id())
-            .selected(self.list_changed && self.run.is_none() && !self.all_history)
             .into()
     }
 
@@ -3374,14 +3433,11 @@ impl State {
                         )
                     } else if self.list_status == ListStatus::Unread {
                         // Another read, such as an alert's run, took the
-                        // list's place before it was read.
+                        // list's place before it was read; the next poll
+                        // reads it.
                         Some(
-                            crate::ui_controls::placeholder("Automations aren't loaded")
-                                .icon(crate::ui_controls::Icon::Alarm.handle())
-                                .action(
-                                    crate::ui_controls::button::secondary("Load automations")
-                                        .on_press(Action::Refresh),
-                                ),
+                            crate::ui_controls::placeholder("Loading automations…")
+                                .icon(crate::ui_controls::Icon::Alarm.handle()),
                         )
                     } else {
                         let placeholder = crate::ui_controls::placeholder("No automations yet")
@@ -3562,12 +3618,6 @@ impl State {
                     if self.selected.is_some() {
                         content = content.push(crate::design::title("Run history"));
                     }
-                    if self.history_newer {
-                        content = content.push(crate::design::body(
-                            "Run history changed. Displayed rows may be out of date.",
-                        ));
-                        content = content.push(button("Refresh history", Action::History, !busy));
-                    }
                     let empty = match &self.history_status {
                         HistoryStatus::Loading if self.history.is_empty() => {
                             Some(crate::ui_controls::placeholder("Loading run history…"))
@@ -3583,7 +3633,7 @@ impl State {
                         ),
                         HistoryStatus::Failed(_) => {
                             content = content.push(crate::design::caption(
-                                "Couldn't refresh run history. These runs may be out of date.",
+                                "Couldn't read run history just now; trying again. These runs may be out of date.",
                             ));
                             None
                         }
@@ -3680,13 +3730,18 @@ impl State {
                         content = content.push(button("Older runs", Action::MoreHistory, !busy));
                     }
                 }
-                if self.selected.is_some() {
-                    content = content.push(crate::design::title("Lifecycle")).push(button(
-                        "Refresh lifecycle",
-                        Action::Lifecycle,
-                        !busy,
-                    ));
-                    if let Some(page) = &self.lifecycle {
+                if let Some(selected) = &self.selected {
+                    let open = self.lifecycle_open == Some(selected.id);
+                    content = content.push(crate::design::title("Lifecycle")).push(
+                        crate::ui_controls::button::disclosure(
+                            "Show lifecycle receipts",
+                            "Hide lifecycle receipts",
+                            open,
+                        )
+                        .on_press_maybe((!busy || open).then_some(Action::Lifecycle)),
+                    );
+                    if !open {
+                    } else if let Some(page) = &self.lifecycle {
                         if page.events.is_empty() {
                             content =
                                 content.push(crate::design::body("No recorded lifecycle events."));
@@ -3723,9 +3778,8 @@ impl State {
                             ));
                         }
                     } else {
-                        content = content.push(crate::design::body(
-                            "Load lifecycle receipts to inspect changes to this automation.",
-                        ));
+                        content =
+                            content.push(crate::design::caption("Reading lifecycle receipts…"));
                     }
                 }
             }
@@ -4464,7 +4518,7 @@ fn progress_label(pending: Pending) -> &'static str {
     match pending {
         Pending::List { .. } => "Loading automations…",
         Pending::Show => "Loading automation…",
-        Pending::Reload => "Refreshing automation…",
+        Pending::Reload => "Loading automation…",
         Pending::Save => "Saving automation…",
         Pending::Mutate => "Updating automation…",
         Pending::History { .. } => "Loading run history…",
@@ -4475,7 +4529,7 @@ fn progress_label(pending: Pending) -> &'static str {
         // ever be shown.
         Pending::RefreshList | Pending::RefreshLoadedList(_) => "Refreshing automations…",
         Pending::RefreshAutomation => "Refreshing automation…",
-        Pending::PauseCause { .. } => "Loading lifecycle…",
+        Pending::PauseCause { .. } | Pending::RefreshLifecycle { .. } => "Loading lifecycle…",
         Pending::RefreshHistory { .. } | Pending::RefreshOlderHistory { .. } => {
             "Refreshing run history…"
         }
@@ -4596,8 +4650,18 @@ fn button_owned(label: String, action: Action, enabled: bool) -> Element<'static
     }
     button.width(Length::Fill).into()
 }
-fn refresh_id() -> widget::Id {
-    widget::Id::new("automation.refresh")
+/// What a foreground read or command in flight is waiting for, as a spinner
+/// with its name: the pane's own reads keep it current, so it is not a
+/// control.
+fn progress_indicator(label: &'static str) -> Element<'static, Action> {
+    crate::interaction::tooltip(
+        widget::container(crate::ui_controls::activity_spinner(
+            14.0,
+            crate::design::muted_color,
+        ))
+        .center(Length::Fixed(crate::design::PRIMARY_CONTROL_SIZE)),
+        label,
+    )
 }
 pub fn open_run_agent_id(firing: Uuid) -> widget::Id {
     widget::Id::new(format!("automation.open-run-agent-{firing}"))
@@ -5397,7 +5461,7 @@ mod tests {
     }
 
     #[test]
-    fn newer_runs_update_last_outcome_without_replacing_paginated_history() {
+    fn newer_runs_join_the_loaded_history_and_update_last_outcome() {
         use crate::automations::{FiringState, HistoryPage};
         let selected = automation();
         let mut loaded = history_firing(1, FiringState::Succeeded);
@@ -5415,23 +5479,39 @@ mod tests {
         state.update(Action::Received {
             sequence: 1,
             result: std::sync::Arc::new(Ok(Response::History(HistoryPage {
-                firings: vec![newer.clone()],
+                firings: vec![newer.clone(), loaded.clone()],
                 next: None,
             }))),
         });
-        assert_eq!(state.history[0].id, loaded.id);
-        assert!(state.history_newer);
+        // The newer run joins the history at the top; the loaded run stays.
+        assert_eq!(
+            state
+                .history
+                .iter()
+                .map(|firing| firing.id)
+                .collect::<Vec<_>>(),
+            [newer.id, loaded.id]
+        );
         assert_eq!(state.rows[0].last_state, Some(FiringState::Running));
         newer.state = FiringState::Failed;
         state.pending = Some((2, Pending::RefreshHistory { scope: None }));
         state.update(Action::Received {
             sequence: 2,
             result: std::sync::Arc::new(Ok(Response::History(HistoryPage {
-                firings: vec![newer],
+                firings: vec![newer.clone()],
                 next: None,
             }))),
         });
         assert_eq!(state.rows[0].last_state, Some(FiringState::Failed));
+        assert_eq!(
+            state
+                .history
+                .iter()
+                .map(|firing| firing.id)
+                .collect::<Vec<_>>(),
+            [newer.id],
+            "a complete page that no longer lists a settled run drops it"
+        );
     }
 
     #[test]
@@ -5897,8 +5977,8 @@ mod tests {
     }
 
     /// #7962: in a pane beside a chat, the view tabs keep their room, and
-    /// Refresh and New automation move beneath them rather than run past
-    /// the pane's edge.
+    /// New automation moves beneath them rather than run past the pane's
+    /// edge.
     #[test]
     fn every_header_control_stays_whole_inside_a_narrow_pane() {
         let state = State::default();
@@ -5911,7 +5991,6 @@ mod tests {
             "Automations and their schedules",
             "Runs of every automation",
             "Saved commands",
-            "Refresh automations",
             "New automation",
         ] {
             assert!(
@@ -6170,7 +6249,6 @@ mod tests {
             selected: Some(owner.clone()),
             history: vec![history_firing(100, FiringState::Succeeded)],
             history_status: HistoryStatus::Loaded,
-            history_newer: true,
             ..Default::default()
         };
         let Some(Effect::Request {
@@ -6683,11 +6761,8 @@ mod tests {
         assert!(says(&state, "Run unavailable"), "{:?}", texts(&state));
         assert!(!says(&state, "No automations yet"));
         assert!(!says(&state, "Couldn't load automations"));
-        assert!(
-            buttons(&state, 900.0).contains(&("Load automations".to_owned(), true)),
-            "{:?}",
-            buttons(&state, 900.0)
-        );
+        // The next poll reads the list; nothing asks the person to.
+        assert!(says(&state, "Loading automations…"), "{:?}", texts(&state));
 
         // The list's own failure is stated once, in place, with a retry.
         fail(
@@ -6798,8 +6873,8 @@ mod tests {
                 tab.height < wide.height,
                 "at {width} px the tabs use caption text: {tab:?} {wide:?}"
             );
-            // Refresh and New automation, each an icon, follow the tabs.
-            let commands = 2.0 * (crate::design::PRIMARY_CONTROL_SIZE + space::S);
+            // New automation, an icon, follows the tabs.
+            let commands = crate::design::PRIMARY_CONTROL_SIZE + space::S;
             assert!(
                 tab.x + tab.width <= width - space::L - commands,
                 "at {width} px the last tab ends before the header's commands: {tab:?}"
@@ -6807,8 +6882,11 @@ mod tests {
         }
     }
 
+    /// The pane reads what it shows by itself, so its header offers no
+    /// refresh; a foreground read in flight shows as progress, not as a
+    /// control, and New automation waits for it.
     #[test]
-    fn refresh_stays_in_place_while_its_work_is_in_flight() {
+    fn the_header_offers_no_refresh_and_shows_a_read_in_flight_as_progress() {
         let state = |pending| State {
             rows: vec![automation().summary(None)],
             list_status: ListStatus::Loaded,
@@ -6817,133 +6895,22 @@ mod tests {
         };
         let idle = buttons(&state(None), 900.0);
         let busy = buttons(&state(Some((1, Pending::List { append: false }))), 900.0);
-        let at = |buttons: &[(String, bool)], name: &str| {
-            buttons
-                .iter()
-                .position(|(label, _)| label == name)
-                .unwrap_or_else(|| panic!("{name:?} in {buttons:?}"))
-        };
-        let refresh = at(&idle, "Refresh automations");
-        assert!(idle[refresh].1);
-        assert_eq!(
-            at(&busy, "Loading automations…"),
-            refresh,
-            "the same control names the work: {busy:?}"
-        );
-        assert!(!busy[refresh].1, "and cannot start it again");
-    }
-
-    #[test]
-    fn refresh_keeps_keyboard_focus_through_a_failed_request_and_retry() {
-        use cosmic::iced::advanced::{
-            Layout, Shell, clipboard, layout, mouse,
-            widget::{Operation, Tree, operation},
-        };
-        use cosmic::iced::{Event, Rectangle, Size, keyboard};
-        #[derive(Default)]
-        struct Focused(Option<bool>);
-        impl Operation for Focused {
-            fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
-                visit(self);
-            }
-            fn focusable(
-                &mut self,
-                id: Option<&widget::Id>,
-                _: Rectangle,
-                state: &mut dyn operation::Focusable,
-            ) {
-                if id == Some(&refresh_id()) {
-                    self.0 = Some(state.is_focused());
-                }
-            }
+        for buttons in [&idle, &busy] {
+            assert!(
+                !buttons
+                    .iter()
+                    .any(|(label, _)| label.contains("Refresh") || label.contains("Loading")),
+                "{buttons:?}"
+            );
         }
-        fn enter(
-            state: &State,
-            tree: &mut Tree,
-            renderer: &cosmic::Renderer,
-            focus_once: bool,
-        ) -> Vec<Action> {
-            let mut element = state.view();
-            tree.diff(element.as_widget_mut());
-            let viewport = Rectangle::with_size(Size::new(900.0, 700.0));
-            let node = element.as_widget_mut().layout(
-                tree,
-                renderer,
-                &layout::Limits::new(Size::ZERO, viewport.size()),
-            );
-            if focus_once {
-                let mut focus = operation::focusable::focus::<()>(refresh_id());
-                element
-                    .as_widget_mut()
-                    .operate(tree, Layout::new(&node), renderer, &mut focus);
-            }
-            let mut focused = Focused::default();
-            element
-                .as_widget_mut()
-                .operate(tree, Layout::new(&node), renderer, &mut focused);
-            assert_eq!(
-                focused.0,
-                Some(true),
-                "the retained Refresh control keeps keyboard focus"
-            );
-            let event = Event::Keyboard(keyboard::Event::KeyPressed {
-                key: keyboard::Key::Named(keyboard::key::Named::Enter),
-                modified_key: keyboard::Key::Named(keyboard::key::Named::Enter),
-                physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Enter),
-                location: keyboard::Location::Standard,
-                modifiers: keyboard::Modifiers::empty(),
-                text: None,
-                repeat: false,
-            });
-            let mut actions = Vec::new();
-            element.as_widget_mut().update(
-                tree,
-                &event,
-                Layout::new(&node),
-                mouse::Cursor::Unavailable,
-                renderer,
-                &mut clipboard::Null,
-                &mut Shell::new(&mut actions),
-                &viewport,
-            );
-            actions
-        }
-        let owner = automation();
-        let mut state = State {
-            rows: vec![owner.summary(None)],
-            list_status: ListStatus::Loaded,
-            ..Default::default()
-        };
-        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
-        let mut tree = Tree::new(state.view().as_widget());
-        let actions = enter(&state, &mut tree, &renderer, true);
-        assert!(matches!(actions.as_slice(), [Action::Refresh]));
-        let Some(Effect::Request { sequence, .. }) =
-            state.update(actions.into_iter().next().unwrap())
-        else {
-            panic!("the focused control starts its real list read");
-        };
         assert!(
-            enter(&state, &mut tree, &renderer, false).is_empty(),
-            "Enter cannot duplicate an in-flight read"
+            idle.contains(&("New automation".to_owned(), true)),
+            "{idle:?}"
         );
-        state.update(Action::Received {
-            sequence,
-            result: std::sync::Arc::new(Err("offline list fixture".into())),
-        });
-        assert!(matches!(state.list_status, ListStatus::Failed(_)));
-        let actions = enter(&state, &mut tree, &renderer, false);
         assert!(
-            matches!(actions.as_slice(), [Action::Refresh]),
-            "the same keyboard focus retries after failure"
+            busy.contains(&("New automation".to_owned(), false)),
+            "{busy:?}"
         );
-        assert!(matches!(
-            state.update(actions.into_iter().next().unwrap()),
-            Some(Effect::Request {
-                request: Request::List { after: None, .. },
-                ..
-            })
-        ));
     }
 
     #[test]
@@ -7088,9 +7055,14 @@ mod tests {
             assert!(
                 matches!(request, Request::History { id: None, before: Some(before), limit: PAGE } if before == expected_before)
             );
-            assert_eq!(state.history.len(), 2);
+            assert_eq!(
+                state.history.len(),
+                PAGE + 1,
+                "the page's new runs join above the older loaded one"
+            );
             assert_eq!(state.history_next, Some(cursor));
             let mut completed = older;
+            let completed_id = completed.id;
             completed.state = if terminal_pending {
                 FiringState::Failed
             } else {
@@ -7105,8 +7077,9 @@ mod tests {
                 )))),
             });
             assert_eq!(state.history[0].state, FiringState::Succeeded);
+            assert_eq!(state.history[PAGE].id, completed_id);
             assert_eq!(
-                state.history[1].state,
+                state.history[PAGE].state,
                 if terminal_pending {
                     FiringState::Failed
                 } else {
@@ -7114,7 +7087,7 @@ mod tests {
                 }
             );
             assert!(
-                !state.history[1].release_pending,
+                !state.history[PAGE].release_pending,
                 "older terminal rows must lose stale pending badges"
             );
             assert!(
@@ -7126,8 +7099,8 @@ mod tests {
     }
 
     #[test]
-    fn background_new_runs_preserve_snapshot_and_cursor_without_growing_the_list() {
-        use crate::automations::{FiringState, HistoryPage};
+    fn background_new_runs_join_the_top_and_keep_the_older_pages_beneath() {
+        use crate::automations::FiringState;
         let original = (0..PAGE)
             .rev()
             .map(|i| history_firing((i + 100) as u64, FiringState::Succeeded))
@@ -7143,31 +7116,71 @@ mod tests {
             history_status: HistoryStatus::Loaded,
             ..Default::default()
         };
-        for poll in 1..=20 {
-            let Some(Effect::Request { sequence, .. }) = state.update(Action::Tick) else {
-                panic!("history poll expected");
-            };
-            let firings = (0..PAGE)
-                .rev()
-                .map(|i| history_firing((1000 + poll * PAGE + i) as u64, FiringState::Succeeded))
-                .collect();
-            state.update(Action::Received {
-                sequence,
-                result: std::sync::Arc::new(Ok(Response::History(HistoryPage {
-                    firings,
-                    next: None,
-                }))),
-            });
-            assert_eq!(
-                state.history.len(),
-                PAGE,
-                "automatic polls never add unrequested pages"
-            );
-            assert_eq!(state.history_next, Some(cursor.clone()));
-            assert!(state.history_newer);
-        }
-        let Some(Effect::Request { sequence, .. }) = state.update(Action::History) else {
-            panic!("explicit refresh expected");
+        // Three runs since: the newest page is them and the newest of the
+        // loaded ones, and goes on below.
+        let new = (0..3)
+            .rev()
+            .map(|i| history_firing(1000 + i, FiringState::Succeeded))
+            .collect::<Vec<_>>();
+        let page = new
+            .iter()
+            .chain(&original[..PAGE - 3])
+            .cloned()
+            .collect::<Vec<_>>();
+        let Some(Effect::Request { sequence, .. }) = state.update(Action::Tick) else {
+            panic!("history poll expected");
+        };
+        state.update(Action::Received {
+            sequence,
+            result: std::sync::Arc::new(Ok(Response::History(history_page(page, true)))),
+        });
+        assert_eq!(
+            state
+                .history
+                .iter()
+                .map(|firing| firing.id)
+                .collect::<Vec<_>>(),
+            new.iter()
+                .chain(&original)
+                .map(|firing| firing.id)
+                .collect::<Vec<_>>(),
+            "new runs join at the top; the loaded ones stay beneath"
+        );
+        assert_eq!(
+            state.history_next,
+            Some(cursor.clone()),
+            "older pages go on where they did"
+        );
+        state.pending = None;
+
+        // More runs than a page holds: the newest page no longer reaches
+        // the runs shown, so it replaces them rather than leave a gap.
+        let burst = (0..PAGE)
+            .rev()
+            .map(|i| history_firing((5000 + i) as u64, FiringState::Succeeded))
+            .collect::<Vec<_>>();
+        let Some(Effect::Request { sequence, .. }) = state.update(Action::Tick) else {
+            panic!("history poll expected");
+        };
+        let page = history_page(burst.clone(), true);
+        let next = page.next.clone();
+        state.update(Action::Received {
+            sequence,
+            result: std::sync::Arc::new(Ok(Response::History(page))),
+        });
+        assert_eq!(
+            state
+                .history
+                .iter()
+                .map(|firing| firing.id)
+                .collect::<Vec<_>>(),
+            burst.iter().map(|firing| firing.id).collect::<Vec<_>>()
+        );
+        assert_eq!(state.history_next, next);
+
+        // A failed read keeps what is shown for the next poll.
+        let Some(Effect::Request { sequence, .. }) = state.update(Action::Tick) else {
+            panic!("history poll expected");
         };
         state.update(Action::Received {
             sequence,
@@ -7176,46 +7189,11 @@ mod tests {
         assert_eq!(
             state.history.len(),
             PAGE,
-            "failed refresh retains the reader's snapshot"
+            "failed refresh retains the history shown"
         );
-        assert_eq!(state.history_next, Some(cursor.clone()));
-        assert!(
-            state.history_newer,
-            "failed refresh retains the newer-runs notice"
+        Outline::of(&state, 900.0, 700.0).text(
+            "Couldn't read run history just now; trying again. These runs may be out of date.",
         );
-        let Some(Effect::Request { sequence, request }) = state.update(Action::MoreHistory) else {
-            panic!("older snapshot page expected");
-        };
-        assert!(
-            matches!(request, Request::History { before: Some(before), .. } if before == cursor)
-        );
-        let older = history_firing(0, FiringState::Succeeded);
-        state.update(Action::Received {
-            sequence,
-            result: std::sync::Arc::new(Ok(Response::History(HistoryPage {
-                firings: vec![older],
-                next: None,
-            }))),
-        });
-        assert_eq!(
-            state.history.len(),
-            PAGE + 1,
-            "only explicit pagination adds older rows"
-        );
-        let Some(Effect::Request { sequence, .. }) = state.update(Action::History) else {
-            panic!("explicit newest-page refresh expected");
-        };
-        let newest = history_firing(5000, FiringState::Succeeded);
-        state.update(Action::Received {
-            sequence,
-            result: std::sync::Arc::new(Ok(Response::History(HistoryPage {
-                firings: vec![newest.clone()],
-                next: None,
-            }))),
-        });
-        assert_eq!(state.history.len(), 1);
-        assert_eq!(state.history[0].id, newest.id);
-        assert!(!state.history_newer);
     }
 
     #[test]
@@ -7239,7 +7217,6 @@ mod tests {
         });
         assert_eq!(state.history.len(), 1);
         assert_eq!(state.history[0].id, newest.id);
-        assert!(!state.history_newer);
     }
 
     #[test]
@@ -8211,6 +8188,91 @@ mod tests {
     }
 
     #[test]
+    fn shown_lifecycle_receipts_stay_current_until_hidden() {
+        use crate::automations::{LifecycleActor, LifecycleCause, LifecycleEvent, LifecyclePage};
+        let selected = automation();
+        let id = selected.id;
+        let event = |sequence| LifecycleEvent {
+            sequence,
+            automation: id,
+            revision: sequence,
+            occurred_ms: 100 * sequence,
+            cause: LifecycleCause::Disabled,
+            actor: LifecycleActor::UserManagement,
+            enabled: false,
+            blocked: false,
+            firing: None,
+        };
+        let mut state = State {
+            selected: Some(selected.clone()),
+            history_status: HistoryStatus::Loaded,
+            ..Default::default()
+        };
+        let Some(Effect::Request { sequence, .. }) = state.update(Action::Lifecycle) else {
+            panic!("showing the receipts reads them");
+        };
+        state.update(Action::Received {
+            sequence,
+            result: std::sync::Arc::new(Ok(Response::Audit(LifecyclePage {
+                events: vec![event(3), event(2)],
+                next: Some(2),
+                earlier_events_unavailable: false,
+            }))),
+        });
+        // One poll: answer the reads it chains until it settles, and return
+        // the newest receipts it asked for.
+        let poll = |state: &mut State, newest: Vec<u64>| -> bool {
+            let mut effect = state.update(Action::Tick);
+            let mut audited = false;
+            while let Some(Effect::Request { sequence, request }) = effect {
+                let response = match request {
+                    Request::Show { .. } => Response::Automation(Box::new(selected.clone())),
+                    Request::History { .. } => Response::History(history_page(vec![], false)),
+                    Request::Audit { before: None, .. } => {
+                        audited = true;
+                        Response::Audit(LifecyclePage {
+                            events: newest.iter().copied().map(event).collect(),
+                            next: Some(*newest.last().unwrap()),
+                            earlier_events_unavailable: false,
+                        })
+                    }
+                    other => panic!("unexpected poll read {other:?}"),
+                };
+                effect = state.update(Action::Received {
+                    sequence,
+                    result: std::sync::Arc::new(Ok(response)),
+                });
+            }
+            audited
+        };
+        assert!(
+            poll(&mut state, vec![5, 4, 3]),
+            "shown receipts are read again"
+        );
+        let page = state.lifecycle.as_ref().unwrap();
+        assert_eq!(
+            page.events
+                .iter()
+                .map(|event| event.sequence)
+                .collect::<Vec<_>>(),
+            vec![5, 4, 3, 2],
+            "a new receipt joins the top; older ones read stay"
+        );
+        assert_eq!(page.next, Some(2), "older receipts go on where they did");
+        Outline::of(&state, 900.0, 4000.0).last("Hide lifecycle receipts");
+
+        assert!(
+            state.update(Action::Lifecycle).is_none(),
+            "hiding reads nothing"
+        );
+        assert!(
+            !poll(&mut state, vec![6, 5, 4]),
+            "hidden receipts aren't polled"
+        );
+        Outline::of(&state, 900.0, 4000.0).last("Show lifecycle receipts");
+    }
+
+    #[test]
     fn automation_lifecycle_create_receipt_retires_the_previous_selection_audit() {
         use crate::automations::LifecyclePage;
         let mut first = automation();
@@ -8414,7 +8476,6 @@ mod tests {
         let manual_after = state.after;
         assert!(!state.more);
         let mut ui = frame(&state, cache, &mut renderer);
-        let refresh_bounds = bounds(&ui, "Refresh automations");
         let search_bounds = bounds(&ui, "Filter automations");
         let mut search = Search::default();
         ui.operate(&renderer, &mut search);
@@ -8479,16 +8540,16 @@ mod tests {
         );
         let mut last = rows[PAGE].clone();
         last.last_state = Some(crate::automations::FiringState::Succeeded);
-        // A genuinely observed new tail row requests Refresh but cannot
-        // extend this pass or grow the reader's loaded snapshot.
+        // Every page is loaded, so an automation added after them joins
+        // the list where the reader would find it.
         let beyond = list_refresh_rows(PAGE + 2).pop().unwrap();
-        receive_list(&mut state, sequence, vec![last, beyond]);
+        receive_list(&mut state, sequence, vec![last, beyond.clone()]);
         assert!(state.loaded_list_refresh.is_none());
         assert_eq!(
             state.rows[PAGE].last_state,
             Some(crate::automations::FiringState::Succeeded)
         );
-        assert!(state.list_changed);
+        assert_eq!(state.rows.last().map(|row| row.id), Some(beyond.id));
         let Some(Effect::Request { sequence, request }) = state.update(Action::Tick) else {
             panic!()
         };
@@ -8500,22 +8561,23 @@ mod tests {
             },
             "completed passes wrap"
         );
+        // One automation deleted and another added in its range: the list
+        // shows both changes in place.
         let mut unknown = first[1].clone();
         unknown.id = Uuid::from_u128(3);
         first[1] = unknown;
         receive_list(&mut state, sequence, first);
-        assert_eq!(state.rows.iter().map(|row| row.id).collect::<Vec<_>>(), ids);
+        let mut expected = ids.clone();
+        expected[1] = Uuid::from_u128(3);
+        expected.push(beyond.id);
+        assert_eq!(
+            state.rows.iter().map(|row| row.id).collect::<Vec<_>>(),
+            expected
+        );
         assert_eq!(state.after, manual_after);
         assert!(!state.more);
         assert!(state.selected.is_none() && state.draft.is_none() && state.run.is_none());
         let mut ui = frame(&state, cache, &mut renderer);
-        assert_eq!(
-            bounds(
-                &ui,
-                "Automation list changed; refresh to show additions or removals"
-            ),
-            refresh_bounds
-        );
         assert_eq!(bounds(&ui, "Filter automations"), search_bounds);
         let mut messages = Vec::new();
         let _ = ui.update(
@@ -8545,7 +8607,6 @@ mod tests {
             panic!()
         };
         receive_list(&mut state, sequence, rows[..PAGE].to_vec());
-        assert!(!state.list_changed);
         assert_eq!(state.rows, rows[..PAGE]);
         assert_eq!(state.after, Some(rows[PAGE - 1].id));
         assert!(state.more);
@@ -8772,7 +8833,6 @@ mod tests {
                     .map(|value| (value.after, value.through)),
                 cursor
             );
-            assert!(!state.list_changed);
             assert!(state.selected.is_none() && state.history.is_empty());
             assert!(matches!(state.list_status, ListStatus::Failed(_)));
             assert!(
@@ -8800,7 +8860,6 @@ mod tests {
             assert_eq!(state.rows, rows, "{intent} retires the old read");
             assert_eq!((state.after, state.more), manual);
             assert_eq!(state.pending.map(|(sequence, _)| sequence), accepted);
-            assert!(!state.list_changed);
             match intent {
                 "search" => {
                     assert_eq!(state.search, "Job 0099");
@@ -8922,9 +8981,10 @@ mod tests {
                 sequence,
                 rows[page * PAGE..(page + 1) * PAGE].to_vec(),
             );
-            assert!(
-                !state.list_changed,
-                "unloaded rows beyond the manual cursor are not claimed new"
+            assert_eq!(
+                state.rows.iter().map(|row| row.id).collect::<Vec<_>>(),
+                ids,
+                "rows on pages the reader hasn't loaded don't join the list"
             );
         }
         let Some(Effect::Request { sequence, request }) = state.update(Action::Tick) else {
@@ -8944,7 +9004,6 @@ mod tests {
         assert_eq!(state.rows.iter().map(|row| row.id).collect::<Vec<_>>(), ids);
         assert_eq!((state.after, state.more), manual);
         assert!(state.loaded_list_refresh.is_none());
-        assert!(!state.list_changed);
         assert!(state.selected.is_none() && state.draft.is_none() && state.history.is_empty());
     }
 
@@ -9113,12 +9172,11 @@ mod tests {
                 ids
             );
             assert_eq!(state.history_next, cursor);
-            assert!(!state.history_newer);
         }
     }
 
     #[test]
-    fn cleanup_compaction_of_old_ungrouped_skips_is_discovered_by_bounded_refresh() {
+    fn cleanup_compaction_of_old_ungrouped_skips_is_applied_by_bounded_refresh() {
         use crate::automations::{
             FiringState, Occurrence, SkipReason, SkippedOccurrences, Trigger,
         };
@@ -9172,17 +9230,16 @@ mod tests {
         );
         assert_eq!(
             state.history.iter().map(|row| row.id).collect::<Vec<_>>(),
-            ids
+            ids.into_iter()
+                .filter(|id| *id != second.id)
+                .collect::<Vec<_>>(),
+            "the run compacted into the group leaves the list"
         );
         assert_eq!(state.history_next, cursor);
-        assert!(
-            state.history_newer,
-            "the missing compacted row exposes explicit refresh"
-        );
     }
 
     #[test]
-    fn compacted_history_offers_refresh_without_discarding_the_loaded_snapshot() {
+    fn compacted_history_drops_the_merged_runs_and_keeps_unresolved_work() {
         use crate::automations::{
             FiringState, Occurrence, SkipReason, SkippedOccurrences, Trigger,
         };
@@ -9244,40 +9301,10 @@ mod tests {
         assert!(budget_poll(&mut state, &[first.clone()]).is_none());
         assert_eq!(
             state.history,
-            vec![second.clone(), first.clone(), active.clone(), held.clone()],
-            "background metadata retains the reader's original rows, including unresolved work"
+            vec![first, active, held],
+            "the compacted run leaves; unresolved work stays until a read settles it"
         );
         assert_eq!(state.history_next, cursor);
-        assert!(
-            state.history_newer,
-            "compaction must expose explicit recovery"
-        );
-        assert!(
-            buttons(&state, 900.0)
-                .iter()
-                .any(|(label, enabled)| label == "Refresh history" && *enabled)
-        );
-        let Some(Effect::Request { sequence, request }) = state.update(Action::History) else {
-            panic!("visible refresh requests canonical history")
-        };
-        assert_eq!(
-            request,
-            Request::History {
-                id: None,
-                before: None,
-                limit: PAGE
-            }
-        );
-        state.update(Action::Received {
-            sequence,
-            result: std::sync::Arc::new(Ok(Response::History(history_page(
-                vec![first.clone(), active, held],
-                false,
-            )))),
-        });
-        assert_eq!(state.history[0], first);
-        assert!(!state.history.iter().any(|row| row.id == second.id));
-        assert!(!state.history_newer);
 
         // A bounded page says nothing about settled rows beyond its tail.
         let mut backend = budget_history_rows(PAGE * 3);
@@ -9336,7 +9363,6 @@ mod tests {
                 ids
             );
             assert_eq!(state.history_next, manual);
-            assert!(!state.history_newer);
             assert!(state.run.is_none() && state.selected.is_none() && state.draft.is_none());
             if tick >= 1 {
                 assert_eq!(state.history[PAGE * 3 - 1].state, FiringState::Failed);
@@ -9378,27 +9404,26 @@ mod tests {
             })
             .collect::<Vec<_>>();
         burst.extend(original.clone());
-        let (sequence, before) = budget_poll(&mut state, &burst).unwrap();
-        assert_eq!(
-            before,
-            history_cursor(
-                including_history_key(history_key(&original[0]))
-                    .unwrap()
-                    .unwrap()
-            ),
-            "skip the entire unrequested million-key gap in one bounded query"
+        assert!(
+            budget_poll(&mut state, &burst).is_none(),
+            "a newest page that doesn't reach the loaded runs replaces them"
         );
-        receive_budget_page(&mut state, sequence, &before, &burst);
-        assert_eq!(state.history_next, manual);
+        assert_eq!(state.history, burst[..PAGE]);
+        assert_eq!(
+            state.history_next,
+            Some(history_cursor(history_key(&burst[PAGE - 1])))
+        );
+        assert_ne!(state.history_next, manual);
         // Start the independent compaction/new-arrival pass from the same
         // ordinarily loaded snapshot.
         let mut state = State::default();
         load_budget_history(&mut state, &original, 3);
-        // New rows lie before a finite scan; a deleted loaded row must not
+        // New rows join above a finite scan; a deleted loaded row must not
         // become terminal or be dropped merely because no page returns it.
         let missing = original[PAGE + 5].id;
         for tick in 0..5 {
-            let mut backend = budget_history_rows(PAGE * (6 + tick));
+            let arrived = tick * 10;
+            let mut backend = budget_history_rows(PAGE * 4 + arrived);
             backend.retain(|firing| firing.id != missing);
             for firing in &mut backend {
                 if ids.contains(&firing.id) {
@@ -9414,11 +9439,14 @@ mod tests {
                     .iter()
                     .map(|firing| firing.id)
                     .collect::<Vec<_>>(),
-                ids
+                backend[..arrived]
+                    .iter()
+                    .map(|firing| firing.id)
+                    .chain(ids.iter().copied())
+                    .collect::<Vec<_>>()
             );
             assert_eq!(state.history_next, manual);
         }
-        assert!(state.history_newer);
         assert_eq!(
             state.history.last().unwrap().state,
             FiringState::Succeeded,
@@ -10073,7 +10101,6 @@ mod tests {
             history: vec![newer.clone(), firing.clone(), older.clone()],
             history_status: HistoryStatus::Loaded,
             history_next: Some(next.clone()),
-            history_newer: true,
             manual_requests: std::collections::BTreeMap::from([(
                 owner.id,
                 (owner.execution_revision, request),
@@ -10115,7 +10142,6 @@ mod tests {
             });
             assert_eq!(state.history, expected);
             assert_eq!(state.history_next, Some(next.clone()));
-            assert!(state.history_newer);
             assert!(!state.manual_requests.contains_key(&owner.id));
         }
     }

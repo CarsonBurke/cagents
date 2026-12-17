@@ -50,21 +50,35 @@ fn automation_reply(
     }
 }
 
+/// How often a visible Automations pane reads what it shows again.
+const AUTOMATION_POLL: Duration = Duration::from_secs(5);
+
 impl Cagents {
+    /// Only an Automations pane the user can see, in a focused window, keeps
+    /// its list, automation, runs and receipts current.
     pub(super) fn automation_subscription(&self) -> Subscription<Message> {
-        if self.refresh_ui.focused
-            && !self.modal_is_open()
-            && self
-                .workspace
-                .focused()
-                .and_then(|id| self.card_state(id))
-                .is_some_and(|card| matches!(card.kind, CardKind::Automations))
-        {
-            cosmic::iced::time::every(Duration::from_secs(5))
-                .map(|_| Message::AutomationUi(Action::Tick))
+        if self.refresh_ui.focused && !self.modal_is_open() && self.automations_visible() {
+            cosmic::iced::time::every(AUTOMATION_POLL).map(|_| Message::AutomationUi(Action::Tick))
         } else {
             Subscription::none()
         }
+    }
+
+    fn automations_visible(&self) -> bool {
+        self.durable.cards.iter().any(|card| {
+            card.kind == CardKind::Automations
+                && card.existence.is_open()
+                && self.workspace.visibility(card.id) == Some(VisibilityClass::Visible)
+        })
+    }
+
+    /// Coming back to the window reads a visible Automations pane at once,
+    /// rather than at the poll's next turn.
+    pub(super) fn automations_focus_regained(&mut self) -> Task<Message> {
+        if self.modal_is_open() || !self.automations_visible() {
+            return Task::none();
+        }
+        self.update_automation_ui(Action::Tick)
     }
 
     fn refresh_automation_choices(&mut self) {
