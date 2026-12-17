@@ -3440,14 +3440,27 @@ impl Cagents {
     }
 
     /// The Accounts pane came into view in the focused window, by a change
-    /// of tab, channel or workspace or a dialog closing. As on opening it or
-    /// returning to the window, the accounts are found again and then any
-    /// whose figures are older than a return to the window accepts are read,
-    /// rather than at the next tick. Fresh figures, from this window, another
-    /// or a running conversation, are not read again.
+    /// of tab, channel or workspace or a dialog closing. Figures older than a
+    /// return to the window accepts are read now rather than at the next
+    /// tick, after the accounts are found again, as on opening the pane.
+    /// Fresh figures, from this window, another or a running conversation,
+    /// are not read again, and when nothing would be read the accounts are
+    /// not looked for either: going back and forth costs nothing.
     pub(super) fn accounts_pane_shown_again(&mut self) -> Task<Message> {
         if self.account_ui.focus_discovery_pending {
             // The return to the window this came with already does both.
+            return Task::none();
+        }
+        let now = now_ms();
+        let focused = self.refresh_ui.focused;
+        let antigravity = self.antigravity_probes_needed();
+        let due = self.account_ui.accounts.iter().any(|state| {
+            !state.account.is_brokered()
+                && (state.account.provider != Provider::Antigravity || antigravity)
+                && (state.queued_forced_check().is_some()
+                    || state.probe.due(Trigger::Focus, now, focused))
+        });
+        if !due {
             return Task::none();
         }
         Task::batch([self.locate_accounts(), self.refresh_forecasts()])
@@ -8227,6 +8240,9 @@ impl Cagents {
             // the reader who has fixed what failed and wants it now.
             if !checking {
                 footer.push(retry_failed_check(account, now));
+            } else if account.usage().snapshot.is_none() {
+                // With no figures there is no "Updated" line to say so.
+                footer.push(design::caption("Checking again…").into());
             }
         }
         if !footer.is_empty() {
@@ -17581,6 +17597,19 @@ mod app_tests {
             "{labels:?}"
         );
         assert!(retry.is_none(), "no Try again while a check runs");
+
+        // With no figures to date, the failure itself says a check runs.
+        app.account_ui
+            .account_mut(&shown)
+            .unwrap()
+            .usage_for_test()
+            .snapshot = None;
+        let (labels, retry) = render(&app);
+        assert!(
+            labels.iter().any(|label| label == "Checking again…"),
+            "{labels:?}"
+        );
+        assert!(retry.is_none());
     }
 
     /// With no refresh control, an Accounts pane that comes back into view
@@ -17682,14 +17711,30 @@ mod app_tests {
             "a pane already in view waits for its tick"
         );
 
-        // Figures fresher than a return accepts are left alone.
+        // Figures fresher than a return accepts are left alone, and with
+        // nothing to read the accounts are not looked for either.
         answer(&mut app, 4 * MINUTE);
         hide(&mut app);
         let generation = app.account_ui.discovery_generation;
-        drop(show(&mut app).expect("the pane catches up"));
-        assert!(app.account_ui.discovery_generation > generation);
-        finish_discovery(&mut app, installed);
+        drop(show(&mut app));
+        assert_eq!(app.account_ui.discovery_generation, generation);
         assert_eq!(reading(&app), 0, "fresh figures are not read again");
+
+        // Coming back to the window and so to the pane looks once, there.
+        hide(&mut app);
+        answer(&mut app, 6 * MINUTE);
+        app.refresh_ui.focused = false;
+        drop(app.accounts_focus_changed(false, false));
+        drop(app.catch_up_panes_shown_again());
+        app.refresh_ui.focused = true;
+        drop(app.accounts_focus_changed(true, true));
+        let generation = app.account_ui.discovery_generation;
+        app.workspace.resize_viewport(2_400.0);
+        app.workspace.native_scroll(0.0, 2_400.0);
+        drop(app.catch_up_panes_shown_again());
+        assert_eq!(app.account_ui.discovery_generation, generation);
+        finish_discovery(&mut app, installed);
+        assert!(reading(&app) > 0, "the return reads stale figures once");
     }
 
     #[test]
