@@ -892,7 +892,10 @@ impl Cagents {
     /// through [`Self::refresh`] instead.
     pub(super) fn catch_up_panes_shown_again(&mut self) -> Option<Task<Message>> {
         if !self.refresh_ui.focused || self.modal_is_open() || self.update_prepared {
-            // What comes into view meanwhile is caught up once reading resumes.
+            // Nothing is read meanwhile, so every pane on screen counts as
+            // shown again once reading resumes, and reads what fell due.
+            self.refresh_ui.shown_reviews.clear();
+            self.refresh_ui.shown_candidates = false;
             return None;
         }
         let mut shown = 0;

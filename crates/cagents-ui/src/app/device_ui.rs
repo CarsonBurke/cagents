@@ -7666,10 +7666,10 @@ mod tests {
     /// local window does: on the cadence's tick and at once on a return to
     /// the window, through the same pacing.
     #[test]
-    fn a_device_windows_pull_request_list_keeps_current() {
+    fn a_device_windows_pull_request_pane_keeps_current() {
         const CHILD: &str = "CAGENTS_TEST_DEVICE_PULL_REQUEST_FRESHNESS";
         const TEST: &str =
-            "app::device_ui::tests::a_device_windows_pull_request_list_keeps_current";
+            "app::device_ui::tests::a_device_windows_pull_request_pane_keeps_current";
         if std::env::var_os(CHILD).is_none() {
             let root = tempfile::tempdir().unwrap();
             let output = std::process::Command::new(std::env::current_exe().unwrap())
@@ -7735,6 +7735,34 @@ mod tests {
         assert!(!refreshing(&app));
         focus(&mut app, true);
         assert!(refreshing(&app), "a return to the window reads it at once");
+
+        // So does a review open in the pane.
+        let review_refreshing = |app: &Cagents| {
+            let Some(CardRuntime::PullRequests(pane)) = app.cards.get(&browser) else {
+                panic!("PR review")
+            };
+            pane.review.review_is_refreshing()
+        };
+        let make_review_due = |app: &mut Cagents| {
+            let Some(CardRuntime::PullRequests(pane)) = app.cards.get_mut(&browser) else {
+                panic!("PR review")
+            };
+            crate::pull_request_review::test_support::ready_due_review(
+                &mut pane.review,
+                crate::pull_request_review::test_support::target(41),
+            );
+        };
+        make_review_due(&mut app);
+        drop(app.update_refresh(super::super::refresh_ui::Action::Tick));
+        assert!(review_refreshing(&app), "the tick reads a due review");
+        focus(&mut app, false);
+        make_review_due(&mut app);
+        assert!(!review_refreshing(&app));
+        focus(&mut app, true);
+        assert!(
+            review_refreshing(&app),
+            "a return to the window reads a stale review at once"
+        );
     }
 
     /// A device window's pull request pane, opened or restored, reviews in

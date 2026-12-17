@@ -509,7 +509,7 @@ impl Editor {
                 }
                 if !origin_current {
                     dialog.completed = None;
-                    dialog.error = Some("Checkout settled after its owning PR changed. Its result was retained; refresh the review before opening it.".into());
+                    dialog.error = Some("The pull request changed while it was being checked out. The checkout was kept; open it once the review updates.".into());
                     return Task::none();
                 }
                 match result {

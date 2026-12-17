@@ -306,8 +306,9 @@ regains focus or the pane comes back into view once that much time has passed.
 Each read waits for GitHub's pacing, so a rate limit or a failure pauses it
 until GitHub allows reads again. A read of the review updates its file marks,
 discussion, title, checks, review decision, and base branch. While viewed files
-are hidden, each read also rechecks the marks of one page of the hidden files,
-so a file marked unviewed on GitHub reappears within a few reads. When a read
+are hidden, each read also rechecks the marks of the next page of hidden files
+in turn, so a file marked unviewed on GitHub reappears after at most one read
+per page of hidden files. When a read
 fails, the list or review read earlier stays, and the reason shows with **Try
 again**, except while a GitHub rate limit holds reads, which resume on their
 own when it lifts.

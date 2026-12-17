@@ -247,7 +247,7 @@ impl ViewedShortfall {
         }
         if self.unconfirmed > 0 {
             sentences.push(format!(
-                "{} of {total} marks could not be confirmed yet; Cagents checks them again shortly. {}",
+                "{} of {total} marks could not be confirmed yet and are checked again shortly. {}",
                 self.unconfirmed,
                 self.unconfirmed_reason.as_deref().unwrap_or_default()
             ));
@@ -302,6 +302,8 @@ pub enum Action {
     /// because only the shell knows the repository and worktree.
     Select(u64),
     OpenNumber(u64),
+    /// Repeats the browser reads that failed, and only those.
+    RetryBrowser,
     TargetLoaded {
         generation: u64,
         number: u64,
@@ -753,7 +755,7 @@ impl State {
         }
         self.cached_viewer = Some(snapshot.viewer.clone());
         self.notice = Some(format!(
-            "Cached review for {} · read only until GitHub refreshes",
+            "Cached review for {} · read only until GitHub answers",
             snapshot.viewer
         ));
         self.range = Some(snapshot.range);
@@ -958,6 +960,7 @@ impl State {
         self.browser_viewport.reset();
         self.browser_filter = BrowserFilter::default();
         self.browser_lapse = None;
+        self.open_error = None;
         let closed = self.close();
         match self.source {
             Some(_) => ActionTask::batch([closed, self.load_list()]),
@@ -972,6 +975,11 @@ impl State {
     #[cfg(any(test, feature = "test-support"))]
     pub fn browser_is_refreshing(&self) -> bool {
         self.list_request.loading
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn review_is_refreshing(&self) -> bool {
+        self.refreshing
     }
 
     pub fn list(&self) -> &ListState {
@@ -1190,15 +1198,18 @@ impl State {
                             .polling_ready(&source.repository.authority(), false)
                     })
                 {
-                    let open = if self.list_request.loading {
-                        ActionTask::none()
-                    } else {
+                    // Only what the cadence would read by now, so leaving the
+                    // window briefly costs no reads.
+                    let now = Instant::now();
+                    let open = if self.list_request.due(now) {
                         self.load_open_list(false)
-                    };
-                    let search = if self.search_request.loading {
-                        ActionTask::none()
                     } else {
+                        ActionTask::none()
+                    };
+                    let search = if self.search_request.due(now) {
                         self.load_search(false)
+                    } else {
+                        ActionTask::none()
                     };
                     ActionTask::batch([open, search])
                 } else if self.review_refresh_due(Instant::now()) {
@@ -1223,6 +1234,8 @@ impl State {
                 if !changed {
                     return ActionTask::none();
                 }
+                // A failed open belongs to the number it was asked for.
+                self.open_error = None;
                 self.browser_viewport.reset();
                 // A search for older text is obsolete, and so is its error.
                 // The open list it filters locally is unaffected.
@@ -1302,6 +1315,21 @@ impl State {
                 None => ActionTask::none(),
             },
             Action::OpenNumber(number) => self.open_number(number),
+            Action::RetryBrowser => {
+                let list = if self.list_request.error.is_some()
+                    || matches!(self.list, ListState::Failed(_))
+                {
+                    self.load_open_list(false)
+                } else {
+                    ActionTask::none()
+                };
+                let search = if self.search_request.error.is_some() {
+                    self.load_search(false)
+                } else {
+                    ActionTask::none()
+                };
+                ActionTask::batch([list, search])
+            }
             Action::TargetLoaded {
                 generation,
                 number,
@@ -1504,7 +1532,7 @@ impl State {
                         ViewedOutcome::Unknown(message) => {
                             file.sync = ViewedSync::Unverified;
                             self.notice = Some(format!(
-                                "Could not confirm the viewed mark on {} yet; Cagents checks it again shortly. {message}",
+                                "The viewed mark on {} could not be confirmed yet and is checked again shortly. {message}",
                                 path.display()
                             ));
                         }
@@ -2675,10 +2703,22 @@ impl State {
         };
         let rows: Vec<Element<'_, Action>> = failure
             .map(|message| {
-                Self::notice_row(
-                    Cow::Owned(message),
-                    icon_button(Icon::Refresh, "Try again").on_press_maybe(retry),
-                )
+                // A rate limit holds every read until it lifts, which the
+                // reason says; the review is read again then on its own.
+                let limited = self.target.as_ref().is_some_and(|target| {
+                    self.api
+                        .polling_rate_limit(&target.repository.authority())
+                        .is_some()
+                });
+                let caption = Cow::Owned(message);
+                if limited {
+                    Self::notice_row(caption, widget::Space::new())
+                } else {
+                    Self::notice_row(
+                        caption,
+                        icon_button(Icon::Refresh, "Try again").on_press_maybe(retry),
+                    )
+                }
             })
             .into_iter()
             .chain(
@@ -3237,7 +3277,7 @@ impl State {
                     // Paused, it lists them as soon as GitHub allows.
                     .push_maybe((!self.list_request.paused).then(|| {
                         crate::ui_controls::button::secondary("Try again")
-                            .on_press_maybe((!modal_open).then_some(Action::LoadList))
+                            .on_press_maybe((!modal_open).then_some(Action::RetryBrowser))
                     }))
                     .spacing(space::S),
                 )
@@ -3428,7 +3468,7 @@ impl State {
                 read_errors
                     .into_iter()
                     .map(|(error, _)| Cow::Borrowed(error.as_str())),
-                retryable.then(|| (!modal_open && !retrying).then_some(Action::LoadList)),
+                retryable.then(|| (!modal_open && !retrying).then_some(Action::RetryBrowser)),
             ));
         }
         if let Some((number, error)) = &self.open_error {
@@ -4468,6 +4508,16 @@ pub mod test_support {
             generation: state.list_request.generation,
             result,
         }
+    }
+
+    /// Shows `target` as a loaded review, idle and last read a full interval
+    /// ago, so it is due its next read.
+    pub fn ready_due_review(state: &mut State, target: ReviewTarget) {
+        state.target = Some(target);
+        state.load = LoadState::Ready;
+        state.refreshing = false;
+        state.force_conversation = false;
+        state.last_refresh = Some(Instant::now() - REVIEW_REFRESH_INTERVAL);
     }
 
     pub fn ready_due_browser(state: &mut State) {
@@ -5512,6 +5562,20 @@ pub(crate) mod tests {
             ),
             "{pressed:?}"
         );
+        // It belongs to the number asked for, not to the next search.
+        drop(state.update(Action::BrowserQuery("login".into())));
+        assert!(state.open_error.is_none());
+
+        // Try again repeats only the read that failed.
+        state.search_request.cancel();
+        state.search_request.error = Some("Search failed.".into());
+        let (listed, searched) = (
+            state.list_request.generation,
+            state.search_request.generation,
+        );
+        drop(state.update(Action::RetryBrowser));
+        assert_eq!(state.list_request.generation, listed, "the list stood");
+        assert_ne!(state.search_request.generation, searched, "the search ran");
 
         // Paused by GitHub's limit, the reason shows without Try again.
         let source = browser_source("browser-paused-retry.invalid");
@@ -5564,6 +5628,18 @@ pub(crate) mod tests {
             matches!(pressed.as_slice(), [Action::Refresh]),
             "{pressed:?}"
         );
+        // A rate limit holds the retry too, so it isn't offered meanwhile.
+        let host = state.target.as_ref().unwrap().repository.authority();
+        crate::github::polling::failed(
+            &host,
+            &crate::github::GitHubError::RateLimited {
+                limit: crate::github::polling::RateLimit::secondary(
+                    crate::github::polling::now() + 120,
+                ),
+            },
+        );
+        assert!(press_named(|| state.notice(false), "Try again").is_none());
+        crate::github::polling::succeeded(&host);
         drop(state.update(Action::Refresh));
         finish_load(&mut state, loaded(Vec::new(), Vec::new()));
         assert!(state.read_error.is_none());
@@ -6744,7 +6820,7 @@ pub(crate) mod tests {
         assert_eq!(
             state.notice.as_deref(),
             Some(
-                "1 of 2 files could not be marked. GitHub refused. 1 of 2 marks could not be confirmed yet; Cagents checks them again shortly. Connection lost."
+                "1 of 2 files could not be marked. GitHub refused. 1 of 2 marks could not be confirmed yet and are checked again shortly. Connection lost."
             )
         );
         // A refresh that reports GitHub's truth reconciles the unverified mark.

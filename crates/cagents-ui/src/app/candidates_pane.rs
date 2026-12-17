@@ -199,7 +199,7 @@ impl Cagents {
     /// it is older than its poll, and the open page, rather than at the
     /// poll's first tick, which starts over then.
     pub(super) fn candidates_caught_up(&mut self) -> Task<Message> {
-        if !self.candidates_on_screen() {
+        if !self.candidates_on_screen() || self.modal_is_open() {
             return Task::none();
         }
         self.refresh_candidates_pane();

@@ -899,9 +899,6 @@ fn dismissing_asks_once_then_deletes_the_worktrees_of_those_dismissed() {
     ));
 }
 
-/// #7925, #7962: in a pane beside a chat, the header's controls wrap
-/// beneath the title, and the pickers beneath the Open and Closed tabs,
-/// rather than run past the pane's edge or take the tabs' room.
 /// A later read that fails keeps the candidates read earlier, says why and
 /// offers Try again, as a list that never loaded does.
 #[test]
@@ -935,6 +932,9 @@ fn a_failed_later_read_offers_try_again_beside_the_earlier_list() {
     );
 }
 
+/// #7925, #7962: in a pane beside a chat, the header's controls wrap
+/// beneath the title, and the pickers beneath the Open and Closed tabs,
+/// rather than run past the pane's edge or take the tabs' room.
 #[test]
 fn every_header_control_stays_whole_inside_a_narrow_pane() {
     let mut state = listed(vec![
