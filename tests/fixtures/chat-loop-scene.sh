@@ -362,7 +362,7 @@ EOF
         "$ne" drive key alt+i >/dev/null 2>&1
         sleep 2
     fi
-    model=$(locate 'Haiku')
+    model=$(locate 'Fixture Claude')
     [ -n "$model" ] || { log "not found: the footer's model"; exit 1; }
     "$ne" drive click --button right "$model" >/dev/null 2>&1
     sleep 1
