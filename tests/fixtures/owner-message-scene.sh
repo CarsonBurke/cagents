@@ -101,14 +101,36 @@ shot() {
     evidence shot "$1"
 }
 
-# Show the channel titled $1 through the command palette.
+# The centre of the sidebar row titled $1, matched on its last word. The
+# transcript names the coordinator too ("Message from Coordinate the gate
+# study"), so only the sidebar's runs count.
+sidebar_row() {
+    evidence drive --json observe 2>/dev/null | /usr/bin/python3 -c '
+import json, sys
+word = sys.argv[1].split()[-1].lower()
+runs = [r for r in json.load(sys.stdin)["runs"]
+        if r["x"] + r["width"] / 2 < 260 and r["y"] > 90 and word in r["text"].lower()]
+if not runs:
+    raise SystemExit(1)
+r = min(runs, key=lambda r: r["y"])
+print("{},{}".format(round(r["x"] + r["width"] / 2), round(r["y"] + r["height"] / 2)))
+' "$1"
+}
+
+# Show the channel titled $1 by clicking its sidebar row.
 show() {
-    evidence drive key ctrl+shift+p >/dev/null
-    evidence drive wait 'Search commands' --timeout 5 >/dev/null
-    evidence drive type "# $1" >/dev/null
-    sleep 1
-    evidence drive key Return >/dev/null
-    sleep 3
+    local waited=0 point
+    until point=$(sidebar_row "$1"); do
+        if [ "$waited" -ge 30 ]; then
+            log "no sidebar row for $1"
+            evidence shot debug-sidebar >&2 || :
+            exit 1
+        fi
+        sleep 2
+        waited=$((waited + 2))
+    done
+    evidence drive click "$point" >/dev/null
+    sleep 2
 }
 
 channel() {
