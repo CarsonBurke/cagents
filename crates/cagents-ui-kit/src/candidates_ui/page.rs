@@ -354,6 +354,8 @@ pub struct Page {
     error: Option<String>,
     reading: Option<u64>,
     ticket: u64,
+    /// When the last read of the candidate started.
+    read_at: Option<std::time::Instant>,
     sessions: Vec<Session>,
     sessions_changed: bool,
     events: BTreeMap<i64, Event>,
@@ -410,6 +412,7 @@ impl Page {
             error: None,
             reading: None,
             ticket: 0,
+            read_at: None,
             sessions,
             sessions_changed: false,
             events: BTreeMap::new(),
@@ -522,6 +525,15 @@ impl Page {
         self.menu.take().is_some()
     }
 
+    /// Reads the candidate again when its last read started at least
+    /// `max_age` ago, so catching the view up reads only what fell due.
+    pub(super) fn freshen(&mut self, max_age: std::time::Duration) -> Vec<Effect> {
+        if self.read_at.is_some_and(|read| read.elapsed() < max_age) {
+            return Vec::new();
+        }
+        self.refresh()
+    }
+
     /// Reads the candidate again, unless a read is in flight.
     pub(super) fn refresh(&mut self) -> Vec<Effect> {
         if self.reading.is_some() {
@@ -529,6 +541,7 @@ impl Page {
         }
         self.ticket = self.ticket.wrapping_add(1);
         self.reading = Some(self.ticket);
+        self.read_at = Some(std::time::Instant::now());
         vec![Effect::Show {
             id: self.id,
             ticket: self.ticket,

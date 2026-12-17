@@ -147,6 +147,12 @@ pub(super) struct State {
     /// When, by Unix milliseconds, a pull request link next shows a state
     /// nothing has confirmed for too long.
     pub(super) labels_lapse_at: Option<u64>,
+    /// The pull request panes on screen when the window last could read,
+    /// so one that comes into view catches up then rather than at the
+    /// next tick.
+    shown_reviews: Vec<CardId>,
+    /// Whether a Work pane listing candidates was on screen then.
+    shown_candidates: bool,
 }
 
 /// When each project was last read, which ones something has made worth
@@ -872,6 +878,7 @@ impl Cagents {
             self.accounts_focus_changed(focused, true),
             self.installation_focus_regained(),
             self.review_requests_focus_regained(),
+            self.candidates_caught_up(),
             // What automations did about prompts while away shows on the
             // prompts they left at once, not at the next poll.
             self.update_prompt_answering(crate::prompt_answering_ui::Action::Refresh),
@@ -879,6 +886,90 @@ impl Cagents {
             // picker.
             self.reread_open_permission_settings(),
         ])
+    }
+
+    /// Panes that read themselves again only while on screen in the focused
+    /// window catch up as soon as one comes into view, by scrolling, a
+    /// change of channel or workspace, or a dialog closing, rather than at
+    /// their next tick. They read only what is due, so this adds no reads
+    /// the tick would not have made. Regaining focus catches every pane up
+    /// through [`Self::refresh`] instead.
+    pub(super) fn catch_up_panes_shown_again(&mut self) -> Option<Task<Message>> {
+        if !self.refresh_ui.focused || self.modal_is_open() || self.update_prepared {
+            // Nothing is read meanwhile, so every pane on screen counts as
+            // shown again once reading resumes, and reads what fell due.
+            self.refresh_ui.shown_reviews.clear();
+            self.refresh_ui.shown_candidates = false;
+            return None;
+        }
+        let mut shown = 0;
+        let mut newly = Vec::new();
+        for (&card, runtime) in &self.cards {
+            if matches!(runtime, CardRuntime::PullRequests(_))
+                && self.workspace.visibility(card) == Some(VisibilityClass::Visible)
+            {
+                shown += 1;
+                if !self.refresh_ui.shown_reviews.contains(&card) {
+                    newly.push(card);
+                }
+            }
+        }
+        if !newly.is_empty() || shown != self.refresh_ui.shown_reviews.len() {
+            let cards = &self.cards;
+            let workspace = &self.workspace;
+            self.refresh_ui.shown_reviews.retain(|card| {
+                matches!(cards.get(card), Some(CardRuntime::PullRequests(_)))
+                    && workspace.visibility(*card) == Some(VisibilityClass::Visible)
+            });
+            self.refresh_ui.shown_reviews.extend_from_slice(&newly);
+        }
+        let candidates = self.candidates_on_screen();
+        let candidates_newly = candidates && !self.refresh_ui.shown_candidates;
+        self.refresh_ui.shown_candidates = candidates;
+        if newly.is_empty() && !candidates_newly {
+            return None;
+        }
+        let now = Instant::now();
+        let mut tasks = newly
+            .into_iter()
+            .map(|card| {
+                self.apply_pull_request_review(card, pull_request_review::Action::RefreshIfDue(now))
+            })
+            .collect::<Vec<_>>();
+        if candidates_newly {
+            tasks.push(self.candidates_caught_up());
+        }
+        Some(Task::batch(tasks))
+    }
+
+    /// Asks each pull request list and review on screen whether it is due a
+    /// read: at once on a return to the window, otherwise on their cadence.
+    /// Each answers through the host's shared GitHub pacing.
+    fn refresh_shown_pull_requests(&mut self, regained_focus: bool, now: Instant) -> Task<Message> {
+        let shown = self
+            .cards
+            .iter()
+            .filter_map(|(&card, runtime)| {
+                (self.workspace.visibility(card) == Some(VisibilityClass::Visible)
+                    && matches!(runtime, CardRuntime::PullRequests(_)))
+                .then_some(card)
+            })
+            .collect::<Vec<_>>();
+        Task::batch(
+            shown
+                .into_iter()
+                .map(|card| {
+                    self.apply_pull_request_review(
+                        card,
+                        if regained_focus {
+                            pull_request_review::Action::BrowserFocused
+                        } else {
+                            pull_request_review::Action::RefreshIfDue(now)
+                        },
+                    )
+                })
+                .collect::<Vec<_>>(),
+        )
     }
 
     fn refresh(&mut self, regained_focus: bool) -> Task<Message> {
@@ -915,12 +1006,18 @@ impl Cagents {
                 regained_focus,
                 Instant::now(),
             );
-            return target
+            let project = target
                 .and_then(|id| self.sidebar_model.project(id))
                 .map(|project| (project.id, project.repository.clone(), project.kind))
                 .map_or_else(Task::none, |(id, repository, kind)| {
                     self.project_load_task(repository, Some(id), false, Some(kind))
                 });
+            // A device window's pull request panes read GitHub here, through
+            // the same pacing, so they keep current as a local window's do.
+            return Task::batch([
+                project,
+                self.refresh_shown_pull_requests(regained_focus, Instant::now()),
+            ]);
         }
         let now = Instant::now();
         let mut tasks = vec![self.retry_shared_checkouts(now, regained_focus)];
@@ -944,25 +1041,7 @@ impl Cagents {
         {
             tasks.push(self.reload_source_control(&key));
         }
-        let browsers = self
-            .cards
-            .iter()
-            .filter_map(|(&card, runtime)| {
-                (self.workspace.visibility(card) == Some(VisibilityClass::Visible)
-                    && matches!(runtime, CardRuntime::PullRequests(_)))
-                .then_some(card)
-            })
-            .collect::<Vec<_>>();
-        for card in browsers {
-            tasks.push(self.apply_pull_request_review(
-                card,
-                if regained_focus {
-                    pull_request_review::Action::BrowserFocused
-                } else {
-                    pull_request_review::Action::RefreshIfDue(now)
-                },
-            ));
-        }
+        tasks.push(self.refresh_shown_pull_requests(regained_focus, now));
         let projects = &self.sidebar_model.projects;
         self.refresh_ui
             .schedule

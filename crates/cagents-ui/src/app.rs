@@ -20004,6 +20004,14 @@ impl Application for Cagents {
             task
         };
         self.cancel_stale_terminal_transfers();
+        // After every handler has placed its panes, as for the slots.
+        let task = match (self.dispatching == 0)
+            .then(|| self.catch_up_panes_shown_again())
+            .flatten()
+        {
+            Some(catch_up) => Task::batch([task, catch_up]),
+            None => task,
+        };
         self.sync_refresh_reconciliation_deadline();
         self.attention_scope_changed = enclosing_scope_changed;
         key_filter::publish(self.key_interest());

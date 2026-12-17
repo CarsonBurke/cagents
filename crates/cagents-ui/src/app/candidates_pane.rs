@@ -194,6 +194,33 @@ impl Cagents {
             ));
     }
 
+    /// Catches the view up when it comes back in front of the reader, as
+    /// the window regains focus or the pane comes into view: the list when
+    /// it is older than its poll, and the open page when older than its
+    /// own, rather than at the poll's first tick, which starts over then.
+    pub(super) fn candidates_caught_up(&mut self) -> Task<Message> {
+        if !self.candidates_on_screen() || self.modal_is_open() {
+            return Task::none();
+        }
+        self.refresh_candidates_pane();
+        let mut effects: Vec<Effect> = self.candidates_ui.freshen(LIST_POLL).into_iter().collect();
+        if self.work_ui.shows_candidates() {
+            effects.extend(self.candidates_ui.freshen_page(PAGE_POLL));
+        }
+        Task::batch(
+            effects
+                .into_iter()
+                .map(|effect| self.candidates_effect(effect))
+                .collect::<Vec<_>>(),
+        )
+    }
+
+    /// Whether candidates are read for a Work pane on screen: listed, or
+    /// linked from its Worktrees view.
+    pub(super) fn candidates_on_screen(&self) -> bool {
+        self.candidates_enabled() && self.work_ui.shows_other() && self.work_pane_visible()
+    }
+
     /// Whether an open Work pane is on screen, the only place that lists
     /// candidates or links worktrees to them.
     fn work_pane_visible(&self) -> bool {
@@ -209,11 +236,7 @@ impl Cagents {
     pub(super) fn candidates_subscription(&self) -> Subscription<Message> {
         // The Worktrees view links each checkout to its candidate, so it
         // keeps the list fresh too.
-        if !self.refresh_ui.focused
-            || !self.work_pane_visible()
-            || !self.work_ui.shows_other()
-            || !self.candidates_enabled()
-        {
+        if !self.refresh_ui.focused || !self.candidates_on_screen() {
             return Subscription::none();
         }
         let list =

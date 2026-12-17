@@ -78,7 +78,7 @@ impl Cagents {
         let generation = pane.review.selection_generation();
         if !pane.review.checkout_target_is_current(&target) {
             self.status = Some(TransientNotice::warning(
-                "The reviewed PR branch or source is unavailable or changed. Refresh the review before checking it out.",
+                "The reviewed PR branch or source is unavailable or changed. Check it out again once the review updates.",
             ));
             return Task::none();
         }

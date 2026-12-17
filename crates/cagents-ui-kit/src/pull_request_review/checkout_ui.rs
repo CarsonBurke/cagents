@@ -105,7 +105,7 @@ impl State {
         }
         if !self.existing_checkout_plan_is_current(&target, &plan) {
             self.notice = Some(
-                "The PR branch, source or head changed. Refresh the review before checking it out."
+                "The PR branch, source or head changed. Check it out again once the review updates."
                     .into(),
             );
             return ActionTask::none();

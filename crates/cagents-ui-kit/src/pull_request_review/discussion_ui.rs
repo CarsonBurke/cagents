@@ -382,7 +382,7 @@ impl State {
     /// act on them; `None` while one can.
     fn discussion_write_blocker(&self) -> Option<&'static str> {
         if !self.has_discussion_authority() {
-            Some(READ_ONLY_UNTIL_REFRESH)
+            Some(READ_ONLY_UNTIL_ANSWERED)
         } else if self.load != LoadState::Ready {
             Some("Wait for the review to finish loading")
         } else if self.discussion.busy {
@@ -1024,7 +1024,7 @@ impl State {
                         Ok(comments) => comments,
                         Err(Outcome::Refused(message) | Outcome::Unknown(message)) => {
                             self.notice = Some(message);
-                            return ActionTask::none();
+                            return self.reload_keeping_notice();
                         }
                         Err(Outcome::Applied) => unreachable!(),
                     };
@@ -1449,7 +1449,7 @@ impl State {
             } else if self.has_discussion_authority() {
                 "Comment on this file"
             } else {
-                "Comment on this file · Read only until GitHub refreshes"
+                "Comment on this file · Read only until GitHub answers"
             },
         )
         .selected(drafting_here)
@@ -1500,8 +1500,8 @@ impl State {
 }
 
 /// Why a cached review's thread controls are disabled, in the words of its
-/// "read only until GitHub refreshes" notice.
-const READ_ONLY_UNTIL_REFRESH: &str = "Read only until GitHub refreshes";
+/// "read only until GitHub answers" notice.
+const READ_ONLY_UNTIL_ANSWERED: &str = "Read only until GitHub answers";
 /// Where the submission popover opens, below its anchor button.
 const REVIEW_POPUP_OFFSET: f32 = 30.0;
 const REVIEW_POPUP_WIDTH: f32 = 380.0;

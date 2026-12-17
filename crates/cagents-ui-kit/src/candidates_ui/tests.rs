@@ -899,6 +899,59 @@ fn dismissing_asks_once_then_deletes_the_worktrees_of_those_dismissed() {
     ));
 }
 
+/// Catching the view up reads the open page only once its last read is as
+/// old as asked, so closing a dialog doesn't read it every time.
+#[test]
+fn catching_up_reads_the_open_page_only_when_due() {
+    let mut state = page_on(candidate(1, "Fix", 100), Vec::new());
+    assert!(
+        state
+            .freshen_page(std::time::Duration::from_secs(5))
+            .is_empty(),
+        "just read"
+    );
+    assert!(
+        state
+            .freshen_page(std::time::Duration::ZERO)
+            .iter()
+            .any(|effect| matches!(effect, Effect::Page(page::Effect::Show { .. }))),
+        "due"
+    );
+}
+
+/// A later read that fails keeps the candidates read earlier, says why and
+/// offers Try again, as a list that never loaded does.
+#[test]
+fn a_failed_later_read_offers_try_again_beside_the_earlier_list() {
+    let mut state = listed(vec![candidate(1, "Fix the login redirect", 1)]);
+    let ticket = match state.update(Action::Refresh).as_slice() {
+        [Effect::List(ticket)] => *ticket,
+        effects => panic!("{effects:?}"),
+    };
+    let shortcuts = crate::settings::KeyboardShortcuts::default();
+    let names = |state: &State| {
+        let view = View {
+            state,
+            modal_open: false,
+            shortcuts: &shortcuts,
+        };
+        crate::ui_controls::accessibility_probe::control_bounds(view.header(), 900.0)
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect::<Vec<_>>()
+    };
+    state.update(Action::Listed(
+        ticket,
+        Err("The daemon is restarting.".into()),
+    ));
+    let shown = names(&state);
+    assert!(shown.iter().any(|name| name == "Try again"), "{shown:?}");
+    assert!(
+        matches!(state.update(Action::Refresh).as_slice(), [Effect::List(_)]),
+        "Try again reads the list"
+    );
+}
+
 /// #7925, #7962: in a pane beside a chat, the header's controls wrap
 /// beneath the title, and the pickers beneath the Open and Closed tabs,
 /// rather than run past the pane's edge or take the tabs' room.
@@ -922,11 +975,15 @@ fn every_header_control_stays_whole_inside_a_narrow_pane() {
         )
     };
     let names = whole(&state);
+    // The view reads itself again, so the header has no control for it.
+    assert!(
+        !names.iter().any(|name| name.contains("again")),
+        "{names:?}"
+    );
     for expected in [
         "Board",
         "Worktrees",
         "Candidates",
-        "Read candidates again",
         "Candidates waiting for review",
         "Candidates that became pull requests",
         "Filter by pull request",

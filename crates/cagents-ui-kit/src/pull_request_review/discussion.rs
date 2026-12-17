@@ -77,7 +77,7 @@ pub fn pending_snapshot(
             }
             let id = comment.id.clone().ok_or_else(|| {
                 Outcome::Refused(
-                    "A pending comment has no verified identity. Refresh before submitting.".into(),
+                    "A pending comment has no verified identity yet, so nothing was submitted. Check the updated review, then submit again.".into(),
                 )
             })?;
             comments.push(PendingComment {
@@ -94,7 +94,7 @@ pub fn pending_snapshot(
     if comments.len() as u64 != expected || comments.windows(2).any(|pair| pair[0].id == pair[1].id)
     {
         return Err(Outcome::Refused(
-            "The pending comment list changed or is incomplete. Refresh before submitting.".into(),
+            "The pending comment list changed or was incomplete, so nothing was submitted. Check the updated review, then submit again.".into(),
         ));
     }
     Ok(comments)
@@ -137,7 +137,8 @@ pub(super) fn same_identity(
 ) -> Result<(), Outcome> {
     if expected.pull_request_id != current.pull_request_id || expected.viewer != current.viewer {
         return Err(Outcome::Refused(
-            "The pull request or signed-in account changed. Refresh before reviewing.".into(),
+            "The pull request or signed-in account changed. Check the updated review, then try again."
+                .into(),
         ));
     }
     Ok(())
@@ -146,7 +147,7 @@ fn same_authority(expected: &ReviewContext, current: &ReviewContext) -> Result<(
     same_identity(expected, current)?;
     if expected.head_oid != current.head_oid || expected.base_oid != current.base_oid {
         return Err(Outcome::Refused(
-            "The diff revision changed. Refresh before reviewing.".into(),
+            "The diff revision changed. Check the updated review, then try again.".into(),
         ));
     }
     Ok(())
@@ -247,7 +248,7 @@ fn verify_anchor_base(
             .as_ref()
             .is_none_or(|expected| expected.as_str() != merge_base)
         {
-            return Err(Outcome::Refused("The diff's merge base changed. Your draft is kept; refresh and re-anchor it before posting.".into()));
+            return Err(Outcome::Refused("The diff's merge base changed. Your draft is kept; re-anchor it on the updated review, then post it.".into()));
         }
     }
     Ok(())
@@ -314,7 +315,8 @@ fn execute_current(
             || expected.pending != current.pending
         {
             return Err(Outcome::Refused(
-                "The pending review changed. Refresh before discarding it.".into(),
+                "The pending review changed. Check the updated review, then discard it again."
+                    .into(),
             ));
         }
         return outcome(api.discard_review(repository, review_id, cancellation));
@@ -333,7 +335,7 @@ fn execute_current(
             || expected.pending != current.pending
         {
             return Err(Outcome::Refused(
-                "Your pending review changed. Refresh and confirm its comments before submitting."
+                "Your pending review changed. Check the updated review, then confirm its comments again."
                     .into(),
             ));
         }
@@ -356,7 +358,7 @@ fn execute_current(
                 .conversation(key, cancellation)
                 .map_err(|error| Outcome::Refused(error.to_string()))?;
             if pending_snapshot(&conversation, current.pending.as_ref())? != *comments {
-                return Err(Outcome::Refused("Your pending comments changed after confirmation. Refresh and review them before submitting.".into()));
+                return Err(Outcome::Refused("Your pending comments changed after confirmation. Check them in the updated review, then submit.".into()));
             }
         } else if !comments.is_empty() {
             return Err(Outcome::Refused(
@@ -422,7 +424,7 @@ fn execute_current(
                 .any(|candidate| candidate.id == *thread)
             {
                 return Err(Outcome::Refused(
-                    "That review thread is no longer available. Refresh before replying.".into(),
+                    "That review thread is no longer available.".into(),
                 ));
             }
             let mut request = ReplyToThreadRequest {
@@ -495,10 +497,7 @@ fn own_pending_comment<'a>(
             comment.id.as_deref() == Some(id) && comment.viewer_did_author && comment.is_pending()
         })
         .ok_or_else(|| {
-            Outcome::Refused(
-                "Only your own pending comments can be changed here. Refresh before trying again."
-                    .into(),
-            )
+            Outcome::Refused("Only your own pending comments can be changed here.".into())
         })
 }
 

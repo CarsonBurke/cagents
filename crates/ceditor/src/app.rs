@@ -3338,6 +3338,11 @@ impl Editor {
         self.window_focused && !self.modal_open() && !self.exiting && self.current().is_some()
     }
 
+    /// Whether the pull requests panel, with its list or review, is shown.
+    fn reviewing(&self) -> bool {
+        self.sidebar_open && self.sidebar_panel == WorktreePanel::PullRequests
+    }
+
     fn refresh_visible(&mut self) -> Task<Message> {
         if !self.can_refresh_visible() {
             return Task::none();
@@ -3345,7 +3350,7 @@ impl Editor {
         let id = self.active.unwrap();
         let tab = self.tab_mut(id).unwrap();
         let files = repository_task(tab.runtime.refresh_visible(id));
-        let review = if self.sidebar_open && self.sidebar_panel == WorktreePanel::PullRequests {
+        let review = if self.reviewing() {
             self.handle_review(
                 id,
                 pull_request_review::Action::RefreshIfDue(std::time::Instant::now()),
@@ -4031,6 +4036,7 @@ impl Application for Editor {
         let had_notices = self.has_notices();
         let previous_tabs = (self.active, self.tabs.len());
         let was_refresh_visible = self.can_refresh_visible();
+        let was_reviewing = self.reviewing();
         let navigation_changed = matches!(
             &message,
             Message::Navigate(_)
@@ -5784,6 +5790,19 @@ impl Application for Editor {
         };
         let refresh =
             self.can_refresh_visible() && (previous_tabs.0 != self.active || !was_refresh_visible);
+        // Opening the pull requests panel catches its list or review up when
+        // due, as returning to the window does.
+        let review_shown = match self.active {
+            Some(id)
+                if !refresh && self.can_refresh_visible() && self.reviewing() && !was_reviewing =>
+            {
+                self.handle_review(
+                    id,
+                    pull_request_review::Action::RefreshIfDue(std::time::Instant::now()),
+                )
+            }
+            _ => Task::none(),
+        };
         Task::batch([
             task,
             self.keep_focus_in_emptied_notices(had_notices),
@@ -5801,6 +5820,7 @@ impl Application for Editor {
             } else {
                 Task::none()
             },
+            review_shown,
             session,
             self.sync_window_title(),
             if find_closed {
