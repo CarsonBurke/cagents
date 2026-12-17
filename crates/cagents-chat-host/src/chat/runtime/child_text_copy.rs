@@ -454,8 +454,18 @@ mod tests {
                 detail: None,
             },
         );
-        assert_eq!(state.subagents.len(), 32);
-        assert!(!state.text_copy_sources.children.contains_key("child-0"));
+        // Finished, it stays listed without its transcript, so nothing of
+        // it can be copied.
+        assert_eq!(state.subagents.len(), 33);
+        assert!(state.subagents[0].items.is_empty());
+        assert!(
+            state
+                .text_copy_sources
+                .children
+                .get("child-0")
+                .is_none_or(|sources| sources.is_empty())
+        );
+        assert!(read(&state, &first, 0).is_err());
         assert_eq!(read(&state, &latest, 0).unwrap().text, "other");
     }
 
