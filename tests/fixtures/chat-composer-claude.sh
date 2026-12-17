@@ -1016,9 +1016,9 @@ handle_control() {
             fi
         fi
     elif [ "$subtype" = initialize ]; then
-        metadata=$(jq -cn --arg mode "$launch_mode" '{claude_code_version:"2.1.286",current_permission_mode:$mode,models:[{value:"haiku",displayName:"Claude Haiku"}]}')
+        metadata=$(jq -cn --arg mode "$launch_mode" '{claude_code_version:"2.1.286",current_permission_mode:$mode,models:[{value:"haiku",displayName:"Fixture Claude"}]}')
         if [ "$fast_fixture" = 1 ]; then
-            metadata=$(jq -cn --arg fast "$fast" --arg mode "$launch_mode" '{claude_code_version:"2.1.286",current_permission_mode:$mode,model:"opus",fast_mode_state:$fast,models:[{value:"opus",displayName:"Claude Opus",supportedEffortLevels:["high"]}]}')
+            metadata=$(jq -cn --arg fast "$fast" --arg mode "$launch_mode" '{claude_code_version:"2.1.286",current_permission_mode:$mode,model:"opus",fast_mode_state:$fast,models:[{value:"opus",displayName:"Fixture Claude",supportedEffortLevels:["high"]}]}')
         fi
         if [ -f "$models_file" ]; then
             metadata=$(jq -cn --argjson metadata "$metadata" --slurpfile listed "$models_file" '$metadata + {models: $listed[0].models}')

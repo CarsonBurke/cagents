@@ -44,7 +44,7 @@ for line in sys.stdin:
         metadata = {}
         if frame.get("request", {}).get("subtype") == "initialize":
             metadata = {"claude_code_version": "2.1.286", "current_permission_mode": "default",
-                        "models": [{"value": "haiku", "displayName": "Offline fixture"}]}
+                        "models": [{"value": "haiku", "displayName": "Fixture Claude"}]}
         emit({"type": "control_response", "response": {"subtype": "success",
               "request_id": frame["request_id"], "response": metadata}})
     elif frame.get("type") == "user":
