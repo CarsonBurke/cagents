@@ -97,6 +97,7 @@ Launch **cagents** from the application menu, or run `cagents ui`.
 | Choose native chat account | `Ctrl+E` |
 | Choose native chat model | `Ctrl+M` |
 | Choose native chat permission mode | `Ctrl+O` |
+| Start or stop dictation (or hold for push-to-talk) | `Ctrl+Shift+Space` (`Cmd+Shift+Space` on macOS) |
 | Command palette | `Ctrl+Shift+P` |
 | Run a saved command | `Ctrl+P` outside a terminal, which keeps it for shell history |
 | Open settings | `Ctrl+Comma` |
@@ -1408,6 +1409,32 @@ guarantee that a provider's prompt cache remains available.
 
 See [native chat provider parity](native-chat-parity.md) for the supported
 operations and remaining provider-specific differences.
+
+### Dictation
+
+Speak messages directly into a native chat composer without sending audio off
+your machine. Speech recognition runs locally in the companion `cagents-dictate`
+helper, which starts when you dictate and exits when you stop so it uses no
+memory while idle.
+
+- **Start and stop:** click the microphone button beside the chat composer,
+  press `Ctrl+Shift+Space` (`Cmd+Shift+Space` on macOS), or run **Dictate** from
+  the command palette. Tap the shortcut to toggle dictation on and off, or hold
+  it for push-to-talk.
+- **Speech models:** models are downloaded only when you opt in and verified by
+  SHA-256 against pinned upstream revisions. The default model is
+  **Parakeet TDT 0.6B v3** (25 European languages); **Parakeet TDT 0.6B v2**
+  (English) is also selectable under **Settings → Native chat → Dictation**.
+  Models are stored in `${XDG_DATA_HOME:-$HOME/.local/share}/cagents-speech-models/`
+  and shared across production and development instances (override with
+  `CAGENTS_DICTATION_MODELS`). You can also manage models from the command line
+  with `cagents-dictate models`, `cagents-dictate install MODEL`, and
+  `cagents-dictate remove MODEL`.
+- **Auto-send:** turn on **Send when dictation stops** under
+  **Settings → Native chat → Dictation** (`dictation_sends = true`) to send the
+  message automatically when you stop with the microphone button or shortcut.
+  **Done** and **Escape** always leave the text in the draft so you can review
+  or edit it first.
 
 ### Account credential isolation
 

@@ -25,6 +25,7 @@ cagents follows the XDG base-directory convention. Production paths are:
 - Named-window databases: `${XDG_DATA_HOME:-$HOME/.local/share}/cagents/windows/<name>/sessions.sqlite3`
 - Full-upgrade checkpoint: `${XDG_DATA_HOME:-$HOME/.local/share}/cagents/daemon-upgrade/`
 - Agent attention journal: `${XDG_DATA_HOME:-$HOME/.local/share}/cagents/agent-attention.sqlite3`
+- Speech models for local dictation (shared across production and development instances; override with `CAGENTS_DICTATION_MODELS`): `${XDG_DATA_HOME:-$HOME/.local/share}/cagents-speech-models/`
 - Terminal transcripts: `${XDG_DATA_HOME:-$HOME/.local/share}/cagents/transcripts/`
 - Cache, when present: `${XDG_CACHE_HOME:-$HOME/.cache}/cagents/`
 - Diagnostics and the GitHub status cache: `${XDG_STATE_HOME:-$HOME/.local/state}/cagents/`
@@ -106,6 +107,7 @@ editor_wrap_prose = true
 editor_syntax_theme = "auto"
 confirm_terminal_close = true
 chat_enter_sends = true
+dictation_sends = false
 show_status_bar = true
 relaunch_agents_on_upgrade = true
 resume_sessions_after_reboot = false
@@ -123,6 +125,7 @@ new_native_thread = ["Ctrl+T", "Ctrl+Shift+N"]
 chat_account = ["Ctrl+E"]
 chat_model = ["Ctrl+M"]
 chat_permissions = ["Ctrl+O"]
+dictate = ["Ctrl+Shift+Space"]
 new_channel = ["Ctrl+Shift+G"]
 clone_pane = ["Ctrl+Shift+D"]
 close_focused_column = ["Ctrl+W"]
@@ -204,6 +207,8 @@ Floating-point ranges include both ends. NaN and infinity are rejected.
 | `editor_syntax_theme` | string | `"auto"` | Syntax colors for editors, diffs and chat code blocks: `"auto"` (follows the app theme: a named theme's palette colors keywords magenta, functions blue, types and builtins cyan, numbers and constants yellow, strings green, invalid code red, and comments in a muted italic; `"system"`, `"dark"` and `"light"` take a light or dark palette by tone), `"solarized_dark"`, `"mocha"`, `"ocean"`, `"eighties"`, or `"inspired_github"` (`"inspired_git_hub"`, written by earlier versions, is also read) |
 | `confirm_terminal_close` | boolean | `true` | Asks before closing a terminal that has a foreground program or background jobs. An idle shell closes without asking |
 | `chat_enter_sends` | boolean | `true` | When on, Enter sends a chat message and Shift+Enter starts a new line. When off, Enter starts a new line and Ctrl+Enter sends |
+| `dictation_model` | optional string | absent (`"parakeet-tdt-0.6b-v3"`) | Catalog ID of the local speech model for [dictation](user-guide.md#dictation) (`"parakeet-tdt-0.6b-v3"` for 25 European languages, or `"parakeet-tdt-0.6b-v2"` for English). Set under **Settings → Native chat → Dictation** |
+| `dictation_sends` | boolean | `false` | When on, stopping dictation with the microphone button or `dictate` shortcut sends the message once final words arrive. **Done** and **Escape** always leave the text in the draft. Set under **Settings → Native chat → Dictation** |
 | `show_status_bar` | boolean | `true` | Shows the bottom status bar with the usage limits left on each signed-in provider account. Hiding it also stops the usage checks that feed it, unless the Accounts pane is open |
 | `relaunch_agents_on_upgrade` | boolean | `true` | When a daemon upgrade finds an agent whose conversation cannot be resumed exactly, relaunches it into its provider's resume picker (or a fresh conversation, when it had none yet) instead of refusing the upgrade. Other running jobs still block the upgrade. `cagents daemon prepare-upgrade` and `install.sh --restart-daemon` follow this unless told otherwise; see [Daemon and upgrades](daemon.md#full-daemon-upgrades) |
 | `resume_sessions_after_reboot` | boolean | `false` | After this computer restarts, the first daemon to run, at boot or the first time the app or a `cagents` command starts it, reopens every stopped chat and agent that an earlier boot ran, as `cagents resume --all` would, without waiting for a window; that includes ones already stopped before the restart. Each waits idle for its next message. One that cannot resume, such as one whose provider's sign-in needs attention, gets a **Did not resume when this computer started** notification naming `cagents resume ID`; the ones it leaves untried, such as chats paired with their provider's terminal, share one. Both follow the **Failure or cancellation** notification setting. `cagents resume` lists the ones still stopped, and counts those only the app can resume, which is how to see them on a computer with no window; the app resumes each. Once it has run, a daemon restarted within the same boot, as by an update, resumes nothing by itself; one held back for recovery, or interrupted, leaves it to the next daemon of that boot. Set it under **Settings → Terminal → Restarts** for the computer the window runs on, or with `cagents daemon boot enable --resume-sessions` (`--no-resume-sessions` turns it off) on the computer it applies to, for example over SSH; the daemon reads it from this file. See [Resume a saved conversation](user-guide.md#resume-a-saved-conversation) |
