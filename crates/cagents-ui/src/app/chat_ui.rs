@@ -4217,6 +4217,15 @@ impl FinishedStamp {
 }
 
 /// [`Action::CommandsDue`] for `target`, once a turn has had time to begin.
+fn is_stale_pagination_edge_error(page: Option<view::Page>, error: &str) -> bool {
+    let trimmed = error.trim();
+    match page {
+        Some(view::Page::Newer) => trimmed == "No newer cached transcript is available",
+        Some(view::Page::Earlier) => trimmed == "No earlier transcript is available",
+        _ => false,
+    }
+}
+
 fn commands_due(target: Target) -> Task<Message> {
     cosmic::task::future(async move {
         tokio::time::sleep(commands::TURN_PATIENCE).await;
@@ -25056,6 +25065,32 @@ impl Cagents {
                             runtime.note(error);
                         }
                         self.persist();
+                        None
+                    }
+                    (Err(error), None) if is_stale_pagination_edge_error(pending.page, &error) => {
+                        runtime.page_request = None;
+                        runtime.earlier_asked = None;
+                        runtime.later_asked = None;
+                        runtime.sought = None;
+                        if runtime.deferred_page != Some(HistoryNavigation::Seek) {
+                            runtime.scroll_memory.release(scroll::Edge::Start);
+                            runtime.scroll_memory.cancel_landing();
+                            if matches!(
+                                (pending.page, runtime.deferred_page),
+                                (Some(view::Page::Newer), Some(HistoryNavigation::NewerEdge))
+                                    | (
+                                        Some(view::Page::Earlier),
+                                        Some(
+                                            HistoryNavigation::EarlierEdge
+                                                | HistoryNavigation::EarlierExplicit
+                                                | HistoryNavigation::ContinueSeek
+                                        )
+                                    )
+                            ) {
+                                runtime.deferred_page = None;
+                            }
+                        }
+                        runtime.refresh();
                         None
                     }
                     (Err(error), None) => {

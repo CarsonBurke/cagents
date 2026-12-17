@@ -1792,7 +1792,7 @@ mod tests {
         }
         assert!(store.window().unwrap().has_earlier);
         assert!(!summary(&mut store).coverage.has_unloaded_history);
-        assert!(store.earlier().unwrap());
+        assert_eq!(store.earlier().unwrap(), super::super::PageResult::Cached);
         assert!(store.window().unwrap().has_earlier);
         let indexed = summary(&mut store);
         assert!(!indexed.coverage.has_unloaded_history);

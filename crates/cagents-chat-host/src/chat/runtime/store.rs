@@ -26,6 +26,18 @@ use std::{
 };
 pub use unread::Unread;
 
+/// Outcome of applying a transcript pagination command against the cached store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PageResult {
+    /// The cached store advanced or repositioned the displayed window directly.
+    Cached,
+    /// Cached history is exhausted and the live provider adapter may have more.
+    AskProvider,
+    /// The window is already at the requested edge; nothing changed and the
+    /// provider adapter must not be asked.
+    AlreadyAtEdge,
+}
+
 /// Keep storage failures distinct from malformed provider events until the
 /// startup boundary chooses recovery. Ordinary runtime callers still receive
 /// the same diagnostic string through their compatibility methods.
@@ -2456,9 +2468,8 @@ impl Store {
     }
     /// Slide the window toward earlier history. It keeps the older half of
     /// what is displayed, where a reader paging back is, and fills the rest
-    /// from before it. Returns true when earlier history is already cached
-    /// (no provider command).
-    pub fn earlier(&mut self) -> Result<bool, String> {
+    /// from before it.
+    pub fn earlier(&mut self) -> Result<PageResult, String> {
         // The reader's own request follows, and its error is theirs.
         if self.fill == Fill::Ended {
             self.fill = Fill::Unanswered;
@@ -2478,13 +2489,13 @@ impl Store {
                 )
                 .map_err(|e| e.to_string())?
         {
-            return Ok(true);
+            return Ok(PageResult::Cached);
         }
         if self.cached_earlier {
             if let Some(first) = self.first {
                 self.slide_earlier(first, self.middle);
             }
-            Ok(true)
+            Ok(PageResult::Cached)
         } else if self.provider_earlier {
             // A window with room keeps everything it shows and grows into the
             // page. Only a full one slides, or the provider's page would push
@@ -2493,9 +2504,9 @@ impl Store {
                 self.pending_earlier = self.first;
                 self.pending_pivot = self.middle;
             }
-            Ok(false)
+            Ok(PageResult::AskProvider)
         } else {
-            Err("No earlier transcript is available".into())
+            Ok(PageResult::AlreadyAtEdge)
         }
     }
     /// The reader moved away from the newest history. When what they were
@@ -2573,13 +2584,10 @@ impl Store {
     /// Slide the window toward newer history. It keeps the newer half of
     /// what is displayed and continues after it. Only a few cursors are
     /// retained, regardless of conversation length.
-    pub fn later(&mut self) -> Result<bool, String> {
-        if self.end.is_none() {
-            return Err("No newer cached transcript is available".into());
-        }
-        let newest = self
-            .newest
-            .ok_or("No newer cached transcript is available")?;
+    pub fn later(&mut self) -> Result<PageResult, String> {
+        let Some(newest) = self.newest.filter(|_| self.end.is_some()) else {
+            return Ok(PageResult::AlreadyAtEdge);
+        };
         let pivot = self
             .middle
             .filter(|pivot| *pivot < newest)
@@ -2590,7 +2598,7 @@ impl Store {
         self.pending_earlier = None;
         self.pending_pivot = None;
         self.dirty = true;
-        Ok(true)
+        Ok(PageResult::Cached)
     }
     /// Present the window around the item at `index` of the cached
     /// conversation, for a reader who moved straight there. Up to a quarter
@@ -2603,7 +2611,7 @@ impl Store {
     /// the reader is somewhere other than the conversation's end, so the
     /// window stays with them as it grows
     /// ([`Reading::Held`]); the newest window shown is kept as it was.
-    pub fn seek(&mut self, index: u64) -> Result<bool, String> {
+    pub fn seek(&mut self, index: u64) -> Result<PageResult, String> {
         self.flush_append()?;
         let total = self.item_count;
         if total == 0 {
@@ -2627,7 +2635,7 @@ impl Store {
                     .map_err(|e| e.to_string())?
         {
             self.hold();
-            return Ok(true);
+            return Ok(PageResult::Cached);
         }
         // The latest window holds the newest items whose rows fit it whole.
         let latest = self.fitting(
@@ -2643,7 +2651,7 @@ impl Store {
             } else {
                 self.hold();
             }
-            return Ok(true);
+            return Ok(PageResult::Cached);
         }
         // The item, and what the window charges for its first row: its
         // metadata, the first part of its text or its excerpts, and its
@@ -2659,7 +2667,7 @@ impl Store {
             .optional()
             .map_err(|e| e.to_string())?;
         let Some((ordinal, metadata, shown, attachment)) = sought else {
-            return Ok(false);
+            return Ok(PageResult::AlreadyAtEdge);
         };
         let row = [metadata, shown, 128]
             .into_iter()
@@ -2689,7 +2697,7 @@ impl Store {
         self.pending_earlier = None;
         self.pending_pivot = None;
         self.dirty = true;
-        Ok(true)
+        Ok(PageResult::Cached)
     }
     /// How many of the items `query` lists fit whole in `rows` rows and
     /// `bytes` bytes, as a window charges them, and the ordinal of the last
@@ -4767,7 +4775,7 @@ mod tests {
         let first = shown.items[0].id.clone();
         assert_eq!(first, format!("row-{:03}", 300 - WINDOW_ITEMS));
         // The reader scrolled up within it.
-        assert!(store.seek(299).unwrap());
+        assert_eq!(store.seek(299).unwrap(), PageResult::Cached);
         assert!(!store.dirty, "holding the window shown rebuilds nothing");
         for n in 300..340 {
             store
@@ -4783,7 +4791,7 @@ mod tests {
         assert_eq!(held.history.total(held.items.len()), 340);
         // Paging on toward the end reaches it, and stays where that page
         // starts as more arrives.
-        assert!(store.later().unwrap());
+        assert_eq!(store.later().unwrap(), PageResult::Cached);
         let reached = store.window().unwrap();
         assert!(!reached.has_later);
         assert_eq!(reached.items.last().unwrap().id, "row-339");
@@ -4842,7 +4850,7 @@ mod tests {
         );
         // The UI holds the window on its newest item when the reader leaves
         // the end.
-        assert!(store.seek(10).unwrap());
+        assert_eq!(store.seek(10).unwrap(), PageResult::Cached);
         assert!(!store.dirty, "holding the window shown rebuilds nothing");
         let held = store.window().unwrap();
         assert_eq!(
@@ -4857,7 +4865,7 @@ mod tests {
         // A window read on from before the message ends inside it. The rest
         // of the message is later history the UI leaves space for, though no
         // later item is left to count.
-        assert!(store.seek(0).unwrap());
+        assert_eq!(store.seek(0).unwrap(), PageResult::Cached);
         let start = store.window().unwrap();
         assert_eq!(start.history.before, 0);
         assert!(start.has_later);
@@ -4877,12 +4885,12 @@ mod tests {
                     .unwrap();
             }
             store.window().unwrap();
-            assert!(store.seek(10).unwrap());
+            assert_eq!(store.seek(10).unwrap(), PageResult::Cached);
             let early = store.window().unwrap();
             assert!(early.has_later);
             assert!(early.items.iter().any(|item| item.id == "row-010"));
             store.latest();
-            assert!(store.seek(sought).unwrap());
+            assert_eq!(store.seek(sought).unwrap(), PageResult::Cached);
             let window = store.window().unwrap();
             let id = format!("row-{sought:03}");
             assert!(
@@ -4904,7 +4912,7 @@ mod tests {
                 .unwrap();
         }
         store.window().unwrap();
-        assert!(store.seek(5).unwrap());
+        assert_eq!(store.seek(5).unwrap(), PageResult::Cached);
         for n in 20..30 {
             store
                 .apply(Event::Item(history_item(&format!("row-{n:03}"), "step")))
@@ -5013,7 +5021,7 @@ mod tests {
                 .unwrap();
         }
         for _ in 0..2 {
-            assert!(store.seek(0).unwrap());
+            assert_eq!(store.seek(0).unwrap(), PageResult::Cached);
             let window = store.window().unwrap();
             assert_eq!(window.items.len(), 1);
             assert_eq!(window.items[0].id, "image-0");
@@ -5264,13 +5272,27 @@ mod tests {
     }
 
     #[test]
-    fn later_at_live_end_refuses_without_replacing_the_displayed_window() {
+    fn later_at_live_end_is_idempotent_without_replacing_the_displayed_window() {
         let mut store = Store::at(std::env::temp_dir()).unwrap();
         for id in ["older", "newer"] {
             store.apply(Event::Item(history_item(id, id))).unwrap();
         }
         let page = store.window().unwrap();
-        assert!(store.later().is_err());
+        assert_eq!(store.later().unwrap(), PageResult::AlreadyAtEdge);
+        assert!(!store.dirty);
+        assert_eq!(store.window().unwrap().items, page.items);
+    }
+
+    #[test]
+    fn earlier_at_start_is_idempotent_without_replacing_the_displayed_window() {
+        let mut store = Store::at(std::env::temp_dir()).unwrap();
+        for id in ["older", "newer"] {
+            store.apply(Event::Item(history_item(id, id))).unwrap();
+        }
+        let page = store.window().unwrap();
+        assert!(!page.has_earlier);
+        assert_eq!(store.earlier().unwrap(), PageResult::AlreadyAtEdge);
+        assert!(!store.dirty);
         assert_eq!(store.window().unwrap().items, page.items);
     }
 
@@ -5357,7 +5379,7 @@ mod tests {
             })
             .unwrap();
         let initial = store.window().unwrap();
-        assert!(!store.earlier().unwrap());
+        assert_eq!(store.earlier().unwrap(), PageResult::AskProvider);
         assert!(store.pending_earlier.is_none(), "a window with room grows");
         store
             .apply(Event::History {
@@ -5373,7 +5395,7 @@ mod tests {
         assert!(grown.has_earlier);
         assert!(!grown.has_later);
         // Full now, so the cached history before it slides it by half.
-        assert!(store.earlier().unwrap());
+        assert_eq!(store.earlier().unwrap(), PageResult::Cached);
         let older = store.window().unwrap();
         assert!(
             older
@@ -5470,7 +5492,7 @@ mod tests {
         assert!(!store.fill());
         assert!(!store.adopt_fill(), "nothing is on its way for a reader");
         // A page the reader asked for clears it.
-        assert!(!store.earlier().unwrap());
+        assert_eq!(store.earlier().unwrap(), PageResult::AskProvider);
         store
             .apply(Event::History {
                 items: rows(280, 290),
@@ -5654,7 +5676,7 @@ mod tests {
             })
             .unwrap();
         store.window().unwrap();
-        assert!(!store.earlier().unwrap());
+        assert_eq!(store.earlier().unwrap(), PageResult::AskProvider);
         assert!(store.pending_earlier.is_some());
         store
             .apply(Event::LatestHistory {
@@ -5861,7 +5883,7 @@ mod tests {
                 })
                 .unwrap();
             assert!(store.window().unwrap().has_earlier);
-            assert!(!store.earlier().unwrap());
+            assert_eq!(store.earlier().unwrap(), PageResult::AskProvider);
             assert!(store.pending_earlier.is_some());
             cancel(&mut store);
             assert!(store.pending_earlier.is_none());
@@ -5911,7 +5933,7 @@ mod tests {
             if !page.has_earlier {
                 break;
             }
-            assert!(store.earlier().unwrap());
+            assert_eq!(store.earlier().unwrap(), PageResult::Cached);
         }
         pages.reverse();
         let mut seen = std::collections::HashSet::new();

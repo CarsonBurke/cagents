@@ -38111,3 +38111,99 @@ fn chat_subscription_omits_one_second_tick_for_busy_chats_and_live_subagents() {
         "lists_automation_due() must add the single 15s SCHEDULE_CHECK_INTERVAL tick"
     );
 }
+
+#[test]
+fn stale_pagination_edge_error_from_older_daemon_clears_state_without_showing_an_error() {
+    for (command, page, edge_error) in [
+        (
+            Command::LoadLater,
+            view::Page::Newer,
+            "No newer cached transcript is available",
+        ),
+        (
+            Command::LoadEarlier,
+            view::Page::Earlier,
+            "No earlier transcript is available",
+        ),
+    ] {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let card = live_chat_for_provider(&mut app, Provider::Claude, None);
+        let target = chat_runtime(&app, card).target;
+        let handle = chat_runtime(&app, card).handle().cloned().unwrap();
+        republish(&handle, |snapshot| {
+            snapshot.has_later = page == view::Page::Newer;
+            snapshot.has_earlier = page == view::Page::Earlier;
+        });
+        drop(app.update(Message::ChatUi(Action::Wake(target, Wake::Changed))));
+
+        drop(app.handle_chat_ui(Action::Command(target, command)));
+        let id = chat_runtime(&app, card).commands.in_flight().unwrap().id;
+        assert_eq!(
+            chat_runtime(&app, card).commands.in_flight().unwrap().page,
+            Some(page)
+        );
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        runtime.earlier_asked = Some(1200.0);
+        runtime.later_asked = Some(1200.0);
+        runtime.deferred_page = Some(match page {
+            view::Page::Newer => HistoryNavigation::NewerEdge,
+            view::Page::Earlier => HistoryNavigation::EarlierEdge,
+            view::Page::Latest => unreachable!(),
+        });
+
+        // Daemon already reached the edge in its latest snapshot.
+        republish(&handle, |snapshot| {
+            snapshot.has_later = false;
+            snapshot.has_earlier = false;
+        });
+
+        drop(app.update(Message::ChatUi(Action::CommandFinished(
+            target,
+            id,
+            Err(edge_error.into()),
+        ))));
+
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(
+            runtime.error, None,
+            "{edge_error} must not surface as runtime.error"
+        );
+        assert!(
+            runtime.failures.is_empty(),
+            "{edge_error} must not record a retained failure note"
+        );
+        assert!(
+            runtime.failure_ui.incidents.is_empty(),
+            "{edge_error} must not render a failure incident"
+        );
+        assert_eq!(runtime.page_request, None);
+        assert_eq!(runtime.earlier_asked, None);
+        assert_eq!(runtime.later_asked, None);
+        assert_eq!(runtime.deferred_page, None);
+        assert!(!runtime.snapshot.has_later);
+        assert!(!runtime.snapshot.has_earlier);
+    }
+
+    // Genuine pagination errors (e.g. provider failure) still surface normally.
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let card = live_chat_for_provider(&mut app, Provider::Claude, None);
+    let target = chat_runtime(&app, card).target;
+    let handle = chat_runtime(&app, card).handle().cloned().unwrap();
+    republish(&handle, |snapshot| {
+        snapshot.has_earlier = true;
+    });
+    drop(app.update(Message::ChatUi(Action::Wake(target, Wake::Changed))));
+    drop(app.handle_chat_ui(Action::Command(target, Command::LoadEarlier)));
+    let id = chat_runtime(&app, card).commands.in_flight().unwrap().id;
+    drop(app.update(Message::ChatUi(Action::CommandFinished(
+        target,
+        id,
+        Err("Provider history request failed".into()),
+    ))));
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(
+        runtime.error.as_deref(),
+        Some("Provider history request failed")
+    );
+    assert_eq!(runtime.page_request, None);
+}
