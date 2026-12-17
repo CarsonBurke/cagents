@@ -59,7 +59,8 @@
 # chat's schedule, the scene is instead what a chat on a loop shows by
 # default: a job on `17,47 * * * *`, as /loop words half an hour:
 # footer-loop (the footer and the transcript's closing line),
-# footer-loop-details (its row in the inspector's Scheduled section, opened)
+# footer-loop-closing (the closing line hovered, offering the Scheduled
+# section), footer-loop-details (its row in the inspector's Scheduled section, opened)
 # and footer-loop-cron (hovering how often it runs). A second chat's wakeup
 # is then missed, as with CAGENTS_LOOP_MISSED: footer-missed. Back on the
 # first, the footer's context menu shows its schedule: footer-menu, then
@@ -305,7 +306,17 @@ EOF
         sleep 2
     fi
     shot footer-loop
-    "$ne" drive key alt+i >/dev/null 2>&1
+    # The closing line says when it runs again; hovering it offers the way
+    # to the inspector's Scheduled section.
+    closing=$(locate 'runs again')
+    if [ -n "$closing" ]; then
+        "$ne" drive hover "$closing" >/dev/null 2>&1
+        sleep 2
+        "$ne" shot footer-loop-closing >/dev/null && log "shot footer-loop-closing"
+    else
+        log "not found: the closing line"
+    fi
+    press 'Show what is scheduled' || "$ne" drive key alt+i >/dev/null 2>&1
     wait_for 'Check the CI run' 10
     # The row itself, by its state: its Stop shares its title.
     press 'Check the CI run for main.*details hidden' && wait_for 'Runs ' 10
@@ -432,8 +443,8 @@ sleep 2
 open_conversation 'Open channel Check CI' 'check the CI run|the CI run every' || exit 1
 
 # The inspector leaves the chat a narrow pane, so the footer is shot without
-# it. Alt+I opens it again on its Scheduled section and closes it after each
-# look.
+# it. Alt+I toggles it: open for each look at its Scheduled section, then
+# closed again.
 if "$ne" drive observe 2>/dev/null | grep -q 'Source control'; then
     "$ne" drive key alt+i >/dev/null 2>&1
     sleep 2

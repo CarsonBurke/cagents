@@ -25,7 +25,8 @@
 #   activity-subagent   a working subagent's transcript, chosen where the
 #                       pane lists its subagents
 #   activity-narrow     the same at a narrow column width
-#   activity-scheduled  what the footer's schedule mark opens
+#   activity-scheduled  the inspector's Scheduled section, back in the
+#                       conversation
 #
 # A state that does not appear is logged and the scene goes on, so a missing
 # state is visible in the log and the shot.
@@ -143,8 +144,8 @@ shot activity-narrow
 "$ne" nested niri msg action set-column-width '100%' >/dev/null 2>&1
 sleep 2
 
-# Back in the conversation, the footer's mark shows what is scheduled.
-# Before the inspector listed subagents, the way back was the strip's Main
+# Back in the conversation, the inspector, still open, lists what is
+# scheduled. Before the inspector listed subagents, the way back was the strip's Main
 # tab.
 if [ "${SIDE:-}" = before ]; then
     press 'Main conversation'
@@ -152,5 +153,9 @@ else
     "$ne" drive key Escape >/dev/null 2>&1
     sleep 1
 fi
-press 'Scheduled: ' && wait_for 'Stop all' 10
+if ! "$ne" drive observe 2>/dev/null | grep -q 'Source control'; then
+    "$ne" drive key alt+i >/dev/null 2>&1
+    sleep 2
+fi
+wait_for 'Stop all' 10
 shot activity-scheduled

@@ -36,8 +36,6 @@ impl Field {
                 "*" | "?" => (min, max),
                 range => match range.split_once('-') {
                     Some((first, last)) => (value(first)?, value(last)?),
-                    // `5/15` runs from 5 to the field's end.
-                    None if item.contains('/') => (value(range)?, max),
                     None => {
                         let only = value(range)?;
                         (only, only)
