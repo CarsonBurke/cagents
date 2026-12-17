@@ -122,6 +122,7 @@ pub enum SettingsField {
     ContextUsageDisplay,
     ShowWorktreeChangesIcons,
     ShowMentionedPullRequests,
+    PullRequestCopyFormat,
     InspectorOpenByDefault,
     InspectorShowWork,
     InspectorWidth,
@@ -385,6 +386,7 @@ impl SettingsField {
             Self::ContextUsageDisplay => "Context usage",
             Self::ShowWorktreeChangesIcons => "Worktree changes icons",
             Self::ShowMentionedPullRequests => "Mentioned pull requests",
+            Self::PullRequestCopyFormat => "Copy pull requests as",
             Self::InspectorOpenByDefault => "Show inspectors by default",
             Self::InspectorShowWork => "Work",
             Self::InspectorWidth => "Inspector width",
@@ -470,7 +472,8 @@ impl SettingsField {
             Self::InspectorOpenByDefault
             | Self::InspectorShowWork
             | Self::InspectorWidth
-            | Self::ShowMentionedPullRequests => SettingsCategory::Inspector,
+            | Self::ShowMentionedPullRequests
+            | Self::PullRequestCopyFormat => SettingsCategory::Inspector,
             Self::EditorAutoSave
             | Self::EditorWrapLines
             | Self::EditorWrapProse
@@ -737,6 +740,7 @@ pub struct SettingsDraft {
     pub(crate) context_usage_display: settings::AccountUsageDisplay,
     pub(crate) show_worktree_changes_icons: bool,
     pub(crate) show_mentioned_pull_requests: bool,
+    pub(crate) pull_request_copy_format: settings::PullRequestCopyFormat,
     pub(crate) inspector_open_by_default: bool,
     pub(crate) inspector_show_work: bool,
     pub(crate) inspector_width: String,
@@ -889,6 +893,7 @@ impl SettingsDraft {
             context_usage_display: settings.context_usage_display,
             show_worktree_changes_icons: settings.show_worktree_changes_icons,
             show_mentioned_pull_requests: settings.show_mentioned_pull_requests,
+            pull_request_copy_format: settings.pull_request_copy_format,
             inspector_open_by_default: settings.inspector_open_by_default,
             inspector_show_work: settings.inspector_show_work,
             inspector_width: settings.inspector_width.to_string(),
@@ -989,6 +994,11 @@ impl SettingsDraft {
             }
             SettingsField::ShowMentionedPullRequests => {
                 self.show_mentioned_pull_requests = value == "true"
+            }
+            SettingsField::PullRequestCopyFormat => {
+                if let Some(format) = settings::PullRequestCopyFormat::from_key(&value) {
+                    self.pull_request_copy_format = format;
+                }
             }
             SettingsField::InspectorOpenByDefault => {
                 self.inspector_open_by_default = value == "true"
@@ -1402,6 +1412,9 @@ pub fn settings_update(
             .parse::<bool>()
             .map(|enabled| next.show_mentioned_pull_requests = enabled)
             .map_err(|_| "Choose whether mentioned pull requests are listed.".to_owned()),
+        SettingsField::PullRequestCopyFormat => settings::PullRequestCopyFormat::from_key(value)
+            .map(|format| next.pull_request_copy_format = format)
+            .ok_or_else(|| "Choose numbers, links or Markdown links.".to_owned()),
         SettingsField::InspectorOpenByDefault => value
             .parse::<bool>()
             .map(|enabled| next.inspector_open_by_default = enabled)

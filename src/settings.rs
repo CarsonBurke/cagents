@@ -512,6 +512,41 @@ impl AccountUsageDisplay {
     }
 }
 
+/// What copying pull requests puts on the clipboard unless the copy asks
+/// for something else: their numbers, their links, or Markdown links.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PullRequestCopyFormat {
+    #[default]
+    Number,
+    Link,
+    Markdown,
+}
+
+impl PullRequestCopyFormat {
+    pub const ALL: [Self; 3] = [Self::Number, Self::Link, Self::Markdown];
+
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Number => "number",
+            Self::Link => "link",
+            Self::Markdown => "markdown",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Number => "Numbers",
+            Self::Link => "Links",
+            Self::Markdown => "Markdown links",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|format| format.key() == key)
+    }
+}
+
 const fn default_ui_scale() -> f32 {
     1.0
 }
@@ -2709,6 +2744,10 @@ pub struct AppSettings {
     /// little about what the channel did.
     #[serde(default)]
     pub show_mentioned_pull_requests: bool,
+    /// What the inspector's copy control puts on the clipboard for the
+    /// pull requests it copies.
+    #[serde(default)]
+    pub pull_request_copy_format: PullRequestCopyFormat,
     /// Whether a pane's inspector opens with it, unless the user closed
     /// that pane's. On: the inspector shows what the agent does and where.
     #[serde(default = "default_inspector_open_by_default")]
@@ -2963,6 +3002,7 @@ impl Default for AppSettings {
             usage_preview_rows: HashMap::new(),
             show_worktree_changes_icons: default_show_worktree_changes_icons(),
             show_mentioned_pull_requests: false,
+            pull_request_copy_format: PullRequestCopyFormat::default(),
             inspector_open_by_default: default_inspector_open_by_default(),
             inspector_show_activity: default_inspector_show_activity(),
             inspector_show_work: default_inspector_show_work(),

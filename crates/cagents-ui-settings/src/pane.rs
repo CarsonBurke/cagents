@@ -947,6 +947,19 @@ fn settings_category_controls<'a>(
                         },
                     )
                     .keywords("Show mentioned pull requests show_mentioned_pull_requests"),
+                    settings_choice(
+                        "Copy pull requests as",
+                        "What the Work section's copy button copies. Right-click the button, a pull request or the Merged row for other formats.",
+                        SettingsField::PullRequestCopyFormat,
+                        settings::PullRequestCopyFormat::ALL.map(|format| {
+                            (
+                                format.label(),
+                                format.key(),
+                                draft.pull_request_copy_format == format,
+                            )
+                        }),
+                    )
+                    .keywords("copy pull requests numbers links urls markdown clipboard pull_request_copy_format"),
                 ],
             ),
         ],

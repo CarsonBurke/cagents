@@ -1122,9 +1122,61 @@ impl Cagents {
             scope: None,
             description: None,
             controls: Vec::new(),
-            revealed: Some(self.work_search_button(card)),
+            revealed: Some(self.work_header_controls(card)),
             body: open.then(|| self.work_section(card, work, inline)),
         }
+    }
+
+    /// What the Work header shows on hover or focus: copying its pull
+    /// requests, when it lists any, and searching it.
+    fn work_header_controls(&self, card: CardId) -> Element<'_, Message> {
+        if !self.copies_work(card) {
+            return self.work_search_button(card);
+        }
+        widget::row::with_children(vec![
+            self.work_copy_button(card),
+            self.work_search_button(card),
+        ])
+        .spacing(space::XXS)
+        .align_y(Alignment::Center)
+        .into()
+    }
+
+    /// The control that copies `card`'s Work pull requests as the settings
+    /// choose, or those its search finds; its menu copies them another way.
+    /// It shows a check for a moment once it has copied.
+    fn work_copy_button(&self, card: CardId) -> Element<'_, Message> {
+        let copied = self.work_copied(card);
+        let format = pull_request_ui::CopyAs::from(self.settings.pull_request_copy_format);
+        // While a search narrows the list, the button copies what it found.
+        let matching = self.work_query(card).is_some();
+        let label = match (copied, matching, format) {
+            (true, ..) => "Copied",
+            (false, false, pull_request_ui::CopyAs::Link) => "Copy pull request links",
+            (false, false, pull_request_ui::CopyAs::Markdown) => {
+                "Copy pull requests as Markdown links"
+            }
+            (false, false, _) => "Copy pull request numbers",
+            (false, true, pull_request_ui::CopyAs::Link) => "Copy matching pull request links",
+            (false, true, pull_request_ui::CopyAs::Markdown) => {
+                "Copy matching pull requests as Markdown links"
+            }
+            (false, true, _) => "Copy matching pull request numbers",
+        };
+        let button =
+            crate::ui_controls::icon_button(if copied { Icon::Check } else { Icon::Copy }, label)
+                .dense()
+                .on_press_maybe((!self.modal_is_open()).then_some(
+                    pull_request_ui::Action::CopyPullRequests {
+                        card,
+                        copying: pull_request_ui::Copying::Work,
+                        format: None,
+                    },
+                ));
+        crate::interaction::context_menu_lazy(button, move || {
+            pull_request_ui::copy_menu(card, pull_request_ui::Copying::Work)
+        })
+        .map(Message::PullRequestUi)
     }
 
     /// The control that searches `card`'s Work list, folded rows included.
