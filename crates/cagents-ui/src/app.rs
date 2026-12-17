@@ -12274,10 +12274,12 @@ impl Cagents {
                 Some(CardRuntime::Chat(runtime)) => {
                     let _ = runtime.set_visible(transition.to == VisibilityClass::Visible);
                     // Its Files changed panel resumes what it couldn't read
-                    // out of view.
+                    // out of view, and a permissions picker left open shows
+                    // the settings as they are now.
                     if transition.to == VisibilityClass::Visible {
                         let target = runtime.target;
                         tasks.push(self.follow_chat_changes(target, chat_ui::FollowChanges::Shown));
+                        tasks.push(self.reread_permission_settings(target));
                     }
                 }
                 #[cfg(target_os = "linux")]

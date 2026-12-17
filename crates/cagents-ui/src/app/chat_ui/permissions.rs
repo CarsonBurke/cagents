@@ -577,29 +577,36 @@ impl Runtime {
 }
 
 impl Cagents {
-    /// Reads again the permission settings an open picker shows, as when the
-    /// window is returned to: they may have been changed in a settings file
-    /// meanwhile, which Claude reports only when asked.
+    /// Reads again the permission settings each open picker shows, as when
+    /// the window is returned to: they may have been changed in a settings
+    /// file meanwhile, which Claude reports only when asked.
     pub(in crate::app) fn reread_open_permission_settings(&mut self) -> Task<Message> {
         let targets: Vec<Target> = self
             .cards
             .values()
             .filter_map(|card| match card {
-                CardRuntime::Chat(runtime)
-                    if runtime.permission_picker
-                        && runtime.is_visible()
-                        && runtime.reads_permission_settings() =>
-                {
-                    Some(runtime.target)
-                }
+                CardRuntime::Chat(runtime) => Some(runtime.target),
                 _ => None,
             })
             .collect();
         Task::batch(
             targets
                 .into_iter()
-                .map(|target| self.chat_send(target, Command::RefreshPermissions, false)),
+                .map(|target| self.reread_permission_settings(target)),
         )
+    }
+
+    /// Reads again the permission settings `target`'s picker shows, if it is
+    /// open where it can be seen, as when its chat is shown again.
+    pub(in crate::app) fn reread_permission_settings(&mut self, target: Target) -> Task<Message> {
+        let shown = self.chat_runtime(target).is_some_and(|runtime| {
+            runtime.permission_picker && runtime.is_visible() && runtime.reads_permission_settings()
+        });
+        if shown {
+            self.chat_send(target, Command::RefreshPermissions, false)
+        } else {
+            Task::none()
+        }
     }
 }
 

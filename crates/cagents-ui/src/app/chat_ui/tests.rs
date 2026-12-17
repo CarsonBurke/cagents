@@ -183,7 +183,11 @@ fn a_stopped_claude_pane_keeps_its_permissions_surface_without_refreshing_the_ac
 
     app.chat_runtime_mut(target).unwrap().resume_failed = false;
     drop(app.handle_chat_ui(Action::PermissionPicker(target, true)));
-    assert!(chat_runtime(&app, card).commands.awaiting_permissions());
+    assert!(
+        chat_runtime(&app, card)
+            .commands
+            .repeats(&Command::RefreshPermissions)
+    );
 }
 
 /// Returning to the window reads an open picker's permission settings
@@ -210,7 +214,11 @@ fn returning_to_the_window_reads_an_open_pickers_permission_settings_again() {
         .set_visible(true)
         .unwrap();
     drop(app.reread_open_permission_settings());
-    assert!(chat_runtime(&app, card).commands.awaiting_permissions());
+    let commands = &chat_runtime(&app, card).commands;
+    assert!(commands.repeats(&Command::RefreshPermissions));
+    // Reading again is the app's doing; the panel waits on nothing the
+    // person did.
+    assert!(!commands.awaiting_permissions());
 }
 
 #[test]
