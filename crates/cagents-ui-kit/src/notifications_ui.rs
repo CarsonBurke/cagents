@@ -1,6 +1,6 @@
 //! A lightweight client of the daemon broker for standalone shell windows.
 //! Delivery and deduplication remain daemon-owned.
-use super::{Destination, Presence, Snapshot, Target, Update};
+use crate::notifications::{Application, Destination, Presence, Snapshot, Target, Update};
 use crate::{control::ControlClient, instance::UiActivationListener};
 use std::sync::{Arc, Mutex};
 
@@ -26,7 +26,7 @@ pub struct Observer {
 impl Default for Observer {
     fn default() -> Self {
         let destination = Destination {
-            application: super::Application::Ceditor,
+            application: Application::Ceditor,
             window: uuid::Uuid::new_v4().to_string(),
         };
         let (sender, receiver) = async_channel::bounded(32);
@@ -165,7 +165,7 @@ impl Observer {
                 while !sender.is_closed() {
                     let result = (|| -> Result<(), String> {
                         let mut client =
-                            crate::terminal::connect_ready_daemon_for(super::Application::Ceditor)
+                            crate::terminal::connect_ready_daemon_for(Application::Ceditor)
                                 .map_err(|error| error.to_string())?
                                 .client;
                         let snapshot = client

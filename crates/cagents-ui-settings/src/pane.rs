@@ -1,9 +1,7 @@
 use std::{borrow::Cow, collections::HashMap};
 
 use cagents::{
-    account, agent,
-    design::{self, space},
-    instance, notifications,
+    account, agent, instance, notifications,
     settings::{
         self, AppTheme, KeyboardShortcuts, LinkOpenDestination, LinkOpenGesture,
         PullRequestOpenTarget,
@@ -11,6 +9,7 @@ use cagents::{
     terminal, version,
 };
 use cagents_ui_kit::{
+    design::{self, space},
     dictation, interaction,
     settings_widgets::{self, Group, Setting, field as setting_field, group as settings_group},
     sidebar,

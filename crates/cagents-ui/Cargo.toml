@@ -12,7 +12,7 @@ workspace = true
 [features]
 default = ["full"]
 full = ["cagents/full"]
-development = ["cagents/development", "cagents-fixture-workspace/development"]
+development = ["cagents/development", "cagents-fixture-workspace/development", "cagents-ui-kit/development"]
 # Experimental Linux-only UI iteration; never selected by production defaults.
 hot-reload = ["development", "dep:iced_hot", "iced_hot/hot"]
 # Opt-in local redraw-scheduling fixture; ordinary builds use a zero-state recorder.

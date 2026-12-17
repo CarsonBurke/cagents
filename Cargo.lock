@@ -963,7 +963,6 @@ dependencies = [
 name = "cagents"
 version = "0.2.19"
 dependencies = [
- "accesskit_unix",
  "arc-swap",
  "ashpd 0.12.3",
  "async-channel",
@@ -986,13 +985,11 @@ dependencies = [
  "getrandom 0.4.3",
  "glob",
  "hmac 0.12.1",
- "iced_accessibility",
  "image",
  "imara-diff",
  "jiff",
  "ksni",
  "libc",
- "libcosmic",
  "memchr",
  "notify",
  "object",
@@ -1434,6 +1431,7 @@ dependencies = [
 name = "cagents-ui-kit"
 version = "0.0.0"
 dependencies = [
+ "accesskit_unix",
  "ashpd 0.12.3",
  "async-channel",
  "async-lsp",
@@ -1471,6 +1469,7 @@ dependencies = [
  "tokio-util",
  "toml 1.1.4+spec-1.1.0",
  "tracing",
+ "tracing-subscriber",
  "two-face",
  "unicode-casefold",
  "unicode-linebreak",

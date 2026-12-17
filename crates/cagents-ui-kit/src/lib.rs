@@ -21,12 +21,15 @@ use cagents::*;
 #[cfg(test)]
 use cagents_window_store as persistence;
 
+#[cfg(all(test, target_os = "linux"))]
+mod accessibility_bus_tests;
 pub mod automation_ui;
 pub mod candidates_ui;
 pub mod capability;
 pub mod code_fence;
 pub mod command_ui;
 pub mod context_tree;
+pub mod design;
 #[doc(hidden)]
 pub mod desktop_cursor_blink;
 pub mod device_folders;
@@ -49,6 +52,7 @@ pub mod file_manager;
 #[doc(hidden)]
 pub mod fingerprint;
 pub mod image_surface;
+pub mod input_trace;
 pub mod inspector;
 pub mod interaction;
 #[cfg(feature = "latency-harness")]
@@ -56,6 +60,8 @@ pub mod latency_fixture;
 pub mod launch_form;
 pub mod lifecycle;
 pub mod lsp;
+pub mod markdown_links;
+pub mod notifications_ui;
 pub mod operation_recovery;
 pub mod pdf_viewer;
 pub mod project_search;
@@ -69,19 +75,23 @@ pub mod retained_subtree;
 #[doc(hidden)]
 pub mod revision;
 pub mod section_reorder;
+pub mod separator;
 pub mod settings_widgets;
 pub mod shortcut_hints;
 pub mod sidebar;
+pub mod splitter;
 pub mod startup_window;
 mod sticky_tree;
 pub(crate) mod syntax_theme;
 pub mod tab_history;
 pub mod tab_strip;
 pub mod text_selection;
+pub mod theme;
 #[cfg(test)]
 mod tooltip_audit;
 pub mod ui_controls;
 pub mod ui_memory;
+pub mod ui_trace;
 pub mod window_system;
 pub mod work_ui;
 pub mod workspace;

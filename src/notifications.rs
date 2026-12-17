@@ -5,8 +5,6 @@
 
 pub mod presentation;
 pub mod review;
-#[cfg(feature = "ui")]
-pub mod ui;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 

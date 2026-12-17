@@ -287,7 +287,7 @@ impl Cagents {
             self.chrome_ui.workspace_preview_since = Some(since);
             // The window draws it in full on its next frame, whether or not
             // a surface follows: see `Cagents::switcher_in_window`.
-            crate::performance::ui_trace::latency_to_next_frame("workspace switcher shown", since);
+            crate::ui_trace::latency_to_next_frame("workspace switcher shown", since);
         }
         Task::batch([
             self.workspace_selection_moved(),
@@ -952,10 +952,7 @@ impl Cagents {
             }
         }
         if let (Some(_), Some(since)) = (wanted, self.chrome_ui.workspace_preview_since) {
-            crate::performance::ui_trace::latency_to_next_frame(
-                "workspace switcher preview",
-                since,
-            );
+            crate::ui_trace::latency_to_next_frame("workspace switcher preview", since);
         }
         self.chrome_ui.workspace_switcher_preview = wanted;
         self.trim_warm_chats();

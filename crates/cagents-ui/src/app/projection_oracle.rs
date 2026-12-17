@@ -374,7 +374,7 @@ impl Cagents {
         if differences.is_empty() {
             return (running, task);
         }
-        let message = crate::performance::ui_trace::label(message);
+        let message = crate::ui_trace::label(message);
         let differences = differences.join("\n");
         match skipped {
             Some(skipped) => report(&format!(

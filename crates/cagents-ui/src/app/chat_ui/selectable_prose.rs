@@ -1467,8 +1467,8 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selectable {
                             .is_none_or(|frame| seen == frame)
                     });
                     if still_in_view {
-                        crate::performance::ui_trace::sample(
-                            crate::performance::ui_trace::Phase::Draw,
+                        crate::ui_trace::sample(
+                            crate::ui_trace::Phase::Draw,
                             "long text wait",
                             iced::time::Instant::now().saturating_duration_since(started),
                         );
@@ -1613,10 +1613,8 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selectable {
                     false,
                 );
             } else if let Some(stand_in) = &state.stand_in {
-                let _stand_in = crate::performance::ui_trace::part(
-                    crate::performance::ui_trace::Phase::Draw,
-                    "long text stand-in",
-                );
+                let _stand_in =
+                    crate::ui_trace::part(crate::ui_trace::Phase::Draw, "long text stand-in");
                 // Keep showing the previous layout (UI-thread paragraph or
                 // prior Flow snapshot) until the new Flow layout arrives.
                 match stand_in {
@@ -1670,10 +1668,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selectable {
                 } else {
                     "long text blank"
                 };
-                let _waiting = crate::performance::ui_trace::part(
-                    crate::performance::ui_trace::Phase::Draw,
-                    trace_label,
-                );
+                let _waiting = crate::ui_trace::part(crate::ui_trace::Phase::Draw, trace_label);
                 let Some(label) = label else {
                     return;
                 };
@@ -4200,7 +4195,7 @@ mod flow_tests {
     /// stand-in frames, failed frames, and completed wait latency (#7960).
     #[test]
     fn ui_trace_splits_blank_loading_stand_in_failed_and_wait_latency() {
-        use crate::performance::ui_trace::{Phase, capture_labels};
+        use crate::ui_trace::{Phase, capture_labels};
         use iced::advanced::renderer::Renderer;
 
         let mut renderer = crate::app::tests::headless_renderer();

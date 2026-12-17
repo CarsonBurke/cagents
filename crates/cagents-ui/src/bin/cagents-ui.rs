@@ -1,13 +1,13 @@
 use std::io::IsTerminal;
 use std::os::unix::process::CommandExt;
 
-use cagents::design::space;
 use cagents::instance::ui_options::{Options, parse};
 use cagents::instance::{
     CONFIRM_DAEMON_STOP_MODE as CONFIRM_DAEMON_STOP, DEVICE_RECONNECT_MODE as DEVICE_RECONNECT,
     STARTUP_ERROR_MODE as STARTUP_ERROR, STARTUP_UPDATE_MODE as STARTUP_UPDATE,
     STARTUP_WAIT_MODE as STARTUP_WAIT,
 };
+use cagents_ui_kit::design::space;
 use cosmic::{Core, app::cosmic::Cosmic, iced};
 
 // The hot-reload root compiles this file with the application's modules, tests
@@ -712,7 +712,7 @@ fn run(options: Options<'_>, first_frame_probe: bool) -> Result<(), Box<dyn std:
     // into iced. Build the daemon through the public shell API so interface
     // scaling changes the actual viewport, not only Core's preference.
     type Shell = Cosmic<cagents_ui::app::Cagents>;
-    cagents::performance::ui_trace::install(env!("CAGENTS_UI_OPT_LEVEL") != "0");
+    cagents_ui_kit::ui_trace::install(env!("CAGENTS_UI_OPT_LEVEL") != "0");
     cosmic::icon_theme::set_default(cosmic::config::icon_theme());
     let app_id = if first_frame_probe {
         "dev.cagents.Cagents.StartupProbe"
@@ -741,7 +741,7 @@ fn run(options: Options<'_>, first_frame_probe: bool) -> Result<(), Box<dyn std:
                 // leaves room for the lights and hides its own controls.
                 decorations: cfg!(target_os = "macos"),
                 transparent: cagents_ui::window_system::main_window_transparent(),
-                resize_border: cagents::design::WINDOW_RESIZE_BORDER as u32,
+                resize_border: cagents_ui_kit::design::WINDOW_RESIZE_BORDER as u32,
                 exit_on_close_request: false,
                 // The startup task runs alongside window creation. Supply the
                 // icon here so no update can be dropped before the window opens.
@@ -885,27 +885,30 @@ impl cosmic::Application for StartupError {
     fn view(&self) -> cosmic::Element<'_, StartupErrorMessage> {
         let mut rows = if self.still_starting {
             vec![
-                cagents::design::title("cagents is taking longer than usual to start").into(),
-                cagents::design::body(sentence(&self.message)).into(),
-                cagents::design::body("Retry waits for it again; Close leaves no window open.")
+                cagents_ui_kit::design::title("cagents is taking longer than usual to start")
                     .into(),
+                cagents_ui_kit::design::body(sentence(&self.message)).into(),
+                cagents_ui_kit::design::body(
+                    "Retry waits for it again; Close leaves no window open.",
+                )
+                .into(),
             ]
         } else {
             vec![
-                cagents::design::title("cagents could not start").into(),
-                cagents::design::body(&self.message).into(),
-                cagents::design::body(
+                cagents_ui_kit::design::title("cagents could not start").into(),
+                cagents_ui_kit::design::body(&self.message).into(),
+                cagents_ui_kit::design::body(
                     "This may be temporary. Retry starts cagents again; Close leaves no window open.",
                 )
                 .into(),
-                cagents::design::body(
+                cagents_ui_kit::design::body(
                     "Run `cagents diagnostics` to inspect retained private startup evidence.",
                 )
                 .into(),
             ]
         };
         if let Some(failure) = &self.retry_failure {
-            rows.push(cagents::design::body(format!("Retry failed: {failure}")).into());
+            rows.push(cagents_ui_kit::design::body(format!("Retry failed: {failure}")).into());
         }
         rows.push(
             cosmic::widget::row::with_children(vec![
@@ -1004,16 +1007,16 @@ impl cosmic::Application for StartupWait {
             ),
         };
         let heading = cosmic::widget::row::with_children(vec![
-            cagents_ui::ui_controls::activity_spinner(20.0, cagents::design::accent_color),
-            cagents::design::title(title).into(),
+            cagents_ui::ui_controls::activity_spinner(20.0, cagents_ui_kit::design::accent_color),
+            cagents_ui_kit::design::title(title).into(),
         ])
         .spacing(space::M)
         .align_y(iced::Alignment::Center);
         cosmic::widget::container(
             cosmic::widget::column::with_children(vec![
                 heading.into(),
-                cagents::design::body(detail).into(),
-                cagents::design::caption(note).into(),
+                cagents_ui_kit::design::body(detail).into(),
+                cagents_ui_kit::design::caption(note).into(),
                 cagents_ui::ui_controls::button::secondary("Hide")
                     .on_press(StartupWaitMessage::Hide)
                     .into(),
@@ -1148,7 +1151,7 @@ impl cosmic::Application for ComponentGalleryApp {
         initial_theme: cagents::settings::AppTheme,
     ) -> (Self, cosmic::app::Task<ComponentGalleryMsg>) {
         let system = cosmic::theme::system_preference();
-        let resolved = initial_theme.resolve(&system);
+        let resolved = cagents_ui_kit::theme::resolve_theme(initial_theme, &system);
         (
             Self {
                 core,
@@ -1177,7 +1180,10 @@ impl cosmic::Application for ComponentGalleryApp {
                 let prev = self.state.theme;
                 self.state.update(msg);
                 if self.state.theme != prev {
-                    return cosmic::command::set_theme(self.state.theme.resolve(&self.system));
+                    return cosmic::command::set_theme(cagents_ui_kit::theme::resolve_theme(
+                        self.state.theme,
+                        &self.system,
+                    ));
                 }
                 cosmic::app::Task::none()
             }

@@ -1,3 +1,4 @@
+use super::github_avatar::{self as avatar, OwnerKey};
 use super::*;
 use crate::persistence::add_saved_owners;
 use crate::project_sessions::{
@@ -5,7 +6,6 @@ use crate::project_sessions::{
 };
 use crate::repository::{CommandSpec, ProcessExecutor, RemovedWorktree, refuse_nested_worktrees};
 use crate::{
-    github::avatar::{self, OwnerKey},
     model::{ChannelId, WorktreeId},
     sidebar::ProjectCommand,
     worktree_cleanup::{WORKTREE_CHANGED, is_worktree_changed},

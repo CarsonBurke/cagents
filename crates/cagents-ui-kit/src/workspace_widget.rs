@@ -1592,16 +1592,13 @@ impl<'a, Message: 'static> CardElement<'a, Message> {
         }
     }
 
-    /// Wraps this card in a [`crate::performance::ui_trace::region`] outside
+    /// Wraps this card in a [`crate::ui_trace::region`] outside
     /// any retained subtree when UI tracing is active.
     pub fn traced(self, label: &'static str) -> Self {
-        if !crate::performance::ui_trace::enabled() {
+        if !crate::ui_trace::enabled() {
             return self;
         }
-        Self::Live(crate::performance::ui_trace::region(
-            label,
-            self.into_element(),
-        ))
+        Self::Live(crate::ui_trace::region(label, self.into_element()))
     }
 }
 

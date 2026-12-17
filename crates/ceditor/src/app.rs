@@ -1,5 +1,4 @@
 use cagents::{
-    design,
     github::GitHubService,
     model::{CardId, EditorNavigation, ProjectId, RepositoryView, WorktreeId},
     process::ProcessExecutor,
@@ -10,11 +9,11 @@ use cagents::{
         UnstageRequest,
     },
     settings::{self, AppSettings, AppTheme},
-    splitter::{self, Splitter},
 };
 use cagents_source_control::{HistoryMutations, Index};
 use cagents_ui_kit::settings_widgets::{Setting, field as settings_field, group as settings_group};
 use cagents_ui_kit::{
+    design,
     editor::language::DocumentLanguage,
     editor_assistance::{self, AttachmentState, DocumentUpdate, OpenDocument, RoutedEvent},
     lsp::{LspDocumentId, LspEvent, LspManager, LspPosition, LspStatus},
@@ -28,6 +27,7 @@ use cagents_ui_kit::{
         SidebarAction, SidebarFocus, SidebarMode, SidebarModel, SidebarProject, SidebarState,
         SidebarWorktree, SourceControlModel, WorktreePanel,
     },
+    splitter::{self, Splitter},
     ui_controls::{self, Icon, icon_button, popover, toolbar_actions},
     workspace_widget,
 };
@@ -3282,7 +3282,8 @@ impl Editor {
     }
 
     fn appearance(&mut self) -> Task<Message> {
-        let theme = self.settings.app_theme.resolve(self.core.system_theme());
+        let theme =
+            cagents_ui_kit::theme::resolve_theme(self.settings.app_theme, self.core.system_theme());
         let documents = self.retone_documents(&theme);
         Task::batch([
             cosmic::command::set_theme(theme),
@@ -3846,7 +3847,7 @@ impl Application for Editor {
         core.window.border_padding = Some(0);
         // Before any system theme is applied, so the desktop's theme takes the
         // same attention tone and component states as the stock ones.
-        cosmic::theme::adjust_system_themes(settings::shell_palette);
+        cosmic::theme::adjust_system_themes(cagents_ui_kit::theme::shell_palette);
         // This load creates and validates the private configuration directory
         // that every later preference write assumes exists. It is the only
         // place that happens: doing it again from a navigation-state save went
@@ -3967,7 +3968,9 @@ impl Application for Editor {
             preference_generation: 0,
             settings_resets: 0,
         };
-        match cagents::notifications::ui::Observer::bind_editor(flags.notification_window.clone()) {
+        match cagents_ui_kit::notifications_ui::Observer::bind_editor(
+            flags.notification_window.clone(),
+        ) {
             Ok(mut observer) => {
                 if flags.notification_window.is_some()
                     && let Err(error) = observer.start()

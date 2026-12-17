@@ -2076,7 +2076,7 @@ mod tests {
         };
         let system = cosmic::Theme::dark();
         for app_theme in AppTheme::ALL {
-            let theme = app_theme.resolve(&system);
+            let theme = crate::theme::resolve_theme(app_theme, &system);
             let name = app_theme.label();
             let surface = design::floating_fill(&theme);
             let over = |color: iced::Color| design::mix(surface, color, color.a);
@@ -2139,7 +2139,7 @@ mod tests {
         use cosmic::widget::dropdown::menu::StyleSheet;
         let system = cosmic::Theme::dark();
         for app_theme in AppTheme::ALL {
-            let theme = app_theme.resolve(&system);
+            let theme = crate::theme::resolve_theme(app_theme, &system);
             let name = app_theme.label();
             let component = &theme.cosmic().background(theme.transparent).component;
             let tinted = |state: cosmic::cosmic_theme::palette::Srgba| {

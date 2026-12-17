@@ -1,5 +1,5 @@
 //! Anonymous public GitHub avatars. No remote-provided URLs or credentials are used.
-use super::GitHubRepoKey;
+use crate::github::{CheckPermits, GitHubRepoKey};
 use crate::process::{CancellationToken, CommandSpec, ProcessExecutor, SystemProcessExecutor};
 use cosmic::iced::advanced::image::Handle;
 use std::{
@@ -18,8 +18,8 @@ const CACHE_ENTRIES: usize = 128;
 const TEMP_PREFIX: &str = ".avatar-";
 const TEMP_SUFFIX_LEN: usize = 6;
 
-static PERMITS: std::sync::LazyLock<super::CheckPermits> =
-    std::sync::LazyLock::new(|| super::CheckPermits::new(4));
+static PERMITS: std::sync::LazyLock<CheckPermits> =
+    std::sync::LazyLock::new(|| CheckPermits::new(4));
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct OwnerKey {
     host: String,

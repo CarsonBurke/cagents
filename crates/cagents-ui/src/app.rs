@@ -46,6 +46,7 @@ mod device_update_ui;
 pub(crate) mod dialog_ui;
 #[cfg(test)]
 mod dispatch_tests;
+mod github_avatar;
 mod ingress;
 mod inspector_activity;
 mod inspector_rail;
@@ -1749,7 +1750,7 @@ macro_rules! handled {
 /// Evaluates a stage of an update's projection, timed in the UI thread trace.
 macro_rules! projection_stage {
     ($stage:literal, $work:expr) => {{
-        let _stage = crate::performance::ui_trace::projection_stage($stage);
+        let _stage = crate::ui_trace::projection_stage($stage);
         $work
     }};
 }
@@ -17766,7 +17767,8 @@ impl Cagents {
 
     fn effective_terminal_theme(&self) -> crate::terminal::TerminalTheme {
         self.settings.effective_terminal_theme(|| {
-            let theme = self.settings.app_theme.resolve(self.core.system_theme());
+            let theme =
+                crate::theme::resolve_theme(self.settings.app_theme, self.core.system_theme());
             terminal_pane_colors(theme.cosmic())
         })
     }
@@ -17786,7 +17788,7 @@ impl Cagents {
                 ));
             }
         }
-        let theme = self.settings.app_theme.resolve(self.core.system_theme());
+        let theme = crate::theme::resolve_theme(self.settings.app_theme, self.core.system_theme());
         let documents = self.retone_documents(&theme);
         Task::batch([
             cosmic::command::set_theme(theme),
@@ -18780,7 +18782,7 @@ impl Application for Cagents {
         }
         std::thread::spawn(chat_ui::prune_pasted_images);
         // Before any system theme is applied, so none shows the stock warning.
-        cosmic::theme::adjust_system_themes(crate::settings::attention_in_yellow);
+        cosmic::theme::adjust_system_themes(crate::theme::attention_in_yellow);
         // Before anything is shaped: no text may select a face swash cannot shape.
         let unusable_faces = cagents_ui_terminal::drop_faces_without_advances();
         if unusable_faces > 0 {
@@ -19333,15 +19335,11 @@ impl Application for Cagents {
     }
 
     fn subscription(&self) -> Subscription<Message> {
-        let _trace =
-            crate::performance::ui_trace::scope(crate::performance::ui_trace::Phase::Subscription);
+        let _trace = crate::ui_trace::scope(crate::ui_trace::Phase::Subscription);
         // Times each part beneath the phase's total, to find the costly ones.
         macro_rules! part {
             ($label:literal, $subscription:expr) => {{
-                let _part = crate::performance::ui_trace::part(
-                    crate::performance::ui_trace::Phase::Subscription,
-                    $label,
-                );
+                let _part = crate::ui_trace::part(crate::ui_trace::Phase::Subscription, $label);
                 $subscription
             }};
         }
@@ -19352,7 +19350,7 @@ impl Application for Cagents {
             part!("notification", self.notification_subscription()),
             part!("notice expiry", self.notice_expiry_subscription()),
             part!("moved pane notice", self.pane_follow_subscription()),
-            Subscription::run(crate::daemon_health::stream).map(Message::DaemonHealth),
+            Subscription::run(device_health::daemon_health_stream).map(Message::DaemonHealth),
             part!("computer wake", self.computer_wake_subscription()),
             Subscription::run(crate::desktop_cursor_blink::stream).map(Message::CursorBlink),
             Subscription::run(crate::code_fence::updates).map(|()| Message::MarkdownFencesReady),
@@ -19535,17 +19533,14 @@ impl Application for Cagents {
     }
 
     fn view(&self) -> Element<'_, Message> {
-        let _trace = crate::performance::ui_trace::scope(crate::performance::ui_trace::Phase::View);
+        let _trace = crate::ui_trace::scope(crate::ui_trace::Phase::View);
         // Formulas are rasterized a texel to a device pixel of this window.
         cagents_ui_transcript::chat_ui::math::set_pixel_scale(effective_surface_scale(
             self.window_scale_factor,
             self.settings.ui_scale,
         ));
         let sidebar_mode = self.projects_sidebar_mode();
-        let sidebar_part = crate::performance::ui_trace::part(
-            crate::performance::ui_trace::Phase::View,
-            "sidebar",
-        );
+        let sidebar_part = crate::ui_trace::part(crate::ui_trace::Phase::View, "sidebar");
         let sidebar = sidebar::view_in_window(
             &self.sidebar_model,
             &self.sidebar_state,
@@ -19560,11 +19555,8 @@ impl Application for Cagents {
         )
         .map(Message::Sidebar);
         drop(sidebar_part);
-        let sidebar = crate::performance::ui_trace::region("sidebar", sidebar);
-        let workspace_part = crate::performance::ui_trace::part(
-            crate::performance::ui_trace::Phase::View,
-            "workspace",
-        );
+        let sidebar = crate::ui_trace::region("sidebar", sidebar);
+        let workspace_part = crate::ui_trace::part(crate::ui_trace::Phase::View, "workspace");
 
         // The focused card's own name and path are the card header's job, and
         // the window's header bar already carries the name; see
@@ -19773,15 +19765,11 @@ impl Application for Cagents {
         .height(Length::Fill)
         .into();
         drop(workspace_part);
-        let workspace = crate::performance::ui_trace::region("workspace", workspace);
-        let chrome_part =
-            crate::performance::ui_trace::part(crate::performance::ui_trace::Phase::View, "chrome");
+        let workspace = crate::ui_trace::region("workspace", workspace);
+        let chrome_part = crate::ui_trace::part(crate::ui_trace::Phase::View, "chrome");
         let main_content = self.workspace_chrome(workspace);
         drop(chrome_part);
-        let bars_part = crate::performance::ui_trace::part(
-            crate::performance::ui_trace::Phase::View,
-            "bars and overlays",
-        );
+        let bars_part = crate::ui_trace::part(crate::ui_trace::Phase::View, "bars and overlays");
         let surface: Element<'_, Message> = widget::row::with_children(vec![sidebar, main_content])
             .width(Length::Fill)
             .height(Length::Fill)
@@ -19875,7 +19863,7 @@ impl Application for Cagents {
         // its own surface never saw, such as on its toggle, still knows
         // whether the reader is on the keyboard: see `return_focus`.
         let surface = crate::interaction::window_input(
-            crate::performance::ui_trace::root(surface),
+            crate::ui_trace::root(surface),
             self.core.keyboard_nav() && !self.modal_is_open(),
         );
         #[cfg(feature = "latency-harness")]
@@ -19891,7 +19879,7 @@ impl Application for Cagents {
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
-        let _trace = crate::performance::ui_trace::update(&message);
+        let _trace = crate::ui_trace::update(&message);
         let key_arrived = matches!(message, Message::KeyEvent { .. });
         // Against the interest the filter read: what the last update
         // published.
@@ -19920,8 +19908,7 @@ impl Application for Cagents {
         // The oracle checks the combined result once, after every dispatched
         // handler has contributed to the projection this update owes.
         #[cfg(any(test, feature = "development"))]
-        let oracle_message =
-            projection_oracle::enabled().then(|| crate::performance::ui_trace::label(&message));
+        let oracle_message = projection_oracle::enabled().then(|| crate::ui_trace::label(&message));
         #[cfg(not(any(test, feature = "development")))]
         let settled_projection = Task::none();
         let notice_control = self.notice_control_severity();
@@ -20242,7 +20229,7 @@ impl Cagents {
         if self.dispatching == 0 {
             return self.update(message);
         }
-        let _trace = crate::performance::ui_trace::dispatch(&message);
+        let _trace = crate::ui_trace::dispatch(&message);
         self.report_status_notice();
         let task = self.dispatch_message(message);
         self.report_status_notice();
@@ -23158,7 +23145,7 @@ impl Cagents {
             projection = Projection::Full;
             camera_only = false;
         }
-        let _projection_trace = crate::performance::ui_trace::projection(
+        let _projection_trace = crate::ui_trace::projection(
             if camera_only && projection == Projection::Full {
                 "Camera"
             } else {
@@ -23265,7 +23252,7 @@ impl Cagents {
             task,
             self.check_skipped_projection(oracle_message.as_deref()),
         ]);
-        let _postlude_trace = crate::performance::ui_trace::projection("Postlude");
+        let _postlude_trace = crate::ui_trace::projection("Postlude");
         projection_stage!("chat_failures", self.reconcile_chat_failure_presentations());
         if std::mem::take(&mut self.attention_scope_changed) {
             self.notification_ui.scope_changed();

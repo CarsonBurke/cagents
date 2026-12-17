@@ -951,7 +951,7 @@ impl Cagents {
                 if let Some(since) = self.chrome_ui.workspace_preview_since
                     && !self.modal_is_open()
                 {
-                    crate::performance::ui_trace::latency_to_next_frame(
+                    crate::ui_trace::latency_to_next_frame(
                         "workspace switcher surface opened",
                         since,
                     );
