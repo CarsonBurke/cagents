@@ -177,15 +177,28 @@ enum Review {
     PullRequest { project: ProjectId, number: u64 },
     /// The diff editor, on a worktree's change.
     Change(sidebar::SidebarAction),
+    /// The diff editor, once the worktree's changes, not read yet, are.
+    Unread(ActiveWorktreeKey),
+}
+
+/// What the window knows of a worktree's changes.
+#[derive(Debug)]
+enum Changes {
+    /// Projects lists no such worktree.
+    Unlisted,
+    /// Listed, but its changes are still to be read.
+    Unread(ActiveWorktreeKey),
+    /// Read: their summary, where it has one.
+    Read(Option<sidebar::ChangesDigest>),
 }
 
 /// Where `key` opens for review: a pull request `reviewable` in a project,
-/// or a worktree whose changes, as `digest` reads them, have a change to
-/// start a review at. `None` for work with neither.
+/// or a worktree whose `changes` have a change to start a review at, or
+/// will say once read. `None` for work with neither.
 fn review_route(
     key: &WorkKey,
     reviewable: impl FnOnce(&GitHubRepoKey, u64) -> Option<ProjectId>,
-    digest: impl FnOnce(&std::path::Path) -> Option<sidebar::ChangesDigest>,
+    changes: impl FnOnce(&std::path::Path) -> Changes,
 ) -> Option<Review> {
     match key {
         WorkKey::PullRequest { repository, number } => {
@@ -194,16 +207,22 @@ fn review_route(
                 number: *number,
             })
         }
-        WorkKey::Worktree(path) => {
-            let digest = digest(path)?;
-            let (area, path) = digest.first?;
-            Some(Review::Change(sidebar::SidebarAction::OpenChange {
-                key: digest.key,
-                path,
-                area,
-            }))
-        }
+        WorkKey::Worktree(path) => match changes(path) {
+            Changes::Unlisted => None,
+            Changes::Unread(key) => Some(Review::Unread(key)),
+            Changes::Read(digest) => digest.and_then(open_first_change),
+        },
     }
+}
+
+/// The diff editor on the change a review of `digest`'s starts at, if any.
+fn open_first_change(digest: sidebar::ChangesDigest) -> Option<Review> {
+    let (area, path) = digest.first?;
+    Some(Review::Change(sidebar::SidebarAction::OpenChange {
+        key: digest.key,
+        path,
+        area,
+    }))
 }
 
 /// The control ID of `card`'s Work search field.
@@ -238,6 +257,9 @@ pub struct State {
     /// The text of each pane's open Work search, empty while it waits for
     /// some.
     searches: HashMap<CardId, String>,
+    /// The worktree a pane's press asked to review before its changes were
+    /// read, so they open once they are.
+    unread_review: Option<(CardId, ActiveWorktreeKey)>,
 }
 
 impl State {
@@ -520,12 +542,14 @@ impl Cagents {
     /// them starts at. Work with neither opens nothing more; its changes
     /// still show beneath its row.
     fn review_work(&mut self, card: CardId, key: &WorkKey) -> Task<Message> {
+        // A later press asks for something else.
+        self.pull_request_inspector.unread_review = None;
         let route = review_route(
             key,
             |repository, number| self.reviewable_project(repository, number),
-            |path| {
-                let worktree = self.sidebar_model.worktree_at(path)?;
-                self.changes_digest_for(card, self.source_control_model(&worktree)?)
+            |path| match self.sidebar_model.worktree_at(path) {
+                None => Changes::Unlisted,
+                Some(worktree) => self.read_changes(card, worktree),
             },
         );
         match route {
@@ -535,7 +559,46 @@ impl Cagents {
             Some(Review::Change(open)) => {
                 Task::done(cosmic::Action::App(Message::InspectorSidebar(card, open)))
             }
+            Some(Review::Unread(worktree)) => {
+                self.pull_request_inspector.unread_review = Some((card, worktree));
+                Task::none()
+            }
             None => Task::none(),
+        }
+    }
+
+    /// What `card`'s inspector knows of `worktree`'s changes.
+    fn read_changes(&self, card: CardId, worktree: ActiveWorktreeKey) -> Changes {
+        match self
+            .source_control_model(&worktree)
+            .filter(|source| source.source_snapshot().is_some())
+        {
+            Some(source) => Changes::Read(self.changes_digest_for(card, source)),
+            None => Changes::Unread(worktree),
+        }
+    }
+
+    /// Opens the worktree a press asked to review before its changes were
+    /// read, now that `read`'s are, when it is that worktree and they have a
+    /// change to start at.
+    pub(super) fn review_read_changes(&mut self, read: &ActiveWorktreeKey) -> Task<Message> {
+        let Some((card, worktree)) = self
+            .pull_request_inspector
+            .unread_review
+            .take_if(|(_, worktree)| worktree == read)
+        else {
+            return Task::none();
+        };
+        let route = match self.read_changes(card, worktree) {
+            Changes::Read(digest) => digest.and_then(open_first_change),
+            // A read that failed leaves nothing to open.
+            Changes::Unread(_) | Changes::Unlisted => None,
+        };
+        match route {
+            Some(Review::Change(open)) => {
+                Task::done(cosmic::Action::App(Message::InspectorSidebar(card, open)))
+            }
+            _ => Task::none(),
         }
     }
 
@@ -1134,9 +1197,8 @@ mod tests {
             repository: repository.clone(),
             number: 7,
         };
-        let no_digest = |_: &std::path::Path| -> Option<sidebar::ChangesDigest> {
-            panic!("a pull request reads no worktree")
-        };
+        let no_digest =
+            |_: &std::path::Path| -> Changes { panic!("a pull request reads no worktree") };
         assert!(matches!(
             review_route(&pull_request, |_, number| (number == 7).then_some(project), no_digest),
             Some(Review::PullRequest { project: opened, number: 7 }) if opened == project
@@ -1171,7 +1233,7 @@ mod tests {
             |_, _| panic!("a worktree is no pull request"),
             |path| {
                 assert_eq!(path, checkout);
-                Some(digest(Some((ChangeArea::Unstaged, first.clone()))))
+                Changes::Read(Some(digest(Some((ChangeArea::Unstaged, first.clone())))))
             },
         );
         assert!(matches!(
@@ -1180,12 +1242,53 @@ mod tests {
                 if opened == key && path == first
         ));
         assert!(
-            review_route(&worktree, |_, _| None, |_| Some(digest(None))).is_none(),
+            review_route(
+                &worktree,
+                |_, _| None,
+                |_| Changes::Read(Some(digest(None)))
+            )
+            .is_none(),
             "a clean worktree has nothing to review"
         );
         assert!(
-            review_route(&worktree, |_, _| None, |_| None).is_none(),
-            "nor one whose changes are not read"
+            review_route(&worktree, |_, _| None, |_| Changes::Read(None)).is_none(),
+            "nor one with no changes to summarize"
+        );
+        assert!(
+            review_route(&worktree, |_, _| None, |_| Changes::Unlisted).is_none(),
+            "nor one Projects does not list"
+        );
+        assert!(
+            matches!(
+                review_route(&worktree, |_, _| None, |_| Changes::Unread(key.clone())),
+                Some(Review::Unread(unread)) if unread == key
+            ),
+            "one whose changes are still to be read opens once they are"
+        );
+    }
+
+    /// A press on a worktree whose changes are still to be read waits for
+    /// that worktree's read alone, and a read that finds none forgets it.
+    #[test]
+    fn an_unread_worktree_review_waits_for_its_own_read() {
+        let (mut app, Panes { chat, .. }) = conversation_app();
+        let key = |path: &str| sidebar::ActiveWorktreeKey {
+            project_id: ProjectId::new(),
+            worktree_id: crate::model::WorktreeId::new(),
+            canonical_path: PathBuf::from(path),
+        };
+        let (notes, other) = (key("/repo/notes"), key("/repo/other"));
+        app.pull_request_inspector.unread_review = Some((chat, notes.clone()));
+        drop(app.review_read_changes(&other));
+        assert_eq!(
+            app.pull_request_inspector.unread_review,
+            Some((chat, notes.clone())),
+            "another worktree's read leaves it waiting"
+        );
+        drop(app.review_read_changes(&notes));
+        assert_eq!(
+            app.pull_request_inspector.unread_review, None,
+            "its own read settles it, here with nothing read to open"
         );
     }
 
