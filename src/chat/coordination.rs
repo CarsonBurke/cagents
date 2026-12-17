@@ -803,6 +803,17 @@ fn printed(
 ) -> Vec<std::ops::Range<usize>> {
     let count = invoked.len();
     let opens = |at: usize, line: &str| prints[at].headed() && opens(&invoked[at].0, line);
+    // An answered ask prints only its answers, each headed by who sent it.
+    // Such a header begins the ask only straight after a send or reply,
+    // which prints no messages of its own; after an inbox, a launch or
+    // another ask, it is one of theirs.
+    let answers = |at: usize, next: usize, line: &str| {
+        next == at + 1
+            && prints[at] == Prints::Line
+            && prints[next].headed()
+            && matches!(&invoked[next].0, Kind::Message(message) if message.waits)
+            && !crate::control::transcript_output::read_messages(line).is_empty()
+    };
     let mut starts = vec![output.len(); count];
     starts[0] = 0;
     let (mut at, mut opened, mut offset) = (0, false, 0);
@@ -816,7 +827,7 @@ fn printed(
             let begun = || {
                 (at + 1..count)
                     .find(|&next| opens(next, text) || prints[next].headed())
-                    .filter(|&next| opens(next, text))
+                    .filter(|&next| opens(next, text) || answers(at, next, text))
             };
             let next = match (prints[at], opened) {
                 // Notes may follow a receipt; the next invocation's line
@@ -900,13 +911,7 @@ fn opens(kind: &Kind, line: &str) -> bool {
         })
         | Kind::Spawn(_)
         | Kind::Act(_) => crate::control::transcript_output::read_run(line).is_some(),
-        // An answered ask prints only the answers, each headed by who
-        // sent it.
-        Kind::Message(message) => {
-            crate::control::transcript_output::read_sent_line(line).is_some()
-                || (message.waits
-                    && !crate::control::transcript_output::read_messages(line).is_empty())
-        }
+        Kind::Message(_) => crate::control::transcript_output::read_sent_line(line).is_some(),
         Kind::Artifact(_) => crate::artifact::opens_shown(line),
         Kind::Plan(_) => false,
     }
@@ -2177,6 +2182,12 @@ mod tests {
                 ToolStatus::Failed
             ]
         );
+        // An inbox's messages stay its own, though an ask follows it.
+        let listed =
+            "ab12  from session 7c3d9e41\n  First.\ncd34  from session 95fcd1b9\n  Second.\n";
+        let read = steps("cagents inbox; cagents ask perf-audit 'ready?'", listed);
+        assert_eq!(printed_by(&read, listed), [listed, ""]);
+        assert!(read[1].outcome.messages.is_empty());
     }
 
     /// What the shell printed in place of an invocation that never ran, as
