@@ -30,7 +30,13 @@
 # OWNER_SCENE_RESTART=0 leaves out the restart.
 set -euo pipefail
 task=${CAGENTS_EVIDENCE_TASK:-${task:-}}
-. "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")/lib/fixture-home.sh"
+# A pair runs this file from the task's directory, beside the guard the
+# fixture installs rather than the checkout's.
+fixture_guard=$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")/lib/fixture-home.sh
+if [ ! -f "$fixture_guard" ] && [ -n "$task" ]; then
+    fixture_guard=$task/fixture/bin/lib/fixture-home.sh
+fi
+. "$fixture_guard"
 require_fixture_home HOME "${task:+$task/fixture/home}"
 require_fixture_home CLAUDE_CONFIG_DIR "$task/fixture/home/.claude"
 require_fixture_home CODEX_HOME "$task/fixture/home/.codex"
