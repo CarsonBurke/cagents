@@ -1511,7 +1511,29 @@ pub fn pressed<'a, Message: 'a>(
 ) -> Element<'a, Message> {
     Effect {
         content: content.into(),
-        kind: Kind::Pressed(pressed),
+        kind: Kind::Pressed {
+            pressed,
+            radio: false,
+        },
+        tip: None,
+        on_focused_key: None,
+    }
+    .into()
+}
+
+/// Tells assistive technology that a button is one of a list's mutually
+/// exclusive choices, and whether it is the one chosen: a radio button,
+/// which the pinned COSMIC button can neither be nor say it is checked.
+pub fn radio<'a, Message: 'a>(
+    content: impl Into<Element<'a, Message>>,
+    checked: bool,
+) -> Element<'a, Message> {
+    Effect {
+        content: content.into(),
+        kind: Kind::Pressed {
+            pressed: checked,
+            radio: true,
+        },
         tip: None,
         on_focused_key: None,
     }
@@ -3394,7 +3416,11 @@ enum Kind {
         leading: bool,
     },
     Opaque,
-    Pressed(bool),
+    /// A toggle button's pressed state, or a radio button's checked one.
+    Pressed {
+        pressed: bool,
+        radio: bool,
+    },
     KeyboardModal,
     UnclaimedKey,
     /// Keeps focus among its controls; a `form` only for Tab: see
@@ -3936,7 +3962,7 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
             Kind::Tooltip => tree::Tag::of::<TooltipTag>(),
             Kind::DriveAnimation(_) => tree::Tag::of::<AnimationDriverTag>(),
             Kind::Opaque => tree::Tag::of::<OpaqueTag>(),
-            Kind::Pressed(_) => tree::Tag::of::<PressedTag>(),
+            Kind::Pressed { .. } => tree::Tag::of::<PressedTag>(),
             Kind::KeyboardModal => tree::Tag::of::<KeyboardModalTag>(),
             Kind::FocusScope { .. } => tree::Tag::of::<FocusScopeTag>(),
             Kind::SpacePresses => tree::Tag::of::<SpacePressesTag>(),
@@ -4864,7 +4890,7 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
             &tree.children[0],
             cursor,
         );
-        if let Kind::Pressed(pressed) = self.kind {
+        if let Kind::Pressed { pressed, radio } = self.kind {
             use iced_accessibility::accesskit::{Role, Toggled};
             let is_button =
                 |node: &iced_accessibility::A11yNode| node.node().role() == Role::Button;
@@ -4874,6 +4900,9 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
                 accessible.children_mut()
             };
             if let Some(button) = nodes.iter_mut().find(|node| is_button(node)) {
+                if radio {
+                    button.node_mut().set_role(Role::RadioButton);
+                }
                 button.node_mut().set_toggled(if pressed {
                     Toggled::True
                 } else {

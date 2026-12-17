@@ -41,12 +41,15 @@ const DASH: [f32; 2] = [3.2, 2.6];
 /// A radio button drawn as `choice`, announced by `name`, that sends
 /// `on_press` when pressed, or is disabled without it. It is a target the
 /// size of a compact control, with the mark centered in it.
+///
+/// Assistive technology hears a radio button, checked only when it is the
+/// reader's [`Choice::Chosen`]; the one the app chose for them also says so.
 pub fn choice_radio<'a, Message: Clone + 'a>(
     choice: Choice,
     name: impl Into<Cow<'a, str>>,
     on_press: Option<Message>,
-) -> widget::Button<'a, Message> {
-    widget::button::custom(
+) -> Element<'a, Message> {
+    let mut button = widget::button::custom(
         widget::container(Element::new(Mark { choice }))
             .center_x(Length::Fixed(design::DENSE_ROW_HEIGHT))
             .center_y(Length::Fixed(design::DENSE_ROW_HEIGHT)),
@@ -55,7 +58,11 @@ pub fn choice_radio<'a, Message: Clone + 'a>(
     .selected(choice == Choice::Chosen)
     .class(super::button::quiet_class())
     .padding(0)
-    .on_press_maybe(on_press)
+    .on_press_maybe(on_press);
+    if choice == Choice::InUse {
+        button = button.description("In use, chosen automatically");
+    }
+    crate::interaction::radio(button, choice == Choice::Chosen)
 }
 
 struct Mark {

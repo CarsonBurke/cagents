@@ -96,7 +96,8 @@ CASES = (
 )
 
 SCENES = (
-    "account-forecast-scene.sh", "activity-timeline-scene.sh", "account-switch-busy-scene.sh",
+    "account-forecast-scene.sh", "accounts-pane-scene.sh", "activity-timeline-scene.sh",
+    "account-switch-busy-scene.sh",
     "artifact-card-scene.sh",
     "chat-loop-scene.sh", "inspector-activity-scene.sh", "inspector-started-scene.sh",
     "automation-request-scene.sh", "account-usage-scene.sh", "courier-steer-scene.sh", "interrupt-scene.sh",

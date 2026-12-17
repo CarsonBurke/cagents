@@ -998,11 +998,6 @@ fn heading<'a>(
             *width -= HEADING_ACTIONS_WIDTH - ACTIONS_WIDTH;
         }
     }
-    let actions_width = if cells.is_empty() {
-        HEADING_ACTIONS_WIDTH
-    } else {
-        ACTIONS_WIDTH
-    };
     line(
         leading,
         name.into(),
@@ -1011,7 +1006,7 @@ fn heading<'a>(
             .width(HEADING_ACTIONS_WIDTH)
             .align_x(iced::alignment::Horizontal::Right)
             .into(),
-        actions_width,
+        HEADING_ACTIONS_WIDTH,
         design::ROW_HEIGHT,
     )
 }
@@ -1096,9 +1091,20 @@ fn group<'a>(
     if let Some(starts) = &choosing {
         lines.push(automatic_row(provider, starts.automatic));
     }
+    // Where the pane's project has an account of its own, cagents' pick
+    // outside it is not where its new chats start, so no row is marked
+    // as in use; the project's own account has its name beside it instead.
+    let project_decides = choosing.is_some() && app.starts_new_work(provider).is_none();
     let suggestion = suggestion(app, provider);
     for account in &rows {
-        let choice = choosing.as_ref().map(|starts| choice_of(starts, account));
+        let choice = choosing
+            .as_ref()
+            .map(|starts| match choice_of(starts, account) {
+                crate::ui_controls::Choice::InUse if project_decides => {
+                    crate::ui_controls::Choice::Off
+                }
+                choice => choice,
+            });
         lines.push(row(
             app,
             account,
@@ -1507,16 +1513,9 @@ fn problem_cell<'a>(problem: Problem) -> Element<'a, Message> {
         .into()
 }
 
-/// When a window's forecast has it running out before its reset.
-fn runs_out(forecast: Option<&WindowForecast>) -> Option<u64> {
-    match forecast?.verdict {
-        Verdict::RunsOut { at, .. } => Some(at),
-        _ => None,
-    }
-}
-
-/// A meter: what is left of a window, the bar of it, and when it resets or,
-/// where its forecast has it run out before then, when it runs out.
+/// A meter: what is left of a window, the bar of it in the tone of how low
+/// it runs, and when it resets or, where its forecast has it run out (or
+/// perhaps run out) before then, when it runs out.
 #[allow(clippy::too_many_arguments)]
 fn meter<'a>(
     window: Option<&UsageWindow>,
@@ -1524,6 +1523,7 @@ fn meter<'a>(
     title: Option<&'a str>,
     now: Millis,
     mode: AccountUsageDisplay,
+    account: Option<&AccountState>,
     dim: bool,
     narrow: bool,
 ) -> Element<'a, Message> {
@@ -1559,16 +1559,19 @@ fn meter<'a>(
     }
     let now_seconds = unix_seconds(now) as u64;
     let countdown = reset_countdown(window, now);
-    let end: Element<'a, Message> = match runs_out(forecast) {
-        Some(at) => {
-            let when = if at <= now_seconds {
-                "out now".to_owned()
-            } else {
-                format!(
-                    "out {}",
-                    cagents_ui_accounts::forecast::approximate_moment(at, now_seconds)
-                )
-            };
+    // When the forecast has the window run out before it resets, or only
+    // its fastest plausible pace does.
+    let warning = match forecast.map(|forecast| forecast.verdict) {
+        Some(Verdict::RunsOut { at, .. }) if at <= now_seconds => Some("out now".to_owned()),
+        Some(Verdict::RunsOut { at, .. }) => Some(format!(
+            "out {}",
+            cagents_ui_accounts::forecast::approximate_moment(at, now_seconds)
+        )),
+        Some(Verdict::MayRunOut { .. }) => Some("may run out".to_owned()),
+        _ => None,
+    };
+    let end: Element<'a, Message> = match warning {
+        Some(when) => {
             let words = match countdown.as_ref().filter(|_| !narrow) {
                 Some(countdown) => format!("{when} · {countdown}"),
                 None => when,
@@ -1595,10 +1598,14 @@ fn meter<'a>(
             .wrapping(cosmic::iced::widget::text::Wrapping::None)
             .into(),
     };
+    // The bar takes the tone the status bar gives the window: the accent
+    // while it has room, a warning as it runs low, and red once used up.
     let tone = if dim {
         design::Tone::Themed(design::faint_color)
     } else {
-        design::Tone::Themed(design::accent_color)
+        account.map_or(design::Tone::Themed(design::accent_color), |account| {
+            account.usage_tone(window, now).bar_tone()
+        })
     };
     let shown: Element<'a, Message> = widget::column::with_children(vec![
         widget::row::with_children(vec![
@@ -1626,7 +1633,12 @@ fn meter<'a>(
         reset.clone(),
         verdict
             .as_ref()
-            .filter(|_| runs_out(forecast).is_some())
+            .filter(|_| {
+                matches!(
+                    forecast.map(|forecast| forecast.verdict),
+                    Some(Verdict::RunsOut { .. } | Verdict::MayRunOut { .. })
+                )
+            })
             .map(|words| words.detail.clone()),
     ]
     .into_iter()
@@ -1699,7 +1711,7 @@ fn row<'a>(
                     radio,
                     "Automatic is starting new chats here. When it runs out, they move to another account.",
                 ),
-                _ => radio.into(),
+                _ => radio,
             }
         }
         None => iced::widget::Space::new().into(),
@@ -1727,6 +1739,7 @@ fn row<'a>(
                         title,
                         now,
                         mode,
+                        Some(account),
                         dim,
                         layout.tight_meters(),
                     ),
@@ -1787,6 +1800,7 @@ fn row<'a>(
                 layout.stacked.then_some("Session"),
                 now,
                 mode,
+                Some(account),
                 dim,
                 layout.tight_meters(),
             );
@@ -1796,6 +1810,7 @@ fn row<'a>(
                 layout.stacked.then_some("Week"),
                 now,
                 mode,
+                Some(account),
                 dim,
                 layout.tight_meters(),
             );
@@ -2047,6 +2062,19 @@ fn account_cell<'a>(
             (false, None) => subtitle.push(email.into_owned()),
             (false, Some(other)) => subtitle.push(format!("{email}, also recorded as {other}")),
         }
+    }
+    // Where the login lives says which one the provider's CLI uses outside
+    // cagents.
+    if account.account.is_system() {
+        let own = format!("{}'s own login", probe::cli_name(account.account.provider));
+        // An unnamed system login is already named for where it lives.
+        if row_name != own {
+            subtitle.push(own);
+        }
+    } else if account.account.is_linked() {
+        // Where the home is matters when managing it, not when reading the
+        // row: the path is in the tooltip.
+        subtitle.push("Linked account".to_owned());
     }
     if let Some(plan) = account.plan() {
         subtitle.push(short_plan(account.account.provider, &plan).to_owned());
@@ -2453,8 +2481,9 @@ fn menu<'a>(
             && !state.registry.automatic(account.account.provider);
         if state.login_conflict(account).is_none() && !chosen_default {
             choose.push(
+                // Not a check mark, which would read as already chosen.
                 crate::ui_controls::popover_item(
-                    Icon::Check,
+                    Icon::Chat,
                     "Use for new chats",
                     if binds_shells {
                         "And for new shell terminals"
@@ -4015,6 +4044,43 @@ pub(in crate::app) mod tests {
             })
     }
 
+    /// The radio buttons `element`, laid out in `size`, offers a screen
+    /// reader: each one's name, whether it is checked, and what more it says.
+    fn radios(
+        element: Element<'_, Message>,
+        size: iced::Size,
+    ) -> Vec<(String, bool, Option<String>)> {
+        use iced::advanced::mouse;
+        use iced::runtime::{UserInterface, user_interface::Cache};
+        use iced_accessibility::accesskit::{Role, Toggled};
+
+        let mut renderer = crate::app::tests::headless_renderer();
+        let mut ui = UserInterface::build(element, size, Cache::new(), &mut renderer);
+        ui.draw(
+            &mut renderer,
+            &cosmic::theme::active(),
+            &iced::advanced::renderer::Style::default(),
+            mouse::Cursor::Unavailable,
+        );
+        let tree = ui.a11y_nodes(mouse::Cursor::Unavailable);
+        let mut found: Vec<(String, bool, Option<String>)> = Vec::new();
+        for node in tree.root().iter().chain(tree.children()) {
+            let node = node.node();
+            if node.role() != Role::RadioButton {
+                continue;
+            }
+            let radio = (
+                node.label().unwrap_or_default().to_owned(),
+                node.toggled() == Some(Toggled::True),
+                node.description().map(str::to_owned),
+            );
+            if !found.contains(&radio) {
+                found.push(radio);
+            }
+        }
+        found
+    }
+
     /// The messages a click on the control `element` names `label` sends.
     fn press(element: Element<'_, Message>, size: iced::Size, label: &str) -> Vec<Message> {
         use iced::advanced::{clipboard, mouse};
@@ -4170,6 +4236,7 @@ pub(in crate::app) mod tests {
                     None,
                     now,
                     AccountUsageDisplay::Left,
+                    None,
                     false,
                     narrow,
                 ),
@@ -4187,6 +4254,16 @@ pub(in crate::app) mod tests {
         // A narrow meter keeps only when it runs out.
         let narrow = texts(&runs_out, true);
         assert!(narrow.contains(&out), "{narrow:?}");
+        // One that only the fastest plausible pace runs out says it may.
+        let may = forecast(Verdict::MayRunOut {
+            earliest: at,
+            resets_at: Some(now_seconds as u64 + 3 * 86_400),
+        });
+        let maybe = texts(&may, false);
+        assert!(
+            maybe.contains(&format!("may run out · {countdown}")),
+            "{maybe:?}"
+        );
         // One that lasts says only when it resets.
         let lasting = texts(&lasts, false);
         assert!(lasting.contains(&countdown), "{lasting:?}");
@@ -4340,6 +4417,38 @@ pub(in crate::app) mod tests {
         ] {
             assert!(shown.contains(&label), "{label}: {shown:?}");
         }
+        // A screen reader hears radio buttons, with Automatic checked and
+        // the account it chose saying so.
+        let automatic_name = format!(
+            "Choose the {} account automatically",
+            Provider::Claude.label()
+        );
+        let (_, layout) = table_layout(&app.account_ui, 1_200.0);
+        let heard = radios(group(&app, Provider::Claude, &layout, None), size);
+        let heard_as = |heard: &[(String, bool, Option<String>)], label: &str| {
+            heard
+                .iter()
+                .find(|(name, _, _)| name == label)
+                .map(|(_, checked, description)| (*checked, description.clone()))
+                .unwrap_or_else(|| panic!("a radio named {label:?}: {heard:?}"))
+        };
+        assert_eq!(heard_as(&heard, &automatic_name), (true, None));
+        let (checked, description) = heard_as(
+            &heard,
+            &format!("Start new chats on {}", name(&app, &system)),
+        );
+        assert!(!checked);
+        assert!(
+            description.is_some_and(|description| description.contains("chosen automatically")),
+            "{heard:?}"
+        );
+        assert_eq!(
+            heard_as(
+                &heard,
+                &format!("Start new chats on {}", name(&app, &first))
+            ),
+            (false, None)
+        );
         let shown = texts(&app);
         assert!(shown.contains(&"Automatic".to_owned()), "{shown:?}");
         // The choice is the radio, not a badge beside a name.
@@ -4430,6 +4539,23 @@ pub(in crate::app) mod tests {
             choice_of(&starts, state.account(&system).unwrap()),
             Choice::Off
         );
+        let (_, layout) = table_layout(&app.account_ui, 1_200.0);
+        let heard = radios(group(&app, Provider::Claude, &layout, None), size);
+        assert_eq!(heard_as(&heard, &automatic_name), (false, None));
+        assert_eq!(
+            heard_as(
+                &heard,
+                &format!("Start new chats on {}", name(&app, &first))
+            ),
+            (true, None)
+        );
+        assert_eq!(
+            heard_as(
+                &heard,
+                &format!("Start new chats on {}", name(&app, &system))
+            ),
+            (false, None)
+        );
         let first_name = name(&app, &first);
         let spoken = accessible(switcher(&app, &first), iced::Size::new(360.0, 600.0))
             .into_iter()
@@ -4519,6 +4645,30 @@ pub(in crate::app) mod tests {
         let shown = texts(&app, 1_400.0);
         assert!(!shown.contains(&unavailable), "{shown:?}");
         assert!(shown.contains(&account_name(&app)), "{shown:?}");
+        // The heading's controls, its history toggle among them, all fit in
+        // the heading, apart.
+        let size = iced::Size::new(1_400.0 - 2.0 * GUTTER, 2_000.0);
+        let (_, layout) = table_layout(&app.account_ui, 1_400.0);
+        let controls = accessible(group(&app, Provider::Claude, &layout, None), size);
+        let bounds = |label: String| {
+            controls
+                .iter()
+                .find(|(name, _, _)| *name == label)
+                .map(|(_, bounds, _)| *bounds)
+                .unwrap_or_else(|| panic!("a control named {label:?}: {controls:?}"))
+        };
+        let history = bounds(format!("{} usage history", Provider::Claude.label()));
+        let menu = bounds(format!("{} actions", Provider::Claude.label()));
+        let account_actions = bounds("Account actions".to_owned());
+        for control in [history, menu] {
+            assert!(control.x + control.width <= size.width + 0.5, "{control:?}");
+        }
+        assert!(history.x + history.width <= menu.x, "{history:?} {menu:?}");
+        // The heading's menu lines up with each row's.
+        assert!(
+            (menu.x + menu.width - (account_actions.x + account_actions.width)).abs() < 1.0,
+            "{menu:?} {account_actions:?}"
+        );
         drop(app.update(Message::AccountUi(Action::History(Provider::Claude))));
         for width in [1_400.0, 560.0] {
             let shown = texts(&app, width);
