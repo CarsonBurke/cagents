@@ -25,11 +25,11 @@ impl Read<'_> {
         match self {
             Self::Files(_) => (
                 "Loading files stopped when the chat view changed.",
-                "Try loading files again",
+                "Try again loading files",
             ),
             Self::Edits => (
                 "Loading edits stopped when the chat view changed.",
-                "Try loading edits again",
+                "Try again loading edits",
             ),
         }
     }
@@ -110,6 +110,9 @@ pub(super) struct State {
     patch_request: Option<u64>,
     /// Where on the selected file's edits the last read started.
     patch_cursor: Option<FilePatchCursor>,
+    /// The revision of the selected file's edits that read asked for, which
+    /// the store refuses to continue a page from once they changed.
+    patch_revision: u64,
     /// Why the last read of the selected file's edits was sent.
     patch_load: Load,
     /// The selected file's revision, where a list read says it, and the
@@ -203,9 +206,20 @@ impl State {
     /// file or none does.
     fn forget_edits(&mut self) {
         self.patch_cursor = None;
+        self.patch_revision = 0;
         self.patch_load = Load::default();
         self.edits_followed = None;
         self.edits_restart = false;
+    }
+
+    /// Forgets the reads the ended connection was answering, whose replies
+    /// can no longer arrive, so that the new connection's first report of
+    /// the conversation's edits reads the open panel again.
+    pub(super) fn reconnected(&mut self) {
+        self.waiting.clear();
+        self.list_followed = None;
+        self.edits_followed = None;
+        self.reseek();
     }
 
     pub(super) fn back(&mut self) {
@@ -357,7 +371,10 @@ impl State {
             due.files = failed(&self.files_error, self.list_load, moved)
                 .map(|load| (self.list_after.clone(), load));
         }
-        if self.selected.is_some() && self.seek.is_none() && !self.in_flight(self.patch_request) {
+        // An edit being sought is read page by page as each answers, unless
+        // a read of it failed or must start over.
+        let seeking = self.seek.is_some() && self.edits_error.is_none() && !self.edits_restart;
+        if self.selected.is_some() && !seeking && !self.in_flight(self.patch_request) {
             let known = self.known_revision(snapshot);
             let moved = self
                 .edits_followed
@@ -408,9 +425,14 @@ impl State {
                     && self.selected.as_ref() == Some(&page.key) =>
             {
                 let load = self.patch_load;
-                // A later page that no longer continues the file's edits,
-                // as after they changed, gives way to their first page.
-                if page.error.is_some() && self.patch_cursor.is_some() && self.seek.is_none() {
+                // A later page that no longer continues the file's edits, as
+                // after they changed, gives way to their first page, where
+                // an edit being sought is sought again.
+                if page.error.is_some()
+                    && self.patch_cursor.is_some()
+                    && page.revision != self.patch_revision
+                {
+                    self.reseek();
                     self.edits_restart = true;
                     return Some(load);
                 }
@@ -895,7 +917,7 @@ impl Runtime {
             // away, as new files are listed on it.
             if self.changes.list_after.is_some() {
                 pages.push(
-                    crate::ui_controls::button::quiet("First files")
+                    crate::ui_controls::button::quiet("Back to first files")
                         .on_press_maybe(readable.then(|| action(Action::ChangeFiles(target, None))))
                         .disabled_reason(UNREADABLE)
                         .into(),
@@ -1478,16 +1500,20 @@ impl Cagents {
         // A page asked for continues the edits read so far, which the store
         // refuses once they changed; one that follows them continues them
         // as they now are.
-        let revision = match (&cursor, load) {
-            (Some(_), Load::Shown) => shown.unwrap_or(0),
-            (Some(_), _) => known.or(shown).unwrap_or(0),
-            (None, _) => known.unwrap_or(0),
+        // A page that continues the edits shown asks for them as they were
+        // read, which the store refuses once they changed: a following read
+        // then starts over from the first page rather than continue from a
+        // place that may now be in another edit.
+        let revision = match cursor {
+            Some(_) => shown.unwrap_or(0),
+            None => known.unwrap_or(0),
         };
         if cursor.is_none() {
             runtime.changes.reseek();
         }
         runtime.changes.edits_followed = Some((known, snapshot.revision));
         runtime.changes.patch_cursor = cursor.clone();
+        runtime.changes.patch_revision = revision;
         let id = runtime.changes.request(Read::Edits, load);
         send(
             target,
@@ -2202,8 +2228,8 @@ mod tests {
             buttons(&runtime, 960.0),
             [
                 "Close files changed",
-                "Try loading files again",
-                "Try loading edits again"
+                "Try again loading files",
+                "Try again loading edits"
             ]
         );
         // Narrow, each shows where its own pane is.
@@ -2212,7 +2238,7 @@ mod tests {
             [
                 "Back to files",
                 "Close files changed",
-                "Try loading edits again"
+                "Try again loading edits"
             ]
         );
 
@@ -2292,6 +2318,103 @@ mod tests {
         );
     }
 
+    /// Reads a connection that ended was answering are not waited on, and
+    /// the new connection's first report reads the open panel again.
+    #[test]
+    fn a_reconnected_panel_reads_again_what_the_ended_connection_was_answering() {
+        use super::super::tests::live_runtime;
+
+        let (mut runtime, _handle) = live_runtime(crate::agent::Provider::Claude, Vec::new());
+        let reported = summary(2, &[("a.rs", 2)]);
+        runtime.changes.show();
+        runtime.changes.select(key("a.rs"));
+        runtime.changes.list_followed = Some(2);
+        runtime.changes.request(Read::Files(None), Load::Follow);
+        runtime.changes.edits_followed = Some((Some(2), 2));
+        runtime.changes.request(Read::Edits, Load::Follow);
+        assert_eq!(
+            runtime.changes.due(&reported, Follow::Changed),
+            Due::default()
+        );
+
+        runtime.changes.reconnected();
+        assert_eq!(
+            runtime.changes.due(&reported, Follow::Changed),
+            Due {
+                files: Some((None, Load::Follow)),
+                edits: Some((None, Load::Follow)),
+            }
+        );
+    }
+
+    /// An edit sought by name whose read failed is read again as other
+    /// failed reads are, rather than waiting on a page that never comes; a
+    /// later page refused because the edits changed starts over from the
+    /// first, and any other refusal is shown where it happened.
+    #[test]
+    fn sought_and_later_edit_pages_recover_from_failed_reads() {
+        use super::super::tests::live_runtime;
+
+        let (mut runtime, _handle) = live_runtime(crate::agent::Provider::Claude, Vec::new());
+        let reported = summary(9, &[("a.rs", 9)]);
+        runtime.changes.show();
+        runtime.changes.select_edit(key("a.rs"), "edit".into());
+        runtime.changes.edits_followed = Some((Some(9), 9));
+        let id = runtime.changes.request(Read::Edits, Load::Shown);
+        assert!(
+            !runtime
+                .changes
+                .receive(id, Err("Chat is disconnected".into()))
+        );
+        assert_eq!(
+            runtime.changes.due(&reported, Follow::Shown).edits,
+            Some((None, Load::Follow))
+        );
+
+        let cursor = chat::FilePatchCursor {
+            ordinal: 32,
+            file_index: 0,
+            offset: 0,
+        };
+        let refused = |id: u64, revision: u64, error: &str| {
+            chat::FileChangeReply::Patches(chat::FileChangePage {
+                request_id: id,
+                key: key("a.rs"),
+                revision,
+                patches: Vec::new(),
+                next: None,
+                error: Some(error.into()),
+            })
+        };
+        runtime.changes.seek = None;
+        runtime.changes.patch_cursor = Some(cursor.clone());
+        runtime.changes.patch_revision = 9;
+        let id = runtime.changes.request(Read::Edits, Load::Shown);
+        assert!(runtime.changes.receive(
+            id,
+            Ok(refused(
+                id,
+                9,
+                "Patch continuation does not name a cached edit"
+            ))
+        ));
+        assert!(!runtime.changes.edits_restart);
+
+        runtime.changes.patch_cursor = Some(cursor);
+        runtime.changes.patch_revision = 9;
+        let id = runtime.changes.request(Read::Edits, Load::Follow);
+        assert!(
+            runtime
+                .changes
+                .receive(id, Ok(refused(id, 10, "Reported edits changed")))
+        );
+        assert!(runtime.changes.edits_restart);
+        assert_eq!(
+            runtime.changes.due(&reported, Follow::Answered).edits,
+            Some((None, Load::Follow))
+        );
+    }
+
     #[test]
     fn trying_more_files_again_sends_the_failed_page_cursor() {
         use super::super::{
@@ -2321,8 +2444,8 @@ mod tests {
             .as_widget()
             .a11y_nodes(layout, &tree, Cursor::Unavailable);
         assert!(button_bounds(&accessible, "More files").is_none());
-        assert!(button_bounds(&accessible, "First files").is_some());
-        let retry = button_bounds(&accessible, "Try loading files again").unwrap();
+        assert!(button_bounds(&accessible, "Back to first files").is_some());
+        let retry = button_bounds(&accessible, "Try again loading files").unwrap();
         let mut messages = Vec::new();
         click(
             &mut panel,

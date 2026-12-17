@@ -22582,6 +22582,7 @@ impl Cagents {
                                 runtime.release_transcript_caches();
                             }
                             runtime.retarget(target);
+                            runtime.changes.reconnected();
                             runtime.connection = Connection::Live(handle);
                             runtime.model_picker = None;
                             runtime.close_account_picker();
