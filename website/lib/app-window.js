@@ -90,8 +90,8 @@ export const PROVIDERS = {
 // windows, named as each provider reports them: the status bar shows one chip
 // per provider, and the composer the account its chat runs on.
 export const ACCOUNTS = {
-  work: { provider: "claude", name: "Work", plan: "Max", windows: [["Session", 0.41, "Resets in 2h 14m · 16:30"], ["Weekly", 0.59, "Resets in 2d 19h · Thu 09:00"], ["Weekly · Opus", 0.72, "Resets in 2d 19h · Thu 09:00"]] },
-  personal: { provider: "claude", name: "Personal", plan: "Pro", windows: [["Session", 0.88, "Resets in 4h 02m · 18:18"], ["Weekly", 0.81, "Resets in 5d 3h · Sun 17:00"]] },
+  work: { provider: "claude", name: "Work", plan: "Team", windows: [["Session", 0.41, "Resets in 2h 14m · 16:30"], ["Weekly", 0.59, "Resets in 2d 19h · Thu 09:00"], ["Weekly · Opus", 0.72, "Resets in 2d 19h · Thu 09:00"]] },
+  personal: { provider: "claude", name: "Personal", plan: "Max", windows: [["Session", 0.88, "Resets in 4h 02m · 18:18"], ["Weekly", 0.81, "Resets in 5d 3h · Sun 17:00"]] },
   chatgpt: { provider: "codex", name: "ChatGPT", plan: "Pro", windows: [["5h window", 0.92, "Resets in 1h 40m · 15:56"], ["Weekly", 0.65, "Resets in 3d 21h · Fri 11:00"]] },
   google: { provider: "antigravity", name: "Google", plan: "Pro", windows: [["Claude and GPT models · 5-hour", 0.86, "Resets in 2h 59m · 17:15"]] },
   muse: { provider: "muse", name: "Muse", windows: [] },
@@ -133,7 +133,7 @@ function accountChip(key, { interactive }) {
   if (!interactive) return `<span class="a-stat">${inner}</span>`;
   return `<span class="a-pick a-up"><button type="button" class="a-stat" aria-haspopup="dialog" aria-expanded="false" aria-label="${escapeHtml(label)}" data-menu="account">${inner}</button>
         <div class="a-menu a-account" role="dialog" aria-label="${escapeHtml(`${owner} allowance`)}" tabindex="-1" hidden>
-          <p class="a-account-head">${i(account.provider)}<span><b>${escapeHtml(provider)}</b>${account.name === provider ? "" : `<small>${escapeHtml(account.name)}</small>`}</span>${account.plan ? `<span class="a-tier">${escapeHtml(account.plan)}</span>` : ""}</p>${account.windows.length ? account.windows.map(allowance).join("") : `<p class="a-dim">${escapeHtml(PROVIDERS[account.provider].name)} doesn't report its limits.</p>`}
+          <p class="a-account-head">${i(account.provider)}<span><b>${escapeHtml(provider)}</b>${account.name === provider ? "" : `<small>${escapeHtml(account.name)}</small>`}</span>${account.plan ? `<span class="a-tier">${escapeHtml(account.plan)}</span>` : ""}</p>${account.windows.length ? account.windows.map(allowance).join("") : `<p class="a-dim">${escapeHtml(PROVIDERS[account.provider].name)} does not report its usage limits.</p>`}
         </div></span>`;
 }
 
