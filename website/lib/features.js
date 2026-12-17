@@ -60,10 +60,10 @@ export const features = {
     group: "Agents",
     icon: "accounts",
     title: "Use several Claude Code and Codex accounts together · cagents",
-    description: "Sign in to as many Claude Code and Codex accounts as you have, see each one's session and weekly allowance, and let cagents move to another when one runs out.",
+    description: "Sign in to as many Claude Code and Codex accounts as you have, see what's left of each one's session and week, and let cagents move to another when one runs out.",
     screenshot: "accounts",
     highlights: [
-      "Session and weekly allowance for every login",
+      "Session and week left on every login, and a warning before one runs out",
       "Automatic moves to another account when one runs out",
       "Pin an account to a conversation or a project",
     ],
