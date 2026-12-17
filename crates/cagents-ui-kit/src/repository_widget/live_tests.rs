@@ -1709,3 +1709,31 @@ async fn external_changes_above_or_below_the_caret_move_it_only_with_its_text() 
     text(card, &mut runtime, "c\nd\nE\nf\n").await;
     assert_eq!(caret(&runtime), at(0, 1));
 }
+
+/// Lines the change leaves alone at either end are skipped before the diff,
+/// and the lines between them still keep the caret on its text: a change
+/// that shares the end of its line with the text after it, in a file with
+/// CRLF breaks, moves neither the caret nor the break it sits before.
+#[tokio::test]
+async fn changes_between_shared_lines_keep_the_caret_in_crlf_text() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("live.txt");
+    std::fs::write(&path, "head\r\nxbc\r\nkeep\r\nybc\r\ntail").unwrap();
+    let (card, mut runtime) = opened(root.path(), "live.txt").await;
+    let at = |line, column| text_editor::Cursor {
+        position: text_editor::Position { line, column },
+        selection: None,
+    };
+    if let DocumentState::Editable(document) = &mut runtime.document {
+        document.content.set_cursor(at(2, 4));
+    }
+    let changed = "head\r\nXbc\r\nkeep\r\nYbc\r\ntail";
+    write_atomically(&path, changed);
+    text(card, &mut runtime, changed).await;
+    assert_eq!(caret(&runtime), at(2, 4));
+    // A line added above, whose ending matches the line it joins.
+    let changed = "head\r\nnew bc\r\nXbc\r\nkeep\r\nYbc\r\ntail";
+    write_atomically(&path, changed);
+    text(card, &mut runtime, changed).await;
+    assert_eq!(caret(&runtime), at(3, 4));
+}

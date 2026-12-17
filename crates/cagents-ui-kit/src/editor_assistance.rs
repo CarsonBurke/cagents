@@ -287,7 +287,8 @@ impl AttachmentState {
         true
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    /// The document version the standing diagnostics were published for,
+    /// or `None` while the server has published none for this document.
     pub const fn diagnostics_version(&self) -> Option<i32> {
         self.diagnostics_version
     }

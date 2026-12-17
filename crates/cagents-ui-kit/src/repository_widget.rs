@@ -2141,7 +2141,29 @@ impl EditorDocument {
         if self.content.line_count() != old_starts.len() {
             return None;
         }
-        let input = InternedInput::new(current.as_str(), text);
+        // Only the lines between those both texts open and close with are
+        // diffed, so a change to a large file costs what it changed rather
+        // than interning every line on the UI thread.
+        let common = current
+            .bytes()
+            .zip(text.bytes())
+            .take_while(|(left, right)| left == right)
+            .count();
+        let start = current[..common].rfind('\n').map_or(0, |at| at + 1);
+        let tail = current[start..]
+            .bytes()
+            .rev()
+            .zip(text[start..].bytes().rev())
+            .take_while(|(left, right)| left == right)
+            .count();
+        // The shared ending, from just after a break both texts share.
+        let shared = &current[current.len() - tail..];
+        let tail = shared.find('\n').map_or(0, |at| tail - at - 1);
+        let skipped = old_starts.partition_point(|&line| line < start) as u32;
+        let input = InternedInput::new(
+            &current[start..current.len() - tail],
+            &text[start..text.len() - tail],
+        );
         let mut diff = Diff::compute(Algorithm::Histogram, &input);
         diff.postprocess_lines(&input);
         let hunks = diff.hunks().collect::<Vec<_>>();
@@ -2182,10 +2204,10 @@ impl EditorDocument {
         // Last first, so each earlier change is still where the diff found it.
         for hunk in hunks.into_iter().rev() {
             let (mut removed, mut added) = (
-                offset(&old_starts, &current, hunk.before.start)
-                    ..offset(&old_starts, &current, hunk.before.end),
-                offset(&new_starts, text, hunk.after.start)
-                    ..offset(&new_starts, text, hunk.after.end),
+                offset(&old_starts, &current, skipped + hunk.before.start)
+                    ..offset(&old_starts, &current, skipped + hunk.before.end),
+                offset(&new_starts, text, skipped + hunk.after.start)
+                    ..offset(&new_starts, text, skipped + hunk.after.end),
             );
             // Within the changed lines, only the bytes that differ, so a
             // caret on a line edited elsewhere keeps its column.
@@ -5159,7 +5181,7 @@ impl RepositoryRuntime {
         if self.descriptor.selected_file.is_some() {
             if matches!(self.document, DocumentState::Editable(_)) {
                 self.document_reload_pending = true;
-                return Task::none();
+                return self.reload_changed_document(card);
             }
             return self.initial_load(card);
         }
@@ -7933,12 +7955,21 @@ impl RepositoryRuntime {
     }
 
     fn can_apply_markdown_mode(&self, preview: bool) -> bool {
-        !self.is_saving()
-            && match &self.document {
-                DocumentState::Editable(_) => true,
-                DocumentState::Image { .. } => preview,
-                _ => false,
-            }
+        !self.is_saving() && self.offers_markdown_mode(preview)
+    }
+
+    /// Whether the open file has the mode at all, which a save or a Reload
+    /// of the buffer on screen only holds still rather than takes away: the
+    /// toolbar keeps showing the mode the reader is in meanwhile.
+    fn offers_markdown_mode(&self, preview: bool) -> bool {
+        match &self.document {
+            DocumentState::Editable(_)
+            | DocumentState::Loading {
+                predecessor: Some(_),
+            } => true,
+            DocumentState::Image { .. } => preview,
+            _ => false,
+        }
     }
 
     /// Why the open file cannot switch to `basis` in place, as the toolbar's
@@ -9331,10 +9362,18 @@ impl RepositoryRuntime {
                 let card = identity.card;
                 // A reload of a kept buffer carries that buffer's own history.
                 let opening = matches!(self.document, DocumentState::Loading { predecessor: None });
+                // A Reload the buffer on screen takes as an edit: the read is
+                // now the version on disk its device saves are held against.
+                let kept = matches!(&self.document, DocumentState::Loading { predecessor: Some(document) }
+                    if matches!(&result, Ok(LoadedFile { source, content: FileContent::Editable { .. } })
+                        if *source == document.source));
                 let task = self.update_inner(RepositoryAction::FileLoaded { identity, result });
                 self.original_read_attested = attested;
                 if attested && let DocumentState::Editable(document) = &mut self.document {
                     document.device_revision = device_revision;
+                    if kept {
+                        document.settle_unconfirmed(device_revision);
+                    }
                     document.local_history_revision = local_revision;
                     document.set_editorconfig(editorconfig);
                     if opening
@@ -9443,9 +9482,13 @@ impl RepositoryRuntime {
                         }
                         _ => None,
                     };
+                    // Git may have moved what the buffer is compared against,
+                    // which is why the reader asked for a fresh read.
+                    self.drop_mutable_diffs();
                     return Task::batch([
                         line.unwrap_or_else(Task::none),
                         self.restore_visible_scroll(),
+                        self.ensure_current_diff(identity.card),
                         self.markdown_task(identity.card),
                         self.diagram_task(identity.card),
                     ]);
@@ -13283,7 +13326,7 @@ pub fn selected_file_toolbar_mapped_with<'a, M: 'a>(
     .selected(
         runtime.source_surface == SourceSurface::Editor
             && (!editable || !editing)
-            && (file_information || runtime.can_apply_markdown_mode(true)),
+            && (file_information || runtime.offers_markdown_mode(true)),
     )
     .on_press_maybe(
         (if file_information {
@@ -13308,7 +13351,7 @@ pub fn selected_file_toolbar_mapped_with<'a, M: 'a>(
         preview.id(focus_restore_id(card))
     };
     let edit = icon_button(Icon::Edit, "Edit file")
-        .selected(editable && editing && runtime.can_apply_markdown_mode(false))
+        .selected(editable && editing)
         .on_press_maybe(runtime.can_apply_markdown_mode(false).then(|| {
             RepositoryAction::ApplyMarkdownMode {
                 card,

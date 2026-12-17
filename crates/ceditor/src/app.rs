@@ -242,6 +242,9 @@ struct Tab {
     mutation: Option<MutationKind>,
     snapshot_loading: bool,
     snapshot_refresh_pending: bool,
+    /// The language server had the file when a Reload that keeps the buffer
+    /// on screen closed it, and reopens it once the read lands.
+    lsp_reopening: bool,
     /// Closing waits on the save started for it, and finishes when it lands.
     close_when_saved: bool,
     /// The pull request review behind the sidebar's Pull requests panel. It
@@ -2089,6 +2092,7 @@ impl Editor {
             note: untitled,
             attachment: AttachmentState::default(),
             lsp_error: None,
+            lsp_reopening: false,
             mutation,
             snapshot_loading: false,
             snapshot_refresh_pending: false,
@@ -2910,6 +2914,8 @@ impl Editor {
 
     fn close_document(&mut self, id: CardId) {
         if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) {
+            tab.lsp_reopening =
+                tab.attachment.document.is_some() && tab.runtime.retains_reload_buffer();
             tab.attachment.close_document(&mut self.lsp);
             tab.runtime.set_lsp_document(None);
             tab.attachment.invalidate_answers();
@@ -5959,12 +5965,15 @@ impl Application for Editor {
             } else {
                 0
             };
-            // Reserved for as long as a language server has the file, so
-            // diagnostics arriving or clearing as the reader types and saves
-            // don't grow and shrink the editor above it.
+            // Reserved for as long as a language server has the file, and
+            // through a Reload that keeps the buffer on screen while the
+            // server reopens it, so diagnostics arriving or clearing as the
+            // reader types, saves and reloads don't grow and shrink the
+            // editor above it.
             if completions != 0
                 || !tab.attachment.results.diagnostics.is_empty()
                 || tab.attachment.document.is_some()
+                || (tab.lsp_reopening && tab.runtime.retains_reload_buffer())
             {
                 let mut results = Vec::new();
                 for index in 0..completions {
@@ -6017,7 +6026,12 @@ impl Application for Editor {
                     );
                 }
                 if results.is_empty() {
-                    results.push(design::caption("No problems").into());
+                    // Only a publication says the file is clean; until the
+                    // server sends one, the reserved space claims nothing.
+                    let published = tab.attachment.diagnostics_version().is_some();
+                    results.push(
+                        design::caption(if published { "No problems" } else { "Problems" }).into(),
+                    );
                 }
                 if stale {
                     // Say so where the rows are, rather than only refusing the
