@@ -1807,7 +1807,7 @@ mod tests {
         assert_eq!(headline(&two, now).as_deref(), Some("2 missed"));
         // A sidebar row says only what runs by itself.
         assert_eq!(row_headline([&only, &two], now), None);
-        assert_eq!(row_headline([&schedule, &two], now), Some(label));
+        assert_eq!(row_headline([&schedule, &two], now), Some(label.clone()));
 
         let (mut runtime, _handle) = super::super::prepared_runtime_for_test(&[]);
         let snapshot = Arc::make_mut(&mut runtime.snapshot);
