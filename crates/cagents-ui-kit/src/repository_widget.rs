@@ -3874,6 +3874,10 @@ pub struct RepositoryRuntime {
     find_input_focused: bool,
     last_editor_input: EditorInput,
     reload_input: Option<EditorInput>,
+    /// What the reader typed while a Reload read the file under the buffer
+    /// it keeps on screen, and everything they did after it, replayed in
+    /// order once the read lands, so nothing typed meanwhile is lost.
+    reload_typing: Vec<text_editor::Action>,
     replace_open: bool,
     replace_query: String,
     toolbar_overflow_open: bool,
@@ -4142,6 +4146,7 @@ impl RepositoryRuntime {
             find_input_focused: false,
             last_editor_input: EditorInput::Source,
             reload_input: None,
+            reload_typing: Vec::new(),
             replace_open: false,
             replace_query: String::new(),
             toolbar_overflow_open: false,
@@ -5095,11 +5100,13 @@ impl RepositoryRuntime {
             // the one it was told about.
             self.index_mutation_in_flight = false;
             // The same path there names another file, which no Reload of
-            // this buffer may take as an edit of it.
+            // this buffer may take as an edit of it, and whose place, view
+            // and history are its own.
             if matches!(self.document, DocumentState::Editable(_)) {
                 self.push_lsp_close();
                 self.document = DocumentState::None;
             }
+            self.selected = None;
         }
         self.descriptor = view;
         self.retained_viewports.clear();
@@ -5192,17 +5199,18 @@ impl RepositoryRuntime {
     /// open buffer or changing the identity of its loads and saves.
     pub fn refresh_after_mutation(&mut self, card: CardId) -> Task<RepositoryAction> {
         // A file pane lists no files, so there is no status to refresh, and
-        // no file list would ever arrive to settle one: a pending refresh would stay pending and reopen the
-        // file, caret, history and all, after every later save. What the
-        // mutation may have done to the file itself, such as a discard, is
-        // read in the background and taken as an edit like any other change
-        // on disk.
+        // no file list would ever arrive to settle one: a pending refresh
+        // would stay pending and reopen the file, caret, history and all,
+        // after every later save. What the mutation may have done to the
+        // file itself, such as a discard, is read in the background and
+        // taken as an edit like any other change on disk.
         if self.descriptor.selected_file.is_some() {
             if matches!(self.document, DocumentState::Editable(_)) {
                 self.document_reload_pending = true;
                 // A comparison it shows against the index or `HEAD` may have
                 // moved with the mutation; the one on screen stays until
                 // Git's replaces it.
+                self.retain_displayed_diff();
                 self.drop_mutable_diffs();
                 return Task::batch([
                     self.reload_changed_document(card),
@@ -5212,6 +5220,15 @@ impl RepositoryRuntime {
             return self.initial_load(card);
         }
         self.mutation_refresh_pending = true;
+        self.retain_displayed_diff();
+        // Resolved branch ranges and commits name immutable objects.
+        self.drop_mutable_diffs();
+        self.initial_load(card)
+    }
+
+    /// Keeps the shown comparison against something Git may since have
+    /// changed on screen until Git's answer replaces it.
+    fn retain_displayed_diff(&mut self) {
         if let Some(path) = self.selected.as_ref().map(|file| file.path.clone())
             && let Some(index) = self.diffs.iter().position(|(basis, state)| {
                 *basis == self.diff_basis
@@ -5227,9 +5244,6 @@ impl RepositoryRuntime {
                 restyle: false,
             });
         }
-        // Resolved branch ranges and commits name immutable objects.
-        self.drop_mutable_diffs();
-        self.initial_load(card)
     }
 
     /// Drops the comparisons Git may since have changed.
@@ -5742,7 +5756,11 @@ impl RepositoryRuntime {
     }
 
     fn current_selection_scope(&self) -> Option<FindScope> {
-        let DocumentState::Editable(document) = &self.document else {
+        let (DocumentState::Editable(document)
+        | DocumentState::Loading {
+            predecessor: Some(document),
+        }) = &self.document
+        else {
             return None;
         };
         let cursor = document.content.selected_cursor();
@@ -5893,6 +5911,63 @@ impl RepositoryRuntime {
         let target = self.loaded_focus_target(card)?;
         self.pending_editor_focus = None;
         Some(target)
+    }
+
+    /// Puts the open buffer's caret and view where the pending navigation
+    /// names, when it names the open file, answering whether it did.
+    fn apply_pending_editor_navigation(&mut self) -> bool {
+        let Some((path, editor)) = self.pending_editor_navigation.take() else {
+            return false;
+        };
+        let DocumentState::Editable(document) = &mut self.document else {
+            return false;
+        };
+        if !self.selected.as_ref().is_some_and(|file| file.path == path) {
+            return false;
+        }
+        let position = |position: crate::model::EditorPosition| text_editor::Position {
+            line: position.line,
+            column: position.column,
+        };
+        document.content.set_cursor(text_editor::Cursor {
+            position: position(editor.caret),
+            selection: editor.selection.map(position),
+        });
+        self.viewports.editor = text_editor::ScrollPosition {
+            line: editor.scroll_line,
+            vertical: editor.scroll_vertical,
+            horizontal: editor.scroll_horizontal,
+        };
+        // A navigation names the place to read.
+        self.viewports.editor_moved = true;
+        true
+    }
+
+    /// Plays what the reader typed during a Reload into the buffer the read
+    /// landed in, as if typed now: each action at the caret the read carried
+    /// through, in order.
+    fn replay_reload_typing(&mut self, card: CardId) -> Task<RepositoryAction> {
+        let typing = std::mem::take(&mut self.reload_typing);
+        Task::batch(
+            typing
+                .into_iter()
+                .map(|action| self.update_inner(RepositoryAction::EditorAction { card, action }))
+                .collect::<Vec<_>>(),
+        )
+    }
+
+    /// Whether the buffer a Reload keeps on screen holds something the file
+    /// on disk does not: unsaved edits, a disk problem, or typing that waits
+    /// for the read. A read that cannot replace such a buffer leaves it, and
+    /// nothing may navigate it away meanwhile. A clean one is only the file
+    /// being read, and blocks nothing.
+    fn reload_holds_edits(&self) -> bool {
+        matches!(
+            &self.document,
+            DocumentState::Loading {
+                predecessor: Some(document)
+            } if document.holds_edits()
+        ) || !self.reload_typing.is_empty()
     }
 
     /// Whether the pending explicit Reload still owns its predecessor.
@@ -8089,12 +8164,7 @@ impl RepositoryRuntime {
         self.has_editor_recovery()
             || self.is_dirty()
             || self.is_saving()
-            || matches!(
-                &self.document,
-                DocumentState::Loading {
-                    predecessor: Some(_)
-                }
-            )
+            || self.reload_holds_edits()
             || matches!(&self.document, DocumentState::Editable(document) if document.durability_warning().is_some())
     }
 
@@ -9439,6 +9509,11 @@ impl RepositoryRuntime {
                             source,
                             content: FileContent::ReadOnly(reason),
                         }) => read_only_detail(source, reason),
+                        Ok(LoadedFile {
+                            content: FileContent::Editable { .. },
+                            ..
+                        }) => "The link now points to a different file; Reload again to open it."
+                            .into(),
                         Ok(_) => "The file no longer opens as editable text.".into(),
                     };
                     let DocumentState::Loading { predecessor } = &mut self.document else {
@@ -9463,7 +9538,8 @@ impl RepositoryRuntime {
                     self.pending_fragment = None;
                     self.push_lsp_open(&identity.worktree);
                     self.refresh_find_matches();
-                    return self.restore_visible_scroll();
+                    let typing = self.replay_reload_typing(identity.card);
+                    return Task::batch([self.restore_visible_scroll(), typing]);
                 }
                 // A Reload of the buffer it kept on screen takes the file's
                 // text as an edit of that buffer, as a change on disk is
@@ -9494,13 +9570,19 @@ impl RepositoryRuntime {
                     // the reloaded text, so the edits themselves go unsaid.
                     drop(document.reload_from_disk(text, content_hash));
                     self.document = DocumentState::Editable(document);
-                    // The buffer already shows the place a reopen keeps.
-                    self.pending_editor_navigation = None;
                     self.pending_editor_focus = Some(identity.clone());
-                    self.pending_fragment = None;
                     self.push_lsp_open(&identity.worktree);
                     self.dismiss_editor_results();
                     self.refresh_find_matches();
+                    // The buffer already shows its place; a place asked for
+                    // during the read, such as a visit from history, moves it.
+                    if self.apply_pending_editor_navigation()
+                        && let DocumentState::Editable(document) = &mut self.document
+                    {
+                        document
+                            .content
+                            .restore_scroll_position(self.viewports.editor);
+                    }
                     let line = match self.pending_line.take() {
                         Some((path, line, column)) if path == identity.path => {
                             self.set_surface_mode(SourceSurface::Editor, MarkdownMode::Edit);
@@ -9508,16 +9590,35 @@ impl RepositoryRuntime {
                         }
                         _ => None,
                     };
-                    // Git may have moved what the buffer is compared against,
-                    // which is why the reader asked for a fresh read.
-                    self.drop_mutable_diffs();
+                    let fragment = self
+                        .pending_fragment
+                        .take()
+                        .map_or_else(Task::none, |fragment| {
+                            self.preview_fragment(identity.card, &fragment)
+                        });
+                    let typing = self.replay_reload_typing(identity.card);
+                    // The open asked Git again for the comparison it kept on
+                    // screen, as the reader asked for a fresh read.
                     return Task::batch([
                         line.unwrap_or_else(Task::none),
                         self.restore_visible_scroll(),
                         self.ensure_current_diff(identity.card),
                         self.markdown_task(identity.card),
                         self.diagram_task(identity.card),
+                        fragment,
+                        typing,
                     ]);
+                }
+                // A kept buffer this read does not continue goes the way any
+                // replaced buffer goes; nothing typed into it is waiting.
+                if matches!(
+                    self.document,
+                    DocumentState::Loading {
+                        predecessor: Some(_)
+                    }
+                ) {
+                    self.pending_diff_source = None;
+                    self.clear_find();
                 }
                 // Captured coordinates belong to the old buffer, even when
                 // both documents have revision zero. Keep an active scope so
@@ -9648,31 +9749,14 @@ impl RepositoryRuntime {
                         DocumentState::Failed { path, message }
                     }
                 };
-                if let DocumentState::Editable(document) = &mut self.document {
+                if matches!(self.document, DocumentState::Editable(_)) {
                     self.pending_editor_focus = loaded_focus;
-                    if let Some((path, editor)) = self.pending_editor_navigation.take()
-                        && self.selected.as_ref().is_some_and(|file| file.path == path)
-                    {
-                        let position =
-                            |position: crate::model::EditorPosition| text_editor::Position {
-                                line: position.line,
-                                column: position.column,
-                            };
-                        document.content.set_cursor(text_editor::Cursor {
-                            position: position(editor.caret),
-                            selection: editor.selection.map(position),
-                        });
-                        self.viewports.editor = text_editor::ScrollPosition {
-                            line: editor.scroll_line,
-                            vertical: editor.scroll_vertical,
-                            horizontal: editor.scroll_horizontal,
-                        };
-                        // A navigation names the place to read.
-                        self.viewports.editor_moved = true;
+                    self.apply_pending_editor_navigation();
+                    if let DocumentState::Editable(document) = &mut self.document {
+                        document
+                            .content
+                            .restore_scroll_position(self.viewports.editor);
                     }
-                    document
-                        .content
-                        .restore_scroll_position(self.viewports.editor);
                 }
                 let mut line_task = Task::none();
                 if let Some((path, line, column)) = self.pending_line.take()
@@ -9959,11 +10043,33 @@ impl RepositoryRuntime {
                     predecessor: Some(document),
                 } = &mut self.document
                 {
-                    if self.source_surface == SourceSurface::Editor
-                        && self.markdown_mode != MarkdownMode::Preview
-                        && !matches!(action, text_editor::Action::Edit(_))
+                    if self.source_surface != SourceSurface::Editor
+                        || self.markdown_mode == MarkdownMode::Preview
                     {
-                        let _ = document.apply(action);
+                        return Task::none();
+                    }
+                    // Once something is typed, what follows it waits too,
+                    // so the replay is the reader's input in its order.
+                    if matches!(action, text_editor::Action::Edit(_))
+                        || !self.reload_typing.is_empty()
+                    {
+                        self.reload_typing.push(action);
+                        return Task::none();
+                    }
+                    let moved = !matches!(action, text_editor::Action::Scroll { .. });
+                    let cleared = matches!(action, text_editor::Action::ClearSelection);
+                    let _ = document.apply(action);
+                    if moved {
+                        if !cleared {
+                            // The read restores the input it began with;
+                            // the reader has since come back to the buffer.
+                            self.last_editor_input = EditorInput::Source;
+                            self.reload_input = Some(EditorInput::Source);
+                        }
+                        self.dismiss_editor_results();
+                        if self.find_open {
+                            self.find_selection_candidate = self.current_selection_scope();
+                        }
                     }
                     return Task::none();
                 }
@@ -11501,7 +11607,20 @@ impl RepositoryRuntime {
         // is read, and takes the read as an edit of it, so the caret,
         // selection, view and history stay with their text. Only one that
         // holds edits also survives a read that cannot replace it.
-        let retain_buffer = reopening && matches!(&self.document, DocumentState::Editable(_));
+        let retain_buffer = reopening
+            && matches!(
+                &self.document,
+                DocumentState::Editable(_)
+                    | DocumentState::Loading {
+                        predecessor: Some(_)
+                    }
+            );
+        if retain_buffer {
+            // The kept buffer already shows the reader's place.
+            self.pending_editor_navigation = None;
+        } else {
+            self.reload_typing.clear();
+        }
         // A retained Reload proposes replacement; its Find state still belongs
         // to the predecessor if the disk read fails. Close only the protocol.
         if retain_buffer {
@@ -11514,6 +11633,9 @@ impl RepositoryRuntime {
         self.original_read_attested = false;
         self.reload_input = retain_buffer.then_some(self.last_editor_input);
         let predecessor = match std::mem::replace(&mut self.document, DocumentState::None) {
+            DocumentState::Loading {
+                predecessor: Some(document),
+            } if retain_buffer => Some(document),
             DocumentState::Editable(mut document) if retain_buffer => {
                 // Its old-generation callback can never be admitted after
                 // Reload. Retain finished previews, not a permanently busy slot.
@@ -11526,6 +11648,10 @@ impl RepositoryRuntime {
             _ => None,
         };
         let retained_source = predecessor.as_ref().map(|document| document.source.clone());
+        // A kept buffer keeps the comparison it shows until Git answers again.
+        if predecessor.is_some() {
+            self.retain_displayed_diff();
+        }
         self.document = DocumentState::Loading { predecessor };
         self.disk_comparison = None;
         self.diffs.clear();
@@ -11998,18 +12124,26 @@ impl RepositoryRuntime {
     }
 
     fn rejects_reload_replacement(&self, result: &Result<LoadedFile, FileIoError>) -> bool {
-        matches!(
-            &self.document,
-            DocumentState::Loading {
-                predecessor: Some(document)
-            } if document.holds_edits()
-        ) && !matches!(
+        let DocumentState::Loading {
+            predecessor: Some(document),
+        } = &self.document
+        else {
+            return false;
+        };
+        let editable = matches!(
             result,
             Ok(LoadedFile {
                 content: FileContent::Editable { .. },
                 ..
             })
-        )
+        );
+        let continued = matches!(result, Ok(LoadedFile {
+            source,
+            content: FileContent::Editable { .. },
+        }) if *source == document.source);
+        // Typing that waits for the read lands only on the buffer it was
+        // typed into.
+        (document.holds_edits() && !editable) || (!self.reload_typing.is_empty() && !continued)
     }
 
     fn next_identity(&mut self, card: CardId, path: PathBuf) -> AsyncIdentity {

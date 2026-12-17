@@ -246,6 +246,9 @@ struct Tab {
     /// the file closes, so diagnostics clearing and returning as the reader
     /// types, saves and reloads don't grow and shrink the editor above it.
     problems_shown: bool,
+    /// The file the language server was last given, which a Reload that
+    /// keeps its buffer gives it again.
+    lsp_path: Option<PathBuf>,
     /// Closing waits on the save started for it, and finishes when it lands.
     close_when_saved: bool,
     /// The pull request review behind the sidebar's Pull requests panel. It
@@ -2094,6 +2097,7 @@ impl Editor {
             attachment: AttachmentState::default(),
             lsp_error: None,
             problems_shown: false,
+            lsp_path: None,
             mutation,
             snapshot_loading: false,
             snapshot_refresh_pending: false,
@@ -2865,6 +2869,12 @@ impl Editor {
                     // The intent names the file the bytes belong to. A link's
                     // buffer is the target, which is not the row that was clicked.
                     self.close_document(id);
+                    if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id)
+                        && tab.lsp_path.as_ref() != Some(&absolute_path)
+                    {
+                        tab.problems_shown = false;
+                        tab.lsp_path = Some(absolute_path.clone());
+                    }
                     if !self.language_server_assistance {
                         continue;
                     }
@@ -2910,7 +2920,18 @@ impl Editor {
                         tab.attachment.save_document(&mut self.lsp, &text);
                     }
                 }
-                LspIntent::Close => self.close_document(id),
+                LspIntent::Close => {
+                    // A Reload that keeps the buffer gives the server the
+                    // same file again once it is read; anything else closes
+                    // the file the panel was for.
+                    if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id)
+                        && !tab.runtime.retains_reload_buffer()
+                    {
+                        tab.problems_shown = false;
+                        tab.lsp_path = None;
+                    }
+                    self.close_document(id);
+                }
             }
         }
         Task::batch([autosave, working_diff])
@@ -2918,10 +2939,6 @@ impl Editor {
 
     fn close_document(&mut self, id: CardId) {
         if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) {
-            // A Reload that keeps the buffer reopens the same file.
-            if !tab.runtime.retains_reload_buffer() {
-                tab.problems_shown = false;
-            }
             tab.attachment.close_document(&mut self.lsp);
             tab.runtime.set_lsp_document(None);
             tab.attachment.invalidate_answers();
@@ -5973,9 +5990,12 @@ impl Application for Editor {
             };
             // A file with no problems gives the panel no room; one that has
             // had some keeps it until the file closes.
+            // A Reload that lands as something other than text leaves no
+            // file for the panel to be about.
             if completions != 0
                 || !tab.attachment.results.diagnostics.is_empty()
-                || tab.problems_shown
+                || (tab.problems_shown
+                    && (tab.attachment.document.is_some() || tab.runtime.retains_reload_buffer()))
             {
                 let mut results = Vec::new();
                 for index in 0..completions {
@@ -10532,6 +10552,27 @@ mod tests {
         let tab = app.tab(id).unwrap();
         assert!(tab.runtime.retains_reload_buffer());
         assert!(tab.attachment.document.is_none());
+        assert!(tab.problems_shown);
+        // The read lands and the server is given the same file again: the
+        // panel keeps its room while the server checks it.
+        drop(
+            app.update(Message::Repository(RepositoryAction::FileLoaded {
+                identity: AsyncIdentity {
+                    card: id,
+                    worktree: directory.path().to_path_buf(),
+                    path: "a.rs".into(),
+                    generation: 2,
+                },
+                result: cagents_ui_kit::editor::load_file(
+                    directory.path(),
+                    Path::new("a.rs"),
+                    cagents_ui_kit::editor::PdfTone::Original,
+                ),
+            })),
+        );
+        let tab = app.tab(id).unwrap();
+        assert!(!tab.runtime.retains_reload_buffer());
+        assert!(tab.attachment.document.is_some());
         assert!(tab.problems_shown);
     }
 
