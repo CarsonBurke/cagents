@@ -1,5 +1,6 @@
 use super::*;
 use crate::automation_ui::{Action, Effect, TargetChoice, openable_run_agent};
+use cosmic::iced::futures::SinkExt;
 
 pub(super) mod transport;
 
@@ -50,18 +51,40 @@ fn automation_reply(
     }
 }
 
-/// How often a visible Automations pane reads what it shows again.
-const AUTOMATION_POLL: Duration = Duration::from_secs(5);
+/// How long a visible Automations pane waits to read again after `failures`
+/// reads in a row failed: two seconds, doubling, at most a minute.
+fn automation_retry(failures: u32) -> Duration {
+    Duration::from_secs(2)
+        .saturating_mul(1 << failures.saturating_sub(1).min(5))
+        .min(Duration::from_secs(60))
+}
 
 impl Cagents {
-    /// Only an Automations pane the user can see, in a focused window, keeps
-    /// its list, automation, runs and receipts current.
+    /// A visible Automations pane reads its list, automation, runs and
+    /// receipts again when the daemon says they changed, once nothing holds
+    /// the read back, rather than every few seconds. A pane out of sight
+    /// reads what changed when it comes back into view.
     pub(super) fn automation_subscription(&self) -> Subscription<Message> {
-        if self.refresh_ui.focused && !self.modal_is_open() && self.automations_visible() {
-            cosmic::iced::time::every(AUTOMATION_POLL).map(|_| Message::AutomationUi(Action::Tick))
-        } else {
-            Subscription::none()
+        if self.modal_is_open() || !self.automations_visible() || !self.automation_ui.read_owed() {
+            return Subscription::none();
         }
+        match self.automation_ui.read_failures() {
+            // Starts, and so reads, each time a change is owed and can be read.
+            0 => Subscription::run_with("automations-changed", |_| {
+                iced::stream::channel(1, async |mut output| {
+                    let _ = output.send(Action::Tick).await;
+                    std::future::pending::<()>().await;
+                })
+            })
+            .map(Message::AutomationUi),
+            failures => cosmic::iced::time::every(automation_retry(failures))
+                .map(|_| Message::AutomationUi(Action::Tick)),
+        }
+    }
+
+    /// The daemon says automations, their runs or their receipts changed.
+    pub(super) fn automations_changed(&mut self) {
+        self.automation_ui.changed();
     }
 
     fn automations_visible(&self) -> bool {
@@ -70,15 +93,6 @@ impl Cagents {
                 && card.existence.is_open()
                 && self.workspace.visibility(card.id) == Some(VisibilityClass::Visible)
         })
-    }
-
-    /// Coming back to the window reads a visible Automations pane at once,
-    /// rather than at the poll's next turn.
-    pub(super) fn automations_focus_regained(&mut self) -> Task<Message> {
-        if self.modal_is_open() || !self.automations_visible() {
-            return Task::none();
-        }
-        self.update_automation_ui(Action::Tick)
     }
 
     fn refresh_automation_choices(&mut self) {
@@ -132,7 +146,7 @@ impl Cagents {
 
     /// Opens the Automations pane on automation `id`, from elsewhere in the
     /// window. Its detail is read ahead of the list, which would hold the
-    /// selection back until it arrived; the pane's next poll reads the list.
+    /// selection back until it arrived; the list is read after it.
     /// Unsaved changes to an automation being written there
     /// wait on the pane's own dialog.
     pub(super) fn open_automation(&mut self, id: uuid::Uuid) -> Task<Message> {

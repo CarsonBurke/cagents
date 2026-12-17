@@ -550,7 +550,11 @@ pub const WORKSPACE_SEQUENCE_PROTOCOL: u16 = 279;
 /// keeping their tags: the Permission reviewer is an automation, managed
 /// through `automation.json.v1`. A firing may say an agent's permission
 /// prompts started it; see `AUTOMATION_TRIGGERS`.
-pub const PROTOCOL_VERSION: u16 = 305;
+/// Version 306 appends `ServerMessage::AutomationsChanged`, which tells a
+/// window watching notifications that automations, their runs or their
+/// receipts changed, so the Automations pane reads them then rather than
+/// polling.
+pub const PROTOCOL_VERSION: u16 = 306;
 const TERMINAL_COPY_ERRORS: u16 = 297;
 pub const FILE_DOWNLOAD_PROTOCOL: u16 = 281;
 /// Version 284 appends the `ListPage` device operation and its
@@ -1705,6 +1709,9 @@ pub enum ServerMessage {
         generation: u64,
         schedule: crate::chat::Schedule,
     },
+    /// An automation, one of its runs, or what was recorded about them
+    /// changed. Notification subscribers showing automations read them again.
+    AutomationsChanged,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

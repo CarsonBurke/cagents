@@ -15622,12 +15622,12 @@ impl Cagents {
         }
         // Shown times read relative to now ("5 min ago"), so they are read
         // again as they come due. A chat and the sidebar's history keep their
-        // labels and relabel only those due; Resume, pull request comments
-        // and an ended terminal read the clock as they are drawn, so while
-        // the window is focused the same tick redraws them. (Work and the
-        // accounts keep clocks of their own.) A visible chat with times
-        // already ticks; focus adds the tick only when none does. Either way
-        // it changes nothing a workspace projection reads.
+        // labels and relabel only those due; Resume, pull request comments,
+        // Automations and an ended terminal read the clock as they are drawn,
+        // so while the window is focused the same tick redraws them. (Work
+        // and the accounts keep clocks of their own.) A visible chat with
+        // times already ticks; focus adds the tick only when none does.
+        // Either way it changes nothing a workspace projection reads.
         if self.refresh_ui.focused || visible().any(|runtime| runtime.stamps_change_at.is_some()) {
             subscriptions.push(
                 iced::time::every(RELABEL_INTERVAL).map(|_| Message::ChatUi(Action::RelabelTimes)),

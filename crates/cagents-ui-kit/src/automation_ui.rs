@@ -117,9 +117,11 @@ pub enum Action {
     Browse,
     /// Leaves the open run for the automation or history it was opened from.
     CloseRun,
+    /// Reads what is shown again, in the background: the daemon said
+    /// automations changed, or a read failed and is tried again.
     Tick,
-    /// Reads what is shown again at once, where a read failed: the poll
-    /// would read it too, but the person is waiting on it.
+    /// Reads what is shown again at once, where a read failed: it is tried
+    /// again by itself too, but the person is waiting on it.
     Refresh,
     More,
     Search(String),
@@ -1113,9 +1115,17 @@ pub struct State {
     launch_settings_open: Option<Uuid>,
     draft: Option<Draft>,
     discard_draft: Option<(u64, Action)>,
-    /// The list is to be read by the next poll, behind an automation opened
-    /// from elsewhere before it; see [`State::read_list_later`].
+    /// The list is to be read by the next background read, behind an
+    /// automation opened from elsewhere before it; see
+    /// [`State::read_list_later`].
     list_wanted: bool,
+    /// What is shown may be out of date: the daemon said automations
+    /// changed, a read failed, or one was set aside, since the last
+    /// background read began; see [`State::read_owed`].
+    changed: bool,
+    /// Background reads that failed in a row, for how long to wait before
+    /// trying again.
+    read_failures: u32,
     discard_generation: u64,
     confirmation: Option<Confirmation>,
     history: Vec<Firing>,
@@ -1169,11 +1179,34 @@ impl State {
         self.run.as_ref().and_then(RunRead::from_detail) == Some(read)
     }
 
-    /// Has the next poll read the list, unless one already has: for an
-    /// automation opened from elsewhere in the window, whose own read goes
-    /// first so that the list cannot hold it back.
+    /// Has the next background read read the list, unless one already has:
+    /// for an automation opened from elsewhere in the window, whose own read
+    /// goes first so that the list cannot hold it back.
     pub fn read_list_later(&mut self) {
         self.list_wanted = true;
+        self.changed = true;
+    }
+
+    /// The daemon says automations, their runs or their receipts changed,
+    /// so what is shown is read again once nothing holds that back.
+    pub fn changed(&mut self) {
+        self.changed = true;
+    }
+
+    /// Whether what is shown is to be read again with [`Action::Tick`] now:
+    /// it may be out of date, and no read is in flight, nor an editor or a
+    /// question open, which a read would wait for anyway.
+    pub fn read_owed(&self) -> bool {
+        self.changed
+            && self.pending.is_none()
+            && self.draft.is_none()
+            && self.discard_draft.is_none()
+            && self.confirmation.is_none()
+    }
+
+    /// Background reads that failed in a row since the last that succeeded.
+    pub fn read_failures(&self) -> u32 {
+        self.read_failures
     }
     pub fn has_draft(&self) -> bool {
         self.draft.is_some()
@@ -1642,7 +1675,8 @@ impl State {
                 return None;
             }
         };
-        // Only one older page is issued per Tick. If it fails or foreground
+        // Only one older page is issued per Tick; the next Tick follows
+        // while loaded runs remain to be read. If it fails or foreground
         // input supersedes it, resume below this actual loaded candidate on a
         // later Tick. It stays visible/unconfirmed and is revisited on wrap;
         // a persistently failing first row cannot starve every later row.
@@ -1974,10 +2008,28 @@ impl State {
                 ))
             ) if *sequence == expected && result.is_ok()
         );
-        // Only the poll reads the list beside an open automation; anything
-        // the person does in between settles what it owed.
+        // Only a background read reads the list beside an open automation;
+        // anything the person does in between settles what it owed.
         if !matches!(action, Action::Tick | Action::Received { .. }) {
             self.list_owed = false;
+        }
+        // A read that failed is tried again by itself, later each time it
+        // fails again; nothing else would tell the pane to.
+        let read_answered = match (&action, self.pending) {
+            (Action::Received { sequence, result }, Some((expected, pending)))
+                if *sequence == expected && !pending.command() =>
+            {
+                Some(result.is_ok())
+            }
+            _ => None,
+        };
+        match read_answered {
+            Some(true) => self.read_failures = 0,
+            Some(false) => {
+                self.read_failures = self.read_failures.saturating_add(1);
+                self.changed = true;
+            }
+            None => {}
         }
         let effect = self.apply(action);
         // A reply the view refused leaves its error to be read, not
@@ -2125,7 +2177,15 @@ impl State {
             }
             if let Pending::RefreshOlderHistory { refresh, before } = pending {
                 match result {
-                    Ok(Response::History(page)) => self.accept_older_history(refresh, before, page),
+                    Ok(Response::History(page)) => {
+                        self.accept_older_history(refresh, before, page);
+                        // The rest of the loaded runs still settling are read
+                        // by the next background read, which nothing else
+                        // would ask for.
+                        if self.history_refresh.is_some() {
+                            self.changed = true;
+                        }
+                    }
                     result => {
                         let error = result.err().unwrap_or_else(|| {
                             "The older run history reply was inconsistent".into()
@@ -2506,13 +2566,16 @@ impl State {
                 return None;
             }
             // User input owns the next request. Its sequence (or no pending
-            // request) fences off the superseded read's eventual response.
+            // request) fences off the superseded read's eventual response;
+            // what that read was for is read once the input's own is done.
             self.pending = None;
+            self.changed = true;
         }
         if matches!(action, Action::Tick) {
             if self.draft.is_some() || self.confirmation.is_some() {
                 return None;
             }
+            self.changed = false;
             // An automation opened from elsewhere in the window is read
             // before the list, which the next poll reads once, so the list
             // beside it holds every automation rather than that one.
@@ -5180,7 +5243,40 @@ mod tests {
         assert!(!state.has_draft());
     }
     #[test]
-    fn an_automation_opened_before_the_list_reads_the_list_on_the_next_poll() {
+    fn a_change_is_read_once_nothing_holds_it_back() {
+        let mut state = State::default();
+        assert!(!state.read_owed());
+        state.changed();
+        assert!(state.read_owed());
+        let Some(Effect::Request { sequence, .. }) = state.update(Action::Tick) else {
+            panic!("the change is read");
+        };
+        assert!(!state.read_owed(), "a read is in flight");
+        // The person's own read sets the background one aside, which is
+        // owed again once theirs is done.
+        let Some(Effect::Request {
+            sequence: theirs, ..
+        }) = state.update(Action::Browse)
+        else {
+            panic!("browsing reads the list");
+        };
+        assert_ne!(sequence, theirs);
+        assert!(!state.read_owed());
+        state.update(Action::Received {
+            sequence: theirs,
+            result: std::sync::Arc::new(Ok(Response::Listed(Vec::new()))),
+        });
+        assert!(state.read_owed());
+        assert_eq!(state.read_failures(), 0);
+        // An open editor holds the read back until it closes.
+        state.update(Action::New);
+        assert!(state.has_draft() && !state.read_owed());
+        state.update(Action::CancelEdit);
+        assert!(state.read_owed());
+    }
+
+    #[test]
+    fn an_automation_opened_before_the_list_reads_the_list_after_it() {
         let mut state = State::default();
         let opened = automation();
         let id = opened.id;
@@ -5189,8 +5285,10 @@ mod tests {
             state.update(Action::Select(id)),
             Some(Effect::Request { request: Request::Show { id: shown }, .. }) if shown == id
         ));
+        assert!(!state.read_owed(), "the automation's own read goes first");
         state.pending = None;
         state.selected = Some(opened.clone());
+        assert!(state.read_owed(), "then the list's");
         assert!(matches!(
             state.update(Action::Tick),
             Some(Effect::Request {
@@ -9728,6 +9826,11 @@ mod tests {
                 "fresh newest rows are not requested twice"
             );
             receive_budget_page(&mut state, sequence, &before, &backend);
+            assert_eq!(
+                state.read_owed(),
+                state.history_refresh.is_some(),
+                "the next batch is read next, and only while one remains"
+            );
             assert_eq!(
                 state
                     .history

@@ -33,8 +33,10 @@ mod agent_run_retention;
 mod archived_history;
 mod automation_attention;
 mod automation_audit;
+mod automation_changes;
 pub(super) use archived_history::ArchivedHistory;
 pub(super) use automation_attention::AutomationAttentionReceipt;
+pub(crate) use automation_changes::AutomationsChanged;
 pub(super) mod automation_notifications;
 mod automation_proposals;
 mod automations;
@@ -438,6 +440,7 @@ impl Registry {
     pub(crate) fn at(path: &Path) -> Result<Self, String> {
         let db = schema::open(path)?;
         execution_deltas::install(&db)?;
+        automation_changes::watch(&db, AutomationsChanged::for_database(path));
         // Opening admits the schema in a write transaction. The daemon opens
         // its connections before it locks the host; watch what follows.
         #[cfg(debug_assertions)]

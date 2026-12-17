@@ -15357,6 +15357,10 @@
               ]
             ]
           }
+        ],
+        [
+          "automations_changed",
+          "Unit"
         ]
       ]
     },
