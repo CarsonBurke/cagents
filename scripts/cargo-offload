@@ -1442,7 +1442,7 @@ def sweep_dependencies(slot, cutoff, workspace_cutoff=None):
     moved = 0
     build = Path(slot).resolve() / "src/target"
     directories = layout.CargoDirectories(build, build)
-    profiles = directories.profiles(allow_unfingerprinted=True, skip_unsafe=True)
+    profiles = directories.profiles(allow_unfingerprinted=True, skip_unsafe=True, pass_empty_strays=True)
     # Only what holds Cargo's output: target/ also holds directories of
     # other tools' files, such as cargo-timings, which no profile is.
     record_unreadable(slot, [str(profile.build_directory) for profile in profiles
@@ -2657,15 +2657,17 @@ elif command == "trim":
     if moved:
         say(f"moved {moved / GIB:.1f} GiB of build output out of {len(trimmed)} idle build slots")
     # So that a profile whose compiled units no sweep can reach is never
-    # left unnoticed.
+    # left unnoticed; in one line, as this may go to a refused build.
+    unreadable = []
     for record in sorted(glob.glob(os.path.join(glob.escape(base), "*", "slot-*", UNREADABLE_PROFILES))):
         try:
             with open(record) as file:
-                for profile in file.read().split("\n"):
-                    if profile:
-                        say(f"cannot read the build layout of {profile}, so its unused compiled units stay")
+                unreadable += [profile for profile in file.read().split("\n") if profile]
         except OSError:
             pass
+    if unreadable:
+        more = f" and {len(unreadable) - 1} more" if len(unreadable) > 1 else ""
+        say(f"cannot read the build layout of {unreadable[0]}{more}, so their unused compiled units stay")
 
 elif command == "exists":
     # Whether a result the caller may copy back is there.

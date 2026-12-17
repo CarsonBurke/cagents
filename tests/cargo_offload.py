@@ -3912,10 +3912,16 @@ class Trim(unittest.TestCase):
         # An old directory a rustc writes in now.
         writing = written(profile / "deps/rmetaQq55Rr/full.rmeta", 0).parent
         os.utime(writing, (time.time() - 4 * 86400,) * 2)
+        # The same for the directory rustc assembles an archive in.
+        archive = written(profile / "deps/.tmpAb12Cd.temp-archive/lib.rmeta", 4).parent
+        os.utime(archive, (time.time() - 4 * 86400,) * 2)
+        archiving = written(profile / "deps/.tmpQq55Rr.temp-archive/lib.rmeta", 0).parent
+        os.utime(archiving, (time.time() - 4 * 86400,) * 2)
         moved = self.agent["sweep_dependencies"](str(self.slot), time.time() - 3 * 86400)
         self.assertGreater(moved, 0)
-        self.assertEqual([path.exists() for path in (stale, library, abandoned, recent, writing)],
-                         [False, False, False, True, True])
+        self.assertEqual([path.exists() for path in (stale, library, abandoned, recent, writing,
+                                                     archive, archiving)],
+                         [False, False, False, True, True, False, True])
 
     def test_an_empty_stray_directory_does_not_hide_the_profile_and_an_unreadable_one_is_named(self):
         profile = self.slot / "src/target/debug"
@@ -4119,12 +4125,18 @@ class Trim(unittest.TestCase):
         self.assertIn("out of 1 idle build slots", result.stdout)
         # It waited for the removal.
         self.assertEqual(list((idle / "evicted").iterdir()), [])
-        # A profile a sweep could not read is named in each trim's report.
-        (leased / "unreadable-profiles").write_text(f"{leased}/src/target/debug\n")
+        # A profile a sweep could not read is named in each trim's report,
+        # in one line however many there are.
+        unknown = idle / "src/target/debug/unknown-units"
+        unknown.mkdir(parents=True)
+        (unknown / "unit").write_text("")
+        (idle / "src/target/debug/.fingerprint").mkdir()
+        self.agent["sweep_dependencies"](str(idle), 0)
+        (leased / "unreadable-profiles").write_text(f"{leased}/src/target/release\n")
         result = subprocess.run([*offloading, "0"], env=environment,
                                 capture_output=True, text=True, timeout=HANG_GUARD)
-        self.assertIn(f"cannot read the build layout of {leased}/src/target/debug, so its unused "
-                      "compiled units stay", result.stdout)
+        self.assertIn(f"cannot read the build layout of {(idle / 'src/target/debug').resolve()} and 1 more, "
+                      "so their unused compiled units stay", result.stdout)
         for arguments in ([], ["x"], ["0", "--later"]):
             with self.subTest(arguments=arguments):
                 result = subprocess.run([*offloading, *arguments], env=environment,

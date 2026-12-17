@@ -234,14 +234,21 @@ class CargoBuildLayout(unittest.TestCase):
         (self.build / "debug/extensions").mkdir()
         scratch = self.write(self.build / "debug/deps/.tmp7vnekn.temp-archive/lib.rmeta").parent
         self.assert_unknown(self.directories.profile("debug"))
-        profile = self.directories.profile("debug", allow_unfingerprinted=True)
+        # Only a caller that passes over empty strays reads past extensions/.
+        self.assert_unknown(self.directories.profile("debug", allow_unfingerprinted=True))
+        profile = self.directories.profile("debug", allow_unfingerprinted=True, pass_empty_strays=True)
         self.assertEqual(profile.layout, "legacy")
         self.assertEqual(profile.scratch, (scratch,))
         self.assertEqual([unit.parts for unit in profile.units],
                          [(fingerprint, library, dependencies, output.parent)])
+        (self.build / "debug/extensions").rmdir()
+        # The archive scratch alone is debris only to a caller handling it.
+        self.assert_unknown(self.directories.profile("debug"))
+        self.assertEqual(self.directories.profile("debug", allow_unfingerprinted=True).scratch, (scratch,))
         # A stray directory holding anything is still unknown.
         self.write(self.build / "debug/extensions/manifest.json")
-        self.assert_unknown(self.directories.profile("debug", allow_unfingerprinted=True))
+        self.assert_unknown(self.directories.profile("debug", allow_unfingerprinted=True,
+                                                     pass_empty_strays=True))
 
     def test_an_examples_outputs_belong_to_its_unit_and_the_uplifted_copy_to_none(self):
         unit_hash = "0123456789abcdef"

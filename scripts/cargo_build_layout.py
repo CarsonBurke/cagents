@@ -226,15 +226,18 @@ class BuildProfile:
         return self.layout is not None
 
     @classmethod
-    def read(cls, target_directory, build_directory, *, allow_unfingerprinted=False):
+    def read(cls, target_directory, build_directory, *, allow_unfingerprinted=False,
+             pass_empty_strays=False):
         """Inventory one profile; any uncertain private structure disables it.
 
         Dependency lists include public product .d files, legacy deps/*.d and
         per-unit out/*.d. Build-script output means only Cargo's output or
         run/stdout file, never similarly named files inside an OUT_DIR.
         A caller handling old build debris may allow recognizable outputs
-        with missing fingerprints, rustc's scratch directories in deps/, and
-        empty directories of other names beside the profile's own.
+        with missing fingerprints, and rustc's scratch directories in deps/.
+        A caller that only removes what it finds may also pass over empty
+        directories of other names beside the profile's own, such as the
+        `extensions/` a program run from the profile made beside itself.
         They are never members of an evictable unit and do not by themselves
         establish a known layout.
         """
@@ -249,10 +252,7 @@ class BuildProfile:
             for entry in entries:
                 if (stat.S_ISDIR(entry.lstat().st_mode)
                         and entry.name not in PROFILE_MARKERS | {"examples"}
-                        # An empty one, such as the `extensions/` a program
-                        # run from the profile made beside itself, holds
-                        # nothing of Cargo's for a caller handling debris.
-                        and not (allow_unfingerprinted and _empty(entry))):
+                        and not (pass_empty_strays and _empty(entry))):
                     return unknown
             seed_parts = tuple(entry for entry in entries if entry.name in PROFILE_PARTS)
             fingerprints = build / ".fingerprint"
@@ -409,15 +409,16 @@ class CargoDirectories:
             return None
         return cls(target, build)
 
-    def profile(self, relative, *, allow_unfingerprinted=False):
+    def profile(self, relative, *, allow_unfingerprinted=False, pass_empty_strays=False):
         """Read <profile> or <target-triple>/<profile>, never arbitrary subtrees."""
         relative = Path(relative)
         if relative.is_absolute() or len(relative.parts) not in (1, 2) or ".." in relative.parts:
             raise ValueError("expected a profile or target-triple/profile")
         return BuildProfile.read(self.target_directory / relative, self.build_directory / relative,
-                                 allow_unfingerprinted=allow_unfingerprinted)
+                                 allow_unfingerprinted=allow_unfingerprinted,
+                                 pass_empty_strays=pass_empty_strays)
 
-    def profiles(self, *, allow_unfingerprinted=False, skip_unsafe=False):
+    def profiles(self, *, allow_unfingerprinted=False, skip_unsafe=False, pass_empty_strays=False):
         """Discover profiles at Cargo's two depths, without entering their outputs.
 
         Unknown candidates remain explicit unknown snapshots. A caller must
@@ -426,7 +427,8 @@ class CargoDirectories:
         """
         try:
             return tuple(self.profile(profile.relative_to(self.build_directory),
-                                      allow_unfingerprinted=allow_unfingerprinted)
+                                      allow_unfingerprinted=allow_unfingerprinted,
+                                      pass_empty_strays=pass_empty_strays)
                          for profile in _profile_paths(self.build_directory, skip_unsafe=skip_unsafe))
         except (OSError, ValueError):
             # Do not return a partial tree as a complete inventory.
