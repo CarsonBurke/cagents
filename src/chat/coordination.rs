@@ -561,14 +561,21 @@ fn cli(line: &str, output: &str) -> Vec<Coordination> {
         return Vec::new();
     };
     let several = invoked.len() > 1;
+    // Claude Code heads a failed command's output with its exit status,
+    // which no invocation printed: left in, it would pass for the first
+    // one's failure and shift every later one's lines onto the one before.
+    let start = exit_status_line(output);
     let ranges = if several {
         let prints: Vec<Prints> = invoked
             .iter()
             .map(|(kind, stdout)| Prints::of(kind, *stdout))
             .collect();
-        printed(&invoked, &prints, output)
+        printed(&invoked, &prints, &output[start..])
+            .into_iter()
+            .map(|range| range.start + start..range.end + start)
+            .collect()
     } else {
-        vec![0..output.len()]
+        vec![start..output.len()]
     };
     // The last invocation to print, which the command's end is the end of.
     let last = ranges
@@ -611,6 +618,16 @@ fn cli(line: &str, output: &str) -> Vec<Coordination> {
             }
         })
         .collect()
+}
+
+/// The length of the `Exit code N` line Claude Code heads a failed
+/// command's output with, or 0.
+fn exit_status_line(output: &str) -> usize {
+    let (line, rest) = output.split_once('\n').unwrap_or((output, ""));
+    let headed = line
+        .strip_prefix("Exit code ")
+        .is_some_and(|code| code.trim().parse::<i32>().is_ok());
+    if headed { output.len() - rest.len() } else { 0 }
 }
 
 /// Where an invocation's standard output went.
@@ -883,7 +900,13 @@ fn opens(kind: &Kind, line: &str) -> bool {
         })
         | Kind::Spawn(_)
         | Kind::Act(_) => crate::control::transcript_output::read_run(line).is_some(),
-        Kind::Message(_) => crate::control::transcript_output::read_sent_line(line).is_some(),
+        // An answered ask prints only the answers, each headed by who
+        // sent it.
+        Kind::Message(message) => {
+            crate::control::transcript_output::read_sent_line(line).is_some()
+                || (message.waits
+                    && !crate::control::transcript_output::read_messages(line).is_empty())
+        }
         Kind::Artifact(_) => crate::artifact::opens_shown(line),
         Kind::Plan(_) => false,
     }
@@ -2122,6 +2145,38 @@ mod tests {
         let output = format!("{inbox}{sent}");
         let read = steps("cagents inbox --json; cagents send b hi --json", &output);
         assert_eq!(printed_by(&read, &output), [inbox, sent]);
+    }
+
+    /// #8210: the exit status Claude Code heads a failed command's output
+    /// with is no invocation's: the first message keeps its receipt, the
+    /// ask its answer, and only the one refused failed.
+    #[test]
+    fn a_failed_commands_exit_status_line_is_no_invocations() {
+        let output = "Exit code 1\n\
+            Sent 24aaf6b8 to session 5b1e0c2a \"docs-review\"; it arrives as soon as that conversation is idle\n\
+            ab12  from session 7c3d9e41\n  Yes.\n\
+            cagents: no session named triage";
+        let read = steps(
+            "cagents send docs-review hi\ncagents ask perf-audit 'ready?'\ncagents send triage 'close it'",
+            output,
+        );
+        assert_eq!(read.len(), 3);
+        assert!(read[0].outcome.receipt.is_some());
+        assert!(read[0].outcome.error.is_none());
+        assert!(read[1].outcome.receipt.is_none());
+        assert_eq!(read[1].outcome.messages.len(), 1);
+        assert!(read[2].outcome.error.is_some());
+        assert!(!printed_by(&read, output).concat().contains("Exit code"));
+        assert_eq!(
+            read.iter()
+                .map(|step| step.status(ToolStatus::Failed))
+                .collect::<Vec<_>>(),
+            [
+                ToolStatus::Succeeded,
+                ToolStatus::Succeeded,
+                ToolStatus::Failed
+            ]
+        );
     }
 
     /// What the shell printed in place of an invocation that never ran, as
