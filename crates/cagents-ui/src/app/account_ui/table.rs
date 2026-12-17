@@ -1,10 +1,11 @@
-//! The Accounts pane: every account as one row of a table grouped by
-//! provider, with each window’s usage figure, and the controls to
-//! add, choose, rename and remove accounts.
+//! The Accounts pane: each provider's accounts as a list under the
+//! provider's heading, with what each has left this session and this week,
+//! the choice of the account new chats start on, and the controls to add,
+//! rename and remove accounts.
 //!
-//! The table follows the card's width rather than the window's: a column
-//! the card has no room for is dropped, least useful first, instead of
-//! squeezing every column into illegibility.
+//! The list follows the card's width rather than the window's: a column the
+//! card has no room for is dropped, least useful first, and a card too
+//! narrow for columns puts each account's figures on a line of their own.
 
 use std::cmp::Ordering;
 
@@ -28,7 +29,7 @@ impl Sort {
     const ALL: [Self; 3] = [Self::Headroom, Self::Reset, Self::Name];
     /// What the sort picker says for each order in [`Self::ALL`]: the order
     /// itself, so the closed picker reads as the order the rows are in.
-    const LABELS: [&'static str; 3] = ["Most usage left first", "Soonest reset first", "By name"];
+    const LABELS: [&'static str; 3] = ["Most left first", "Soonest reset first", "By name"];
 }
 
 /// The pane's own interface state.
@@ -37,6 +38,8 @@ pub(in crate::app) struct Table {
     pub(in crate::app) sort: Sort,
     /// The row whose menu is open.
     pub(in crate::app) menu: Option<AccountId>,
+    /// The provider whose heading's menu is open.
+    pub(in crate::app) provider_menu: Option<Provider>,
     /// The row whose menu is asking to confirm a removal.
     pub(in crate::app) confirm_remove: Option<AccountId>,
     /// How many open cards run on the account being removed.
@@ -48,8 +51,10 @@ pub(in crate::app) struct Table {
     /// A provider home to link, and the path entered so far.
     pub(in crate::app) link: Option<(Provider, String)>,
     pub(in crate::app) linking: bool,
-    /// The provider whose accounts alone are shown, or every provider's.
-    pub(in crate::app) filter: Option<Provider>,
+    /// The providers whose accounts are folded away under their heading.
+    pub(in crate::app) collapsed: BTreeSet<Provider>,
+    /// The providers whose usage history is shown above their accounts.
+    pub(in crate::app) history: BTreeSet<Provider>,
     /// How far back and ahead the pooled charts reach.
     pub(in crate::app) range: forecast::ChartRange,
 }
@@ -57,18 +62,23 @@ pub(in crate::app) struct Table {
 impl Table {
     pub(in crate::app) fn close_popups(&mut self) {
         self.menu = None;
+        self.provider_menu = None;
         self.confirm_remove = None;
         self.add_menu = false;
     }
 
     pub(in crate::app) fn has_popup(&self) -> bool {
-        self.menu.is_some() || self.add_menu || self.rename.is_some() || self.link.is_some()
+        self.menu.is_some()
+            || self.provider_menu.is_some()
+            || self.add_menu
+            || self.rename.is_some()
+            || self.link.is_some()
     }
 
     /// Closes the innermost thing open, as Escape does: a popup, and
     /// otherwise a rename in progress.
     pub(in crate::app) fn escape(&mut self) {
-        if self.menu.is_some() || self.add_menu {
+        if self.menu.is_some() || self.provider_menu.is_some() || self.add_menu {
             self.close_popups();
         } else if !self.linking {
             self.rename = None;
@@ -103,6 +113,11 @@ pub(in crate::app) fn menu_id(account: &AccountId) -> widget::Id {
     widget::Id::new(format!("accounts.menu.{:016x}", hasher.finish()))
 }
 
+/// A provider heading's menu control.
+pub(in crate::app) fn provider_menu_id(provider: Provider) -> widget::Id {
+    widget::Id::new(format!("accounts.provider-menu.{}", provider.executable()))
+}
+
 pub(in crate::app) fn rename_id() -> widget::Id {
     widget::Id::new("accounts.rename")
 }
@@ -115,128 +130,85 @@ pub(super) fn scroll_id() -> widget::Id {
     widget::Id::new("accounts.scroll")
 }
 
+/// A column of meters, each titled in the provider's heading.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Column {
-    Plan,
     Session,
     Weekly,
-    /// Whether the weekly allowance lasts until its reset at the recent
-    /// pace, or when it runs out.
-    Lasts,
+    /// One model's own weekly allowance, such as Claude's for one model.
     Model,
     Credits,
-    Status,
-    Updated,
 }
 
 const GUTTER: f32 = space::L;
-const COLUMN_SPACING: f32 = space::M;
+const COLUMN_SPACING: f32 = space::L;
+/// The choice of account, before each row's name.
+const LEADING_WIDTH: f32 = crate::ui_controls::CHOICE_RADIO_WIDTH;
 const ACCOUNT_MIN_WIDTH: f32 = 180.0;
 const ACTIONS_WIDTH: f32 = design::COMPACT_CONTROL_SIZE * 2.0 + design::GRID_UNIT;
-const USAGE_WIDTH: f32 = 128.0;
-const NARROW_USAGE_WIDTH: f32 = 96.0;
-/// The widest the table grows: past this a row is a long way to read
+/// A provider heading's controls: its history, add and menu.
+const HEADING_ACTIONS_WIDTH: f32 = design::COMPACT_CONTROL_SIZE * 3.0 + design::GRID_UNIT * 2.0;
+const METER_WIDTH: f32 = 176.0;
+const NARROW_METER_WIDTH: f32 = 128.0;
+/// The widest the list grows: past this a row is a long way to read
 /// across, and there is nothing more to show.
-const MAX_WIDTH: f32 = 1_320.0;
+const MAX_WIDTH: f32 = 1_200.0;
 
 impl Column {
-    /// Every optional column, in the order the table drops them as it
-    /// narrows: when an account was checked matters least, and what it has
-    /// left this session and this week matters most.
-    const DROP_ORDER: [Self; 6] = [
-        Self::Updated,
-        Self::Credits,
-        Self::Model,
-        Self::Plan,
-        Self::Status,
-        Self::Lasts,
-    ];
+    /// Every optional column, in the order the list drops them as it
+    /// narrows. What an account has left this session and this week matters
+    /// most, and stays.
+    const DROP_ORDER: [Self; 2] = [Self::Credits, Self::Model];
     /// Left to right.
-    const ORDER: [Self; 8] = [
-        Self::Plan,
-        Self::Session,
-        Self::Weekly,
-        Self::Lasts,
-        Self::Model,
-        Self::Credits,
-        Self::Status,
-        Self::Updated,
-    ];
-
-    /// The columns that hold an account's usage figures, or what follows
-    /// from them, which a provider that reports none has nothing to put in.
-    const USAGE: [Self; 5] = [
-        Self::Session,
-        Self::Weekly,
-        Self::Lasts,
-        Self::Model,
-        Self::Credits,
-    ];
+    const ORDER: [Self; 4] = [Self::Session, Self::Weekly, Self::Model, Self::Credits];
 
     /// Whether `account` has something to show in this column. A column no
     /// listed account has anything for is left out rather than drawn as a
     /// line of dashes.
-    fn shows(self, state: &State, account: &AccountState) -> bool {
+    fn shows(self, account: &AccountState) -> bool {
         let window = |kind| figures(account).and_then(|snapshot| window_of(snapshot, kind));
         // Model pools take the room of the session and weekly columns, the
         // periods their own allowances run over.
         let pooled = !model_pools_of(account).is_empty();
         match self {
-            Self::Plan => account.plan().is_some(),
             Self::Session => pooled || window(account::WindowKind::Session).is_some(),
             Self::Weekly => pooled || window(account::WindowKind::Weekly).is_some(),
             Self::Model => window(account::WindowKind::Scoped).is_some(),
             Self::Credits => figures(account).is_some_and(|snapshot| snapshot.credits.is_some()),
-            // A forecast with nothing worth stating, such as one from an
-            // old reading, draws a dash; a device without usage history has
-            // no pace forecasts to tabulate.
-            Self::Lasts => {
-                !state.forecasts.history_unavailable
-                    && weekly_forecast(state, account)
-                        .is_some_and(|weekly| !matches!(weekly.verdict, Verdict::Stale))
-            }
-            // A healthy account, checked lately, is the usual case: its
-            // status and the time of its reading say nothing a reader acts
-            // on, so the columns are there only for an account that is not.
-            Self::Status => !routine(account),
-            // A failed check is the Status column's to say; the time of a
-            // reading matters once the reading is old.
-            Self::Updated => old_reading(account, state.now_ms),
         }
     }
 
-    fn width(self, usage: f32) -> f32 {
+    fn width(self, meter: f32) -> f32 {
         match self {
-            Self::Plan => 72.0,
-            Self::Session | Self::Weekly | Self::Model => usage,
+            Self::Session | Self::Weekly | Self::Model => meter,
             Self::Credits => 112.0,
-            Self::Lasts => 120.0,
-            Self::Status => 88.0,
-            Self::Updated => 64.0,
         }
     }
 
     fn title(self) -> &'static str {
         match self {
-            Self::Plan => "Plan",
             Self::Session => "Session",
-            Self::Weekly => "Weekly",
-            Self::Model => "Model weekly",
+            Self::Weekly => "Week",
+            Self::Model => "Model week",
             Self::Credits => "Extra usage",
-            // The weekly allowance's, beside a session that may be the
-            // nearer limit.
-            Self::Lasts => "Week lasts",
-            Self::Status => "Status",
-            Self::Updated => "Updated",
+        }
+    }
+
+    fn kind(self) -> Option<account::WindowKind> {
+        match self {
+            Self::Session => Some(account::WindowKind::Session),
+            Self::Weekly => Some(account::WindowKind::Weekly),
+            Self::Model => Some(account::WindowKind::Scoped),
+            Self::Credits => None,
         }
     }
 }
 
-/// Which columns a table `width` wide shows, and how wide a usage cell is.
+/// Which columns a list `width` wide shows, and how wide a meter is.
 #[derive(Debug, Clone, PartialEq)]
 struct Layout {
     columns: Vec<Column>,
-    usage: f32,
+    meter: f32,
     /// Too narrow for a row of columns: each account's figures go on a
     /// line of their own under its name, each titled.
     stacked: bool,
@@ -244,25 +216,42 @@ struct Layout {
     compact_toolbar: bool,
 }
 
+impl Layout {
+    /// How far the meter columns reach, with the room between them.
+    fn meters_width(&self) -> f32 {
+        let widths = self.columns.iter().map(|column| column.width(self.meter));
+        widths.clone().sum::<f32>() + COLUMN_SPACING * (widths.count().max(1) - 1) as f32
+    }
+
+    /// Whether a meter is too narrow to say when its window resets beside
+    /// when it runs out, so says only the latter.
+    fn tight_meters(&self) -> bool {
+        self.meter < METER_WIDTH
+    }
+}
+
 /// Below this the pane's title goes above its controls.
-const TOOLBAR_MIN_WIDTH: f32 = 520.0;
+const TOOLBAR_MIN_WIDTH: f32 = 420.0;
 
 #[cfg(test)]
 fn layout(width: f32) -> Layout {
     layout_of(width, &Column::ORDER)
 }
 
-/// [`Layout`] for a table of the `shown` columns, `width` wide.
+/// [`Layout`] for a list of the `shown` columns, `width` wide.
 fn layout_of(width: f32, shown: &[Column]) -> Layout {
     let available = width.min(MAX_WIDTH) - 2.0 * GUTTER;
-    let needed = |columns: &[Column], usage: f32| {
-        ACCOUNT_MIN_WIDTH
+    let needed = |columns: &[Column], meter: f32| {
+        2.0 * ROW_INSET
+            + LEADING_WIDTH
+            + ACCOUNT_MIN_WIDTH
             + ACTIONS_WIDTH
             + columns
                 .iter()
-                .map(|column| column.width(usage) + COLUMN_SPACING)
+                .map(|column| column.width(meter) + COLUMN_SPACING)
                 .sum::<f32>()
-            + COLUMN_SPACING
+            // Between the choice and the name, and the name and the actions.
+            + 2.0 * COLUMN_SPACING
     };
     let compact_toolbar = available < TOOLBAR_MIN_WIDTH;
     let mut columns = Column::ORDER
@@ -270,113 +259,29 @@ fn layout_of(width: f32, shown: &[Column]) -> Layout {
         .filter(|column| shown.contains(column))
         .collect::<Vec<_>>();
     for drop in Column::DROP_ORDER {
-        if needed(&columns, USAGE_WIDTH) <= available {
+        if needed(&columns, METER_WIDTH) <= available {
             return Layout {
                 columns,
-                usage: USAGE_WIDTH,
+                meter: METER_WIDTH,
                 stacked: false,
                 compact_toolbar,
             };
         }
         columns.retain(|column| *column != drop);
     }
-    let (usage, stacked) = if needed(&columns, USAGE_WIDTH) <= available {
-        (USAGE_WIDTH, false)
-    } else if needed(&columns, NARROW_USAGE_WIDTH) <= available {
-        (NARROW_USAGE_WIDTH, false)
+    let (meter, stacked) = if needed(&columns, METER_WIDTH) <= available {
+        (METER_WIDTH, false)
+    } else if needed(&columns, NARROW_METER_WIDTH) <= available {
+        (NARROW_METER_WIDTH, false)
     } else {
-        (NARROW_USAGE_WIDTH, true)
+        (NARROW_METER_WIDTH, true)
     };
     Layout {
         columns,
-        usage,
+        meter,
         stacked,
         compact_toolbar,
     }
-}
-
-/// One cell of a table line.
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum Slot {
-    Column(Column),
-    /// The usage columns as one cell, for a provider that reports no usage
-    /// or reports it by model pool while it has no figures: the cell says
-    /// what the dashes it replaces could not.
-    Usage {
-        width: f32,
-    },
-    /// The usage columns' room shared between model pools: the figures of
-    /// the group's `index`th pool.
-    Pool {
-        index: usize,
-        width: f32,
-    },
-}
-
-impl Slot {
-    /// The title over this cell, for a group whose model pools are `pools`.
-    fn title<'a>(self, pools: &[&'a str]) -> &'a str {
-        match self {
-            Self::Column(column) => column.title(),
-            Self::Usage { .. } => "Usage",
-            Self::Pool { index, .. } => pools.get(index).copied().unwrap_or("Usage"),
-        }
-    }
-
-    fn width(self, layout: &Layout) -> f32 {
-        match self {
-            Self::Column(column) => column.width(layout.usage),
-            Self::Usage { width } | Self::Pool { width, .. } => width,
-        }
-    }
-}
-
-/// The cells `provider`'s lines are laid out in, for a group whose model
-/// pools are `pools`: the layout's columns, with the usage columns of a
-/// provider that reports no usage joined into one, and those of one that
-/// reports it by model pool shared among its pools, so its plan and status
-/// still line up with every other provider's.
-fn slots(layout: &Layout, provider: Provider, pools: usize) -> Vec<Slot> {
-    let pooled = account::limits_expected(provider);
-    if account::reports_usage_limits(provider) && !pooled {
-        return layout.columns.iter().copied().map(Slot::Column).collect();
-    }
-    let mut slots = Vec::with_capacity(layout.columns.len());
-    for column in &layout.columns {
-        if !Column::USAGE.contains(column) {
-            slots.push(Slot::Column(*column));
-            continue;
-        }
-        let width = column.width(layout.usage);
-        match slots.last_mut() {
-            Some(Slot::Usage { width: joined }) => *joined += COLUMN_SPACING + width,
-            _ => slots.push(Slot::Usage { width }),
-        }
-    }
-    if !pooled || pools == 0 {
-        return slots;
-    }
-    // As many pools as fit at the narrowest a usage cell is drawn, sharing
-    // the room evenly; the rest are in the popover, with every window.
-    slots
-        .into_iter()
-        .flat_map(|slot| match slot {
-            Slot::Usage { width } => {
-                let fit = ((width + COLUMN_SPACING) / (NARROW_USAGE_WIDTH + COLUMN_SPACING))
-                    .floor()
-                    .max(1.0) as usize;
-                let count = pools.min(fit);
-                let share = (width - COLUMN_SPACING * (count - 1) as f32) / count as f32;
-                (0..count)
-                    .map(|index| Slot::Pool {
-                        index,
-                        width: share,
-                    })
-                    .collect()
-            }
-            slot => vec![slot],
-        })
-        .collect()
 }
 
 /// An account's figures, while they are figures rather than a state such
@@ -391,7 +296,7 @@ fn figures(account: &AccountState) -> Option<&UsageSnapshot> {
 }
 
 /// The tightest of an account's windows of `kind`. A model pool's windows
-/// have cells of their own, under the pool's name.
+/// have lines of their own, under the pool's name.
 fn window_of(snapshot: &UsageSnapshot, kind: account::WindowKind) -> Option<&UsageWindow> {
     account::tightest(
         snapshot
@@ -399,6 +304,27 @@ fn window_of(snapshot: &UsageSnapshot, kind: account::WindowKind) -> Option<&Usa
             .iter()
             .filter(|window| window.kind == kind && account::model_pool(window).is_none()),
     )
+}
+
+/// The tightest of one model `pool`'s windows over a session, or over
+/// anything longer, for its line's session and week meters. A pool's
+/// windows are all its own allowances, told apart by how long they run.
+fn pool_window<'s>(
+    snapshot: &'s UsageSnapshot,
+    pool: &str,
+    session: bool,
+) -> Option<&'s UsageWindow> {
+    const DAY: u64 = 86_400;
+    account::tightest(snapshot.windows.iter().filter(|window| {
+        account::model_pool(window) == Some(pool)
+            && match window.kind {
+                account::WindowKind::Session => session,
+                account::WindowKind::Weekly => !session,
+                account::WindowKind::Scoped | account::WindowKind::Other => {
+                    window.span_secs.is_some_and(|span| span <= DAY) == session
+                }
+            }
+    }))
 }
 
 /// The model pools an account's figures name, in the provider's order.
@@ -413,49 +339,6 @@ fn model_pools_of(account: &AccountState) -> Vec<&str> {
             pools.push(pool);
         }
     }
-    pools
-}
-
-/// The model pools any of a group's accounts names, each once: the group's
-/// columns, where its provider reports allowances by pool.
-fn model_pools(state: &State, provider: Provider) -> Vec<&str> {
-    let mut pools: Vec<&str> = Vec::new();
-    for account in state.of(provider).filter(|account| listed(state, account)) {
-        for pool in model_pools_of(account) {
-            if !pools.contains(&pool) {
-                pools.push(pool);
-            }
-        }
-    }
-    pools
-}
-
-/// Which of a group's model `pools` get a column when only `fit` do: those
-/// the group is nearest the end of, in the provider's order, so a pool
-/// running out is never the one left to the popover.
-fn tightest_pools<'s>(
-    state: &State,
-    provider: Provider,
-    mut pools: Vec<&'s str>,
-    fit: usize,
-) -> Vec<&'s str> {
-    if pools.len() <= fit {
-        return pools;
-    }
-    let used = |pool: &str| {
-        state
-            .of(provider)
-            .filter(|account| listed(state, account))
-            .filter_map(figures)
-            .flat_map(|snapshot| &snapshot.windows)
-            .filter(|window| account::model_pool(window) == Some(pool))
-            .map(|window| window.used)
-            .fold(f32::NEG_INFINITY, f32::max)
-    };
-    let mut ranked = pools.clone();
-    ranked.sort_by(|left, right| used(right).total_cmp(&used(left)));
-    ranked.truncate(fit);
-    pools.retain(|pool| ranked.contains(pool));
     pools
 }
 
@@ -507,16 +390,23 @@ fn order(state: &State, sort: Sort, left: &AccountState, right: &AccountState) -
 /// Every group shares them, so a provider's plan and status line up with
 /// the others'.
 fn shown_columns(state: &State, providers: &[Provider]) -> Vec<Column> {
-    Column::ORDER
+    let shown: Vec<Column> = Column::ORDER
         .into_iter()
         .filter(|column| {
             providers.iter().any(|provider| {
                 state
                     .of(*provider)
-                    .any(|account| listed(state, account) && column.shows(state, account))
+                    .any(|account| listed(state, account) && column.shows(account))
             })
         })
-        .collect()
+        .collect();
+    // With no figures anywhere, the session and week keep their room for
+    // what each row says in their place, such as that it is signed out.
+    if shown.is_empty() {
+        vec![Column::Session, Column::Weekly]
+    } else {
+        shown
+    }
 }
 
 /// Pane visibility is separate from a successful account or quota reading:
@@ -574,39 +464,17 @@ fn grouped_providers(state: &State) -> Vec<Provider> {
         .collect()
 }
 
-/// Each of `providers` that lists accounts, and how many: the filter's
-/// choices.
-fn provider_counts(state: &State, providers: &[Provider]) -> Vec<(Provider, usize)> {
-    providers
-        .iter()
-        .map(|provider| {
-            let count = state
-                .of(*provider)
-                .filter(|account| listed(state, account))
-                .count();
-            (*provider, count)
-        })
-        .filter(|(_, count)| *count > 0)
-        .collect()
+/// Whether `provider`'s accounts show figures, rather than a line each
+/// saying it reports none: such providers are listed together, after the
+/// rest, rather than each under a heading with nothing to title.
+fn reports_figures(provider: Provider) -> bool {
+    account::reports_usage_limits(provider)
 }
 
-/// The provider the pane shows alone: the one the reader picked, while it
-/// still lists accounts and another provider does too, so there is a
-/// filter to undo it.
-fn shown_filter(state: &State, counts: &[(Provider, usize)]) -> Option<Provider> {
-    state
-        .table
-        .filter
-        .filter(|only| counts.len() > 1 && counts.iter().any(|(provider, _)| provider == only))
-}
-
-/// The providers the pane has a group for under its filter, and the layout
-/// their columns share at `width`.
+/// The providers the pane has a heading for, and the layout their columns
+/// share at `width`.
 fn table_layout(state: &State, width: f32) -> (Vec<Provider>, Layout) {
-    let mut providers = grouped_providers(state);
-    if let Some(only) = shown_filter(state, &provider_counts(state, &providers)) {
-        providers.retain(|provider| *provider == only);
-    }
+    let providers = grouped_providers(state);
     let layout = layout_of(width, &shown_columns(state, &providers));
     (providers, layout)
 }
@@ -614,26 +482,25 @@ fn table_layout(state: &State, width: f32) -> (Vec<Provider>, Layout) {
 fn table(app: &Cagents, width: f32) -> Element<'_, Message> {
     let state = &app.account_ui;
     let (providers, layout) = table_layout(state, width);
-    let every = grouped_providers(state);
-    let counts = provider_counts(state, &every);
-    let filtered = shown_filter(state, &counts).is_some();
     let project = app.accounts_project();
-    let mut sections: Vec<Element<'_, Message>> = vec![toolbar(
-        state,
-        &layout,
-        app.codex_browser_busy(),
-        &every,
-        &counts,
-        project,
-    )];
+    let mut sections: Vec<Element<'_, Message>> =
+        vec![toolbar(state, &layout, app.codex_browser_busy())];
     if let Some((provider, path)) = &state.table.link {
         sections.push(link_form(state, *provider, path));
     }
-    for provider in providers {
+    let (grouped, unreported): (Vec<Provider>, Vec<Provider>) =
+        providers.into_iter().partition(|provider| {
+            reports_figures(*provider)
+                || state.installed.get(provider) == Some(&false)
+                || state.logins.iter().any(|login| login.provider == *provider)
+        });
+    for provider in grouped {
         sections.push(group(app, provider, &layout, project));
     }
-    // Under a filter the pane is about one provider's accounts.
-    if !filtered && let Some(turned_off) = turned_off(state) {
+    if let Some(unreported) = unreported_list(app, &unreported, &layout, project) {
+        sections.push(unreported);
+    }
+    if let Some(turned_off) = turned_off(state) {
         sections.push(turned_off);
     }
     widget::scrollable(
@@ -653,16 +520,9 @@ fn table(app: &Cagents, width: f32) -> Element<'_, Message> {
     .into()
 }
 
-/// The pane's title with its sort order and Add account, and under it what
-/// the reader needs to know about where these accounts apply.
-fn toolbar<'a>(
-    state: &'a State,
-    layout: &Layout,
-    browser_busy: bool,
-    providers: &[Provider],
-    counts: &[(Provider, usize)],
-    project: Option<(crate::model::ProjectId, &str, &Path)>,
-) -> Element<'a, Message> {
+/// The pane's title with its sort order and Add account, both drawn as
+/// the same family of controls.
+fn toolbar<'a>(state: &'a State, layout: &Layout, browser_busy: bool) -> Element<'a, Message> {
     let action = |action| Message::AccountUi(action);
     let sort = crate::interaction::tooltip(
         crate::ui_controls::field::select(
@@ -672,35 +532,10 @@ fn toolbar<'a>(
         ),
         "Sort accounts",
     );
-    let mut add_content: Vec<Element<'a, Message>> = vec![
-        widget::icon(Icon::Plus.handle())
-            .size(design::COMPACT_ICON_SIZE)
-            .into(),
-    ];
-    // A card too narrow for columns has no room for the words either.
-    if !layout.stacked {
-        add_content.push(
-            design::body("Add account")
-                .wrapping(cosmic::iced::widget::text::Wrapping::None)
-                .into(),
-        );
-    }
-    let add_button = widget::button::custom(
-        widget::row::with_children(add_content)
-            .spacing(design::GRID_UNIT * 1.5)
-            .align_y(Alignment::Center),
-    )
-    .name("Add account")
-    .id(add_id())
-    .selected(state.table.add_menu)
-    .class(cosmic::theme::Button::Suggested)
-    .padding([space::XS, space::M])
-    .on_press(action(Action::AddMenu(!state.table.add_menu)));
-    let add_button: Element<'a, Message> = if layout.stacked {
-        crate::interaction::tooltip(add_button, "Add account")
-    } else {
-        add_button.into()
-    };
+    let add_button = crate::ui_controls::button::secondary("Add account")
+        .icon(Icon::Plus)
+        .id(add_id())
+        .on_press(action(Action::AddMenu(!state.table.add_menu)));
     // With every provider accounts can be added to turned off there is
     // nothing to add.
     let add = Account::PROVIDERS
@@ -728,12 +563,12 @@ fn toolbar<'a>(
     .width(Length::Fill);
     let controls = |leading: Element<'a, Message>| -> Element<'a, Message> {
         widget::row::with_children([leading, sort].into_iter().chain(add))
-            .spacing(space::M)
+            .spacing(space::S)
             .align_y(Alignment::Center)
             .into()
     };
     // A narrow pane gives the title its own line and puts the controls, at
-    // the same right edge, under what it says.
+    // the same right edge, under it.
     let (title_row, below) = if layout.compact_toolbar {
         (
             title.into(),
@@ -745,91 +580,21 @@ fn toolbar<'a>(
         (controls(title.into()), None)
     };
     let mut header = vec![title_row];
-    // Under the title, as in Settings: where these choices apply, and the
-    // accounts this project uses.
-    let descriptions = device
-        .map(|_| Cow::Borrowed("Showing or hiding providers applies to this computer."))
-        .into_iter()
-        .chain(project.and_then(|project| project_accounts(state, providers, project)));
-    for description in descriptions {
+    if device.is_some() {
         header.push(
             iced::widget::Space::new()
                 .height(design::rhythm::TITLE_TO_DESCRIPTION)
                 .into(),
         );
-        header.push(design::description(description).into());
+        header.push(
+            design::description("Showing or hiding providers applies to this computer.").into(),
+        );
     }
     if let Some(controls) = below {
         header.push(iced::widget::Space::new().height(space::M).into());
         header.push(controls);
     }
-    // One provider's accounts need no filter.
-    if counts.len() > 1 {
-        header.push(iced::widget::Space::new().height(space::M).into());
-        header.push(provider_chips(counts, shown_filter(state, counts)));
-    }
     widget::column::with_children(header).into()
-}
-
-/// The filter's chips: every provider's accounts, or one provider's, each
-/// with how many it lists.
-fn provider_chips<'a>(
-    counts: &[(Provider, usize)],
-    shown: Option<Provider>,
-) -> Element<'a, Message> {
-    let chip = |label: &'static str, count: usize, choice: Option<Provider>, name: String| {
-        crate::ui_controls::Segment::new(label, shown == choice)
-            .count(count.to_string())
-            .name(name)
-            .on_press(Message::AccountUi(Action::Filter(choice)))
-    };
-    let total = counts.iter().map(|(_, count)| count).sum();
-    let mut chips = vec![chip(
-        "All",
-        total,
-        None,
-        format!("Show every provider's accounts ({total})"),
-    )];
-    chips.extend(counts.iter().map(|(provider, count)| {
-        chip(
-            provider.label(),
-            *count,
-            Some(*provider),
-            format!("Show only {} accounts ({count})", provider.label()),
-        )
-    }));
-    crate::ui_controls::segmented_tabs(chips)
-}
-
-/// Which account the selected project uses for each provider it chose one
-/// for, such as "atlas uses Work for Claude Code.", or `None` while it
-/// uses the defaults. Choosing one is left to an account's menu.
-fn project_accounts(
-    state: &State,
-    providers: &[Provider],
-    (_, name, repository): (crate::model::ProjectId, &str, &Path),
-) -> Option<Cow<'static, str>> {
-    let chosen: Vec<String> = providers
-        .iter()
-        .filter_map(|provider| {
-            state
-                .of(*provider)
-                .filter(|account| listed(state, account))
-                .find(|account| {
-                    state
-                        .registry
-                        .is_project_default(repository, &account.account)
-                })
-                .map(|account| format!("{} for {}", state.display_name(account), provider.label()))
-        })
-        .collect();
-    let (last, rest) = chosen.split_last()?;
-    let accounts = if rest.is_empty() {
-        last.clone()
-    } else {
-        format!("{} and {last}", rest.join(", "))
-    };
-    Some(Cow::Owned(format!("{name} uses {accounts}.")))
 }
 
 /// The providers turned off in the settings, each with the way to turn it
@@ -1122,6 +887,171 @@ fn link_form<'a>(state: &'a State, provider: Provider, path: &'a str) -> Element
     .into()
 }
 
+/// A provider's heading: its fold, glyph and name, the titles of the
+/// meter columns beneath, and its controls.
+fn heading<'a>(
+    app: &'a Cagents,
+    provider: Provider,
+    layout: &Layout,
+    titled: bool,
+    notice: Option<String>,
+) -> Element<'a, Message> {
+    let state = &app.account_ui;
+    let action = |action| Message::AccountUi(action);
+    let collapsed = state.table.collapsed.contains(&provider);
+    let missing = state.installed.get(&provider) == Some(&false);
+    let leading: Element<'a, Message> = if notice.is_some() {
+        iced::widget::Space::new().into()
+    } else {
+        crate::ui_controls::icon_button(
+            if collapsed {
+                Icon::ChevronRight
+            } else {
+                Icon::ChevronDown
+            },
+            format!(
+                "{} {} accounts",
+                if collapsed { "Show" } else { "Hide" },
+                provider.label()
+            ),
+        )
+        .compact()
+        .on_press(action(Action::Collapse(provider)))
+        .into()
+    };
+    let mut name: Vec<Element<'a, Message>> = vec![
+        widget::icon(crate::ui_controls::provider_icon(provider))
+            .size(design::ROW_ICON_SIZE)
+            .into(),
+        design::heading(provider.label())
+            .wrapping(cosmic::iced::widget::text::Wrapping::None)
+            .into(),
+    ];
+    // A heading with nothing under it says why, with the remedy beside it;
+    // a card under it says so itself.
+    if let Some(notice) = notice {
+        name.push(crate::ui_controls::FadeText::caption(notice).into());
+        if missing && super::install_url(provider).is_some() {
+            name.push(
+                crate::ui_controls::button::secondary(format!("Install {}", provider.label()))
+                    .on_press(action(Action::Install(provider)))
+                    .into(),
+            );
+        }
+    }
+    let name = widget::row::with_children(name)
+        .spacing(space::S)
+        .align_y(Alignment::Center);
+    let mut controls: Vec<Element<'a, Message>> = Vec::new();
+    if !missing && state.forecasts.providers.contains_key(&provider) {
+        let shown = state.table.history.contains(&provider);
+        controls.push(
+            crate::ui_controls::icon_button(
+                Icon::History,
+                format!("{} usage history", provider.label()),
+            )
+            .compact()
+            .pressed(shown)
+            .on_press(action(Action::History(provider)))
+            .into(),
+        );
+    }
+    if Account::PROVIDERS.contains(&provider) && !missing {
+        controls.push(
+            crate::ui_controls::icon_button(
+                Icon::Plus,
+                format!(
+                    "Add {} {} account",
+                    article(provider, false),
+                    provider.label()
+                ),
+            )
+            .compact()
+            .on_press(action(Action::Add {
+                provider,
+                device: false,
+            }))
+            .into(),
+        );
+    }
+    controls.push(provider_menu(state, provider));
+    let controls = widget::row::with_children(controls)
+        .spacing(design::GRID_UNIT)
+        .align_y(Alignment::Center);
+    let mut cells: Vec<(f32, Element<'a, Message>)> = Vec::new();
+    if titled && !collapsed && !layout.stacked {
+        cells = layout
+            .columns
+            .iter()
+            .map(|column| {
+                (
+                    column.width(layout.meter),
+                    design::caption(column.title())
+                        .wrapping(cosmic::iced::widget::text::Wrapping::None)
+                        .into(),
+                )
+            })
+            .collect();
+        // The heading's controls are wider than a row's, so they take
+        // their room from the last title's cell rather than moving it.
+        if let Some((width, _)) = cells.last_mut() {
+            *width -= HEADING_ACTIONS_WIDTH - ACTIONS_WIDTH;
+        }
+    }
+    let actions_width = if cells.is_empty() {
+        HEADING_ACTIONS_WIDTH
+    } else {
+        ACTIONS_WIDTH
+    };
+    line(
+        leading,
+        name.into(),
+        cells,
+        widget::container(controls)
+            .width(HEADING_ACTIONS_WIDTH)
+            .align_x(iced::alignment::Horizontal::Right)
+            .into(),
+        actions_width,
+        design::ROW_HEIGHT,
+    )
+}
+
+/// A provider heading's menu: what applies to the provider as a whole.
+fn provider_menu<'a>(state: &State, provider: Provider) -> Element<'a, Message> {
+    let action = |action| Message::AccountUi(action);
+    let open = state.table.provider_menu == Some(provider);
+    crate::ui_controls::popover(
+        crate::ui_controls::icon_button(Icon::More, format!("{} actions", provider.label()))
+            .compact()
+            .id(provider_menu_id(provider))
+            .on_press(action(Action::ProviderMenu((!open).then_some(provider)))),
+        open.then(|| {
+            widget::container(crate::ui_controls::pointer_moves_focus(
+                widget::column::with_children(vec![turn_off_item(provider)]),
+            ))
+            .width(300)
+            .into()
+        }),
+        widget::popover::Position::Bottom,
+        crate::ui_controls::Close::new(
+            action(Action::ProviderMenu(None)),
+            provider_menu_id(provider),
+            |opener| action(Action::Escape(opener)),
+        ),
+    )
+}
+
+/// The menu item that turns `provider` off.
+fn turn_off_item<'a>(provider: Provider) -> Element<'a, Message> {
+    crate::ui_controls::popover_item(
+        Icon::Hide,
+        format!("Turn off {}", provider.label()),
+        "Stop offering it and checking its accounts' usage. Turn it on again below the list.",
+        use_provider(provider, false),
+    )
+    .into()
+}
+
 fn group<'a>(
     app: &'a Cagents,
     provider: Provider,
@@ -1136,20 +1066,8 @@ fn group<'a>(
         .filter(|login| login.provider == provider)
         .collect();
     let count = rows.len();
-    let mut header = vec![
-        widget::icon(crate::ui_controls::provider_icon(provider))
-            .size(design::ROW_ICON_SIZE)
-            .into(),
-        design::heading(provider.label()).into(),
-        design::caption(match count {
-            1 => "1 account".to_owned(),
-            count => format!("{count} accounts"),
-        })
-        .into(),
-        iced::widget::Space::new().width(Length::Fill).into(),
-    ];
     // A provider that isn't installed here and has no accounts is a line,
-    // not a card: what it lacks, and the way to get it, in its header.
+    // not a card: what it lacks, and the way to get it, in its heading.
     let missing = state.installed.get(&provider) == Some(&false);
     if missing
         && count == 0
@@ -1160,88 +1078,39 @@ fn group<'a>(
             Some(device) => super::missing_device_cli(provider, &device.name),
             None => format!("{} isn’t installed", probe::cli_name(provider)),
         };
-        // In place of "0 accounts".
-        header[2] = crate::ui_controls::FadeText::caption(notice).into();
-        if super::install_url(provider).is_some() {
-            header.push(
-                crate::ui_controls::button::secondary(format!("Install {}", provider.label()))
-                    .on_press(Message::AccountUi(Action::Install(provider)))
-                    .into(),
-            );
-        }
-        header.push(
-            crate::ui_controls::icon_button(Icon::Hide, format!("Turn off {}", provider.label()))
-                .compact()
-                .on_press(use_provider(provider, false))
-                .into(),
-        );
-        return widget::container(
-            widget::row::with_children(header)
-                .spacing(space::S)
-                .align_y(Alignment::Center),
-        )
-        .padding([0.0, ROW_INSET])
-        .into();
+        return heading(app, provider, layout, false, Some(notice));
     }
-    if Account::PROVIDERS.contains(&provider) && !missing {
-        header.push(
-            crate::ui_controls::icon_button(
-                Icon::Plus,
-                format!(
-                    "Add {} {} account",
-                    article(provider, false),
-                    provider.label()
-                ),
-            )
-            .compact()
-            .on_press(Message::AccountUi(Action::Add {
-                provider,
-                device: false,
-            }))
-            .into(),
-        );
+    let heading = heading(app, provider, layout, count > 0, None);
+    if state.table.collapsed.contains(&provider) {
+        return heading;
     }
-    header.push(
-        crate::ui_controls::icon_button(Icon::Hide, format!("Turn off {}", provider.label()))
-            .compact()
-            .on_press(use_provider(provider, false))
-            .into(),
-    );
-    let header = widget::row::with_children(header)
-        .spacing(space::S)
-        .align_y(Alignment::Center);
 
-    let pools = model_pools(state, provider);
-    let fit = slots(layout, provider, pools.len())
-        .iter()
-        .filter(|slot| matches!(slot, Slot::Pool { .. }))
-        .count();
-    let pools = tightest_pools(state, provider, pools, fit);
     let mut lines: Vec<Element<'a, Message>> = Vec::new();
-    if let Some(summary) = pool_summary(app, provider) {
+    if state.table.history.contains(&provider)
+        && let Some(summary) = pool_summary(app, provider)
+    {
         lines.push(summary);
-        lines.push(design::horizontal_rule());
     }
-    if (count > 0 || !logins.is_empty()) && !layout.stacked {
-        lines.push(column_titles(layout, provider, &pools));
+    // The choice of the account new chats start on, where there is one.
+    let choosing = state.starts_new_work(provider, state.now_ms);
+    if let Some(starts) = &choosing {
+        lines.push(automatic_row(provider, starts.automatic));
     }
-    // Resolved once for the group, as it takes a look over every account.
-    let starts = app.starts_new_work(provider);
-    let next = app.most_to_spare(provider);
+    let suggestion = suggestion(app, provider);
     for account in &rows {
-        lines.push(design::horizontal_rule());
+        let choice = choosing.as_ref().map(|starts| choice_of(starts, account));
         lines.push(row(
             app,
             account,
             layout,
-            &pools,
             project,
-            starts.as_ref(),
-            next,
+            choice,
+            suggestion
+                .filter(|(pinned, _)| *pinned == &account.id)
+                .map(|(_, next)| next),
         ));
     }
     for login in logins {
-        lines.push(design::horizontal_rule());
         lines.push(login_row(login));
     }
     // A missing CLI stops every account of the provider, so the group says
@@ -1271,50 +1140,145 @@ fn group<'a>(
                 probe::cli_name(provider),
             ),
         };
-        if !lines.is_empty() {
-            lines.push(design::horizontal_rule());
-        }
-        lines.push(
-            widget::container(
-                design::caption(notice).wrapping(cosmic::iced::widget::text::Wrapping::Word),
-            )
-            .padding([space::M, space::M])
-            .into(),
-        );
+        let mut notice: Vec<Element<'a, Message>> = vec![
+            design::caption(notice)
+                .wrapping(cosmic::iced::widget::text::Wrapping::Word)
+                .width(Length::Fill)
+                .into(),
+        ];
         if missing && super::install_url(provider).is_some() {
-            lines.push(
-                crate::ui_controls::button::primary(format!("Install {}", provider.label()))
+            notice.push(
+                crate::ui_controls::button::secondary(format!("Install {}", provider.label()))
                     .on_press(Message::AccountUi(Action::Install(provider)))
                     .into(),
             );
         }
-    }
-    widget::column::with_children(vec![
-        // The provider's glyph and name stand on its accounts' glyph and
-        // name columns inside the card beneath.
-        widget::container(header).padding([0.0, ROW_INSET]).into(),
-        widget::container(widget::column::with_children(lines))
-            .width(Length::Fill)
-            .class(design::surface(
-                Some(design::raised),
-                [design::RADIUS_M; 4],
-                true,
-            ))
+        lines.push(
+            widget::container(
+                widget::row::with_children(notice)
+                    .spacing(space::M)
+                    .align_y(Alignment::Center),
+            )
+            .padding([space::M, ROW_INSET])
             .into(),
-    ])
-    .spacing(space::S)
-    .into()
+        );
+    }
+    widget::column::with_children(vec![heading, card(lines)])
+        .spacing(space::XS)
+        .into()
 }
 
-/// A table line: the account cell filling what the fixed columns leave, the
-/// fixed columns, and the actions.
+/// `lines` on a card, with a rule between each and the next.
+fn card<'a>(lines: Vec<Element<'a, Message>>) -> Element<'a, Message> {
+    let mut ruled = Vec::with_capacity(lines.len() * 2);
+    for (index, line) in lines.into_iter().enumerate() {
+        if index > 0 {
+            ruled.push(design::horizontal_rule());
+        }
+        ruled.push(line);
+    }
+    widget::container(widget::column::with_children(ruled))
+        .width(Length::Fill)
+        .class(design::surface(
+            Some(design::raised),
+            [design::RADIUS_M; 4],
+            true,
+        ))
+        .into()
+}
+
+/// How `account`'s choice of where new chats start is drawn: the reader's
+/// choice, the one cagents made while it chooses, or neither.
+fn choice_of(starts: &StartsNewWork, account: &AccountState) -> crate::ui_controls::Choice {
+    use crate::ui_controls::Choice;
+    match (starts.account == account.id, starts.automatic) {
+        (false, _) => Choice::Off,
+        (true, false) => Choice::Chosen,
+        (true, true) => Choice::InUse,
+    }
+}
+
+/// The first of a provider's choices of account: leaving it to cagents.
+fn automatic_row<'a>(provider: Provider, chosen: bool) -> Element<'a, Message> {
+    let radio = crate::interaction::tooltip(
+        crate::ui_controls::choice_radio(
+            if chosen {
+                crate::ui_controls::Choice::Chosen
+            } else {
+                crate::ui_controls::Choice::Off
+            },
+            format!("Choose the {} account automatically", provider.label()),
+            Some(Message::AccountUi(Action::SetAutomatic(provider))),
+        ),
+        "New chats move to another account when one runs out",
+    );
+    line(
+        radio,
+        design::body("Automatic").into(),
+        Vec::new(),
+        iced::widget::Space::new().into(),
+        ACTIONS_WIDTH,
+        AUTOMATIC_ROW_HEIGHT,
+    )
+}
+
+/// Where the reader set `provider`'s new chats to start on an account that
+/// is running out while another has more to spare: that account, and the
+/// one with more.
+fn suggestion(app: &Cagents, provider: Provider) -> Option<(&AccountId, &forecast::NextUp)> {
+    let state = &app.account_ui;
+    if state.registry.automatic(provider) {
+        return None;
+    }
+    let pinned = state
+        .of(provider)
+        .find(|account| state.registry.is_default(&account.account))?;
+    let next = state.forecasts.next_up.get(&provider)?;
+    let alternative = state.account(&next.account)?;
+    if next.account == pinned.id
+        || !listed(state, alternative)
+        || state.login_conflict(alternative).is_some()
+    {
+        return None;
+    }
+    let forecast = state.forecasts.accounts.get(&pinned.id);
+    let running_out = [
+        forecast.and_then(|forecast| forecast.session.as_ref()),
+        forecast.and_then(|forecast| forecast.weekly.as_ref()),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|window| {
+        matches!(
+            window.verdict,
+            Verdict::RunsOut { .. } | Verdict::Exhausted { .. }
+        )
+    });
+    let limited = pinned.usage().snapshot.as_ref().is_some_and(|snapshot| {
+        matches!(
+            summary_status(snapshot, state.now_ms),
+            UsageStatus::Limited | UsageStatus::Warning
+        )
+    });
+    (running_out || limited).then_some((&pinned.id, next))
+}
+
+/// A list line: the leading choice, the account filling what the fixed
+/// columns leave, the fixed columns, and the actions `actions_width` wide.
 fn line<'a>(
+    leading: Element<'a, Message>,
     account: Element<'a, Message>,
     cells: Vec<(f32, Element<'a, Message>)>,
     actions: Element<'a, Message>,
+    actions_width: f32,
     height: f32,
 ) -> Element<'a, Message> {
     let mut items: Vec<Element<'a, Message>> = vec![
+        widget::container(leading)
+            .width(LEADING_WIDTH)
+            .center_x(LEADING_WIDTH)
+            .center_y(Length::Fill)
+            .into(),
         widget::container(account)
             .width(Length::Fill)
             .center_y(Length::Fill)
@@ -1328,7 +1292,7 @@ fn line<'a>(
     }));
     items.push(
         widget::container(actions)
-            .width(ACTIONS_WIDTH)
+            .width(actions_width)
             .align_x(iced::alignment::Horizontal::Right)
             .center_y(Length::Fill)
             .into(),
@@ -1342,29 +1306,17 @@ fn line<'a>(
     .into()
 }
 
-fn column_titles<'a>(layout: &Layout, provider: Provider, pools: &[&str]) -> Element<'a, Message> {
-    line(
-        design::caption("Account").into(),
-        slots(layout, provider, pools.len())
-            .into_iter()
-            .map(|slot| (slot.width(layout), slot_title(slot, pools)))
-            .collect(),
-        iced::widget::Space::new().into(),
-        design::ROW_HEIGHT,
-    )
-}
-
-const ROW_HEIGHT: f32 = 52.0;
+const ROW_HEIGHT: f32 = 56.0;
+const AUTOMATIC_ROW_HEIGHT: f32 = 44.0;
+const POOL_ROW_HEIGHT: f32 = 44.0;
 /// Where an account's name begins in its row: past the line's padding and
-/// the provider icon before the name.
-const NAME_INSET: f32 = ROW_INSET + design::ROW_ICON_SIZE as f32 + NAME_SPACING;
-const NAME_SPACING: f32 = space::S;
-/// From the card's edge to an account's icon.
-const ROW_INSET: f32 = space::M;
+/// the choice before the name.
+const NAME_INSET: f32 = ROW_INSET + LEADING_WIDTH + COLUMN_SPACING;
+/// From the card's edge to an account's choice.
+const ROW_INSET: f32 = space::S;
 
-/// A plan as its badge shows it under its provider's heading, which already
-/// says whose plan it is: Antigravity's "Google AI Pro" is "Pro". The
-/// badge's tooltip keeps the whole name.
+/// A plan as the row states it under its provider's heading, which already
+/// says whose plan it is: Antigravity's "Google AI Pro" is "Pro".
 fn short_plan(provider: Provider, plan: &str) -> &str {
     match provider {
         Provider::Antigravity => plan
@@ -1379,296 +1331,650 @@ fn dash<'a>() -> Element<'a, Message> {
     design::caption("—").into()
 }
 
-/// A cell's title: a pool's name, which the provider chooses, fades where
-/// it does not fit rather than running into the next title.
-fn slot_title<'a>(slot: Slot, pools: &[&str]) -> Element<'a, Message> {
-    match slot {
-        Slot::Pool { .. } => {
-            crate::ui_controls::FadeText::caption(slot.title(pools).to_owned()).into()
+/// What stands in an account's figures' place while it has none worth
+/// reading, with the way to put it right.
+struct Problem {
+    icon: Icon,
+    text: String,
+    /// What the words alone leave out, such as the error a check returned.
+    tip: Option<String>,
+    /// The remedy, as a button beside the words.
+    remedy: Option<(&'static str, Option<Message>)>,
+    /// The state is something cagents is doing, so a spinner leads it.
+    busy: bool,
+}
+
+/// What stands in `account`'s figures' place, if anything.
+fn problem(state: &State, account: &AccountState, now: Millis) -> Option<Problem> {
+    let id = &account.id;
+    let usage = account.usage();
+    if let Some(conflict) = state.login_conflict(account) {
+        return Some(Problem {
+            icon: Icon::Warning,
+            text: conflict.label().to_owned(),
+            tip: Some(conflict.detail()),
+            remedy: (!account.account.is_brokered()).then(|| {
+                (
+                    "Review",
+                    Some(Message::AccountUi(Action::Menu(Some(id.clone())))),
+                )
+            }),
+            busy: false,
+        });
+    }
+    let refreshing = account.schedule().in_flight(now) || account.queued.is_some();
+    let snapshot = usage.snapshot.as_ref();
+    if snapshot.is_some_and(|snapshot| snapshot.status == UsageStatus::NeedsLogin) {
+        return Some(Problem {
+            icon: Icon::Warning,
+            text: "Signed out".to_owned(),
+            tip: snapshot.and_then(|snapshot| snapshot.detail.clone()),
+            remedy: (!account.account.is_brokered()).then(|| {
+                (
+                    "Sign in again",
+                    Some(Message::AccountUi(Action::SignIn(id.clone()))),
+                )
+            }),
+            busy: false,
+        });
+    }
+    let Some(snapshot) = figures(account) else {
+        if usage.failure.is_some() {
+            return Some(if refreshing {
+                Problem {
+                    icon: Icon::Refresh,
+                    text: "Checking…".to_owned(),
+                    // The row says what failed beneath it.
+                    tip: None,
+                    remedy: None,
+                    busy: true,
+                }
+            } else {
+                Problem {
+                    icon: Icon::Error,
+                    text: "Couldn't check usage".to_owned(),
+                    // The row says what failed beneath it.
+                    tip: None,
+                    remedy: Some((
+                        "Try again",
+                        account
+                            .schedule()
+                            .manual_ready(now)
+                            .then(|| Message::AccountUi(Action::Refresh(id.clone()))),
+                    )),
+                    busy: false,
+                }
+            });
         }
-        _ => design::caption(slot.title(pools).to_owned()).into(),
+        return Some(match snapshot {
+            Some(snapshot) => Problem {
+                icon: Icon::Unavailable,
+                text: "Unavailable".to_owned(),
+                tip: snapshot.detail.clone(),
+                remedy: None,
+                busy: false,
+            },
+            None => Problem {
+                icon: Icon::Refresh,
+                text: "Checking…".to_owned(),
+                tip: None,
+                remedy: None,
+                busy: true,
+            },
+        });
+    };
+    if let Some(reason) = unread_limits(account.account.provider, snapshot) {
+        return Some(Problem {
+            icon: Icon::Unavailable,
+            text: "Usage unavailable".to_owned(),
+            tip: Some(reason),
+            remedy: None,
+            busy: false,
+        });
+    }
+    if summary_status(snapshot, now) == UsageStatus::Limited {
+        let now_seconds = unix_seconds(now);
+        let back = snapshot
+            .binding_window()
+            .or_else(|| account.headline(now))
+            .and_then(|window| window.resets_at)
+            .filter(|reset| *reset > now_seconds)
+            .map(|reset| account::format_local_moment(reset, now_seconds));
+        let used_up = if account::reports_usage_limits(account.account.provider) {
+            "Used up"
+        } else {
+            "No allowance"
+        };
+        return Some(Problem {
+            icon: Icon::UsageLimit,
+            text: match back {
+                Some(back) => format!("{used_up} · back {back}"),
+                None => used_up.to_owned(),
+            },
+            tip: snapshot.detail.clone(),
+            remedy: None,
+            busy: false,
+        });
+    }
+    None
+}
+
+/// A [`Problem`] in the room of an account's figures.
+fn problem_cell<'a>(problem: Problem) -> Element<'a, Message> {
+    let glyph: Element<'a, Message> = if problem.busy {
+        crate::ui_controls::activity_spinner(
+            f32::from(design::COMPACT_ICON_SIZE + 2),
+            design::muted_color,
+        )
+    } else {
+        widget::icon(problem.icon.handle())
+            .size(design::COMPACT_ICON_SIZE + 2)
+            .class(cosmic::theme::Svg::Custom(std::rc::Rc::new(|theme| {
+                iced::widget::svg::Style {
+                    color: Some(design::warning_color(theme)),
+                }
+            })))
+            .into()
+    };
+    let words = design::body(problem.text.clone())
+        .class(cosmic::theme::Text::Custom(design::muted_text))
+        .wrapping(cosmic::iced::widget::text::Wrapping::None);
+    let state: Element<'a, Message> = widget::row::with_children(vec![glyph, words.into()])
+        .spacing(space::S)
+        .align_y(Alignment::Center)
+        .into();
+    // What the pointer reads in the tooltip, a screen reader hears with the
+    // words.
+    let state = match problem.tip {
+        Some(tip) => crate::interaction::tooltip(
+            crate::ui_controls::labelled(state, format!("{}. {tip}", problem.text)),
+            tip,
+        ),
+        None => state,
+    };
+    let mut items = vec![state, iced::widget::Space::new().width(Length::Fill).into()];
+    if let Some((label, press)) = problem.remedy {
+        items.push(
+            crate::ui_controls::button::secondary(label)
+                .on_press_maybe(press)
+                .into(),
+        );
+    }
+    widget::row::with_children(items)
+        .spacing(space::S)
+        .align_y(Alignment::Center)
+        .width(Length::Fill)
+        .into()
+}
+
+/// When a window's forecast has it running out before its reset.
+fn runs_out(forecast: Option<&WindowForecast>) -> Option<u64> {
+    match forecast?.verdict {
+        Verdict::RunsOut { at, .. } => Some(at),
+        _ => None,
     }
 }
 
-/// A model pool's cell: the window of it with least left, and every one of
-/// its windows behind it.
-fn pool_cell<'a>(
-    pool: &str,
-    snapshot: Option<&UsageSnapshot>,
+/// A meter: what is left of a window, the bar of it, and when it resets or,
+/// where its forecast has it run out before then, when it runs out.
+#[allow(clippy::too_many_arguments)]
+fn meter<'a>(
+    window: Option<&UsageWindow>,
+    forecast: Option<&WindowForecast>,
+    title: Option<&'a str>,
     now: Millis,
-    account: &AccountState,
     mode: AccountUsageDisplay,
+    dim: bool,
+    narrow: bool,
 ) -> Element<'a, Message> {
-    let windows: Vec<&UsageWindow> = snapshot
-        .into_iter()
-        .flat_map(|snapshot| &snapshot.windows)
-        .filter(|window| account::model_pool(window) == Some(pool))
-        .collect();
-    let Some(lead) = account::tightest(windows.iter().copied()) else {
-        return dash();
+    let titled = |figure: Element<'a, Message>| -> Element<'a, Message> {
+        match title {
+            Some(title) => widget::row::with_children(vec![
+                design::caption(title)
+                    .wrapping(cosmic::iced::widget::text::Wrapping::None)
+                    .into(),
+                figure,
+            ])
+            .spacing(space::S)
+            .align_y(Alignment::Center)
+            .into(),
+            None => figure,
+        }
     };
-    let now_seconds = unix_seconds(now);
-    let tip = windows
-        .iter()
-        .fold(RichTip::new(pool.to_owned()), |tip, window| {
-            let named = UsageWindow {
-                label: account::window_name(window).to_owned(),
-                ..(*window).clone()
+    let Some(window) = window else {
+        return titled(dash());
+    };
+    let figure = usage_figure(window.used, mode);
+    let percent = match mode {
+        AccountUsageDisplay::Left => figure
+            .text
+            .strip_suffix(" left")
+            .unwrap_or(&figure.text)
+            .to_owned(),
+        AccountUsageDisplay::Used => figure.text.clone(),
+    };
+    let mut percent = design::body(percent).wrapping(cosmic::iced::widget::text::Wrapping::None);
+    if dim {
+        percent = percent.class(cosmic::theme::Text::Custom(design::faint_text));
+    }
+    let now_seconds = unix_seconds(now) as u64;
+    let countdown = reset_countdown(window, now);
+    let end: Element<'a, Message> = match runs_out(forecast) {
+        Some(at) => {
+            let when = if at <= now_seconds {
+                "out now".to_owned()
+            } else {
+                format!(
+                    "out {}",
+                    cagents_ui_accounts::forecast::approximate_moment(at, now_seconds)
+                )
             };
-            tip.row(super::window_row(&named, mode, now_seconds))
-        });
-    crate::interaction::tooltip(usage_cell(Some(lead), now, account, mode), tip)
+            let words = match countdown.as_ref().filter(|_| !narrow) {
+                Some(countdown) => format!("{when} · {countdown}"),
+                None => when,
+            };
+            widget::row::with_children(vec![
+                widget::icon(Icon::Warning.handle())
+                    .size(design::COMPACT_ICON_SIZE)
+                    .class(cosmic::theme::Svg::Custom(std::rc::Rc::new(|theme| {
+                        iced::widget::svg::Style {
+                            color: Some(design::warning_color(theme)),
+                        }
+                    })))
+                    .into(),
+                design::caption(words)
+                    .wrapping(cosmic::iced::widget::text::Wrapping::None)
+                    .into(),
+            ])
+            .spacing(space::XS)
+            .align_y(Alignment::Center)
+            .into()
+        }
+        None => design::caption(countdown.unwrap_or_default())
+            .class(cosmic::theme::Text::Custom(design::faint_text))
+            .wrapping(cosmic::iced::widget::text::Wrapping::None)
+            .into(),
+    };
+    let tone = if dim {
+        design::Tone::Themed(design::faint_color)
+    } else {
+        design::Tone::Themed(design::accent_color)
+    };
+    let shown: Element<'a, Message> = widget::column::with_children(vec![
+        widget::row::with_children(vec![
+            titled(percent.into()),
+            iced::widget::Space::new().width(Length::Fill).into(),
+            end,
+        ])
+        .spacing(space::XS)
+        .align_y(Alignment::Center)
+        .into(),
+        crate::ui_controls::budget_bar(figure.fraction, tone),
+    ])
+    .spacing(space::XS + space::XXS)
+    .width(Length::Fill)
+    .into();
+    // What the pointer reads in the tooltip, a screen reader hears at once.
+    let reset = reset_line(window, now);
+    let verdict = forecast.and_then(|forecast| forecast::verdict_words(forecast, now_seconds));
+    let label = [
+        Some(format!(
+            "{}: {}",
+            title.unwrap_or(&window.label),
+            figure.text
+        )),
+        reset.clone(),
+        verdict
+            .as_ref()
+            .filter(|_| runs_out(forecast).is_some())
+            .map(|words| words.detail.clone()),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join(". ");
+    let tip = match (verdict, reset) {
+        (Some(verdict), Some(reset)) => format!("{reset}\n{}", verdict.detail),
+        (Some(verdict), None) => verdict.detail,
+        (None, Some(reset)) => reset,
+        (None, None) => window.label.clone(),
+    };
+    crate::interaction::tooltip(crate::ui_controls::labelled(shown, label), tip)
+}
+
+/// What an account has in extra usage, as a cell.
+fn credits_cell<'a>(
+    snapshot: Option<&UsageSnapshot>,
+    title: Option<&'a str>,
+) -> Element<'a, Message> {
+    let summary = snapshot
+        .and_then(|snapshot| snapshot.credits.as_ref())
+        .map(|credits| {
+            let summary = design::caption(credits.summary())
+                .wrapping(cosmic::iced::widget::text::Wrapping::None);
+            // Extra usage that is off is the usual case, and is read past
+            // like the dash of an empty cell.
+            if credits.enabled || credits.unlimited {
+                summary.class(cosmic::theme::Text::Default).into()
+            } else {
+                summary.into()
+            }
+        })
+        .unwrap_or_else(dash);
+    match title {
+        Some(title) => widget::row::with_children(vec![design::caption(title).into(), summary])
+            .spacing(space::S)
+            .into(),
+        None => summary,
+    }
 }
 
 fn row<'a>(
     app: &'a Cagents,
     account: &'a AccountState,
     layout: &Layout,
-    pools: &[&str],
     project: Option<(crate::model::ProjectId, &'a str, &'a Path)>,
-    starts: Option<&StartsNewWork>,
-    next: Option<&forecast::NextUp>,
+    choice: Option<crate::ui_controls::Choice>,
+    suggestion: Option<&'a forecast::NextUp>,
 ) -> Element<'a, Message> {
     let state = &app.account_ui;
     let now = state.now_ms;
+    let mode = app.settings.account_usage_display;
     let snapshot = figures(account);
-    let stale = stale(account, now);
-    let unread = snapshot.and_then(|snapshot| unread_limits(account.account.provider, snapshot));
-    let cells = slots(layout, account.account.provider, pools.len())
-        .into_iter()
-        .map(|slot| {
-            let column = match slot {
-                Slot::Column(column) => column,
-                Slot::Pool { index, .. } => {
-                    let cell = pools.get(index).map_or_else(dash, |pool| {
-                        pool_cell(pool, snapshot, now, account, app.settings.account_usage_display)
-                    });
-                    return (slot, (slot.width(layout), cell));
-                }
-                // Why there are no figures is said in full beneath the row.
-                Slot::Usage { .. } if unread.is_some() => {
-                    let cell = crate::ui_controls::FadeText::caption("Unavailable").into();
-                    return (slot, (slot.width(layout), cell));
-                }
-                Slot::Usage { .. } if account::reports_usage_limits(account.account.provider) => {
-                    return (slot, (slot.width(layout), dash()));
-                }
-                Slot::Usage { .. } => {
-                    // Under the "Usage" title, this says what the five
-                    // dashes it replaces could not.
-                    let cell = crate::interaction::tooltip(
-                        crate::ui_controls::FadeText::caption("Not reported"),
-                        format!(
-                            "{} has usage limits but doesn't report them, so cagents can't show how much is left.",
-                            account.account.provider.label()
-                        ),
-                    );
-                    return (slot, (slot.width(layout), cell));
-                }
-            };
-            let cell = match column {
-                Column::Plan => account.plan().map_or_else(dash, |plan| {
-                    let label = account.plan_tooltip().expect("plan is present");
-                    let badge = crate::ui_controls::bounded_badge(
-                        short_plan(account.account.provider, &plan).to_owned(),
-                        design::Tone::Themed(design::accent_color),
-                        Column::Plan.width(layout.usage),
-                    );
-                    crate::interaction::tooltip(
-                        crate::ui_controls::labelled(badge, label.plain()),
-                        label,
-                    )
-                }),
-                Column::Session => usage_cell(
-                    snapshot.and_then(|snapshot| window_of(snapshot, account::WindowKind::Session)),
-                    now,
-                    account,
-                    app.settings.account_usage_display,
+    let problem = problem(state, account, now);
+    let dim = stale(account, now);
+    let forecast = state.forecasts.accounts.get(&account.id);
+    let pools = model_pools_of(account);
+    let leading: Element<'a, Message> = match choice {
+        Some(choice) => {
+            let name = state.display_name(account);
+            let usable = state.login_conflict(account).is_none() && !account.account.is_brokered();
+            let radio = crate::ui_controls::choice_radio(
+                choice,
+                format!("Start new chats on {name}"),
+                usable.then(|| Message::AccountUi(Action::SetDefault(account.id.clone()))),
+            );
+            match choice {
+                crate::ui_controls::Choice::InUse => crate::interaction::tooltip(
+                    radio,
+                    "Automatic is starting new chats here. When it runs out, they move to another account.",
                 ),
-                Column::Weekly => usage_cell(
-                    snapshot.and_then(|snapshot| window_of(snapshot, account::WindowKind::Weekly)),
-                    now,
-                    account,
-                    app.settings.account_usage_display,
-                ),
-                Column::Model => {
-                    let window = snapshot
-                        .and_then(|snapshot| window_of(snapshot, account::WindowKind::Scoped));
-                    let cell = usage_cell(window, now, account, app.settings.account_usage_display);
-                    match window {
-                        Some(window) => crate::interaction::tooltip(cell, window.label.clone()),
-                        None => cell,
-                    }
-                }
-                Column::Credits => snapshot
-                    .and_then(|snapshot| snapshot.credits.as_ref())
-                    .map_or_else(dash, |credits| {
-                        let summary = design::caption(credits.summary())
-                            .wrapping(cosmic::iced::widget::text::Wrapping::None);
-                        // Extra usage that is off is the usual case, and is
-                        // read past like the dash of an empty cell.
-                        if credits.enabled || credits.unlimited {
-                            summary.class(cosmic::theme::Text::Default).into()
-                        } else {
-                            summary.into()
-                        }
-                    }),
-                Column::Lasts => lasts_cell(weekly_forecast(state, account), now),
-                Column::Status if routine(account) => blank(),
-                Column::Status => status_badge(account),
-                Column::Updated if !old_reading(account, now) => blank(),
-                Column::Updated => account
-                    .usage()
-                    .snapshot
-                    .as_ref()
-                    .and_then(|snapshot| crate::ui_controls::recorded_ms(snapshot.observed_at))
-                    .map_or_else(dash, |observed| {
-                        let calendar = crate::ui_controls::Calendar::at_unix_ms(now);
-                        let text = design::caption(calendar.compact(observed).text)
-                            .wrapping(cosmic::iced::widget::text::Wrapping::None);
-                        let text = if stale {
-                            text.class(cosmic::theme::Text::Custom(design::warning_text))
-                        } else {
-                            text
-                        };
-                        crate::interaction::tooltip(
-                            text,
-                            format!("Updated {}", calendar.full(observed)),
-                        )
-                    }),
-            };
-            (slot, (slot.width(layout), cell))
-        })
-        .collect::<Vec<_>>();
-    let content = if layout.stacked {
-        stacked_row(
-            account_cell(app, account, project, starts, next),
-            // A figure titled on its own line says nothing when it is
-            // blank: another row's status is no reason to title this one's.
-            cells
-                .into_iter()
-                .filter(|(slot, _)| match slot {
-                    Slot::Column(Column::Status) => !routine(account),
-                    Slot::Column(Column::Updated) => old_reading(account, now),
-                    _ => true,
-                })
-                .collect(),
-            pools,
-            actions(app, account, now, project),
-        )
-    } else {
-        line(
-            account_cell(app, account, project, starts, next),
-            cells.into_iter().map(|(_, cell)| cell).collect(),
-            actions(app, account, now, project),
-            ROW_HEIGHT,
-        )
+                _ => radio.into(),
+            }
+        }
+        None => iced::widget::Space::new().into(),
     };
-    // Keep the account and its controls in the same child slot when a
-    // background check fails. The explanation can wrap below the fixed-height
-    // row, including when the Status column has been dropped for space.
-    // What the row has to say beyond its figures goes beneath it, under the
-    // account's name, so it reads as part of this row rather than the next.
-    let mut details: Vec<Element<'a, Message>> = Vec::new();
-    // A card too narrow for the Lasts column keeps its verdict beneath,
-    // except when the device cannot supply usage history at all.
-    if !state.forecasts.history_unavailable
-        && !layout.columns.contains(&Column::Lasts)
-        && let Some(words) = weekly_forecast(state, account)
-            .and_then(|weekly| forecast::verdict_words(weekly, unix_seconds(now) as u64))
+    // Each column's meter, titled where the row has no heading above it.
+    let meters = |titled: bool| -> Vec<(f32, Element<'a, Message>)> {
+        layout
+            .columns
+            .iter()
+            .map(|column| {
+                let title = titled.then(|| column.title());
+                let cell = match column {
+                    // A model pool's figures are on lines of their own.
+                    _ if !pools.is_empty() => iced::widget::Space::new().into(),
+                    Column::Credits => credits_cell(snapshot, title),
+                    column => meter(
+                        snapshot.and_then(|snapshot| {
+                            window_of(snapshot, column.kind().expect("a meter has a window"))
+                        }),
+                        forecast.and_then(|forecast| match column {
+                            Column::Session => forecast.session.as_ref(),
+                            Column::Weekly => forecast.weekly.as_ref(),
+                            _ => None,
+                        }),
+                        title,
+                        now,
+                        mode,
+                        dim,
+                        layout.tight_meters(),
+                    ),
+                };
+                (column.width(layout.meter), cell)
+            })
+            .collect()
+    };
+    let account_cell = account_cell(app, account, project);
+    let actions = actions(app, account, now, project, None);
+    let mut lines: Vec<Element<'a, Message>> = Vec::new();
+    let has_problem = problem.is_some();
+    if layout.stacked {
+        lines.push(line(
+            leading,
+            account_cell,
+            Vec::new(),
+            actions,
+            ACTIONS_WIDTH,
+            ROW_HEIGHT,
+        ));
+        let below: Element<'a, Message> = match problem {
+            Some(problem) => problem_cell(problem),
+            None if pools.is_empty() => widget::column::with_children(
+                meters(true)
+                    .into_iter()
+                    .map(|(_, cell)| cell)
+                    .collect::<Vec<_>>(),
+            )
+            .spacing(space::S)
+            .into(),
+            None => iced::widget::Space::new().into(),
+        };
+        if has_problem || pools.is_empty() {
+            lines.push(beneath(below));
+        }
+    } else {
+        let cells = match problem {
+            Some(problem) => vec![(layout.meters_width(), problem_cell(problem))],
+            None => meters(false),
+        };
+        lines.push(line(
+            leading,
+            account_cell,
+            cells,
+            actions,
+            ACTIONS_WIDTH,
+            ROW_HEIGHT,
+        ));
+    }
+    // A model pool's allowances, each on a line of its own under the
+    // account, in the session and week columns.
+    if !has_problem && let Some(snapshot) = snapshot {
+        for pool in &pools {
+            let session = meter(
+                pool_window(snapshot, pool, true),
+                None,
+                layout.stacked.then_some("Session"),
+                now,
+                mode,
+                dim,
+                layout.tight_meters(),
+            );
+            let week = meter(
+                pool_window(snapshot, pool, false),
+                None,
+                layout.stacked.then_some("Week"),
+                now,
+                mode,
+                dim,
+                layout.tight_meters(),
+            );
+            let name: Element<'a, Message> =
+                crate::ui_controls::fade_text((*pool).to_owned()).into();
+            if layout.stacked {
+                lines.push(beneath(
+                    widget::column::with_children(vec![name, session, week])
+                        .spacing(space::S)
+                        .into(),
+                ));
+            } else {
+                let mut session = Some(session);
+                let mut week = Some(week);
+                let cells = layout
+                    .columns
+                    .iter()
+                    .map(|column| {
+                        let cell = match column {
+                            Column::Session => session.take(),
+                            Column::Weekly => week.take(),
+                            _ => None,
+                        };
+                        (
+                            column.width(layout.meter),
+                            cell.unwrap_or_else(|| iced::widget::Space::new().into()),
+                        )
+                    })
+                    .collect();
+                lines.push(line(
+                    iced::widget::Space::new().into(),
+                    name,
+                    cells,
+                    iced::widget::Space::new().into(),
+                    ACTIONS_WIDTH,
+                    POOL_ROW_HEIGHT,
+                ));
+            }
+        }
+    }
+    // What the row has to say beyond its figures goes beneath it, in line
+    // with the account's name, so it reads as part of this row.
+    if let Some(next) = suggestion
+        && let Some(alternative) = state.account(&next.account)
     {
-        let text = design::caption(words.line).wrapping(cosmic::iced::widget::text::Wrapping::Word);
-        details.push(if words.warning {
-            text.class(cosmic::theme::Text::Custom(design::warning_text))
-                .into()
-        } else {
-            text.into()
-        });
+        let words = crate::interaction::tooltip(
+            design::caption(format!(
+                "{} has more to spare",
+                state.display_name(alternative)
+            ))
+            .wrapping(cosmic::iced::widget::text::Wrapping::None),
+            next.caption(state.forecasts.accounts.get(&next.account)),
+        );
+        lines.push(beneath(
+            widget::row::with_children(vec![
+                words,
+                crate::ui_controls::button::quiet("Switch")
+                    .name(format!(
+                        "Start new chats on {}",
+                        state.display_name(alternative)
+                    ))
+                    .on_press(Message::AccountUi(Action::SetDefault(next.account.clone())))
+                    .into(),
+            ])
+            .spacing(space::S)
+            .align_y(Alignment::Center)
+            .into(),
+        ));
+    }
+    // A missing CLI is explained once, for the whole group.
+    if state.installed.get(&account.account.provider) != Some(&false)
+        && let Some(caption) = failure_caption(account, now)
+    {
+        let failure = account.usage().failure.clone().unwrap_or_default();
+        lines.push(beneath(crate::interaction::tooltip(
+            design::caption(caption)
+                .wrapping(cosmic::iced::widget::text::Wrapping::Word)
+                .width(Length::Fill),
+            format!("Last check failed: {failure}"),
+        )));
     }
     if let Some(resets) = app.usage_reset_controls(account) {
-        details.push(resets.on_surface("accounts").view());
-    }
-    if let Some(reason) = unread {
-        details.push(
-            design::caption(reason)
-                .wrapping(cosmic::iced::widget::text::Wrapping::Word)
-                .into(),
-        );
-    }
-    // The group explains a missing CLI once, with the way to install it.
-    if let Some(reason) = failure_caption(account, now)
-        .filter(|_| state.installed.get(&account.account.provider) != Some(&false))
-    {
-        let line = design::caption(reason)
-            .class(cosmic::theme::Text::Custom(design::warning_text))
-            .wrapping(cosmic::iced::widget::text::Wrapping::Word);
-        details.push(match &account.usage().failure {
-            Some(failure) => {
-                crate::interaction::tooltip(line, format!("Last check failed: {failure}"))
-            }
-            None => line.into(),
-        });
-    }
-    let mut lines = vec![content];
-    if !details.is_empty() {
-        lines.push(
-            widget::container(widget::column::with_children(details).spacing(space::S))
-                .padding(Padding {
-                    top: 0.0,
-                    right: space::M,
-                    bottom: space::M,
-                    left: NAME_INSET,
-                })
-                .width(Length::Fill)
-                .into(),
-        );
+        lines.push(beneath(resets.on_surface("accounts").view()));
     }
     widget::column::with_children(lines)
         .width(Length::Fill)
         .into()
 }
 
-/// A row for a card too narrow for columns: the account and its actions,
-/// then its figures side by side beneath, each under its column's title.
-fn stacked_row<'a>(
-    account: Element<'a, Message>,
-    cells: Vec<(Slot, (f32, Element<'a, Message>))>,
-    pools: &[&str],
-    actions: Element<'a, Message>,
-) -> Element<'a, Message> {
-    let figures = cells.into_iter().map(|(slot, (_, cell))| {
-        widget::column::with_children(vec![slot_title(slot, pools), cell])
-            .spacing(space::XS)
-            .width(Length::Fill)
-            .into()
-    });
-    widget::column::with_children(vec![
-        line(account, Vec::new(), actions, ROW_HEIGHT),
-        widget::container(
-            widget::row::with_children(figures.collect::<Vec<_>>()).spacing(COLUMN_SPACING),
-        )
-        // In line with the name, as the resets and failures beneath are.
+/// What a failed check of `account` says beneath its row, in one short
+/// line: what failed, whether the figures shown are the last ones, and
+/// while a check runs, that it does. The row's own controls are the way to
+/// try again, so the line does not name them.
+fn failure_caption(account: &AccountState, now: Millis) -> Option<String> {
+    let failure = account.usage().failure.as_ref()?;
+    // Remote transport diagnostics can be longer than the probe's own fixed
+    // summaries. Bound the always-visible line to one a reader takes in at a
+    // glance; its tooltip carries the diagnostic in full.
+    let mut chars = failure.chars();
+    let mut detail: String = chars
+        .by_ref()
+        .take(120)
+        .map(|c| if c.is_whitespace() { ' ' } else { c })
+        .collect();
+    detail.truncate(detail.trim_end().len());
+    detail.truncate(detail.trim_end_matches('.').len());
+    if chars.next().is_some() {
+        detail.push('…');
+    }
+    let mut parts = vec![format!("Check failed: {detail}")];
+    if figures(account).is_some() {
+        parts.push("showing the last figures".to_owned());
+    }
+    if account.schedule().in_flight(now) || account.queued.is_some() {
+        parts.push("checking again…".to_owned());
+    }
+    Some(parts.join(" · "))
+}
+
+/// `content` beneath a row's first line, in line with its name.
+fn beneath<'a>(content: Element<'a, Message>) -> Element<'a, Message> {
+    widget::container(content)
         .padding(Padding {
             top: 0.0,
-            right: space::M,
+            right: ROW_INSET + space::XS,
             bottom: space::M,
             left: NAME_INSET,
         })
-        .into(),
-    ])
-    .into()
+        .width(Length::Fill)
+        .into()
+}
+
+/// A chip beside an account's name saying the selected project starts its
+/// new chats on it, whatever the provider's own choice is.
+fn project_chip<'a>(project: &'a str) -> Element<'a, Message> {
+    let chip = widget::container(
+        widget::row::with_children(vec![
+            widget::icon(Icon::Folder.handle())
+                .size(design::COMPACT_ICON_SIZE)
+                .into(),
+            design::caption(project)
+                .class(cosmic::theme::Text::Default)
+                .wrapping(cosmic::iced::widget::text::Wrapping::None)
+                .into(),
+        ])
+        .spacing(space::XS)
+        .align_y(Alignment::Center),
+    )
+    .padding([1.0, space::XS + space::XXS])
+    .class(cosmic::theme::Container::custom(|theme| {
+        let color = design::accent_color(theme);
+        let wash = design::accent_wash(theme);
+        let ink = design::tone_text_color_on_wash(theme, color, 0.18);
+        widget::container::Style {
+            background: Some(iced::Background::Color(wash)),
+            text_color: Some(ink),
+            icon_color: Some(ink),
+            border: iced::Border {
+                radius: design::RADIUS_XS.into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }));
+    crate::interaction::tooltip(
+        crate::ui_controls::labelled(chip, format!("Used for {project}")),
+        format!("New chats in {project} start on this account"),
+    )
 }
 
 fn account_cell<'a>(
     app: &'a Cagents,
     account: &'a AccountState,
     project: Option<(crate::model::ProjectId, &'a str, &'a Path)>,
-    starts: Option<&StartsNewWork>,
-    next: Option<&forecast::NextUp>,
 ) -> Element<'a, Message> {
     let state = &app.account_ui;
+    let now = state.now_ms;
     // A login whose records disagree is listed by the address it reports,
-    // and the other one beneath it, so neither is cut off by the badges.
+    // and the other one beneath it.
     let row_name = state.name(account, false);
     let renaming = state
         .table
@@ -1687,54 +1993,35 @@ fn account_cell<'a>(
         }
         None => crate::ui_controls::fade_text(row_name.clone()).into(),
     };
-    let mut badges: Vec<Element<'a, Message>> = Vec::new();
-    if let Some((label, why)) = starts.and_then(|starts| starts.tag(&account.id))
-        && renaming.is_none()
-    {
-        badges.push(crate::interaction::tooltip(
-            crate::ui_controls::badge(label, design::Tone::Themed(design::muted_color)),
-            why,
-        ));
-    }
-    // The account with the most to spare wears it as a tag, as in the
-    // popover's switcher, with the reason in its tooltip.
-    if let Some(next) = next.filter(|next| next.account == account.id)
-        && renaming.is_none()
-    {
-        badges.push(crate::interaction::tooltip(
-            crate::ui_controls::badge("Most to spare", design::Tone::Themed(design::accent_color)),
-            format!(
-                "{}. Of the accounts work can start on, it has the most allowance left for the time until its reset. Set it as the default to start new chats on it.",
-                next.caption(state.forecasts.accounts.get(&account.id))
-            ),
-        ));
-    }
-    if let Some((_, _, repository)) = project
-        && state
-            .registry
-            .is_project_default(repository, &account.account)
-        && renaming.is_none()
-    {
-        badges.push(crate::ui_controls::badge(
-            "This project",
-            design::Tone::Themed(design::accent_color),
-        ));
-    }
-    if let Some(conflict) = state.login_conflict(account)
-        && renaming.is_none()
-    {
-        let tone = match conflict {
-            LoginConflict::Changed { .. }
-            | LoginConflict::Disputed { .. }
-            | LoginConflict::Contradicted { .. } => design::destructive_color,
-            LoginConflict::SameHome { .. } | LoginConflict::SameLogin { .. } => {
-                design::warning_color
-            }
-        };
-        badges.push(crate::interaction::tooltip(
-            crate::ui_controls::badge(conflict.label(), design::Tone::Themed(tone)),
-            conflict.detail(),
-        ));
+    let mut marks: Vec<Element<'a, Message>> = Vec::new();
+    if renaming.is_none() {
+        if let Some((_, name, repository)) = project
+            && state
+                .registry
+                .is_project_default(repository, &account.account)
+        {
+            marks.push(project_chip(name));
+        }
+        // Old figures say how old beside the name, and are drawn faint. A
+        // failed check says so beneath the row instead.
+        if account.usage().failure.is_none()
+            && problem(state, account, now).is_none()
+            && let Some(observed) = old_reading(account, now)
+                .then(|| account.usage().snapshot.as_ref())
+                .flatten()
+                .and_then(|snapshot| crate::ui_controls::recorded_ms(snapshot.observed_at))
+        {
+            let calendar = crate::ui_controls::Calendar::at_unix_ms(now);
+            let updated = format!("Updated {}", calendar.full(observed));
+            marks.push(crate::interaction::tooltip(
+                crate::ui_controls::labelled(
+                    design::caption(calendar.compact(observed).text)
+                        .wrapping(cosmic::iced::widget::text::Wrapping::None),
+                    updated.clone(),
+                ),
+                updated,
+            ));
+        }
     }
     let email = account.email(&state.registry);
     let mut subtitle: Vec<String> = Vec::new();
@@ -1744,6 +2031,8 @@ fn account_cell<'a>(
             "Kept by {}, which picks the login to use",
             probe::cli_name(account.account.provider)
         ));
+    } else if let Some(LoginConflict::Changed { now, .. }) = state.login_conflict(account) {
+        subtitle.push(format!("Now signed in as {}", state.display_address(&now)));
     } else if let Some(email) = email {
         let email = state.display_address(email);
         let disputed = account
@@ -1759,16 +2048,8 @@ fn account_cell<'a>(
             (false, Some(other)) => subtitle.push(format!("{email}, also recorded as {other}")),
         }
     }
-    if account.account.is_system() {
-        let own = format!("{}'s own login", probe::cli_name(account.account.provider));
-        // An unnamed system login is already named for where it lives.
-        if row_name != own {
-            subtitle.push(own);
-        }
-    } else if account.account.is_linked() {
-        // Where the home is matters when managing it, not when reading the
-        // row: the path is in the tooltip.
-        subtitle.push("Linked account".to_owned());
+    if let Some(plan) = account.plan() {
+        subtitle.push(short_plan(account.account.provider, &plan).to_owned());
     }
     let home = account
         .account
@@ -1785,15 +2066,15 @@ fn account_cell<'a>(
         subtitle =
             vec!["Enter to save, Escape to cancel. Leave empty for the default name.".into()];
     }
-    // The badges stay beside the name, and a long name fades where they
+    // The marks stay beside the name, and a long name fades where they
     // begin rather than pushing them under the row's figures.
-    let title = if badges.is_empty() {
+    let title = if marks.is_empty() {
         name
     } else {
         crate::ui_controls::trailing(
             name,
-            widget::row::with_children(badges)
-                .spacing(space::XS)
+            widget::row::with_children(marks)
+                .spacing(space::S)
                 .align_y(Alignment::Center),
             space::S,
         )
@@ -1807,65 +2088,85 @@ fn account_cell<'a>(
             None => caption,
         });
     }
-    widget::row::with_children(vec![
-        widget::icon(crate::ui_controls::provider_icon(account.account.provider))
-            .size(design::ROW_ICON_SIZE)
-            .into(),
-        widget::column::with_children(lines)
-            .spacing(1)
-            .width(Length::Fill)
-            .into(),
-    ])
-    .spacing(NAME_SPACING)
-    .align_y(Alignment::Center)
-    .into()
+    widget::column::with_children(lines)
+        .spacing(1)
+        .width(Length::Fill)
+        .into()
 }
 
-/// A usage window as a table cell: its usage figure, reset time, and a bar
-/// in the tone of how close the window is to its end.
-fn usage_cell<'a>(
-    window: Option<&UsageWindow>,
-    now: Millis,
-    account: &AccountState,
-    mode: AccountUsageDisplay,
-) -> Element<'a, Message> {
-    let Some(window) = window else {
-        return dash();
-    };
-    let figure = usage_figure(window.used, mode);
-    let tone = account.usage_tone(window, now);
-    let mut figures: Vec<Element<'a, Message>> = vec![
-        design::caption(figure.text)
-            .class(tone.text_class())
-            .wrapping(cosmic::iced::widget::text::Wrapping::None)
-            .into(),
-        iced::widget::Space::new().width(Length::Fill).into(),
-    ];
-    if let Some(countdown) = reset_countdown(window, now) {
-        figures.push(
-            design::caption(countdown)
-                .wrapping(cosmic::iced::widget::text::Wrapping::None)
-                .into(),
-        );
-    }
-    widget::column::with_children(vec![
-        widget::row::with_children(figures)
-            .spacing(space::XS)
-            .into(),
-        crate::ui_controls::budget_bar(figure.fraction, tone.bar_tone()),
-    ])
-    .spacing(space::XS)
-    .width(Length::Fill)
-    .into()
+/// The accounts of providers that report no usage, one line each: there
+/// are no figures to put under a heading.
+fn unreported_list<'a>(
+    app: &'a Cagents,
+    providers: &[Provider],
+    layout: &Layout,
+    project: Option<(crate::model::ProjectId, &'a str, &'a Path)>,
+) -> Option<Element<'a, Message>> {
+    let state = &app.account_ui;
+    let now = state.now_ms;
+    let lines: Vec<Element<'a, Message>> = providers
+        .iter()
+        .flat_map(|provider| {
+            let accounts = rows(state, *provider, state.table.sort);
+            let several = accounts.len() > 1;
+            accounts.into_iter().map(move |account| {
+                let provider = account.account.provider;
+                let name = if several {
+                    format!("{} · {}", provider.label(), state.display_name(account))
+                } else {
+                    provider.label().to_owned()
+                };
+                let state_words: Element<'a, Message> = match problem(state, account, now) {
+                    Some(problem) => problem_cell(problem),
+                    None => crate::interaction::tooltip(
+                        design::caption("Usage not reported")
+                            .wrapping(cosmic::iced::widget::text::Wrapping::None),
+                        format!(
+                            "{} has usage limits but doesn't report them, so cagents can't show how much is left.",
+                            provider.label()
+                        ),
+                    ),
+                };
+                let words: Element<'a, Message> = if layout.stacked {
+                    widget::column::with_children(vec![
+                        crate::ui_controls::fade_text(name).into(),
+                        state_words,
+                    ])
+                    .spacing(1)
+                    .into()
+                } else {
+                    widget::row::with_children(vec![
+                        design::body(name)
+                            .wrapping(cosmic::iced::widget::text::Wrapping::None)
+                            .into(),
+                        state_words,
+                    ])
+                    .spacing(space::S)
+                    .align_y(Alignment::Center)
+                    .into()
+                };
+                line(
+                    widget::icon(crate::ui_controls::provider_icon(provider))
+                        .size(design::ROW_ICON_SIZE)
+                        .into(),
+                    words,
+                    Vec::new(),
+                    actions(app, account, now, project, Some(provider)),
+                    ACTIONS_WIDTH,
+                    AUTOMATIC_ROW_HEIGHT,
+                )
+            })
+        })
+        .collect();
+    (!lines.is_empty()).then(|| card(lines))
 }
 
 /// How tall a provider's pooled chart is, axis labels included.
-const POOL_CHART_HEIGHT: f32 = 168.0;
+const POOL_CHART_HEIGHT: f32 = 184.0;
 
-/// What a provider's accounts have left this week together, what runs out
-/// first and how fast it drains, and the chart of both: the card's lead,
-/// above its accounts. The account with the most to spare is tagged on its
-/// own row, so the lead keeps to the pool.
+/// What a provider's accounts have left this week together, how fast it
+/// drains and what runs out first, and the chart of both: shown above the
+/// accounts while the heading's history control is on.
 fn pool_summary<'a>(app: &'a Cagents, provider: Provider) -> Option<Element<'a, Message>> {
     let state = &app.account_ui;
     let forecast = state.forecasts.providers.get(&provider)?;
@@ -1875,26 +2176,24 @@ fn pool_summary<'a>(app: &'a Cagents, provider: Provider) -> Option<Element<'a, 
     let outlook = forecast::pool_outlook(forecast, now, |id| {
         state.account(id).map(|account| state.name(account, false))
     });
-    let tone = ChipTone::of_usage(UsageStatus::Ok, 1.0 - pool.left as f32);
-    // The card's header counts its accounts; the pool says only which of
-    // them it leaves out.
     let mut headline: Vec<Element<'a, Message>> = vec![
-        design::heading(format!("{} this week", figure.text))
+        design::heading(figure.text)
             .wrapping(cosmic::iced::widget::text::Wrapping::None)
             .into(),
     ];
+    let mut words: Vec<String> = Vec::new();
+    if let Some(pace) = outlook.as_ref().and_then(|outlook| outlook.pace.clone()) {
+        words.push(pace);
+    }
     if pool.unmeasured > 0 {
-        headline.push(
-            crate::interaction::tooltip(
-                design::caption(format!("{} not measured", pool.unmeasured))
-                    .wrapping(cosmic::iced::widget::text::Wrapping::None),
-                "Accounts with no usage reading yet, signed out or turned off don't count toward the figure.",
-            ),
-        );
+        words.push(format!("{} not measured", pool.unmeasured));
+    }
+    if !words.is_empty() {
+        headline.push(crate::ui_controls::FadeText::caption(words.join(" · ")).into());
     }
     headline.push(iced::widget::Space::new().width(Length::Fill).into());
     // Older readings may fall within the other range, so the choice stays
-    // wherever there are any, beside the figure the chart elaborates.
+    // wherever there are any.
     if forecast.chart.is_some() || forecast.latest_reading.is_some() {
         headline.push(chart_range(state.table.range));
     }
@@ -1903,38 +2202,30 @@ fn pool_summary<'a>(app: &'a Cagents, provider: Provider) -> Option<Element<'a, 
             .spacing(space::S)
             .align_y(Alignment::Center)
             .into(),
-        widget::container(crate::ui_controls::budget_bar(
-            figure.fraction,
-            tone.bar_tone(),
-        ))
-        .max_width(320.0)
-        .into(),
     ];
-    if let Some(outlook) = outlook {
-        let mut line: Vec<Element<'a, Message>> = Vec::new();
-        if let Some(verdict) = outlook.verdict {
-            let mut text = design::caption(verdict)
-                .class(cosmic::theme::Text::Default)
-                .wrapping(cosmic::iced::widget::text::Wrapping::Word);
-            if outlook.warning {
-                text = text.class(cosmic::theme::Text::Custom(design::warning_text));
-            }
-            line.push(text.into());
-        }
-        if let Some(pace) = outlook.pace {
-            line.push(
-                design::caption(pace)
+    // What runs out first, where it warns; a verdict that all is well is
+    // what the chart already shows.
+    if let Some(verdict) = outlook
+        .filter(|outlook| outlook.warning)
+        .and_then(|outlook| outlook.verdict)
+    {
+        parts.push(
+            widget::row::with_children(vec![
+                widget::icon(Icon::Warning.handle())
+                    .size(design::COMPACT_ICON_SIZE)
+                    .class(cosmic::theme::Svg::Custom(std::rc::Rc::new(|theme| {
+                        iced::widget::svg::Style {
+                            color: Some(design::warning_color(theme)),
+                        }
+                    })))
+                    .into(),
+                design::caption(verdict)
                     .wrapping(cosmic::iced::widget::text::Wrapping::Word)
                     .into(),
-            );
-        }
-        // The pace follows the verdict where there is room, and goes
-        // beneath it on a narrow card rather than being squeezed beside it.
-        parts.push(
-            widget::flex_row(line)
-                .column_spacing(space::M as u16)
-                .row_spacing(space::XXS as u16)
-                .into(),
+            ])
+            .spacing(space::XS)
+            .align_y(Alignment::Center)
+            .into(),
         );
     }
     match &forecast.chart {
@@ -1983,7 +2274,7 @@ fn pool_summary<'a>(app: &'a Cagents, provider: Provider) -> Option<Element<'a, 
     }
     Some(
         widget::container(widget::column::with_children(parts).spacing(space::S))
-            .padding([space::M, space::M])
+            .padding([space::M, space::L])
             .width(Length::Fill)
             .into(),
     )
@@ -2003,41 +2294,6 @@ fn chart_range<'a>(range: forecast::ChartRange) -> Element<'a, Message> {
     )
 }
 
-/// The weekly forecast of `account`, once one is computed.
-fn weekly_forecast<'s>(state: &'s State, account: &AccountState) -> Option<&'s WindowForecast> {
-    state.forecasts.accounts.get(&account.id)?.weekly.as_ref()
-}
-
-/// Whether a weekly allowance lasts until its reset, as a table cell: the
-/// verdict in a few words, and the range and reasoning in its tooltip.
-fn lasts_cell<'a>(forecast: Option<&WindowForecast>, now: Millis) -> Element<'a, Message> {
-    let Some(forecast) = forecast else {
-        return dash();
-    };
-    let Some(verdict) = forecast::verdict_words(forecast, unix_seconds(now) as u64) else {
-        return dash();
-    };
-    let mut text =
-        design::caption(verdict.short).wrapping(cosmic::iced::widget::text::Wrapping::None);
-    if verdict.warning {
-        text = text.class(cosmic::theme::Text::Custom(design::warning_text));
-    }
-    crate::interaction::tooltip(text, verdict.detail)
-}
-
-/// Whether `account` stands as most do: its last check answered, with
-/// figures that leave it usable, or its first check has yet to. A first
-/// check is brief and usually ends that way, so it brings in no Status
-/// column that would leave again a moment later, moving every row.
-fn routine(account: &AccountState) -> bool {
-    account.usage().failure.is_none()
-        && account
-            .usage()
-            .snapshot
-            .as_ref()
-            .is_none_or(|snapshot| snapshot.status == UsageStatus::Ok)
-}
-
 /// Whether `account`'s figures may no longer hold as of `now`: its last
 /// check failed, or its reading is old or from before a reset.
 fn stale(account: &AccountState, now: Millis) -> bool {
@@ -2051,90 +2307,12 @@ fn old_reading(account: &AccountState, now: Millis) -> bool {
     figures(account).is_some_and(|snapshot| is_stale(snapshot, now))
 }
 
-/// An empty cell, where a column has something to say of other rows but
-/// not this one.
-fn blank<'a>() -> Element<'a, Message> {
-    iced::widget::Space::new().width(Length::Fill).into()
-}
-
-/// How an account stands, in a word and a tone.
-fn status(account: &AccountState) -> (&'static str, fn(&cosmic::Theme) -> iced::Color) {
-    if account.usage().failure.is_some() {
-        return ("Check failed", design::warning_color);
-    }
-    let Some(snapshot) = &account.usage().snapshot else {
-        return ("Checking", design::muted_color);
-    };
-    match snapshot.status {
-        UsageStatus::Ok => ("Available", design::success_color),
-        UsageStatus::Warning => ("Near limit", design::warning_color),
-        UsageStatus::Limited if !account::reports_usage_limits(account.account.provider) => {
-            ("No allowance", design::destructive_color)
-        }
-        UsageStatus::Limited => ("Limited", design::destructive_color),
-        UsageStatus::NeedsLogin => ("Signed out", design::warning_color),
-        UsageStatus::Unavailable => ("Unavailable", design::muted_color),
-    }
-}
-
-/// A failed read does not invalidate the last figures, but they no longer
-/// describe the outcome of the most recent check.
-fn failure_caption(account: &AccountState, now: Millis) -> Option<String> {
-    let failure = account.usage().failure.as_ref()?;
-    // Remote transport diagnostics can be longer than the probe's own fixed
-    // summaries. Bound the always-visible line to one a reader takes in at a
-    // glance; the Status badge's tooltip carries the diagnostic in full.
-    let mut chars = failure.chars();
-    let mut detail: String = chars
-        .by_ref()
-        .take(120)
-        .map(|c| if c.is_whitespace() { ' ' } else { c })
-        .collect();
-    detail.truncate(detail.trim_end().len());
-    detail.truncate(detail.trim_end_matches('.').len());
-    if chars.next().is_some() {
-        detail.push('…');
-    }
-    let figures = account.usage().snapshot.as_ref().is_some_and(|snapshot| {
-        matches!(
-            snapshot.status,
-            UsageStatus::Ok | UsageStatus::Warning | UsageStatus::Limited
-        )
-    });
-    // The row's own refresh control, beside this, is the way to try again,
-    // so the line says only what happened and what the figures are.
-    let mut parts = vec![format!("Check failed: {detail}")];
-    if figures {
-        parts.push("showing the last figures".to_owned());
-    }
-    if account.schedule().in_flight(now) || account.queued.is_some() {
-        parts.push("checking again…".to_owned());
-    }
-    Some(parts.join(" · "))
-}
-
-fn status_badge<'a>(account: &AccountState) -> Element<'a, Message> {
-    let (label, tone) = status(account);
-    let badge = crate::ui_controls::badge(label, design::Tone::Themed(tone));
-    match (&account.usage().failure, &account.usage().snapshot) {
-        (Some(failure), _) => {
-            crate::interaction::tooltip(badge, format!("Last check failed: {failure}"))
-        }
-        (None, Some(snapshot)) if snapshot.status == UsageStatus::Unavailable => {
-            match &snapshot.detail {
-                Some(detail) => crate::interaction::tooltip(badge, detail.clone()),
-                None => badge,
-            }
-        }
-        _ => badge,
-    }
-}
-
 fn actions<'a>(
     app: &'a Cagents,
     account: &'a AccountState,
     now: Millis,
     project: Option<(crate::model::ProjectId, &'a str, &'a Path)>,
+    turn_off: Option<Provider>,
 ) -> Element<'a, Message> {
     let state = &app.account_ui;
     let open = state.table.menu.as_ref() == Some(&account.id);
@@ -2155,7 +2333,7 @@ fn actions<'a>(
     } else {
         crate::ui_controls::popover(
             menu_button,
-            open.then(|| menu(app, account, project)),
+            open.then(|| menu(app, account, project, turn_off)),
             widget::popover::Position::Bottom,
             crate::ui_controls::Close::new(
                 Message::AccountUi(Action::Menu(None)),
@@ -2214,6 +2392,7 @@ fn menu<'a>(
     app: &'a Cagents,
     account: &'a AccountState,
     project: Option<(crate::model::ProjectId, &'a str, &'a Path)>,
+    turn_off: Option<Provider>,
 ) -> Element<'a, Message> {
     let state = &app.account_ui;
     let action = |action| Message::AccountUi(action);
@@ -2263,36 +2442,40 @@ fn menu<'a>(
         )
     } else {
         let binds_shells = account::home_variable(account.account.provider).is_some();
-        let mut items: Vec<Element<'a, Message>> = Vec::new();
+        // The menu's sections: where new chats start, the account itself,
+        // and leaving it.
+        let mut choose: Vec<Element<'a, Message>> = Vec::new();
+        let mut manage: Vec<Element<'a, Message>> = Vec::new();
+        let mut leave: Vec<Element<'a, Message>> = Vec::new();
         // While cagents chooses the account, the one it starts on can still
-        // be set as the default, to stay on it.
+        // be chosen, to stay on it.
         let chosen_default = state.registry.is_default(&account.account)
             && !state.registry.automatic(account.account.provider);
         if state.login_conflict(account).is_none() && !chosen_default {
-            items.push(
+            choose.push(
                 crate::ui_controls::popover_item(
                     Icon::Check,
-                    "Set as default",
+                    "Use for new chats",
                     if binds_shells {
-                        "New conversations and shell terminals use this account"
+                        "And for new shell terminals"
                     } else {
-                        "New conversations use this account"
+                        ""
                     },
                     action(Action::SetDefault(id.clone())),
                 )
                 .into(),
             );
         }
-        if let Some((project, _, repository)) = project {
+        if let Some((project, name, repository)) = project {
             if state
                 .registry
                 .is_project_default(repository, &account.account)
             {
-                items.push(
+                choose.push(
                     crate::ui_controls::popover_item(
                         Icon::Clear,
-                        "Use global default for this project",
-                        "Remove this project's account choice",
+                        format!("Stop using for {name}"),
+                        "Its new chats start where everyone else's do",
                         action(Action::ClearProjectDefault(
                             project,
                             account.account.provider,
@@ -2301,14 +2484,14 @@ fn menu<'a>(
                     .into(),
                 );
             } else if state.login_conflict(account).is_none() {
-                items.push(
+                choose.push(
                     crate::ui_controls::popover_item(
                         Icon::Folder,
-                        "Use for this project",
+                        format!("Use for {name} only"),
                         if binds_shells {
-                            "New shells and conversations in every worktree of this project use this account"
+                            "New chats and shells in every worktree of this project"
                         } else {
-                            "New conversations in every worktree of this project use this account"
+                            "New chats in every worktree of this project"
                         },
                         action(Action::SetProjectDefault(project, id.clone())),
                     )
@@ -2317,13 +2500,22 @@ fn menu<'a>(
             }
         }
         if let Some(accept) = state.reported_login_action(account) {
-            items.push(
+            choose.push(
                 crate::ui_controls::button::secondary(state.reported_login_label(account))
                     .on_press(action(accept))
                     .into(),
             );
         }
-        items.push(
+        manage.push(
+            crate::ui_controls::popover_item(
+                Icon::Changes,
+                "Rename",
+                "",
+                action(Action::Rename(id.clone())),
+            )
+            .into(),
+        );
+        manage.push(
             crate::ui_controls::popover_item(
                 Icon::Terminal,
                 "Sign in again",
@@ -2333,32 +2525,23 @@ fn menu<'a>(
             .into(),
         );
         if account.account.provider == Provider::Codex && !crate::device::is_remote() {
-            items.push(
+            manage.push(
                 crate::ui_controls::popover_item(
                     Icon::Terminal,
                     "Sign in again with a code",
-                    "Use a one-time code to sign in to this account without a local browser callback",
+                    "Without a local browser callback",
                     action(Action::SignInWithCode(id.clone())),
                 )
                 .into(),
             );
         }
-        items.push(
-            crate::ui_controls::popover_item(
-                Icon::Changes,
-                "Rename",
-                "Give this account a name of your own",
-                action(Action::Rename(id.clone())),
-            )
-            .into(),
-        );
         if account.account.registry_key().is_some() {
             // Antigravity's homes are kept where they are, so a duplicate is
             // forgotten rather than archived.
             if account.account.provider != Provider::Antigravity
                 && let Some(retained) = state.duplicate_to_keep(account)
             {
-                items.push(
+                leave.push(
                     crate::ui_controls::popover_item(
                         Icon::Folder,
                         "Archive duplicate",
@@ -2368,12 +2551,16 @@ fn menu<'a>(
                     .into(),
                 );
             }
-            items.push(
+            leave.push(
                 crate::ui_controls::popover_item(
                     Icon::Minus,
-                    if account.account.can_forget() { forget_label(&account.account) } else { "Removal unavailable" },
                     if account.account.can_forget() {
-                        format!("Forget this {} without changing its files", forget_noun(&account.account))
+                        format!("{}…", forget_label(&account.account))
+                    } else {
+                        "Removal unavailable".to_owned()
+                    },
+                    if account.account.can_forget() {
+                        String::new()
                     } else {
                         "Managed accounts can't be removed yet; its login, conversations and files are kept".to_owned()
                     },
@@ -2383,6 +2570,23 @@ fn menu<'a>(
                 .on_press_maybe(account.account.can_forget().then(|| action(Action::Remove(id.clone()))))
                 .into(),
             );
+        }
+        if let Some(provider) = turn_off {
+            leave.push(turn_off_item(provider));
+        }
+        let mut items: Vec<Element<'a, Message>> = Vec::new();
+        for section in [choose, manage, leave] {
+            if section.is_empty() {
+                continue;
+            }
+            if !items.is_empty() {
+                items.push(
+                    widget::container(widget::divider::horizontal::light())
+                        .padding([space::XS, space::S])
+                        .into(),
+                );
+            }
+            items.extend(section);
         }
         crate::ui_controls::pointer_moves_focus(
             widget::column::with_children(items).spacing(space::XXS),
@@ -2426,32 +2630,27 @@ fn login_caption(login: &Login) -> &'static str {
     }
 }
 
+/// Room for a pending sign-in's Use code and Dismiss.
+const LOGIN_ACTIONS_WIDTH: f32 = 120.0;
+
 fn login_row<'a>(login: &'a Login) -> Element<'a, Message> {
     let phase = login_caption(login);
-    let account = widget::row::with_children(vec![
-        if matches!(
-            login.phase,
-            LoginPhase::CallbackBlocked | LoginPhase::CodeStarted | LoginPhase::DiscardFailed
-        ) {
-            widget::icon(Icon::Warning.handle())
-                .size(design::ROW_ICON_SIZE)
-                .into()
-        } else {
-            crate::ui_controls::activity_spinner(
-                f32::from(design::ROW_ICON_SIZE),
-                design::accent_color,
-            )
-        },
-        widget::column::with_children(vec![
-            design::body(format!("New {} account", login.provider.label())).into(),
-            crate::interaction::tooltip(crate::ui_controls::FadeText::caption(phase), phase),
-        ])
-        .spacing(1)
-        .width(Length::Fill)
-        .into(),
+    let glyph: Element<'a, Message> = if matches!(
+        login.phase,
+        LoginPhase::CallbackBlocked | LoginPhase::CodeStarted | LoginPhase::DiscardFailed
+    ) {
+        widget::icon(Icon::Warning.handle())
+            .size(design::ROW_ICON_SIZE)
+            .into()
+    } else {
+        crate::ui_controls::activity_spinner(f32::from(design::ROW_ICON_SIZE), design::accent_color)
+    };
+    let account = widget::column::with_children(vec![
+        design::body(format!("New {} account", login.provider.label())).into(),
+        crate::interaction::tooltip(crate::ui_controls::FadeText::caption(phase), phase),
     ])
-    .spacing(design::GRID_UNIT * 2.5)
-    .align_y(Alignment::Center)
+    .spacing(1)
+    .width(Length::Fill)
     .into();
     let cancel = || Message::AccountUi(Action::CancelLogin(login.key));
     let action: Element<'a, Message> = if login.phase.can_dismiss_blocked() {
@@ -2489,7 +2688,14 @@ fn login_row<'a>(login: &'a Login) -> Element<'a, Message> {
     } else {
         iced::widget::Space::new().into()
     };
-    line(account, Vec::new(), action, ROW_HEIGHT)
+    line(
+        glyph,
+        account,
+        Vec::new(),
+        action,
+        LOGIN_ACTIONS_WIDTH,
+        ROW_HEIGHT,
+    )
 }
 
 #[cfg(test)]
@@ -2577,15 +2783,17 @@ pub(in crate::app) mod tests {
     }
 
     #[test]
-    fn a_narrowing_card_drops_the_least_useful_columns_first() {
+    fn a_narrowing_list_drops_the_least_useful_columns_then_stacks() {
         let wide = layout(1_400.0);
         assert_eq!(wide.columns, Column::ORDER.to_vec());
-        assert_eq!(wide.usage, USAGE_WIDTH);
+        assert_eq!(wide.meter, METER_WIDTH);
+        assert!(!wide.stacked && !wide.compact_toolbar && !wide.tight_meters());
 
         let mut previous = wide.columns.len();
         let mut dropped = Vec::new();
         for width in (300..1_400).rev().step_by(10) {
-            let layout = layout(width as f32);
+            let width = width as f32;
+            let layout = layout(width);
             assert!(layout.columns.len() <= previous, "{width}");
             previous = layout.columns.len();
             for column in Column::ORDER {
@@ -2593,165 +2801,110 @@ pub(in crate::app) mod tests {
                     dropped.push(column);
                 }
             }
+            // Never a row with no room for the account's name: its figures
+            // move under it instead.
+            if !layout.stacked {
+                let fixed = 2.0 * ROW_INSET
+                    + LEADING_WIDTH
+                    + ACTIONS_WIDTH
+                    + layout.meters_width()
+                    + 3.0 * COLUMN_SPACING;
+                assert!(
+                    width - 2.0 * GUTTER - fixed >= ACCOUNT_MIN_WIDTH - 0.01,
+                    "{width}: {layout:?}"
+                );
+            }
         }
         assert_eq!(dropped, Column::DROP_ORDER.to_vec());
-        assert!(!wide.stacked && !wide.compact_toolbar);
-        let narrow = layout(520.0);
+        // The session and week stay, on narrower meters, before they stack.
+        let narrow = layout(640.0);
         assert_eq!(narrow.columns, [Column::Session, Column::Weekly]);
-        assert_eq!(narrow.usage, NARROW_USAGE_WIDTH);
-        assert!(!narrow.stacked && narrow.compact_toolbar);
-        // Never a row with no room for the account's name: its figures
-        // move under it instead.
-        let stacked = layout(360.0);
+        assert_eq!(narrow.meter, NARROW_METER_WIDTH);
+        assert!(!narrow.stacked);
+        // A narrower meter has no room for when its window resets beside when
+        // it runs out.
+        assert!(narrow.tight_meters());
+        let stacked = layout(520.0);
         assert_eq!(stacked.columns, [Column::Session, Column::Weekly]);
-        assert!(stacked.stacked);
+        assert!(stacked.stacked && !stacked.compact_toolbar);
+        assert!(layout(400.0).compact_toolbar);
     }
 
     #[test]
-    fn a_provider_that_reports_no_usage_has_one_usage_cell_in_line_with_the_rest() {
-        let layout = layout(1_400.0);
-        let claude = slots(&layout, Provider::Claude, 0);
+    fn providers_that_report_no_usage_share_one_compact_list() {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let muse = Account::system(Provider::Muse).id();
+        let now = app.account_ui.now_ms;
+        let account = app
+            .account_ui
+            .account_mut(&muse)
+            .expect("Muse's own login is tracked");
+        account.usage_for_test().present = true;
+        let mut snapshot = UsageSnapshot::state(UsageStatus::Ok, "", now);
+        snapshot.detail = None;
+        account.usage_for_test().snapshot = Some(snapshot);
+        let (providers, _) = table_layout(&app.account_ui, 1_200.0);
+        assert!(providers.contains(&Provider::Muse), "{providers:?}");
+        let texts = rendered_texts(table(&app, 1_200.0), 1_200.0);
+        // Listed once, with no heading of its own over nothing to title.
         assert_eq!(
-            claude,
-            layout
-                .columns
+            texts
                 .iter()
-                .copied()
-                .map(Slot::Column)
-                .collect::<Vec<_>>()
-        );
-        let usage = Column::USAGE
-            .iter()
-            .map(|column| column.width(layout.usage))
-            .sum::<f32>()
-            + COLUMN_SPACING * (Column::USAGE.len() - 1) as f32;
-        let total = |slots: &[Slot]| {
-            slots.iter().map(|slot| slot.width(&layout)).sum::<f32>()
-                + COLUMN_SPACING * slots.len() as f32
-        };
-        // Muse reports none; Antigravity, until its pools have figures.
-        for provider in [Provider::Antigravity, Provider::Muse] {
-            let joined = slots(&layout, provider, 0);
-            assert_eq!(
-                joined,
-                [
-                    Slot::Column(Column::Plan),
-                    Slot::Usage { width: usage },
-                    Slot::Column(Column::Status),
-                    Slot::Column(Column::Updated),
-                ],
-                "{provider:?}"
-            );
-            // The same total width as Claude's cells, so Status and Updated
-            // sit under the same titles in every group.
-            assert_eq!(total(&joined), total(&claude), "{provider:?}");
-        }
-        // Antigravity's pools share that room, a cell each.
-        let pooled = slots(&layout, Provider::Antigravity, 2);
-        let share = (usage - COLUMN_SPACING) / 2.0;
-        assert_eq!(
-            pooled,
-            [
-                Slot::Column(Column::Plan),
-                Slot::Pool {
-                    index: 0,
-                    width: share
-                },
-                Slot::Pool {
-                    index: 1,
-                    width: share
-                },
-                Slot::Column(Column::Status),
-                Slot::Column(Column::Updated),
-            ]
-        );
-        assert!((total(&pooled) - total(&claude)).abs() < 0.01);
-        assert_eq!(
-            pooled[1].title(&["Gemini Models", "Claude and GPT models"]),
-            "Gemini Models"
-        );
-        // Muse's cell stays one cell whatever it is given.
-        assert_eq!(slots(&layout, Provider::Muse, 2).len(), 4);
-        // A pool too many for the room is left to the popover.
-        let narrow = layout_of(520.0, &Column::ORDER);
-        let fitted = slots(&narrow, Provider::Antigravity, 3);
-        assert_eq!(
-            fitted
-                .iter()
-                .filter(|slot| matches!(slot, Slot::Pool { .. }))
+                .filter(|text| *text == Provider::Muse.label())
                 .count(),
-            2
+            1,
+            "{texts:?}"
         );
         assert!(
-            fitted
-                .iter()
-                .all(|slot| slot.width(&narrow) >= NARROW_USAGE_WIDTH)
-        );
-        // With no usage column left there is no usage cell either.
-        let bare = layout_of(1_400.0, &[Column::Plan, Column::Status]);
-        assert_eq!(
-            slots(&bare, Provider::Muse, 0),
-            [Slot::Column(Column::Plan), Slot::Column(Column::Status)]
-        );
-        assert_eq!(
-            slots(&bare, Provider::Antigravity, 2),
-            [Slot::Column(Column::Plan), Slot::Column(Column::Status)]
+            texts.iter().any(|text| text == "Usage not reported"),
+            "{texts:?}"
         );
     }
 
     #[test]
-    fn model_pools_take_the_session_and_weekly_columns_and_head_their_own() {
+    fn model_pools_are_lines_of_their_own_in_the_session_and_week_columns() {
         let mut agy = account_with(Provider::Antigravity, 1, Some((0.86, 500)));
         let snapshot = agy.usage_for_test().snapshot.as_mut().unwrap();
-        let pooled = |pool: &str, period: &str, used: f32| UsageWindow {
+        let pooled = |pool: &str, period: &str, used: f32, span: u64| UsageWindow {
             key: format!("agy:{pool}:{period}"),
             kind: account::WindowKind::Scoped,
             label: format!("{pool} · {period}"),
             used,
             resets_at: None,
-            span_secs: None,
+            span_secs: Some(span),
             binding: false,
         };
         snapshot.windows = vec![
-            pooled("Gemini Models", "5-hour", 0.35),
-            pooled("Gemini Models", "Weekly", 0.19),
-            pooled("Claude and GPT models", "5-hour", 0.86),
+            pooled("Gemini Models", "5-hour", 0.35, 5 * 3_600),
+            pooled("Gemini Models", "Weekly", 0.19, 7 * 86_400),
+            pooled("Claude and GPT models", "5-hour", 0.86, 5 * 3_600),
         ];
         snapshot.status = UsageStatus::Warning;
         let state = State {
             accounts: vec![agy],
             ..State::default()
         };
+        let account = &state.accounts[0];
         assert_eq!(
-            model_pools(&state, Provider::Antigravity),
+            model_pools_of(account),
             ["Gemini Models", "Claude and GPT models"]
         );
-        // No "Model weekly" column of a pool's figures: they are the
-        // pools' own, under their names.
+        let snapshot = figures(account).unwrap();
+        let used = |pool, session| pool_window(snapshot, pool, session).map(|window| window.used);
+        assert_eq!(used("Gemini Models", true), Some(0.35));
+        assert_eq!(used("Gemini Models", false), Some(0.19));
+        assert_eq!(used("Claude and GPT models", true), Some(0.86));
+        assert_eq!(used("Claude and GPT models", false), None);
+        // No "Model week" column of a pool's figures: they are the pools'
+        // own, under their names.
         assert_eq!(
             shown_columns(&state, &[Provider::Antigravity]),
-            [
-                Column::Session,
-                Column::Weekly,
-                Column::Status,
-                Column::Updated
-            ]
+            [Column::Session, Column::Weekly]
         );
-        // Where only one pool fits, it is the one running out.
-        assert_eq!(
-            tightest_pools(
-                &state,
-                Provider::Antigravity,
-                model_pools(&state, Provider::Antigravity),
-                1
-            ),
-            ["Claude and GPT models"]
-        );
-        let account = &state.accounts[0];
         // A warning from the other pool is not Gemini's.
-        let gemini = &account.usage().snapshot.as_ref().unwrap().windows[0];
+        let gemini = &snapshot.windows[0];
         assert_eq!(account.usage_tone(gemini, 1_000), ChipTone::Current);
-        let tight = &account.usage().snapshot.as_ref().unwrap().windows[2];
+        let tight = &snapshot.windows[2];
         assert_eq!(account.usage_tone(tight, 1_000), ChipTone::Low);
     }
 
@@ -2761,17 +2914,19 @@ pub(in crate::app) mod tests {
         weekly.usage_for_test().snapshot.as_mut().unwrap().windows[0].kind =
             account::WindowKind::Weekly;
         let mut state = State {
-            accounts: vec![weekly, account_with(Provider::Codex, 2, None)],
+            accounts: vec![account_with(Provider::Codex, 2, None)],
             ..State::default()
         };
         let providers = [Provider::Claude, Provider::Codex];
-        // No plan, session, model window or extra usage anywhere, and no
-        // status worth a column: one account's first check is yet to
-        // answer. The fixtures' readings are old, which Updated says.
+        // With no figures anywhere, the session and week keep their room
+        // for what each row says in their place.
         assert_eq!(
             shown_columns(&state, &providers),
-            [Column::Weekly, Column::Updated]
+            [Column::Session, Column::Weekly]
         );
+        state.accounts.insert(0, weekly);
+        // No session, model window or extra usage anywhere.
+        assert_eq!(shown_columns(&state, &providers), [Column::Weekly]);
         // One account starting a session window brings the column back for
         // every group.
         state
@@ -2779,7 +2934,7 @@ pub(in crate::app) mod tests {
             .push(account_with(Provider::Codex, 3, Some((0.1, 900))));
         assert_eq!(
             shown_columns(&state, &providers),
-            [Column::Session, Column::Weekly, Column::Updated]
+            [Column::Session, Column::Weekly]
         );
         // An account the pane does not list does not keep a column.
         state.accounts[2] = AccountState::new(Account::system(Provider::Codex));
@@ -2834,43 +2989,6 @@ pub(in crate::app) mod tests {
     }
 
     #[test]
-    fn the_provider_filter_hides_other_groups_while_there_is_a_choice() {
-        let mut state = State {
-            accounts: vec![
-                account_with(Provider::Claude, 1, None),
-                account_with(Provider::Claude, 2, None),
-                account_with(Provider::Codex, 3, None),
-            ],
-            ..State::default()
-        };
-        let every = providers_for_test(&state);
-        assert!(every.contains(&Provider::Claude) && every.contains(&Provider::Codex));
-        let counts = provider_counts(&state, &grouped_providers(&state));
-        assert_eq!(counts, [(Provider::Claude, 2), (Provider::Codex, 1)]);
-        state.table.filter = Some(Provider::Codex);
-        assert_eq!(providers_for_test(&state), [Provider::Codex]);
-        // A pick that lists nothing filters nothing, rather than leaving an
-        // empty pane with no chip to undo it.
-        state.table.filter = Some(Provider::Muse);
-        assert_eq!(providers_for_test(&state), every);
-        // Nor does a pick once its provider is the only one with accounts.
-        state.table.filter = Some(Provider::Claude);
-        state
-            .accounts
-            .retain(|account| account.account.provider == Provider::Claude);
-        assert_eq!(
-            providers_for_test(&state),
-            grouped_providers(&state),
-            "one provider's accounts leave no choice to filter by"
-        );
-        // The pick is kept, so a provider that briefly lists nothing (a
-        // system account between checks) does not cost the reader it.
-        assert_eq!(state.table.filter, Some(Provider::Claude));
-        state.accounts.push(account_with(Provider::Codex, 3, None));
-        assert_eq!(providers_for_test(&state), [Provider::Claude]);
-    }
-
-    #[test]
     fn rows_sort_by_headroom_reset_or_name_with_unknowns_last() {
         let state = State {
             accounts: vec![
@@ -2910,39 +3028,9 @@ pub(in crate::app) mod tests {
         assert!(!listed[0].account.is_system());
     }
 
-    /// One short line: what failed, and while a check runs, that it does.
-    /// The row's refresh control beside it is the way to try again, so the
-    /// line does not name it.
     #[test]
-    fn failure_caption_says_what_failed_in_one_short_line() {
-        let now = 10 * schedule::MANUAL_DEBOUNCE;
-        let mut account = AccountState::new(Account::system(Provider::Codex));
-        account.usage_for_test().failure = Some("Codex could not read usage just now.".into());
-        let caption = |account: &AccountState, at| failure_caption(account, at).unwrap();
-        assert_eq!(
-            caption(&account, now),
-            "Check failed: Codex could not read usage just now"
-        );
-        account.schedule_for_test().start(Trigger::Manual, now);
-        assert_eq!(
-            caption(&account, now),
-            "Check failed: Codex could not read usage just now · checking again…"
-        );
-        account.schedule_for_test().fail(now + 1);
-        assert_eq!(
-            caption(&account, now + schedule::MANUAL_DEBOUNCE),
-            "Check failed: Codex could not read usage just now"
-        );
-    }
-
-    #[test]
-    fn failed_system_rows_keep_error_and_refresh_when_status_columns_drop() {
-        use iced::advanced::{clipboard, mouse};
-        use iced::runtime::{UserInterface, user_interface::Cache};
-
-        let mut renderer = crate::app::tests::headless_renderer();
+    fn failed_system_rows_keep_their_reason_and_retry_at_every_width() {
         for provider in [Provider::Claude, Provider::Codex] {
-            let mut dropped_status = false;
             for width in [300.0, 380.0, 500.0, 1_200.0] {
                 let mut app = crate::app::tests::context_inspector_test_app(false);
                 app.account_ui.now_ms = 1_790_000_000_000;
@@ -2970,109 +3058,55 @@ pub(in crate::app) mod tests {
                 account.usage_for_test().failure =
                     Some("The provider returned no usable quota".into());
 
-                let (_, columns) = table_layout(&app.account_ui, width);
-                let status_visible = columns.columns.contains(&Column::Status);
-                dropped_status |= !status_visible;
-                assert_eq!(status_visible, width > 300.0, "{provider:?} {width}");
-                let mut ui = UserInterface::build(
-                    table(&app, width),
-                    iced::Size::new(width, 600.0),
-                    Cache::new(),
-                    &mut renderer,
-                );
-                ui.draw(
-                    &mut renderer,
-                    &cosmic::theme::active(),
-                    &iced::advanced::renderer::Style::default(),
-                    mouse::Cursor::Unavailable,
-                );
-                let tree = ui.a11y_nodes(mouse::Cursor::Unavailable);
-                let nodes = tree
-                    .root()
-                    .iter()
-                    .chain(tree.children())
-                    .collect::<Vec<_>>();
+                let size = iced::Size::new(width, 600.0);
+                let nodes = accessible(table(&app, width), size);
                 let labels = nodes
                     .iter()
-                    .filter_map(|node| node.node().label())
+                    .map(|(label, _, _)| label.as_str())
                     .collect::<Vec<_>>();
-                let own = format!("{}'s own login", probe::cli_name(provider));
-                assert!(labels.contains(&own.as_str()), "{provider:?} {width}");
                 assert!(labels.contains(&"Other account"), "{provider:?} {width}");
+                // Both listed rows keep the choice, the system login chosen.
                 assert_eq!(
                     labels
                         .iter()
-                        .copied()
-                        .filter(|label| *label == "Default")
+                        .filter(|label| label.starts_with("Start new chats on "))
                         .count(),
-                    1,
-                    "{provider:?} {width}: both listed rows preserve the selected default"
-                );
-                // Every width explains the failure beneath the row, and the
-                // row named for its login is not told so twice.
-                assert!(
-                    labels.contains(&"Check failed: The provider returned no usable quota"),
+                    2,
                     "{provider:?} {width}: {labels:?}"
                 );
-                assert_eq!(
-                    labels
+                // Every width says what failed, in the figures' place and
+                // beneath the row.
+                for expected in [
+                    "Couldn't check usage",
+                    "Check failed: The provider returned no usable quota",
+                ] {
+                    assert!(
+                        labels.contains(&expected),
+                        "{provider:?} {width}: {expected}: {labels:?}"
+                    );
+                }
+                for label in ["Try again", "Check now"] {
+                    let (_, bounds, enabled) = nodes
                         .iter()
-                        .filter(|label| label.contains(own.as_str()))
-                        .count(),
-                    1,
-                    "{provider:?} {width}: {labels:?}"
-                );
-                assert_eq!(
-                    labels.contains(&"Check failed"),
-                    status_visible,
-                    "{provider:?} {width}: the status column names the failed check"
-                );
-                let refresh = nodes
-                    .iter()
-                    .filter(|node| node.node().label() == Some("Check now"))
-                    .collect::<Vec<_>>();
-                assert_eq!(refresh.len(), 1, "{provider:?} {width}");
-                assert!(!refresh[0].node().is_disabled());
-                let bounds = refresh[0].node().bounds().expect("refresh geometry");
-                let refresh = iced::Rectangle {
-                    x: bounds.x0 as f32,
-                    y: bounds.y0 as f32,
-                    width: (bounds.x1 - bounds.x0) as f32,
-                    height: (bounds.y1 - bounds.y0) as f32,
-                };
-                assert_eq!(refresh.width, design::COMPACT_CONTROL_SIZE);
-                assert_eq!(refresh.height, design::COMPACT_CONTROL_SIZE);
-                assert!(
-                    refresh.x.is_finite()
-                        && refresh.y.is_finite()
-                        && refresh.x >= 0.0
-                        && refresh.x + refresh.width <= width
-                        && refresh.y >= 0.0
-                        && refresh.y + refresh.height <= 600.0,
-                    "{provider:?} {width}: full retry target stays inside the pane"
-                );
-                let point = refresh.center();
-                let mut messages = Vec::new();
-                let _ = ui.update(
-                    &[
-                        iced::Event::Mouse(mouse::Event::CursorMoved { position: point }),
-                        iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
-                        iced::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
-                    ],
-                    mouse::Cursor::Available(point),
-                    &mut renderer,
-                    &mut clipboard::Null,
-                    &mut messages,
-                );
-                assert!(
-                    matches!(messages.as_slice(), [Message::AccountUi(Action::Refresh(actual))] if actual == &id),
-                    "{provider:?} {width}: actual retry click keeps the original account"
-                );
+                        .find(|(name, _, _)| name == label)
+                        .unwrap_or_else(|| panic!("{provider:?} {width}: {label}: {labels:?}"));
+                    assert!(enabled, "{provider:?} {width}: {label}");
+                    assert!(
+                        bounds.x.is_finite()
+                            && bounds.y.is_finite()
+                            && bounds.x >= 0.0
+                            && bounds.x + bounds.width <= width + 0.1
+                            && bounds.y >= 0.0
+                            && bounds.y + bounds.height <= 600.0,
+                        "{provider:?} {width}: {label}'s whole target stays inside the pane"
+                    );
+                    let messages = press(table(&app, width), size, label);
+                    assert!(
+                        matches!(messages.as_slice(), [Message::AccountUi(Action::Refresh(actual))] if actual == &id),
+                        "{provider:?} {width}: {label} retries the original account"
+                    );
+                }
             }
-            assert!(
-                dropped_status,
-                "{provider:?}: a width drops the Status column"
-            );
         }
     }
 
@@ -3117,7 +3151,7 @@ pub(in crate::app) mod tests {
                 app.account_ui.table.rename = renaming.then(|| (id.clone(), label.clone()));
                 let account = app.account_ui.account(&id).unwrap();
                 let mut ui = UserInterface::build(
-                    account_cell(&app, account, None, None, None),
+                    account_cell(&app, account, None),
                     Size::new(500.0, 200.0),
                     Cache::new(),
                     &mut renderer,
@@ -3169,7 +3203,6 @@ pub(in crate::app) mod tests {
                 app,
                 app.account_ui.account(id).unwrap(),
                 &layout(width),
-                &[],
                 None,
                 None,
                 None,
@@ -3226,8 +3259,8 @@ pub(in crate::app) mod tests {
             for width in widths {
                 let (texts, _, _) = measure(&app, &id, width);
                 let (expected, opposite) = match mode {
-                    AccountUsageDisplay::Left => ("60% left", "40% used"),
-                    AccountUsageDisplay::Used => ("40% used", "60% left"),
+                    AccountUsageDisplay::Left => ("60%", "40% used"),
+                    AccountUsageDisplay::Used => ("40% used", "60%"),
                 };
                 assert!(texts.iter().any(|(text, _)| text == expected));
                 assert!(!texts.iter().any(|(text, _)| text == opposite));
@@ -3238,7 +3271,7 @@ pub(in crate::app) mod tests {
         // A healthy account, checked lately, is the usual case: no badge
         // says so.
         assert!(healthy.iter().all(|(texts, _, _)| {
-            texts.iter().any(|(text, _)| text == "60% left")
+            texts.iter().any(|(text, _)| text == "60%")
                 && !texts.iter().any(|(text, _)| text == "Available")
                 && !texts
                     .iter()
@@ -3264,12 +3297,9 @@ pub(in crate::app) mod tests {
                 controls, healthy[index].2,
                 "existing controls stay in child zero"
             );
-            assert!(texts.iter().any(|(text, _)| text == "60% left"));
+            assert!(texts.iter().any(|(text, _)| text == "60%"));
             assert!(!texts.iter().any(|(text, _)| text == "Available"));
-            assert_eq!(
-                texts.iter().any(|(text, _)| text == "Check failed"),
-                layout(width).columns.contains(&Column::Status),
-            );
+            assert!(!texts.iter().any(|(text, _)| text == "Check failed"));
             let matches = texts
                 .iter()
                 .filter(|(text, _)| text == caption)
@@ -3294,7 +3324,6 @@ pub(in crate::app) mod tests {
                     bounds.height > wide_caption_height.unwrap(),
                     "narrow reason wraps"
                 );
-                assert!(!layout(width).columns.contains(&Column::Status));
             }
         }
         probe(
@@ -3318,7 +3347,7 @@ pub(in crate::app) mod tests {
         for (index, width) in widths.into_iter().enumerate() {
             let (texts, size, controls) = measure(&app, &id, width);
             assert_eq!((size, controls), (healthy[index].1, healthy[index].2));
-            assert!(texts.iter().any(|(text, _)| text == "60% left"));
+            assert!(texts.iter().any(|(text, _)| text == "60%"));
             assert!(
                 !texts
                     .iter()
@@ -3335,7 +3364,7 @@ pub(in crate::app) mod tests {
         let state = app.account_ui.account(&id).unwrap();
         assert_eq!(state.usage().failure.as_ref(), Some(&long_failure));
         assert_eq!(state.usage().snapshot.as_ref(), Some(&snapshot));
-        // status_badge's existing tooltip still formats this whole state.usage().failure.
+        // The caption's tooltip carries the whole failure.
         let expected = format!(
             "Check failed: {}… · showing the last figures",
             "界🙂é ".repeat(30).trim_end(),
@@ -3403,25 +3432,18 @@ pub(in crate::app) mod tests {
         texts.0
     }
 
-    /// What a row reads, laid out at `width`: each text it draws.
     fn row_texts(app: &Cagents, id: &AccountId, width: f32) -> Vec<String> {
         let state = &app.account_ui;
         let account = state.account(id).unwrap();
-        let pools = model_pools(state, account.account.provider);
         let layout = layout_of(width, &shown_columns(state, &[account.account.provider]));
-        let element = widget::column::with_children(vec![
-            column_titles(&layout, account.account.provider, &pools),
-            row(app, account, &layout, &pools, None, None, None),
-        ])
-        .into();
-        rendered_texts(element, width.min(MAX_WIDTH) - 2.0 * GUTTER)
+        rendered_texts(
+            row(app, account, &layout, None, None, None),
+            width.min(MAX_WIDTH) - 2.0 * GUTTER,
+        )
     }
 
-    /// The pane's header reads as Settings' does: a page title, then only
-    /// what the reader needs to know. A project that chose an account says
-    /// which; how to choose one is left to the account's menu (#5551).
     #[test]
-    fn the_header_names_the_accounts_a_project_uses_and_nothing_else() {
+    fn the_header_is_a_title_and_a_project_s_account_says_so_in_its_row() {
         let mut app = crate::app::tests::context_inspector_test_app(false);
         let id = app.account_ui.add_managed_fixture(Provider::Claude, 201);
         let project = (
@@ -3429,15 +3451,9 @@ pub(in crate::app) mod tests {
             "Fixture",
             Path::new("/fixture"),
         );
-        let header = |app: &Cagents| {
-            let state = &app.account_ui;
-            let (providers, layout) = table_layout(state, 900.0);
-            rendered_texts(
-                toolbar(state, &layout, false, &providers, &[], Some(project)),
-                900.0 - 2.0 * GUTTER,
-            )
-        };
-        let texts = header(&app);
+        let state = &app.account_ui;
+        let (_, layout) = table_layout(state, 900.0);
+        let texts = rendered_texts(toolbar(state, &layout, false), 900.0 - 2.0 * GUTTER);
         assert_eq!(
             texts.first().map(String::as_str),
             Some("Accounts"),
@@ -3449,20 +3465,30 @@ pub(in crate::app) mod tests {
                 || text.contains("Use for this project")),
             "{texts:?}"
         );
-
-        let account = app.account_ui.account(&id).unwrap();
-        let name = app.account_ui.display_name(account);
+        let row_texts = |app: &Cagents| {
+            let state = &app.account_ui;
+            let (_, layout) = table_layout(state, 900.0);
+            rendered_texts(
+                row(
+                    app,
+                    state.account(&id).unwrap(),
+                    &layout,
+                    Some(project),
+                    None,
+                    None,
+                ),
+                900.0 - 2.0 * GUTTER,
+            )
+        };
+        assert!(!row_texts(&app).contains(&"Fixture".to_owned()));
         let mut registry = app.account_ui.registry.clone();
-        registry.set_project_default(Path::new("/fixture"), &account.account);
-        app.account_ui.set_registry(registry);
-        let texts = header(&app);
-        assert!(
-            texts
-                .iter()
-                .any(|text| *text
-                    == format!("Fixture uses {name} for {}.", Provider::Claude.label())),
-            "{texts:?}"
+        registry.set_project_default(
+            Path::new("/fixture"),
+            &app.account_ui.account(&id).unwrap().account,
         );
+        app.account_ui.set_registry(registry);
+        let texts = row_texts(&app);
+        assert!(texts.contains(&"Fixture".to_owned()), "{texts:?}");
     }
 
     #[test]
@@ -3472,30 +3498,21 @@ pub(in crate::app) mod tests {
             "Fixture",
             Path::new("/fixture"),
         );
-        for (provider, expected) in [
-            (
-                Provider::Claude,
-                [
-                    "New conversations and shell terminals use this account",
-                    "New shells and conversations in every worktree of this project use this account",
-                ],
-            ),
-            (
-                Provider::Antigravity,
-                [
-                    "New conversations use this account",
-                    "New conversations in every worktree of this project use this account",
-                ],
-            ),
-        ] {
+        for (provider, shells) in [(Provider::Claude, true), (Provider::Antigravity, false)] {
             let mut app = crate::app::tests::context_inspector_test_app(false);
             let id = app.account_ui.add_managed_fixture(provider, 201);
             let account = app.account_ui.account(&id).unwrap();
-            let texts = rendered_texts(menu(&app, account, Some(project)), 320.0);
+            let texts = rendered_texts(menu(&app, account, Some(project), None), 320.0);
+            let has = |label: &str| texts.iter().any(|text| text == label);
+            assert!(has("Use for new chats"), "{texts:?}");
+            assert!(has("Use for Fixture only"), "{texts:?}");
+            assert_eq!(has("And for new shell terminals"), shells, "{texts:?}");
             assert!(
-                expected
-                    .iter()
-                    .all(|label| texts.iter().any(|text| text == *label)),
+                has(if shells {
+                    "New chats and shells in every worktree of this project"
+                } else {
+                    "New chats in every worktree of this project"
+                }),
                 "{texts:?}"
             );
         }
@@ -3515,7 +3532,11 @@ pub(in crate::app) mod tests {
             label: format!("{pool} · {period}"),
             used,
             resets_at: Some(now_seconds + reset_in),
-            span_secs: None,
+            span_secs: Some(if period == "Weekly" {
+                7 * 86_400
+            } else {
+                5 * 3_600
+            }),
             binding: false,
         };
         let answer = |app: &mut crate::app::Cagents, snapshot: UsageSnapshot| {
@@ -3545,12 +3566,14 @@ pub(in crate::app) mod tests {
         answer(&mut app, snapshot);
         for width in [1_400.0, 520.0, 360.0] {
             let texts = row_texts(&app, &id, width);
-            // Each pool under its own name, at the window it has least of.
+            // Each pool under its own name, with its session and week.
             for text in [
                 "Gemini Models",
                 "Claude and GPT models",
-                "65% left",
-                "14% left",
+                "65%",
+                "81%",
+                "14%",
+                "42%",
             ] {
                 assert!(
                     texts.iter().any(|shown| shown == text),
@@ -3573,8 +3596,22 @@ pub(in crate::app) mod tests {
         for width in [1_400.0, 520.0, 360.0] {
             let texts = row_texts(&app, &id, width);
             assert!(
-                texts.iter().any(|shown| shown == reason),
+                texts.iter().any(|shown| shown == "Usage unavailable"),
                 "{width}: {texts:?}"
+            );
+            // The reason is the state's tooltip, and what a screen reader
+            // hears with it.
+            let state = &app.account_ui;
+            let layout = layout_of(width, &shown_columns(state, &[Provider::Antigravity]));
+            let spoken = accessible(
+                row(&app, state.account(&id).unwrap(), &layout, None, None, None),
+                iced::Size::new(width, 400.0),
+            );
+            assert!(
+                spoken
+                    .iter()
+                    .any(|(label, _, _)| *label == format!("Usage unavailable. {reason}")),
+                "{width}: {spoken:?}"
             );
         }
         // Signed in all the same, so it can still be used: nothing marks it
@@ -3586,9 +3623,6 @@ pub(in crate::app) mod tests {
                 .any(|shown| shown == "Signed out" || shown == "Check failed"),
             "{wide:?}"
         );
-        // With no figures anywhere there are no usage columns: the line
-        // beneath says why.
-        assert!(!wide.iter().any(|shown| shown == "Usage"), "{wide:?}");
     }
 
     #[test]
@@ -3640,9 +3674,7 @@ pub(in crate::app) mod tests {
         );
         assert_eq!(count("Install Codex"), 1);
         assert!(
-            !texts
-                .iter()
-                .any(|text| text.starts_with("Last check failed:")),
+            !texts.iter().any(|text| text.starts_with("Check failed:")),
             "rows do not repeat the group's explanation: {texts:?}"
         );
     }
@@ -3672,7 +3704,7 @@ pub(in crate::app) mod tests {
     /// The menu of the account asked about forgetting, while one is.
     pub(in crate::app) fn asking_menu(app: &Cagents) -> Option<Element<'_, Message>> {
         let id = app.account_ui.table.confirm_remove.as_ref()?;
-        Some(menu(app, app.account_ui.account(id)?, None))
+        Some(menu(app, app.account_ui.account(id)?, None, None))
     }
 
     /// The account whose menu is open, asking or not.
@@ -3683,7 +3715,7 @@ pub(in crate::app) mod tests {
     /// The account menu that is open, asking or not.
     pub(in crate::app) fn open_menu(app: &Cagents) -> Option<Element<'_, Message>> {
         let id = app.account_ui.table.menu.as_ref()?;
-        Some(menu(app, app.account_ui.account(id)?, None))
+        Some(menu(app, app.account_ui.account(id)?, None, None))
     }
 
     /// Escape in an open account menu, as the window delivers it: first to
@@ -3698,7 +3730,7 @@ pub(in crate::app) mod tests {
         let mut renderer = crate::app::tests::headless_renderer();
         let messages = {
             let state = app.account_ui.account(account).unwrap();
-            let element = actions(app, state, app.account_ui.now_ms, None);
+            let element = actions(app, state, app.account_ui.now_ms, None, None);
             let mut ui = UserInterface::build(
                 element,
                 Size::new(700.0, 600.0),
@@ -3799,7 +3831,7 @@ pub(in crate::app) mod tests {
                 app.account_ui.table.confirm_remove = Some(id.clone());
                 app.account_ui.table.confirm_in_use = 1;
                 let account = app.account_ui.account(&id).unwrap();
-                let element = menu(&app, account, None);
+                let element = menu(&app, account, None, None);
                 let mut ui = UserInterface::build(
                     element,
                     Size::new(width, 600.0),
@@ -3861,18 +3893,8 @@ pub(in crate::app) mod tests {
         }
     }
     #[test]
-    fn reported_plan_badges_stay_inside_their_columns_without_covering_usage_or_actions() {
-        use iced::advanced::{Renderer as _, clipboard, mouse, renderer, renderer::Headless as _};
-        use iced::runtime::{UserInterface, user_interface::Cache};
-        use iced::{Color, Event, Point, Rectangle, Size};
-
-        struct Rendered {
-            pixels: Vec<u8>,
-            plan: Option<Rectangle>,
-            session: Rectangle,
-        }
-        let mut renderer = crate::app::tests::headless_renderer();
-        let mut render = |reported: &str, width: f32| {
+    fn a_reported_plan_stays_in_the_subtitle_without_moving_usage_or_actions() {
+        let session_of = |reported: &str, width: f32| {
             let mut app = crate::app::tests::context_inspector_test_app(false);
             let now = 1_790_000_000_000;
             app.account_ui.now_ms = now;
@@ -3898,82 +3920,26 @@ pub(in crate::app) mod tests {
                 Some(reported),
                 "reported casing and punctuation are not reformatted"
             );
-            let full_plan =
-                format!("Plan: {reported}\nReported rate-limit tier: fixture-rate-tier_999x");
-            let size = Size::new(width, 600.0);
-            let viewport = Rectangle::with_size(size);
-            let mut ui =
-                UserInterface::build(table(&app, width), size, Cache::new(), &mut renderer);
-            renderer.reset(viewport);
-            ui.draw(
-                &mut renderer,
-                &cosmic::theme::active(),
-                &renderer::Style::default(),
-                mouse::Cursor::Unavailable,
-            );
-            let pixels = renderer.screenshot(Size::new(width as u32, 600), 1.0, Color::BLACK);
-            let accessible = ui.a11y_nodes(mouse::Cursor::Unavailable);
-            let nodes = accessible
-                .root()
-                .iter()
-                .chain(accessible.children())
-                .collect::<Vec<_>>();
+            let size = iced::Size::new(width, 600.0);
+            let nodes = accessible(table(&app, width), size);
             let bounds = |label: &str| {
                 nodes
                     .iter()
-                    .find(|node| node.node().label() == Some(label))
-                    .map(|node| {
-                        let bounds = node.node().bounds().expect("named table cell geometry");
-                        Rectangle::new(
-                            Point::new(bounds.x0 as f32, bounds.y0 as f32),
-                            Size::new(
-                                (bounds.x1 - bounds.x0) as f32,
-                                (bounds.y1 - bounds.y0) as f32,
-                            ),
-                        )
-                    })
+                    .find(|(name, _, _)| name == label)
+                    .map(|(_, bounds, _)| *bounds)
             };
-            // The accessible label retains the entire reported name even
-            // when native text shaping shortens what fits in this cell.
-            let plan = bounds(&full_plan);
-            assert_eq!(
-                plan.is_some(),
-                table_layout(&app.account_ui, width)
-                    .1
-                    .columns
-                    .contains(&Column::Plan)
-            );
-            let session = bounds("18% left").expect("session usage remains readable");
-            if let Some(plan) = plan {
-                assert!(plan.width > 0.0 && plan.width <= Column::Plan.width(USAGE_WIDTH) + 0.01);
-                assert!(
-                    plan.x + plan.width <= session.x,
-                    "plan cannot overlap session text"
-                );
-            }
+            let session = bounds("Session: 18% left").expect("session usage remains readable");
             for (label, expected) in [("Check now", true), ("Account actions", false)] {
                 let target = bounds(label).expect("essential action remains accessible");
                 assert_eq!(target.width, design::COMPACT_CONTROL_SIZE);
                 assert_eq!(target.height, design::COMPACT_CONTROL_SIZE);
                 if target.y < session.y + session.height && session.y < target.y + target.height {
-                    assert!(target.x >= session.x + session.width);
+                    assert!(target.x >= session.x + session.width, "{reported} {width}");
                 }
                 assert!(
                     target.x + target.width <= width && target.y + target.height <= size.height
                 );
-                let point = target.center();
-                let mut messages = Vec::new();
-                let _ = ui.update(
-                    &[
-                        Event::Mouse(mouse::Event::CursorMoved { position: point }),
-                        Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
-                        Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
-                    ],
-                    mouse::Cursor::Available(point),
-                    &mut renderer,
-                    &mut clipboard::Null,
-                    &mut messages,
-                );
+                let messages = press(table(&app, width), size, label);
                 if expected {
                     assert!(
                         matches!(messages.as_slice(), [Message::AccountUi(Action::Refresh(account))] if account == &id)
@@ -3984,179 +3950,348 @@ pub(in crate::app) mod tests {
                     );
                 }
             }
-            Rendered {
-                pixels,
-                plan,
-                session,
-            }
+            session
         };
         for width in [360.0, 520.0, 800.0, 920.0, 1_200.0] {
-            let baseline = render("Ultra", width);
+            let baseline = session_of("Ultra", width);
             for reported in [
                 "Max 5x",
                 "Max 20x",
-                "Ultra",
                 "Fixture Horizon",
                 "mAX / EDU · Preview!",
                 "XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX",
             ] {
-                let actual = render(reported, width);
                 assert_eq!(
-                    actual.session, baseline.session,
-                    "reported plan must not shift usage at {width}"
+                    session_of(reported, width),
+                    baseline,
+                    "reported plan {reported:?} must not shift usage at {width}"
                 );
-                let allowed = actual.plan.map(|bounds| {
-                    (
-                        bounds.x.floor() as usize,
-                        (bounds.x + Column::Plan.width(USAGE_WIDTH)).ceil() as usize,
-                    )
-                });
-                for (index, (actual, before)) in actual
-                    .pixels
-                    .chunks_exact(4)
-                    .zip(baseline.pixels.chunks_exact(4))
-                    .enumerate()
-                {
-                    if actual != before {
-                        let x = index % width as usize;
-                        assert!(
-                            allowed.is_some_and(|(left, right)| x >= left && x < right),
-                            "plan {reported:?} painted outside its actual column at x={x}, width={width}"
-                        );
-                    }
-                }
             }
         }
     }
 
+    /// What `element`, laid out in `size`, names for a screen reader: each
+    /// node's label, bounds and whether it can be used.
+    fn accessible(
+        element: Element<'_, Message>,
+        size: iced::Size,
+    ) -> Vec<(String, iced::Rectangle, bool)> {
+        use iced::advanced::mouse;
+        use iced::runtime::{UserInterface, user_interface::Cache};
+
+        let mut renderer = crate::app::tests::headless_renderer();
+        let mut ui = UserInterface::build(element, size, Cache::new(), &mut renderer);
+        ui.draw(
+            &mut renderer,
+            &cosmic::theme::active(),
+            &iced::advanced::renderer::Style::default(),
+            mouse::Cursor::Unavailable,
+        );
+        let tree = ui.a11y_nodes(mouse::Cursor::Unavailable);
+        tree.root()
+            .iter()
+            .chain(tree.children())
+            .filter_map(|node| {
+                let node = node.node();
+                let label = node.label()?.to_owned();
+                let bounds = node.bounds()?;
+                Some((
+                    label,
+                    iced::Rectangle {
+                        x: bounds.x0 as f32,
+                        y: bounds.y0 as f32,
+                        width: (bounds.x1 - bounds.x0) as f32,
+                        height: (bounds.y1 - bounds.y0) as f32,
+                    },
+                    !node.is_disabled(),
+                ))
+            })
+            .fold(Vec::new(), |mut nodes, node| {
+                // The tree's root lists some nodes among its children too.
+                if !nodes.contains(&node) {
+                    nodes.push(node);
+                }
+                nodes
+            })
+    }
+
+    /// The messages a click on the control `element` names `label` sends.
+    fn press(element: Element<'_, Message>, size: iced::Size, label: &str) -> Vec<Message> {
+        use iced::advanced::{clipboard, mouse};
+        use iced::runtime::{UserInterface, user_interface::Cache};
+
+        let mut renderer = crate::app::tests::headless_renderer();
+        let mut ui = UserInterface::build(element, size, Cache::new(), &mut renderer);
+        ui.draw(
+            &mut renderer,
+            &cosmic::theme::active(),
+            &iced::advanced::renderer::Style::default(),
+            mouse::Cursor::Unavailable,
+        );
+        let tree = ui.a11y_nodes(mouse::Cursor::Unavailable);
+        let bounds = tree
+            .root()
+            .iter()
+            .chain(tree.children())
+            .find(|node| node.node().label() == Some(label))
+            .and_then(|node| node.node().bounds())
+            .unwrap_or_else(|| panic!("a control named {label:?}"));
+        let point = iced::Point::new(
+            ((bounds.x0 + bounds.x1) / 2.0) as f32,
+            ((bounds.y0 + bounds.y1) / 2.0) as f32,
+        );
+        let mut messages = Vec::new();
+        let _ = ui.update(
+            &[
+                iced::Event::Mouse(mouse::Event::CursorMoved { position: point }),
+                iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+                iced::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+            ],
+            mouse::Cursor::Available(point),
+            &mut renderer,
+            &mut clipboard::Null,
+            &mut messages,
+        );
+        messages
+    }
+
+    /// A row with no figures worth reading says why in their place, with
+    /// the way to put it right, and what failed beneath it.
     #[test]
-    fn the_lasts_column_is_left_out_when_every_verdict_is_a_dash() {
+    fn a_row_without_figures_says_why_and_offers_the_remedy() {
+        let now = 10 * schedule::MANUAL_DEBOUNCE;
+        let state = State {
+            now_ms: now,
+            ..State::default()
+        };
+        let mut account = account_with(Provider::Codex, 1, None);
+        let id = account.id.clone();
+        let problem_of = |account: &AccountState| problem(&state, account, now);
+
+        let checking = problem_of(&account).expect("a first check is pending");
+        assert_eq!(checking.text, "Checking…");
+        assert!(checking.busy && checking.remedy.is_none());
+
+        account.usage_for_test().failure = Some("Codex could not read usage just now.".into());
+        let failed = problem_of(&account).unwrap();
+        assert_eq!(failed.text, "Couldn't check usage");
+        assert!(matches!(
+            failed.remedy,
+            Some(("Try again", Some(Message::AccountUi(Action::Refresh(ref retried))))) if *retried == id
+        ));
+        assert_eq!(
+            failure_caption(&account, now).unwrap(),
+            "Check failed: Codex could not read usage just now"
+        );
+        account.schedule_for_test().start(Trigger::Manual, now);
+        let retrying = problem_of(&account).unwrap();
+        assert_eq!(retrying.text, "Checking…");
+        assert!(retrying.busy);
+        assert_eq!(
+            failure_caption(&account, now).unwrap(),
+            "Check failed: Codex could not read usage just now · checking again…"
+        );
+        account.schedule_for_test().fail(now + 1);
+
+        // Signed out says so ahead of a failed check, and signs in again.
+        account.usage_for_test().snapshot = Some(UsageSnapshot::state(
+            UsageStatus::NeedsLogin,
+            "Signed out",
+            now,
+        ));
+        let signed_out = problem_of(&account).unwrap();
+        assert_eq!(signed_out.text, "Signed out");
+        assert!(matches!(
+            signed_out.remedy,
+            Some(("Sign in again", Some(Message::AccountUi(Action::SignIn(ref signed))))) if *signed == id
+        ));
+
+        // Figures are figures, even beside a failed check: the caption
+        // beneath says they are the last ones.
+        let resets_at = unix_seconds(now) + 3_600;
+        let mut account = account_with(Provider::Codex, 1, Some((0.4, resets_at)));
+        assert!(problem_of(&account).is_none());
+        account.usage_for_test().failure = Some("Codex did not answer".into());
+        assert!(problem_of(&account).is_none());
+        assert_eq!(
+            failure_caption(&account, now).unwrap(),
+            "Check failed: Codex did not answer · showing the last figures"
+        );
+
+        // Used up says when it is back.
+        let mut account = account_with(Provider::Codex, 1, Some((1.0, resets_at)));
+        account.usage_for_test().snapshot.as_mut().unwrap().status = UsageStatus::Limited;
+        let used_up = problem_of(&account).unwrap();
+        assert!(
+            used_up.text.starts_with("Used up · back "),
+            "{}",
+            used_up.text
+        );
+    }
+
+    #[test]
+    fn a_meter_says_when_its_forecast_runs_it_out_before_the_reset() {
         use cagents_ui_accounts::forecast::Pace;
-        let mut app = crate::app::tests::context_inspector_test_app(false);
         let now = 1_790_000_000_000;
-        app.account_ui.now_ms = now;
-        let id = Account::system(Provider::Claude).id();
-        let account = app.account_ui.account_mut(&id).unwrap();
-        account.usage_for_test().present = true;
-        let mut snapshot = UsageSnapshot::state(UsageStatus::Ok, "", now);
-        snapshot.windows = vec![UsageWindow {
+        let now_seconds = unix_seconds(now);
+        let window = UsageWindow {
             key: "weekly".into(),
             kind: account::WindowKind::Weekly,
             label: "Weekly".into(),
             used: 0.4,
-            resets_at: Some(unix_seconds(now) + 86_400),
-            span_secs: None,
+            resets_at: Some(now_seconds + 3 * 86_400),
+            span_secs: Some(7 * 86_400),
             binding: false,
-        }];
-        account.usage_for_test().snapshot = Some(snapshot);
-        let with = |verdict| {
-            let mut forecasts = forecast::Forecasts::default();
-            forecasts.accounts.insert(
-                id.clone(),
-                forecast::AccountForecast {
-                    weekly: Some(WindowForecast {
-                        kind: account::WindowKind::Weekly,
-                        left: 0.6,
-                        observed_at: unix_seconds(now) as u64,
-                        resets_at: Some(unix_seconds(now) as u64 + 86_400),
-                        period: 7 * 86_400,
-                        pace: Pace::Rough(1e-7),
-                        verdict,
-                    }),
-                    session: None,
-                    chart: None,
-                },
-            );
-            Arc::new(forecasts)
         };
-        let shows_lasts = |app: &Cagents| {
-            table_layout(&app.account_ui, 1_400.0)
-                .1
-                .columns
-                .contains(&Column::Lasts)
+        let at = now_seconds as u64 + 5 * 3_600;
+        let forecast = |verdict| WindowForecast {
+            kind: account::WindowKind::Weekly,
+            left: 0.6,
+            observed_at: now_seconds as u64,
+            resets_at: Some(now_seconds as u64 + 3 * 86_400),
+            period: 7 * 86_400,
+            pace: Pace::Rough(1e-5),
+            verdict,
         };
-        app.account_ui.forecasts = with(Verdict::Stale);
-        assert!(!shows_lasts(&app), "an old reading's dash is no column");
-        app.account_ui.forecasts = with(Verdict::LastsUntilReset {
-            resets_at: Some(unix_seconds(now) as u64 + 86_400),
+        let runs_out = forecast(Verdict::RunsOut {
+            at,
+            earliest: at - 3_600,
+            latest: None,
+            resets_at: Some(now_seconds as u64 + 3 * 86_400),
         });
-        assert!(shows_lasts(&app));
+        let lasts = forecast(Verdict::LastsUntilReset {
+            resets_at: Some(now_seconds as u64 + 3 * 86_400),
+        });
+        let texts = |forecast: &WindowForecast, narrow: bool| {
+            rendered_texts(
+                meter(
+                    Some(&window),
+                    Some(forecast),
+                    None,
+                    now,
+                    AccountUsageDisplay::Left,
+                    false,
+                    narrow,
+                ),
+                METER_WIDTH,
+            )
+        };
+        let countdown = reset_countdown(&window, now).unwrap();
+        let out = format!(
+            "out {}",
+            cagents_ui_accounts::forecast::approximate_moment(at, now_seconds as u64)
+        );
+        let wide = texts(&runs_out, false);
+        assert!(wide.contains(&"60%".to_owned()), "{wide:?}");
+        assert!(wide.contains(&format!("{out} · {countdown}")), "{wide:?}");
+        // A narrow meter keeps only when it runs out.
+        let narrow = texts(&runs_out, true);
+        assert!(narrow.contains(&out), "{narrow:?}");
+        // One that lasts says only when it resets.
+        let lasting = texts(&lasts, false);
+        assert!(lasting.contains(&countdown), "{lasting:?}");
+        assert!(
+            !lasting.iter().any(|text| text.starts_with("out ")),
+            "{lasting:?}"
+        );
     }
 
-    /// The advice tags an account's row only while cagents chooses one, and
-    /// a provider with no weekly pool still shows it.
+    /// The reader chose an account that is running out while another has
+    /// more to spare: its row says so, with the switch beside it.
     #[test]
-    fn the_most_to_spare_advice_shows_only_while_cagents_chooses_the_account() {
+    fn a_chosen_account_running_out_suggests_the_one_with_more_to_spare() {
+        use cagents_ui_accounts::forecast::Pace;
         let mut app = crate::app::tests::context_inspector_test_app(false);
-        let id = app.account_ui.add_managed_fixture(Provider::Claude, 301);
+        let now = 1_790_000_000_000;
+        app.account_ui.now_ms = now;
+        let pinned = app.account_ui.add_managed_fixture(Provider::Claude, 301);
+        let other = app.account_ui.add_managed_fixture(Provider::Claude, 302);
+        let mut registry = app.account_ui.registry.clone();
+        registry.set_default(&app.account_ui.account(&pinned).unwrap().account);
+        app.account_ui.set_registry(registry);
+        let next_up = |forecasts: &mut forecast::Forecasts| {
+            forecasts.next_up.insert(
+                Provider::Claude,
+                forecast::NextUp {
+                    account: other.clone(),
+                    remaining_basis_points: 6_000,
+                    window_remaining_basis_points: 4_300,
+                    window: crate::account::routing::ScoredWindow::Session,
+                },
+            );
+        };
         let mut forecasts = forecast::Forecasts::default();
-        forecasts.next_up.insert(
-            Provider::Claude,
-            forecast::NextUp {
-                account: id.clone(),
-                remaining_basis_points: 6_000,
-                window_remaining_basis_points: 4_300,
-                window: crate::account::routing::ScoredWindow::Session,
+        next_up(&mut forecasts);
+        app.account_ui.forecasts = Arc::new(forecasts);
+        // An account that lasts needs no advice.
+        assert!(suggestion(&app, Provider::Claude).is_none());
+
+        let now_seconds = unix_seconds(now) as u64;
+        let mut forecasts = forecast::Forecasts::default();
+        next_up(&mut forecasts);
+        forecasts.accounts.insert(
+            pinned.clone(),
+            forecast::AccountForecast {
+                weekly: Some(WindowForecast {
+                    kind: account::WindowKind::Weekly,
+                    left: 0.1,
+                    observed_at: now_seconds,
+                    resets_at: Some(now_seconds + 3 * 86_400),
+                    period: 7 * 86_400,
+                    pace: Pace::Rough(1e-5),
+                    verdict: Verdict::RunsOut {
+                        at: now_seconds + 7_200,
+                        earliest: now_seconds + 3_600,
+                        latest: None,
+                        resets_at: Some(now_seconds + 3 * 86_400),
+                    },
+                }),
+                session: None,
+                chart: None,
             },
         );
         app.account_ui.forecasts = Arc::new(forecasts);
-        let texts = |app: &Cagents| {
-            let (_, layout) = table_layout(&app.account_ui, 1_400.0);
-            rendered_texts(
-                group(app, Provider::Claude, &layout, None),
-                1_400.0 - 2.0 * GUTTER,
-            )
-        };
-        let account = app.account_ui.account(&id).unwrap();
-        let shown = texts(&app);
-        assert!(shown.contains(&"Most to spare".to_owned()), "{shown:?}");
-        // Its reason is the tag's tooltip, not a paragraph on the card.
+        assert_eq!(
+            suggestion(&app, Provider::Claude).map(|(id, next)| (id.clone(), next.account.clone())),
+            Some((pinned.clone(), other.clone()))
+        );
+        let name = app
+            .account_ui
+            .display_name(app.account_ui.account(&other).unwrap());
+        let (_, layout) = table_layout(&app.account_ui, 1_200.0);
+        let size = iced::Size::new(1_200.0 - 2.0 * GUTTER, 900.0);
+        let shown = rendered_texts(group(&app, Provider::Claude, &layout, None), size.width);
         assert!(
-            !shown
-                .iter()
-                .any(|text| text.contains("of its session to go")),
+            shown.contains(&format!("{name} has more to spare")),
             "{shown:?}"
         );
+        let switch = press(
+            group(&app, Provider::Claude, &layout, None),
+            size,
+            &format!("Start new chats on {name}"),
+        );
+        assert!(
+            matches!(switch.as_slice(), [Message::AccountUi(Action::SetDefault(id))] if *id == other),
+            "{switch:?}"
+        );
 
-        // Nor is an account archived since the forecast named it.
-        let mut archived = app.account_ui.registry.clone();
-        let key = account.account.registry_key().unwrap();
-        assert!(archived.archive_duplicate(key, &Account::system(Provider::Claude)));
-        let kept = std::mem::replace(&mut app.account_ui.registry, archived);
-        assert!(app.most_to_spare(Provider::Claude).is_none());
-        app.account_ui.registry = kept;
-        let account = app.account_ui.account(&id).unwrap();
-
-        // Choosing a default account leaves nothing to advise on.
+        // While cagents chooses, it moves on by itself.
         let mut registry = app.account_ui.registry.clone();
-        registry.set_default(&account.account);
+        registry.set_automatic(Provider::Claude);
         app.account_ui.set_registry(registry);
-        assert!(app.most_to_spare(Provider::Claude).is_none());
-        let shown = texts(&app);
-        assert!(
-            !shown.iter().any(|text| text.starts_with("Most to spare")),
-            "{shown:?}"
-        );
+        assert!(suggestion(&app, Provider::Claude).is_none());
     }
 
-    /// The account new work starts on is tagged for how it was chosen: a
-    /// default the reader set, or the one cagents starts on while it
-    /// chooses, so neither reads as the advice beside it.
+    /// Each provider's accounts are a choice of where new chats start:
+    /// Automatic, or one account. While cagents chooses, the account it
+    /// starts on is marked as in use rather than as the reader's choice.
     #[test]
-    fn the_account_new_work_starts_on_says_who_chose_it() {
+    fn the_account_new_chats_start_on_is_a_choice_that_says_who_made_it() {
+        use crate::ui_controls::Choice;
+
         let mut app = crate::app::tests::context_inspector_test_app(false);
         let first = app.account_ui.add_managed_fixture(Provider::Claude, 401);
         app.account_ui.add_managed_fixture(Provider::Claude, 402);
-        let texts = |app: &Cagents| {
-            let (_, layout) = table_layout(&app.account_ui, 1_400.0);
-            rendered_texts(
-                group(app, Provider::Claude, &layout, None),
-                1_400.0 - 2.0 * GUTTER,
-            )
-        };
-
-        // While cagents chooses, the system login it starts on is tagged
-        // for that, and no account reads as a default.
         let system = Account::system(Provider::Claude).id();
         // Listed, as a system login is once its CLI reports usage.
         app.account_ui
@@ -4164,43 +4299,107 @@ pub(in crate::app) mod tests {
             .unwrap()
             .usage_for_test()
             .present = true;
-        assert_eq!(app.default_account(Provider::Claude).id(), system);
-        let starts = app.starts_new_work(Provider::Claude).unwrap();
-        assert_eq!(
-            starts.tag(&system).map(|(label, _)| label),
-            Some("Used for new chats")
-        );
-        assert!(starts.tag(&first).is_none());
-        let shown = texts(&app);
-        assert!(!shown.contains(&"Default".to_owned()), "{shown:?}");
-        assert!(
-            shown.contains(&"Used for new chats".to_owned()),
-            "{shown:?}"
-        );
-        // The status bar's switcher checks the account new work starts on,
-        // which says it; the checked row says only that cagents chose it,
-        // and the full tag is left to a row the check is not on.
-        let switcher = |app: &Cagents, shown: &AccountId| {
-            rendered_texts(
-                app.account_switcher(Provider::Claude, shown, app.account_ui.now_ms),
-                360.0,
-            )
+        let name = |app: &Cagents, id: &AccountId| {
+            app.account_ui
+                .display_name(app.account_ui.account(id).unwrap())
         };
-        let checked = switcher(&app, &system);
+        let size = iced::Size::new(1_200.0 - 2.0 * GUTTER, 900.0);
+        let labels = |app: &Cagents| {
+            let (_, layout) = table_layout(&app.account_ui, 1_200.0);
+            accessible(group(app, Provider::Claude, &layout, None), size)
+                .into_iter()
+                .map(|(label, _, _)| label)
+                .collect::<Vec<_>>()
+        };
+        let texts = |app: &Cagents| {
+            let (_, layout) = table_layout(&app.account_ui, 1_200.0);
+            rendered_texts(group(app, Provider::Claude, &layout, None), size.width)
+        };
+
+        // While cagents chooses, it starts on the system login.
+        let starts = app.starts_new_work(Provider::Claude).unwrap();
+        assert!(starts.automatic);
+        assert_eq!(app.default_account(Provider::Claude).id(), system);
+        let state = &app.account_ui;
+        assert_eq!(
+            choice_of(&starts, state.account(&system).unwrap()),
+            Choice::InUse
+        );
+        assert_eq!(
+            choice_of(&starts, state.account(&first).unwrap()),
+            Choice::Off
+        );
+        let shown = labels(&app);
+        for label in [
+            format!(
+                "Choose the {} account automatically",
+                Provider::Claude.label()
+            ),
+            format!("Start new chats on {}", name(&app, &system)),
+            format!("Start new chats on {}", name(&app, &first)),
+        ] {
+            assert!(shown.contains(&label), "{label}: {shown:?}");
+        }
+        let shown = texts(&app);
+        assert!(shown.contains(&"Automatic".to_owned()), "{shown:?}");
+        // The choice is the radio, not a badge beside a name.
+        for badge in ["Default", "Used for new chats", "Most to spare"] {
+            assert!(!shown.contains(&badge.to_owned()), "{badge}: {shown:?}");
+        }
+        let (_, layout) = table_layout(&app.account_ui, 1_200.0);
+        let chosen = press(
+            group(&app, Provider::Claude, &layout, None),
+            size,
+            &format!("Start new chats on {}", name(&app, &first)),
+        );
+        assert!(
+            matches!(chosen.as_slice(), [Message::AccountUi(Action::SetDefault(id))] if *id == first),
+            "{chosen:?}"
+        );
+
+        // The status bar's switcher checks the account new work starts on.
+        // While cagents chooses there is no default, and its checked row
+        // says so to a screen reader, as its tag does to the eye.
+        fn switcher<'a>(app: &'a Cagents, shown: &AccountId) -> Element<'a, Message> {
+            app.account_switcher(Provider::Claude, shown, app.account_ui.now_ms)
+        }
+        let checked = rendered_texts(switcher(&app, &system), 360.0);
         assert!(
             !checked.contains(&"Used for new chats".to_owned()),
             "{checked:?}"
         );
         assert!(checked.contains(&"Automatic".to_owned()), "{checked:?}");
-        let inspected = switcher(&app, &first);
+        let spoken = accessible(switcher(&app, &system), iced::Size::new(360.0, 600.0))
+            .into_iter()
+            .map(|(label, _, _)| label)
+            .collect::<Vec<_>>();
+        let system_name = name(&app, &system);
+        assert!(
+            spoken.contains(&format!("{system_name}, chosen automatically")),
+            "{spoken:?}"
+        );
+        assert!(
+            !spoken.contains(&format!("Use {system_name} by default")),
+            "{spoken:?}"
+        );
+        let inspected = rendered_texts(switcher(&app, &first), 360.0);
         assert!(
             inspected.contains(&"Used for new chats".to_owned()),
             "{inspected:?}"
         );
-        // A managed account is what the switcher lists, so its rows leave
-        // that unsaid.
+        // A managed account is what the switcher lists, and the CLI's own
+        // login is named for what it is, so neither row says where it lives
+        // on a line of its own.
         assert!(
             !inspected.contains(&"Managed account".to_owned()),
+            "{inspected:?}"
+        );
+        assert_eq!(
+            inspected
+                .iter()
+                .filter(|text| **text == system_name)
+                .count(),
+            1,
             "{inspected:?}"
         );
         // The composer's picker chooses this conversation's account and
@@ -4216,43 +4415,59 @@ pub(in crate::app) mod tests {
             "{details:?}"
         );
 
+        // A default the reader chose is their choice, and Automatic is not.
         let mut registry = app.account_ui.registry.clone();
         registry.set_default(&app.account_ui.account(&first).unwrap().account);
         app.account_ui.set_registry(registry);
         let starts = app.starts_new_work(Provider::Claude).unwrap();
-        assert_eq!(starts.tag(&first).map(|(label, _)| label), Some("Default"));
-        // A default the reader set is all the check says.
-        let checked = switcher(&app, &first);
+        assert!(!starts.automatic);
+        let state = &app.account_ui;
+        assert_eq!(
+            choice_of(&starts, state.account(&first).unwrap()),
+            Choice::Chosen
+        );
+        assert_eq!(
+            choice_of(&starts, state.account(&system).unwrap()),
+            Choice::Off
+        );
+        let first_name = name(&app, &first);
+        let spoken = accessible(switcher(&app, &first), iced::Size::new(360.0, 600.0))
+            .into_iter()
+            .map(|(label, _, _)| label)
+            .collect::<Vec<_>>();
+        assert!(
+            spoken.contains(&format!("Use {first_name} by default")),
+            "{spoken:?}"
+        );
+        let checked = rendered_texts(switcher(&app, &first), 360.0);
         assert!(
             !checked
                 .iter()
                 .any(|text| text == "Default" || text == "Automatic"),
             "{checked:?}"
         );
-        let details: Vec<&str> = app.account_ui.choices(app.settings.account_usage_display).0
-            [&Provider::Claude]
-            .accounts
-            .iter()
-            .map(|choice| choice.detail.as_str())
-            .collect();
-        assert!(
-            details.iter().all(|detail| !detail.contains("Default")),
-            "{details:?}"
-        );
-        let shown = texts(&app);
-        assert_eq!(
-            shown.iter().filter(|text| *text == "Default").count(),
-            1,
-            "{shown:?}"
+        let (_, layout) = table_layout(&app.account_ui, 1_200.0);
+        let automatic = press(
+            group(&app, Provider::Claude, &layout, None),
+            size,
+            &format!(
+                "Choose the {} account automatically",
+                Provider::Claude.label()
+            ),
         );
         assert!(
-            !shown.contains(&"Used for new chats".to_owned()),
-            "{shown:?}"
+            matches!(
+                automatic.as_slice(),
+                [Message::AccountUi(Action::SetAutomatic(Provider::Claude))]
+            ),
+            "{automatic:?}"
         );
     }
 
+    /// A heading folds its accounts away, and shows their history above
+    /// them on request.
     #[test]
-    fn remote_device_without_accounts_history_renders_unavailable_copy() {
+    fn a_heading_folds_its_accounts_and_shows_their_history() {
         let mut app = crate::app::tests::context_inspector_test_app(false);
         let now = 1_790_000_000_000;
         app.account_ui.now_ms = now;
@@ -4288,21 +4503,26 @@ pub(in crate::app) mod tests {
             now,
             forecast::ChartRange::ThreeDays,
         ));
-
-        for width in [1_400.0, 560.0] {
+        let unavailable = "Usage history isn't available from this device.".to_owned();
+        let texts = |app: &Cagents, width: f32| {
             let (_, layout) = table_layout(&app.account_ui, width);
-            assert!(
-                !layout.columns.contains(&Column::Lasts),
-                "unavailable remote history should not show a Lasts column at width {width}"
-            );
-            let shown = rendered_texts(
-                group(&app, Provider::Claude, &layout, None),
+            rendered_texts(
+                group(app, Provider::Claude, &layout, None),
                 width - 2.0 * GUTTER,
-            );
-            assert!(
-                shown.contains(&"Usage history isn't available from this device.".to_owned()),
-                "width {width}: {shown:?}"
-            );
+            )
+        };
+        let account_name = |app: &Cagents| {
+            let state = &app.account_ui;
+            state.name(state.account(&id).unwrap(), false)
+        };
+        // History is shown on request, not by default.
+        let shown = texts(&app, 1_400.0);
+        assert!(!shown.contains(&unavailable), "{shown:?}");
+        assert!(shown.contains(&account_name(&app)), "{shown:?}");
+        drop(app.update(Message::AccountUi(Action::History(Provider::Claude))));
+        for width in [1_400.0, 560.0] {
+            let shown = texts(&app, width);
+            assert!(shown.contains(&unavailable), "width {width}: {shown:?}");
             assert!(
                 !shown.iter().any(|text| text.contains("History starts now")
                     || text.contains("Not enough history")
@@ -4311,5 +4531,16 @@ pub(in crate::app) mod tests {
                 "width {width}: {shown:?}"
             );
         }
+        // Folded, the heading stays and its accounts go.
+        drop(app.update(Message::AccountUi(Action::Collapse(Provider::Claude))));
+        let folded = texts(&app, 1_400.0);
+        assert!(
+            folded.contains(&Provider::Claude.label().to_owned()),
+            "{folded:?}"
+        );
+        assert!(!folded.contains(&account_name(&app)), "{folded:?}");
+        assert!(!folded.contains(&unavailable), "{folded:?}");
+        drop(app.update(Message::AccountUi(Action::Collapse(Provider::Claude))));
+        assert!(texts(&app, 1_400.0).contains(&account_name(&app)));
     }
 }

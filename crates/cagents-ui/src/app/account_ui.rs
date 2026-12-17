@@ -773,14 +773,13 @@ impl State {
     }
 
     /// Where an account's login lives, under its name in the switcher, when
-    /// it lives anywhere but cagents' own homes: an account cagents manages
-    /// is what the switcher lists, so saying so under each row adds nothing,
-    /// and the pane leaves it unsaid too. The system login is named for its
-    /// CLI, as the pane names it, rather than a "default" that need not be
-    /// the account new work starts on.
+    /// that tells it apart: a linked home, or a provider's own account. An
+    /// account cagents manages is what the switcher lists, and the CLI's own
+    /// login is named by its address like any other, as the pane names it,
+    /// so saying where either lives adds nothing.
     fn account_origin(&self, account: &AccountState) -> Option<Cow<'static, str>> {
         if account.account.registry_key().is_none() && !account.account.is_brokered() {
-            Some(format!("{}'s own login", probe::cli_name(account.account.provider)).into())
+            None
         } else if account.account.is_linked() {
             Some("Linked account".into())
         } else if account.account.is_brokered() {
@@ -862,15 +861,6 @@ impl State {
             .is_some_and(|(provider, _)| !self.uses(*provider))
         {
             self.table.link = None;
-        }
-        // A provider turned off takes the reader's filter on it with it, so
-        // turning it back on later does not narrow the pane by surprise.
-        if self
-            .table
-            .filter
-            .is_some_and(|provider| !self.uses(provider))
-        {
-            self.table.filter = None;
         }
         true
     }
@@ -1746,9 +1736,12 @@ pub enum Action {
     AddMenu(bool),
     OwnCodexConfig(bool),
     Sort(Sort),
-    /// Shows one provider's accounts alone, or every provider's with
-    /// `None`.
-    Filter(Option<Provider>),
+    /// Folds a provider's accounts away under its heading, or unfolds them.
+    Collapse(Provider),
+    /// Shows or hides a provider's usage history above its accounts.
+    History(Provider),
+    /// Opens a provider heading's menu, or closes it with `None`.
+    ProviderMenu(Option<Provider>),
     /// How far back and ahead the pooled charts reach.
     ChartRange(forecast::ChartRange),
 }
@@ -1813,7 +1806,9 @@ impl Action {
                 | Self::AddMenu(true)
                 | Self::OwnCodexConfig(_)
                 | Self::Sort(_)
-                | Self::Filter(_)
+                | Self::Collapse(_)
+                | Self::History(_)
+                | Self::ProviderMenu(Some(_))
                 | Self::ChartRange(_)
         )
     }
@@ -3915,6 +3910,9 @@ impl Cagents {
         if state.table.add_menu {
             return Some(table::add_id());
         }
+        if let Some(provider) = state.table.provider_menu {
+            return Some(table::provider_menu_id(provider));
+        }
         state.table.menu.as_ref().map(table::menu_id)
     }
 
@@ -4940,7 +4938,8 @@ impl Cagents {
             Action::Dismiss(opener) => {
                 let open = self.close_account_popover()
                     | std::mem::take(&mut self.account_ui.table.add_menu)
-                    | self.account_ui.table.menu.take().is_some();
+                    | self.account_ui.table.menu.take().is_some()
+                    | self.account_ui.table.provider_menu.take().is_some();
                 self.account_ui.table.confirm_remove = None;
                 if !open {
                     return Task::none();
@@ -5588,6 +5587,7 @@ impl Cagents {
             Action::Menu(id) => {
                 let id = id.filter(|id| self.account_ui.table.menu.as_ref() != Some(id));
                 self.account_ui.table.menu = id;
+                self.account_ui.table.provider_menu = None;
                 self.account_ui.table.confirm_remove = None;
                 self.account_ui.table.add_menu = false;
                 Task::none()
@@ -5600,6 +5600,7 @@ impl Cagents {
                 self.account_ui.table.add_menu = open;
                 if open {
                     self.account_ui.table.menu = None;
+                    self.account_ui.table.provider_menu = None;
                 }
                 Task::none()
             }
@@ -5607,8 +5608,23 @@ impl Cagents {
                 self.account_ui.table.sort = sort;
                 Task::none()
             }
-            Action::Filter(provider) => {
-                self.account_ui.table.filter = provider;
+            Action::Collapse(provider) => {
+                let collapsed = &mut self.account_ui.table.collapsed;
+                if !collapsed.remove(&provider) {
+                    collapsed.insert(provider);
+                }
+                Task::none()
+            }
+            Action::History(provider) => {
+                let history = &mut self.account_ui.table.history;
+                if !history.remove(&provider) {
+                    history.insert(provider);
+                }
+                Task::none()
+            }
+            Action::ProviderMenu(provider) => {
+                self.account_ui.table.close_popups();
+                self.account_ui.table.provider_menu = provider;
                 Task::none()
             }
             Action::ChartRange(range) => {
@@ -7824,8 +7840,8 @@ impl Cagents {
                         name,
                         widget::row::with_children(vec![
                             crate::ui_controls::FadeText::caption({
-                                // An unnamed system login is already named
-                                // for where it lives.
+                                // An account named for where it lives is not
+                                // told so twice.
                                 state
                                     .account_origin(account)
                                     .filter(|origin| *origin != state.display_name(account))
@@ -7856,9 +7872,24 @@ impl Cagents {
                 )
                 .name(if account.account.is_brokered() || conflict.is_some() {
                     format!("View {} usage", state.display_name(account))
+                } else if selected && starts.as_ref().is_some_and(|starts| starts.automatic) {
+                    // Checked because cagents chose it, not because it is
+                    // the default: no default is set while it chooses.
+                    format!("{}, chosen automatically", state.display_name(account))
                 } else {
                     format!("Use {} by default", state.display_name(account))
                 })
+                .description(
+                    if selected
+                        && conflict.is_none()
+                        && !account.account.is_brokered()
+                        && starts.as_ref().is_some_and(|starts| starts.automatic)
+                    {
+                        "Press to use it by default"
+                    } else {
+                        ""
+                    },
+                )
                 .selected(selected)
                 .class(crate::sidebar::menu_row_style())
                 .padding([space::XS, space::S])
@@ -12635,10 +12666,9 @@ mod app_tests {
         );
         assert!(app.account_ui.shown_in_switcher(state));
         let system = AccountState::new(Account::system(Provider::Codex));
-        assert_eq!(
-            app.account_ui.account_origin(&system).as_deref(),
-            Some("Codex's own login")
-        );
+        // The CLI's own login is named by its address, so no line beneath
+        // it says where it lives.
+        assert_eq!(app.account_ui.account_origin(&system), None);
         assert_eq!(
             app.account_ui.display_name(state),
             "home-0 · expected@example.com"
@@ -14739,10 +14769,7 @@ mod app_tests {
                             assert!(previous.plan.is_some() && previous.credits.is_some());
                             assert!(state.usage().identity.is_some() && state.usage().present);
                             assert!(app.account_ui.shown_in_switcher(state));
-                            assert_eq!(
-                                app.account_ui.account_origin(state),
-                                Some(format!("{}'s own login", probe::cli_name(provider)).into())
-                            );
+                            assert_eq!(app.account_ui.account_origin(state), None);
                             assert!(app.provider_chip(provider, finished, false).is_some());
                             assert!(
                                 chip(state, "Fixture system", finished, AccountUsageDisplay::Left)
