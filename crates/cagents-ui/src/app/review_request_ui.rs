@@ -349,15 +349,27 @@ impl Cagents {
             )
             .map(cosmic::Action::App)
         };
-        for project in &mut self.sidebar_model.projects {
-            let snapshot = self.review_watches.get(&project.id).and_then(|watch| {
-                self.refresh_ui
-                    .review_requests
+        let (watches, requests) = (&self.review_watches, &self.refresh_ui.review_requests);
+        let snapshot = |project: ProjectId| {
+            watches.get(&project).and_then(|watch| {
+                requests
                     .snapshots()
                     .find(|(key, _)| key.same_repository(&watch.repository))
                     .map(|(key, snapshot)| (key, snapshot.as_ref()))
-            });
-            project.apply_review_requests(snapshot);
+            })
+        };
+        // Writing through the shared project list copies it and renews its
+        // revision, which redraws the sidebar, so a read that changed no
+        // row's flags leaves it alone.
+        if self
+            .sidebar_model
+            .projects
+            .iter()
+            .any(|project| project.review_requests_differ(snapshot(project.id)))
+        {
+            for project in &mut self.sidebar_model.projects {
+                project.apply_review_requests(snapshot(project.id));
+            }
         }
         for runtime in self.cards.values_mut() {
             if let CardRuntime::PullRequests(pane) = runtime {
@@ -886,6 +898,7 @@ mod tests {
                 .as_ptr()
         };
         let projects = app.sidebar_model.projects.clone();
+        let sidebar_revision = sidebar::SharedRevisioned::revision(&app.sidebar_model.projects);
         let revision = app.refresh_ui.review_requests.revision();
         let shown = snapshot(&app);
         let row = worktree_row(&app);
@@ -896,6 +909,11 @@ mod tests {
             "a read that found the same requests keeps the snapshot every view shares"
         );
         assert_eq!(worktree_row(&app), row, "the worktree's row is not rebuilt");
+        assert_eq!(
+            sidebar::SharedRevisioned::revision(&app.sidebar_model.projects),
+            sidebar_revision,
+            "nor is the sidebar's project list written, which would redraw it"
+        );
         assert_eq!(app.sidebar_model.projects, projects);
         assert!(
             app.notification_ui

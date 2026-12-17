@@ -1188,29 +1188,27 @@ impl SidebarProject {
         })
     }
 
-    pub fn apply_review_requests(
-        &mut self,
-        snapshot: Option<(
-            &crate::github::GitHubRepoKey,
-            &crate::pull_request_review::request_ui::Snapshot,
-        )>,
-    ) {
-        let flags = |row: &SidebarPullRequest| {
-            // A replacement watch can report while this row still shows the
-            // previous repository. PR numbers only identify rows within a repo.
-            let request = snapshot.and_then(|(repository, snapshot)| {
-                snapshot.requested.get(&row.number).filter(|_| {
-                    crate::github::pull_request_number(&row.url, repository)
-                        .is_ok_and(|number| number == row.number)
-                })
-            });
-            (
-                request.is_some(),
-                request.is_some_and(|request| {
-                    request.history == crate::github::review_requests::scan::History::ReRequested
-                }),
-            )
+    /// Whether [`Self::apply_review_requests`] would change any row's review
+    /// flags. Most reads find the requests they found last time, and asking
+    /// first leaves the shared project list, and its revision, untouched.
+    pub fn review_requests_differ(&self, snapshot: ReviewRequests<'_>) -> bool {
+        let differs = |row: &SidebarPullRequest| {
+            review_flags(row, snapshot) != (row.needs_review, row.review_requested_again)
         };
+        self.pull_requests.iter().any(differs)
+            || self
+                .cached_display
+                .as_ref()
+                .is_some_and(|cached| cached.rows.iter().any(differs))
+            || self
+                .worktrees
+                .iter()
+                .filter_map(SidebarWorktree::pull_request)
+                .any(differs)
+    }
+
+    pub fn apply_review_requests(&mut self, snapshot: ReviewRequests<'_>) {
+        let flags = |row: &SidebarPullRequest| review_flags(row, snapshot);
         for row in &mut self.pull_requests {
             (row.needs_review, row.review_requested_again) = flags(row);
         }
@@ -19445,4 +19443,30 @@ fn reveal_scroll(
         0.0
     };
     (offset + delta).clamp(0.0, (content - viewport).max(0.0))
+}
+
+/// The review requests a project's watched repository has, as a read found
+/// them.
+pub type ReviewRequests<'a> = Option<(
+    &'a crate::github::GitHubRepoKey,
+    &'a crate::pull_request_review::request_ui::Snapshot,
+)>;
+
+/// Whether `row` awaits the viewer's review, and whether that was asked
+/// again, by `snapshot`.
+fn review_flags(row: &SidebarPullRequest, snapshot: ReviewRequests<'_>) -> (bool, bool) {
+    // A replacement watch can report while this row still shows the
+    // previous repository. PR numbers only identify rows within a repo.
+    let request = snapshot.and_then(|(repository, snapshot)| {
+        snapshot.requested.get(&row.number).filter(|_| {
+            crate::github::pull_request_number(&row.url, repository)
+                .is_ok_and(|number| number == row.number)
+        })
+    });
+    (
+        request.is_some(),
+        request.is_some_and(|request| {
+            request.history == crate::github::review_requests::scan::History::ReRequested
+        }),
+    )
 }
