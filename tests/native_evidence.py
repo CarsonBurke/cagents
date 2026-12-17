@@ -1467,6 +1467,20 @@ class Evidence(unittest.TestCase):
         self.run_tool("build", "after", str(checkout))
         self.run_tool("start", "after")
 
+    def test_a_reclaimed_task_says_so_once_and_builds_again(self) -> None:
+        # As scripts/prune-build-dirs leaves a task nothing used for a week.
+        (self.task / "shots").mkdir(parents=True)
+        (self.task / ".native-evidence").touch()
+        (self.task / "shots/after-home.webp").write_bytes(b"webp")
+        (self.task / "reclaimed").write_text("Reclaimed by scripts/prune-build-dirs: its shots stay.\n")
+        result = self.run_tool("status")
+        self.assertIn("native-evidence: Reclaimed by scripts/prune-build-dirs: its shots stay.", result.stderr)
+        self.assertNotIn("Reclaimed", self.run_tool("status").stderr)
+        self.assertTrue((self.task / "shots/after-home.webp").exists())
+        checkout = self.checkout()
+        self.run_tool("build", "after", str(checkout))
+        self.run_tool("start", "after")
+
     def test_a_runner_that_exits_fails_at_once_and_releases(self) -> None:
         self.built()
         (self.logs / "runner-exits").touch()
@@ -4851,6 +4865,21 @@ class RemoteEvidence(unittest.TestCase):
         self.assertFalse((self.remote_repository / ".worktrees/cev-mytask-tool").exists())
         self.assertEqual(self.git(self.remote_repository, "for-each-ref", "refs/native-evidence/"), "")
         self.assertTrue((self.task / "shots" / "after-home.webp").exists())
+
+    def test_clean_if_idle_leaves_a_running_session_and_cleans_once_it_stops(self) -> None:
+        checkout = self.checkout("after", {"src.rs": "\n"})
+        self.run_tool("build", "after", str(checkout))
+        self.assertEqual((self.task / "host").read_text(), "buildhost\n")
+        self.run_tool("start", "after")
+        result = self.run_tool("clean", "--if-idle", check=False)
+        self.assertEqual(result.returncode, 75, result.stderr)
+        self.assertIn("has a session running", result.stderr)
+        self.assertTrue((self.remote_repository / ".worktrees/cev-mytask-after").exists())
+        self.assertTrue((self.remote_task / "side").exists())
+        self.run_tool("stop")
+        self.run_tool("clean", "--if-idle")
+        self.assertFalse(self.remote_task.exists())
+        self.assertFalse((self.remote_repository / ".worktrees/cev-mytask-after").exists())
 
     def test_a_failing_step_still_stops_its_session(self) -> None:
         before = self.checkout("before", {"src.rs": "old\n"})

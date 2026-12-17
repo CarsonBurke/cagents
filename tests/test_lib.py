@@ -400,19 +400,25 @@ class TestLib(unittest.TestCase):
         for size, free, floor, prune_exit in ((100, 4, 5, 0), (2000, 63, 64, 0), (100, 4, 5, 17)):
             with self.subTest(size=size, free=free, floor=floor, prune_exit=prune_exit):
                 self.clear()
+                # Each refusal measures again rather than read the last one's report.
+                Path(f"{self.root / 'pruner'}.usage").unlink(missing_ok=True)
                 self.configure(size_gib=size, free_gib=free, prune_exit=prune_exit)
                 result = self.invoke("cli", "module::one", env=environment)
                 self.assertEqual(result.returncode, 2, result.stderr)
                 self.assertIn(f"below the {floor} GiB floor", result.stderr)
                 events = self.events()
-                self.assertEqual([event["phase"] for event in events], ["metadata", "disk", "prune", "disk"])
+                # The last asks the pruner what takes the space, for the refusal.
+                self.assertEqual([event["phase"] for event in events],
+                                 ["metadata", "disk", "prune", "disk", "prune"])
+                self.assertEqual(self.events("prune")[1]["arguments"][:2], ["--usage", str(self.root)])
                 self.assertTrue(all(not event["held"] for event in events), events)
                 pruner = str(self.root / "pruner")
                 self.assertEqual(self.events("prune")[0]["arguments"],
                                  ["--apply", "--max-idle", "7", "--lock", pruner + ".lock",
                                   "--managed-log", pruner + ".tsv", "--stamp", pruner + ".scheduled",
                                   "--keep", str(self.root / "owned-build"),
-                                  "--orphan-hours", "0", "--evidence-hours", "1", "--budget", "300", "--wait"])
+                                  "--orphan-hours", "0", "--evidence-hours", "1", "--evidence-task-days", "3",
+                                  "--budget", "300", "--wait"])
                 self.assertEqual(self.events("disk")[0]["arguments"], ["-Pk", "--", str(self.root)])
                 self.assertFalse(Path(str(self.lock) + ".queue").exists(), "guard must refuse before admission")
                 self.assert_no_test()

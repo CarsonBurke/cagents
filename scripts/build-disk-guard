@@ -4,15 +4,16 @@
 # Every worktree and every agent's target directory grows as it builds, and
 # Cargo never removes any of it. At most every few hours this starts
 # prune-build-dirs in the background, which removes build output nothing has
-# used for a week, and native-evidence builds unused for half a day. Below
-# twice the floor it starts it at once, still in the background, and it also
-# removes removed workspaces' build directories without their usual grace
-# period, and native-evidence builds unused for an hour. Each of those runs
+# used for a week, native-evidence builds unused for half a day, and all but
+# the screenshots of native-evidence tasks unused for a week. Below twice the
+# floor it starts it at once, still in the background, and it also removes
+# removed workspaces' build directories without their usual grace period,
+# native-evidence builds unused for an hour, and tasks unused for three days. Each of those runs
 # first has cargo-offload bound the offload build slots no lease holds, which
 # the pruner leaves to the leases. Below the floor itself the build waits
 # for both, within a budget, then is refused if there is still too little
-# room, so it fails with an explanation instead of filling the disk that
-# other builds, agents and their logs share. A guard that cannot tell how
+# room, so it fails with an explanation, naming what fills the disk, instead
+# of filling the disk that other builds, agents and their logs share. A guard that cannot tell how
 # much room there is lets the build run.
 set -eu
 
@@ -196,9 +197,10 @@ open7() {
 }
 prune=${CAGENTS_BUILD_PRUNE:-}
 # Running low, what is cheapest to make again goes sooner: a removed
-# workspace's build directory at once, and a native-evidence task's build,
-# whose next build in a shared slot fetches it again, after an hour unused.
-urgent='--orphan-hours 0 --evidence-hours 1'
+# workspace's build directory at once, a native-evidence task's build, whose
+# next build in a shared slot fetches it again, after an hour unused, and an
+# idle task's fixture and seed after three days.
+urgent='--orphan-hours 0 --evidence-hours 1 --evidence-task-days 3'
 # The pruner beside this guard can also run detached; a command given as
 # CAGENTS_BUILD_PRUNE runs only before a build, below twice the floor.
 pruner= offload=
@@ -208,17 +210,23 @@ if [ -z "$prune" ] && [ -x "$here/prune-build-dirs" ]; then
     [ ! -x "$here/cargo-offload" ] || offload=$here/cargo-offload
 fi
 
+# The repository's main checkout, or nothing. Worktrees' build output lives
+# in it, its own build seeds theirs and stays, and its .worktrees holds the
+# remote native-evidence route's checkouts. A bare repository's parent holds
+# other repositories, so only a checkout's is searched.
+main_checkout() {
+    common=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || common=
+    case $common in
+        */.git) printf '%s\n' "${common%/.git}" ;;
+    esac
+}
+
 # Look up the checkout only when this process is about to run the pruner.
 run_pruner() {
     mode=$1
     shift
-    # Worktrees' build output lives in the repository's main checkout, whose
-    # own build seeds theirs and stays. A bare repository's parent holds
-    # other repositories, so only a checkout's is searched.
-    common=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || common=
-    case $common in
-        */.git) set -- --root "${common%/.git}" --keep-checkout "${common%/.git}" "$@" ;;
-    esac
+    checkout=$(main_checkout)
+    [ -z "$checkout" ] || set -- --root "$checkout" --keep-checkout "$checkout" "$@"
     set -- "$pruner" --apply --max-idle "$idle" --lock "$pruner_state.lock" \
         --managed-log "$pruner_state.tsv" --stamp "$pruner_state.scheduled" --keep "$build_dir" "$@"
     if [ "$mode" = detached ]; then
@@ -346,10 +354,57 @@ if [ -n "$prune$pruner" ] && open7 "$state"; then
     metadata_level
     describe
 fi
+# A refused build is not a compile error; say what fills the disk, so the
+# space can go to whoever can free it.
+# Whether the cached report of what takes the space is about this directory
+# and at most ten minutes old.
+fresh_usage() {
+    [ -n "$(find "$usage_report" -mmin -10 2>/dev/null)" ] &&
+        [ "$(head -n 1 -- "$usage_report" 2>/dev/null)" = "$heading" ]
+}
+
+explain() {
+    printf '%s: the disk is full, which says nothing about whether the sources compile; do not report this build as failing.\n' \
+        "$program" >&2
+    [ -n "$pruner" ] || return 0
+    checkout=$(main_checkout)
+    # Every build refused while the disk stays full asks; one report, made
+    # at idle priority, answers them all for a few minutes.
+    usage_report=$pruner_state.usage
+    heading=$(printf '%s: what takes the space on %s:' "$program" "$directory")
+    command -v ionice >/dev/null 2>&1 && low='ionice -c 3' || low=
+    if ! fresh_usage; then
+        (
+            { command exec 8>>"$usage_report.lock"; } 2>/dev/null || exit 0
+            exec 7>&-
+            flock -w 30 8 || exit 0
+            fresh_usage && exit 0
+            { printf '%s\n' "$heading"
+              nice -n 19 $low "$pruner" --usage "$directory" ${checkout:+--keep-checkout "$checkout"} \
+                  --budget 15 </dev/null 2>&1 || :; } >"$usage_report.$$" 2>/dev/null &&
+                mv -f -- "$usage_report.$$" "$usage_report" 2>/dev/null
+        ) || :
+        rm -f -- "$usage_report.$$" 2>/dev/null || :
+    fi
+    if fresh_usage; then
+        cat -- "$usage_report" >&2 || :
+    else
+        # Nowhere to keep it, as when the file system cannot write: say it anyway.
+        printf '%s\n' "$heading" >&2
+        nice -n 19 $low "$pruner" --usage "$directory" ${checkout:+--keep-checkout "$checkout"} \
+            --budget 15 </dev/null >&2 7>&- || :
+    fi
+    # The run under way has yet to finish; the one before it has.
+    last=$(grep -h '^removed .* build directories' "$pruner_state.log" "$pruner_state.log.1" 2>/dev/null |
+        head -n 1) || last=
+    [ -z "$last" ] || printf '%s: the last background reclaim %s\n' "$program" "$last" >&2
+}
+
 if [ "$free" -lt "$floor" ]; then
     printf '%s: refusing to build: %s on %s, below the %s GiB floor.\n' \
         "$program" "$room" "$directory" "$floor" >&2
-    printf '%s: remove worktrees you no longer need (their build directories go with them), or set CAGENTS_BUILD_FREE_FLOOR_GIB=0 to build anyway.\n' \
+    explain
+    printf '%s: remove worktrees you no longer need (their build directories go with them), clean the native-evidence tasks of merged PRs, or set CAGENTS_BUILD_FREE_FLOOR_GIB=0 to build anyway.\n' \
         "$program" >&2
     exit 2
 fi
@@ -357,6 +412,7 @@ fi
 
 printf '%s: refusing to build: %s on %s. The device has no unallocated space, so Btrfs metadata cannot grow, and below %s GiB of it writes can fail with ENOSPC however much df reports free.\n' \
     "$program" "$room" "$directory" "$meta_floor" >&2
+explain
 printf '%s: remove worktrees you no longer need, have the host owner run a filtered balance such as btrfs balance start -dusage=10 on this file system, or set CAGENTS_BUILD_METADATA_FLOOR_GIB=0 to build anyway.\n' \
     "$program" >&2
 exit 2

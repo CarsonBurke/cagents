@@ -250,6 +250,46 @@ class LandTests(unittest.TestCase):
         self.assertEqual(self.remote_head(), head)
         self.assertIn("landed #7", self.output)
 
+    def evidence_task(self, name, sides, host="buildhost", built=None):
+        """sides: each side's checkout HEAD; built: the commit a side was
+        built from where it differs, a snapshot of uncommitted changes."""
+        task = self.root / ".local/state/cev" / name
+        (task / "shots").mkdir(parents=True)
+        (task / "sources.tsv").write_text("".join(
+            f"{side}\t/checkout/{side}\t{head}\t{(built or {}).get(side, head)}\n"
+            for side, head in sides.items()))
+        if host:
+            (task / "host").write_text(host + "\n")
+        return task
+
+    def test_landing_cleans_the_prs_native_evidence_tasks_and_no_others(self):
+        base = self.git(self.repo, "rev-parse", "main")
+        head = self.remote_head()
+        self.git(self.repo, "switch", "-q", "-c", "follow-up")
+        follow_up = self.commit("feat: build on the feature")
+        self.git(self.repo, "switch", "-q", "feature")
+        script = self.repo / "scripts/native-evidence-remote"
+        script.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> "$FIXTURE_ROOT/evidence-calls"\n'
+                          'case $4 in */busy) echo "task busy has a session running" >&2; exit 75 ;; esac\n')
+        script.chmod(0o755)
+        landed = self.evidence_task("landed", {"before": base, "after": head})
+        busy = self.evidence_task("busy", {"after": head})
+        # A comparison with a branch still in progress, one never built from
+        # the PR, and one that does not say its host.
+        self.evidence_task("stacked", {"before": head, "after": follow_up})
+        self.evidence_task("other", {"before": base, "after": base})
+        self.evidence_task("hostless", {"after": head}, host=None)
+        # Built from uncommitted changes on the PR's head, which never land.
+        snapshot = self.git(self.repo, "commit-tree", f"{head}^{{tree}}", "-p", head, "-m", "snapshot")
+        self.evidence_task("dirty", {"before": base, "after": head}, built={"after": snapshot})
+        self.assertEqual(self.run_land(), 0, self.output)
+        calls = (self.root / "evidence-calls").read_text().splitlines()
+        self.assertEqual(calls, [f"--remote buildhost --task {busy} clean --if-idle",
+                                 f"--remote buildhost --task {landed} clean --if-idle"])
+        self.assertIn("cleaned native-evidence task landed from buildhost", self.output)
+        self.assertIn("left native-evidence task busy on buildhost: task busy has a session running",
+                      self.output)
+
     def test_expected_head_refuses_a_push_since_review_before_checking_ci(self):
         reviewed = self.remote_head()
         current = self.commit("follow-up after review")

@@ -114,8 +114,11 @@ or underscores, names the task on HOST: ~/.local/state/cev/NAME there.
                   go to DIR/raw/; a shot in DIR/shots/ edited since it was
                   brought back is kept, never overwritten.
   where           Print the task and checkouts on HOST.
-  clean           Remove the task's session, checkouts, refs and directory
-                  from HOST; the shots here are kept.
+  clean [--if-idle]
+                  Remove the task's session, checkouts, refs and directory
+                  from HOST; the shots here are kept. With --if-idle, a task
+                  with a session running is left as it is (status 75), as
+                  scripts/land-pr leaves one when it cleans a merged PR's.
   start, relaunch, open-window, stop, status, cli, env, drive, nested,
   notification, save-seed, seed, seed-device
                   As in native-evidence, run on HOST. In cli and env
@@ -123,7 +126,8 @@ or underscores, names the task on HOST: ~/.local/state/cev/NAME there.
 
 Each build records which local checkout and commit it came from in
 DIR/sources.tsv, beside shots/manifest.tsv, whose revisions are the commits
-copied to HOST.
+copied to HOST, and HOST in DIR/host, so scripts/land-pr can clean the tasks
+of a PR it lands.
 USAGE
 }
 
@@ -684,6 +688,7 @@ record_source() {
         printf '%s\t%s\t%s\t%s\n' "$side" "$source_checkout" "$source_head" "$source_commit"
     } >"$sources.new"
     mv -- "$sources.new" "$sources"
+    printf '%s\n' "$host" >"$task/host"
 }
 
 cmd_build() {
@@ -791,9 +796,25 @@ $locked_prelude"'
 
 # Removes everything this task keeps on HOST: its session, if any, its
 # checkouts, the refs that pinned their commits, and its task directory. The
-# screenshots here stay.
+# screenshots here stay. With --if-idle, a running session keeps it all.
 cmd_clean() {
+    local if_idle=false
+    case ${1:-} in
+        '') ;;
+        --if-idle) if_idle=true ;;
+        *) die "unknown clean option: $1" 2 ;;
+    esac
     on_host "$locked_prelude"'
+        if [ "$1" = true ] && [ -x "$tool/scripts/native-evidence" ]; then
+            # A session that is lost, with no supervisor, is no use; stop cleans it up.
+            case $(evidence status 2>/dev/null | sed -n 1p) in
+                "session: none" | "session: lost"*) ;;
+                *)
+                    echo "native-evidence-remote: task $name has a session running on $(uname -n), so it was left as it is" >&2
+                    exit 75
+                    ;;
+            esac
+        fi
         if [ -x "$tool/scripts/native-evidence" ] && ! evidence stop >/dev/null; then
             echo "native-evidence-remote: the session did not stop, so nothing was removed" >&2
             exit 1
@@ -807,7 +828,7 @@ cmd_clean() {
             while IFS= read -r ref; do git -C "$repository" update-ref -d "$ref"; done
         rm -rf -- "$task"
         rm -f -- "$owner_record"
-    '
+    ' "$if_idle"
     rm -f -- "$task/pair-before"
     rm -rf -- "$task/pair-job"
     printf 'removed task %s from %s; its shots here are kept in %s\n' "$name" "$host" "$task/shots"
@@ -1172,7 +1193,7 @@ case $command in
         ;;
     wait) cmd_wait "$@" ;;
     cancel) cmd_cancel ;;
-    clean) cmd_clean ;;
+    clean) cmd_clean "$@" ;;
     build) cmd_build "$@" ;;
     start) cmd_start "$@" ;;
     shot)
