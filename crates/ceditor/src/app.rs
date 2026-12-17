@@ -1108,6 +1108,7 @@ fn repository_action_allowed_while_modal(action: &RepositoryAction) -> bool {
             | RepositoryAction::DiagramsRendered { .. }
             | RepositoryAction::MarkdownDue { .. }
             | RepositoryAction::AutoSaveDue { .. }
+            | RepositoryAction::ReadingDue { .. }
             | RepositoryAction::Save { .. }
             | RepositoryAction::Reload { .. }
     )
@@ -2923,6 +2924,14 @@ impl Editor {
                 LspIntent::Close => self.close_document(id),
             }
         }
+        // The panel holds its room for a file the server holds, or one a
+        // Reload is reading back; with neither, nothing will refill it.
+        if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id)
+            && tab.attachment.document.is_none()
+            && !tab.runtime.retains_reload_buffer()
+        {
+            tab.problems_shown = false;
+        }
         Task::batch([autosave, working_diff])
     }
 
@@ -3094,6 +3103,11 @@ impl Editor {
         } else {
             for id in ids {
                 self.close_document(id);
+            }
+            // No server will report on any open file, a Reload's included.
+            for tab in &mut self.tabs {
+                tab.problems_shown = false;
+                tab.lsp_path = None;
             }
             // Re-enabling assistance waits for these outgoing processes before
             // launching replacements under a new admission cap.
@@ -10570,6 +10584,16 @@ mod tests {
         assert!(!tab.runtime.retains_reload_buffer());
         assert!(tab.attachment.document.is_some());
         assert!(tab.problems_shown);
+
+        // Turning assistance off during a Reload's read ends the panel too:
+        // no server will be given the file once it lands.
+        let (mut app, id, doc) = opened();
+        publish(&mut app, doc, 1);
+        drop(app.update(Message::Repository(RepositoryAction::Reload { card: id })));
+        drop(app.set_language_server_assistance(false));
+        let tab = app.tab(id).unwrap();
+        assert!(tab.runtime.retains_reload_buffer());
+        assert!(!tab.problems_shown && tab.lsp_path.is_none());
     }
 
     #[test]

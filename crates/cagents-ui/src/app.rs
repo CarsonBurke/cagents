@@ -3779,6 +3779,7 @@ fn repository_action_allowed_while_modal(action: &RepositoryAction) -> bool {
             | RepositoryAction::FindLoaded { .. }
             | RepositoryAction::FindReplacementLoaded { .. }
             | RepositoryAction::AutoSaveDue { .. }
+            | RepositoryAction::ReadingDue { .. }
             // Refusing these strands the card's file list and markdown preview
             // behind their own debounce until the next self-heal.
             | RepositoryAction::FileListUnchanged { .. }

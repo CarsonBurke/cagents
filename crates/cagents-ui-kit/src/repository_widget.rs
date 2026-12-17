@@ -777,6 +777,11 @@ pub enum RepositoryAction {
         revision: u64,
         ticket: u64,
     },
+    /// A Reload's read has outlasted [`READING_LABEL_DELAY`], so the kept
+    /// buffer says why it takes no typing.
+    ReadingDue {
+        identity: AsyncIdentity,
+    },
     SaveFinished {
         identity: AsyncIdentity,
         ticket: u64,
@@ -1141,6 +1146,7 @@ impl RepositoryAction {
             | Self::DiffBasisRefreshed { identity, .. }
             | Self::ClipboardPasteRead { identity, .. }
             | Self::AutoSaveDue { identity, .. }
+            | Self::ReadingDue { identity }
             | Self::SaveFinished { identity, .. }
             | Self::DeviceSaveFinished { identity, .. }
             | Self::RetainedSaveFinished { identity, .. } => identity.card,
@@ -3467,6 +3473,9 @@ struct MarkdownDebounce {
 /// The same window [`RepositoryRuntime::working_diff_task`] uses, for the
 /// same reason: a parse is the whole document's work.
 const MARKDOWN_DEBOUNCE: Duration = Duration::from_millis(180);
+/// How long a Reload reads before its kept buffer is labeled, so a fast local
+/// read never flashes the label.
+const READING_LABEL_DELAY: Duration = Duration::from_millis(150);
 
 /// A file-list read still outstanding after this long is presumed lost.
 const LOST_FILE_LIST_READ: Duration = Duration::from_secs(60);
@@ -3878,6 +3887,9 @@ pub struct RepositoryRuntime {
     /// from a buffer the original read attested, so leaving during the
     /// read can still keep that buffer's history.
     kept_read_attested: bool,
+    /// Whether a Reload's read has lasted long enough to label the kept
+    /// buffer; a fast local read lands before it would flash.
+    reading_shown: bool,
     replace_open: bool,
     replace_query: String,
     toolbar_overflow_open: bool,
@@ -4147,6 +4159,7 @@ impl RepositoryRuntime {
             last_editor_input: EditorInput::Source,
             reload_input: None,
             kept_read_attested: false,
+            reading_shown: false,
             replace_open: false,
             replace_query: String::new(),
             toolbar_overflow_open: false,
@@ -4474,9 +4487,14 @@ impl RepositoryRuntime {
         })
     }
 
+    /// The selection in the buffer on screen, including one a Reload keeps
+    /// while it reads, so Copy still works then.
     pub fn selected_text(&self) -> Option<String> {
         match &self.document {
-            DocumentState::Editable(document) => document.content.selection(),
+            DocumentState::Editable(document)
+            | DocumentState::Loading {
+                predecessor: Some(document),
+            } => document.content.selection(),
             _ => None,
         }
     }
@@ -4588,6 +4606,11 @@ impl RepositoryRuntime {
                 .selected_text()
                 .map_or_else(Task::none, iced::clipboard::write),
             ClipboardOp::Cut => {
+                // A Reload's read refuses the deletion, so copying here would
+                // leave the text in place.
+                if self.retains_reload_buffer() {
+                    return Task::none();
+                }
                 let Some(text) = self.selected_text() else {
                     return Task::none();
                 };
@@ -5106,6 +5129,7 @@ impl RepositoryRuntime {
                 self.push_lsp_close();
                 self.document = DocumentState::None;
             }
+            self.kept_read_attested = false;
             self.selected = None;
         }
         self.descriptor = view;
@@ -10118,6 +10142,12 @@ impl RepositoryRuntime {
                 }
             }
             RepositoryAction::Save { card, overwrite } => self.request_save(card, overwrite),
+            RepositoryAction::ReadingDue { identity } => {
+                if self.accepts_selected(&identity) && self.retains_reload_buffer() {
+                    self.reading_shown = true;
+                }
+                Task::none()
+            }
             RepositoryAction::AutoSaveDue {
                 identity,
                 revision,
@@ -11640,10 +11670,12 @@ impl RepositoryRuntime {
             _ => None,
         };
         let retained_source = predecessor.as_ref().map(|document| document.source.clone());
+        let kept = predecessor.is_some();
         // A kept buffer keeps the comparison it shows until Git answers again.
-        if predecessor.is_some() {
+        if kept {
             self.retain_displayed_diff();
         }
+        self.reading_shown = false;
         self.document = DocumentState::Loading { predecessor };
         self.disk_comparison = None;
         self.diffs.clear();
@@ -11669,7 +11701,16 @@ impl RepositoryRuntime {
         self.document_watch = watch.clone();
         self.document_reading = true;
         self.document_reload_pending = false;
-        file_task(
+        let reading_due = if kept {
+            let identity = identity.clone();
+            cosmic::task::future(async move {
+                tokio::time::sleep(READING_LABEL_DELAY).await;
+                RepositoryAction::ReadingDue { identity }
+            })
+        } else {
+            Task::none()
+        };
+        let read = file_task(
             self.host.clone(),
             identity,
             self.document_tone,
@@ -11677,7 +11718,8 @@ impl RepositoryRuntime {
             retained_source,
             watch,
             false,
-        )
+        );
+        Task::batch([read, reading_due])
     }
 
     /// A refused explicit read is a failure of that file, even when acquiring
@@ -13287,9 +13329,12 @@ impl widget::menu::Action for EditorMenuCommand {
 
 /// The editor's context menu: history, then the clipboard, each entry
 /// showing the chord that does the same thing.
+/// While a Reload reads the file, `reading` leaves only the commands that
+/// don't edit (Copy and Select all) available.
 fn editor_context_menu(
     card: CardId,
     document: &EditorDocument,
+    reading: bool,
 ) -> Vec<widget::menu::Tree<RepositoryAction>> {
     use widget::menu::{Item, KeyBind, key_bind::Modifier};
     let chord = |modifiers: &[Modifier], key: &str| KeyBind {
@@ -13302,19 +13347,19 @@ fn editor_context_menu(
             "Undo",
             EditorMenuCommand::Undo(card),
             chord(&ctrl, "z"),
-            document.history.can_undo(),
+            !reading && document.history.can_undo(),
         ),
         (
             "Redo",
             EditorMenuCommand::Redo(card),
             chord(&[Modifier::Ctrl, Modifier::Shift], "z"),
-            document.history.can_redo(),
+            !reading && document.history.can_redo(),
         ),
         (
             "Cut",
             EditorMenuCommand::Clipboard(card, ClipboardOp::Cut),
             chord(&ctrl, "x"),
-            true,
+            !reading,
         ),
         (
             "Copy",
@@ -13326,7 +13371,7 @@ fn editor_context_menu(
             "Paste",
             EditorMenuCommand::Clipboard(card, ClipboardOp::Paste),
             chord(&ctrl, "v"),
-            true,
+            !reading,
         ),
         (
             "Select all",
@@ -14895,6 +14940,7 @@ fn editable_document_view<'a>(
 ) -> Element<'a, RepositoryAction> {
     let error_rows: Vec<Element<'a, RepositoryAction>> =
         disk_notice(card, runtime, document).into_iter().collect();
+    let reading = runtime.retains_reload_buffer();
     let comparison = runtime.current_disk_comparison();
     let content: Element<'a, RepositoryAction> = if let Some(comparison) = comparison {
         disk_comparison_view(card, runtime, comparison)
@@ -15228,14 +15274,21 @@ fn editable_document_view<'a>(
                         })
                     })
                     .or_else(|| text_editor::default_bindings(press))
+                    // The edit half of a Cut is refused during a Reload's
+                    // read, so the chord only copies rather than taking text
+                    // to the clipboard while leaving it in place.
+                    .map(|binding| match binding {
+                        text_editor::Binding::Cut if reading => text_editor::Binding::Copy,
+                        binding => binding,
+                    })
             });
         let editor =
             editor.on_action(move |action| RepositoryAction::EditorAction { card, action });
-        crate::interaction::context_menu(editor, editor_context_menu(card, document))
+        crate::interaction::context_menu(editor, editor_context_menu(card, document, reading))
     };
     // While a Reload reads the file, the buffer stays on screen and takes no
     // typing; a label over its corner says why, without moving the text.
-    let content = if runtime.retains_reload_buffer() {
+    let content = if reading && runtime.reading_shown {
         let label = widget::container(crate::design::caption("Reading the file\u{2026}"))
             .padding([space::XXS, space::S])
             .class(cosmic::theme::Container::custom(|theme| {

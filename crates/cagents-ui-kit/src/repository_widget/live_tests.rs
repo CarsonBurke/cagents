@@ -668,6 +668,10 @@ async fn dirty_buffer_survives_change_deletion_and_explicit_reload() {
     let mut completed_read = None;
     while let Some(action) = stream.next().await {
         if let iced::runtime::Action::Output(action) = action {
+            // The read's label delay is the Reload's other output.
+            if matches!(action, RepositoryAction::ReadingDue { .. }) {
+                continue;
+            }
             assert!(matches!(action, RepositoryAction::FileLoadedAt { .. }));
             assert!(completed_read.replace(action).is_none());
         }

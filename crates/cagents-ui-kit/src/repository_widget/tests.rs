@@ -3151,6 +3151,44 @@ fn a_reload_takes_the_caret_but_no_typing_until_its_read_lands() {
     assert!(!runtime.is_dirty());
 }
 
+/// During a Reload's read the kept buffer still copies, but Cut neither
+/// copies nor deletes, and the label saying why it takes no typing waits
+/// for this read's own delay rather than flashing for a fast one.
+#[test]
+fn a_reload_copies_but_does_not_cut_and_labels_only_a_slow_read() {
+    let card = CardId::new();
+    let (_directory, mut runtime, stale) = reload_read_fixture(card);
+    drop(runtime.update(RepositoryAction::Reload { card }));
+    drop(runtime.update(RepositoryAction::EditorAction {
+        card,
+        action: text_editor::Action::SelectAll,
+    }));
+    let selection = runtime.selected_text();
+    assert!(selection.is_some(), "the kept selection is copyable");
+    assert!(runtime.clipboard(card, ClipboardOp::Copy).units() > 0);
+    assert_eq!(
+        runtime.clipboard(card, ClipboardOp::Cut).units(),
+        0,
+        "Cut would copy text the read leaves in place"
+    );
+    assert_eq!(runtime.selected_text(), selection);
+    assert!(!runtime.reading_shown);
+    drop(runtime.update(RepositoryAction::ReadingDue { identity: stale }));
+    assert!(
+        !runtime.reading_shown,
+        "an earlier read's delay labels nothing"
+    );
+    let current = runtime.current_identity(card, "notes.txt".into());
+    drop(runtime.update(RepositoryAction::ReadingDue {
+        identity: current.clone(),
+    }));
+    assert!(runtime.reading_shown);
+    finish_reload_read(&mut runtime, current.clone());
+    assert!(!runtime.retains_reload_buffer());
+    drop(runtime.update(RepositoryAction::Reload { card }));
+    assert!(!runtime.reading_shown, "each read waits out its own delay");
+}
+
 /// A clean buffer being read again holds nothing the reader could lose, so
 /// opening another file meanwhile opens it.
 #[test]
