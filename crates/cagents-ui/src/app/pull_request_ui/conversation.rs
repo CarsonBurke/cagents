@@ -186,6 +186,10 @@ pub struct State {
     /// The moment its pull requests' states were last held to, by the rule
     /// the chat's links follow (see [`State::hold_pull_requests`]).
     held_at: u64,
+    /// Cached next lapse timestamp for `self.list` at `self.held_at`:
+    /// `None` before computed or after `self.list` changes; `Some(None)` when
+    /// no listed pull request can still lapse.
+    lapses_at: Option<Option<u64>>,
 }
 
 /// What one Work row is known by: its pull request, its worktree, or both
@@ -312,6 +316,7 @@ impl State {
         let shown = seen.show_conversation(self.listed.as_ref()?);
         let changed = self.list.as_ref() != Some(&shown);
         self.list = Some(shown);
+        self.lapses_at = None;
         self.work_count = self.count_work();
         changed.then_some(self.conversation).flatten()
     }
@@ -320,8 +325,15 @@ impl State {
     /// vouch for at `now`, as the chat's links to them do, and returns when
     /// time alone next changes that.
     pub(super) fn hold_pull_requests(&mut self, now: u64) -> Option<u64> {
+        let moved_backward = now < self.held_at;
         self.held_at = now;
-        self.list.as_deref().and_then(|list| {
+        if !moved_backward
+            && let Some(lapses_at) = self.lapses_at
+            && lapses_at.is_none_or(|at| at > now)
+        {
+            return lapses_at;
+        }
+        let lapses_at = self.list.as_deref().and_then(|list| {
             list.pull_requests
                 .iter()
                 .filter_map(|row| {
@@ -332,7 +344,9 @@ impl State {
                 })
                 .filter(|&until| until > now && until != u64::MAX)
                 .min()
-        })
+        });
+        self.lapses_at = Some(lapses_at);
+        lapses_at
     }
 
     /// The inspected conversation's latest list, with its revision.
@@ -3700,5 +3714,46 @@ mod tests {
             &last.action,
             Action::OpenFolder(path) if path == Path::new("/device/repo/notes")
         ));
+    }
+
+    #[test]
+    fn hold_pull_requests_caches_next_lapse_until_crossed_or_list_changes() {
+        let conversation = TerminalId::new();
+        let mut pr = row(10, Relation::Created);
+        pr.observed_at_unix_ms = Some(1_000);
+        let expected_lapse =
+            crate::sidebar::WorktreePullRequestState::Open.holds_until(Some(1_000));
+
+        let mut state = State::default();
+        assert!(state.retarget(Some(conversation)));
+        state.update(
+            listed(conversation, 1, vec![pr], true),
+            &Observations::default(),
+        );
+
+        assert_eq!(state.lapses_at, None);
+        assert_eq!(state.hold_pull_requests(1_500), Some(expected_lapse));
+        assert_eq!(state.lapses_at, Some(Some(expected_lapse)));
+        // Before the cached lapse timestamp, the cached value is reused.
+        assert_eq!(
+            state.hold_pull_requests(expected_lapse - 1),
+            Some(expected_lapse)
+        );
+        // At/after lapse, the cache recomputes and clears the elapsed deadline.
+        assert_eq!(state.hold_pull_requests(expected_lapse), None);
+        assert_eq!(state.lapses_at, Some(None));
+        // Moving the clock backward invalidates the cached elapsed result.
+        assert_eq!(state.hold_pull_requests(1_500), Some(expected_lapse));
+
+        // A newer list invalidates the cached lapse timestamp.
+        let mut newer = row(10, Relation::Created);
+        newer.observed_at_unix_ms = Some(2_000);
+        let newer_lapse = crate::sidebar::WorktreePullRequestState::Open.holds_until(Some(2_000));
+        state.update(
+            listed(conversation, 2, vec![newer], false),
+            &Observations::default(),
+        );
+        assert_eq!(state.lapses_at, None);
+        assert_eq!(state.hold_pull_requests(2_500), Some(newer_lapse));
     }
 }
