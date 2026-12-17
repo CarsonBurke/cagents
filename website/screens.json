@@ -1,15 +1,15 @@
 {
   "accounts": {
-    "alt": "Three Claude Code accounts with session and weekly allowances, reset times and a forecast of when Work will run out.",
+    "alt": "The Accounts pane with Claude Code on Automatic and its weekly usage history. A dashed ring marks Personal, the account Automatic chose, and Work's week is forecast to run out Thursday night.",
     "themes": ["dark"],
     "full": "full/accounts.webp",
-    "origin": [1750, 90]
+    "origin": [1548, 90]
   },
   "account-picker": {
-    "alt": "A new conversation’s account picker with Personal, Work and Side project and the weekly allowance left on each.",
+    "alt": "A new conversation’s account picker with Personal, Work and Side project, each with its plan and the weekly allowance left.",
     "themes": ["dark"],
     "full": "full/account-picker.webp",
-    "origin": [320, 1416]
+    "origin": [1530, 1420]
   },
   "agents": {
     "alt": "A token refresh fix in native chat.",
