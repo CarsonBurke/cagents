@@ -2875,9 +2875,19 @@ main:has(> .closing:last-child) + .footer {
   flex: 1;
   min-width: 0;
   overflow: hidden;
+  text-overflow: ellipsis;
   white-space: nowrap;
-  animation: a-fade-end linear both;
-  animation-timeline: scroll(self inline);
+}
+
+/* A browser without scroll timelines keeps the ellipsis: run there, the
+   animation would fade every title, including those that fit. */
+@supports (animation-timeline: scroll()) {
+  .a-title,
+  .a-step span {
+    text-overflow: clip;
+    animation: a-fade-end 1ms linear both;
+    animation-timeline: scroll(self inline);
+  }
 }
 
 @keyframes a-fade-end {
