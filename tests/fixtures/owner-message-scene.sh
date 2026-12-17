@@ -29,22 +29,20 @@
 #
 # OWNER_SCENE_RESTART=0 leaves out the restart.
 set -euo pipefail
+task=${CAGENTS_EVIDENCE_TASK:-${task:-}}
+. "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")/lib/fixture-home.sh"
+require_fixture_home HOME "${task:+$task/fixture/home}"
+require_fixture_home CLAUDE_CONFIG_DIR "$task/fixture/home/.claude"
+require_fixture_home CODEX_HOME "$task/fixture/home/.codex"
 
 : "${SIDE:?set SIDE to before or after}"
-task=${CAGENTS_EVIDENCE_TASK:-${task:?name a native-evidence task}}
 if ! declare -F evidence >/dev/null; then
     here=$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")
     evidence() { "${CAGENTS_EVIDENCE_TOOL:-$here/../../scripts/native-evidence}" "$@"; }
 fi
-fixture=$(evidence env sh -c 'printf %s "$CAGENTS_EVIDENCE_FIXTURE"' | tail -n 1)
-config=$fixture/home/.claude
-codex_home=$fixture/home/.codex
-project=$fixture/home/project
-# A fixture's provider files, and nothing outside it.
-case $config:$codex_home in
-    "$task"/fixture/home/.claude:"$task"/fixture/home/.codex) ;;
-    *) printf '%s\n' "owner-message-scene: $fixture is not $task's fixture" >&2; exit 2 ;;
-esac
+config=$task/fixture/home/.claude
+codex_home=$task/fixture/home/.codex
+project=$task/fixture/home/project
 [ -d "$config" ] && [ -d "$project/.git" ] || {
     printf '%s\n' 'owner-message-scene: start native-evidence first' >&2
     exit 2
