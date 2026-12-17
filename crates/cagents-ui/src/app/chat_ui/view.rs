@@ -3075,6 +3075,27 @@ fn delivery_agent_name(title: &str) -> Option<&str> {
     (!name.trim().is_empty()).then_some(name)
 }
 
+/// A message's row, where its sender gave no summary: whom it is from, then
+/// the start of what it says, as a sent message's row reads, so the
+/// conversation can be followed without opening each one. Whom it is from
+/// is what a narrow row keeps.
+fn delivery_message_line(
+    kind: chat::DeliveryKind,
+    title: &str,
+    summary: &str,
+    body: &str,
+) -> Option<disclosure::Headline> {
+    let summarized = !summary.trim().is_empty() && summary.trim() != body.trim();
+    if kind != chat::DeliveryKind::Message || summarized {
+        return None;
+    }
+    let preview = super::coordination::message_preview(body);
+    (!preview.is_empty()).then(|| disclosure::Headline::Line {
+        text: format!("{title}: {preview}"),
+        kept: title.to_owned(),
+    })
+}
+
 /// The name in an agent's report headline, also used in its accessible heading.
 /// The provider's report and its copy action keep the original wording.
 fn delivery_report_name(title: &str, heading: &mut String) -> Option<String> {
@@ -10700,7 +10721,10 @@ impl Runtime {
                 kept: name.clone(),
                 text: name,
             },
-            None => disclosure::Headline::Text(title.chars().take(1024).collect()),
+            None => (stopped.is_none() && remainder.is_empty())
+                .then(|| delivery_message_line(*kind, title, summary, body))
+                .flatten()
+                .unwrap_or_else(|| disclosure::Headline::Text(title.chars().take(1024).collect())),
         };
         let disclosure = delivery_opens(
             has_body,

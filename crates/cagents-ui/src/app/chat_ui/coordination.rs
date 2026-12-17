@@ -1443,6 +1443,12 @@ fn one_line_of(text: &str) -> String {
     line
 }
 
+/// The start of a message's markdown as one plain line, as a message row
+/// shows what was said after whom it is from or to.
+pub(super) fn message_preview(markdown: &str) -> String {
+    one_line_of(&plain(markdown))
+}
+
 /// Markdown as the plain text a reader sees in it: its words, list markers
 /// and line structure, without the syntax that styles them. Only as much of
 /// it is read as a row or its tooltip can show.

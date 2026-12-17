@@ -17255,3 +17255,33 @@ fn flat_single_finished_command_with_streaming_trailing_thought_renders_flat_and
         "streaming trailing thought must be visible flat: {said:?}"
     );
 }
+
+#[test]
+fn a_message_without_a_summary_previews_what_it_says() {
+    use chat::DeliveryKind::*;
+    let body = "Update from the review. Findings:\n\n- No implementation bugs.\n- The gate tracks **critic** error.";
+    let Some(disclosure::Headline::Line { text, kept }) =
+        delivery_message_line(Message, "Message from Coordinate the gate study", "", body)
+    else {
+        panic!("a message row previews its body");
+    };
+    assert_eq!(kept, "Message from Coordinate the gate study");
+    assert_eq!(
+        text,
+        "Message from Coordinate the gate study: Update from the review. Findings: • No implementation bugs. • The gate tracks critic error."
+    );
+    // A summary the body repeats is no summary.
+    assert!(delivery_message_line(Message, "Message from tester", body, body).is_some());
+    // A summary the sender wrote already follows the name.
+    assert!(
+        delivery_message_line(
+            Message,
+            "Message from tester: CI is down",
+            "CI is down",
+            body
+        )
+        .is_none()
+    );
+    assert!(delivery_message_line(Report, "Agent \"Review\" finished", "", body).is_none());
+    assert!(delivery_message_line(Message, "Message from tester", "", "  \n").is_none());
+}
