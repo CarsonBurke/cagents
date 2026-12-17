@@ -1753,6 +1753,41 @@ fn legacy_initialize_retries_optional_suggestions_once_without_weakening_other_o
     );
 }
 
+/// The window reads an open picker's settings again when it is returned
+/// to, which may meet a read or change still on its way: that one reports
+/// the settings as they are, so the new read is not sent, and not refused.
+#[test]
+fn reading_permission_settings_again_while_a_read_or_change_is_unanswered_adds_nothing() {
+    let mut adapter = Claude::default();
+    let read = adapter.command(Command::RefreshPermissions).unwrap();
+    assert_eq!(read.writes[0]["request"]["subtype"], "get_settings");
+    let again = adapter.command(Command::RefreshPermissions).unwrap();
+    assert!(again.writes.is_empty() && again.events.is_empty());
+    let update = Command::UpdatePermissionSettings {
+        update: chat::PermissionSettingsUpdate::AddEnvironment {
+            text: "This is a disposable checkout.".into(),
+        },
+    };
+    assert_eq!(
+        adapter.command(update.clone()).unwrap_err(),
+        "Claude is still reporting its permission settings; make the change again in a moment"
+    );
+    adapter
+        .receive(json!({"type":"control_response","response":{
+            "subtype":"success","request_id":read.writes[0]["request_id"],
+            "response":{"effective":{},"sources":[]}
+        }}))
+        .unwrap();
+    let apply = adapter.command(update.clone()).unwrap();
+    let during = adapter.command(Command::RefreshPermissions).unwrap();
+    assert!(during.writes.is_empty() && during.events.is_empty());
+    assert_eq!(
+        adapter.command(update).unwrap_err(),
+        "Wait for Claude to confirm the previous permission settings change"
+    );
+    assert_eq!(apply.writes.len(), 1);
+}
+
 #[test]
 fn permission_settings_changes_wait_for_provider_confirmation_and_preserve_reasoning() {
     let mut adapter = Claude {

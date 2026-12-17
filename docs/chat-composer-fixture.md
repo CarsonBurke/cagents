@@ -341,6 +341,14 @@ the tests"},"result":"error[E0308]: mismatched types","is_error":true}`.
 Every turn emits each call and its result in order, before its answer, and
 records them in the synthetic history like the other behaviors.
 
+Claude Code's permission settings answer with no rules. To stand for a
+settings file edited while the app runs, write `fixture-permission-settings.json`
+in the config directory as the whole `get_settings` answer, such as
+`{"effective":{},"sources":[{"source":"projectSettings","settings":{"permissions":{"allow":["Bash(npm test)"]}}}]}`.
+It is read on every request, so an open permissions picker shows the change
+the next time the app reads its settings: when the picker opens, or when the
+window is returned to while it is open.
+
 To show a call Claude Code's permission check blocked, give its line
 `"denied"` with the reason, as `{"name":"Bash","input":{"command":"git
 push"},"denied":"Pushing needs your approval"}`. The call then fails with that

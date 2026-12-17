@@ -186,6 +186,33 @@ fn a_stopped_claude_pane_keeps_its_permissions_surface_without_refreshing_the_ac
     assert!(chat_runtime(&app, card).commands.awaiting_permissions());
 }
 
+/// Returning to the window reads an open picker's permission settings
+/// again, as a settings file may have changed meanwhile; a closed or hidden
+/// picker's are left until it is shown.
+#[test]
+fn returning_to_the_window_reads_an_open_pickers_permission_settings_again() {
+    let (mut app, card, target) = live_app_for(Provider::Claude, Some("permissions"));
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    Arc::make_mut(&mut runtime.snapshot).ready = true;
+    runtime.set_visible(true).unwrap();
+
+    drop(app.reread_open_permission_settings());
+    assert!(chat_runtime(&app, card).commands.is_idle());
+
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    runtime.permission_picker = true;
+    runtime.set_visible(false).unwrap();
+    drop(app.reread_open_permission_settings());
+    assert!(chat_runtime(&app, card).commands.is_idle());
+
+    app.chat_runtime_mut(target)
+        .unwrap()
+        .set_visible(true)
+        .unwrap();
+    drop(app.reread_open_permission_settings());
+    assert!(chat_runtime(&app, card).commands.awaiting_permissions());
+}
+
 #[test]
 fn a_stopped_pane_cannot_take_back_a_stale_provider_queue_entry() {
     let (mut app, card, target) = live_app_for(Provider::Claude, Some("queued"));

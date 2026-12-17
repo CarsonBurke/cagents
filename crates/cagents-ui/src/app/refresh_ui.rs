@@ -874,6 +874,9 @@ impl Cagents {
             // What automations did about prompts while away shows on the
             // prompts they left at once, not at the next poll.
             self.update_prompt_answering(crate::prompt_answering_ui::Action::Refresh),
+            // Settings files edited while away show in an open permissions
+            // picker.
+            self.reread_open_permission_settings(),
         ])
     }
 

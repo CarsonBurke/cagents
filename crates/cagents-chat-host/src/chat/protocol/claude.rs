@@ -6476,30 +6476,39 @@ impl Adapter for Claude {
                 })
             }
             Command::RefreshPermissions => {
+                // A read or change already asked for reports the settings as
+                // they are once it is answered, so asking again adds nothing.
                 if self.controls.values().any(|request| {
                     string(request, "subtype") == "get_settings"
                         || request["_cagents_permissions"].as_bool() == Some(true)
                 }) {
-                    return Err(
-                        "Claude permission settings are already being refreshed or updated".into(),
-                    );
+                    return Ok(Step::default());
                 }
                 self.permissions = None;
                 self.control(json!({"subtype":"get_settings"}))
             }
             Command::UpdatePermissionSettings { update } => {
                 if self.controls.values().any(|request| {
-                    string(request, "subtype") == "get_settings"
-                        || request["_cagents_permissions"].as_bool() == Some(true)
+                    request["_cagents_permissions"].as_bool() == Some(true)
+                        || request.get("_cagents_permission_update").is_some()
                 }) {
                     return Err(
                         "Wait for Claude to confirm the previous permission settings change".into(),
                     );
                 }
+                if self
+                    .controls
+                    .values()
+                    .any(|request| string(request, "subtype") == "get_settings")
+                {
+                    return Err(
+                        "Claude is still reporting its permission settings; make the change again in a moment".into(),
+                    );
+                }
                 let settings = self
                     .permissions
                     .as_ref()
-                    .ok_or("Refresh Claude permission settings before changing them")?
+                    .ok_or("Claude hasn't reported its permission settings yet")?
                     .update(&update)?;
                 self.control(json!({"subtype":"apply_flag_settings", "settings":settings, "_cagents_permissions":true, "_cagents_permission_update":update}))
             }
