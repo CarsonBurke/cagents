@@ -24,9 +24,80 @@ struct Internal {
     bounds: Size,
     topmost_line_changed: Option<usize>,
     version: text::Version,
+    /// cagents: the texts laid out as atomic boxes; see
+    /// `Editor::set_inline_boxes`.
+    inline_tokens: editor::InlineTokens,
+    /// Whether every line must take the tokens again, because they changed
+    /// or the lines' attributes were replaced.
+    inline_stale: bool,
+    /// Whether any line may hold a box, which tokens that no longer apply
+    /// must clear.
+    inline_applied: bool,
 }
 
 impl Internal {
+    /// cagents: gives the lines about to be shaped their boxes: every line
+    /// once the tokens change, else the lines in and around the viewport
+    /// whose text changed since they were shaped. A line out of view keeps
+    /// what it had until it is scrolled to and shaped.
+    fn apply_inline_boxes(&mut self) {
+        if self.inline_tokens.is_empty() && !self.inline_applied {
+            self.inline_stale = false;
+            return;
+        }
+        let all = std::mem::take(&mut self.inline_stale);
+        let defaults = text::to_attributes(self.font);
+        let tokens = self.inline_tokens.clone();
+        let boxed = defaults.clone().color(cosmic_text::Color::rgba(0, 0, 0, 0));
+        let list_for = |line: &str| {
+            let mut list = cosmic_text::AttrsList::new(&defaults);
+            for (token, width) in tokens.iter().filter(|(token, _)| !token.is_empty()) {
+                for (start, _) in line.match_indices(token.as_str()) {
+                    list.add_span(
+                        start..start + token.len(),
+                        &boxed.clone().inline_box(*width),
+                    );
+                }
+            }
+            list
+        };
+        let buffer = buffer_mut_from_editor(&mut self.editor);
+        if all {
+            for line in buffer.lines.iter_mut() {
+                let list = list_for(line.text());
+                let _ = line.set_attrs_list(list);
+            }
+        } else {
+            let metrics = buffer.metrics();
+            let line_height = metrics.line_height;
+            let (above, below) = buffer.overscan();
+            let height = buffer.size().1.unwrap_or(f32::INFINITY);
+            let scroll = buffer.scroll();
+            // The lines the overscan above draws, then the viewport and the
+            // overscan below, counting a line not laid out as one line.
+            let first = scroll
+                .line
+                .saturating_sub((above / line_height).ceil() as usize + 1);
+            let mut reach = -scroll.vertical - (scroll.line - first) as f32 * line_height;
+            for line in buffer.lines.iter_mut().skip(first) {
+                if reach > height + below + line_height {
+                    break;
+                }
+                if line.shape_opt().is_none() {
+                    let list = list_for(line.text());
+                    let _ = line.set_attrs_list(list);
+                }
+                reach += line.layout_opt().map_or(line_height, |layout| {
+                    layout
+                        .iter()
+                        .map(|layout| layout.line_height_opt.unwrap_or(line_height))
+                        .sum()
+                });
+            }
+        }
+        self.inline_applied = !self.inline_tokens.is_empty();
+    }
+
     fn edit(
         &mut self,
         font_system: &mut cosmic_text::FontSystem,
@@ -655,6 +726,7 @@ impl editor::Editor for Editor {
 
                 internal.font = new_font;
                 internal.topmost_line_changed = Some(0);
+                internal.inline_stale = true;
             }
 
             let metrics = buffer.metrics();
@@ -699,8 +771,56 @@ impl editor::Editor for Editor {
                 new_highlighter.change_line(topmost_line_changed);
             }
 
+            internal.apply_inline_boxes();
+
             internal.editor.shape_as_needed(font_system.raw(), false);
         });
+    }
+
+    fn set_inline_boxes(&mut self, tokens: &editor::InlineTokens) {
+        let internal = self.internal();
+        if Arc::ptr_eq(&internal.inline_tokens, tokens)
+            || internal.inline_tokens == *tokens
+        {
+            return;
+        }
+        self.with_internal_mut(|internal| {
+            internal.inline_tokens = tokens.clone();
+            internal.inline_stale = true;
+        });
+    }
+
+    fn inline_boxes(&self) -> Vec<editor::InlineBox> {
+        let internal = self.internal();
+        if !internal.inline_applied {
+            return Vec::new();
+        }
+        let buffer = buffer_from_editor(&internal.editor);
+        let mut boxes = Vec::new();
+        for run in buffer.draw_runs() {
+            let Some(line) = buffer.lines.get(run.line_i) else {
+                continue;
+            };
+            for (range, attrs) in line.attrs_list().spans_iter() {
+                if attrs.inline_box_opt.is_none() {
+                    continue;
+                }
+                // The box's whole width is its first glyph's.
+                if let Some(glyph) =
+                    run.glyphs.iter().find(|glyph| glyph.start == range.start)
+                {
+                    boxes.push(editor::InlineBox {
+                        line: run.line_i,
+                        range: range.clone(),
+                        bounds: Rectangle::new(
+                            Point::new(glyph.x, run.line_top),
+                            Size::new(glyph.w, run.line_height),
+                        ),
+                    });
+                }
+            }
+        }
+        boxes
     }
 
     fn highlight<H: Highlighter>(
@@ -816,6 +936,9 @@ impl Default for Internal {
             bounds: Size::ZERO,
             topmost_line_changed: None,
             version: text::Version::default(),
+            inline_tokens: Arc::from([]),
+            inline_stale: false,
+            inline_applied: false,
         }
     }
 }

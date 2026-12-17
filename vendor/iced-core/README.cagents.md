@@ -161,6 +161,22 @@ code editor measure edits, keep `[Image N]` references whole and place late
 insertions from it. `attachment_draft::tests::word_and_line_selections_report_and_edit_the_span_they_cover`
 covers it.
 
+## Inline boxes
+
+`text::Editor::set_inline_boxes` takes `InlineTokens`, pairs of literal text
+and a width in ems, and asks the editor to lay every occurrence of each text
+out as one unbreakable box of that width; `inline_boxes` reports where each
+drawn box is, by line, byte range and bounds. The defaults do nothing, so an
+editor without inline layout keeps plain text. iced_graphics implements them
+with cosmic-text's inline boxes (vendor/iced-graphics/README.cagents.md), and
+iced_widget's `TextEditor::inline_boxes` and `text_editor::Content::inline_boxes`
+expose them. The chat composer stands each `[Image N]` reference's chip in its
+box. They are an editor extension rather than a highlighter `Format` field
+because iced_highlighter, a git dependency, builds `Format` by struct literal.
+`repository_widget::text_editor::tests::native_inline_boxes_take_their_width_whole_and_follow_edits`
+in cagents-ui-kit covers them. Remove them when the pinned editor lays out
+inline objects.
+
 ## Shared descendants for retained layouts
 
 `layout::Node::share_children` lets retained transcript rows keep the

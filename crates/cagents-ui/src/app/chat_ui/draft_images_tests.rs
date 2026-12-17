@@ -186,11 +186,11 @@ fn a_key_keeps_the_keyboard_in_the_tray_and_the_x_returns_it_to_the_message() {
         let target = draft_with_images(&mut app, "Look ", &[first, second, third]);
         let composer = card_control_id(target.card, "chat-composer");
 
-        // Delete on the first tile moves the keyboard to the one that took
-        // its place, so the next Delete removes that.
+        // Delete on the first image's chip moves the keyboard to the chip of
+        // the image that took its place, so the next Delete removes that.
         let task = app.handle_chat_ui(Action::RemoveAttachment(target, 0, Removal::Key));
-        let tile = view::attachment_tile_id(target.card, 0);
-        assert_eq!(task_focuses(task, &tile), (true, false));
+        let chip = view::inline_chip_id(target.card, 0, 0);
+        assert_eq!(task_focuses(task, &chip), (true, false));
 
         // A press of the × leaves the tray to the pointer: the next key
         // edits the message, and Ctrl+Z there takes the removal back.
@@ -349,12 +349,12 @@ fn undo_moves_an_image_paste_still_saving_along_with_the_text() {
     });
 }
 
-/// What the focused tile at `index` does in the laid-out chat: the messages
-/// each key sends, and its accessible node's description.
+/// What the focused image control `id` does in the laid-out chat: the
+/// messages each key sends, and its accessible node's description.
 fn tile_keys(
     app: &Cagents,
     card: CardId,
-    index: usize,
+    id: iced::widget::Id,
     keys: &[iced::keyboard::Event],
 ) -> (Vec<Vec<Message>>, Option<String>) {
     use iced::advanced::{Layout, Shell, clipboard};
@@ -362,7 +362,6 @@ fn tile_keys(
     let viewport = iced::Rectangle::with_size(iced::Size::new(720.0, 720.0));
     let mut element = app.chat_view(card);
     let (mut tree, node) = laid_out(&mut element, &renderer, viewport.size());
-    let id = view::attachment_tile_id(card, index);
     let accessible =
         element
             .as_widget()
@@ -450,14 +449,14 @@ fn a_read_only_drafts_tiles_neither_remove_nor_step_its_history() {
         };
 
         // An editable draft's tile removes and undoes.
-        let (sent, description) = tile_keys(&app, card, 0, &keys);
+        let (sent, description) = tile_keys(&app, card, view::inline_chip_id(card, 0, 0), &keys);
         assert!(removes(&sent[0]) && undoes(&sent[1]));
         assert!(description.unwrap().contains("Delete removes it"));
 
         // A refused saved conversation that can't start fresh fixes it.
         let runtime = app.chat_runtime_mut(target).unwrap();
         runtime.start_blocked = Some(blocked_recovery::Reopen::UpdateStopped);
-        let (sent, description) = tile_keys(&app, card, 0, &keys);
+        let (sent, description) = tile_keys(&app, card, view::inline_chip_id(card, 0, 0), &keys);
         assert!(!removes(&sent[0]), "Delete removes nothing");
         assert!(!undoes(&sent[1]), "Ctrl+Z is left to the workspace");
         assert!(
@@ -1399,5 +1398,79 @@ fn an_image_taken_back_with_the_whole_queue_leaves_with_its_reference() {
         assert!(!runtime.composer.text().contains(&token(&first)));
         assert_eq!(runtime.attachments, [second.clone()]);
         assert_eq!(sent_attachments(runtime), [second]);
+    });
+}
+
+/// Each image the text names stands where its reference does, as a chip
+/// numbered from 1 in this message whatever its device-wide number, once per
+/// reference; only what the text does not name stays in the tray.
+#[test]
+fn chips_stand_at_their_references_numbered_from_one_per_message() {
+    let _admission = attachment_draft::test_admission();
+    chat::attachment_assets::with_test_image(|first| {
+        let second = chat::attachment_assets::test_image("second.png");
+        let third = chat::attachment_assets::test_image("third.png");
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let target = draft_with_images(&mut app, "Look ", &[first, second, third]);
+        let card = target.card;
+        // The first image goes, so the others keep device-wide numbers past
+        // 1 while their chips count from 1.
+        drop(app.handle_chat_ui(Action::RemoveAttachment(target, 0, Removal::Pointer)));
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        let [second, third] = <[Attachment; 2]>::try_from(runtime.attachments.clone()).unwrap();
+        assert!(
+            numbers(&[second.clone(), third.clone()])
+                .iter()
+                .all(|n| *n > 1)
+        );
+        let draft = runtime.composer.text();
+        caret_after(runtime, &draft);
+        edit(
+            runtime,
+            text_editor::Edit::Paste(Arc::new(format!(" then {}", token(&second)))),
+        );
+        let draft = runtime.composer.text();
+        assert_eq!(draft.matches(&token(&second)).count(), 2);
+
+        let renderer = crate::app::tests::headless_renderer();
+        let viewport = iced::Size::new(720.0, 720.0);
+        let mut element = app.chat_view(card);
+        let (tree, node) = laid_out(&mut element, &renderer, viewport);
+        let accessible = element.as_widget().a11y_nodes(
+            iced::advanced::Layout::new(&node),
+            &tree,
+            iced::mouse::Cursor::Unavailable,
+        );
+        let node_of = |id: iced::widget::Id| {
+            let id = iced_accessibility::A11yId::from(id);
+            a11y_nodes(&accessible)
+                .find(|node| *node.id() == id)
+                .map(|node| node.node())
+        };
+        let chip = |index, occurrence| {
+            let node = node_of(view::inline_chip_id(card, index, occurrence))
+                .unwrap_or_else(|| panic!("chip {index}.{occurrence} is laid out"));
+            (
+                node.label().map(str::to_owned),
+                node.bounds().expect("the chip has bounds"),
+            )
+        };
+        let (second_label, second_at) = chip(0, 0);
+        let (again_label, again_at) = chip(0, 1);
+        let (third_label, third_at) = chip(1, 0);
+        assert_eq!(second_label.as_deref(), Some("Image 1, second.png"));
+        assert_eq!(again_label, second_label);
+        assert_eq!(third_label.as_deref(), Some("Image 2, third.png"));
+        assert!(node_of(view::inline_chip_id(card, 1, 1)).is_none());
+        // In text order on one line, none overlapping the next.
+        assert!(second_at.x1 <= third_at.x0 && third_at.x1 <= again_at.x0);
+        for at in [second_at, third_at, again_at] {
+            assert!((at.y0 - second_at.y0).abs() < 0.5, "one line");
+            assert!(at.y1 - at.y0 <= 20.0, "a chip fits the line");
+        }
+        // Named images leave the tray.
+        for index in 0..2 {
+            assert!(node_of(view::attachment_tile_id(card, index)).is_none());
+        }
     });
 }

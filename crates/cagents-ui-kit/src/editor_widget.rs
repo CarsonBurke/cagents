@@ -4895,6 +4895,101 @@ mod tests {
         assert!(lines.last().unwrap().layout_opt().is_none());
     }
 
+    /// Tokens laid out as inline boxes, as the composer's image chips are:
+    /// each occurrence takes exactly its width in one piece, at a line's
+    /// height rather than a taller one, never breaks across a wrap, follows
+    /// edits, and goes back to text once its token is no longer given.
+    #[test]
+    fn native_inline_boxes_take_their_width_whole_and_follow_edits() {
+        fn lay_out(editor: &mut NativeEditor, width: f32) {
+            editor.update(
+                Size::new(width, 200.0),
+                cosmic::iced::Font::DEFAULT,
+                Pixels(14.0),
+                LineHeight::Absolute(Pixels(20.0)),
+                Wrapping::WordOrGlyph,
+                &mut highlighter::PlainText::new(&()),
+            );
+        }
+        fn boxes(editor: &NativeEditor) -> Vec<(usize, std::ops::Range<usize>, f32, f32)> {
+            editor
+                .inline_boxes()
+                .into_iter()
+                .map(|placed| {
+                    (
+                        placed.line,
+                        placed.range,
+                        placed.bounds.width,
+                        placed.bounds.height,
+                    )
+                })
+                .collect()
+        }
+        let tokens: cosmic::iced::advanced::text::editor::InlineTokens = std::sync::Arc::from([
+            ("[Image 458]".to_owned(), 4.0),
+            ("[Image 9]".to_owned(), 3.0),
+        ]);
+        let text = "Compare [Image 458] with [Image 9] here.\nand [Image 458] again";
+        let mut editor = NativeEditor::with_text(text);
+        lay_out(&mut editor, 700.0);
+        assert!(boxes(&editor).is_empty(), "no tokens, no boxes");
+        let plain = editor.min_bounds();
+
+        editor.set_inline_boxes(&tokens);
+        lay_out(&mut editor, 700.0);
+        assert_eq!(
+            boxes(&editor),
+            [
+                (0, 8..19, 56.0, 20.0),
+                (0, 25..34, 42.0, 20.0),
+                (1, 4..15, 56.0, 20.0)
+            ]
+        );
+        // The lines keep their height.
+        assert_eq!(editor.min_bounds().height, plain.height);
+
+        // However narrow the editor, a box wraps whole: each is still one
+        // box of its full width, never split across two rows.
+        for width in [60.0, 75.0, 90.0, 120.0] {
+            lay_out(&mut editor, width);
+            let placed = boxes(&editor);
+            assert_eq!(placed.len(), 3, "at {width}: {placed:?}");
+            assert!(
+                placed
+                    .iter()
+                    .all(|(_, _, w, h)| *h == 20.0 && (*w == 56.0 || *w == 42.0)),
+                "at {width}: {placed:?}"
+            );
+        }
+
+        // An edit ahead of a token carries its box along.
+        lay_out(&mut editor, 700.0);
+        editor.perform(Action::Move(Motion::DocumentStart));
+        editor.perform(Action::Edit(Edit::Insert('X')));
+        lay_out(&mut editor, 700.0);
+        assert_eq!(boxes(&editor)[0].1, 9..20);
+        // A token split by an edit is text again.
+        editor.perform(Action::Click(Point::new(0.0, 0.0)));
+        editor.perform(Action::Move(Motion::DocumentStart));
+        for _ in 0..12 {
+            editor.perform(Action::Move(Motion::Right));
+        }
+        editor.perform(Action::Edit(Edit::Insert('!')));
+        lay_out(&mut editor, 700.0);
+        assert_eq!(
+            boxes(&editor)
+                .iter()
+                .map(|placed| placed.0)
+                .collect::<Vec<_>>(),
+            [0, 1]
+        );
+
+        // Tokens no longer given leave every line as text.
+        editor.set_inline_boxes(&std::sync::Arc::from([]));
+        lay_out(&mut editor, 700.0);
+        assert!(boxes(&editor).is_empty());
+    }
+
     /// An overscan lets the native editor draw, and be clicked, past its
     /// viewport (#2824): the composer's draft runs on into its inset there.
     /// Scrolling and the visible runs still keep to the viewport. The editor

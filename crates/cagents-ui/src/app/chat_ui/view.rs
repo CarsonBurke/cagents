@@ -224,6 +224,12 @@ pub(super) fn attachment_tile_id(card: CardId, index: usize) -> iced::widget::Id
     card_control_id(card, &format!("chat-attachment-{index}"))
 }
 
+/// The keyboard's stop on the `occurrence`th chip of the draft's `index`th
+/// attachment, an image standing in its text.
+pub(super) fn inline_chip_id(card: CardId, index: usize, occurrence: usize) -> iced::widget::Id {
+    card_control_id(card, &format!("chat-image-chip-{index}-{occurrence}"))
+}
+
 /// Whether the tray shows `attachment` as a picture that opens, rather than
 /// a file's chip.
 pub(super) fn is_image_attachment(attachment: &Attachment) -> bool {
@@ -364,6 +370,121 @@ fn image_chip(
         true,
     ))
     .into()
+}
+
+/// An image chip in the draft's text: as tall as fits a line of the
+/// composer's text with a little air, so a line holding one is no taller
+/// than any other.
+const INLINE_CHIP_HEIGHT: f32 = 17.0;
+/// Its thumbnail, a landscape crop of the image.
+const INLINE_THUMBNAIL: (f32, f32) = (22.0, 13.0);
+/// Its number's size, and the width each digit takes.
+const INLINE_NUMBER_SIZE: f32 = 12.0;
+const INLINE_DIGIT: f32 = 7.0;
+/// Its ×, a square at its end.
+const INLINE_CLOSE: f32 = 15.0;
+/// The room at its start, between its thumbnail and number, and before
+/// its ×.
+const INLINE_INSET: f32 = 2.0;
+const INLINE_GAP: f32 = 4.0;
+
+/// How wide an image chip in the text is that shows `number`, with a × or
+/// without one in a draft that is fixed.
+fn inline_chip_width(number: usize, removable: bool) -> f32 {
+    let digits = number.max(1).ilog10() as f32 + 1.0;
+    let end = if removable {
+        INLINE_GAP / 2.0 + INLINE_CLOSE + 1.0
+    } else {
+        INLINE_GAP
+    };
+    INLINE_INSET + INLINE_THUMBNAIL.0 + INLINE_GAP + digits * INLINE_DIGIT + end
+}
+
+/// An image chip's face in the text: its thumbnail and the number the
+/// message gives it, with room at its end for the × the tile draws there.
+fn inline_chip_face(
+    thumbnail: Option<&iced::widget::image::Handle>,
+    number: usize,
+    removable: bool,
+) -> Element<'static, Message> {
+    let (width, height) = INLINE_THUMBNAIL;
+    let picture: Element<'static, Message> = match thumbnail {
+        Some(handle) => iced::widget::image(handle.clone())
+            .width(Length::Fixed(width))
+            .height(Length::Fixed(height))
+            .content_fit(iced::ContentFit::Cover)
+            .border_radius([3.0; 4])
+            .into(),
+        None => widget::container(crate::ui_controls::passive_icon(Icon::Image, 12))
+            .width(Length::Fixed(width))
+            .height(Length::Fixed(height))
+            .center_x(Length::Fixed(width))
+            .into(),
+    };
+    let digits = number.max(1).ilog10() as f32 + 1.0;
+    let label = widget::text(number.to_string())
+        .size(INLINE_NUMBER_SIZE)
+        .line_height(iced::widget::text::LineHeight::Absolute(
+            INLINE_CHIP_HEIGHT.into(),
+        ))
+        .wrapping(iced::widget::text::Wrapping::None)
+        .width(Length::Fixed(digits * INLINE_DIGIT))
+        .align_x(Alignment::Center);
+    widget::container(
+        widget::row::with_children(vec![picture, label.into()])
+            .spacing(INLINE_GAP)
+            .align_y(Alignment::Center),
+    )
+    .padding(iced::Padding::ZERO.left(INLINE_INSET))
+    .width(Length::Fixed(inline_chip_width(number, removable)))
+    .height(Length::Fixed(INLINE_CHIP_HEIGHT))
+    .align_y(iced::alignment::Vertical::Center)
+    .class(design::transparent())
+    .into()
+}
+
+/// An image chip's ×, at its end. Bare until the pointer is on it, as the
+/// chip around it is quiet.
+fn inline_chip_close<'a>(remove: Option<Message>) -> Element<'a, Message> {
+    let Some(remove) = remove else {
+        return widget::Space::new().width(0).height(0).into();
+    };
+    let style = |hovered: bool| {
+        move |focused: bool, theme: &cosmic::Theme| {
+            let component = &theme.current_container().component;
+            crate::ui_controls::focus_ring(
+                widget::button::Style {
+                    background: hovered
+                        .then(|| iced::Background::Color(design::soft_lift_pressed(theme))),
+                    icon_color: Some(if hovered {
+                        component.on.into()
+                    } else {
+                        design::muted_icon_color(theme)
+                    }),
+                    border_radius: 4.0.into(),
+                    ..design::button_style()
+                },
+                focused,
+                theme,
+            )
+        }
+    };
+    let control = widget::button::custom(
+        widget::container(widget::icon(Icon::Close.handle()).size(10))
+            .center(Length::Fixed(INLINE_CLOSE)),
+    )
+    .name("Remove image")
+    .padding(0)
+    .width(Length::Fixed(INLINE_CLOSE))
+    .height(Length::Fixed(INLINE_CLOSE))
+    .on_press(remove)
+    .class(cosmic::theme::Button::Custom {
+        active: Box::new(style(false)),
+        disabled: Box::new(move |theme| style(false)(false, theme)),
+        hovered: Box::new(style(true)),
+        pressed: Box::new(style(true)),
+    });
+    crate::interaction::tooltip_above(control, "Remove image")
 }
 
 /// The tray's small remove button, which sits inside its tile's corner. A
@@ -6380,7 +6501,8 @@ impl Runtime {
             .fade_into_surface(COMPOSER_TEXT_REACH, COMPOSER_TEXT_REACH, composer_fill)
             .class(cosmic::theme::iced::TextEditor::Custom(Box::new(
                 composer_editor_style,
-            )));
+            )))
+            .inline_chips(self.inline_chips(target, transitioning));
         // A composer that takes no typing doesn't move the highlight either.
         let editor = match suggestions.filter(|_| !read_only) {
             Some(active) => editor.suggestions(completion_listbox_id(target.card), Some(active)),
@@ -7290,17 +7412,95 @@ impl Runtime {
     /// The draft's attachments as one compact strip above the message: a
     /// chip per image, with its thumbnail, and per file, wrapping onto more
     /// rows in a narrow pane rather than hiding any off its edge.
-    fn attachment_tray(&self, target: Target, transitioning: bool) -> Option<Element<'_, Message>> {
-        if self.attachments.is_empty() {
-            return None;
+    /// How many times the draft's text names `attachment`, an image whose
+    /// chip then stands there, or `None` for one the tray shows instead: a
+    /// file, or an image without a reference of cagents' own.
+    pub(super) fn inline_occurrences(&self, attachment: &Attachment) -> Option<usize> {
+        let reference = attachment.reference.as_ref()?;
+        let count = self
+            .reference_counts
+            .as_ref()
+            .map_or(1, |counts| counts.count(reference.number));
+        (count > 0).then_some(count)
+    }
+
+    /// The draft's images as chips at their references in the text,
+    /// numbered from 1 in the order the message holds them. The number is
+    /// the message's own; the reference, and the image it names, are
+    /// unchanged.
+    pub(super) fn inline_chips(
+        &self,
+        target: Target,
+        transitioning: bool,
+    ) -> Vec<crate::ui_controls::field::InlineChip<'_, Message>> {
+        let fixed = self.composer_read_only(transitioning);
+        let (undo, redo) = if fixed {
+            (None, None)
+        } else {
+            (
+                self.composer_history(target, false),
+                self.composer_history(target, true),
+            )
+        };
+        let mut chips = Vec::new();
+        let mut number = 0;
+        for (index, attachment) in self.attachments.iter().enumerate() {
+            let Some(occurrences) = self.inline_occurrences(attachment) else {
+                continue;
+            };
+            let Some(reference) = &attachment.reference else {
+                continue;
+            };
+            number += 1;
+            let token = reference.token();
+            let source =
+                attachment_source(attachment).filter(|source| *source != reference.label());
+            let name = match source {
+                Some(source) => format!("Image {number}, {source}"),
+                None => format!("Image {number}"),
+            };
+            let width = inline_chip_width(number, !fixed);
+            let marked = self.caret_reference == Some(reference.id);
+            // As in the tray, Delete on a focused chip keeps the keyboard on
+            // the images, while its × hands it back to the message.
+            let removal =
+                |how| (!fixed).then(|| action(Action::RemoveAttachment(target, index, how)));
+            for occurrence in 0..occurrences {
+                let tile = attachment_tile::tile(
+                    inline_chip_id(target.card, index, occurrence),
+                    inline_chip_face(self.thumbnails.handle(&attachment.path), number, !fixed),
+                    inline_chip_close(removal(Removal::Pointer)),
+                    name.clone(),
+                    removal(Removal::Key),
+                )
+                .inline()
+                .marked(marked)
+                .on_open((!transitioning).then(|| action(Action::OpenAttachment(target, index))))
+                .on_history(undo.clone(), redo.clone());
+                chips.push(crate::ui_controls::field::InlineChip {
+                    token: token.clone(),
+                    width,
+                    element: crate::interaction::tooltip_above(tile, "Preview"),
+                });
+            }
         }
-        let tiles = self
+        chips
+    }
+
+    fn attachment_tray(&self, target: Target, transitioning: bool) -> Option<Element<'_, Message>> {
+        let tiles: Vec<_> = self
             .attachments
             .iter()
             .enumerate()
+            .filter(|(_, attachment)| self.inline_occurrences(attachment).is_none())
             .map(|(index, attachment)| {
                 self.attachment_tile(target, index, attachment, transitioning)
-            });
+            })
+            .collect();
+        if tiles.is_empty() {
+            return None;
+        }
+        let tiles = tiles.into_iter();
         Some(
             widget::row::with_children(tiles.collect::<Vec<_>>())
                 .spacing(step::GAP_S)

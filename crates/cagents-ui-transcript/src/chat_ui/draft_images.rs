@@ -136,6 +136,11 @@ impl ReferenceCounts {
         self.0.contains_key(&number)
     }
 
+    /// How many times the draft names `number`.
+    pub fn count(&self, number: u64) -> usize {
+        self.0.get(&number).copied().unwrap_or(0)
+    }
+
     /// Returns the previous presence of each number that appeared or
     /// disappeared. Both windows include the same unchanged edges, so
     /// occurrences wholly within those edges cancel.

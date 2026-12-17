@@ -26573,9 +26573,16 @@ impl Cagents {
                 // tile that took the removed one's place. The × returns it to
                 // the message, where the next key edits text and Ctrl+Z can
                 // take the removal back; so does a tray left empty.
-                let id = match (removal, runtime.attachments.len()) {
-                    (Removal::Key, len) if len > 0 => {
-                        view::attachment_tile_id(target.card, index.min(len - 1))
+                // An image the text names stands in it as a chip, so the
+                // keyboard goes to that chip rather than to a tray tile.
+                let len = runtime.attachments.len();
+                let id = match removal {
+                    Removal::Key if len > 0 => {
+                        let next = index.min(len - 1);
+                        match runtime.inline_occurrences(&runtime.attachments[next]) {
+                            Some(_) => view::inline_chip_id(target.card, next, 0),
+                            None => view::attachment_tile_id(target.card, next),
+                        }
                     }
                     _ => card_control_id(target.card, "chat-composer"),
                 };
