@@ -1043,7 +1043,13 @@ handle_control() {
     elif [ "$subtype" = get_settings ]; then
         # No permission rule sources or flag overlays are configured in the
         # default fixture. An empty success object is not a settings snapshot.
-        metadata='{"effective":{},"sources":[]}'
+        # fixture-permission-settings.json, read on every request as Claude
+        # reads its settings files, stands for settings edited meanwhile.
+        if [ -f "$config/fixture-permission-settings.json" ]; then
+            metadata=$(jq -c . "$config/fixture-permission-settings.json")
+        else
+            metadata='{"effective":{},"sources":[]}'
+        fi
     elif [ "$subtype" = get_usage ] && [ -f "$usage_file" ]; then
         # fixture-usage-seconds holds the answer back that long, as a slow
         # account check does, so the app's state while it runs can be seen.

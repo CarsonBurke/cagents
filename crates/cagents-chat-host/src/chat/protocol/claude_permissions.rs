@@ -211,7 +211,7 @@ impl Snapshot {
             ))
         } else {
             Err(format!(
-                "Claude did not remove the {description}. Refresh the settings and try again. The panel shows Claude's actual settings."
+                "Claude did not remove the {description}; it may be set by a settings file the conversation cannot change. The panel shows Claude's actual settings."
             ))
         }
     }

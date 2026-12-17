@@ -402,21 +402,12 @@ impl Runtime {
     fn permission_settings_view(&self, enabled: bool) -> Vec<Element<'_, Message>> {
         let target = self.target;
         let form = &self.permissions_form;
+        // Read again whenever the picker opens and whenever the window is
+        // returned to while it is open, as after editing a settings file.
         let mut content = vec![
-            widget::row::with_children(vec![
-                design::caption("Changes apply to this running conversation. Rules from account, project and managed settings remain in effect.")
-                    .width(Length::Fill)
-                    .into(),
-                crate::ui_controls::icon_button(crate::ui_controls::Icon::Refresh, "Refresh settings")
-                    .on_press_maybe(
-                        enabled.then(|| action(Action::Command(target, Command::RefreshPermissions))),
-                    )
-                    .disabled_reason(UNAVAILABLE)
-                    .into(),
-            ])
-            .spacing(step::GAP_S)
-            .align_y(Alignment::Center)
-            .into(),
+            design::caption("Changes apply to this running conversation. Rules from account, project and managed settings remain in effect.")
+                .width(Length::Fill)
+                .into(),
         ];
         let Some(settings) = &self.snapshot.permissions else {
             content.push(design::caption("Permission settings have not loaded.").into());
@@ -574,6 +565,48 @@ impl Runtime {
             }
         }
         content
+    }
+}
+
+impl Runtime {
+    /// Whether this conversation's permission settings are read from its
+    /// provider: a running Claude conversation's are.
+    pub(super) fn reads_permission_settings(&self) -> bool {
+        self.session.launch.provider == Provider::Claude && !self.is_draft()
+    }
+}
+
+impl Cagents {
+    /// Reads again the permission settings each open picker shows, as when
+    /// the window is returned to: they may have been changed in a settings
+    /// file meanwhile, which Claude reports only when asked.
+    pub(in crate::app) fn reread_open_permission_settings(&mut self) -> Task<Message> {
+        let targets: Vec<Target> = self
+            .cards
+            .values()
+            .filter_map(|card| match card {
+                CardRuntime::Chat(runtime) => Some(runtime.target),
+                _ => None,
+            })
+            .collect();
+        Task::batch(
+            targets
+                .into_iter()
+                .map(|target| self.reread_permission_settings(target)),
+        )
+    }
+
+    /// Reads again the permission settings `target`'s picker shows, if it is
+    /// open where it can be seen, as when its chat is shown again.
+    pub(in crate::app) fn reread_permission_settings(&mut self, target: Target) -> Task<Message> {
+        let shown = self.chat_runtime(target).is_some_and(|runtime| {
+            runtime.permission_picker && runtime.is_visible() && runtime.reads_permission_settings()
+        });
+        if shown {
+            self.chat_send(target, Command::RefreshPermissions, false)
+        } else {
+            Task::none()
+        }
     }
 }
 

@@ -1753,6 +1753,132 @@ fn legacy_initialize_retries_optional_suggestions_once_without_weakening_other_o
     );
 }
 
+/// The window reads an open picker's settings again when it is returned
+/// to, which may meet a read or change still on its way: that one reports
+/// the settings as they are, so the new read is not sent, and not refused.
+#[test]
+fn reading_permission_settings_again_while_a_read_or_change_is_unanswered_adds_nothing() {
+    let mut adapter = Claude::default();
+    let read = adapter.command(Command::RefreshPermissions).unwrap();
+    assert_eq!(read.writes[0]["request"]["subtype"], "get_settings");
+    let again = adapter.command(Command::RefreshPermissions).unwrap();
+    assert!(again.writes.is_empty() && again.events.is_empty());
+    let update = Command::UpdatePermissionSettings {
+        update: chat::PermissionSettingsUpdate::AddEnvironment {
+            text: "This is a disposable checkout.".into(),
+        },
+    };
+    // A change made while the settings are being read is made to what the
+    // read reports, once it does.
+    let deferred = adapter.command(update.clone()).unwrap();
+    assert!(deferred.writes.is_empty() && deferred.events.is_empty());
+    assert_eq!(
+        adapter.command(update.clone()).unwrap_err(),
+        "Wait for Claude to confirm the previous permission settings change"
+    );
+    let reported = adapter
+        .receive(json!({"type":"control_response","response":{
+            "subtype":"success","request_id":read.writes[0]["request_id"],
+            "response":{"effective":{},"sources":[]}
+        }}))
+        .unwrap();
+    assert!(matches!(
+        reported.events.as_slice(),
+        [Event::PermissionSettings(_)]
+    ));
+    assert_eq!(
+        reported.writes[0]["request"],
+        json!({"subtype":"apply_flag_settings","settings":{
+            "autoMode":{"environment":["$defaults","This is a disposable checkout."]}
+        }})
+    );
+    let during = adapter.command(Command::RefreshPermissions).unwrap();
+    assert!(during.writes.is_empty() && during.events.is_empty());
+    assert_eq!(
+        adapter.command(update).unwrap_err(),
+        "Wait for Claude to confirm the previous permission settings change"
+    );
+}
+
+/// A permission settings reply that never comes holds nothing back for
+/// good: past the grace, asking again sends a fresh read, and the lost
+/// reply, should it come after all, changes nothing.
+#[test]
+fn an_unanswered_permission_settings_read_is_retired_after_its_grace() {
+    let mut adapter = Claude::default();
+    let lost = adapter.command(Command::RefreshPermissions).unwrap();
+    adapter.permissions_asked =
+        Some(Instant::now() - PERMISSION_READ_GRACE - Duration::from_millis(1));
+    let fresh = adapter.command(Command::RefreshPermissions).unwrap();
+    assert_eq!(fresh.writes[0]["request"]["subtype"], "get_settings");
+    assert_ne!(fresh.writes[0]["request_id"], lost.writes[0]["request_id"]);
+    let late = adapter
+        .receive(json!({"type":"control_response","response":{
+            "subtype":"success","request_id":lost.writes[0]["request_id"],
+            "response":{"effective":{},"sources":[]}
+        }}))
+        .unwrap();
+    assert!(late.events.is_empty() && late.writes.is_empty());
+    assert!(adapter.permissions.is_none());
+
+    // A change that goes unconfirmed as long is said to, not dropped unsaid.
+    let deferred = adapter
+        .command(Command::UpdatePermissionSettings {
+            update: chat::PermissionSettingsUpdate::AddEnvironment {
+                text: "This is a disposable checkout.".into(),
+            },
+        })
+        .unwrap();
+    assert!(deferred.writes.is_empty() && deferred.events.is_empty());
+    adapter.permissions_asked =
+        Some(Instant::now() - PERMISSION_READ_GRACE - Duration::from_millis(1));
+    let retried = adapter.command(Command::RefreshPermissions).unwrap();
+    assert_eq!(retried.writes[0]["request"]["subtype"], "get_settings");
+    assert!(matches!(
+        retried.events.as_slice(),
+        [Event::Error { message, fatal: false }]
+            if message.starts_with("Claude didn't confirm the permission settings change")
+    ));
+}
+
+/// A read that fails says so plainly and leaves the settings last reported
+/// for the panel and the next change, without holding later reads back.
+#[test]
+fn a_failed_permission_settings_read_keeps_the_last_reported_settings() {
+    let mut adapter = Claude::default();
+    let first = adapter.command(Command::RefreshPermissions).unwrap();
+    adapter
+        .receive(json!({"type":"control_response","response":{
+            "subtype":"success","request_id":first.writes[0]["request_id"],
+            "response":{"effective":{},"sources":[]}
+        }}))
+        .unwrap();
+    let second = adapter.command(Command::RefreshPermissions).unwrap();
+    let failed = adapter
+        .receive(json!({"type":"control_response","response":{
+            "subtype":"error","request_id":second.writes[0]["request_id"],
+            "error":"settings file is not valid JSON"
+        }}))
+        .unwrap();
+    assert!(matches!(
+        failed.events.as_slice(),
+        [Event::Error { message, fatal: false }]
+            if message == "Claude couldn't report its permission settings: settings file is not valid JSON"
+    ));
+    assert!(adapter.permissions.is_some());
+    let change = adapter
+        .command(Command::UpdatePermissionSettings {
+            update: chat::PermissionSettingsUpdate::AddEnvironment {
+                text: "This is a disposable checkout.".into(),
+            },
+        })
+        .unwrap();
+    assert_eq!(
+        change.writes[0]["request"]["subtype"],
+        "apply_flag_settings"
+    );
+}
+
 #[test]
 fn permission_settings_changes_wait_for_provider_confirmation_and_preserve_reasoning() {
     let mut adapter = Claude {
@@ -1767,7 +1893,6 @@ fn permission_settings_changes_wait_for_provider_confirmation_and_preserve_reaso
     assert!(adapter.command(update.clone()).is_err());
     let read = adapter.command(Command::RefreshPermissions).unwrap();
     assert_eq!(read.writes[0]["request"]["subtype"], "get_settings");
-    assert!(adapter.command(update.clone()).is_err());
     let confirmed = adapter
         .receive(json!({"type":"control_response","response":{
             "subtype":"success","request_id":read.writes[0]["request_id"],

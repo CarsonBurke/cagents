@@ -24700,9 +24700,7 @@ impl Cagents {
                         runtime.model_picker = None;
                         runtime.close_account_picker();
                         runtime.permissions_form.page = permissions::Page::Blocked;
-                        if runtime.session.launch.provider == Provider::Claude
-                            && !runtime.is_draft()
-                        {
+                        if runtime.reads_permission_settings() {
                             return self.chat_send(target, Command::RefreshPermissions, false);
                         }
                     }
