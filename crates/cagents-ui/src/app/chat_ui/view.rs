@@ -9355,7 +9355,7 @@ impl Runtime {
                         let mut row = virtualized::Row::once(
                             key,
                             revision,
-                            step::GAP_XS + lines as f32 * TIMELINE_ROW,
+                            lines as f32 * (TIMELINE_ROW + step::GAP_XS),
                             Some(scroll::item_id(&id)),
                             // The air above each row, so the strip's
                             // rows keep the pitch of the rows around

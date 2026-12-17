@@ -1421,6 +1421,8 @@ pub(super) const REPORT_PART: &str = "report";
 /// where it runs short; this bounds only the text shaped for it.
 const ROW_NAME_CHARS: usize = 80;
 
+/// How much of an agent's name the way into it, in a row's detail, shows.
+const OPEN_LABEL_CHARS: usize = 40;
 /// How much of a message a row's tooltip shows.
 const TIP_CHARS: usize = 600;
 const TIP_LINES: usize = 12;
@@ -2157,20 +2159,26 @@ impl Runtime {
         // A row for each step, in the order the item took them; one that only
         // looked something up is a line among them where it ran beside
         // others, and nothing of its own where it is the item's one step.
-        let mut children: Vec<Element<'a, Message>> = Vec::new();
+        let mut rows: Vec<Element<'a, Message>> = Vec::new();
         for ((step, row), page_head) in self.step_rows(item, coordinated).zip(page_heads.by_ref()) {
             match (row, step.shown_page()) {
-                (Some(row), _) => children.push(self.row_view(item, row)),
-                (None, Some(shown)) => children.push(match page_head {
+                (Some(row), _) => rows.push(self.row_view(item, row)),
+                (None, Some(shown)) => rows.push(match page_head {
                     Some(head) => head,
                     None => self.artifact_view(item, shown, step.place),
                 }),
                 (None, None) => {}
             }
         }
-        if children.is_empty() {
+        if rows.is_empty() {
             return widget::Space::new().into();
         }
+        let mut children: Vec<Element<'a, Message>> = vec![
+            widget::column::with_children(rows)
+                .spacing(step::GAP_XS)
+                .width(Length::Fill)
+                .into(),
+        ];
         // The rows keep their place in the widget tree whether or not their
         // detail is open, so the row pressed to open it keeps keyboard
         // focus. Open, it is framed and set out as a step's row is.
@@ -2259,8 +2267,8 @@ impl Runtime {
             }
             _ => (drawn.shown(), String::new()),
         };
-        // A session the CLI refused to send to may not exist, so its row
-        // opens the reason and the command instead.
+        // A session the CLI refused to send to may not exist, so there is
+        // no way into it; the row's detail gives the reason and the command.
         let refused = status == ToolStatus::Failed && reading.outcome.receipt.is_none();
         let open = match (listed.as_slice(), &recipient_whole.session) {
             ([agent], _) => Some(Opens::Subagent(agent.id.clone())),
@@ -2367,7 +2375,11 @@ impl Runtime {
                     "Stopped"
                 })
             },
-            ToolStatus::Denied => RowStatus::plain("Denied").marked(disclosure::Mark::Denied),
+            ToolStatus::Denied => RowStatus {
+                detail: Some(failure(&step.reading, output).to_owned())
+                    .filter(|why| !why.is_empty()),
+                ..RowStatus::plain("Denied").marked(disclosure::Mark::Denied)
+            },
             // As any step's row says it, by the mark alone.
             _ => RowStatus::plain("Done")
                 .marked(disclosure::Mark::Finished)
@@ -2743,7 +2755,7 @@ impl Runtime {
         let run = reading.outcome.run.as_ref();
         // A launch refused before its agent did anything, such as one past
         // the provider's limit of agents at once: there is no agent to open,
-        // so pressing the row shows why in its tool call. The CLI names the
+        // and the row's detail shows why in its tool call. The CLI names the
         // agent it started; a native agent that started has a transcript.
         // One the person denied never ran, whether or not it is listed.
         let unstarted = match status {
@@ -2812,7 +2824,8 @@ impl Runtime {
                 .map(|agent| Opens::Subagent(agent.id.clone()))
         };
         // What it reported is in the open detail, and in the agent's
-        // transcript; where the row cannot open one, the tooltip gives it too.
+        // transcript; where there is no agent to open, the tooltip gives it
+        // too.
         // A refused launch's report is only the reason it already gives.
         if open.is_none() && !unstarted {
             full.extend(step.plain.collected(reading));
@@ -2919,17 +2932,25 @@ impl Runtime {
         if told.is_empty() && row.open.is_none() {
             return None;
         }
-        let mut cells: Vec<Element<'static, Message>> = vec![
+        let mut cells: Vec<Element<'static, Message>> = Vec::new();
+        cells.push(if told.is_empty() {
+            widget::Space::new().width(Length::Fill).into()
+        } else {
             design::caption(told)
                 .class(cosmic::theme::Text::Custom(design::muted_text))
                 .width(Length::Fill)
-                .into(),
-        ];
+                .into()
+        });
+        // Named, as the detail of a command that reached several agents
+        // holds a way into each.
         if let Some(opens) = &row.open {
             cells.push(
-                widget::button::link(opens.label())
-                    .on_press(action(opens.action(self.target)))
-                    .into(),
+                widget::button::link(format!(
+                    "Open {}",
+                    Self::short_description(&row.label, OPEN_LABEL_CHARS)
+                ))
+                .on_press(action(opens.action(self.target)))
+                .into(),
             );
         }
         Some(
@@ -2943,9 +2964,8 @@ impl Runtime {
 
     /// The row a group of messages folds into: how many went to whom, the
     /// words they share or whom they went to, and how they stand, drawn as
-    /// each message's own row is with the group's disclosure arrow in place
-    /// of the way into an agent. `None` while a step is not yet read as a
-    /// message.
+    /// each message's own row is, its disclosure arrow showing or hiding
+    /// the messages. `None` while a step is not yet read as a message.
     pub(super) fn message_run_row(
         &self,
         turn: &turn::Turn,

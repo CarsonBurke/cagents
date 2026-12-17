@@ -8988,7 +8988,7 @@ fn cli_spawn_step_stays_one_row_and_discloses_its_launch_at_narrow_width() {
         a11y_nodes(&accessible)
             .filter(|node| {
                 node.node().role() == iced_accessibility::accesskit::Role::Button
-                    && node.node().label() == Some("Open agent")
+                    && node.node().label() == Some("Open reviewer")
             })
             .count(),
         1,

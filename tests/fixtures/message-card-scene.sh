@@ -81,16 +81,21 @@ fixture=$CAGENTS_EVIDENCE_TASK/fixture
 config=$fixture/home/.claude
 
 log() { printf '== %s %s %s\n' "$(date +%T)" "$scene" "$*"; }
+# The observed text runs read from the screen, without the targets the
+# accessibility tree names, whose labels repeat the rows' words.
+runs() {
+    "$ne" drive observe 2>/dev/null | grep -E '^ *\[t[0-9]+\]'
+}
 # The centre of the last observed text run whose text matches the extended
 # regular expression $1, as X,Y.
 locate() {
-    "$ne" drive observe 2>/dev/null | grep -E -- "$1" | tail -1 |
+    runs | grep -E -- "$1" | tail -1 |
         sed -E 's/^ *\[t[0-9]+\] +([0-9]+), +([0-9]+) +([0-9]+)x([0-9]+).*/\1 \2 \3 \4/' |
         awk '{printf "%d,%d", $1 + $3 / 2, $2 + $4 / 2}'
 }
 # The same, for the topmost such run.
 locate_top() {
-    "$ne" drive observe 2>/dev/null | grep -E -- "$1" |
+    runs | grep -E -- "$1" |
         sed -E 's/^ *\[t[0-9]+\] +([0-9]+), +([0-9]+) +([0-9]+)x([0-9]+).*/\2 \1 \3 \4/' |
         sort -n | head -1 |
         awk '{printf "%d,%d", $2 + $3 / 2, $1 + $4 / 2}'
@@ -157,12 +162,9 @@ for _ in $(seq 40); do
     sleep 4
     "$ne" drive hover 1,1 >/dev/null 2>&1
     sleep 1
-    # The screen reading splits the row's title at any space.
-    row=$("$ne" drive observe 2>/dev/null | grep -E 'New channel|t3code|Tell the other' | head -1 |
-        sed -E 's/^ *\[t[0-9]+\] +([0-9]+), +([0-9]+) +([0-9]+)x([0-9]+).*/\1 \2 \3 \4/' |
-        awk '{printf "%d,%d", $1 + $3 / 2, $2 + $4 / 2}')
-    [ -n "$row" ] || continue
-    "$ne" drive click "$row" >/dev/null 2>&1
+    # The fixture's one channel, by the name the accessibility tree gives
+    # its row.
+    "$ne" drive click 'Open channel' >/dev/null 2>&1 || continue
     sleep 3
     "$ne" drive observe 2>/dev/null | grep -qE "$reply" || continue
     opened=1

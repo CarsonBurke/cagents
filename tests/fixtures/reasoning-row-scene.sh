@@ -114,8 +114,8 @@ click_row() {
     sleep 1
 }
 
-# A coordination row's detail opens and closes from its context menu, since
-# pressing the row opens its agent.
+# A coordination row's detail opens and closes from its context menu, as it
+# does from the row itself.
 row_detail() {
     local point
     point=$(find_row "$1")
@@ -656,9 +656,9 @@ if [ "$scene" = coordination ]; then
         shot rows-coordination-message-expanded
         click_row '^Show less\b'
     else
-        # Each step is one row, which opens its agent when pressed; its
-        # detail - the prompt or message in full, then the tool call -
-        # opens from the row's menu. OCR may read a fold's toggle as two
+        # Each step is one row, whose detail - how it went and the way into
+        # its agent, the prompt or message in full, then the tool call -
+        # opens from the row or its menu, here the menu. OCR may read a fold's toggle as two
         # overlapping runs ("Show", "w full prompt"), so match its tail.
         # OCR can clip a row's leading verb into its own short run ("> Mes"),
         # so each row is also known by the part of its line only it shows.
