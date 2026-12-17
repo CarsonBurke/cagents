@@ -118,7 +118,7 @@ fn nearby(line: &str, column: usize) -> impl Iterator<Item = (Range<usize>, u64)
 /// draft first names each, which the composer numbers its chips by. The
 /// draft seeds these once; subsequent edits need only their changed bytes
 /// and the two edges, and read the draft again only to reorder when they
-/// add or remove a reference.
+/// add, remove or rearrange a reference.
 #[derive(Default)]
 pub struct ReferenceCounts(HashMap<u64, usize>, Vec<u64>);
 
