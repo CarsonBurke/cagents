@@ -3650,16 +3650,27 @@ fn a_folded_queue_opens_once_it_empties() {
 }
 
 /// The fold follows every row the queue lists, not the provider's listing
-/// alone: a listing gone empty leaves a queue folded while a message of its
-/// own remains, and taking that one back opens it with no listing to say so.
+/// alone: a listing gone empty leaves a queue folded while a steer it took
+/// is still on its way, and taking back the last message held here opens it
+/// with no listing to say so.
 #[test]
 fn a_folded_queue_stays_folded_while_any_row_remains_and_opens_when_the_last_goes() {
     let mut app = crate::app::tests::context_inspector_test_app(false);
     let (card, target, handle) = provider_queue(&mut app, vec![provider_message("a", "alpha")]);
-    app.chat_runtime_mut(target)
-        .unwrap()
-        .followups
-        .push(followup(7, "held here", &[]));
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.busy = true;
+        snapshot.capabilities.steer = true;
+    });
+    write(&mut app, card, "steer this");
+    drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Steer))));
+    settle(&mut app, card, Ok(()));
+    assert!(
+        chat_runtime(&app, card)
+            .commands
+            .accepted()
+            .any(|outgoing| !outgoing.in_transcript()),
+        "the steer is listed until the transcript has it"
+    );
     drop(app.handle_chat_ui(Action::ToggleQueue(target)));
     assert!(chat_runtime(&app, card).queue_collapsed);
     publish(&mut app, target, &handle, |snapshot| {
@@ -3667,8 +3678,17 @@ fn a_folded_queue_stays_folded_while_any_row_remains_and_opens_when_the_last_goe
     });
     assert!(
         chat_runtime(&app, card).queue_collapsed,
-        "a row is still listed"
+        "the steer is still listed"
     );
+
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let (card, target, _handle) = provider_queue(&mut app, Vec::new());
+    app.chat_runtime_mut(target)
+        .unwrap()
+        .followups
+        .push(followup(7, "held here", &[]));
+    drop(app.handle_chat_ui(Action::ToggleQueue(target)));
+    assert!(chat_runtime(&app, card).queue_collapsed);
     drop(app.handle_chat_ui(Action::TakeBackQueued(target, Some(QueueEntry::Local(7)))));
     let runtime = chat_runtime(&app, card);
     assert!(runtime.followups.is_empty());
