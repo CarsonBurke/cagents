@@ -593,9 +593,19 @@ impl Renderer {
         columns: &[markdown::Column],
         rows: &[markdown::Row],
     ) -> Element<'static, Message> {
-        // Stable column widths let independently mounted rows agree without
-        // shaping every hidden cell to discover its natural width.
-        let width = 240.0;
+        // Columns are sized from their text, measured with the document, so
+        // independently mounted rows agree without shaping every hidden cell,
+        // and fitted to the table's width as it is laid out.
+        let padding = [settings.spacing.0 / 2.0, settings.spacing.0];
+        let measured = self.document.columns(&self.path[self.root_path..]);
+        let unmeasured;
+        let measures = if measured.len() == columns.len() {
+            measured
+        } else {
+            unmeasured = vec![prose_document::Measure::default(); columns.len()];
+            &unmeasured
+        };
+        let widths = table_layout::Columns::new(measures, settings.text_size.0, 2.0 * padding[1]);
         let alignments: Arc<[_]> = columns.iter().map(alignment).collect::<Vec<_>>().into();
         let style = {
             use std::hash::Hash;
@@ -615,6 +625,7 @@ impl Renderer {
                 let descendants = renderer.descendants(false);
                 let estimate = renderer.stats().estimate(settings) + settings.spacing.0;
                 let alignments = alignments.clone();
+                let widths = widths.clone();
                 let mut descriptor =
                     virtualized::Row::new(key, revision, estimate, None, move || {
                         let descriptors = alignments
@@ -631,20 +642,23 @@ impl Renderer {
                                 let descendants = renderer.descendants(true);
                                 let mut revision = renderer.node_revision(&style);
                                 column.hash(&mut revision);
+                                let widths = widths.clone();
                                 let mut descriptor = virtualized::Row::new(
                                     key,
                                     revision.finish(),
-                                    width,
+                                    widths.width(column),
                                     None,
                                     move || {
-                                        widget::container(selection::wrap(
-                                            renderer.items_at(settings),
-                                            selection::Kind::Cell { row, column },
-                                        ))
-                                        .width(width)
-                                        .align_x(alignment)
-                                        .padding([settings.spacing.0 / 2.0, settings.spacing.0])
-                                        .into()
+                                        widths.cell(
+                                            column,
+                                            widget::container(selection::wrap(
+                                                renderer.items_at(settings),
+                                                selection::Kind::Cell { row, column },
+                                            ))
+                                            .width(Length::Fill)
+                                            .align_x(alignment)
+                                            .padding(padding),
+                                        )
                                     },
                                 );
                                 descriptor.descendants = descendants;
@@ -658,9 +672,8 @@ impl Renderer {
                 descriptor
             })
             .collect();
-        let table = widget::container(virtualized::column(descriptors, Default::default()))
-            .width(width * columns.len().max(1) as f32);
-        scroll::block(
+        let table = widths.body(virtualized::column(descriptors, Default::default()));
+        let table = scroll::block(
             iced::widget::scrollable(selection::wrap(
                 table,
                 selection::Kind::Table {
@@ -681,7 +694,8 @@ impl Renderer {
             self.reader_context.clone(),
             selection::logical_identity(&self.item, &self.path),
             false,
-        )
+        );
+        widths.fitted(table)
     }
 
     /// A fenced block on the sunken surface commands and outputs use, drawn

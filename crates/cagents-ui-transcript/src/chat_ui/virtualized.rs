@@ -1830,11 +1830,14 @@ impl<'a, Message: 'static> Widget<Message, cosmic::Theme, cosmic::Renderer>
         let measured_cross = state
             .cross_extents
             .last_key_value()
-            .map_or(0.0, |(bits, _)| f32::from_bits(*bits));
+            .map(|(bits, _)| f32::from_bits(*bits));
         let cross = match self.axis {
             Axis::Vertical if limits.max().width.is_finite() => width,
-            Axis::Vertical => measured_cross,
-            Axis::Horizontal => measured_cross.max(width),
+            Axis::Vertical => measured_cross.unwrap_or(0.0),
+            // A table row is as tall as its tallest measured cell. Its
+            // estimate stands in only until one is; one that guessed high
+            // would otherwise leave a gap under the row.
+            Axis::Horizontal => measured_cross.unwrap_or(width),
         };
         layout::Node::with_children(self.axis.size(total, cross), nodes)
     }
@@ -2689,6 +2692,33 @@ mod tests {
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].0, ids[900]);
         assert_eq!(result[0].1.y, 18_000.0);
+    }
+
+    #[test]
+    fn a_table_row_is_as_tall_as_its_cells_whatever_it_was_estimated() {
+        let renderer = crate::tests::headless_renderer();
+        for (estimate, tallest) in [(500.0, 20.0), (5.0, 60.0)] {
+            let cells = [20.0, tallest]
+                .into_iter()
+                .enumerate()
+                .map(|(at, height)| {
+                    Row::new(at as u64 + 1, 1, 100.0, None, move || {
+                        widget::Space::new().width(100.0).height(height).into()
+                    })
+                })
+                .collect();
+            let mut element: Element<'static, Message> = row(cells, estimate, Default::default());
+            let mut tree = Tree::new(&element);
+            let limits = layout::Limits::new(Size::ZERO, Size::new(f32::INFINITY, f32::INFINITY));
+            let node = element
+                .as_widget_mut()
+                .layout(&mut tree, &renderer, &limits);
+            assert_eq!(
+                node.size(),
+                Size::new(200.0, tallest),
+                "estimated {estimate}"
+            );
+        }
     }
 
     #[test]

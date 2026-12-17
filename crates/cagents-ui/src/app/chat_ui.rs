@@ -135,7 +135,7 @@ use cagents_ui_transcript::chat_ui::{
     artifacts, attachment_draft, attachment_tile, clipboard_image, draft_choice, draft_images,
     edit_card, find, fold, hover, layout, markdown, markdown_source, math, prose_document,
     pull_request_links, reader_source, reasoning, retained, revised, row_owners, syntax_fences,
-    tool_title, unloaded, virtualized,
+    table_layout, tool_title, unloaded, virtualized,
 };
 use draft_images::TrayPlace;
 mod attachment_inserts;
