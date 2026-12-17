@@ -272,6 +272,210 @@ impl<Message> Widget<Message, Theme, Renderer> for HoverRegion<'_, Message> {
     }
 }
 
+/// `content`, drawn only while the pointer is over `region` or one of its
+/// controls has keyboard focus, such as a section header's grip and search.
+/// Hidden, it keeps its place, so nothing beside it moves as it comes and
+/// goes, and it stays in the focus order and the accessibility tree.
+pub fn reveal<'a, Message: 'a>(
+    content: impl Into<Element<'a, Message>>,
+    region: &Region,
+) -> Element<'a, Message> {
+    Element::new(Reveal {
+        content: content.into(),
+        hovered: region.clone(),
+    })
+}
+
+struct Reveal<'a, Message> {
+    content: Element<'a, Message>,
+    hovered: Region,
+}
+
+#[derive(Default)]
+struct RevealState {
+    /// Whether one of its controls had keyboard focus at the last redraw.
+    focused: bool,
+}
+
+impl<Message> Reveal<'_, Message> {
+    fn shown(&self, tree: &Tree) -> bool {
+        self.hovered.hovered() || tree.state.downcast_ref::<RevealState>().focused
+    }
+}
+
+impl<Message> Widget<Message, Theme, Renderer> for Reveal<'_, Message> {
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::of::<RevealState>()
+    }
+
+    fn state(&self) -> tree::State {
+        tree::State::new(RevealState::default())
+    }
+
+    fn children(&self) -> Vec<Tree> {
+        vec![Tree::new(&self.content)]
+    }
+
+    fn diff(&mut self, tree: &mut Tree) {
+        tree.diff_children(std::slice::from_mut(&mut self.content));
+    }
+
+    fn size(&self) -> Size<Length> {
+        self.content.as_widget().size()
+    }
+
+    fn size_hint(&self) -> Size<Length> {
+        self.content.as_widget().size_hint()
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut Tree,
+        renderer: &Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        let content = self
+            .content
+            .as_widget_mut()
+            .layout(&mut tree.children[0], renderer, limits);
+        layout::Node::with_children(content.size(), vec![content])
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &Renderer,
+        operation: &mut dyn Operation,
+    ) {
+        self.content.as_widget_mut().operate(
+            &mut tree.children[0],
+            child(layout),
+            renderer,
+            operation,
+        );
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+        viewport: &Rectangle,
+    ) {
+        if matches!(
+            event,
+            Event::Window(cosmic::iced::window::Event::RedrawRequested(_))
+        ) {
+            let mut count = operation::focusable::count();
+            self.content.as_widget_mut().operate(
+                &mut tree.children[0],
+                child(layout),
+                renderer,
+                &mut operation::black_box(&mut count),
+            );
+            tree.state.downcast_mut::<RevealState>().focused = match count.finish() {
+                operation::Outcome::Some(count) => count.focused.is_some(),
+                _ => false,
+            };
+        }
+        // Hidden, it answers the keyboard, which reaches it only through
+        // focus, but not the pointer.
+        let pointer = matches!(event, Event::Mouse(_) | Event::Touch(_));
+        let cursor = if self.shown(tree) || !pointer {
+            cursor
+        } else {
+            mouse::Cursor::Unavailable
+        };
+        self.content.as_widget_mut().update(
+            &mut tree.children[0],
+            event,
+            child(layout),
+            cursor,
+            renderer,
+            clipboard,
+            shell,
+            viewport,
+        );
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &Renderer,
+    ) -> mouse::Interaction {
+        if !self.shown(tree) {
+            return mouse::Interaction::None;
+        }
+        self.content.as_widget().mouse_interaction(
+            &tree.children[0],
+            child(layout),
+            cursor,
+            viewport,
+            renderer,
+        )
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut Renderer,
+        theme: &Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        if !self.shown(tree) {
+            return;
+        }
+        self.content.as_widget().draw(
+            &tree.children[0],
+            renderer,
+            theme,
+            style,
+            child(layout),
+            cursor,
+            viewport,
+        );
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut Tree,
+        layout: Layout<'b>,
+        renderer: &Renderer,
+        viewport: &Rectangle,
+        translation: Vector,
+    ) -> Option<overlay::Element<'b, Message, Theme, Renderer>> {
+        self.content.as_widget_mut().overlay(
+            &mut tree.children[0],
+            child(layout),
+            renderer,
+            viewport,
+            translation,
+        )
+    }
+
+    fn a11y_nodes(
+        &self,
+        layout: Layout<'_>,
+        tree: &Tree,
+        cursor: mouse::Cursor,
+    ) -> iced_accessibility::A11yTree {
+        self.content
+            .as_widget()
+            .a11y_nodes(child(layout), &tree.children[0], cursor)
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Part {
     /// The widget's own calls, without descending into it.

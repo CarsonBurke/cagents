@@ -3144,13 +3144,44 @@ pub(super) mod tests {
             .map(|(_, bounds)| *bounds)
             .collect();
         assert!(!line.is_empty(), "the toolbar holds the quick actions");
-        for other in line {
+        for other in &line {
             assert_eq!(
                 (other.y, other.height),
                 (toggle.y, toggle.height),
                 "{other:?} beside the toggle {toggle:?}"
             );
         }
+        // The Environment section's disclosure leads the line; the grip and
+        // the quick actions close up to the toggle with no gap among them,
+        // the grip's space taken before them even while it is hidden.
+        let mut line = line;
+        line.sort_by(|a, b| a.x.total_cmp(&b.x));
+        let mut edge = toggle.x;
+        let mut cluster = 0;
+        for control in line.iter().rev() {
+            if edge - (control.x + control.width) > space::XXS + 0.5 {
+                break;
+            }
+            edge = control.x;
+            cluster += 1;
+        }
+        assert_eq!(
+            cluster,
+            line.len() - 1,
+            "only the disclosure stands apart from the toggle: {line:?} {toggle:?}"
+        );
+        let grip = controls
+            .iter()
+            .find(|(id, _)| {
+                id.as_ref()
+                    == Some(&super::super::context_sections::section_grip_id(
+                        card,
+                        super::super::context_sections::Section::Environment,
+                    ))
+            })
+            .map(|(_, bounds)| *bounds)
+            .expect("the Environment section has a grip");
+        assert_eq!(grip.x, line[1].x, "the grip leads the cluster");
     }
 
     #[test]

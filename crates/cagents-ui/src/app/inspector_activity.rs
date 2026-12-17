@@ -91,6 +91,8 @@ impl Cagents {
             return Place {
                 label: "No folder".to_owned(),
                 path: String::new(),
+                project: None,
+                branch: None,
             };
         };
         let path = display_path(directory).into_owned();
@@ -102,7 +104,7 @@ impl Cagents {
         let listed = self
             .place_index
             .listed(&self.sidebar_model.projects, directory);
-        let label = match listed {
+        let label = match &listed {
             Some(Listed {
                 project,
                 branch: Some(branch),
@@ -113,13 +115,27 @@ impl Cagents {
             }) => format!("{} · {project}", folder()),
             None => folder(),
         };
-        Place { label, path }
+        let (project, branch) = match listed {
+            Some(listed) => (Some(listed.project), listed.branch),
+            None => (Some(folder()), None),
+        };
+        Place {
+            label,
+            path,
+            project,
+            branch,
+        }
     }
 }
 
 pub(super) struct Place {
     pub(super) label: String,
     pub(super) path: String,
+    /// The project Projects lists the folder under, or the folder's own
+    /// name when Projects doesn't list it; none without a folder.
+    pub(super) project: Option<String>,
+    /// The branch checked out there, when Projects lists it as a worktree.
+    pub(super) branch: Option<String>,
 }
 
 /// The project, and the branch when it is one of its worktrees, of each
