@@ -57,10 +57,20 @@ where
 {
     let mut keys = Vec::with_capacity(blocks.len() + 1);
     let mut column = cosmic::iced::widget::Column::with_capacity(2).width(Length::Fill);
-    if let Some((key, block)) = pinned {
-        keys.push(key);
-        column = column.push(marked(block, Mark::Block(key)));
-    }
+    // The scrollable keeps its place among the column's children whether a
+    // block is pinned or not, so pinning one keeps its scroll and the
+    // blocks' state.
+    let slot: Element<'a, Message> = match pinned {
+        Some((key, block)) => {
+            keys.push(key);
+            marked(block, Mark::Block(key))
+        }
+        None => cosmic::iced::widget::Space::new()
+            .width(Length::Fixed(0.0))
+            .height(Length::Fixed(0.0))
+            .into(),
+    };
+    column = column.push(cosmic::iced::widget::container(slot).width(Length::Fill));
     let mut rest = Vec::with_capacity(blocks.len());
     for (key, block) in blocks {
         keys.push(key);
@@ -153,7 +163,16 @@ struct Drag<K> {
     blocks: Vec<Placed<K>>,
     /// The scrollable the blocks scroll in, which the drag scrolls near its
     /// edges.
-    scroll: Option<(Id, Rectangle)>,
+    scroll: Option<Scroll>,
+}
+
+/// The scrollable the blocks scroll in: its ID, where it is drawn, and how
+/// far it is scrolled.
+#[derive(Clone)]
+struct Scroll {
+    id: Id,
+    bounds: Rectangle,
+    translation: Vector,
 }
 
 struct State<K> {
@@ -193,7 +212,7 @@ struct Find<K> {
     clip: Option<Rectangle>,
     /// A scrollable's scroll and bounds, until its content is entered.
     entering: Option<(Vector, Rectangle)>,
-    scroll: Option<(Id, Rectangle)>,
+    scroll: Option<Scroll>,
     under: Option<K>,
     grips: Vec<(K, Rectangle)>,
     blocks: Vec<Placed<K>>,
@@ -248,7 +267,11 @@ impl<K: Copy + Send + 'static> Operation for Find<K> {
         if self.scroll.is_none()
             && let Some(id) = id
         {
-            self.scroll = Some((id.clone(), self.shown(bounds)));
+            self.scroll = Some(Scroll {
+                id: id.clone(),
+                bounds: self.shown(bounds),
+                translation,
+            });
         }
         self.entering = Some((translation, bounds));
     }
@@ -344,8 +367,10 @@ impl<K: Copy + PartialEq + Send + 'static, Message> Reorder<'_, K, Message> {
         order != self.keys
     }
 
-    /// Scrolls the blocks' scrollable while a drag holds the pointer near
-    /// its top or bottom edge. Whether it scrolled.
+    /// Scrolls the blocks' scrollable while a drag holds the pointer within
+    /// its top or bottom edge, finding the blocks again where it moved them.
+    /// Whether it scrolled: at its end, or with nothing to scroll, it
+    /// doesn't, and asks for no more frames.
     fn scroll_near_edge(
         &mut self,
         tree: &mut Tree,
@@ -361,14 +386,22 @@ impl<K: Copy + PartialEq + Send + 'static, Message> Reorder<'_, K, Message> {
         else {
             return false;
         };
-        let Some((id, bounds)) = drag.scroll.clone() else {
+        let Some(Scroll {
+            id,
+            bounds,
+            translation,
+        }) = drag.scroll.clone()
+        else {
             return false;
         };
         let y = drag.position.y;
-        let depth = if y < bounds.y + EDGE {
-            -(bounds.y + EDGE - y).min(EDGE)
-        } else if y > bounds.y + bounds.height - EDGE {
-            (y - (bounds.y + bounds.height - EDGE)).min(EDGE)
+        let bottom = bounds.y + bounds.height;
+        // Only within the scrollable: above it, over a pinned block, the
+        // pointer is choosing a place there.
+        let depth = if (bounds.y..bounds.y + EDGE).contains(&y) {
+            -(bounds.y + EDGE - y)
+        } else if (bottom - EDGE..=bottom).contains(&y) {
+            y - (bottom - EDGE)
         } else {
             return false;
         };
@@ -382,6 +415,18 @@ impl<K: Copy + PartialEq + Send + 'static, Message> Reorder<'_, K, Message> {
         self.content
             .as_widget_mut()
             .operate(&mut tree.children[0], layout, renderer, &mut scroll);
+        let find = self.find(tree, layout, renderer, None);
+        if find
+            .scroll
+            .as_ref()
+            .is_none_or(|scroll| scroll.translation == translation)
+        {
+            return false;
+        }
+        if let Some(drag) = tree.state.downcast_mut::<State<K>>().drag.as_mut() {
+            drag.blocks = find.blocks;
+            drag.scroll = find.scroll;
+        }
         true
     }
 }
@@ -575,7 +620,6 @@ where
                 }
                 Event::Window(window::Event::RedrawRequested(_)) => {
                     if self.scroll_near_edge(tree, layout, renderer) {
-                        self.place(tree, layout, renderer);
                         shell.request_redraw();
                     }
                 }
@@ -1133,6 +1177,36 @@ mod tests {
             surface.drag(Point::new(10.0, 50.0), Point::new(10.0, 95.0)),
             vec![Action::Moved(Key::B, None)],
             "B, half shown, drops below C's shown middle"
+        );
+    }
+
+    #[test]
+    fn unpinning_a_block_keeps_the_others_scrolled() {
+        let mut surface = scrolled_surface();
+        // A moves into the scrollable, now at the top, which stays scrolled
+        // 20 pixels: at 25 is B's grip, 45 pixels down the blocks, not A's.
+        let mut element = scrolled(
+            None,
+            vec![block(Key::A), block(Key::B), block(Key::C)],
+            true,
+            Action::Moved,
+            |content| {
+                widget::scrollable(content)
+                    .id(Id::new("section_reorder.test.scroll"))
+                    .height(60)
+                    .into()
+            },
+        );
+        surface.tree.diff(element.as_widget_mut());
+        surface.node = element.as_widget_mut().layout(
+            &mut surface.tree,
+            &surface.renderer,
+            &layout::Limits::new(Size::ZERO, Size::new(200.0, 120.0)),
+        );
+        surface.element = element;
+        assert_eq!(
+            surface.drag(Point::new(10.0, 25.0), Point::new(10.0, 1.0)),
+            vec![Action::Moved(Key::B, Some(Key::A))],
         );
     }
 }
