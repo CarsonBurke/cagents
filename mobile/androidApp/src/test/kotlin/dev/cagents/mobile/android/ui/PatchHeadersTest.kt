@@ -1,11 +1,12 @@
 package dev.cagents.mobile.android.ui
 
+import dev.cagents.mobile.protocol.DiffPart
 import kotlin.test.Test
 import kotlin.test.assertEquals
 
 class PatchHeadersTest {
     @Test
-    fun onlyLinesBeforeAHunkAreFileHeaders() {
+    fun aHunkRunsForTheLinesItCounts() {
         val lines = listOf(
             "diff --git a/q.sql b/q.sql",
             "index 1..2",
@@ -15,20 +16,32 @@ class PatchHeadersTest {
             "--- a comment removed",
             "+++i;",
             " select 1;",
-            "diff --git a/r.lua b/r.lua",
             "--- a/r.lua",
             "+++ b/r.lua",
             "@@ -1 +1 @@",
             "-x",
+            "+y",
+            "\\ No newline at end of file",
         )
         assertEquals(
-            listOf(true, true, true, true, true, false, false, false, true, true, true, true, false),
+            listOf(true, true, true, true, true, false, false, false, true, true, true, false, false, false),
             patchHeaders(lines).toList(),
         )
     }
 
     @Test
-    fun aBareHunkHasNoFileHeaders() {
-        assertEquals(listOf(true, false, false), patchHeaders(listOf("@@ -1 +1 @@", "---x", "+++y")).toList())
+    fun eachPatchOnAPageIsReadOnItsOwnAndAContinuationStartsInAHunk() {
+        val (lines, headers) = patchLines(
+            listOf(
+                DiffPart("a", 0, "--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n"),
+                DiffPart("b", 0, "--- a/x\n+++ b/x\n@@ -2 +2 @@\n-c\n+d\n"),
+                DiffPart("c", 900, "--- removed\n+++ added\n@@ -9 +9 @@\n-e\n+f\n"),
+            ),
+        )
+        assertEquals(15, lines.size)
+        assertEquals(
+            listOf(true, true, true, false, false) + listOf(true, true, true, false, false) + listOf(false, false, true, false, false),
+            headers.toList(),
+        )
     }
 }

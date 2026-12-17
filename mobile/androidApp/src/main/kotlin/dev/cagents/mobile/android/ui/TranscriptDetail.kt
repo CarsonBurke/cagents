@@ -1,6 +1,8 @@
 package dev.cagents.mobile.android.ui
 
 import android.content.ClipData
+import dev.cagents.mobile.protocol.DiffPart
+import androidx.compose.foundation.layout.size
 import android.graphics.Bitmap
 import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.ContentCopy
@@ -132,16 +134,22 @@ internal fun TranscriptDetailDialog(
                                 copied = false
                             }
                         }
-                        IconButton(onClick = {
+                        val copy: () -> Unit = {
                             scope.launch {
                                 clipboard.setClipEntry(ClipEntry(ClipData.newPlainText(detail.title, text)))
                                 copied = true
                             }
-                        }) {
-                            Icon(
-                                if (copied) Icons.Outlined.Check else Icons.Outlined.ContentCopy,
-                                if (copied) "Copied" else if (pages) "Copy this page" else "Copy all",
-                            )
+                        }
+                        val icon = if (copied) Icons.Outlined.Check else Icons.Outlined.ContentCopy
+                        if (pages) {
+                            // Only this page is at hand, so the button says so.
+                            TextButton(onClick = copy) {
+                                Icon(icon, null, Modifier.size(18.dp))
+                                Spacer(Modifier.width(8.dp))
+                                Text(if (copied) "Copied page ${index + 1}" else "Copy page")
+                            }
+                        } else {
+                            IconButton(onClick = copy) { Icon(icon, if (copied) "Copied" else "Copy") }
                         }
                     }
                 }
@@ -164,14 +172,14 @@ internal fun TranscriptDetailDialog(
                             DetailKind.Output -> if (current.text.isEmpty()) {
                                 Text("No output.", modifier = Modifier.padding(16.dp))
                             } else {
-                                DetailLines(remember(current) { current.text.trimEnd('\n').lines() }, patch = false)
+                                DetailLines(remember(current) { current.text.trimEnd('\n').lines() }, headers = null)
                             }
                             DetailKind.Diff -> {
-                                val lines = remember(current) { current.patches.joinToString("\n") { it.text }.trimEnd('\n').lines() }
+                                val (lines, headers) = remember(current) { patchLines(current.patches) }
                                 if (lines.all { it.isEmpty() }) {
                                     Text("No diff was recorded.", modifier = Modifier.padding(16.dp))
                                 } else {
-                                    DetailLines(lines, patch = true)
+                                    DetailLines(lines, headers)
                                 }
                             }
                             else -> Unit
@@ -213,19 +221,28 @@ internal fun TranscriptDetailDialog(
 /**
  * Saved output or a patch, a line each, kept as written: the whole scrolls
  * sideways together, as a code view does, so long lines never wrap, and
- * only the lines on screen are laid out. A patch's lines take its colours.
+ * only the lines on screen are laid out. A patch, which has [headers] for
+ * its lines, takes its colours.
  */
 @Composable
-private fun DetailLines(text: List<String>, patch: Boolean) {
+private fun DetailLines(text: List<String>, headers: BooleanArray?) {
+    val patch = headers != null
     // Tabs as four columns, and a line past what a layout can be as wide as
-    // split over several, so every line's width is its length in advances.
-    val lines = remember(text) {
-        text.flatMap { raw ->
+    // split over several, so every line's width is its length in advances;
+    // each piece keeps its line's kind.
+    val split = remember(text, headers) {
+        val lines = ArrayList<String>(text.size)
+        val kinds = ArrayList<Boolean>(text.size)
+        text.forEachIndexed { index, raw ->
             val line = raw.replace("\t", "    ")
-            if (line.length <= DETAIL_LINE_MAX) listOf(line) else line.chunked(DETAIL_LINE_MAX)
+            val pieces = if (line.length <= DETAIL_LINE_MAX) listOf(line) else line.chunked(DETAIL_LINE_MAX)
+            lines += pieces
+            repeat(pieces.size) { kinds += headers?.get(index) == true }
         }
+        lines to kinds
     }
-    val headers = remember(lines, patch) { if (patch) patchHeaders(lines) else null }
+    val lines = split.first
+    val pieceHeaders = split.second
     val colors = MaterialTheme.colorScheme
     val status = LocalStatusColors.current
     val horizontal = rememberScrollState()
@@ -247,7 +264,7 @@ private fun DetailLines(text: List<String>, patch: Boolean) {
             ) {
                 items(lines.size) { index ->
                     val line = lines[index]
-                    if (headers?.get(index) == true) {
+                    if (pieceHeaders[index]) {
                         Text(
                             line,
                             fontFamily = FontFamily.Monospace,
@@ -274,23 +291,61 @@ private fun DetailLines(text: List<String>, patch: Boolean) {
     }
 }
 
+/** A page's patches as lines, each patch's headers told apart on its own. */
+internal fun patchLines(parts: List<DiffPart>): Pair<List<String>, BooleanArray> {
+    val lines = ArrayList<String>()
+    val headers = ArrayList<Boolean>()
+    for (part in parts) {
+        val own = part.text.trimEnd('\n').lines()
+        lines += own
+        // A page that continues a patch starts within one of its hunks.
+        headers += patchHeaders(own, withinHunk = part.offset > 0).toList()
+    }
+    return lines to headers.toBooleanArray()
+}
+
 /**
- * Which of a patch's [lines] are headers rather than changed lines: `@@`,
- * and `diff`, `index`, `---` and `+++` before a file's first hunk. Within a
- * hunk, `--- x` is a removed `-- x` and `+++` an added `++`.
+ * Which of a patch's [lines] are headers rather than changed lines. A hunk
+ * runs from its `@@` for as many old and new lines as it says; outside one,
+ * `diff`, `index`, `---` and `+++` lines head a file. Within it, `--- x` is a
+ * removed `-- x` and `+++i` an added `++i`. A hunk whose size isn't known, as
+ * where a page begins [withinHunk], runs until the next `@@` or `diff`.
  */
-internal fun patchHeaders(lines: List<String>): BooleanArray {
-    var inHunk = false
+internal fun patchHeaders(lines: List<String>, withinHunk: Boolean = false): BooleanArray {
+    var unsized = withinHunk
+    var old = 0
+    var new = 0
     return BooleanArray(lines.size) { index ->
         val line = lines[index]
         when {
-            line.startsWith("@@") -> { inHunk = true; true }
-            line.startsWith("diff ") -> { inHunk = false; true }
-            inHunk -> false
+            line.startsWith("@@") -> {
+                val sizes = HUNK.find(line)
+                unsized = sizes == null
+                old = sizes?.groupValues?.get(1)?.ifEmpty { "1" }?.toInt() ?: 0
+                new = sizes?.groupValues?.get(2)?.ifEmpty { "1" }?.toInt() ?: 0
+                true
+            }
+            line.startsWith("diff ") -> {
+                unsized = false
+                old = 0
+                new = 0
+                true
+            }
+            unsized || old > 0 || new > 0 -> {
+                when (line.firstOrNull()) {
+                    '-' -> old--
+                    '+' -> new--
+                    '\\' -> Unit
+                    else -> { old--; new-- }
+                }
+                false
+            }
             else -> line.startsWith("---") || line.startsWith("+++") || line.startsWith("index ")
         }
     }
 }
+
+private val HUNK = Regex("""^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@""")
 
 /** The longest line the detail lays out as one; longer ones continue on the next. */
 private const val DETAIL_LINE_MAX = 2000

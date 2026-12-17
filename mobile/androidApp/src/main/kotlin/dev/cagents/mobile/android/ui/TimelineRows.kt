@@ -378,12 +378,13 @@ private fun EditCards(row: TimelineRow.Edits, context: TimelineContext) {
         shown.forEach { EditCard(it, context) }
         val rest = files.size - shown.size
         when {
-            rest > 0 -> TextButton(onClick = { limit += EDIT_CARDS_PAGE }) {
+            // A page that would leave a file or two behind takes them too.
+            rest > 0 -> TextButton(onClick = { limit += if (rest <= EDIT_CARDS_PAGE + 2) rest else EDIT_CARDS_PAGE }) {
                 Text(
                     when {
                         rest == 1 -> "1 more file"
-                        rest <= EDIT_CARDS_PAGE -> "$rest more files"
-                        else -> "Show $EDIT_CARDS_PAGE more of $rest files"
+                        rest <= EDIT_CARDS_PAGE + 2 -> "$rest more files"
+                        else -> "Show $EDIT_CARDS_PAGE more files ($rest remaining)"
                     },
                 )
             }
