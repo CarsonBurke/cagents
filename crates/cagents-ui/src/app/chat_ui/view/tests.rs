@@ -17324,4 +17324,9 @@ fn only_a_cagents_sender_opens_as_a_session() {
     assert_eq!(delivery_sender_session(Message, "tester12"), None);
     assert_eq!(delivery_sender_session(Report, "1a2b3c4d"), None);
     assert_eq!(delivery_sender_session(Message, ""), None);
+    // A session on another computer is not one this computer opens.
+    assert_eq!(
+        delivery_sender_session(Message, "1a2b3c4d on nvidia desktop"),
+        None
+    );
 }

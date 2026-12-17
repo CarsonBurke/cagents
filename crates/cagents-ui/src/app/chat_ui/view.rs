@@ -3108,7 +3108,9 @@ fn delivery_message_line(
 
 /// The session a message came from, where its row can open it: a cagents
 /// message names its sender by the first eight hex digits of the session's
-/// ID. A provider's own teammate or subagent IDs are not sessions.
+/// ID, followed by the computer it is on when that is another, which this
+/// one cannot open. A provider's own teammate or subagent IDs are not
+/// sessions.
 fn delivery_sender_session(kind: chat::DeliveryKind, sender: &str) -> Option<&str> {
     (kind == chat::DeliveryKind::Message
         && sender.len() == 8

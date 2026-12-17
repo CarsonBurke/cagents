@@ -446,20 +446,38 @@ pub const OWNER_RUN_KEY: &str = "cagents-owner:";
 /// caller's own `key`, or its digest where the two would not fit in a key.
 /// The same request always maps to the same key, so a retry finds its run.
 pub fn owner_run_key(session: TerminalId, key: &str) -> String {
+    format!("{OWNER_RUN_KEY}{session}:{}", owner_run_tail_of(key))
+}
+
+/// The part of an owner run key after its session, for the caller's `key`:
+/// the key itself, or its digest where the two would not fit in 256 bytes.
+/// A session ID always has the same length, so the choice depends on the
+/// key alone, and runs of one key from different sessions share their tail.
+pub fn owner_run_tail_of(key: &str) -> std::borrow::Cow<'_, str> {
     use sha2::Digest as _;
-    let keyed = format!("{OWNER_RUN_KEY}{session}:{key}");
-    if keyed.len() <= 256 {
-        return keyed;
+    if OWNER_RUN_KEY.len() + OWNER_RUN_SESSION_LEN + 1 + key.len() <= 256 {
+        return key.into();
     }
     let digest = sha2::Sha256::digest(key.as_bytes());
     let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
-    format!("{OWNER_RUN_KEY}{session}:sha256:{hex}")
+    format!("sha256:{hex}").into()
 }
+
+/// The length of a session ID as an owner run key writes it.
+pub const OWNER_RUN_SESSION_LEN: usize = 36;
 
 /// The session whose message a run is, from its key; see [`owner_run_key`].
 pub fn owner_run_session(key: &str) -> Option<TerminalId> {
     let (session, _) = key.strip_prefix(OWNER_RUN_KEY)?.split_once(':')?;
     session.parse().ok()
+}
+
+/// The part of an owner run `key` after its session: the caller's key or its
+/// digest ([`owner_run_tail_of`]). `None` for any other key.
+pub fn owner_run_tail(key: &str) -> Option<&str> {
+    let (session, tail) = key.strip_prefix(OWNER_RUN_KEY)?.split_once(':')?;
+    (session.len() == OWNER_RUN_SESSION_LEN && session.parse::<TerminalId>().is_ok())
+        .then_some(tail)
 }
 
 impl Submit {
@@ -1086,6 +1104,22 @@ pub enum ProviderEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_key_from_any_session_shares_its_tail() {
+        let (first, second) = (TerminalId::new(), TerminalId::new());
+        assert_eq!(first.to_string().len(), OWNER_RUN_SESSION_LEN);
+        for key in ["follow-up", "a:b", &"k".repeat(205), &"k".repeat(206)] {
+            let tail = owner_run_tail_of(key);
+            assert!(owner_run_key(first, key).len() <= 256);
+            assert_eq!(owner_run_tail(&owner_run_key(first, key)), Some(&*tail));
+            assert_eq!(owner_run_tail(&owner_run_key(second, key)), Some(&*tail));
+        }
+        assert_eq!(owner_run_tail_of(&"k".repeat(205)), "k".repeat(205));
+        assert!(owner_run_tail_of(&"k".repeat(206)).starts_with("sha256:"));
+        assert_eq!(owner_run_tail("follow-up"), None);
+        assert_eq!(owner_run_tail(&format!("{OWNER_RUN_KEY}x:follow-up")), None);
+    }
 
     #[test]
     fn browser_origin_appends_a_tag_and_projects_as_user_for_older_ipc_peers() {

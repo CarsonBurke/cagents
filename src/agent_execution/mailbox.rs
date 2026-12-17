@@ -581,8 +581,9 @@ pub struct Opened {
     /// The sender's title, `agent` and its short ID when it has none, or
     /// `you` for the user.
     pub from: String,
-    /// A titled sender's short session ID, which tells two of one title
-    /// apart; otherwise empty.
+    /// A session's short ID, which tells two of one title apart, followed
+    /// by ` on ` and the computer it is on when that is another one: a
+    /// window opens only a session of its own computer. Empty for the user.
     pub sender: String,
     pub summary: String,
     pub body: String,
@@ -634,10 +635,20 @@ fn parse(framed: &str) -> Option<Opened> {
         let party = party.strip_prefix("session ")?;
         // An untitled sender is named by its ID, which a window would
         // otherwise replace with the summary.
-        match party.split_once(' ') {
-            Some((id, title)) => (title.trim_matches('"').to_owned(), id.to_owned()),
-            None => (format!("agent {party}"), String::new()),
-        }
+        let (from, id) = match party.split_once(' ') {
+            Some((id, title)) => (title.trim_matches('"').to_owned(), id),
+            None => (format!("agent {party}"), party),
+        };
+        // The computer a sender is on, where it is not this one, follows
+        // the party; the frame's own words come after that.
+        let device = heading
+            .split("; ")
+            .find_map(|part| part.strip_prefix("sent from "));
+        let sender = match device {
+            Some(device) => format!("{id} on {device}"),
+            None => id.to_owned(),
+        };
+        (from, sender)
     };
     let summary = match (kind, original) {
         (_, Some(original)) => format!("Reply to {original}"),
@@ -774,7 +785,19 @@ fn delivery(mut opened: Vec<Opened>) -> crate::chat::ItemContent {
     for frame in &opened {
         let start = body.len();
         write!(body, "**{}**", markdown_literal(&frame.from)).unwrap();
-        if !frame.sender.is_empty() {
+        // An untitled sender is already named by its ID, which leaves only
+        // the computer it is on, if another.
+        let (id, device) = frame
+            .sender
+            .split_once(" on ")
+            .map_or((frame.sender.as_str(), None), |(id, device)| {
+                (id, Some(device))
+            });
+        if frame.from == format!("agent {id}") {
+            if let Some(device) = device {
+                write!(body, " (on {device})").unwrap();
+            }
+        } else if !frame.sender.is_empty() {
             write!(body, " ({})", frame.sender).unwrap();
         }
         if !frame.summary.is_empty() {
@@ -1457,7 +1480,7 @@ mod tests {
         )));
         let opened = parse(&framed).unwrap();
         assert_eq!(opened.from, "Fix login bug");
-        assert_eq!(opened.sender, format!("{session}"));
+        assert_eq!(opened.sender, format!("{session} on nvidia desktop"));
         assert_eq!(opened.summary, format!("Reply to {}", short(original)));
         assert_eq!(opened.body, reply.body.trim_end());
     }
@@ -1753,11 +1776,10 @@ mod tests {
             device: None,
         };
         let opened = seal.recognizer().open(&seal.seal(&message, 0)).unwrap();
-        assert_eq!(
-            opened.from,
-            format!("agent {}", short(message.from.session.unwrap()))
-        );
-        assert_eq!(opened.sender, "");
+        let id = short(message.from.session.unwrap());
+        assert_eq!(opened.from, format!("agent {id}"));
+        // Its ID still opens it, even with no title to name it by.
+        assert_eq!(opened.sender, id);
     }
 
     #[cfg(feature = "host")]
@@ -1919,6 +1941,30 @@ mod tests {
         // A window that reads seals only by their shape still sees a message.
         let one = open_all(&seal.seal(&messages[0], 0), &SealShaped).expect("frame-shaped");
         assert_eq!(one.len(), 1);
+    }
+
+    #[cfg(feature = "host")]
+    #[test]
+    fn a_delivery_of_several_names_an_untitled_sender_once() {
+        use crate::chat::ItemContent;
+        let opened = |sender: &str| Opened {
+            from: "agent 1a2b3c4d".into(),
+            sender: sender.into(),
+            summary: String::new(),
+            body: "Body".into(),
+        };
+        let ItemContent::Delivery { body, .. } = delivery(vec![
+            opened("1a2b3c4d"),
+            opened("1a2b3c4d on nvidia desktop"),
+        ]) else {
+            panic!("a delivery");
+        };
+        let sections: Vec<&str> = body.split(BATCH_SEPARATOR).collect();
+        assert!(sections[0].starts_with("**agent 1a2b3c4d**\n\n"), "{body}");
+        assert!(
+            sections[1].starts_with("**agent 1a2b3c4d** (on nvidia desktop)\n\n"),
+            "{body}"
+        );
     }
 
     #[cfg(feature = "host")]

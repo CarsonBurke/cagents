@@ -506,6 +506,9 @@ fn accept_with_acknowledgment(
         return Err("Only an existing agent takes a follow-up prompt".into());
     };
     let (origin, session) = caller(host, authority)?;
+    // The person typing in a shell they opened acts under its authority, but
+    // writes their own words, as on their own connection.
+    let session = session.filter(|session| !presenter::person_in(authority, *session));
     request.idempotency_key =
         follow_up_key(session, login_retry.is_some(), request.idempotency_key);
     // While a confirmed update holds new turns, a prompt for an existing

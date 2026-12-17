@@ -29,6 +29,10 @@
 #
 # OWNER_SCENE_RESTART=0 leaves out the restart.
 set -euo pipefail
+if [ "${CAGENTS_AGENT_AUTHORITY+x}" ]; then
+    printf '%s\n' 'owner-message-scene: run on the native-evidence host through plain SSH; inherited agent authority was not modified' >&2
+    exit 77
+fi
 task=${CAGENTS_EVIDENCE_TASK:-${task:-}}
 # A pair runs this file from the task's directory, beside the guard the
 # fixture installs rather than the checkout's.
@@ -36,6 +40,10 @@ fixture_guard=$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")/lib/fixture-
 if [ ! -f "$fixture_guard" ] && [ -n "$task" ]; then
     fixture_guard=$task/fixture/bin/lib/fixture-home.sh
 fi
+[ -f "$fixture_guard" ] || {
+    printf '%s\n' 'owner-message-scene: set CAGENTS_EVIDENCE_TASK to the native-evidence task, whose fixture holds the home guard' >&2
+    exit 2
+}
 . "$fixture_guard"
 require_fixture_home HOME "${task:+$task/fixture/home}"
 require_fixture_home CLAUDE_CONFIG_DIR "$task/fixture/home/.claude"

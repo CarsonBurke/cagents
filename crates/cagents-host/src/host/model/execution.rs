@@ -6322,6 +6322,70 @@ mod tests {
         );
     }
 
+    /// A session's follow-up is kept under its session, but the caller's
+    /// key alone still names it: a retry from another session of the same
+    /// lineage, or of one an older daemon kept as it came, finds that run.
+    #[test]
+    fn a_follow_up_is_found_by_its_callers_key_from_any_session() {
+        use crate::agent_execution::owner_run_key;
+        let (mut registry, _directory, request) = fixture();
+        let (first, _) = agent_in_a_turn(&mut registry, &request);
+        let origin = &first.agent.origin;
+        let (sent, relaunched) = (TerminalId::new(), TerminalId::new());
+        let follow_up = |key: String| Submit {
+            name: None,
+            destination: Destination::Existing(first.agent.id),
+            prompt: "Build on the review".into(),
+            idempotency_key: key,
+        };
+        let long = "k".repeat(240);
+        for (kept, key) in [
+            (owner_run_key(sent, "follow-up"), "follow-up"),
+            // As a daemon from before runs kept their session accepted it.
+            ("older".to_owned(), "older"),
+            (owner_run_key(sent, &long), long.as_str()),
+            (long.replace('k', "o"), &*long.replace('k', "o")),
+        ] {
+            let accepted = registry.submit_agent(origin, &follow_up(kept), 3).unwrap();
+            assert!(accepted.created);
+            let retried = follow_up(owner_run_key(relaunched, key));
+            let found = registry
+                .previous_agent_acceptance(origin, &retried)
+                .unwrap()
+                .unwrap_or_else(|| panic!("the run of {key}"));
+            assert_eq!(found.run.id, accepted.run.id);
+            let again = registry.submit_agent(origin, &retried, 4).unwrap();
+            assert_eq!((again.run.id, again.created), (accepted.run.id, false));
+        }
+        // Only the caller's key: another key is another request, and the
+        // same key with other words is refused as before.
+        assert!(
+            registry
+                .previous_agent_acceptance(origin, &follow_up(owner_run_key(relaunched, "up")))
+                .unwrap()
+                .is_none()
+        );
+        let mut reworded = follow_up(owner_run_key(relaunched, "follow-up"));
+        reworded.prompt = "Something else".into();
+        assert!(
+            registry
+                .previous_agent_acceptance(origin, &reworded)
+                .is_err()
+        );
+        // Nor across lineages.
+        assert!(
+            registry
+                .previous_agent_acceptance(
+                    &Origin::Child {
+                        parent: crate::agent_execution::Lineage(relaunched)
+                    },
+                    &follow_up(owner_run_key(relaunched, "follow-up"))
+                )
+                .unwrap()
+                .is_none()
+        );
+    }
+
     #[test]
     fn a_message_waits_for_a_free_agent_slot_then_becomes_a_run() {
         use crate::agent_execution::mailbox::State as Mail;

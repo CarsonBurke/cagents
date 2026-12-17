@@ -321,3 +321,97 @@ fn the_persons_shell_acts_for_them_and_an_agents_terminal_inherits_its_standing(
     assert_eq!(pane.user_title.as_deref(), Some("Scratch"));
     assert_eq!(pane.agent_title, None);
 }
+
+/// The person runs `cagents agent spawn`, then `cagents agent send`, in a
+/// shell they opened: the follow-up is their own words, not a message from
+/// the shell, while an agent CLI running in that shell sends as its session.
+#[test]
+fn what_the_person_sends_from_their_shell_is_their_own() {
+    if isolated("host::agent_execution::tests::person_shell::what_the_person_sends_from_their_shell_is_their_own").is_some() {
+        return;
+    }
+    let (host, request, path) = fixture();
+    let project = path.parent().unwrap().join("project");
+    let shell = LaunchRecipe {
+        unset_environment: Default::default(),
+        program: "/bin/sh".into(),
+        arguments: vec![],
+        working_directory: project,
+        environment: Default::default(),
+    };
+    host.lock().unwrap().register_client(USER);
+    let mine = match process_request(
+        &host,
+        USER,
+        ClientRequest::Spawn {
+            session: TerminalSession {
+                owned_codex_listener: None,
+                recovery_origin: None,
+                predecessor: None,
+                id: TerminalId::new(),
+                launch: shell.clone(),
+                transcript_path: None,
+                resume_hint: None,
+                continuity: TerminalContinuity::RelaunchAvailable {
+                    recipe: shell,
+                    last_exit: None,
+                },
+            },
+            options: TerminalSpawnOptions::default(),
+        },
+    ) {
+        Ok((ServerResponse::Spawned { terminal }, _, _)) => terminal.session.id,
+        other => panic!("unexpected spawn reply {other:?}"),
+    };
+    let presented = |person| {
+        let mut authority = registry(&host)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .retained_agent_authority(mine)
+            .unwrap();
+        authority.presented_by(Arc::new(Presenter {
+            terminal: mine,
+            agents: vec![],
+            person,
+        }));
+        authority
+    };
+    let person = presented(true);
+    let started = submit(&host, &person, request).unwrap();
+    assert_eq!(settled(&host, started.run.id).state, State::Succeeded);
+    let send = |authority: &Authority, key: &str| {
+        let accepted = submit(
+            &host,
+            authority,
+            Submit {
+                name: None,
+                destination: Destination::Existing(started.agent.id),
+                prompt: "Carry on".into(),
+                idempotency_key: key.into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(settled(&host, accepted.run.id).state, State::Succeeded);
+    };
+    send(&person, "typed");
+    send(&presented(false), "from-an-agent");
+    let kept = |key: &str| {
+        registry(&host)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .submitted_request(&started.agent.origin, key)
+            .unwrap()
+            .is_some()
+    };
+    assert!(kept("typed"), "the person's key is kept as they gave it");
+    assert!(!kept(&crate::agent_execution::owner_run_key(mine, "typed")));
+    assert!(
+        kept(&crate::agent_execution::owner_run_key(
+            mine,
+            "from-an-agent"
+        )),
+        "an agent CLI in the shell sends as its session"
+    );
+}
