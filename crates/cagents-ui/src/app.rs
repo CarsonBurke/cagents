@@ -14713,13 +14713,11 @@ impl Cagents {
         let Some(CardRuntime::Repository(runtime)) = self.cards.get(&card) else {
             return;
         };
-        let intent = runtime.editor_completion_intent();
-        let pending = self
-            .lsp_contexts
-            .get_mut(&card)
-            .and_then(|state| state.context.attachment.reconcile_completion_intent(intent));
-        if let Some(request) = pending {
-            self.lsp.cancel(request);
+        if let Some(state) = self.lsp_contexts.get_mut(&card) {
+            state
+                .context
+                .attachment
+                .reconcile_runtime_completion(&mut self.lsp, runtime);
         }
     }
 
@@ -14781,10 +14779,19 @@ impl Cagents {
                         continue;
                     };
                     let attachment = &mut state.context.attachment;
-                    let _ = attachment.synchronize_change(&mut self.lsp, version, &edits, text);
                     if let Some(CardRuntime::Repository(runtime)) = self.cards.get_mut(&card) {
-                        runtime.set_editor_diagnostics(attachment.results.diagnostics.clone());
+                        attachment.synchronize_runtime_change(
+                            &mut self.lsp,
+                            runtime,
+                            version,
+                            &edits,
+                            text,
+                        );
                         runtime.dismiss_editor_results();
+                    } else if let Some(pending) =
+                        attachment.synchronize_change(&mut self.lsp, version, &edits, text)
+                    {
+                        self.lsp.cancel(pending);
                     }
                 }
                 LspIntent::Save { text } => {
@@ -15501,16 +15508,13 @@ impl Cagents {
             return Task::none();
         };
         match kind {
-            LspRequestKind::Completion => {
-                let request = self.lsp.request_completion(doc, at);
-                self.lsp_contexts
-                    .entry(card)
-                    .or_default()
-                    .context
-                    .attachment
-                    .completion_requested(request, at);
-                request
-            }
+            LspRequestKind::Completion => self
+                .lsp_contexts
+                .entry(card)
+                .or_default()
+                .context
+                .attachment
+                .request_completion_for(&mut self.lsp, doc, at),
             LspRequestKind::References => self.lsp.request_references(doc, at),
         };
         Task::none()
@@ -15532,10 +15536,8 @@ impl Cagents {
                 self.request_lsp(card, LspRequestKind::Completion)
             }
             Action::Hover(at) => {
-                if let Some(state) = self.lsp_contexts.get_mut(&card)
-                    && let Some(request) = state.context.attachment.take_hover_request()
-                {
-                    self.lsp.cancel(request);
+                if let Some(state) = self.lsp_contexts.get_mut(&card) {
+                    state.context.attachment.cancel_hover(&mut self.lsp);
                 }
                 if let Some(CardRuntime::Repository(runtime)) = self.cards.get_mut(&card) {
                     runtime.set_editor_hover(None, at);
@@ -15543,13 +15545,13 @@ impl Cagents {
                 if let Some(at) = at
                     && let Some(doc) = self.lsp_document(card)
                 {
-                    let request = self.lsp.request_hover(doc, at);
-                    self.lsp_contexts
+                    let _ = self
+                        .lsp_contexts
                         .entry(card)
                         .or_default()
                         .context
                         .attachment
-                        .hover_requested(request, at);
+                        .request_hover_for(&mut self.lsp, doc, at);
                 }
                 Task::none()
             }
