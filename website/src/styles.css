@@ -2866,12 +2866,35 @@ main:has(> .closing:last-child) + .footer {
   border-radius: 8px;
 }
 
-.a-title {
+/* Text too long for its line fades out over its last 24px, as the app's
+   does (OVERFLOW_FADE in crates/cagents-ui-kit), rather than ending in an
+   ellipsis. Only text that overflows fades: the fade is an animation on
+   the box's own scroll timeline, which is inactive while nothing overflows. */
+.a-title,
+.a-step span {
   flex: 1;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* A browser without scroll timelines keeps the ellipsis: run there, the
+   animation would fade every title, including those that fit. */
+@supports (animation-timeline: scroll()) {
+  .a-title,
+  .a-step span {
+    text-overflow: clip;
+    animation: a-fade-end 1ms linear both;
+    animation-timeline: scroll(self inline);
+  }
+}
+
+@keyframes a-fade-end {
+  from,
+  to {
+    mask-image: linear-gradient(to right, #000 calc(100% - 24px), transparent);
+  }
 }
 
 .a-selected {
@@ -3107,11 +3130,6 @@ main:has(> .closing:last-child) + .footer {
   align-items: center;
   min-width: 0;
   white-space: nowrap;
-}
-
-.a-step span {
-  overflow: hidden;
-  text-overflow: ellipsis;
 }
 
 .a-step-now {

@@ -47,7 +47,7 @@ const browser = await chromium.launch({ executablePath: process.env.CHROME || un
 try {
   await mkdir(new URL("renders/", site), { recursive: true });
   for (const [scheme, path] of Object.entries(HERO_RENDERS)) {
-    const context = await browser.newContext({ viewport: HERO_VIEWPORT, deviceScaleFactor: HERO_SCALE, colorScheme: scheme });
+    const context = await browser.newContext({ viewport: HERO_VIEWPORT, deviceScaleFactor: HERO_SCALE, colorScheme: scheme, reducedMotion: "reduce" });
     const page = await context.newPage();
     await page.goto(server.resolvedUrls.local[0]);
     await page.addStyleTag({ content: WINDOW_ONLY });
@@ -59,7 +59,10 @@ try {
     const [left, top] = [box.x, box.y].map((at) => Math.floor((at - 2) * HERO_SCALE) / HERO_SCALE);
     const [right, bottom] = [box.x + box.width, box.y + box.height].map((at) => Math.ceil((at + 2) * HERO_SCALE) / HERO_SCALE);
     const clip = { x: left, y: top, width: right - left, height: bottom - top };
-    const png = await page.screenshot({ type: "png", clip, fullPage: true, omitBackground: true, animations: "disabled", caret: "hide" });
+    // Animations stay on, since disabling them would drop the fade on text
+    // too long for its line, which runs on a scroll timeline. Reduced motion
+    // holds the window's spinners and cursor still, so each render is the same.
+    const png = await page.screenshot({ type: "png", clip, fullPage: true, omitBackground: true, caret: "hide" });
     await writeFile(new URL(path, site), await webp(png));
     await context.close();
     console.log(path);
