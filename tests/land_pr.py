@@ -250,11 +250,14 @@ class LandTests(unittest.TestCase):
         self.assertEqual(self.remote_head(), head)
         self.assertIn("landed #7", self.output)
 
-    def evidence_task(self, name, sides, host="buildhost"):
+    def evidence_task(self, name, sides, host="buildhost", built=None):
+        """sides: each side's checkout HEAD; built: the commit a side was
+        built from where it differs, a snapshot of uncommitted changes."""
         task = self.root / ".local/state/cev" / name
         (task / "shots").mkdir(parents=True)
         (task / "sources.tsv").write_text("".join(
-            f"{side}\t/checkout/{side}\t{head}\t{head}\n" for side, head in sides.items()))
+            f"{side}\t/checkout/{side}\t{head}\t{(built or {}).get(side, head)}\n"
+            for side, head in sides.items()))
         if host:
             (task / "host").write_text(host + "\n")
         return task
@@ -276,6 +279,9 @@ class LandTests(unittest.TestCase):
         self.evidence_task("stacked", {"before": head, "after": follow_up})
         self.evidence_task("other", {"before": base, "after": base})
         self.evidence_task("hostless", {"after": head}, host=None)
+        # Built from uncommitted changes on the PR's head, which never land.
+        snapshot = self.git(self.repo, "commit-tree", f"{head}^{{tree}}", "-p", head, "-m", "snapshot")
+        self.evidence_task("dirty", {"before": base, "after": head}, built={"after": snapshot})
         self.assertEqual(self.run_land(), 0, self.output)
         calls = (self.root / "evidence-calls").read_text().splitlines()
         self.assertEqual(calls, [f"--remote buildhost --task {busy} clean --if-idle",

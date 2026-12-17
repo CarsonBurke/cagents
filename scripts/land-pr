@@ -1075,7 +1075,10 @@ def merged_evidence_tasks(root, target):
     """(task directory, host) of this machine's remote native-evidence tasks
     that compared the PR landed at target: a side built from one of its
     commits, and every other side from main, so a task comparing against
-    another branch still being worked on stays."""
+    another branch still being worked on stays. A side counts by the commit
+    it was built from, which for a checkout with uncommitted changes is a
+    snapshot of them that never lands. Landing a PR stacked on another
+    lands that one's commits too, so its tasks go with it."""
     tasks = Path.home() / ".local/state/cev"
     try:
         candidates = sorted(path for path in tasks.iterdir() if path.is_dir() and not path.is_symlink())
@@ -1089,7 +1092,7 @@ def merged_evidence_tasks(root, target):
             sides = [line.split("\t") for line in (task / "sources.tsv").read_text().splitlines() if line]
         except (OSError, UnicodeDecodeError):
             continue
-        heads = [fields[2] for fields in sides if len(fields) >= 4]
+        heads = [fields[3] for fields in sides if len(fields) >= 4]
         if not host or not heads or len(heads) != len(sides) or not ours.intersection(heads):
             continue
         if all(head in ours or git(root, "merge-base", "--is-ancestor", head, f"refs/remotes/origin/{BASE}",

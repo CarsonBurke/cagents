@@ -368,6 +368,14 @@ class BuildDiskGuard(unittest.TestCase):
         # It is no reclaim: the build's and the background run stay the only ones.
         self.reap()
         self.assertEqual(len(self.recorded_calls(calls)), 2)
+        # The next refusal soon after reads the same report, made once.
+        again = subprocess.run(
+            [str(guard), str(self.root)], cwd=checkout,
+            env={**self.env, "CAGENTS_BUILD_FREE_FLOOR_GIB": str(10**9)},
+            capture_output=True, text=True, timeout=HANG_GUARD)
+        self.reap()
+        self.assertIn(f"what takes the space on {self.root}:\n     99 GiB  /stand-in/cev", again.stderr)
+        self.assertEqual(len(self.recorded_calls(Path(f"{calls}.usage"))), 1)
 
     def test_under_pressure_the_schedule_starts_nothing_more(self):
         guard, calls = self.stand_in_pruner()

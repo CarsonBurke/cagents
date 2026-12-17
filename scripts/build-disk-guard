@@ -356,14 +356,36 @@ if [ -n "$prune$pruner" ] && open7 "$state"; then
 fi
 # A refused build is not a compile error; say what fills the disk, so the
 # space can go to whoever can free it.
+# Whether the cached report of what takes the space is about this directory
+# and at most ten minutes old.
+fresh_usage() {
+    [ -n "$(find "$usage_report" -mmin -10 2>/dev/null)" ] && [ "$(head -n 1 -- "$usage_report")" = "$heading" ]
+}
+
 explain() {
     printf '%s: the disk is full, which says nothing about whether the sources compile; do not report this build as failing.\n' \
         "$program" >&2
     [ -n "$pruner" ] || return 0
     checkout=$(main_checkout)
-    printf '%s: what takes the space on %s:\n' "$program" "$directory" >&2
-    "$pruner" --usage "$directory" ${checkout:+--keep-checkout "$checkout"} --budget 15 \
-        </dev/null >&2 7>&- || :
+    # Every build refused while the disk stays full asks; one report, made
+    # at idle priority, answers them all for a few minutes.
+    usage_report=$pruner_state.usage
+    heading=$(printf '%s: what takes the space on %s:' "$program" "$directory")
+    if ! fresh_usage; then
+        (
+            exec 8>>"$usage_report.lock" 7>&-
+            flock -w 30 8 || exit 0
+            fresh_usage && exit 0
+            command -v ionice >/dev/null 2>&1 && low='ionice -c 3' || low=
+            { printf '%s\n' "$heading"
+              nice -n 19 $low "$pruner" --usage "$directory" ${checkout:+--keep-checkout "$checkout"} \
+                  --budget 15 </dev/null 2>&1; } >"$usage_report.$$" && mv -f -- "$usage_report.$$" "$usage_report"
+            rm -f -- "$usage_report.$$"
+        )
+    fi
+    if fresh_usage; then
+        cat -- "$usage_report" >&2
+    fi
     # The run under way has yet to finish; the one before it has.
     last=$(grep -h '^removed .* build directories' "$pruner_state.log" "$pruner_state.log.1" 2>/dev/null |
         head -n 1) || last=

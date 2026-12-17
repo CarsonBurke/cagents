@@ -1042,6 +1042,99 @@ sys.exit(pruner.main())
         self.assertTrue(mine.exists())
 
 
+    def worktrees_listed(self):
+        return subprocess.run(self.git + ["worktree", "list", "--porcelain"],
+                              capture_output=True, text=True, check=True).stdout
+
+    def test_a_worktree_named_as_the_routes_but_not_left_as_it_leaves_one_stays(self):
+        repository = self.repository()
+        worktrees = repository / ".worktrees"
+        route = self.checkout(repository, "gone", "tool")
+        # Somebody's own, on a branch, with work in progress.
+        branch = worktrees / "cev-foo-after"
+        subprocess.run(self.git + ["worktree", "add", "-q", "-b", "my-feature", str(branch)], check=True)
+        (branch / "wip.txt").write_text("work\n")
+        # Detached with no ref naming it, and detached at another commit than its ref's.
+        unnamed = worktrees / "cev-bar-tool"
+        subprocess.run(self.git + ["worktree", "add", "-q", "--detach", str(unnamed)], check=True)
+        moved = self.checkout(repository, "baz", "before")
+        subprocess.run(["git", "-C", str(moved), "-c", "user.name=t", "-c", "user.email=t@t",
+                        "commit", "-q", "--allow-empty", "-m", "mine"], check=True)
+        # The route's, but changed since, tracked, untracked or ignored.
+        changed = self.checkout(repository, "qux", "after")
+        (changed / "Cargo.toml").write_text("[workspace]\nmembers = []\n")
+        untracked = self.checkout(repository, "quux", "after")
+        (untracked / "notes.txt").write_text("notes\n")
+        ignored = self.checkout(repository, "corge", "after")
+        subprocess.run(self.git + ["config", "core.excludesFile", str(self.root / "excludes")], check=True)
+        (self.root / "excludes").write_text("secret.env\n")
+        (ignored / "secret.env").write_text("token\n")
+        self.settle()
+        output = self.reclaim("--keep-checkout", str(repository))
+        self.assertFalse(route.exists())
+        self.assertEqual(self.refs("gone"), [])
+        for path in (branch, unnamed, moved, changed, untracked, ignored):
+            self.assertTrue((path / "Cargo.toml").exists(), path)
+            self.assertIn(f"worktree {path}\n", self.worktrees_listed())
+        self.assertEqual((branch / "wip.txt").read_text(), "work\n")
+        self.assertEqual((ignored / "secret.env").read_text(), "token\n")
+        self.assertIn(f"keep {changed}: it holds changes to its commit", output)
+        self.assertEqual(self.refs("baz"), ["refs/native-evidence/baz/before"])
+
+    def test_a_reclaimed_task_takes_its_refs_even_without_checkouts(self):
+        repository = self.repository()
+        task = self.full_task(self.roots / "cev/task")
+        subprocess.run(self.git + ["update-ref", "refs/native-evidence/task/after", "HEAD"], check=True)
+        self.settle()
+        self.reclaim("--keep-checkout", str(repository))
+        self.assertFalse((task / "fixture-seed").exists())
+        self.assertEqual(self.refs("task"), [])
+
+    def test_a_checkout_that_cannot_move_puts_everything_back_as_it_was(self):
+        repository = self.repository()
+        task = self.full_task(self.roots / "cev/task")
+        checkout = self.checkout(repository, "task", "tool")
+        self.settle()
+        worktrees = repository / ".worktrees"
+        worktrees.chmod(0o555)
+        self.addCleanup(worktrees.chmod, 0o755)
+        output = self.reclaim("--keep-checkout", str(repository), status=1)
+        self.assertIn(f"keep {task}: could not move it aside", output)
+        self.assertTrue((task / "fixture-seed/home").exists())
+        self.assertEqual(sorted(os.listdir(self.roots / "cev")), ["task"])
+        self.assertEqual(self.refs("task"), ["refs/native-evidence/task/tool"])
+        # Git's record of it is as it was: unlocked, and a working worktree.
+        worktrees.chmod(0o755)
+        self.assertNotIn("locked", self.worktrees_listed())
+        subprocess.run(["git", "-C", str(checkout), "status", "-s"], check=True, capture_output=True)
+        self.reclaim("--keep-checkout", str(repository))
+        self.assertFalse(checkout.exists())
+        self.assertNotIn("cev-task-tool", self.worktrees_listed())
+
+    def test_the_next_run_finishes_an_interrupted_checkout_removal(self):
+        repository = self.repository()
+        renamed = self.checkout(repository, "gone", "tool")
+        locked_only = self.checkout(repository, "gone", "after")
+        ended = subprocess.Popen(["true"])
+        ended.wait()
+        for checkout in (renamed, locked_only):
+            admin = Path(subprocess.run(["git", "-C", str(checkout), "rev-parse", "--absolute-git-dir"],
+                                        capture_output=True, text=True, check=True).stdout.strip())
+            (admin / "locked").write_text(f"scripts/prune-build-dirs is removing this native-evidence "
+                                          f"checkout, process {ended.pid}\n")
+        aside = renamed.with_name(f".{renamed.name}.cagents-pruned-{ended.pid}")
+        renamed.rename(aside)
+        # The record outlives a prune while its checkout is renamed aside.
+        subprocess.run(self.git + ["worktree", "prune"], check=True)
+        self.assertIn(str(renamed), self.worktrees_listed())
+        self.settle()
+        output = self.reclaim("--keep-checkout", str(repository))
+        self.assertIn(f"removed {aside} (interrupted removal)", output)
+        self.assertFalse(aside.exists())
+        self.assertFalse(locked_only.exists())
+        self.assertNotIn("cev-gone-", self.worktrees_listed())
+        self.assertEqual(self.refs("gone"), [])
+
     def test_it_reports_what_takes_the_space(self):
         repository = self.repository()
         self.checkout(repository, "task", "tool")
