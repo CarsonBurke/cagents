@@ -381,7 +381,7 @@ explain() {
             fresh_usage && exit 0
             { printf '%s\n' "$heading"
               nice -n 19 $low "$pruner" --usage "$directory" ${checkout:+--keep-checkout "$checkout"} \
-                  --budget 15 </dev/null 2>&1; } >"$usage_report.$$" 2>/dev/null &&
+                  --budget 15 </dev/null 2>&1 || :; } >"$usage_report.$$" 2>/dev/null &&
                 mv -f -- "$usage_report.$$" "$usage_report" 2>/dev/null
         ) || :
         rm -f -- "$usage_report.$$" 2>/dev/null || :
