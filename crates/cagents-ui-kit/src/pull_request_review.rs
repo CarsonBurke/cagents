@@ -5255,6 +5255,7 @@ pub(crate) mod tests {
         selected.repository = GitHubRepoKey::new(host, None, "o", "r").unwrap();
         state.target = Some(selected);
         state.load = LoadState::Ready;
+        state.force_conversation = false;
 
         state.last_refresh = Some(Instant::now() - Duration::from_secs(10));
         let before = state.load_generation;
