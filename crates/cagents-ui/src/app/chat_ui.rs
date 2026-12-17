@@ -25454,7 +25454,8 @@ impl Cagents {
                         // A strip that stands for its only step opens and
                         // closes that step, as its own row does.
                         if runtime.strip_stands_for_step(turn)
-                            && let Some(item) = runtime.snapshot.items.get(turn.steps[0].index)
+                            && let Some(only) = runtime.strip_work(turn).into_iter().next()
+                            && let Some(item) = runtime.snapshot.items.get(only.index)
                         {
                             let row = runtime.row_target(item);
                             return self.handle_chat_action(Action::Toggle(target, row));
