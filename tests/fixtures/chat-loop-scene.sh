@@ -302,7 +302,8 @@ EOF
     shot footer-loop
     "$ne" drive key alt+i >/dev/null 2>&1
     wait_for 'Check the CI run' 10
-    press 'Check the CI run for main' && wait_for 'Runs ' 10
+    # The row itself, by its state: its Stop shares its title.
+    press 'Check the CI run for main.*details hidden' && wait_for 'Runs ' 10
     shot footer-loop-details
     # How often it runs, opened, gives its cron on hover.
     at=$(locate 'Every 30 min|Repeats|17,47')
