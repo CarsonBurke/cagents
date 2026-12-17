@@ -481,7 +481,7 @@ fn a_refused_key_drops_the_wake_without_dropping_the_registration() {
 struct UnreadChecksFail<'a>(&'a mut Journal);
 
 impl Attention for UnreadChecksFail<'_> {
-    fn latest_ordinal(&mut self) -> Result<i64, diesel::result::Error> {
+    fn latest_ordinal(&mut self) -> rusqlite::Result<i64> {
         self.0.latest_ordinal()
     }
 
@@ -489,12 +489,12 @@ impl Attention for UnreadChecksFail<'_> {
         &mut self,
         after: i64,
         through: i64,
-    ) -> Result<Vec<(i64, String)>, diesel::result::Error> {
+    ) -> rusqlite::Result<Vec<(i64, String)>> {
         self.0.unread_notices_since(after, through)
     }
 
-    fn unread_among(&mut self, _: &BTreeSet<i64>) -> Result<BTreeSet<i64>, diesel::result::Error> {
-        Err(diesel::result::Error::NotFound)
+    fn unread_among(&mut self, _: &BTreeSet<i64>) -> rusqlite::Result<BTreeSet<i64>> {
+        Err(rusqlite::Error::QueryReturnedNoRows)
     }
 }
 

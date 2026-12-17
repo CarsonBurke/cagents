@@ -471,20 +471,17 @@ impl Pending {
 
 /// What the wakes read of the attention journal.
 pub(super) trait Attention {
-    fn latest_ordinal(&mut self) -> Result<i64, diesel::result::Error>;
+    fn latest_ordinal(&mut self) -> rusqlite::Result<i64>;
     fn unread_notices_since(
         &mut self,
         after: i64,
         through: i64,
-    ) -> Result<Vec<(i64, String)>, diesel::result::Error>;
-    fn unread_among(
-        &mut self,
-        ordinals: &BTreeSet<i64>,
-    ) -> Result<BTreeSet<i64>, diesel::result::Error>;
+    ) -> rusqlite::Result<Vec<(i64, String)>>;
+    fn unread_among(&mut self, ordinals: &BTreeSet<i64>) -> rusqlite::Result<BTreeSet<i64>>;
 }
 
 impl Attention for Journal {
-    fn latest_ordinal(&mut self) -> Result<i64, diesel::result::Error> {
+    fn latest_ordinal(&mut self) -> rusqlite::Result<i64> {
         Journal::latest_ordinal(self)
     }
 
@@ -492,14 +489,11 @@ impl Attention for Journal {
         &mut self,
         after: i64,
         through: i64,
-    ) -> Result<Vec<(i64, String)>, diesel::result::Error> {
+    ) -> rusqlite::Result<Vec<(i64, String)>> {
         Journal::unread_notices_since(self, after, through)
     }
 
-    fn unread_among(
-        &mut self,
-        ordinals: &BTreeSet<i64>,
-    ) -> Result<BTreeSet<i64>, diesel::result::Error> {
+    fn unread_among(&mut self, ordinals: &BTreeSet<i64>) -> rusqlite::Result<BTreeSet<i64>> {
         Journal::unread_among(self, ordinals)
     }
 }
@@ -515,7 +509,7 @@ impl Wakes {
         finished: bool,
         watching: &Watching,
         mut send: impl FnMut(&Enrolment, Wake, Urgency) -> Result<(), Failure>,
-    ) -> Result<Vec<Enrolment>, diesel::result::Error> {
+    ) -> rusqlite::Result<Vec<Enrolment>> {
         let latest = journal.latest_ordinal()?;
         let Some(through) = self.through else {
             // Whatever is unread when the wakes start may already show on a

@@ -6,7 +6,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use diesel::{connection::SimpleConnection, prelude::*, sqlite::SqliteConnection};
+use rusqlite::{
+    Connection, OpenFlags, OptionalExtension, TransactionBehavior, params, params_from_iter,
+};
 use uuid::Uuid;
 
 use crate::{
@@ -25,102 +27,8 @@ const HAS_PREVIEW: &str =
 
 mod rollback;
 
-mod schema {
-    diesel::table! {
-        #[sql_name = "attention_notices"]
-        notices (session) {
-            session -> Text,
-            id -> Text,
-            event -> Text,
-            delivered -> Bool,
-            acknowledged -> Bool,
-            ordinal -> BigInt,
-            desktop_group -> Nullable<Text>,
-        }
-    }
-    diesel::table! {
-        seen (ordinal) {
-            session -> Text,
-            evidence -> Text,
-            ordinal -> BigInt,
-        }
-    }
-    diesel::table! {
-        attention_evidence (ordinal) {
-            session -> Text,
-            evidence -> Text,
-            ordinal -> BigInt,
-        }
-    }
-    diesel::table! {
-        owners (session) {
-            session -> Text,
-            window -> Text,
-            ordinal -> BigInt,
-        }
-    }
-    diesel::table! {
-        review_requests_seen (identity) {
-            identity -> Text,
-        }
-    }
-    diesel::table! {
-        portal_group_withdrawals (id) {
-            id -> Text,
-        }
-    }
-    diesel::table! {
-        review_watches (repository) {
-            repository -> Text,
-            watched -> BigInt,
-        }
-    }
-    diesel::table! {
-        review_notice_points (id) {
-            id -> Text,
-            point -> Text,
-        }
-    }
-    diesel::table! {
-        review_censuses (repository, viewer) {
-            repository -> Text,
-            viewer -> Text,
-            sequence -> BigInt,
-            census -> Text,
-        }
-    }
-    diesel::table! {
-        review_census_stamps (repository, viewer) {
-            repository -> Text,
-            viewer -> Text,
-            stamp -> Text,
-        }
-    }
-    diesel::table! {
-        retained_attention_turns (session) {
-            session -> Text,
-            actor -> Text,
-            generation -> BigInt,
-            outcome_through -> BigInt,
-        }
-    }
-    diesel::allow_tables_to_appear_in_same_query!(notices, seen, owners, review_requests_seen);
-}
-use schema::{
-    attention_evidence, notices, owners, portal_group_withdrawals, retained_attention_turns,
-    review_census_stamps, review_censuses, review_notice_points, review_requests_seen,
-    review_watches, seen,
-};
-
-// PRAGMAs describe the SQLite connection rather than application rows.
-#[derive(diesel::QueryableByName)]
-struct SchemaVersion {
-    #[diesel(sql_type = diesel::sql_types::Integer)]
-    user_version: i32,
-}
-
 /// A journal connection, with the notices it last decoded.
-pub(super) struct Journal(SqliteConnection, Option<Listed>);
+pub(super) struct Journal(Connection, Option<Listed>);
 
 #[derive(Debug, thiserror::Error)]
 pub(super) enum OpenError {
@@ -152,11 +60,9 @@ struct Listed {
 /// Every committed write changes this: `total_changes` counts rows this
 /// connection modified, and `data_version` changes when another connection
 /// commits. A rolled-back write still counts, which only costs a reread.
-#[derive(diesel::QueryableByName, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct Revision {
-    #[diesel(sql_type = diesel::sql_types::BigInt)]
     changes: i64,
-    #[diesel(sql_type = diesel::sql_types::BigInt)]
     data_version: i64,
 }
 
@@ -168,6 +74,18 @@ pub(super) struct Admission {
     pub withdraw_previous: bool,
 }
 
+fn placeholders(count: usize) -> String {
+    assert!(count > 0);
+    let mut sql = String::with_capacity(count * 2 - 1);
+    for index in 0..count {
+        if index > 0 {
+            sql.push(',');
+        }
+        sql.push('?');
+    }
+    sql
+}
+
 impl Journal {
     pub fn open(path: &Path) -> Result<Self, OpenError> {
         crate::secure_file::prepare_private_sqlite_file(path).map_err(OpenError::retryable)?;
@@ -177,30 +95,39 @@ impl Journal {
         let uri = url::Url::from_file_path(absolute).map_err(|()| {
             OpenError::Permanent("Notification journal path cannot be represented as a file URI")
         })?;
-        let mut connection =
-            SqliteConnection::establish(uri.as_str()).map_err(OpenError::retryable)?;
+        let mut connection = Connection::open_with_flags(
+            uri.as_str(),
+            OpenFlags::SQLITE_OPEN_READ_WRITE
+                | OpenFlags::SQLITE_OPEN_CREATE
+                | OpenFlags::SQLITE_OPEN_URI
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(OpenError::retryable)?;
         // Even the first read can contend with a WAL checkpoint on close.
         connection
-            .batch_execute("PRAGMA busy_timeout=1000;")
+            .execute_batch("PRAGMA busy_timeout=1000;")
             .map_err(OpenError::retryable)?;
-        let version: SchemaVersion = diesel::sql_query("PRAGMA user_version")
-            .get_result(&mut connection)
+        let version: i32 = connection
+            .pragma_query_value(None, "user_version", |row| row.get(0))
             .map_err(|error| {
                 OpenError::retryable(format!("Read notification journal schema version: {error}"))
             })?;
-        if version.user_version > 3 {
+        if version > 3 {
             return Err(OpenError::Permanent(
                 "Notification journal was created by a newer cagents version",
             ));
         }
         connection
-            .batch_execute("PRAGMA journal_mode=WAL;")
+            .execute_batch("PRAGMA journal_mode=WAL;")
             .map_err(OpenError::retryable)?;
         connection
-            .batch_execute("PRAGMA synchronous=FULL;")
+            .execute_batch("PRAGMA synchronous=FULL;")
             .map_err(OpenError::retryable)?;
-        connection.immediate_transaction(|connection| {
-            connection.batch_execute("CREATE TABLE IF NOT EXISTS notices (
+        let tx = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(OpenError::retryable)?;
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS notices (
                 session TEXT PRIMARY KEY, id TEXT NOT NULL, event TEXT NOT NULL,
                 delivered INTEGER NOT NULL, acknowledged INTEGER NOT NULL,
                 ordinal INTEGER NOT NULL);
@@ -223,10 +150,12 @@ impl Journal {
             CREATE TABLE IF NOT EXISTS retained_attention_turns (
                 session TEXT PRIMARY KEY, actor TEXT NOT NULL, generation INTEGER NOT NULL,
                 outcome_through INTEGER NOT NULL);
-            PRAGMA user_version=3;")?;
-            rollback::install(connection)?;
-            prune_acknowledged(connection, 0)
-        }).map_err(OpenError::retryable)?;
+            PRAGMA user_version=3;",
+        )
+        .map_err(OpenError::retryable)?;
+        rollback::install(&tx).map_err(OpenError::retryable)?;
+        prune_acknowledged(&tx, 0).map_err(OpenError::retryable)?;
+        tx.commit().map_err(OpenError::retryable)?;
         Ok(Self(connection, None))
     }
 
@@ -239,16 +168,21 @@ impl Journal {
         let mut url = url::Url::from_file_path(absolute)
             .map_err(|()| "Notification journal path cannot be represented as a file URI")?;
         url.query_pairs_mut().append_pair("mode", "ro");
-        let mut connection =
-            SqliteConnection::establish(url.as_str()).map_err(|error| error.to_string())?;
-        if !rollback::has_durable_notices(&mut connection).map_err(|error| error.to_string())? {
+        let connection = Connection::open_with_flags(
+            url.as_str(),
+            OpenFlags::SQLITE_OPEN_READ_ONLY
+                | OpenFlags::SQLITE_OPEN_URI
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(|error| error.to_string())?;
+        if !rollback::has_durable_notices(&connection).map_err(|error| error.to_string())? {
             // A reader can arrive before the broker has upgraded the journal.
             connection
-                .batch_execute("CREATE TEMP VIEW attention_notices AS SELECT * FROM main.notices")
+                .execute_batch("CREATE TEMP VIEW attention_notices AS SELECT * FROM main.notices")
                 .map_err(|error| error.to_string())?;
         }
         connection
-            .batch_execute("PRAGMA query_only=ON; PRAGMA busy_timeout=100;")
+            .execute_batch("PRAGMA query_only=ON; PRAGMA busy_timeout=100;")
             .map_err(|error| error.to_string())?;
         Ok(Self(connection, None))
     }
@@ -257,29 +191,43 @@ impl Journal {
         &mut self,
         cutoffs: &BTreeMap<TerminalId, i64>,
     ) -> Result<BTreeMap<Uuid, TerminalId>, String> {
+        if cutoffs.is_empty() {
+            return Ok(BTreeMap::new());
+        }
         // Probe the primary keys. An acknowledged filter in SQL can lead
         // SQLite to scan the full attention index for this small page.
-        let rows = notices::table
-            .filter(notices::session.eq_any(cutoffs.keys().map(ToString::to_string)))
-            .select((
-                notices::session,
-                notices::id,
-                notices::acknowledged,
-                notices::ordinal,
-            ))
-            .load::<(String, String, bool, i64)>(&mut self.0)
-            .map_err(|error| error.to_string())?;
+        let keys: Vec<String> = cutoffs.keys().map(ToString::to_string).collect();
         let mut ids = BTreeMap::new();
-        for (session, id, acknowledged, ordinal) in rows {
-            if acknowledged {
-                continue;
-            }
-            let session = session
-                .parse::<TerminalId>()
+        for batch in keys.chunks(QUERY_BATCH) {
+            let sql = format!(
+                "SELECT session, id, acknowledged, ordinal FROM attention_notices \
+                 WHERE session IN ({})",
+                placeholders(batch.len())
+            );
+            let mut stmt = self.0.prepare(&sql).map_err(|error| error.to_string())?;
+            let rows = stmt
+                .query_map(params_from_iter(batch.iter()), |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, bool>(2)?,
+                        row.get::<_, i64>(3)?,
+                    ))
+                })
+                .map_err(|error| error.to_string())?
+                .collect::<rusqlite::Result<Vec<_>>>()
                 .map_err(|error| error.to_string())?;
-            if ordinal <= cutoffs[&session] {
-                let id = id.parse::<Uuid>().map_err(|error| error.to_string())?;
-                ids.insert(id, session);
+            for (session, id, acknowledged, ordinal) in rows {
+                if acknowledged {
+                    continue;
+                }
+                let session = session
+                    .parse::<TerminalId>()
+                    .map_err(|error| error.to_string())?;
+                if ordinal <= cutoffs[&session] {
+                    let id = id.parse::<Uuid>().map_err(|error| error.to_string())?;
+                    ids.insert(id, session);
+                }
             }
         }
         Ok(ids)
@@ -292,20 +240,30 @@ impl Journal {
         if ids.is_empty() {
             return Ok(());
         }
-        self.0
-            .transaction::<_, diesel::result::Error, _>(|db| {
-                let rows = diesel::update(
-                    notices::table.filter(notices::id.eq_any(ids.keys().map(ToString::to_string))),
-                )
-                .set((notices::acknowledged.eq(true), notices::delivered.eq(true)))
-                .returning((notices::session, notices::id))
-                .load::<(String, String)>(db)?;
-                for (session, id) in rows {
-                    remember_notice_withdrawal(db, &session, &id)?;
-                }
-                prune_acknowledged(db, 0)
-            })
-            .map_err(|error| error.to_string())
+        let keys: Vec<String> = ids.keys().map(ToString::to_string).collect();
+        let tx = self.0.transaction().map_err(|error| error.to_string())?;
+        for batch in keys.chunks(QUERY_BATCH) {
+            let sql = format!(
+                "UPDATE attention_notices SET acknowledged = 1, delivered = 1 \
+                 WHERE id IN ({}) RETURNING session, id",
+                placeholders(batch.len())
+            );
+            let rows = {
+                let mut stmt = tx.prepare(&sql).map_err(|error| error.to_string())?;
+                stmt.query_map(params_from_iter(batch.iter()), |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+                .map_err(|error| error.to_string())?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(|error| error.to_string())?
+            };
+            for (session, id) in rows {
+                remember_notice_withdrawal(&tx, &session, &id)
+                    .map_err(|error| error.to_string())?;
+            }
+        }
+        prune_acknowledged(&tx, 0).map_err(|error| error.to_string())?;
+        tx.commit().map_err(|error| error.to_string())
     }
 
     /// Lifecycle reconciliation walks oldest-first pages independently of the snapshot.
@@ -314,19 +272,27 @@ impl Journal {
         after: i64,
         through: i64,
     ) -> Result<Vec<(i64, TerminalId, Uuid)>, String> {
-        notices::table
-            .filter(notices::acknowledged.eq(false))
-            .filter(notices::ordinal.gt(after))
-            .filter(notices::ordinal.le(through))
-            .filter(diesel::dsl::sql::<diesel::sql_types::Bool>(
-                "instr(session, ':') = 0",
-            ))
-            .order(notices::ordinal.asc())
-            .limit(MAX_SESSIONS)
-            .select((notices::ordinal, notices::session, notices::id))
-            .load::<(i64, String, String)>(&mut self.0)
+        let mut stmt = self
+            .0
+            .prepare(
+                "SELECT ordinal, session, id FROM attention_notices \
+                 WHERE acknowledged = 0 AND ordinal > ?1 AND ordinal <= ?2 \
+                   AND instr(session, ':') = 0 \
+                 ORDER BY ordinal ASC LIMIT ?3",
+            )
+            .map_err(|error| error.to_string())?;
+        let rows = stmt
+            .query_map(params![after, through, MAX_SESSIONS], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })
             .map_err(|error| error.to_string())?
-            .into_iter()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|error| error.to_string())?;
+        rows.into_iter()
             .map(|(ordinal, session, id)| {
                 let session = session
                     .parse::<TerminalId>()
@@ -343,10 +309,23 @@ impl Journal {
         mut visit: impl FnMut(TerminalId, Event),
     ) -> Result<(), String> {
         for batch in sessions.chunks(QUERY_BATCH) {
-            let rows = notices::table
-                .filter(notices::session.eq_any(batch.iter().map(ToString::to_string)))
-                .select((notices::session, notices::event, notices::acknowledged))
-                .load::<(String, String, bool)>(&mut self.0)
+            let keys: Vec<String> = batch.iter().map(ToString::to_string).collect();
+            let sql = format!(
+                "SELECT session, event, acknowledged FROM attention_notices \
+                 WHERE session IN ({})",
+                placeholders(keys.len())
+            );
+            let mut stmt = self.0.prepare(&sql).map_err(|error| error.to_string())?;
+            let rows = stmt
+                .query_map(params_from_iter(keys.iter()), |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, bool>(2)?,
+                    ))
+                })
+                .map_err(|error| error.to_string())?
+                .collect::<rusqlite::Result<Vec<_>>>()
                 .map_err(|error| error.to_string())?;
             for (session, event, acknowledged) in rows {
                 if !acknowledged {
@@ -367,10 +346,11 @@ impl Journal {
         Self::open_reader(path)?.list()
     }
 
-    pub(super) fn latest_ordinal(&mut self) -> Result<i64, diesel::result::Error> {
-        notices::table
-            .select(diesel::dsl::max(notices::ordinal))
-            .first::<Option<i64>>(&mut self.0)
+    pub(super) fn latest_ordinal(&mut self) -> rusqlite::Result<i64> {
+        self.0
+            .query_row("SELECT max(ordinal) FROM attention_notices", [], |row| {
+                row.get::<_, Option<i64>>(0)
+            })
             .map(Option::unwrap_or_default)
     }
 
@@ -378,15 +358,14 @@ impl Journal {
         &mut self,
         after: i64,
         through: i64,
-    ) -> Result<Vec<String>, diesel::result::Error> {
-        notices::table
-            .filter(notices::acknowledged.eq(false))
-            .filter(notices::ordinal.gt(after))
-            .filter(notices::ordinal.le(through))
-            .order(notices::ordinal.desc())
-            .select(notices::event)
-            .limit(MAX_SESSIONS)
-            .load(&mut self.0)
+    ) -> rusqlite::Result<Vec<String>> {
+        let mut stmt = self.0.prepare(
+            "SELECT event FROM attention_notices \
+             WHERE acknowledged = 0 AND ordinal > ?1 AND ordinal <= ?2 \
+             ORDER BY ordinal DESC LIMIT ?3",
+        )?;
+        stmt.query_map(params![after, through, MAX_SESSIONS], |row| row.get(0))?
+            .collect()
     }
 
     /// Like [`Self::unread_events_since`], with each notice's ordinal.
@@ -394,15 +373,16 @@ impl Journal {
         &mut self,
         after: i64,
         through: i64,
-    ) -> Result<Vec<(i64, String)>, diesel::result::Error> {
-        notices::table
-            .filter(notices::acknowledged.eq(false))
-            .filter(notices::ordinal.gt(after))
-            .filter(notices::ordinal.le(through))
-            .order(notices::ordinal.desc())
-            .select((notices::ordinal, notices::event))
-            .limit(MAX_SESSIONS)
-            .load(&mut self.0)
+    ) -> rusqlite::Result<Vec<(i64, String)>> {
+        let mut stmt = self.0.prepare(
+            "SELECT ordinal, event FROM attention_notices \
+             WHERE acknowledged = 0 AND ordinal > ?1 AND ordinal <= ?2 \
+             ORDER BY ordinal DESC LIMIT ?3",
+        )?;
+        stmt.query_map(params![after, through, MAX_SESSIONS], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })?
+        .collect()
     }
 
     /// Which of `ordinals` are notices still unread. A retired notice is
@@ -410,39 +390,42 @@ impl Journal {
     pub(super) fn unread_among(
         &mut self,
         ordinals: &std::collections::BTreeSet<i64>,
-    ) -> Result<std::collections::BTreeSet<i64>, diesel::result::Error> {
+    ) -> rusqlite::Result<std::collections::BTreeSet<i64>> {
         let mut unread = std::collections::BTreeSet::new();
         let ordinals: Vec<i64> = ordinals.iter().copied().collect();
         // Within SQLite's bound-parameter limit.
         for chunk in ordinals.chunks(500) {
-            unread.extend(
-                notices::table
-                    .filter(notices::acknowledged.eq(false))
-                    .filter(notices::ordinal.eq_any(chunk))
-                    .select(notices::ordinal)
-                    .load::<i64>(&mut self.0)?,
+            let sql = format!(
+                "SELECT ordinal FROM attention_notices \
+                 WHERE acknowledged = 0 AND ordinal IN ({})",
+                placeholders(chunk.len())
             );
+            let mut stmt = self.0.prepare(&sql)?;
+            for ordinal in stmt.query_map(params_from_iter(chunk.iter()), |row| row.get(0))? {
+                unread.insert(ordinal?);
+            }
         }
         Ok(unread)
     }
 
     pub fn remember_review_watch(&mut self, repository: &str, seconds: i64) -> Result<(), String> {
-        diesel::sql_query(
-            "INSERT INTO review_watches(repository,watched) VALUES (?1,?2)
-             ON CONFLICT(repository) DO UPDATE SET watched=MAX(watched,excluded.watched)",
-        )
-        .bind::<diesel::sql_types::Text, _>(repository)
-        .bind::<diesel::sql_types::BigInt, _>(seconds)
-        .execute(&mut self.0)
-        .map(|_| ())
-        .map_err(|error| error.to_string())
+        self.0
+            .execute(
+                "INSERT INTO review_watches(repository,watched) VALUES (?1,?2)
+                 ON CONFLICT(repository) DO UPDATE SET watched=MAX(watched,excluded.watched)",
+                params![repository, seconds],
+            )
+            .map(|_| ())
+            .map_err(|error| error.to_string())
     }
 
     pub fn last_review_watch(&mut self, repository: &str) -> Result<Option<i64>, String> {
-        review_watches::table
-            .find(repository)
-            .select(review_watches::watched)
-            .first(&mut self.0)
+        self.0
+            .query_row(
+                "SELECT watched FROM review_watches WHERE repository = ?1",
+                [repository],
+                |row| row.get(0),
+            )
             .optional()
             .map_err(|error| error.to_string())
     }
@@ -452,10 +435,12 @@ impl Journal {
         repository: &str,
         viewer: &str,
     ) -> Result<Option<Census>, String> {
-        review_censuses::table
-            .find((repository, viewer))
-            .select(review_censuses::census)
-            .first::<String>(&mut self.0)
+        self.0
+            .query_row(
+                "SELECT census FROM review_censuses WHERE repository = ?1 AND viewer = ?2",
+                params![repository, viewer],
+                |row| row.get::<_, String>(0),
+            )
             .optional()
             .map_err(|error| error.to_string())?
             .map(|value| serde_json::from_str(&value).map_err(|error| error.to_string()))
@@ -468,10 +453,12 @@ impl Journal {
         repository: &str,
         viewer: &str,
     ) -> Result<Option<ScanPoint>, String> {
-        review_census_stamps::table
-            .find((repository, viewer))
-            .select(review_census_stamps::stamp)
-            .first::<String>(&mut self.0)
+        self.0
+            .query_row(
+                "SELECT stamp FROM review_census_stamps WHERE repository = ?1 AND viewer = ?2",
+                params![repository, viewer],
+                |row| row.get::<_, String>(0),
+            )
             .optional()
             .map_err(|error| error.to_string())?
             .map(|value| serde_json::from_str(&value).map_err(|error| error.to_string()))
@@ -499,52 +486,56 @@ impl Journal {
             })
             .transpose()
             .map_err(|error| error.to_string())?;
-        self.0
-            .transaction::<_, diesel::result::Error, _>(|connection| {
-                if let Some((repository, viewer, stamp, value)) = acceptance {
-                    diesel::insert_into(review_census_stamps::table)
-                        .values((
-                            review_census_stamps::repository.eq(repository),
-                            review_census_stamps::viewer.eq(viewer),
-                            review_census_stamps::stamp.eq(&stamp),
-                        ))
-                        .on_conflict((review_census_stamps::repository, review_census_stamps::viewer))
-                        .do_update()
-                        .set(review_census_stamps::stamp.eq(&stamp))
-                        .execute(connection)?;
-                    diesel::sql_query(
-                        "INSERT INTO review_censuses(repository,viewer,sequence,census)
-                         VALUES (?1,?2,(SELECT coalesce(max(sequence),0)+1 FROM review_censuses),?3)
-                         ON CONFLICT(repository,viewer) DO UPDATE
-                         SET sequence=excluded.sequence,census=excluded.census",
-                    )
-                    .bind::<diesel::sql_types::Text, _>(repository)
-                    .bind::<diesel::sql_types::Text, _>(viewer)
-                    .bind::<diesel::sql_types::Text, _>(value)
-                    .execute(connection)?;
-                    diesel::sql_query(
-                        "DELETE FROM review_censuses WHERE sequence IN
-                         (SELECT sequence FROM review_censuses ORDER BY sequence DESC LIMIT -1 OFFSET 256)",
-                    )
-                    .execute(connection)?;
-                }
-                let mut committed = Vec::with_capacity(ids.len());
-                for id in ids {
-                    if acknowledge_notice(connection, id)?.is_some() {
-                        committed.push(id);
-                    }
-                }
-                Ok(committed)
-            })
-            .map_err(|error| error.to_string())
+        let tx = self.0.transaction().map_err(|error| error.to_string())?;
+        if let Some((repository, viewer, stamp, value)) = acceptance {
+            tx.execute(
+                "INSERT INTO review_census_stamps(repository, viewer, stamp)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(repository, viewer) DO UPDATE SET stamp = excluded.stamp",
+                params![repository, viewer, &stamp],
+            )
+            .map_err(|error| error.to_string())?;
+            tx.execute(
+                "INSERT INTO review_censuses(repository,viewer,sequence,census)
+                 VALUES (?1,?2,(SELECT coalesce(max(sequence),0)+1 FROM review_censuses),?3)
+                 ON CONFLICT(repository,viewer) DO UPDATE
+                 SET sequence=excluded.sequence,census=excluded.census",
+                params![repository, viewer, value],
+            )
+            .map_err(|error| error.to_string())?;
+            tx.execute(
+                "DELETE FROM review_censuses WHERE sequence IN
+                 (SELECT sequence FROM review_censuses ORDER BY sequence DESC LIMIT -1 OFFSET 256)",
+                [],
+            )
+            .map_err(|error| error.to_string())?;
+        }
+        let mut committed = Vec::with_capacity(ids.len());
+        for id in ids {
+            if acknowledge_notice(&tx, id)
+                .map_err(|error| error.to_string())?
+                .is_some()
+            {
+                committed.push(id);
+            }
+        }
+        tx.commit().map_err(|error| error.to_string())?;
+        Ok(committed)
     }
 
     pub fn review_points(&mut self) -> Result<std::collections::HashMap<Uuid, ScanPoint>, String> {
-        review_notice_points::table
-            .select((review_notice_points::id, review_notice_points::point))
-            .load::<(String, String)>(&mut self.0)
+        let mut stmt = self
+            .0
+            .prepare("SELECT id, point FROM review_notice_points")
+            .map_err(|error| error.to_string())?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
             .map_err(|error| error.to_string())?
-            .into_iter()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|error| error.to_string())?;
+        rows.into_iter()
             .map(|(id, point)| {
                 Ok((
                     Uuid::parse_str(&id).map_err(|error| error.to_string())?,
@@ -566,17 +557,23 @@ impl Journal {
         if result.is_none() {
             // The same immutable request can receive newer positive evidence
             // without resetting its existing delivery or acknowledgement.
-            let id = notices::table
-                .find(key)
-                .select(notices::id)
-                .first::<String>(&mut self.0)
+            let id = self
+                .0
+                .query_row(
+                    "SELECT id FROM attention_notices WHERE session = ?1",
+                    [&key],
+                    |row| row.get::<_, String>(0),
+                )
                 .optional()
                 .map_err(|error| error.to_string())?;
             if let Some(id) = id {
-                let previous = review_notice_points::table
-                    .find(&id)
-                    .select(review_notice_points::point)
-                    .first::<String>(&mut self.0)
+                let previous = self
+                    .0
+                    .query_row(
+                        "SELECT point FROM review_notice_points WHERE id = ?1",
+                        [&id],
+                        |row| row.get::<_, String>(0),
+                    )
                     .optional()
                     .map_err(|error| error.to_string())?
                     .map(|stored| serde_json::from_str::<ScanPoint>(&stored))
@@ -587,15 +584,12 @@ impl Journal {
                     .is_none_or(|old| old != point && old.precedes_census(point))
                 {
                     let value = serde_json::to_string(point).map_err(|error| error.to_string())?;
-                    diesel::insert_into(review_notice_points::table)
-                        .values((
-                            review_notice_points::id.eq(&id),
-                            review_notice_points::point.eq(&value),
-                        ))
-                        .on_conflict(review_notice_points::id)
-                        .do_update()
-                        .set(review_notice_points::point.eq(&value))
-                        .execute(&mut self.0)
+                    self.0
+                        .execute(
+                            "INSERT INTO review_notice_points(id, point) VALUES (?1, ?2)
+                             ON CONFLICT(id) DO UPDATE SET point = excluded.point",
+                            params![&id, &value],
+                        )
                         .map_err(|error| error.to_string())?;
                 }
             }
@@ -640,129 +634,161 @@ impl Journal {
         let session = event.target().storage_key();
         let evidence = serde_json::to_string(&event.evidence).map_err(|error| error.to_string())?;
         let serialized = serde_json::to_string(&event).map_err(|error| error.to_string())?;
-        let result = self
-            .0
-            .transaction::<_, diesel::result::Error, _>(|connection| {
-                if let Some((actor, sequence)) = &retained
-                    && retained_attention_turns::table
-                        .find(&session)
-                        .filter(retained_attention_turns::actor.eq(actor))
-                        .filter(retained_attention_turns::outcome_through.ge(*sequence))
-                        .select(retained_attention_turns::generation)
-                        .first::<i64>(connection)
-                        .optional()?
-                        .is_some()
-                {
-                    return Ok(None);
-                }
-                if let Target::PullRequest(request) = &event.target {
-                    // Immutable review identity outlives bounded payloads and
-                    // dismissal; every new request node receives its own alert.
-                    debug_assert!(request.validate().is_ok());
-                    let inserted = diesel::insert_into(review_requests_seen::table)
-                        .values(review_requests_seen::identity.eq(&session))
-                        .on_conflict_do_nothing()
-                        .execute(connection)?;
-                    if inserted == 0 {
-                        return Err(diesel::result::Error::RollbackTransaction);
-                    }
-                }
-                let ordinal = diesel::insert_into(seen::table)
-                    .values((seen::session.eq(&session), seen::evidence.eq(&evidence)))
-                    .on_conflict_do_nothing()
-                    .returning(seen::ordinal)
-                    .get_result::<i64>(connection)
-                    .optional()?;
-                let Some(ordinal) = ordinal else {
-                    if matches!(event.target, Target::SessionInbox(_)) {
-                        // Same arrival, potentially a successor terminal. Keep
-                        // notice identity/dismissal/delivery; refresh routing
-                        // metadata without publishing the backlog again.
-                        diesel::update(notices::table.find(&session))
-                            .set(notices::event.eq(&serialized))
-                            .execute(connection)?;
-                        if let Some(source) = event.source_session()
-                            && let Some(window) = owners::table
-                                .find(source.to_string())
-                                .select(owners::window)
-                                .first::<String>(connection)
-                                .optional()?
-                        {
-                            remember_owner(connection, &session, &window)?;
-                        }
-                        return Ok(None);
-                    }
-                    return Err(diesel::result::Error::RollbackTransaction);
-                };
-                if admission.withdraw_previous
-                    && !acknowledged
-                    && let Some(previous) = notices::table
-                        .find(&session)
-                        .select(notices::id)
-                        .first::<String>(connection)
-                        .optional()?
-                {
-                    remember_notice_withdrawal(connection, &session, &previous)?;
-                }
-                let owner = event
-                    .source_session()
-                    .map(|id| id.to_string())
-                    .unwrap_or_else(|| session.clone());
-                let window = owners::table
-                    .find(&owner)
-                    .select(owners::window)
-                    .first::<String>(connection)
-                    .optional()?;
-                if let Some(window) = &window {
-                    remember_owner(connection, &session, window)?;
-                }
-                let notice = Notice {
-                    id: Uuid::new_v4(),
-                    event,
-                    delivered: suppressed || acknowledged,
-                    acknowledged,
-                    window,
-                };
-                let values = (
-                    notices::id.eq(notice.id.to_string()),
-                    notices::event.eq(&serialized),
-                    notices::delivered.eq(notice.delivered),
-                    notices::acknowledged.eq(notice.acknowledged),
-                    notices::ordinal.eq(ordinal),
-                    notices::desktop_group
-                        .eq(super::batching::desktop_id_for_key(&session).to_string()),
-                );
-                let insert = diesel::insert_into(notices::table)
-                    .values((notices::session.eq(&session), values.clone()));
-                let written = if acknowledged {
-                    // Keep settled evidence without replacing a newer notice.
-                    insert.on_conflict_do_nothing().execute(connection)?
-                } else {
-                    insert
-                        .on_conflict(notices::session)
-                        .do_update()
-                        .set(values)
-                        .execute(connection)?
-                };
-                if let Some(point) = point.filter(|_| written != 0) {
-                    diesel::insert_into(review_notice_points::table)
-                        .values((
-                            review_notice_points::id.eq(notice.id.to_string()),
-                            review_notice_points::point.eq(point),
-                        ))
-                        .execute(connection)?;
-                }
-                prune_other_targets(connection, admission.withdraw_previous)?;
-                if acknowledged && written != 0 {
-                    prune_acknowledged(connection, 0)?;
-                }
-                prune_owners(connection)?;
-                Ok((written != 0 && !admission.superseded).then_some(notice))
-            });
-        match result {
-            Err(diesel::result::Error::RollbackTransaction) => Ok(None),
-            other => other.map_err(|error| error.to_string()),
+        let tx = self.0.transaction().map_err(|error| error.to_string())?;
+        if let Some((actor, sequence)) = &retained
+            && tx
+                .query_row(
+                    "SELECT generation FROM retained_attention_turns \
+                     WHERE session = ?1 AND actor = ?2 AND outcome_through >= ?3",
+                    params![&session, actor, *sequence],
+                    |row| row.get::<_, i64>(0),
+                )
+                .optional()
+                .map_err(|error| error.to_string())?
+                .is_some()
+        {
+            return Ok(None);
         }
+        if let Target::PullRequest(request) = &event.target {
+            // Immutable review identity outlives bounded payloads and
+            // dismissal; every new request node receives its own alert.
+            debug_assert!(request.validate().is_ok());
+            let inserted = tx
+                .execute(
+                    "INSERT INTO review_requests_seen(identity) VALUES (?1) ON CONFLICT DO NOTHING",
+                    [&session],
+                )
+                .map_err(|error| error.to_string())?;
+            if inserted == 0 {
+                return Ok(None);
+            }
+        }
+        let ordinal = tx
+            .query_row(
+                "INSERT INTO seen(session, evidence) VALUES (?1, ?2) \
+                 ON CONFLICT DO NOTHING RETURNING ordinal",
+                params![&session, &evidence],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()
+            .map_err(|error| error.to_string())?;
+        let Some(ordinal) = ordinal else {
+            if matches!(event.target, Target::SessionInbox(_)) {
+                // Same arrival, potentially a successor terminal. Keep
+                // notice identity/dismissal/delivery; refresh routing
+                // metadata without publishing the backlog again.
+                tx.execute(
+                    "UPDATE attention_notices SET event = ?1 WHERE session = ?2",
+                    params![&serialized, &session],
+                )
+                .map_err(|error| error.to_string())?;
+                if let Some(source) = event.source_session()
+                    && let Some(window) = tx
+                        .query_row(
+                            "SELECT window FROM owners WHERE session = ?1",
+                            [source.to_string()],
+                            |row| row.get::<_, String>(0),
+                        )
+                        .optional()
+                        .map_err(|error| error.to_string())?
+                {
+                    remember_owner(&tx, &session, &window).map_err(|error| error.to_string())?;
+                }
+                tx.commit().map_err(|error| error.to_string())?;
+            }
+            return Ok(None);
+        };
+        if admission.withdraw_previous
+            && !acknowledged
+            && let Some(previous) = tx
+                .query_row(
+                    "SELECT id FROM attention_notices WHERE session = ?1",
+                    [&session],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()
+                .map_err(|error| error.to_string())?
+        {
+            remember_notice_withdrawal(&tx, &session, &previous)
+                .map_err(|error| error.to_string())?;
+        }
+        let owner = event
+            .source_session()
+            .map(|id| id.to_string())
+            .unwrap_or_else(|| session.clone());
+        let window = tx
+            .query_row(
+                "SELECT window FROM owners WHERE session = ?1",
+                [&owner],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(|error| error.to_string())?;
+        if let Some(window) = &window {
+            remember_owner(&tx, &session, window).map_err(|error| error.to_string())?;
+        }
+        let notice = Notice {
+            id: Uuid::new_v4(),
+            event,
+            delivered: suppressed || acknowledged,
+            acknowledged,
+            window,
+        };
+        let desktop_group = super::batching::desktop_id_for_key(&session).to_string();
+        let notice_id = notice.id.to_string();
+        let written = if acknowledged {
+            // Keep settled evidence without replacing a newer notice.
+            tx.execute(
+                "INSERT INTO attention_notices(session, id, event, delivered, acknowledged, ordinal, desktop_group) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) ON CONFLICT DO NOTHING",
+                params![
+                    &session,
+                    &notice_id,
+                    &serialized,
+                    notice.delivered,
+                    notice.acknowledged,
+                    ordinal,
+                    &desktop_group,
+                ],
+            )
+            .map_err(|error| error.to_string())?
+        } else {
+            tx.execute(
+                "INSERT INTO attention_notices(session, id, event, delivered, acknowledged, ordinal, desktop_group) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
+                 ON CONFLICT(session) DO UPDATE SET \
+                    id = excluded.id, \
+                    event = excluded.event, \
+                    delivered = excluded.delivered, \
+                    acknowledged = excluded.acknowledged, \
+                    ordinal = excluded.ordinal, \
+                    desktop_group = excluded.desktop_group",
+                params![
+                    &session,
+                    &notice_id,
+                    &serialized,
+                    notice.delivered,
+                    notice.acknowledged,
+                    ordinal,
+                    &desktop_group,
+                ],
+            )
+            .map_err(|error| error.to_string())?
+        };
+        if let Some(point) = point.filter(|_| written != 0) {
+            tx.execute(
+                "INSERT INTO review_notice_points(id, point) VALUES (?1, ?2)",
+                params![&notice_id, point],
+            )
+            .map_err(|error| error.to_string())?;
+        }
+        prune_other_targets(&tx, admission.withdraw_previous).map_err(|error| error.to_string())?;
+        if acknowledged && written != 0 {
+            prune_acknowledged(&tx, 0).map_err(|error| error.to_string())?;
+        }
+        prune_owners(&tx).map_err(|error| error.to_string())?;
+        tx.commit().map_err(|error| error.to_string())?;
+        Ok((written != 0 && !admission.superseded).then_some(notice))
     }
 
     /// A bounded projection of attention, newest first. The broker lists after each batch
@@ -771,11 +797,19 @@ impl Journal {
     pub fn list(&mut self) -> Result<Vec<Notice>, String> {
         // Read the revision first. A commit that lands during the load then
         // forces another read rather than being attributed to this one.
-        let revision = diesel::sql_query(
-            "SELECT total_changes() AS changes, data_version FROM pragma_data_version",
-        )
-        .get_result::<Revision>(&mut self.0)
-        .map_err(|error| error.to_string())?;
+        let revision = self
+            .0
+            .query_row(
+                "SELECT total_changes() AS changes, data_version FROM pragma_data_version",
+                [],
+                |row| {
+                    Ok(Revision {
+                        changes: row.get(0)?,
+                        data_version: row.get(1)?,
+                    })
+                },
+            )
+            .map_err(|error| error.to_string())?;
         if let Some(listed) = &self.1
             && listed.revision == revision
         {
@@ -793,19 +827,29 @@ impl Journal {
     fn load(&mut self) -> Result<Vec<Notice>, String> {
         // Unread notices get snapshot space first. Acknowledged history fills
         // the remaining slots, and display order stays chronological.
-        let mut rows = notices::table
-            .left_join(owners::table.on(owners::session.eq(notices::session)))
-            .select((
-                notices::id,
-                notices::event,
-                notices::delivered,
-                notices::acknowledged,
-                owners::window.nullable(),
-                notices::ordinal,
-            ))
-            .order((notices::acknowledged.asc(), notices::ordinal.desc()))
-            .limit(MAX_SESSIONS)
-            .load::<(String, String, bool, bool, Option<String>, i64)>(&mut self.0)
+        let mut stmt = self
+            .0
+            .prepare(
+                "SELECT n.id, n.event, n.delivered, n.acknowledged, o.window, n.ordinal \
+                 FROM attention_notices n \
+                 LEFT JOIN owners o ON o.session = n.session \
+                 ORDER BY n.acknowledged ASC, n.ordinal DESC \
+                 LIMIT ?1",
+            )
+            .map_err(|error| error.to_string())?;
+        let mut rows = stmt
+            .query_map([MAX_SESSIONS], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, bool>(2)?,
+                    row.get::<_, bool>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                    row.get::<_, i64>(5)?,
+                ))
+            })
+            .map_err(|error| error.to_string())?
+            .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(|error| error.to_string())?;
         rows.sort_unstable_by_key(|row| Reverse(row.5));
         rows.into_iter()
@@ -822,10 +866,13 @@ impl Journal {
     }
 
     pub fn automation_notice(&mut self, automation: Uuid) -> Result<Option<(Uuid, u64)>, String> {
-        let serialized = notices::table
-            .find(format!("automation:{automation}"))
-            .select((notices::id, notices::event))
-            .first::<(String, String)>(&mut self.0)
+        let serialized = self
+            .0
+            .query_row(
+                "SELECT id, event FROM attention_notices WHERE session = ?1",
+                [format!("automation:{automation}")],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )
             .optional()
             .map_err(|error| error.to_string())?;
         serialized
@@ -843,11 +890,10 @@ impl Journal {
     }
 
     pub fn remember_notice_withdrawal(&mut self, target: &Target, id: Uuid) -> Result<(), String> {
-        self.0
-            .transaction(|connection| {
-                remember_notice_withdrawal(connection, &target.storage_key(), &id.to_string())
-            })
-            .map_err(|error: diesel::result::Error| error.to_string())
+        let tx = self.0.transaction().map_err(|error| error.to_string())?;
+        remember_notice_withdrawal(&tx, &target.storage_key(), &id.to_string())
+            .map_err(|error| error.to_string())?;
+        tx.commit().map_err(|error| error.to_string())
     }
 
     #[cfg(test)]
@@ -859,23 +905,29 @@ impl Journal {
     /// Drain a bounded page. A group that could be posted now is always
     /// looked up even when older withdrawals fill that page.
     pub fn group_withdrawals_for(&mut self, current: &[Uuid]) -> Result<BTreeSet<Uuid>, String> {
-        let durable = portal_group_withdrawals::table;
-        let mut ids: Vec<String> = durable
-            .select(portal_group_withdrawals::id)
-            .order(portal_group_withdrawals::id)
-            .limit(MAX_SESSIONS)
-            .load(&mut self.0)
-            .map_err(|error| error.to_string())?;
-        if !current.is_empty() {
-            ids.extend(
-                durable
-                    .filter(
-                        portal_group_withdrawals::id.eq_any(current.iter().map(Uuid::to_string)),
-                    )
-                    .select(portal_group_withdrawals::id)
-                    .load::<String>(&mut self.0)
-                    .map_err(|error| error.to_string())?,
+        let mut ids: Vec<String> = {
+            let mut stmt = self
+                .0
+                .prepare("SELECT id FROM portal_group_withdrawals ORDER BY id LIMIT ?1")
+                .map_err(|error| error.to_string())?;
+            stmt.query_map([MAX_SESSIONS], |row| row.get(0))
+                .map_err(|error| error.to_string())?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(|error| error.to_string())?
+        };
+        for batch in current.chunks(QUERY_BATCH) {
+            let keys: Vec<String> = batch.iter().map(Uuid::to_string).collect();
+            let sql = format!(
+                "SELECT id FROM portal_group_withdrawals WHERE id IN ({})",
+                placeholders(keys.len())
             );
+            let mut stmt = self.0.prepare(&sql).map_err(|error| error.to_string())?;
+            let found = stmt
+                .query_map(params_from_iter(keys.iter()), |row| row.get::<_, String>(0))
+                .map_err(|error| error.to_string())?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(|error| error.to_string())?;
+            ids.extend(found);
         }
         ids.into_iter()
             .map(|id| id.parse().map_err(|error: uuid::Error| error.to_string()))
@@ -883,9 +935,11 @@ impl Journal {
     }
 
     pub fn finish_group_withdrawal(&mut self, id: Uuid) -> Result<(), String> {
-        diesel::sql_query("DELETE FROM portal_group_withdrawals WHERE id=?1")
-            .bind::<diesel::sql_types::Text, _>(id.to_string())
-            .execute(&mut self.0)
+        self.0
+            .execute(
+                "DELETE FROM portal_group_withdrawals WHERE id=?1",
+                [id.to_string()],
+            )
             .map(|_| ())
             .map_err(|error| error.to_string())
     }
@@ -894,9 +948,10 @@ impl Journal {
         &mut self,
         sessions: &std::collections::BTreeSet<crate::model::TerminalId>,
     ) -> Result<Vec<(String, String)>, String> {
-        self.0
-            .transaction(|db| acknowledge_sessions(db, sessions))
-            .map_err(|error: diesel::result::Error| error.to_string())
+        let tx = self.0.transaction().map_err(|error| error.to_string())?;
+        let rows = acknowledge_sessions(&tx, sessions).map_err(|error| error.to_string())?;
+        tx.commit().map_err(|error| error.to_string())?;
+        Ok(rows)
     }
 
     pub fn acknowledge_retained_turn(
@@ -911,33 +966,32 @@ impl Journal {
         let through = i64::try_from(through).map_err(|error| error.to_string())?;
         let mut sessions = predecessors.clone();
         sessions.insert(session);
-        self.0
-            .transaction::<_, diesel::result::Error, _>(|db| {
-                let started = diesel::sql_query(
-                    "INSERT INTO retained_attention_turns(session,actor,generation,outcome_through)
+        let tx = self.0.transaction().map_err(|error| error.to_string())?;
+        let started = tx
+            .execute(
+                "INSERT INTO retained_attention_turns(session,actor,generation,outcome_through)
                  VALUES (?1,?2,?3,?4)
                  ON CONFLICT(session) DO UPDATE SET actor=excluded.actor,
                     generation=excluded.generation,outcome_through=excluded.outcome_through
                  WHERE retained_attention_turns.actor!=excluded.actor
                     OR retained_attention_turns.generation<excluded.generation",
-                )
-                .bind::<diesel::sql_types::Text, _>(session.to_string())
-                .bind::<diesel::sql_types::Text, _>(actor.to_string())
-                .bind::<diesel::sql_types::BigInt, _>(generation)
-                .bind::<diesel::sql_types::BigInt, _>(through)
-                .execute(db)?;
-                if started == 0 {
-                    return Ok(None);
-                }
-                acknowledge_sessions(db, &sessions).map(Some)
-            })
-            .map_err(|error| error.to_string())
+                params![session.to_string(), actor.to_string(), generation, through],
+            )
+            .map_err(|error| error.to_string())?;
+        if started == 0 {
+            return Ok(None);
+        }
+        let rows = acknowledge_sessions(&tx, &sessions).map_err(|error| error.to_string())?;
+        tx.commit().map_err(|error| error.to_string())?;
+        Ok(Some(rows))
     }
 
     pub fn delivered(&mut self, id: Uuid) -> Result<(), String> {
-        diesel::update(notices::table.filter(notices::id.eq(id.to_string())))
-            .set(notices::delivered.eq(true))
-            .execute(&mut self.0)
+        self.0
+            .execute(
+                "UPDATE attention_notices SET delivered = 1 WHERE id = ?1",
+                [id.to_string()],
+            )
             .map(|_| ())
             .map_err(|error| error.to_string())
     }
@@ -945,43 +999,61 @@ impl Journal {
     /// Clear previews and durably withdraw their toasts, including notices
     /// that have aged out of the bounded snapshot.
     pub fn clear_content(&mut self) -> Result<(), String> {
-        self.0
-            .transaction::<_, diesel::result::Error, _>(|connection| {
-                let mut after = String::new();
-                loop {
-                    let rows = notices::table
-                        .filter(notices::session.gt(&after))
-                        .filter(diesel::dsl::sql::<diesel::sql_types::Bool>(HAS_PREVIEW))
-                        .order(notices::session.asc())
-                        .limit(QUERY_BATCH as i64)
-                        .select((notices::session, notices::id, notices::event))
-                        .load::<(String, String, String)>(connection)?;
-                    let Some((last, _, _)) = rows.last() else {
-                        return Ok(());
-                    };
-                    after.clone_from(last);
-                    for (target, id, serialized) in rows {
-                        let mut event = Event::from_journal(&serialized)
-                            .map_err(|_| diesel::result::Error::RollbackTransaction)?;
-                        if event.content.take().is_none() {
-                            continue;
-                        }
-                        let serialized = serde_json::to_string(&event)
-                            .map_err(|_| diesel::result::Error::RollbackTransaction)?;
-                        remember_notice_withdrawal(connection, &target, &id)?;
-                        diesel::update(notices::table.find(target))
-                            .set(notices::event.eq(serialized))
-                            .execute(connection)?;
-                    }
+        let format_error = |error: &dyn std::fmt::Display| {
+            format!("Could not clear private notification previews: {error}")
+        };
+        let tx = self.0.transaction().map_err(|error| format_error(&error))?;
+        let mut after = String::new();
+        let select_sql = format!(
+            "SELECT session, id, event FROM attention_notices \
+             WHERE session > ?1 AND {HAS_PREVIEW} \
+             ORDER BY session ASC LIMIT ?2"
+        );
+        loop {
+            let rows = {
+                let mut stmt = tx
+                    .prepare(&select_sql)
+                    .map_err(|error| format_error(&error))?;
+                stmt.query_map(params![&after, QUERY_BATCH as i64], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                })
+                .map_err(|error| format_error(&error))?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(|error| format_error(&error))?
+            };
+            let Some((last, _, _)) = rows.last() else {
+                break;
+            };
+            after.clone_from(last);
+            for (target, id, serialized) in rows {
+                let mut event =
+                    Event::from_journal(&serialized).map_err(|error| format_error(&error))?;
+                if event.content.take().is_none() {
+                    continue;
                 }
-            })
-            .map_err(|error| format!("Could not clear private notification previews: {error}"))
+                let serialized =
+                    serde_json::to_string(&event).map_err(|error| format_error(&error))?;
+                remember_notice_withdrawal(&tx, &target, &id)
+                    .map_err(|error| format_error(&error))?;
+                tx.execute(
+                    "UPDATE attention_notices SET event = ?1 WHERE session = ?2",
+                    params![serialized, target],
+                )
+                .map_err(|error| format_error(&error))?;
+            }
+        }
+        tx.commit().map_err(|error| format_error(&error))
     }
 
     pub fn acknowledge(&mut self, id: Uuid) -> Result<Option<String>, String> {
-        self.0
-            .transaction(|connection| acknowledge_notice(connection, id))
-            .map_err(|error: diesel::result::Error| error.to_string())
+        let tx = self.0.transaction().map_err(|error| error.to_string())?;
+        let key = acknowledge_notice(&tx, id).map_err(|error| error.to_string())?;
+        tx.commit().map_err(|error| error.to_string())?;
+        Ok(key)
     }
 
     /// Keep replay evidence and ownership. Only the request that still
@@ -992,64 +1064,63 @@ impl Journal {
         matches_source: impl FnOnce(&Event) -> bool,
     ) -> Result<Option<Uuid>, String> {
         let key = target.storage_key();
-        self.0
-            .transaction(|connection| {
-                let notice = notices::table
-                    .find(&key)
-                    .filter(notices::acknowledged.eq(false));
-                let row = notice
-                    .select((notices::id, notices::event))
-                    .first::<(String, String)>(connection)
-                    .optional()?;
-                let Some((id, event)) = row else {
-                    return Ok(None);
-                };
-                let event = Event::from_journal(&event)
-                    .map_err(|_| diesel::result::Error::RollbackTransaction)?;
-                if event.evidence.kind != crate::notifications::Kind::Waiting
-                    || !matches_source(&event)
-                {
-                    return Ok(None);
-                }
-                let parsed = id
-                    .parse()
-                    .map_err(|_| diesel::result::Error::RollbackTransaction)?;
-                // Withdraw both identities in the same transaction that acknowledges the notice.
-                remember_notice_withdrawal(connection, &key, &id)?;
-                prune_acknowledged(connection, 1)?;
-                diesel::update(notice)
-                    .set((notices::acknowledged.eq(true), notices::delivered.eq(true)))
-                    .execute(connection)?;
-                Ok(Some(parsed))
-            })
-            .map_err(|error: diesel::result::Error| error.to_string())
+        let tx = self.0.transaction().map_err(|error| error.to_string())?;
+        let row = tx
+            .query_row(
+                "SELECT id, event FROM attention_notices \
+                 WHERE session = ?1 AND acknowledged = 0",
+                [&key],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )
+            .optional()
+            .map_err(|error| error.to_string())?;
+        let Some((id, event)) = row else {
+            return Ok(None);
+        };
+        let event = Event::from_journal(&event).map_err(|error| error.to_string())?;
+        if event.evidence.kind != crate::notifications::Kind::Waiting || !matches_source(&event) {
+            return Ok(None);
+        }
+        let parsed = id.parse().map_err(|error: uuid::Error| error.to_string())?;
+        // Withdraw both identities in the same transaction that acknowledges the notice.
+        remember_notice_withdrawal(&tx, &key, &id).map_err(|error| error.to_string())?;
+        prune_acknowledged(&tx, 1).map_err(|error| error.to_string())?;
+        tx.execute(
+            "UPDATE attention_notices SET acknowledged = 1, delivered = 1 \
+             WHERE session = ?1 AND acknowledged = 0",
+            [&key],
+        )
+        .map_err(|error| error.to_string())?;
+        tx.commit().map_err(|error| error.to_string())?;
+        Ok(Some(parsed))
     }
 
     pub fn retire(&mut self, target: Target) -> Result<(), String> {
         let key = target.storage_key();
-        self.0
-            .transaction::<_, diesel::result::Error, _>(|connection| {
-                let notice = notices::table.find(&key);
-                if let Some(id) = notice
-                    .select(notices::id)
-                    .first::<String>(connection)
-                    .optional()?
-                {
-                    remember_notice_withdrawal(connection, &key, &id)?;
-                    delete_notice(connection, &key, &id)?;
-                } else {
-                    diesel::delete(
-                        attention_evidence::table.filter(attention_evidence::session.eq(&key)),
-                    )
-                    .execute(connection)?;
-                }
-                diesel::delete(owners::table.find(&key)).execute(connection)?;
-                diesel::sql_query("DELETE FROM retained_attention_turns WHERE session=?1")
-                    .bind::<diesel::sql_types::Text, _>(&key)
-                    .execute(connection)?;
-                Ok(())
-            })
-            .map_err(|error| error.to_string())
+        let tx = self.0.transaction().map_err(|error| error.to_string())?;
+        if let Some(id) = tx
+            .query_row(
+                "SELECT id FROM attention_notices WHERE session = ?1",
+                [&key],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(|error| error.to_string())?
+        {
+            remember_notice_withdrawal(&tx, &key, &id).map_err(|error| error.to_string())?;
+            delete_notice(&tx, &key, &id).map_err(|error| error.to_string())?;
+        } else {
+            tx.execute("DELETE FROM attention_evidence WHERE session = ?1", [&key])
+                .map_err(|error| error.to_string())?;
+        }
+        tx.execute("DELETE FROM owners WHERE session = ?1", [&key])
+            .map_err(|error| error.to_string())?;
+        tx.execute(
+            "DELETE FROM retained_attention_turns WHERE session=?1",
+            [&key],
+        )
+        .map_err(|error| error.to_string())?;
+        tx.commit().map_err(|error| error.to_string())
     }
 
     pub fn remember_window(
@@ -1057,23 +1128,23 @@ impl Journal {
         sessions: impl IntoIterator<Item = crate::model::TerminalId>,
         window: &str,
     ) -> Result<(), String> {
-        self.0
-            .transaction::<_, diesel::result::Error, _>(|connection| {
-                for session in sessions {
-                    remember_owner(connection, &session.to_string(), window)?;
-                }
-                prune_owners(connection)
-            })
-            .map_err(|error| error.to_string())
+        let tx = self.0.transaction().map_err(|error| error.to_string())?;
+        for session in sessions {
+            remember_owner(&tx, &session.to_string(), window).map_err(|error| error.to_string())?;
+        }
+        prune_owners(&tx).map_err(|error| error.to_string())?;
+        tx.commit().map_err(|error| error.to_string())
     }
 }
 
-fn acknowledge_notice(connection: &mut SqliteConnection, id: Uuid) -> QueryResult<Option<String>> {
+fn acknowledge_notice(connection: &Connection, id: Uuid) -> rusqlite::Result<Option<String>> {
     let id = id.to_string();
-    let notice = notices::table.filter(notices::id.eq(&id));
-    let row = notice
-        .select((notices::session, notices::acknowledged))
-        .first::<(String, bool)>(connection)
+    let row = connection
+        .query_row(
+            "SELECT session, acknowledged FROM attention_notices WHERE id = ?1",
+            [&id],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?)),
+        )
         .optional()?;
     let Some((key, acknowledged)) = row else {
         return Ok(None);
@@ -1081,48 +1152,65 @@ fn acknowledge_notice(connection: &mut SqliteConnection, id: Uuid) -> QueryResul
     if !acknowledged {
         remember_notice_withdrawal(connection, &key, &id)?;
         prune_acknowledged(connection, 1)?;
-        diesel::update(notice)
-            .set((notices::acknowledged.eq(true), notices::delivered.eq(true)))
-            .execute(connection)?;
+        connection.execute(
+            "UPDATE attention_notices SET acknowledged = 1, delivered = 1 WHERE id = ?1",
+            [&id],
+        )?;
     }
     Ok(Some(key))
 }
 
 fn remember_notice_withdrawal(
-    connection: &mut SqliteConnection,
+    connection: &Connection,
     key: &str,
     id: &str,
-) -> QueryResult<()> {
+) -> rusqlite::Result<()> {
     let group = super::batching::desktop_id_for_key(key);
-    diesel::sql_query("INSERT OR IGNORE INTO portal_group_withdrawals(id) VALUES (?1), (?2)")
-        .bind::<diesel::sql_types::Text, _>(group.to_string())
-        .bind::<diesel::sql_types::Text, _>(id)
-        .execute(connection)
+    connection
+        .execute(
+            "INSERT OR IGNORE INTO portal_group_withdrawals(id) VALUES (?1), (?2)",
+            params![group.to_string(), id],
+        )
         .map(|_| ())
 }
 
 fn acknowledge_sessions(
-    db: &mut SqliteConnection,
+    db: &Connection,
     sessions: &BTreeSet<TerminalId>,
-) -> QueryResult<Vec<(String, String)>> {
+) -> rusqlite::Result<Vec<(String, String)>> {
     let keys: Vec<_> = sessions.iter().map(ToString::to_string).collect();
     let mut acknowledged = Vec::new();
     for batch in keys.chunks(QUERY_BATCH) {
-        let unread: Vec<_> = notices::table
-            .filter(notices::session.eq_any(batch))
-            .select((notices::session, notices::acknowledged))
-            .load::<(String, bool)>(db)?
+        let select_sql = format!(
+            "SELECT session, acknowledged FROM attention_notices WHERE session IN ({})",
+            placeholders(batch.len())
+        );
+        let unread: Vec<String> = {
+            let mut stmt = db.prepare(&select_sql)?;
+            stmt.query_map(params_from_iter(batch.iter()), |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?
             .into_iter()
             .filter_map(|(session, acknowledged)| (!acknowledged).then_some(session))
-            .collect();
+            .collect()
+        };
         if unread.is_empty() {
             continue;
         }
         prune_acknowledged(db, unread.len() as i64)?;
-        let rows = diesel::update(notices::table.filter(notices::session.eq_any(unread)))
-            .set((notices::acknowledged.eq(true), notices::delivered.eq(true)))
-            .returning((notices::session, notices::id))
-            .load::<(String, String)>(db)?;
+        let update_sql = format!(
+            "UPDATE attention_notices SET acknowledged = 1, delivered = 1 \
+             WHERE session IN ({}) RETURNING session, id",
+            placeholders(unread.len())
+        );
+        let rows = {
+            let mut stmt = db.prepare(&update_sql)?;
+            stmt.query_map(params_from_iter(unread.iter()), |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+        };
         for (session, id) in &rows {
             remember_notice_withdrawal(db, session, id)?;
         }
@@ -1134,22 +1222,21 @@ fn acknowledge_sessions(
 // All non-session storage keys are namespaced with a colon. Their existing
 // recency limit keeps unresolved non-session notices in the broker snapshot
 // for review, automation, and inbox reconciliation.
-fn prune_other_targets(db: &mut SqliteConnection, withdraw: bool) -> QueryResult<()> {
-    let recent = diesel::alias!(notices as recent);
-    let evicted = notices::table
-        .filter(diesel::dsl::sql::<diesel::sql_types::Bool>(
-            "instr(session, ':') > 0",
-        ))
-        .filter(
-            notices::ordinal.nullable().lt(recent
-                .select(recent.field(notices::ordinal))
-                .order(recent.field(notices::ordinal).desc())
-                .offset(MAX_SESSIONS - 1)
-                .limit(1)
-                .single_value()),
-        )
-        .select((notices::session, notices::id))
-        .load::<(String, String)>(db)?;
+fn prune_other_targets(db: &Connection, withdraw: bool) -> rusqlite::Result<()> {
+    let evicted = {
+        let mut stmt = db.prepare(
+            "SELECT session, id FROM attention_notices \
+             WHERE instr(session, ':') > 0 \
+               AND ordinal < ( \
+                   SELECT ordinal FROM attention_notices \
+                   ORDER BY ordinal DESC LIMIT 1 OFFSET ?1 \
+               )",
+        )?;
+        stmt.query_map([MAX_SESSIONS - 1], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+    };
     for (key, id) in evicted {
         // Resolved automations can still have a toast in the portal.
         if withdraw || key.starts_with("automation:") {
@@ -1162,69 +1249,60 @@ fn prune_other_targets(db: &mut SqliteConnection, withdraw: bool) -> QueryResult
 
 // Keep recent replay evidence for acknowledged sessions even when their
 // unread notice was old enough to be outside the snapshot.
-fn prune_acknowledged(db: &mut SqliteConnection, reserve: i64) -> QueryResult<()> {
-    let recent = diesel::alias!(notices as recent);
-    let evicted = notices::table
-        .filter(notices::acknowledged.eq(true))
-        .filter(
-            notices::ordinal.nullable().lt(recent
-                .filter(recent.field(notices::acknowledged).eq(true))
-                .select(recent.field(notices::ordinal))
-                .order(recent.field(notices::ordinal).desc())
-                .offset(MAX_SESSIONS - reserve - 1)
-                .limit(1)
-                .single_value()),
-        )
-        .select((notices::session, notices::id))
-        .load::<(String, String)>(db)?;
+fn prune_acknowledged(db: &Connection, reserve: i64) -> rusqlite::Result<()> {
+    let evicted = {
+        let mut stmt = db.prepare(
+            "SELECT session, id FROM attention_notices \
+             WHERE acknowledged = 1 \
+               AND ordinal < ( \
+                   SELECT ordinal FROM attention_notices \
+                   WHERE acknowledged = 1 \
+                   ORDER BY ordinal DESC LIMIT 1 OFFSET ?1 \
+               )",
+        )?;
+        stmt.query_map([MAX_SESSIONS - reserve - 1], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+    };
     for (key, id) in evicted {
         delete_notice(db, &key, &id)?;
     }
     Ok(())
 }
 
-fn delete_notice(db: &mut SqliteConnection, key: &str, id: &str) -> QueryResult<()> {
-    diesel::delete(notices::table.find(key)).execute(db)?;
-    diesel::delete(attention_evidence::table.filter(attention_evidence::session.eq(key)))
-        .execute(db)?;
-    diesel::delete(review_notice_points::table.find(id)).execute(db)?;
+fn delete_notice(db: &Connection, key: &str, id: &str) -> rusqlite::Result<()> {
+    db.execute("DELETE FROM attention_notices WHERE session = ?1", [key])?;
+    db.execute("DELETE FROM attention_evidence WHERE session = ?1", [key])?;
+    db.execute("DELETE FROM review_notice_points WHERE id = ?1", [id])?;
     Ok(())
 }
 
-fn remember_owner(
-    connection: &mut SqliteConnection,
-    session: &str,
-    window: &str,
-) -> QueryResult<()> {
-    let ordinal = owners::table
-        .select(diesel::dsl::max(owners::ordinal))
-        .first::<Option<i64>>(connection)?
+fn remember_owner(connection: &Connection, session: &str, window: &str) -> rusqlite::Result<()> {
+    let ordinal = connection
+        .query_row("SELECT max(ordinal) FROM owners", [], |row| {
+            row.get::<_, Option<i64>>(0)
+        })?
         .unwrap_or(0)
         + 1;
-    let values = (owners::window.eq(window), owners::ordinal.eq(ordinal));
-    diesel::insert_into(owners::table)
-        .values((owners::session.eq(session), values))
-        .on_conflict(owners::session)
-        .do_update()
-        .set(values)
-        .execute(connection)
+    connection
+        .execute(
+            "INSERT INTO owners(session, window, ordinal) VALUES (?1, ?2, ?3) \
+             ON CONFLICT(session) DO UPDATE SET window = excluded.window, ordinal = excluded.ordinal",
+            params![session, window, ordinal],
+        )
         .map(|_| ())
 }
 
-fn prune_owners(connection: &mut SqliteConnection) -> QueryResult<()> {
-    let recent_owners = diesel::alias!(owners as recent_owners);
-    diesel::delete(
-        owners::table.filter(
-            owners::session.ne_all(
-                recent_owners
-                    .select(recent_owners.field(owners::session))
-                    .order(recent_owners.field(owners::ordinal).desc())
-                    .limit(MAX_SESSIONS),
-            ),
-        ),
-    )
-    .execute(connection)
-    .map(|_| ())
+fn prune_owners(connection: &Connection) -> rusqlite::Result<()> {
+    connection
+        .execute(
+            "DELETE FROM owners WHERE session NOT IN ( \
+                 SELECT session FROM owners ORDER BY ordinal DESC LIMIT ?1 \
+             )",
+            [MAX_SESSIONS],
+        )
+        .map(|_| ())
 }
 
 /// The first wait before reopening a journal that failed to open.
@@ -1606,19 +1684,23 @@ mod tests {
 
         // An unrelated admission evicts the old row. The same transaction
         // must remember the portal cleanup even if reconciliation runs later.
-        diesel::sql_query(
-            "WITH RECURSIVE rows(n) AS (
-                VALUES(1) UNION ALL SELECT n+1 FROM rows WHERE n < ?1-1
-             )
-             INSERT INTO notices(session,id,event,delivered,acknowledged,ordinal)
-             SELECT 'fixture:' || n, 'fixture:' || n, '', 0, 0, n+1 FROM rows",
-        )
-        .bind::<diesel::sql_types::BigInt, _>(MAX_SESSIONS)
-        .execute(&mut journal.0)
-        .unwrap();
-        diesel::sql_query("UPDATE notices SET ordinal=0 WHERE session=?1")
-            .bind::<diesel::sql_types::Text, _>(target.storage_key())
-            .execute(&mut journal.0)
+        journal
+            .0
+            .execute(
+                "WITH RECURSIVE rows(n) AS (
+                    VALUES(1) UNION ALL SELECT n+1 FROM rows WHERE n < ?1-1
+                 )
+                 INSERT INTO notices(session,id,event,delivered,acknowledged,ordinal)
+                 SELECT 'fixture:' || n, 'fixture:' || n, '', 0, 0, n+1 FROM rows",
+                [MAX_SESSIONS],
+            )
+            .unwrap();
+        journal
+            .0
+            .execute(
+                "UPDATE notices SET ordinal=0 WHERE session=?1",
+                [target.storage_key()],
+            )
             .unwrap();
         let newer = Event {
             target: Target::Session(TerminalId::new()),
@@ -1749,19 +1831,17 @@ mod tests {
     }
 
     fn seed_owners(journal: &mut Journal) {
-        let rows: Vec<_> = (1..MAX_SESSIONS)
-            .map(|i| {
-                (
-                    owners::session.eq(format!("old-{i}")),
-                    owners::window.eq("other"),
-                    owners::ordinal.eq(10000 + i),
-                )
-            })
-            .collect();
-        diesel::insert_into(owners::table)
-            .values(rows)
-            .execute(&mut journal.0)
-            .unwrap();
+        let tx = journal.0.transaction().unwrap();
+        {
+            let mut stmt = tx
+                .prepare("INSERT INTO owners(session, window, ordinal) VALUES (?1, ?2, ?3)")
+                .unwrap();
+            for i in 1..MAX_SESSIONS {
+                stmt.execute(params![format!("old-{i}"), "other", 10000 + i])
+                    .unwrap();
+            }
+        }
+        tx.commit().unwrap();
     }
 
     fn inbox_event(
@@ -2009,27 +2089,31 @@ mod tests {
         let mut journal = Journal::open(&directory.path().join("attention.sqlite3")).unwrap();
         let session = TerminalId::new();
         journal.remember_window([session], "owned").unwrap();
-        journal.0.batch_execute("CREATE TRIGGER reject_notice BEFORE INSERT ON notices BEGIN SELECT RAISE(ABORT, 'injected write failure'); END;").unwrap();
+        journal.0.execute_batch("CREATE TRIGGER reject_notice BEFORE INSERT ON notices BEGIN SELECT RAISE(ABORT, 'injected write failure'); END;").unwrap();
         let mut run = event(session, "run");
         run.target = Target::AgentRun(crate::model::RunId::new());
         assert!(journal.record(run.clone(), false).is_err());
         assert_eq!(
-            attention_evidence::table
-                .count()
-                .get_result::<i64>(&mut journal.0)
+            journal
+                .0
+                .query_row("SELECT count(*) FROM attention_evidence", [], |row| {
+                    row.get::<_, i64>(0)
+                })
                 .unwrap(),
             0
         );
         assert_eq!(
-            owners::table
-                .count()
-                .get_result::<i64>(&mut journal.0)
+            journal
+                .0
+                .query_row("SELECT count(*) FROM owners", [], |row| {
+                    row.get::<_, i64>(0)
+                })
                 .unwrap(),
             1
         );
         journal
             .0
-            .batch_execute("DROP TRIGGER reject_notice;")
+            .execute_batch("DROP TRIGGER reject_notice;")
             .unwrap();
         assert!(journal.record(run, false).unwrap().is_some());
     }
@@ -2113,43 +2197,28 @@ mod tests {
 
     #[test]
     fn typed_schema_matches_existing_sqlite_columns_and_durability() {
-        #[derive(diesel::QueryableByName)]
-        struct Durability {
-            #[diesel(sql_type = diesel::sql_types::Integer)]
-            synchronous: i32,
-        }
-        #[derive(diesel::QueryableByName)]
-        struct Timeout {
-            #[diesel(sql_type = diesel::sql_types::Integer)]
-            timeout: i32,
-        }
-        #[derive(diesel::QueryableByName)]
-        struct Mode {
-            #[diesel(sql_type = diesel::sql_types::Text)]
-            journal_mode: String,
-        }
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("attention.sqlite3");
         let mut journal = Journal::open(&path).unwrap();
         assert_eq!(
-            diesel::sql_query("PRAGMA synchronous")
-                .get_result::<Durability>(&mut journal.0)
-                .unwrap()
-                .synchronous,
+            journal
+                .0
+                .pragma_query_value(None, "synchronous", |row| row.get::<_, i32>(0))
+                .unwrap(),
             2
         );
         assert_eq!(
-            diesel::sql_query("PRAGMA busy_timeout")
-                .get_result::<Timeout>(&mut journal.0)
-                .unwrap()
-                .timeout,
+            journal
+                .0
+                .pragma_query_value(None, "busy_timeout", |row| row.get::<_, i32>(0))
+                .unwrap(),
             1000
         );
         assert_eq!(
-            diesel::sql_query("PRAGMA journal_mode")
-                .get_result::<Mode>(&mut journal.0)
-                .unwrap()
-                .journal_mode,
+            journal
+                .0
+                .pragma_query_value(None, "journal_mode", |row| row.get::<_, String>(0))
+                .unwrap(),
             "wal"
         );
         // Read through the old driver: no format conversion or new ledger.
@@ -2349,11 +2418,14 @@ mod tests {
             .unwrap()
             .unwrap();
         let legacy = serde_json::json!({"session":session,"provider":Provider::Codex,"directory":"/project","evidence":{"key":"old","kind":"Succeeded"}});
-        diesel::update(notices::table)
-            .set(notices::event.eq(legacy.to_string()))
-            .execute(&mut journal.0)
+        journal
+            .0
+            .execute(
+                "UPDATE attention_notices SET event = ?1",
+                [legacy.to_string()],
+            )
             .unwrap();
-        journal.0.batch_execute("PRAGMA user_version=1").unwrap();
+        journal.0.execute_batch("PRAGMA user_version=1").unwrap();
         drop(journal);
         let mut journal = Journal::open(&path).unwrap();
         assert_eq!(journal.list().unwrap(), vec![notice]);
@@ -2470,30 +2542,31 @@ mod tests {
     // production admission, without thousands of synchronous journal writes.
     fn fill_session_notices(journal: &mut Journal, acknowledged: bool) {
         let template = serde_json::to_string(&event(TerminalId::new(), "fixture")).unwrap();
-        diesel::sql_query(
-            "WITH RECURSIVE rows(n) AS (
-                VALUES(2) UNION ALL SELECT n+1 FROM rows WHERE n < ?1
-             ), fixture AS (
-                SELECT printf('10000000-0000-0000-0000-%012x', n) AS session,
-                       printf('20000000-0000-0000-0000-%012x', n) AS id, n
-                FROM rows
-             )
-             INSERT INTO notices(session,id,event,delivered,acknowledged,ordinal)
-             SELECT session, id, json_set(?2,'$.target.Session',session,'$.source_session',session),
-                    1, ?3, n
-             FROM fixture",
-        )
-        .bind::<diesel::sql_types::BigInt, _>(MAX_SESSIONS)
-        .bind::<diesel::sql_types::Text, _>(template)
-        .bind::<diesel::sql_types::Bool, _>(acknowledged)
-        .execute(&mut journal.0)
-        .unwrap();
-        diesel::sql_query(
-            "INSERT INTO seen(session,evidence,ordinal)
-             SELECT session, json_extract(event,'$.evidence'), ordinal FROM notices WHERE ordinal > 1",
-        )
-        .execute(&mut journal.0)
-        .unwrap();
+        journal
+            .0
+            .execute(
+                "WITH RECURSIVE rows(n) AS (
+                    VALUES(2) UNION ALL SELECT n+1 FROM rows WHERE n < ?1
+                 ), fixture AS (
+                    SELECT printf('10000000-0000-0000-0000-%012x', n) AS session,
+                           printf('20000000-0000-0000-0000-%012x', n) AS id, n
+                    FROM rows
+                 )
+                 INSERT INTO notices(session,id,event,delivered,acknowledged,ordinal)
+                 SELECT session, id, json_set(?2,'$.target.Session',session,'$.source_session',session),
+                        1, ?3, n
+                 FROM fixture",
+                params![MAX_SESSIONS, template, acknowledged],
+            )
+            .unwrap();
+        journal
+            .0
+            .execute(
+                "INSERT INTO seen(session,evidence,ordinal)
+                 SELECT session, json_extract(event,'$.evidence'), ordinal FROM notices WHERE ordinal > 1",
+                [],
+            )
+            .unwrap();
     }
 
     #[test]
@@ -2518,9 +2591,13 @@ mod tests {
             .unwrap();
         let mut reader = Journal::open_reader(&path).unwrap();
         let through = reader.latest_ordinal().unwrap();
-        let sessions = notices::table
-            .select(notices::session)
-            .load::<String>(&mut reader.0)
+        let sessions = reader
+            .0
+            .prepare("SELECT session FROM attention_notices")
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
             .unwrap();
         assert!(sessions.len() > MAX_SESSIONS as usize);
         let mut pending = super::super::Pending::default();
@@ -2549,10 +2626,13 @@ mod tests {
         let later = later.unwrap();
         assert!(pending.predecessor_reads.is_empty());
         assert_eq!(
-            notices::table
-                .filter(notices::acknowledged.eq(false))
-                .select(notices::id)
-                .load::<String>(&mut journal.0)
+            journal
+                .0
+                .prepare("SELECT id FROM attention_notices WHERE acknowledged = 0")
+                .unwrap()
+                .query_map([], |row| row.get::<_, String>(0))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
                 .unwrap(),
             vec![later.id.to_string()]
         );
@@ -2581,16 +2661,24 @@ mod tests {
             .unwrap();
         assert_eq!(ids, [(previous.id, old)].into());
         journal.acknowledge_predecessor_ids(&ids).unwrap();
-        let evicted = diesel::select(diesel::dsl::exists(notices::table.find(old.to_string())))
-            .get_result::<bool>(&mut journal.0)
+        let evicted: bool = journal
+            .0
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM attention_notices WHERE session = ?1)",
+                [old.to_string()],
+                |row| row.get(0),
+            )
             .unwrap();
         assert!(!evicted);
         let oldest_recent = "10000000-0000-0000-0000-000000000002";
-        let replay_retained = diesel::select(diesel::dsl::exists(
-            attention_evidence::table.filter(attention_evidence::session.eq(oldest_recent)),
-        ))
-        .get_result::<bool>(&mut journal.0)
-        .unwrap();
+        let replay_retained: bool = journal
+            .0
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM attention_evidence WHERE session = ?1)",
+                [oldest_recent],
+                |row| row.get(0),
+            )
+            .unwrap();
         assert!(replay_retained);
     }
 
@@ -2758,10 +2846,19 @@ mod tests {
         assert!(journal.record(first, false).unwrap().is_none());
         assert!(journal.record(recent, false).unwrap().is_none());
         assert_eq!(
-            notices::table
-                .find(recent_session)
-                .select((notices::id, notices::acknowledged, notices::delivered))
-                .first::<(String, bool, bool)>(&mut journal.0)
+            journal
+                .0
+                .query_row(
+                    "SELECT id, acknowledged, delivered FROM attention_notices WHERE session = ?1",
+                    [recent_session],
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, bool>(1)?,
+                            row.get::<_, bool>(2)?,
+                        ))
+                    },
+                )
                 .unwrap(),
             (recent_id.to_string(), true, true)
         );
@@ -2902,18 +2999,24 @@ mod tests {
         let snapshot = journal.list().unwrap();
         assert_eq!(snapshot.len(), MAX_SESSIONS as usize);
         assert_eq!(snapshot.last(), Some(&old));
-        let history = notices::table
-            .filter(notices::acknowledged.eq(true))
-            .count()
-            .get_result::<i64>(&mut journal.0)
+        let history: i64 = journal
+            .0
+            .query_row(
+                "SELECT count(*) FROM attention_notices WHERE acknowledged = 1",
+                [],
+                |row| row.get(0),
+            )
             .unwrap();
         assert_eq!(history, MAX_SESSIONS);
         let oldest_history = "10000000-0000-0000-0000-000000000002";
         assert_eq!(
-            attention_evidence::table
-                .filter(attention_evidence::session.eq(oldest_history))
-                .count()
-                .get_result::<i64>(&mut journal.0)
+            journal
+                .0
+                .query_row(
+                    "SELECT count(*) FROM attention_evidence WHERE session = ?1",
+                    [oldest_history],
+                    |row| row.get::<_, i64>(0),
+                )
                 .unwrap(),
             0
         );
@@ -2934,10 +3037,13 @@ mod tests {
         journal.retire(Target::Session(session)).unwrap();
         assert!(journal.acknowledge(replacement.id).unwrap().is_none());
         assert_eq!(
-            attention_evidence::table
-                .filter(attention_evidence::session.eq(session.to_string()))
-                .count()
-                .get_result::<i64>(&mut journal.0)
+            journal
+                .0
+                .query_row(
+                    "SELECT count(*) FROM attention_evidence WHERE session = ?1",
+                    [session.to_string()],
+                    |row| row.get::<_, i64>(0),
+                )
                 .unwrap(),
             0
         );
@@ -2953,9 +3059,11 @@ mod tests {
                 .record(event(session, &number.to_string()), true)
                 .unwrap();
         }
-        let count: i64 = attention_evidence::table
-            .count()
-            .get_result(&mut journal.0)
+        let count: i64 = journal
+            .0
+            .query_row("SELECT count(*) FROM attention_evidence", [], |row| {
+                row.get(0)
+            })
             .unwrap();
         assert_eq!(count, KEYS_PER_SESSION);
         assert_eq!(journal.list().unwrap().len(), 1);
