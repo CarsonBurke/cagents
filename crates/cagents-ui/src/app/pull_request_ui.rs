@@ -1319,49 +1319,35 @@ mod tests {
         );
     }
 
-    /// Pressing shown work again folds its details and asks for no review;
-    /// the press that unfolds them asks again. A closed pane's waiting
-    /// review is dropped.
+    /// Pressing work with nothing to fold beneath it reviews it on every
+    /// press, not every other one. (An open pull request's checks fold on
+    /// the press between, which `State::choose`'s tests cover.) A closed
+    /// pane's waiting review is dropped.
     #[test]
-    fn only_the_press_that_unfolds_work_reviews_it() {
-        let (
-            mut app,
-            Panes {
-                conversation, chat, ..
-            },
-        ) = conversation_app();
+    fn every_press_of_work_without_details_reviews_it() {
+        let (mut app, Panes { chat, .. }) = conversation_app();
         app.sync_pull_request_inspector();
-        drop(app.handle_pull_request_ui(listed(conversation, 1, &[(5, Relation::Pushed)], true)));
-        let key = WorkKey::PullRequest {
-            repository: GitHubRepoKey::new("listed-inspector.invalid", None, "o", "r").unwrap(),
-            number: 5,
-        };
         let press = |app: &mut Cagents| {
             drop(app.handle_pull_request_ui(Action::Choose {
                 card: chat,
-                key: key.clone(),
+                key: WorkKey::Worktree(PathBuf::from("/repo/notes")),
             }));
         };
         // A review left waiting by an earlier press stands in for what a
-        // review would replace.
+        // review replaces.
         let waiting = sidebar::ActiveWorktreeKey {
             project_id: ProjectId::new(),
             worktree_id: crate::model::WorktreeId::new(),
-            canonical_path: PathBuf::from("/repo/notes"),
+            canonical_path: PathBuf::from("/repo/other"),
         };
-        press(&mut app);
-        app.pull_request_inspector.unread_review = Some((chat, waiting.clone()));
-        press(&mut app);
-        assert_eq!(
-            app.pull_request_inspector.unread_review,
-            Some((chat, waiting.clone())),
-            "folding its details reviews nothing"
-        );
-        press(&mut app);
-        assert_eq!(
-            app.pull_request_inspector.unread_review, None,
-            "unfolding them reviews it again"
-        );
+        for _ in 0..3 {
+            app.pull_request_inspector.unread_review = Some((chat, waiting.clone()));
+            press(&mut app);
+            assert_eq!(
+                app.pull_request_inspector.unread_review, None,
+                "each press reviews it"
+            );
+        }
 
         app.pull_request_inspector.unread_review = Some((chat, waiting));
         let durable = Arc::make_mut(&mut app.durable);

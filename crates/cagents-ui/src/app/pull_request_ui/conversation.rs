@@ -540,15 +540,17 @@ impl State {
     }
 
     /// Chooses `key` to show, unfolding its details. Choosing it again while
-    /// it is `shown_open` folds or unfolds them instead. Returns whether its
-    /// details are unfolded now, so a press that folds them asks for nothing
-    /// more.
+    /// it is `shown_open` folds or unfolds them instead, when it has any.
+    /// Returns whether its details are unfolded now, so a press that folds
+    /// them asks for nothing more; a press on work with none to fold always
+    /// unfolds.
     pub(super) fn choose(&self, choices: &mut Choices, key: WorkKey, shown_open: bool) -> bool {
         let Some(conversation) = self.conversation else {
             return false;
         };
+        let folds = shown_open && self.has_details(&key);
         match choices.0.get_mut(&conversation) {
-            Some(chosen) if chosen.key == key && shown_open => {
+            Some(chosen) if chosen.key == key && folds => {
                 chosen.details = !chosen.details;
                 chosen.details
             }
@@ -559,6 +561,17 @@ impl State {
                 true
             }
         }
+    }
+
+    /// Whether the work `key` names lists details beneath its row when
+    /// chosen: an open pull request's checks.
+    fn has_details(&self, key: &WorkKey) -> bool {
+        let WorkKey::PullRequest { repository, number } = key else {
+            return false;
+        };
+        self.rows().iter().any(|row| {
+            row.number == *number && row.repository.same_repository(repository) && lists_checks(row)
+        })
     }
 
     /// Whether `work` was chosen and its details are unfolded. Work shown
@@ -2967,10 +2980,28 @@ mod tests {
         let mut choices = Choices::default();
         let conversation = TerminalId::new();
         state.retarget(Some(conversation));
+        let mut checked = row(1, Relation::Created);
+        checked.checks = vec![check("lint", CheckState::Pending)];
         state.update(
-            listed(conversation, 1, vec![row(1, Relation::Created)], true),
+            listed(
+                conversation,
+                1,
+                vec![checked, row(2, Relation::Created)],
+                true,
+            ),
             &Observations::default(),
         );
+        // Work with nothing to fold unfolds, and so is reviewed, on every
+        // press.
+        let bare = WorkKey::PullRequest {
+            repository: repo("me"),
+            number: 2,
+        };
+        assert!(state.choose(&mut choices, bare.clone(), true));
+        assert!(state.choose(&mut choices, bare, true), "every press");
+        let worktree = WorkKey::Worktree("/repo/notes".into());
+        assert!(state.choose(&mut choices, worktree.clone(), true));
+        assert!(state.choose(&mut choices, worktree, true), "every press");
         let key = WorkKey::PullRequest {
             repository: repo("me"),
             number: 1,
