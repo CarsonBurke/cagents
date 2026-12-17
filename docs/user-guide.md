@@ -672,6 +672,23 @@ entry and shortcut then go away, and the window stops checking the daemon for
 candidates. Agents can still file them with the `cagents` CLI, and turning the
 setting back on lists them again.
 
+### Preparing a worktree (`.cagents/worktree.toml`)
+
+If a repository's primary checkout defines `.cagents/worktree.toml` (for copying
+untracked files such as `.env` and defining setup commands), you can inspect,
+approve, and apply it from the CLI:
+
+```sh
+cagents work setup show                           # show copy patterns, commands, fingerprint, and trust
+cagents work setup trust --fingerprint SHA256     # explicitly trust setup commands (user CLI only)
+cagents work setup prepare .worktrees/fix-login   # copy approved files and print the prepared command
+```
+
+Copy-only configurations need no trust; setup commands require explicit user
+approval tied to the file's SHA-256 fingerprint and are never executed
+implicitly. See [Worktree setup](worktree-setup.md) for the full configuration
+format and safety guarantees.
+
 ### Removing a worktree
 
 `cagents work rm` removes a card's worktree and keeps its branch. It first
