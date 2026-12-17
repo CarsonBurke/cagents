@@ -1,6 +1,5 @@
 //! Complete Git inventories for deletion and checked-out PR reconciliation.
 use super::*;
-use std::os::unix::fs::PermissionsExt;
 
 fn census_error(failure: ProcessFailure) -> RepositoryError {
     if failure.kind == crate::process::ProcessFailureKind::Exit {
@@ -35,20 +34,7 @@ pub(super) fn require_complete_inventory(output: &ProcessOutput) -> Result<(), R
     Ok(())
 }
 
-pub(crate) fn resolved_git_executable(program: &Path) -> Result<PathBuf, String> {
-    if program.is_absolute() || program.components().count() > 1 {
-        return fs::canonicalize(program).map_err(|error| error.to_string());
-    }
-    std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
-        .map(|directory| directory.join(program))
-        .find(|path| {
-            fs::metadata(path).is_ok_and(|metadata| {
-                metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
-            })
-        })
-        .ok_or_else(|| "Git executable could not be resolved".into())
-        .and_then(|path| fs::canonicalize(path).map_err(|error| error.to_string()))
-}
+pub(crate) use crate::git_lock::resolved_git_executable;
 
 impl<E: ProcessExecutor> RepositoryService<E> {
     /// Safety decisions require a complete census, even when Git returns

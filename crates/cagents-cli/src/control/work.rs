@@ -148,6 +148,199 @@ pub(super) fn execute_with_context(
         WorkCommand::Unpin { item, project } => pin(item, None, project, context),
         WorkCommand::Rm(arguments) => remove(arguments, context),
         WorkCommand::Snapshots { project, limit } => snapshots(project, limit, context),
+        WorkCommand::Setup { command } => setup(command, context),
+    }
+}
+
+fn resolve_primary_checkout(start: &Path) -> Result<PathBuf, AppError> {
+    let cancel = cagents::process::CancellationToken::new();
+    cagents::worktree_setup::primary_checkout(start, &cancel).map_err(setup_error)
+}
+
+fn setup_error(error: cagents::worktree_setup::SetupError) -> AppError {
+    let code = match &error {
+        cagents::worktree_setup::SetupError::TrustRequired => "work_setup_trust_required",
+        cagents::worktree_setup::SetupError::ConfigChanged => "work_setup_config_changed",
+        cagents::worktree_setup::SetupError::Cancelled => "work_setup_cancelled",
+        cagents::worktree_setup::SetupError::Filesystem(_)
+        | cagents::worktree_setup::SetupError::Invalid(_) => "work_setup",
+    };
+    AppError::new(code, error.to_string())
+}
+
+fn setup(
+    command: WorkSetupCommand,
+    context: &ServiceRequestContext,
+) -> Result<CommandOutput, AppError> {
+    if cagents::device::is_remote() {
+        return Err(AppError::new(
+            "work_setup_local_only",
+            "Worktree setup operates on local checkouts; omit --device or use --device local",
+        ));
+    }
+    let cancel = cagents::process::CancellationToken::new();
+    match command {
+        WorkSetupCommand::Show { project } => {
+            let start = match project {
+                Some(path) => path,
+                None => std::env::current_dir()
+                    .map_err(|error| AppError::new("work_setup", error.to_string()))?,
+            };
+            let primary = resolve_primary_checkout(&start)?;
+            let plan = cagents::worktree_setup::load(&primary).map_err(setup_error)?;
+            let Some(plan) = plan else {
+                return Ok(CommandOutput {
+                    command: "work.setup.show",
+                    data: json!({
+                        "primary": primary,
+                        "configured": false,
+                        "plan": null,
+                        "requires_trust": false,
+                        "trusted": true,
+                    }),
+                    human: format!("No .cagents/worktree.toml in {}", primary.display()),
+                });
+            };
+            let requires_trust = plan.requires_trust();
+            let trusted = cagents::worktree_setup::is_trusted(&primary, &plan, &cancel)
+                .map_err(setup_error)?;
+            let mut lines = vec![
+                format!("Primary checkout: {}", primary.display()),
+                format!("Fingerprint: {}", plan.fingerprint),
+                format!(
+                    "Trust: {}",
+                    if !requires_trust {
+                        "not required (copy-only)"
+                    } else if trusted {
+                        "trusted"
+                    } else {
+                        "untrusted (run `cagents work setup trust` to approve)"
+                    }
+                ),
+            ];
+            if !plan.copy.is_empty() {
+                lines.push(format!("Copy patterns ({}):", plan.copy.len()));
+                for pattern in &plan.copy {
+                    lines.push(format!("  - {pattern}"));
+                }
+            }
+            if !plan.commands.is_empty() {
+                lines.push(format!("Setup commands ({}):", plan.commands.len()));
+                for cmd in &plan.commands {
+                    lines.push(format!("  - {cmd}"));
+                }
+            }
+            Ok(CommandOutput {
+                command: "work.setup.show",
+                data: json!({
+                    "primary": primary,
+                    "configured": true,
+                    "plan": plan,
+                    "requires_trust": requires_trust,
+                    "trusted": trusted,
+                }),
+                human: lines.join("\n"),
+            })
+        }
+        WorkSetupCommand::Trust {
+            project,
+            fingerprint,
+        } => {
+            if context.scoped() {
+                return Err(AppError::new(
+                    "work_setup_user_only",
+                    "Trusting .cagents/worktree.toml requires the user's local CLI, outside a hosted agent session",
+                ));
+            }
+            let start = match project {
+                Some(path) => path,
+                None => std::env::current_dir()
+                    .map_err(|error| AppError::new("work_setup", error.to_string()))?,
+            };
+            let primary = resolve_primary_checkout(&start)?;
+            let plan = cagents::worktree_setup::load(&primary)
+                .map_err(setup_error)?
+                .ok_or_else(|| {
+                    AppError::new(
+                        "work_setup",
+                        format!("No .cagents/worktree.toml in {}", primary.display()),
+                    )
+                })?;
+            if let Some(expected) = fingerprint
+                && expected != plan.fingerprint
+            {
+                return Err(AppError::new(
+                    "work_setup_config_changed",
+                    format!(
+                        "Worktree setup fingerprint mismatch: expected {expected}, found {}; review `.cagents/worktree.toml` again",
+                        plan.fingerprint
+                    ),
+                ));
+            }
+            cagents::worktree_setup::trust(&primary, &plan, &cancel).map_err(setup_error)?;
+            Ok(CommandOutput {
+                command: "work.setup.trust",
+                data: json!({
+                    "primary": primary,
+                    "fingerprint": plan.fingerprint,
+                    "trusted": true,
+                }),
+                human: format!(
+                    "Trusted .cagents/worktree.toml ({}) in {}",
+                    plan.fingerprint,
+                    primary.display()
+                ),
+            })
+        }
+        WorkSetupCommand::Prepare {
+            worktree,
+            project,
+            skip,
+        } => {
+            let start = project.as_deref().unwrap_or(worktree.as_path());
+            let primary = resolve_primary_checkout(start)?;
+            let Some(plan) = cagents::worktree_setup::load(&primary).map_err(setup_error)? else {
+                return Ok(CommandOutput {
+                    command: "work.setup.prepare",
+                    data: json!({
+                        "primary": primary,
+                        "worktree": worktree,
+                        "configured": false,
+                        "prepared": null,
+                    }),
+                    human: format!("No .cagents/worktree.toml in {}", primary.display()),
+                });
+            };
+            let prepared =
+                cagents::worktree_setup::prepare(&primary, &worktree, &plan, skip, &cancel)
+                    .map_err(setup_error)?;
+            let mut lines = Vec::new();
+            if prepared.skipped {
+                lines.push(format!("Skipped worktree setup for {}", worktree.display()));
+            } else {
+                lines.push(format!(
+                    "Prepared {} ({} copied, {} skipped, {} missing)",
+                    worktree.display(),
+                    prepared.copied.len(),
+                    prepared.skipped_paths.len(),
+                    prepared.missing_patterns.len()
+                ));
+                if let Some(command) = &prepared.command {
+                    lines.push(format!("Setup command:\n{command}"));
+                }
+            }
+            Ok(CommandOutput {
+                command: "work.setup.prepare",
+                data: json!({
+                    "primary": primary,
+                    "worktree": worktree,
+                    "configured": true,
+                    "fingerprint": plan.fingerprint,
+                    "prepared": prepared,
+                }),
+                human: lines.join("\n"),
+            })
+        }
     }
 }
 
@@ -1872,5 +2065,199 @@ mod tests {
         assert_eq!(output.data["snapshots"].as_array().unwrap().len(), 5);
         assert_eq!(output.data["snapshots"][0]["refname"], "stash@{0}");
         assert_eq!(output.data["omitted"], 55);
+    }
+
+    fn init_setup_repo(root: &Path) -> (PathBuf, PathBuf) {
+        let primary = root.join("repo");
+        std::fs::create_dir_all(&primary).unwrap();
+        let run_git = |cwd: &Path, args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .args(args)
+                .current_dir(cwd)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        run_git(&primary, &["init", "-b", "main"]);
+        run_git(&primary, &["config", "user.name", "Test"]);
+        run_git(&primary, &["config", "user.email", "test@example.com"]);
+        std::fs::write(primary.join(".gitignore"), ".env\n").unwrap();
+        std::fs::write(primary.join("README.md"), "hello\n").unwrap();
+        run_git(&primary, &["add", ".gitignore", "README.md"]);
+        run_git(&primary, &["commit", "-m", "initial"]);
+        let linked = root.join("linked");
+        run_git(
+            &primary,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "feat/setup",
+                linked.to_str().unwrap(),
+            ],
+        );
+        (primary, linked)
+    }
+
+    fn local_user_context() -> ServiceRequestContext {
+        ServiceRequestContext {
+            authority: Authority::default(),
+        }
+    }
+
+    fn hosted_agent_context() -> ServiceRequestContext {
+        ServiceRequestContext {
+            authority: Authority::session("test-token".into()),
+        }
+    }
+
+    #[test]
+    fn work_setup_cli_shows_trusts_and_prepares_worktree_config() {
+        let tmp = tempfile::tempdir().unwrap();
+        let canonical_root = std::fs::canonicalize(tmp.path()).unwrap();
+        let (primary, linked) = init_setup_repo(&canonical_root);
+        let user = local_user_context();
+        let hosted = hosted_agent_context();
+
+        // Without .cagents/worktree.toml, show reports configured = false.
+        let empty = execute_with_context(
+            WorkCommand::Setup {
+                command: WorkSetupCommand::Show {
+                    project: Some(linked.clone()),
+                },
+            },
+            &user,
+        )
+        .unwrap();
+        assert_eq!(empty.data["configured"], false);
+
+        // Add a config with both copy pattern and setup command.
+        std::fs::create_dir_all(primary.join(".cagents")).unwrap();
+        std::fs::write(
+            primary.join(".cagents/worktree.toml"),
+            "copy = [\".env\"]\nsetup = \"echo ready\"\n",
+        )
+        .unwrap();
+        std::fs::write(primary.join(".env"), "SECRET=1\n").unwrap();
+
+        let shown = execute_with_context(
+            WorkCommand::Setup {
+                command: WorkSetupCommand::Show {
+                    project: Some(linked.clone()),
+                },
+            },
+            &user,
+        )
+        .unwrap();
+        assert_eq!(shown.data["configured"], true);
+        assert_eq!(shown.data["requires_trust"], true);
+        assert_eq!(shown.data["trusted"], false);
+        let fingerprint = shown.data["plan"]["fingerprint"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        // Prepare is refused before trust.
+        let untrusted = match execute_with_context(
+            WorkCommand::Setup {
+                command: WorkSetupCommand::Prepare {
+                    worktree: linked.clone(),
+                    project: None,
+                    skip: false,
+                },
+            },
+            &user,
+        ) {
+            Err(error) => error,
+            Ok(_) => panic!("prepare must fail before trust"),
+        };
+        assert_eq!(untrusted.kind, "work_setup_trust_required");
+
+        // Hosted agent sessions cannot grant trust.
+        let agent_trust = match execute_with_context(
+            WorkCommand::Setup {
+                command: WorkSetupCommand::Trust {
+                    project: Some(primary.clone()),
+                    fingerprint: Some(fingerprint.clone()),
+                },
+            },
+            &hosted,
+        ) {
+            Err(error) => error,
+            Ok(_) => panic!("hosted agent must not grant worktree setup trust"),
+        };
+        assert_eq!(agent_trust.kind, "work_setup_user_only");
+
+        // Mismatched fingerprint is refused.
+        let wrong_fp = match execute_with_context(
+            WorkCommand::Setup {
+                command: WorkSetupCommand::Trust {
+                    project: Some(primary.clone()),
+                    fingerprint: Some("0000".into()),
+                },
+            },
+            &user,
+        ) {
+            Err(error) => error,
+            Ok(_) => panic!("fingerprint mismatch must be refused"),
+        };
+        assert_eq!(wrong_fp.kind, "work_setup_config_changed");
+
+        // Explicit user trust with exact fingerprint succeeds.
+        let trusted = execute_with_context(
+            WorkCommand::Setup {
+                command: WorkSetupCommand::Trust {
+                    project: Some(linked.clone()),
+                    fingerprint: Some(fingerprint.clone()),
+                },
+            },
+            &user,
+        )
+        .unwrap();
+        assert_eq!(trusted.data["trusted"], true);
+
+        // Prepare now copies `.env` and returns the prepared command without executing it.
+        let prepared = execute_with_context(
+            WorkCommand::Setup {
+                command: WorkSetupCommand::Prepare {
+                    worktree: linked.clone(),
+                    project: None,
+                    skip: false,
+                },
+            },
+            &user,
+        )
+        .unwrap();
+        assert_eq!(prepared.data["configured"], true);
+        assert_eq!(prepared.data["prepared"]["skipped"], false);
+        assert_eq!(
+            std::fs::read_to_string(linked.join(".env")).unwrap(),
+            "SECRET=1\n"
+        );
+        assert!(
+            prepared.data["prepared"]["command"]
+                .as_str()
+                .unwrap()
+                .contains("echo ready")
+        );
+
+        // --skip short-circuits cleanly.
+        let skipped = execute_with_context(
+            WorkCommand::Setup {
+                command: WorkSetupCommand::Prepare {
+                    worktree: linked,
+                    project: None,
+                    skip: true,
+                },
+            },
+            &user,
+        )
+        .unwrap();
+        assert_eq!(skipped.data["prepared"]["skipped"], true);
     }
 }
