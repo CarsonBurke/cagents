@@ -5959,7 +5959,13 @@ impl Application for Editor {
             } else {
                 0
             };
-            if completions != 0 || !tab.attachment.results.diagnostics.is_empty() {
+            // Reserved for as long as a language server has the file, so
+            // diagnostics arriving or clearing as the reader types and saves
+            // don't grow and shrink the editor above it.
+            if completions != 0
+                || !tab.attachment.results.diagnostics.is_empty()
+                || tab.attachment.document.is_some()
+            {
                 let mut results = Vec::new();
                 for index in 0..completions {
                     if let Some(row) = completion_row(tab, index) {
@@ -6009,6 +6015,9 @@ impl Application for Editor {
                         ))
                         .into(),
                     );
+                }
+                if results.is_empty() {
+                    results.push(design::caption("No problems").into());
                 }
                 if stale {
                     // Say so where the rows are, rather than only refusing the
