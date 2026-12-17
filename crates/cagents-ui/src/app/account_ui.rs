@@ -1621,6 +1621,9 @@ pub enum Action {
     ProbeFinished(Reply),
     /// Omp's usage record was read.
     OmpRead(History),
+    /// Checks an account again now, whatever its figures' age: a failed
+    /// check's Try again, or a read a reset or sign-in made due. Routine
+    /// freshness is the schedule's, never the reader's job.
     Refresh(AccountId),
     ResetStart(AccountId, String, String, bool),
     ResetConfirm(AccountId),
@@ -1632,8 +1635,8 @@ pub enum Action {
         key: String,
         result: Result<Box<account::resets::ConsumeOutcome>, String>,
     },
-    /// The debounce on a manual refresh lifted, so its control can offer
-    /// another.
+    /// The debounce on an explicit check lifted, so a failed check's Try
+    /// again can offer another.
     ManualReady,
     LimitReady {
         id: AccountId,
@@ -3420,13 +3423,34 @@ impl Cagents {
     }
 
     /// The usage surfaces and the existing background policy for providers
-    /// that can switch accounts between turns.
+    /// that can switch accounts between turns. An Accounts pane behind
+    /// another tab is not one: it catches up when it comes back into view.
     fn accounts_surface_visible(&self) -> bool {
         self.settings.show_status_bar
-            || self.utility_card(&CardKind::Accounts).is_some()
+            || self.accounts_pane_on_screen()
             || [Provider::Claude, Provider::Codex]
                 .into_iter()
                 .any(|provider| self.account_ui.registry.automatic(provider))
+    }
+
+    /// Whether the Accounts pane is open and on screen.
+    pub(super) fn accounts_pane_on_screen(&self) -> bool {
+        self.utility_card(&CardKind::Accounts)
+            .is_some_and(|card| self.workspace.visibility(card) == Some(VisibilityClass::Visible))
+    }
+
+    /// The Accounts pane came into view in the focused window, by a change
+    /// of tab, channel or workspace or a dialog closing. As on opening it or
+    /// returning to the window, the accounts are found again and then any
+    /// whose figures are older than a return to the window accepts are read,
+    /// rather than at the next tick. Fresh figures, from this window, another
+    /// or a running conversation, are not read again.
+    pub(super) fn accounts_pane_shown_again(&mut self) -> Task<Message> {
+        if self.account_ui.focus_discovery_pending {
+            // The return to the window this came with already does both.
+            return Task::none();
+        }
+        Task::batch([self.locate_accounts(), self.refresh_forecasts()])
     }
 
     fn antigravity_probes_needed(&self) -> bool {
@@ -4372,8 +4396,8 @@ impl Cagents {
                 request.answered(outcome, profile_refreshed),
             ))
         });
-        // The refresh control comes back the moment its debounce lifts,
-        // rather than on whichever tick next reads the clock.
+        // A failed check's Try again comes back the moment its debounce
+        // lifts, rather than on whichever tick next reads the clock.
         let Some(ready_at) = state
             .schedule()
             .manual_ready_at()
@@ -4609,7 +4633,7 @@ impl Cagents {
         Task::batch(tasks)
     }
 
-    /// A current discovery releases queued Check now requests for the same homes.
+    /// A current discovery releases queued explicit checks for the same homes.
     fn probe_after_discovery(&mut self) -> Task<Message> {
         let refocused = std::mem::take(&mut self.account_ui.focus_discovery_pending);
         let manual = std::mem::take(&mut self.account_ui.discovery_manual);
@@ -4862,7 +4886,7 @@ impl Cagents {
                 if owners != self.account_ui.discovery_owners() {
                     // Accounts changed while this ran, so its result may
                     // describe a removed or replaced row. Ask again rather than
-                    // dropping a Check now still waiting on this discovery.
+                    // dropping a Try again still waiting on this discovery.
                     return self.locate_accounts();
                 }
                 self.account_ui
@@ -5057,6 +5081,9 @@ impl Cagents {
                 self.dismiss_chat_picker();
                 let open = self.open_utility_card(CardKind::Accounts);
                 let changed = self.accounts_surface_changed();
+                // That already finds the accounts again: the pane coming
+                // into view is not a second reason to.
+                self.refresh_ui.shown_accounts = self.accounts_pane_on_screen();
                 Task::batch([open, changed, self.refresh_forecasts()])
             }
             Action::UseReportedLogin {
@@ -7939,8 +7966,7 @@ impl Cagents {
         placement: Placement,
     ) -> Element<'a, Message> {
         let spacing = space::S;
-        let mut rows: Vec<Element<'a, Message>> =
-            vec![self.account_header(account, now, placement)];
+        let mut rows: Vec<Element<'a, Message>> = vec![self.account_header(account, placement)];
         if let Some(conflict) = self.account_ui.login_conflict(account) {
             rows.push(
                 design::body(conflict.label())
@@ -8164,6 +8190,10 @@ impl Cagents {
         if let Some(resets) = self.usage_reset_controls(account) {
             rows.push(resets.on_surface("popover").view());
         }
+        // The figures keep themselves current, so the footer only says how
+        // old they are and whether a check is under way; a failed check
+        // offers the one way to ask again.
+        let checking = account.schedule().in_flight(now) || account.queued.is_some();
         let mut footer: Vec<Element<'a, Message>> = Vec::new();
         if let Some(snapshot) = &account.usage().snapshot {
             let ago = crate::ui_controls::recorded_ms(snapshot.observed_at).map_or_else(
@@ -8182,7 +8212,8 @@ impl Cagents {
                 UsageSource::Live => " · from a running conversation",
                 UsageSource::Recorded => " · as Omp recorded it",
             };
-            let updated = format!("Updated {ago}{source}");
+            let checking = if checking { " · checking…" } else { "" };
+            let updated = format!("Updated {ago}{source}{checking}");
             footer.push(design::caption(updated).into());
         }
         if let Some(failure) = &account.usage().failure {
@@ -8192,6 +8223,11 @@ impl Cagents {
                     .wrapping(cosmic::iced::widget::text::Wrapping::Word)
                     .into(),
             );
+            // A failed check is retried by itself, backing off; this is for
+            // the reader who has fixed what failed and wants it now.
+            if !checking {
+                footer.push(retry_failed_check(account, now));
+            }
         }
         if !footer.is_empty() {
             rows.push(design::horizontal_rule());
@@ -8233,7 +8269,6 @@ impl Cagents {
     fn account_header<'a>(
         &'a self,
         account: &'a AccountState,
-        now: Millis,
         placement: Placement,
     ) -> Element<'a, Message> {
         let state = &self.account_ui;
@@ -8279,9 +8314,6 @@ impl Cagents {
                 .align_y(Alignment::Center)
                 .into(),
         ];
-        if account.usage().present || account.usage().snapshot.is_some() {
-            items.push(refresh_control(account, now).into());
-        }
         if placement == Placement::Popover {
             items.push(
                 crate::ui_controls::icon_button(Icon::PopOut, "Open in the Accounts pane")
@@ -8539,26 +8571,20 @@ enum Placement {
     Popover,
 }
 
-/// The control that asks an account's CLI again, which says why it cannot
-/// while it cannot. It stays a Tab stop meanwhile, so a popover whose opening
-/// started a check still opens on it.
-fn refresh_control<'a>(
-    account: &AccountState,
-    now: Millis,
-) -> crate::ui_controls::IconButton<'a, Message> {
-    let refreshing = account.schedule().in_flight(now) || account.queued.is_some();
-    let ready = !refreshing && account.schedule().manual_ready(now);
-    let label = if refreshing {
-        "Checking…"
-    } else if ready {
-        "Check now"
-    } else {
-        "Checked moments ago"
-    };
-    crate::ui_controls::icon_button(Icon::Refresh, label)
-        .compact()
-        .focus_stop()
-        .on_press_maybe(ready.then(|| Message::AccountUi(Action::Refresh(account.id.clone()))))
+/// "Try again" for an account whose last check failed: the one manual
+/// check the account surfaces offer, since figures otherwise keep themselves
+/// current. While a retry would be refused as too soon after the last, it
+/// says so rather than doing nothing.
+fn retry_failed_check<'a>(account: &AccountState, now: Millis) -> Element<'a, Message> {
+    crate::ui_controls::button::quiet("Try again")
+        .on_press_maybe(
+            account
+                .schedule()
+                .manual_ready(now)
+                .then(|| Message::AccountUi(Action::Refresh(account.id.clone()))),
+        )
+        .disabled_reason("Checked moments ago")
+        .into()
 }
 
 fn usage_window_row<'a>(
@@ -8660,7 +8686,7 @@ impl State {
 #[cfg(test)]
 impl Cagents {
     /// Answers the newest discovery as finding every home and CLI where the
-    /// window already believed it was, which is what a Check now's
+    /// window already believed it was, which is what a Try again's
     /// rediscovery reports on an unchanged machine.
     pub(super) fn settle_discovery_for_test(&mut self) {
         let restored = self
@@ -15554,9 +15580,9 @@ mod app_tests {
         );
     }
 
-    /// A manual refresh knows the moment its debounce lifts, and the wake
+    /// An explicit check knows the moment its debounce lifts, and the wake
     /// scheduled for that moment re-reads the clock, which is what re-enables
-    /// the refresh control without waiting for the next tick.
+    /// a failed check's Try again without waiting for the next tick.
     #[test]
     fn a_manual_refreshs_debounce_ends_in_a_wake_that_rereads_the_clock() {
         let mut app = context_inspector_test_app(false);
@@ -17378,9 +17404,17 @@ mod app_tests {
                     height: (bounds.y1 - bounds.y0) as f32,
                 }
             };
-            let refresh = control("Check now");
+            // Usage keeps itself current: the header offers no refresh.
+            assert!(
+                tree.root()
+                    .iter()
+                    .chain(tree.children())
+                    .all(|node| node.node().label() != Some("Check now")),
+                "no refresh control for plan {plan:?}"
+            );
             let popout = control("Open in the Accounts pane");
-            for bounds in [refresh, popout] {
+            {
+                let bounds = popout;
                 assert!(
                     bounds.x.is_finite() && bounds.y.is_finite(),
                     "finite target: {bounds:?}"
@@ -17399,10 +17433,6 @@ mod app_tests {
                     "target stays inside actual320px popup: {bounds:?}"
                 );
             }
-            assert!(
-                refresh.x + refresh.width <= popout.x,
-                "separate targets: {refresh:?} {popout:?}"
-            );
             let point = popout.center();
             let mut messages = Vec::new();
             let _ = ui.update(
@@ -17421,6 +17451,245 @@ mod app_tests {
                 "actual long-plan popout callbacks: {messages:?}"
             );
         }
+    }
+
+    /// The popover's figures keep themselves current, so its footer says
+    /// only how old they are and whether a check runs. A failed check is
+    /// the one place it offers to ask again, and not while one runs.
+    #[test]
+    fn the_account_popover_says_how_old_figures_are_and_offers_try_again_only_on_failure() {
+        use iced::advanced::{clipboard, mouse};
+        use iced::runtime::{UserInterface, user_interface::Cache};
+        let mut renderer = crate::app::tests::headless_renderer();
+        let mut app = context_inspector_test_app(false);
+        app.window_height = 600.0;
+        let shown = app.account_ui.add_managed_fixture(Provider::Codex, 9914);
+        let mut usage = UsageSnapshot::state(UsageStatus::Ok, "fixture", NOW - 3 * 60_000);
+        usage.windows = vec![UsageWindow {
+            key: "session".into(),
+            kind: WindowKind::Session,
+            label: "Session".into(),
+            used: 0.4,
+            resets_at: None,
+            span_secs: None,
+            binding: false,
+        }];
+        app.account_ui
+            .account_mut(&shown)
+            .unwrap()
+            .usage_for_test()
+            .snapshot = Some(usage);
+        let mut render = |app: &Cagents| {
+            let account = app.account_ui.account(&shown).unwrap();
+            let content = app.account_popover_body(
+                Provider::Codex,
+                vec![app.account_details(account, NOW, Placement::Popover)],
+            );
+            let mut ui = UserInterface::build(
+                content,
+                iced::Size::new(320.0, 600.0),
+                Cache::new(),
+                &mut renderer,
+            );
+            ui.draw(
+                &mut renderer,
+                &cosmic::theme::active(),
+                &iced::advanced::renderer::Style::default(),
+                mouse::Cursor::Unavailable,
+            );
+            let tree = ui.a11y_nodes(mouse::Cursor::Unavailable);
+            let labels = tree
+                .root()
+                .iter()
+                .chain(tree.children())
+                .filter_map(|node| {
+                    let bounds = node.node().bounds()?;
+                    Some((
+                        node.node().label()?.to_owned(),
+                        iced::Point::new(
+                            ((bounds.x0 + bounds.x1) / 2.0) as f32,
+                            ((bounds.y0 + bounds.y1) / 2.0) as f32,
+                        ),
+                    ))
+                })
+                .collect::<Vec<_>>();
+            let retry = labels
+                .iter()
+                .find(|(label, _)| label == "Try again")
+                .map(|(_, point)| *point);
+            let messages = retry.map(|point| {
+                let mut messages = Vec::new();
+                let _ = ui.update(
+                    &[
+                        iced::Event::Mouse(mouse::Event::CursorMoved { position: point }),
+                        iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+                        iced::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+                    ],
+                    mouse::Cursor::Available(point),
+                    &mut renderer,
+                    &mut clipboard::Null,
+                    &mut messages,
+                );
+                messages
+            });
+            (
+                labels
+                    .into_iter()
+                    .map(|(label, _)| label)
+                    .collect::<Vec<_>>(),
+                messages,
+            )
+        };
+
+        let (labels, retry) = render(&app);
+        assert!(
+            labels.iter().any(|label| label == "Updated 3 min ago"),
+            "{labels:?}"
+        );
+        assert!(
+            retry.is_none(),
+            "current figures offer no check: {labels:?}"
+        );
+        assert!(!labels.iter().any(|label| label == "Check now"));
+
+        let state = app.account_ui.account_mut(&shown).unwrap();
+        state.usage_for_test().failure = Some("Codex did not answer".into());
+        let (labels, retry) = render(&app);
+        assert!(
+            labels
+                .iter()
+                .any(|label| label == "Last check failed: Codex did not answer")
+        );
+        assert!(
+            matches!(
+                retry.as_deref(),
+                Some([Message::AccountUi(Action::Refresh(id))]) if *id == shown
+            ),
+            "a failed check offers Try again: {labels:?} {retry:?}"
+        );
+
+        app.account_ui
+            .account_mut(&shown)
+            .unwrap()
+            .schedule_for_test()
+            .start(Trigger::Tick, NOW);
+        let (labels, retry) = render(&app);
+        assert!(
+            labels
+                .iter()
+                .any(|label| label == "Updated 3 min ago · checking…"),
+            "{labels:?}"
+        );
+        assert!(retry.is_none(), "no Try again while a check runs");
+    }
+
+    /// With no refresh control, an Accounts pane that comes back into view
+    /// in the focused window catches up as a return to the window does: it
+    /// finds the accounts again, then reads those whose figures are older
+    /// than a return accepts. One already in view, one whose figures are
+    /// fresh, and a window in the background read nothing.
+    #[test]
+    fn an_accounts_pane_coming_back_into_view_reads_what_a_return_would() {
+        const MINUTE: Millis = 60_000;
+        let mut app = context_inspector_test_app(false);
+        app.settings.show_status_bar = false;
+        app.active_workspace = Some("/repo".into());
+        let registry = app.account_ui.registry.clone();
+        drop(app.update(Message::AccountUi(Action::RegistryLoaded(Ok(registry)))));
+        app.refresh_ui.focused = true;
+        let installed = BTreeMap::from([(Provider::Codex, true), (Provider::Claude, true)]);
+        let _ = app.update(Message::AccountUi(Action::OpenPane));
+        finish_discovery(&mut app, installed.clone());
+        // Every read under way answers with figures `age` old.
+        let answer = |app: &mut Cagents, age: Millis| {
+            let read_at = now_ms() - age;
+            let ids = app
+                .account_ui
+                .accounts
+                .iter()
+                .map(|state| state.id.clone())
+                .collect::<Vec<_>>();
+            for id in ids {
+                if let Some(request) = app.account_ui.pending_probe_for_test(&id) {
+                    drop(
+                        app.update(Message::AccountUi(Action::ProbeFinished(request.answered(
+                            Outcome::Answered {
+                                identity: None,
+                                catalog: None,
+                                snapshot: Box::new(UsageSnapshot::state(
+                                    UsageStatus::Ok,
+                                    "fixture",
+                                    read_at,
+                                )),
+                            },
+                            false,
+                        )))),
+                    );
+                }
+                let state = app.account_ui.account_mut(&id).unwrap();
+                state.queued = None;
+                state.schedule_for_test().succeed(read_at);
+            }
+        };
+        let reading = |app: &Cagents| {
+            let now = now_ms();
+            app.account_ui
+                .accounts
+                .iter()
+                .filter(|state| state.schedule().in_flight(now))
+                .count()
+        };
+        for _ in 0..3 {
+            drop(app.new_native_chat(Provider::Codex, Some("/repo".into())));
+        }
+        let hide = |app: &mut Cagents| {
+            app.workspace.resize_viewport(600.0);
+            app.workspace.native_scroll(100_000.0, 600.0);
+            assert!(!app.accounts_pane_on_screen());
+            drop(app.catch_up_panes_shown_again());
+        };
+        let show = |app: &mut Cagents| {
+            app.workspace.resize_viewport(2_400.0);
+            app.workspace.native_scroll(0.0, 2_400.0);
+            assert!(app.accounts_pane_on_screen());
+            app.catch_up_panes_shown_again()
+        };
+        answer(&mut app, 6 * MINUTE);
+        assert_eq!(reading(&app), 0);
+
+        // A window in the background reads nothing while it stays there.
+        hide(&mut app);
+        app.refresh_ui.focused = false;
+        let generation = app.account_ui.discovery_generation;
+        assert!(show(&mut app).is_none());
+        assert_eq!(app.account_ui.discovery_generation, generation);
+        assert_eq!(reading(&app), 0);
+
+        // Figures a return to the window would read are read once the pane
+        // is in view in the focused window, after the accounts are found
+        // again; not before, and not again while it stays in view.
+        app.refresh_ui.focused = true;
+        drop(
+            app.catch_up_panes_shown_again()
+                .expect("the pane catches up"),
+        );
+        assert!(app.account_ui.discovery_generation > generation);
+        assert_eq!(reading(&app), 0, "found again before anything is read");
+        finish_discovery(&mut app, installed.clone());
+        assert!(reading(&app) > 0, "stale figures are read");
+        assert!(
+            app.catch_up_panes_shown_again().is_none(),
+            "a pane already in view waits for its tick"
+        );
+
+        // Figures fresher than a return accepts are left alone.
+        answer(&mut app, 4 * MINUTE);
+        hide(&mut app);
+        let generation = app.account_ui.discovery_generation;
+        drop(show(&mut app).expect("the pane catches up"));
+        assert!(app.account_ui.discovery_generation > generation);
+        finish_discovery(&mut app, installed);
+        assert_eq!(reading(&app), 0, "fresh figures are not read again");
     }
 
     #[test]
@@ -17727,7 +17996,7 @@ mod app_tests {
             let check = state
                 .probe
                 .pending_for_test()
-                .expect("the queued Check now starts even with fresh usage");
+                .expect("the queued Try again starts even with fresh usage");
             assert_eq!(check.trigger(), Trigger::Manual);
             assert!(check.force());
             assert!(state.queued.is_none());
@@ -18513,7 +18782,7 @@ mod app_tests {
                 .unwrap()
                 .schedule()
                 .in_flight(now_ms()),
-            "the retained Check now still probes the kept account"
+            "the retained Try again still probes the kept account"
         );
     }
 

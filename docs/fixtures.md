@@ -377,8 +377,9 @@ beside them. A few things only settle after a step of their own:
   Codex. One terminal at a time keeps Claude Code on the left. A terminal
   started from the CLI is a pane of no channel, so the agents are typed into
   shells the channel already holds.
-- Reset times count down, so press each account's refresh button just before
-  each accounts shot.
+- Reset times count down, so read each account again with
+  `scripts/native-evidence cli account info --account ID --refresh` just
+  before each accounts shot.
 - Take the Work board in a session of its own, running
   `tests/fixtures/website-scene.sh board` instead of `live`. Without the chats,
   no card's age is counted in minutes, so it reads the same in both frames.

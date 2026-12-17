@@ -1057,6 +1057,17 @@ notice identifies how many rows were omitted. Closing the terminal releases its
 retained history. Resizing a completed terminal changes its viewport height while
 preserving the original line wrapping and column coordinates.
 
+Account usage keeps itself current, so the Accounts pane and the status bar's
+account menus have no refresh button. While one of them is on screen in the
+focused window, each account's usage is read again once it is ten minutes old
+(two minutes for a Claude account close to a limit), and as soon as you return
+to the window, open an account menu or bring the pane back into view once it is
+five minutes old. A conversation that hits a limit has its account read at
+once. A running conversation's own usage reports, and other windows' reads,
+count as reads, and a window in the background reads nothing. Each row and
+menu says how old its figures are. A failed read is retried automatically, a
+little later each time; **Try again** beside the failure asks at once.
+
 The Accounts pane also explains which settings new provider homes share or copy.
 See [Account configuration](account-configuration.md) for Claude settings and MCP
 copies, Codex's independent configuration option, and keyring isolation.
