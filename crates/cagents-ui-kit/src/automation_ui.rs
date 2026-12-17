@@ -1555,6 +1555,12 @@ impl State {
             self.history_next = page.next;
             return;
         }
+        // Runs the person paged in stay; only runs joining at the top push
+        // older ones out, so a pane left open doesn't grow without end.
+        let retained = self
+            .history
+            .len()
+            .max(crate::automations::HISTORY_RETAINED_ROWS);
         let indices: HashMap<_, _> = self
             .history
             .iter()
@@ -1573,12 +1579,9 @@ impl State {
         }
         self.history
             .sort_unstable_by_key(|firing| std::cmp::Reverse(history_key(firing)));
-        // New runs joining a pane left open would otherwise grow it without
-        // end; keep as many as the daemon retains for one automation, and
-        // leave the rest to "Older runs".
-        if self.history.len() > crate::automations::HISTORY_RETAINED_ROWS {
-            self.history
-                .truncate(crate::automations::HISTORY_RETAINED_ROWS);
+        // The runs pushed out stay a press of "Older runs" away.
+        if self.history.len() > retained {
+            self.history.truncate(retained);
             self.history_next = self
                 .history
                 .last()
@@ -1797,7 +1800,12 @@ impl State {
     /// list beside it.
     fn read_after_history(&mut self) -> Option<Effect> {
         self.read_decisions()
-            .or_else(|| self.read_lifecycle())
+            .or_else(|| self.read_after_decisions())
+    }
+
+    /// The rest of the poll after the open automation's decisions.
+    fn read_after_decisions(&mut self) -> Option<Effect> {
+        self.read_lifecycle()
             .or_else(|| {
                 (!matches!(self.history_status, HistoryStatus::Failed(_)))
                     .then(|| self.read_pause_cause())
@@ -1820,6 +1828,7 @@ impl State {
         }
         let name = selected.definition.name.clone();
         self.forget_lifecycle();
+        self.lifecycle_open = None;
         self.selected = None;
         self.decisions = None;
         self.history.clear();
@@ -1965,6 +1974,11 @@ impl State {
                 ))
             ) if *sequence == expected && result.is_ok()
         );
+        // Only the poll reads the list beside an open automation; anything
+        // the person does in between settles what it owed.
+        if !matches!(action, Action::Tick | Action::Received { .. }) {
+            self.list_owed = false;
+        }
         let effect = self.apply(action);
         // A reply the view refused leaves its error to be read, not
         // replaced by a read of its own.
@@ -2139,7 +2153,7 @@ impl State {
                         Err(error) => decisions.error = Some(error),
                     }
                 }
-                return self.read_lifecycle().or_else(|| self.read_list_beside());
+                return self.read_after_decisions();
             }
             if let Pending::PauseCause { id, updated_ms } = pending {
                 // A cause that couldn't be read leaves the header as it was;
@@ -2203,8 +2217,12 @@ impl State {
                     self.set_error(error, pending.command() || opening_run);
                     // An open automation that can't be read may have been
                     // removed elsewhere, which the list beside it shows.
+                    // Its error stays until the list says it was removed.
                     if matches!(pending, Pending::RefreshAutomation) {
-                        return self.read_list_beside();
+                        let error = self.error.clone();
+                        let read = self.read_list_beside();
+                        self.error = error;
+                        return read;
                     }
                 }
                 Ok(Response::Listed(rows)) => {
@@ -2421,12 +2439,10 @@ impl State {
                     }
                     self.notice = Some("Automation removed. Past runs remain in history.".into());
                 }
-                Ok(Response::CancellationRequested) => {
-                    self.notice = Some(
-                        "Cancellation requested. The run shows its outcome once it is confirmed."
-                            .into(),
-                    )
-                }
+                Ok(Response::CancellationRequested) => self.notice = Some(
+                    "Cancellation requested. The run updates when the cancellation is confirmed."
+                        .into(),
+                ),
                 Ok(Response::Proposal(_) | Response::Proposals(_)) => {
                     self.set_error(
                         "Unexpected automation approval response".into(),
@@ -8535,40 +8551,98 @@ mod tests {
     #[test]
     fn a_pane_left_open_keeps_a_bounded_history() {
         use crate::automations::{FiringState, HISTORY_RETAINED_ROWS};
-        let loaded = (0..HISTORY_RETAINED_ROWS as u64)
-            .rev()
-            .map(|i| history_firing(10_000 + i, FiringState::Succeeded))
-            .collect::<Vec<_>>();
+        // Past the retained rows only when the person paged further in.
+        for paged in [HISTORY_RETAINED_ROWS, HISTORY_RETAINED_ROWS + PAGE] {
+            let loaded = (0..paged as u64)
+                .rev()
+                .map(|i| history_firing(10_000 + i, FiringState::Succeeded))
+                .collect::<Vec<_>>();
+            let mut state = State {
+                all_history: true,
+                history: loaded.clone(),
+                history_next: Some(history_cursor(history_key(loaded.last().unwrap()))),
+                history_status: HistoryStatus::Loaded,
+                ..Default::default()
+            };
+            let new = (0..10)
+                .rev()
+                .map(|i| history_firing(20_000 + i, FiringState::Succeeded))
+                .collect::<Vec<_>>();
+            let page = new
+                .iter()
+                .chain(&loaded[..PAGE - 10])
+                .cloned()
+                .collect::<Vec<_>>();
+            let Some(Effect::Request { sequence, .. }) = state.update(Action::Tick) else {
+                panic!("history poll expected");
+            };
+            state.update(Action::Received {
+                sequence,
+                result: std::sync::Arc::new(Ok(Response::History(history_page(page, true)))),
+            });
+            assert_eq!(
+                state.history.len(),
+                paged,
+                "new runs push the oldest out, and runs paged in stay"
+            );
+            assert_eq!(state.history[0].id, new[0].id);
+            let last = state.history.last().unwrap();
+            assert_eq!(
+                state.history_next,
+                Some(history_cursor(history_key(last))),
+                "\"Older runs\" goes on from the last run kept"
+            );
+        }
+    }
+
+    #[test]
+    fn opening_an_automation_mid_poll_reads_no_list() {
+        let selected = automation();
+        let mut other = automation();
+        other.id = Uuid::from_u128(selected.id.as_u128().wrapping_add(1));
         let mut state = State {
-            all_history: true,
-            history: loaded.clone(),
-            history_next: Some(history_cursor(history_key(loaded.last().unwrap()))),
+            selected: Some(selected.clone()),
+            rows: vec![selected.summary(None), other.summary(None)],
+            list_status: ListStatus::Loaded,
             history_status: HistoryStatus::Loaded,
             ..Default::default()
         };
-        let new = (0..10)
-            .rev()
-            .map(|i| history_firing(20_000 + i, FiringState::Succeeded))
-            .collect::<Vec<_>>();
-        let page = new
-            .iter()
-            .chain(&loaded[..PAGE - 10])
-            .cloned()
-            .collect::<Vec<_>>();
-        let Some(Effect::Request { sequence, .. }) = state.update(Action::Tick) else {
-            panic!("history poll expected");
-        };
-        state.update(Action::Received {
-            sequence,
-            result: std::sync::Arc::new(Ok(Response::History(history_page(page, true)))),
-        });
-        assert_eq!(state.history.len(), HISTORY_RETAINED_ROWS);
-        assert_eq!(state.history[0].id, new[0].id);
-        let last = state.history.last().unwrap();
-        assert_eq!(
-            state.history_next,
-            Some(history_cursor(history_key(last))),
-            "\"Older runs\" goes on from the last run kept"
+        assert!(matches!(
+            state.update(Action::Tick),
+            Some(Effect::Request {
+                request: Request::Show { .. },
+                ..
+            })
+        ));
+        let mut effect = state.update(Action::Select(other.id));
+        let mut requests = Vec::new();
+        while let Some(Effect::Request { sequence, request }) = effect {
+            requests.push(request.clone());
+            let response = match request {
+                Request::Show { .. } => Ok(Response::Automation(Box::new(other.clone()))),
+                Request::History { .. } => Ok(Response::History(history_page(vec![], false))),
+                Request::Audit { .. } => Ok(Response::Audit(crate::automations::LifecyclePage {
+                    events: vec![],
+                    next: None,
+                    earlier_events_unavailable: false,
+                })),
+                Request::PromptDecisions { .. } => Ok(Response::PromptDecisions(vec![])),
+                other => panic!("unexpected read {other:?}"),
+            };
+            effect = state.update(Action::Received {
+                sequence,
+                result: std::sync::Arc::new(response),
+            });
+        }
+        assert!(
+            matches!(requests.first(), Some(Request::Show { id }) if *id == other.id),
+            "the choice is read: {requests:?}"
+        );
+        assert!(
+            !requests
+                .iter()
+                .any(|request| matches!(request, Request::List { .. })),
+            "the interrupted poll's list read isn't owed to the person's choice: {requests:?}"
         );
     }
 
@@ -10684,7 +10758,7 @@ mod tests {
         let owner = automation();
         let first = detail(&owner);
         let other = detail(&owner);
-        let message = "Cancellation requested. The run shows its outcome once it is confirmed.";
+        let message = "Cancellation requested. The run updates when the cancellation is confirmed.";
         let mut state = canceled(&owner, &first);
         assert_eq!(state.notice.as_deref(), Some(message));
         Outline::of(&state, 900.0, 700.0).text(message);
