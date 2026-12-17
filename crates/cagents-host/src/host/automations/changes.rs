@@ -22,8 +22,8 @@ const SETTLE: Duration = Duration::from_millis(150);
 const STOP_CHECK: Duration = Duration::from_secs(30);
 const RETRY: Duration = Duration::from_secs(1);
 
-/// Sends [`ServerMessage::AutomationsChanged`] after each burst of commits
-/// that changed automations, until dropped.
+/// Sends [`ServerMessage::AutomationsChanged`] once it starts, and after each
+/// burst of commits that changed automations, until dropped.
 pub(in crate::host) struct Notices {
     stopped: Arc<AtomicBool>,
 }
@@ -35,21 +35,28 @@ impl Notices {
     ) -> Result<Self, String> {
         let stopped = Arc::new(AtomicBool::new(false));
         let stop = Arc::clone(&stopped);
-        let mut seen = changed.generation();
+        // Nothing has been told yet: changes made while no notifier ran,
+        // such as recovering runs while the workspace reopened, are told as
+        // soon as it starts.
+        let mut seen = None;
         service::spawn("automation-changes", RETRY, move || {
-            let now = changed.wait_past(seen, STOP_CHECK);
-            if stop.load(Ordering::Acquire) {
-                return service::Next::Stop;
+            if let Some(seen) = seen {
+                let now = changed.wait_past(seen, STOP_CHECK);
+                if stop.load(Ordering::Acquire) {
+                    return service::Next::Stop;
+                }
+                if now == seen {
+                    return if host.strong_count() == 0 {
+                        service::Next::Stop
+                    } else {
+                        service::Next::Continue
+                    };
+                }
             }
-            if now == seen {
-                return if host.strong_count() == 0 {
-                    service::Next::Stop
-                } else {
-                    service::Next::Continue
-                };
-            }
+            // Lets the rest of a burst, and the commit whose hook counted
+            // it, land first.
             std::thread::sleep(SETTLE);
-            seen = changed.generation();
+            seen = Some(changed.generation());
             let Some(host) = host.upgrade() else {
                 return service::Next::Stop;
             };
@@ -113,6 +120,11 @@ mod tests {
             (watching, unwatched)
         };
         let notices = Notices::start(Arc::downgrade(&host), Arc::clone(&changed)).unwrap();
+        assert_eq!(
+            next(&watching),
+            Some(ServerMessage::AutomationsChanged),
+            "what changed before it started"
+        );
 
         // A firing's receipt and its run's start, committed together.
         changed.notify();

@@ -82,9 +82,15 @@ impl Cagents {
         }
     }
 
-    /// The daemon says automations, their runs or their receipts changed.
-    pub(super) fn automations_changed(&mut self) {
-        self.automation_ui.changed();
+    /// Automations, their runs or their receipts changed: `told` by the
+    /// daemon, which is answering again, or possibly while the window could
+    /// not watch it, when reads that failed keep waiting before they retry.
+    pub(super) fn automations_changed(&mut self, told: bool) {
+        if told {
+            self.automation_ui.told_changed();
+        } else {
+            self.automation_ui.changed();
+        }
     }
 
     fn automations_visible(&self) -> bool {

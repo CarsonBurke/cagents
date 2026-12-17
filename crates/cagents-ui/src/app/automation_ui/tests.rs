@@ -455,6 +455,12 @@ fn a_visible_pane_reads_what_changed_and_nothing_else() {
     assert_ne!(app.automation_subscription().units(), 0);
     assert!(automation_retry(1) < automation_retry(3));
     assert_eq!(automation_retry(40), Duration::from_secs(60));
+    // Losing the watch says nothing about the daemon, so the retry still
+    // waits; the daemon telling the window of a change is read at once.
+    drop(app.update_notifications(NotificationAction::AutomationsUnwatched));
+    assert_eq!(app.automation_ui.read_failures(), 1);
+    drop(app.update_notifications(NotificationAction::AutomationsChanged));
+    assert_eq!(app.automation_ui.read_failures(), 0);
     drop(app.update_automation_ui(Action::Tick));
     listed(&mut app, 5, Ok(Response::Listed(Vec::new())));
     assert_eq!(app.automation_ui.read_failures(), 0);

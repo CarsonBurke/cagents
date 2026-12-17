@@ -440,7 +440,7 @@ impl Registry {
     pub(crate) fn at(path: &Path) -> Result<Self, String> {
         let db = schema::open(path)?;
         execution_deltas::install(&db)?;
-        automation_changes::watch(&db, AutomationsChanged::for_database(path));
+        automation_changes::watch(&db, AutomationsChanged::for_database(path))?;
         // Opening admits the schema in a write transaction. The daemon opens
         // its connections before it locks the host; watch what follows.
         #[cfg(debug_assertions)]
