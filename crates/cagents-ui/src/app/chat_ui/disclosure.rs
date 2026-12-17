@@ -65,6 +65,17 @@ impl Elapsed {
             Self::Live { .. } => None,
         }
     }
+    /// The time as a caption in the timeline's ink: a live one counts on by
+    /// itself, a second at a time, without the view being built again.
+    pub(super) fn view(self) -> Element<'static, Message> {
+        match self {
+            Self::Static(text) => design::caption(text)
+                .class(cosmic::theme::Text::Custom(design::timeline_text))
+                .wrapping(iced::widget::text::Wrapping::None)
+                .into(),
+            Self::Live { start_ms, clock } => Element::new(ElapsedLabel { start_ms, clock }),
+        }
+    }
 }
 
 impl From<String> for Elapsed {
@@ -303,11 +314,6 @@ impl Trailing {
     /// The column, and what of it stays where the row's name needs the
     /// room: its mark, but for a finish, without the words or the time.
     pub(super) fn view(self) -> (Element<'static, Message>, Option<Element<'static, Message>>) {
-        let caption = |text: String| {
-            design::caption(text)
-                .class(cosmic::theme::Text::Custom(design::timeline_text))
-                .wrapping(iced::widget::text::Wrapping::None)
-        };
         let mut cells: Vec<Element<'static, Message>> = Vec::new();
         // Narrow, a finish gives way with the rest: it is how work most
         // often stands, so a row without a mark reads as finished, and the
@@ -328,10 +334,7 @@ impl Trailing {
             cells.push(mark.view());
         }
         if let Some(elapsed) = self.elapsed {
-            cells.push(match elapsed {
-                Elapsed::Static(text) => caption(text).into(),
-                Elapsed::Live { start_ms, clock } => Element::new(ElapsedLabel { start_ms, clock }),
-            });
+            cells.push(elapsed.view());
         }
         (
             widget::row::with_children(cells)

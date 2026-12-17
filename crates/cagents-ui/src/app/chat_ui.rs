@@ -26123,7 +26123,7 @@ impl Cagents {
                     if !opening {
                         return Task::batch([
                             self.resume_history_navigation(target),
-                            Self::leave_subagent_header(target.card),
+                            Self::leave_subagent_bar(target.card),
                         ]);
                     }
                     // An inspector covering a narrow pane would hide the

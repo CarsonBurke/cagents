@@ -15990,13 +15990,13 @@ fn the_jump_never_covers_the_end_it_points_to() {
     assert!(!Scroll::new(0.0, 300.0, window).leaves_room_for_jump());
 }
 
-/// #3592, #5712: the header is a selected subagent's whole heading. It
-/// names the agent and marks how it stands, the line closing its transcript
-/// says what it is doing, and its Stop control sits at the header's end.
-/// Nothing below repeats them, and nothing waits above a spinning
-/// "Working".
+/// #3592, #5712: the bar over the composer is all that says whose
+/// transcript is shown. It names the agent and says how it stands, then
+/// offers its Stop and the way back, in that order, level with one another.
+/// Nothing in the transcript repeats its state, and nothing waits above a
+/// spinning "Working".
 #[test]
-fn a_selected_subagent_is_headed_by_its_header_alone() {
+fn a_selected_subagent_is_named_by_its_bar_alone() {
     let (mut runtime, _handle) = frame_cost::live_runtime(&[]);
     Arc::make_mut(&mut runtime.snapshot)
         .capabilities
@@ -16017,7 +16017,7 @@ fn a_selected_subagent_is_headed_by_its_header_alone() {
             .any(|text| text.contains("Waiting for subagent activity")),
         "{texts:?}"
     );
-    // The task and the model are the header's tooltip, not a row of their
+    // The task and the model are the bar's tooltip, not a row of their
     // own, and no row says the subagent is Claude's in a Claude chat.
     assert!(
         !texts.iter().any(|text| text.contains("Inspect repository")
@@ -16029,34 +16029,43 @@ fn a_selected_subagent_is_headed_by_its_header_alone() {
         &controls,
         "Scout · Working · Model: child-model · Task: Inspect repository",
     )
-    .unwrap_or_else(|| panic!("the header says the rest: {controls:?}"));
+    .unwrap_or_else(|| panic!("the bar says the rest: {controls:?}"));
     assert!(texts.iter().any(|text| text == "Scout"), "{texts:?}");
+    assert!(texts.iter().any(|text| text == "Subagent"), "{texts:?}");
+    // The way back leads the bar; Stop is the subagent's own, named for
+    // what it stops, after its name. All three are level.
+    let stop =
+        control(&controls, "Stop Scout").unwrap_or_else(|| panic!("the bar's Stop: {controls:?}"));
     let back = control(&controls, "Back to the conversation")
         .unwrap_or_else(|| panic!("the way back: {controls:?}"));
+    let middle = |bounds: iced::Rectangle| bounds.y + bounds.height / 2.0;
+    for other in [stop, back] {
+        assert!(
+            (middle(other) - middle(identity)).abs() < 2.0,
+            "{other:?} level with {identity:?}"
+        );
+    }
     assert!(
         back.x + back.width <= identity.x,
         "{back:?} before {identity:?}"
-    );
-    // Stop is the subagent's own, named for what it stops, at the header's
-    // end and level with it.
-    let stop = control(&controls, "Stop Scout")
-        .unwrap_or_else(|| panic!("the header's Stop: {controls:?}"));
-    let middle = |bounds: iced::Rectangle| bounds.y + bounds.height / 2.0;
-    assert!(
-        (middle(stop) - middle(identity)).abs() < 2.0,
-        "{stop:?} level with {identity:?}"
     );
     assert!(
         stop.x >= identity.x + identity.width,
         "{stop:?} after {identity:?}"
     );
-    // The transcript follows the header directly, above the composer.
+    // Its Stop says so in words, apart from the composer's, which stops
+    // the whole turn.
+    assert!(texts.iter().any(|text| text == "Stop"), "{texts:?}");
+    // The bar sits on the composer, just above where the message is written.
     let composer = control(&controls, "Message").expect("the composer");
     assert!(composer.y > identity.y + identity.height, "{composer:?}");
+    assert!(
+        composer.y - (identity.y + identity.height) < 3.0 * design::DENSE_ROW_HEIGHT,
+        "{identity:?} on {composer:?}"
+    );
 
-    // Settled, no line closes its transcript, so it closes with how the
-    // subagent ended, once, in words rather than only by the tab's mark, and
-    // there is nothing left to stop.
+    // Settled, the bar says how the subagent ended, once, in words rather
+    // than only by its mark, and there is nothing left to stop.
     for status in [chat::ToolStatus::Succeeded, chat::ToolStatus::Stopped] {
         Arc::make_mut(&mut runtime.snapshot).subagents[0].status = status;
         let child = runtime.snapshot.subagents[0].clone();
@@ -16088,6 +16097,107 @@ fn a_selected_subagent_is_headed_by_its_header_alone() {
         runtime.child_outcome(&child),
         runtime.native_child_status(&child)
     );
+}
+
+/// A subagent waiting on the reader says on its bar what it waits for, in
+/// the warning ink, once: the transcript's own closing "Waiting" would only
+/// repeat it. Narrow, the bar gives its room to that and the name.
+#[test]
+fn a_waiting_subagents_bar_says_what_it_waits_for() {
+    let (mut runtime, _handle) = frame_cost::live_runtime(&[]);
+    let mut child = native_child_fixture();
+    child.waiting = true;
+    child.detail = "Waiting for your permission".into();
+    runtime.selected_subagent = Some(child.id.clone());
+    Arc::make_mut(&mut runtime.snapshot).subagents.push(child);
+    let child = runtime.snapshot.subagents[0].clone();
+    assert_eq!(
+        runtime.subagent_state(&child),
+        ("Waiting for your permission".to_owned(), true)
+    );
+    let (_, texts) = strip_scene(&runtime);
+    assert_eq!(
+        texts
+            .iter()
+            .filter(|text| text.starts_with("Waiting"))
+            .collect::<Vec<_>>(),
+        ["Waiting for your permission"],
+        "{texts:?}"
+    );
+    assert!(
+        texts.iter().any(|text| text == "Back") && texts.iter().any(|text| text == "Subagent"),
+        "{texts:?}"
+    );
+
+    let mut element = view_at(&runtime, 360.0);
+    let renderer = crate::app::tests::headless_renderer();
+    let (mut tree, node) = laid_out(&mut element, &renderer, iced::Size::new(360.0, 720.0));
+    let texts = operated(&mut element, &mut tree, &node, &renderer, Texts(Vec::new())).0;
+    assert!(texts.iter().any(|text| text == "Back"), "{texts:?}");
+    assert!(!texts.iter().any(|text| text == "Subagent"), "{texts:?}");
+}
+
+/// However long what a running subagent waits for, its name stays in view
+/// beside it, and the state ends before the bar's Stop, which says so in
+/// words at every width.
+#[test]
+fn a_waiting_subagents_name_stays_beside_a_long_state() {
+    use iced::advanced::widget::Operation;
+    struct Placed(Vec<(String, iced::Rectangle)>);
+    impl Operation for Placed {
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+            visit(self);
+        }
+        fn text(&mut self, _: Option<&widget::Id>, bounds: iced::Rectangle, text: &str) {
+            self.0.push((text.to_owned(), bounds));
+        }
+    }
+    let (mut runtime, _handle) = frame_cost::live_runtime(&[]);
+    Arc::make_mut(&mut runtime.snapshot)
+        .capabilities
+        .stop_subagent = true;
+    let mut child = native_child_fixture();
+    child.waiting = true;
+    child.detail = "Waiting for your permission to run the whole test suite".into();
+    // A first step gives it a start, so its time runs beside the state.
+    let mut step = said("scout:0", chat::Role::Assistant, "Reading the logs");
+    step.started_at = Some(1_000);
+    child.items.push(Arc::new(step));
+    runtime.selected_subagent = Some(child.id.clone());
+    Arc::make_mut(&mut runtime.snapshot).subagents.push(child);
+    let renderer = crate::app::tests::headless_renderer();
+    for width in [300.0_f32, 380.0, 440.0, 520.0, 700.0] {
+        let mut element = view_at(&runtime, width);
+        let (mut tree, node) = laid_out(&mut element, &renderer, iced::Size::new(width, 720.0));
+        let placed = operated(
+            &mut element,
+            &mut tree,
+            &node,
+            &renderer,
+            Placed(Vec::new()),
+        )
+        .0;
+        let find = |wanted: &str| {
+            placed
+                .iter()
+                .find(|(text, _)| text.starts_with(wanted))
+                .map(|(_, bounds)| *bounds)
+                .unwrap_or_else(|| panic!("{width}: no {wanted}: {placed:?}"))
+        };
+        let name = find("Scout");
+        assert!(name.width >= 30.0, "{width}: {name:?} in {placed:?}");
+        let state = find("Waiting for your permission");
+        assert!(
+            state.x >= name.x + name.width,
+            "{width}: {state:?} after {name:?}"
+        );
+        // Stop says so in words at every width, apart from the composer's.
+        let stop = find("Stop");
+        assert!(
+            state.x + state.width <= stop.x,
+            "{width}: {state:?} before {stop:?}"
+        );
+    }
 }
 
 /// Unloaded history is space the scrollbar spans. Pages are fetched ahead of
