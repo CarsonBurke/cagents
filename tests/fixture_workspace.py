@@ -485,6 +485,19 @@ class Profiles(unittest.TestCase):
                  for p in website.projects]
         self.assertEqual(moved, [(p["name"], p["checkout"]) for p in sidebar.projects])
 
+    def test_each_main_checkouts_leading_chat_has_a_conversation(self):
+        # The app names the main checkout's channel after that conversation;
+        # the sidebar profile opens more chats than it has transcripts.
+        for seed in (1, 4):
+            planner = Planner(profiles.resolve("sidebar"), seed, "/nonexistent/fixture").plan()
+            chats = {c["id"]: c for c in planner.cards if c["kind"]["type"] == "chat"}
+            leading = [next(chats[p] for p in v["panes"] if p in chats) for v in planner.views
+                       if v.get("worktree") is v["project"]["worktrees"][0]
+                       and any(p in chats for p in v["panes"])]
+            self.assertTrue(leading)
+            for card in leading:
+                self.assertTrue(card["kind"]["session_id"], card["title"])
+
     def test_scale_multiplies_counts_but_not_structure(self):
         base = profiles.resolve("small")
         doubled = profiles.resolve("small", scale=2)
