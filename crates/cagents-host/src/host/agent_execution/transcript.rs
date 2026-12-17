@@ -108,12 +108,8 @@ pub(super) fn read(host: &SharedHost, authority: &Authority, query: Query) -> Re
         None => source(host, id, true, saved)?,
     };
     let recognizer = super::mailbox::recognizer(host, session.session.id);
-    let rollouts = host
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .rollouts
-        .clone();
-    let (modified, (entries, earlier)) = source.page(&rollouts, &query, |item| {
+    let rollouts = host.rollouts();
+    let (modified, (entries, earlier)) = source.page(rollouts, &query, |item| {
         crate::chat::internal_prompt(item)
             .map(|content| crate::chat::Item {
                 content,
@@ -132,11 +128,7 @@ pub(super) fn read(host: &SharedHost, authority: &Authority, query: Query) -> Re
 /// Capture the newest visible transcript position without listing sessions.
 pub(super) fn latest_item(host: &SharedHost, id: TerminalId) -> Option<String> {
     let source = source(host, id, true, None).ok()?;
-    let rollouts = host
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .rollouts
-        .clone();
+    let rollouts = host.rollouts();
     let query = Query {
         session: id.to_string(),
         before: None,
@@ -144,7 +136,7 @@ pub(super) fn latest_item(host: &SharedHost, id: TerminalId) -> Option<String> {
         tools: true,
         full: false,
     };
-    let (_, (mut entries, _)) = source.page(&rollouts, &query, |_| None).ok()?;
+    let (_, (mut entries, _)) = source.page(rollouts, &query, |_| None).ok()?;
     entries.pop().map(|entry| entry.id)
 }
 

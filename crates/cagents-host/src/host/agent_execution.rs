@@ -762,11 +762,7 @@ fn start_with_interrupt(
                 .unwrap_or_else(|| format!("{RUN_ENDED}{:?}", run.state))),
             _ => Ok((
                 Start::Sent {
-                    resumed: host
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .reopened_runs
-                        .contains(&id),
+                    resumed: host.execution().is_reopened_run(id),
                 },
                 None,
             )),
@@ -827,11 +823,7 @@ fn start_with_interrupt(
                 .unwrap_or_else(|p| p.into_inner())
                 .agent(agent.id)?;
             dispatch_accepted(host, current(agent))?;
-            let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
-            if state.reopened_runs.len() == REOPENED_KEPT {
-                state.reopened_runs.pop_front();
-            }
-            state.reopened_runs.push_back(id);
+            host.execution().remember_reopened_run(id, REOPENED_KEPT);
             Ok((Start::Sent { resumed: true }, None))
         }
     }
@@ -2827,41 +2819,13 @@ pub(super) fn preflight_retirement(
 /// released the gate to await provider readiness: until that dispatcher
 /// takes it back, the provider has not received the run's prompt.
 pub(super) fn agent_gate(host: &SharedHost, id: AgentId) -> Arc<Mutex<Option<Undelivered>>> {
-    shared_gate(
-        &mut host
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .execution_gates,
-        id,
-    )
+    host.execution().agent_gate(id)
 }
 
 /// Serializes starting an agent's waiting prompts; see `start`. Making room
 /// holds it while it stops the agent's provider, so no start sends to it.
 pub(super) fn start_gate(host: &SharedHost, id: AgentId) -> Arc<Mutex<()>> {
-    shared_gate(
-        &mut host
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .execution_starts,
-        id,
-    )
-}
-
-fn shared_gate<T: Default>(
-    gates: &mut std::collections::BTreeMap<AgentId, std::sync::Weak<Mutex<T>>>,
-    id: AgentId,
-) -> Arc<Mutex<T>> {
-    // A holder or waiter keeps its Arc alive, so pruning cannot split an
-    // active agent's serialization. Failed and repeated closes need no
-    // special cleanup, and unused entries survive only until the next lookup.
-    gates.retain(|_, gate| gate.strong_count() > 0);
-    if let Some(gate) = gates.get(&id).and_then(std::sync::Weak::upgrade) {
-        return gate;
-    }
-    let gate = Arc::new(Mutex::new(T::default()));
-    gates.insert(id, Arc::downgrade(&gate));
-    gate
+    host.execution().start_gate(id)
 }
 
 fn retire_closed_agent_attention(host: &SharedHost, session: Option<&HostedSession>) {
@@ -3999,13 +3963,13 @@ fn console(
             if matches!(agent.origin, Origin::Automation { .. })
                 && after_run == Some((run.id, run.revision))
             {
-                let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
+                let state = host.lock().unwrap_or_else(|p| p.into_inner());
                 if state.chats.get(&terminal.id).is_some_and(|record| {
                     record.owns_execution_console() && record.handle.same_attachment(&handle)
                 }) {
                     state
-                        .console_run_reads
-                        .insert(terminal.id, (run.id, run.revision));
+                        .execution
+                        .set_console_run_read(terminal.id, (run.id, run.revision));
                 }
             }
             // The durable outcome can arrive after the last transcript update.

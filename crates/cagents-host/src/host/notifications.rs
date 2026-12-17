@@ -906,11 +906,7 @@ impl Broker {
             wake,
         }));
         let shared = Arc::downgrade(&handle.0);
-        let phone_watch = host
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .phone_watch
-            .clone();
+        let phone_watch = Arc::clone(host.phone_watch());
         let host = Arc::downgrade(host);
         let path = journal_path();
         let broker_path = path.clone();

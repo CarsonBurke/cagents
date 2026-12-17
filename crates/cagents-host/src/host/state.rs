@@ -1,3 +1,4 @@
+pub(super) mod execution;
 pub(super) mod inventory;
 #[cfg(all(test, target_os = "linux"))]
 mod paired_upgrade_tests;
@@ -80,8 +81,85 @@ enum ReopeningModelWatch {
     Accepted,
     Observing,
 }
-/// The lock every host user serializes on; see [`super::lock`].
-pub(crate) type HostLock = super::lock::HostMutex<HostState>;
+/// The host handle shared across client workers, chat actors, and services.
+///
+/// [`Self::state`] carries the global [`HostMutex`](super::lock::HostMutex) for
+/// state that coordinates across terminals, clients, and lifecycle phases; see
+/// [`super::lock`]. Independent, leaf-locked or immutable subsystems live beside
+/// it so callers do not serialize on `HostMutex<HostState>` just to reach them.
+pub(crate) struct HostLock {
+    state: Arc<super::lock::HostMutex<HostState>>,
+    proof: Arc<HostSessionProof>,
+    execution: execution::ExecutionCoordination,
+    device_stats: super::device_stats::Watch,
+    rollouts: Arc<super::agent_execution::Rollouts>,
+    phone_watch: Arc<super::notifications::phone_watch::PhoneWatch>,
+    mail_posted: Arc<super::model::MailPosted>,
+}
+
+impl HostLock {
+    pub(crate) fn new(state: HostState) -> Self {
+        let proof = Arc::clone(&state.proof);
+        let execution = state.execution.clone();
+        let device_stats = state.device_stats.clone();
+        let rollouts = Arc::clone(&state.rollouts);
+        let phone_watch = Arc::clone(&state.phone_watch);
+        let mail_posted = Arc::clone(&state.mail_posted);
+        Self {
+            state: Arc::new(super::lock::HostMutex::new(state)),
+            proof,
+            execution,
+            device_stats,
+            rollouts,
+            phone_watch,
+            mail_posted,
+        }
+    }
+
+    pub(crate) fn watch(&self, limit: Duration) -> std::io::Result<super::lock::StallWatch> {
+        self.state.watch(limit)
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn proof(&self) -> &HostSessionProof {
+        &self.proof
+    }
+
+    pub(crate) fn proof_arc(&self) -> Arc<HostSessionProof> {
+        Arc::clone(&self.proof)
+    }
+
+    pub(in crate::host) fn execution(&self) -> &execution::ExecutionCoordination {
+        &self.execution
+    }
+
+    pub(in crate::host) fn device_stats(&self) -> &super::device_stats::Watch {
+        &self.device_stats
+    }
+
+    pub(in crate::host) fn rollouts(&self) -> &Arc<super::agent_execution::Rollouts> {
+        &self.rollouts
+    }
+
+    pub(in crate::host) fn phone_watch(
+        &self,
+    ) -> &Arc<super::notifications::phone_watch::PhoneWatch> {
+        &self.phone_watch
+    }
+
+    pub(in crate::host) fn mail_posted(&self) -> &Arc<super::model::MailPosted> {
+        &self.mail_posted
+    }
+}
+
+impl std::ops::Deref for HostLock {
+    type Target = super::lock::HostMutex<HostState>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.state
+    }
+}
+
 pub(crate) type SharedHost = Arc<HostLock>;
 
 #[cfg(test)]
@@ -370,28 +448,17 @@ pub(crate) struct HostState {
     /// Signalled when mail is left, and when the daemon begins to stop, so a
     /// linked computer's watch for its sessions' mail answers.
     pub(super) mail_posted: Arc<super::model::MailPosted>,
-    /// Operations own their gates, including while waiting to acquire them.
-    /// Weak entries let later lookups reclaim gates after every caller leaves.
-    /// Each gate holds the run whose dispatcher released it to wait for the
-    /// provider to become ready, before the prompt was submitted.
-    pub(super) execution_gates:
-        BTreeMap<crate::model::AgentId, Weak<Mutex<Option<super::agent_execution::Undelivered>>>>,
-    /// Serializes starting an agent's queued prompts, which may first reopen
-    /// its conversation. Kept apart from `execution_gates`: reopening adopts
-    /// the successor under that gate.
-    pub(super) execution_starts: BTreeMap<crate::model::AgentId, Weak<Mutex<()>>>,
-    /// The latest runs that went out once their agent's conversation was
-    /// reopened for them, so a retry or a racing delivery still reports the
-    /// reopening. Bounded, and lost with the daemon.
-    pub(super) reopened_runs: std::collections::VecDeque<crate::model::RunId>,
+    /// Lock-independent coordination for agent execution gates, reopened-run
+    /// receipts, and console run acknowledgements. Shared with [`HostLock`] so
+    /// external callers never need `HostMutex<HostState>`, while cleanup paths
+    /// on `HostState` can still clear terminal entries atomically.
+    pub(super) execution: execution::ExecutionCoordination,
     /// Exact work receipts retained for adopted restarts. Closing a restart
     /// that took no work leaves its agent stopped for a later resume.
     pub(super) idle_adoptions: BTreeMap<TerminalId, super::agent_execution::ChatWork>,
     /// Work sent to each resident instance, including before agent adoption.
     pub(super) chat_work_instances:
         BTreeMap<TerminalId, (uuid::Uuid, super::agent_execution::ChatWork)>,
-    /// Last run output acknowledged by each live automation console.
-    pub(super) console_run_reads: BTreeMap<TerminalId, (crate::model::RunId, u64)>,
     /// Precisely settled automation attachments whose final diagnostics stay
     /// readable after their provider and any paired console have stopped.
     stopped_automation_chats: BTreeMap<TerminalId, uuid::Uuid>,
@@ -708,12 +775,9 @@ impl HostState {
             mailbox_seal: None,
             delivered_frames: None,
             mail_posted: Arc::default(),
-            execution_gates: BTreeMap::new(),
-            execution_starts: BTreeMap::new(),
-            reopened_runs: std::collections::VecDeque::new(),
+            execution: execution::ExecutionCoordination::default(),
             idle_adoptions: BTreeMap::new(),
             chat_work_instances: BTreeMap::new(),
-            console_run_reads: BTreeMap::new(),
             stopped_automation_chats: BTreeMap::new(),
             retiring_providers: BTreeMap::new(),
             terminal_hooks: BTreeMap::new(),
@@ -1178,7 +1242,7 @@ impl HostState {
     pub(super) fn remove_chat(&mut self, id: TerminalId) -> Option<super::chat::Record> {
         let record = self.chats.remove(&id)?;
         self.chat_work_instances.remove(&id);
-        self.console_run_reads.remove(&id);
+        self.execution.remove_console_run_read(id);
         self.stopped_automation_chats.remove(&id);
         self.direct_chat_resumes.remove(&id);
         self.exited_queue_archive
@@ -2146,7 +2210,7 @@ impl HostState {
 
     pub(super) fn retire_terminal(&mut self, terminal_id: TerminalId) -> Option<TerminalRecord> {
         let record = self.remove_terminal_record(terminal_id)?;
-        self.console_run_reads.remove(&terminal_id);
+        self.execution.remove_console_run_read(terminal_id);
         // A long-lived resident can outlast the bounded publication history.
         // Retain this actual departing worker before absence becomes visible.
         self.published_terminal_workers

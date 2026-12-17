@@ -161,11 +161,7 @@ fn watch(
     refused: &[Lineage],
 ) -> Result<Vec<RelayedMail>, ProtocolError> {
     let registry = registry(host).map_err(invalid)?;
-    let posted = host
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .mail_posted
-        .clone();
+    let posted = host.mail_posted().clone();
     let deadline = Instant::now() + RELAY_WATCH;
     loop {
         // Read before looking, so mail left meanwhile ends the wait below.

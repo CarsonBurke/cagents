@@ -419,12 +419,8 @@ pub(in crate::host) fn reconcile_agent_run_under_control(
                 && expected.finished_ms.is_some_and(|finished| {
                     now() < finished.saturating_add(CONSOLE_OUTPUT_GRACE_MS)
                 })
-                && host
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .console_run_reads
-                    .get(&source.id)
-                    != Some(&(expected.id, expected.revision))
+                && host.execution().console_run_read(source.id)
+                    != Some((expected.id, expected.revision))
             {
                 return Ok(Reconciliation::AwaitingConsoleOutput);
             }
