@@ -22,6 +22,14 @@ read through scripts/gh-pr-status, whose shared cache allows one GitHub read
 per PR every two minutes; the sentinel, through scripts/gh-test-sentinel, the
 same way.
 
+Once it lands, the build host's side of this machine's native-evidence tasks
+for the PR is cleaned, as `scripts/native-evidence --remote HOST --task DIR
+clean --if-idle` does: each task under ~/.local/state/cev whose sources.tsv
+says a side was built from one of the PR's commits and every other side from
+main, unless a session of it is running there. Their shots here stay. A task
+it leaves, or one built on the host directly, the host's pruner reclaims once
+it has gone unused for a week.
+
 Exit status: 0 merged (with --dry-run: nothing found in the way, though CI may
 still be running), 1 unexpected error, 2 usage, 3 conflicts with main, 4 the
 head moved, 5 refused, 6 CI failed, 7 CI did not finish in time.
@@ -1058,6 +1066,58 @@ class BaseMoved(Exception):
     """GitHub refused a merge because main moved while it was merging."""
 
 
+# Each task's clean waits at most this long; one cut short stays for the
+# build host's pruner.
+EVIDENCE_CLEAN_SECONDS = 300
+
+
+def merged_evidence_tasks(root, target):
+    """(task directory, host) of this machine's remote native-evidence tasks
+    that compared the PR landed at target: a side built from one of its
+    commits, and every other side from main, so a task comparing against
+    another branch still being worked on stays."""
+    tasks = Path.home() / ".local/state/cev"
+    try:
+        candidates = sorted(path for path in tasks.iterdir() if path.is_dir() and not path.is_symlink())
+    except OSError:
+        return []
+    ours = set(git(root, "rev-list", target, f"^refs/remotes/origin/{BASE}", check=False).stdout.split())
+    found = []
+    for task in candidates:
+        try:
+            host = (task / "host").read_text().strip()
+            sides = [line.split("\t") for line in (task / "sources.tsv").read_text().splitlines() if line]
+        except (OSError, UnicodeDecodeError):
+            continue
+        heads = [fields[2] for fields in sides if len(fields) >= 4]
+        if not host or not heads or len(heads) != len(sides) or not ours.intersection(heads):
+            continue
+        if all(head in ours or git(root, "merge-base", "--is-ancestor", head, f"refs/remotes/origin/{BASE}",
+                                   check=False).returncode == 0 for head in heads):
+            found.append((task, host))
+    return found
+
+
+def clean_evidence(root, target):
+    """Cleans the build host's side of the landed PR's native-evidence tasks,
+    reporting each; never fails the landing."""
+    script = root / "scripts/native-evidence-remote"
+    for task, host in merged_evidence_tasks(root, target):
+        try:
+            result = subprocess.run([str(script), "--remote", host, "--task", str(task), "clean", "--if-idle"],
+                                    stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                                    timeout=EVIDENCE_CLEAN_SECONDS)
+        except (OSError, subprocess.SubprocessError) as error:
+            say(f"left native-evidence task {task.name} on {host}: {error}")
+            continue
+        if result.returncode == 0:
+            say(f"cleaned native-evidence task {task.name} from {host}; its shots stay in {task / 'shots'}")
+        else:
+            lines = (result.stderr or result.stdout).strip().splitlines()
+            say(f"left native-evidence task {task.name} on {host}: "
+                f"{lines[-1] if lines else f'clean exited {result.returncode}'}")
+
+
 def merge(repository, number, head, title, body):
     result = gh("api", "-X", "PUT", f"repos/{repository}/pulls/{number}/merge", "-f", f"sha={head}",
                 "-f", "merge_method=squash", "-f", f"commit_title={title}", "-f", f"commit_message={body}")
@@ -1157,6 +1217,10 @@ def land(root, repository, number, update=False, dry_run=False, timeout=60, allo
                 git(root, "fetch", "--quiet", "--no-tags", "origin",
                     f"+refs/heads/{BASE}:refs/remotes/origin/{BASE}", check=False)
                 say(f"landed #{number} at {target[:12]} as {merged[:12]} on {BASE}")
+                try:
+                    clean_evidence(root, target)
+                except (OSError, ValueError, subprocess.SubprocessError) as error:
+                    say(f"did not clean the PR's native-evidence tasks: {error!r}")
                 return 0
             if verdict == "failed":
                 raise Stop(CI_FAILED, f"CI failed on {target[:12]}: {detail}")

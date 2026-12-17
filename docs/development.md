@@ -1805,8 +1805,8 @@ roots under `~/.local/state` all stay until something removes them.
 local build, removes them with `scripts/prune-build-dirs` in two ways:
 
 - **On a schedule.** While the file system has room, at most every `CAGENTS_BUILD_PRUNE_INTERVAL_HOURS` (default 6) per user and host, it starts the pruner in the background, in a session of its own at idle CPU and I/O priority, with none of the build's open files. The build doesn't wait for it. A run that is cut short or killed is started again by the next build; none starts while one is running.
-- **Running low.** When the file system has less than twice a floor free (5% of its size, at most 64 GiB), it starts the pruner in the background at once, and again each hour, at low rather than idle priority. Builds still don't wait. This run also removes, at once, the build directories of removed workspaces in the mirrored `/var/tmp/cargo-build` layout, and native-evidence builds unused for an hour; on the schedule they wait six and twelve hours.
-- **Below the floor.** The guard starts the same background run, unless one did within the hour. The build waits for the pruner, at most every ten minutes across the host, or for the run already pruning. After `CAGENTS_BUILD_PRUNE_BUDGET_SECONDS` (default 300) it starts no new search or removal, so the build waits about that long at most. If there is still too little room, the guard refuses the build and says why. With no pruner beside it and no `CAGENTS_BUILD_PRUNE`, it says it has nothing to reclaim with. A `CAGENTS_BUILD_PRUNE` command runs before the build whenever there is less than twice the floor free.
+- **Running low.** When the file system has less than twice a floor free (5% of its size, at most 64 GiB), it starts the pruner in the background at once, and again each hour, at low rather than idle priority. Builds still don't wait. This run also removes, at once, the build directories of removed workspaces in the mirrored `/var/tmp/cargo-build` layout, native-evidence builds unused for an hour, and all but the screenshots of native-evidence tasks unused for three days; on the schedule they wait six hours, twelve hours and seven days.
+- **Below the floor.** The guard starts the same background run, unless one did within the hour. The build waits for the pruner, at most every ten minutes across the host, or for the run already pruning. After `CAGENTS_BUILD_PRUNE_BUDGET_SECONDS` (default 300) it starts no new search or removal, so the build waits about that long at most. If there is still too little room, the guard refuses the build and says why: that a full disk says nothing about whether the sources compile, what takes the space, as `scripts/prune-build-dirs --usage DIR` measures it within 15 seconds (a place it was still measuring shows a `+`), and what the last background run reclaimed. With no pruner beside it and no `CAGENTS_BUILD_PRUNE`, it says it has nothing to reclaim with. A `CAGENTS_BUILD_PRUNE` command runs before the build whenever there is less than twice the floor free.
 - **Btrfs metadata.** On Btrfs with no unallocated space left on the device, metadata cannot grow, and once its headroom runs out writes fail with ENOSPC however much `df` reports free. The guard reads that headroom from `/sys/fs/btrfs` and treats less than three times `CAGENTS_BUILD_METADATA_FLOOR_GIB` (default 1) as running low and less than the floor itself as below it, as it does for free space, except that a pruned build directory may not give enough metadata back: after reclaiming it refuses with advice to remove worktrees or have the host owner run a filtered balance such as `btrfs balance start -dusage=10`. A file system that can still allocate metadata chunks, or whose counters it cannot read, is not limited. `0` disables this check alone.
 
 A build directory something still writes to, such as the main build sentinel's, is never idle as a whole, so the pruner bounds the incremental compilation state inside it as an offload slot's lease does. Rustc keeps a directory per crate, profile, feature set and dependency graph, and never removes one left behind when those change; the sentinel's, whose lanes give most crates new ones at nearly every `main` commit, grew by about 100 GiB a day to over 400 GiB. A crate's state goes once no build has compiled it within the same idle time, or, once none has for an hour (`--incremental-grace-hours`), when the crates compiled more recently fill 20 GiB (`--incremental-gib`). Each crate is checked and moved aside under Cargo's locks on its profile, so a build there waits for that rather than finding part of it gone, and state a rustc holds stays. A later build that needs what went compiles that crate in full. The guard keeps its own build's directory out of the run it starts, so the main build sentinel, which builds nearly all the time, also runs the pruner on its checkout and that checkout's mirrored build directory hourly, after a tick's builds and before the next can start, at idle priority within ten minutes and under a lock of its own, so the host's runs that builds wait for are not held up; its output is in `build-trim.log` in the sentinel's state directory. A profile no build has locked yet is left alone.
@@ -1821,11 +1821,22 @@ It recognizes build output by Cargo's own markers, not by name or place: a root 
 
 Under those locks it renames the directory aside, so a build that starts afterwards begins with an empty directory rather than a partly removed one. Still holding them, it puts the renamed copy back if a process opened it meanwhile, such as a build waiting for one of those locks; afterwards, if anything wrote to it. A directory holding a `.git` or `Cargo.toml` is a checkout and never counts as build output. A gated build marks its build directory as used before it waits for a slot, so another build's pruner doesn't take it meanwhile.
 
+A [native-evidence](#native-evidence) task holds much more than its builds: its fixture and seed, session state, logs and, from older versions of the script, installations and attempts of a gigabyte or more each. The [remote route](#native-evidence-from-a-cagents-session) also keeps three checkouts of the repository for each task, in the main checkout's `.worktrees` as `cev-NAME-before`, `-after` and `-tool`, about 130 MiB each. Agents rarely clean a task after its PR merges, so on fw16 these grew to about 140 GiB of tasks and 1,260 checkouts. The pruner reclaims all of a task but its screenshots once:
+
+- nothing in the task or its checkouts has been written or changed for `--evidence-task-days` (default 7, 3 while running low);
+- no process has anything inside them, and no `native-evidence` process names the task with `--task`;
+- neither the task's session locks nor the remote route's lock on it (`~/.local/state/cev-locks/NAME`, held while a remote command works on the task) are held.
+
+Under those locks it moves everything but `shots/` and the `.native-evidence` marker into one renamed directory beside the task, and renames the checkouts aside, then checks again for a user and afterwards for a write, putting everything back if it finds one, as it does for a build directory. It then deletes them, prunes the checkouts' Git records and their `refs/native-evidence/NAME/` refs, and leaves a `reclaimed` note in the task that `native-evidence` shows once the next time the task is used; build both sides again to use it. The remote route's checkouts whose task no longer exists go after the same idle time. A worktree locked with `git worktree lock` stays.
+
+Who started a task doesn't matter here. The remote route records each task's owner so that one host's agents can't clobber another's active task; an idle task's bulk goes whoever owns it. Its owner record and `shots/` stay, so the owner can come back to the task and its `clean` still works. The screenshots stay because they are small, about 0.4 MiB a task, and an agent may still be about to publish them. They aren't the record, though: PR images live on their screenshot branches, so the shots left in a task are a convenience, removed with the task by `clean`.
+
 It never touches:
 - the build directory being guarded;
 - the build of this repository's main checkout, in its `target/` or the mirror;
 - `~/.local/share`;
 - the offload slots, which their leases manage;
+- a native-evidence task's `shots/`, its marker or its owner record;
 - other users' files;
 - anything reached through a symlink.
 
@@ -3393,16 +3404,25 @@ harness, it provides:
   still waiting for a native slot. A side whose
   target went says so; build it again, which in a shared slot recompiles only
   what changed since that slot's last build. Screenshots, logs and the fixture
-  stay. Tasks outside the pruner's roots, `~/.cache`, `~/.local/state` and
+  stay. Once nothing has used a task for 7 days, or 3 while the disk is low,
+  the pruner [reclaims all of it but its shots](#compilation-jobs-and-shared-build-directories),
+  with the remote route's checkouts for it, and the next command on the task
+  says so. Tasks outside the pruner's roots, `~/.cache`, `~/.local/state` and
   `/var/tmp`, are not searched. When it compiles on this host, `build` also
   runs `scripts/build-disk-guard`, as a gated build here does, so it starts
   the pruner on its schedule and is refused when the disk is below its floor.
 
 Like `fixture_env`, it exits 77 under inherited agent authority and never removes
 that authority, so a hosted agent shell cannot run it locally; it runs it on the
-build host instead, as the next section describes. When the PR merges, remove
-the task's host side with `scripts/native-evidence --remote fw16 --task DIR
-clean`, then the task directory here.
+build host instead, as the next section describes. When `scripts/land-pr` lands
+a PR, it cleans the host side of this machine's tasks for it: each task under
+`~/.local/state/cev` whose `sources.tsv` records a side built from one of the
+PR's commits and every other side from `main`, unless a session of it is still
+running. It reports each task it cleans or leaves, and a failure never fails the
+landing. A task compared against another branch, built under another name or
+landed from another machine stays; clean it with `scripts/native-evidence
+--remote fw16 --task DIR clean`, then remove the task directory here, or let the
+pruner reclaim it after a week.
 
 ### Native evidence from a cagents session
 
@@ -3423,7 +3443,7 @@ git fetch origin main
 scripts/native-evidence --remote fw16 --task ~/.local/state/cev/pr1234-prs \
     pair --before origin/main --after . --steps ~/.local/state/cev-steps/pr1234-prs.sh --width 1200
 ls ~/.local/state/cev/pr1234-prs/shots   # before-channel-prs.webp after-channel-prs.webp manifest.tsv
-scripts/native-evidence --remote fw16 --task ~/.local/state/cev/pr1234-prs clean   # once the PR merges
+scripts/native-evidence --remote fw16 --task ~/.local/state/cev/pr1234-prs clean   # once the PR merges, if land-pr didn't
 ```
 
 The task directory here holds the shots that come back, and, as on the

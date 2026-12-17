@@ -67,7 +67,8 @@ both use the same fixture data and selected providers.
                   the runner with --cef.
                   scripts/prune-build-dirs reclaims a task's targets once no
                   build or session has used them for 12 hours, or 1 hour
-                  while the disk is low.
+                  while the disk is low, and all of a task but its shots
+                  once nothing has used it for 7 days, or 3 while low.
   start SIDE [--width PX] [--height PX] [--keep-state] [--wait-lock SECONDS] [--limit SECONDS]
         [--startup-timeout SECONDS]
         [--portal gtk|kde|gnome|cosmic] [--codex tool-rows|child-errors|terminal-escape|usage-resets|permission-review]
@@ -256,6 +257,12 @@ select_task() {
     if [ ! -f "$task/.native-evidence" ]; then
         [ -z "$(ls -A -- "$task")" ] || die "not a native-evidence task directory, and not empty: $task" 2
         touch -- "$task/.native-evidence"
+    fi
+    # scripts/prune-build-dirs reclaimed this task, all but its shots, after
+    # it went unused; say so once, as its builds and seed are gone.
+    if [ -f "$task/reclaimed" ] && [ ! -L "$task/reclaimed" ]; then
+        printf 'native-evidence: %s\n' "$(cat -- "$task/reclaimed")" >&2
+        rm -f -- "$task/reclaimed"
     fi
     mark_fixture_root "$task"
     require_task_path 'session logs' "$logs"
