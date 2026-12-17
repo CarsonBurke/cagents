@@ -850,14 +850,13 @@ pub(super) fn pane_inspector_toggle_view(
             .label,
     )
     .shortcut_maybe(toggle_shortcut.map(str::to_owned));
-    let mut toggle = crate::ui_controls::icon_button(Icon::SplitPanel, label)
+    // Open, it takes the selected fill with its glyph in the ink, as the
+    // chrome's other toggles do.
+    crate::ui_controls::icon_button(Icon::SplitPanel, label)
         .selected(open)
         .on_press_maybe((!modal_open).then_some(Message::TogglePaneInspector(card)))
-        .id(id);
-    if open {
-        toggle = toggle.tone(design::Tone::Themed(design::accent_color));
-    }
-    toggle.into()
+        .id(id)
+        .into()
 }
 
 /// Same tree shape as [`Cagents::with_pane_inspector`] while the inspector is

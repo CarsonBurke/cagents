@@ -191,6 +191,12 @@ impl<'a, Message> IconButton<'a, Message> {
     /// Draws the glyph in `tone` instead of the neutral ink. A semantic tone
     /// is resolved from the drawing theme, so a row builder never locks the
     /// process-global theme to name a color.
+    ///
+    /// A tone says what something is, such as a notice's severity or a
+    /// microphone that is listening, not that a toggle is on:
+    /// [`Self::selected`] and [`Self::pressed`] show that with the selected
+    /// fill, and an accent glyph beside it would set the toggle apart from
+    /// every other one.
     pub fn tone(mut self, tone: impl Into<Tone>) -> Self {
         self.tone = Some(tone.into());
         self
