@@ -12273,6 +12273,12 @@ impl Cagents {
                 }
                 Some(CardRuntime::Chat(runtime)) => {
                     let _ = runtime.set_visible(transition.to == VisibilityClass::Visible);
+                    // Its Files changed panel resumes what it couldn't read
+                    // out of view.
+                    if transition.to == VisibilityClass::Visible {
+                        let target = runtime.target;
+                        tasks.push(self.follow_chat_changes(target, chat_ui::FollowChanges::Shown));
+                    }
                 }
                 #[cfg(target_os = "linux")]
                 Some(CardRuntime::Browser(browser)) => {

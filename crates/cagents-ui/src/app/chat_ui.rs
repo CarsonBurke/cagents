@@ -146,6 +146,7 @@ mod agents;
 #[cfg(test)]
 pub(in crate::app) mod blocked_recovery_tests;
 mod changes;
+pub(in crate::app) use changes::Follow as FollowChanges;
 mod close_refusal;
 #[cfg(test)]
 pub(in crate::app) use close_refusal::{close_refusal_dismiss_id, close_refusal_end_id};
@@ -22584,6 +22585,7 @@ impl Cagents {
                                 runtime.release_transcript_caches();
                             }
                             runtime.retarget(target);
+                            runtime.changes.reconnected();
                             runtime.connection = Connection::Live(handle);
                             runtime.model_picker = None;
                             runtime.close_account_picker();
@@ -23784,6 +23786,8 @@ impl Cagents {
                             self.next_chat_command(target),
                             self.dispatch_queued(target),
                             self.resume_history_navigation(target),
+                            // An open Files changed panel follows the edits.
+                            self.follow_chat_changes(target, FollowChanges::Changed),
                             deferred_idle_resume.map_or_else(Task::none, |pending| {
                                 self.dispatch_idle_resume(target, pending)
                             }),
@@ -25075,8 +25079,10 @@ impl Cagents {
                     }
                     .map(cosmic::Action::App);
                 }
+                // The conversation's own summary is the list's first page,
+                // shown at once while the read confirms it.
                 return Task::batch([
-                    self.chat_change_files(target, None),
+                    self.chat_change_files(target, None, changes::Load::Follow),
                     iced::widget::operation::focus(card_control_id(
                         target.card,
                         "chat-changes-close",
@@ -25085,7 +25091,7 @@ impl Cagents {
                 ]);
             }
             Action::ChangeFiles(target, after) => {
-                return self.chat_change_files(target, after);
+                return self.chat_change_files(target, after, changes::Load::Shown);
             }
             Action::UnfoldEdits(target, key, unfold) => {
                 if let Some(runtime) = self.chat_runtime_mut(target)
@@ -25147,7 +25153,7 @@ impl Cagents {
                     runtime.changes.select(key);
                     runtime.changes.resolved_path = resolved_path;
                 }
-                return self.chat_change_patches(target, None);
+                return self.chat_change_patches(target, None, changes::Load::Shown);
             }
             Action::ChangeBack(target) => {
                 if let Some(runtime) = self.chat_runtime_mut(target) {
@@ -25156,7 +25162,7 @@ impl Cagents {
                 // The remounted list restores its saved viewport in layout.
             }
             Action::ChangePatches(target, cursor) => {
-                return self.chat_change_patches(target, cursor);
+                return self.chat_change_patches(target, cursor, changes::Load::Shown);
             }
             Action::ChangePatch(target, index) => {
                 if let Some(runtime) = self.chat_runtime_mut(target) {
@@ -25180,40 +25186,53 @@ impl Cagents {
             }
             Action::ChangesLoaded(target, id, result, models, theme) => {
                 let files = matches!(&result, Ok(chat::FileChangeReply::Files(_)));
-                if let Some(runtime) = self.chat_runtime_mut(target)
-                    && runtime.changes.complete(id, result, models, theme)
-                {
-                    // An edit opened from its card is on a later page.
-                    if let Some(next) = runtime.changes.seeking() {
-                        return self.chat_change_patches(target, Some(next));
-                    }
-                    // The theme changed while the page shown, perhaps the
-                    // first of several read for an edit, was on its way.
-                    let recolour =
-                        if !files && runtime.changes.coloured_otherwise(runtime.syntax_theme) {
-                            runtime.recolour_changes()
-                        } else {
-                            Task::none()
-                        };
-                    return Task::batch([
-                        recolour,
-                        iced::widget::scrollable::scroll_to(
-                            card_control_id(
-                                target.card,
-                                if files {
-                                    "chat-changes-files"
-                                } else {
-                                    "chat-changes-detail"
-                                },
-                            ),
-                            iced::widget::scrollable::AbsoluteOffset {
-                                x: Some(0.0),
-                                y: Some(0.0),
-                            },
-                        )
-                        .map(cosmic::Action::App),
-                    ]);
+                let Some(runtime) = self.chat_runtime_mut(target) else {
+                    return Task::none();
+                };
+                let Some(load) = runtime.changes.complete(id, result, models, theme) else {
+                    // A read that stopped when the chat view changed is
+                    // sent again.
+                    return self.follow_chat_changes(target, FollowChanges::Answered);
+                };
+                // An edit opened from its card is on a later page.
+                if let Some(next) = runtime.changes.seeking() {
+                    return self.chat_change_patches(target, Some(next), changes::Load::Shown);
                 }
+                // The theme changed while the page shown, perhaps the
+                // first of several read for an edit, was on its way.
+                let recolour = if !files && runtime.changes.coloured_otherwise(runtime.syntax_theme)
+                {
+                    runtime.recolour_changes()
+                } else {
+                    Task::none()
+                };
+                // A page asked for opens at its start; one read again as the
+                // conversation moved on stays where the reader is.
+                let scroll = if load == changes::Load::Shown {
+                    iced::widget::scrollable::scroll_to(
+                        card_control_id(
+                            target.card,
+                            if files {
+                                "chat-changes-files"
+                            } else {
+                                "chat-changes-detail"
+                            },
+                        ),
+                        iced::widget::scrollable::AbsoluteOffset {
+                            x: Some(0.0),
+                            y: Some(0.0),
+                        },
+                    )
+                    .map(cosmic::Action::App)
+                } else {
+                    Task::none()
+                };
+                // What was reported while this read was answered.
+                return Task::batch([
+                    recolour,
+                    scroll,
+                    self.follow_chat_changes(target, FollowChanges::Answered),
+                ]);
             }
             Action::ComposerActions(target, open) => {
                 if !matches!(self.cards.get(&target.card), Some(CardRuntime::Chat(runtime)) if runtime.target == target)
