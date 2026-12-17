@@ -303,7 +303,7 @@ click '4 messages' || :
 shot "${prefix}message-cards"
 if [ "$scene" = cards ]; then
     # The long message, by the start of its text.
-    long=$(locate 'The checkout moved')
+    long=$(locate 'checkout moved|The checkout')
     if [ -n "$long" ]; then
         "$ne" drive hover "$long" >/dev/null 2>&1 || log "hover failed"
         sleep 3
