@@ -73,7 +73,10 @@ pub struct UpdateSummary {
     pub status: String,
     /// Whether `status` reports a failed check or update.
     pub failed: bool,
-    /// Whether "Check for updates" can run now.
+    /// The check button's label, when the page offers one: only to recover
+    /// from a failure, or to check while automatic checks are off.
+    pub check_label: Option<&'static str>,
+    /// Whether the check button can run now.
     pub can_check: bool,
     /// A newer release: its version and release notes.
     pub available: Option<(String, String)>,
@@ -507,9 +510,9 @@ fn settings_category_controls<'a>(
                         )
                         .into(),
                 );
-            } else {
+            } else if let Some(label) = updates.check_label {
                 update_row.push(
-                    ui_controls::button::secondary("Check for updates")
+                    ui_controls::button::secondary(label)
                         .id(widget::Id::new("settings.updates.check"))
                         .on_press_maybe(
                             updates
@@ -570,7 +573,7 @@ fn settings_category_controls<'a>(
             fields.push(
                 settings_widgets::toggle(
                     "Check for updates automatically",
-                    "Look for a new release at startup and every six hours. A check that cannot reach the server is retried quietly; only one you ask for reports a failure.",
+                    "Look for a new release at startup, every six hours, and when you open About after a quarter of an hour. A check that cannot reach the server is retried quietly.",
                     draft.check_for_updates,
                     |enabled| Action::SettingsChanged {
                         field: SettingsField::CheckForUpdates,
@@ -2838,6 +2841,7 @@ mod keyboard_table_tests {
             updates: UpdateSummary {
                 status: String::new(),
                 failed: false,
+                check_label: None,
                 can_check: false,
                 available: None,
                 installer: None,

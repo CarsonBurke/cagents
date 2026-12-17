@@ -45,6 +45,8 @@ pub(super) struct State {
     set_aside: Option<String>,
     /// When a check last reached the release server.
     last_checked: Option<std::time::SystemTime>,
+    /// When the last check started, whether or not it reached the server.
+    last_attempt: Option<std::time::Instant>,
     /// Background checks that failed in a row, which spaces out the next.
     check_failures: u32,
     /// Why the last check the user asked for failed. A background check's
@@ -66,6 +68,9 @@ const INSTALLATION_INTERVAL: Duration = Duration::from_secs(10);
 
 /// How long background checks wait between attempts.
 const CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
+/// How old the last check may be when someone opens About before it looks
+/// again, so the page answers "is there an update?" without a button.
+const ABOUT_STALE: Duration = Duration::from_secs(15 * 60);
 /// The first retry after a failed background check; each further failure
 /// doubles it, up to [`CHECK_INTERVAL`].
 const FIRST_CHECK_RETRY: Duration = Duration::from_secs(2 * 60);
@@ -201,6 +206,9 @@ pub enum Action {
     Check,
     /// A check the user asked for, whose outcome is always shown.
     CheckNow,
+    /// The About page came into view: a background check, if the last
+    /// attempt is older than [`ABOUT_STALE`].
+    AboutShown,
     Checked(Result<UpdateState, String>),
     OpenReleaseNotes(String),
     /// Copies the command that installs the release the last check found.
@@ -1341,9 +1349,46 @@ impl Cagents {
             } else {
                 Subscription::none()
             };
-            Subscription::batch([release, worker])
+            let about = if installed
+                && self.settings.check_for_updates
+                && self.refresh_ui.focused
+                && self.about_visible()
+            {
+                // Restarts, and so asks again, each time About comes into
+                // view or the window is focused with it showing.
+                Subscription::run_with("about-shown", |_| {
+                    iced::stream::channel(1, async |mut output| {
+                        let _ = output.send(Action::AboutShown).await;
+                        std::future::pending::<()>().await;
+                    })
+                })
+                .map(Message::UpdateUi)
+            } else {
+                Subscription::none()
+            };
+            Subscription::batch([release, worker, about])
         };
         Subscription::batch([progress, installation])
+    }
+
+    /// Whether About coming into view should look for a release: automatic
+    /// checks are on and the last attempt is over [`ABOUT_STALE`] old.
+    fn about_check_due(&self) -> bool {
+        self.settings.check_for_updates
+            && self
+                .update_ui
+                .last_attempt
+                .is_none_or(|attempt| attempt.elapsed() >= ABOUT_STALE)
+    }
+
+    /// Whether a Settings pane the user can see shows the About page.
+    fn about_visible(&self) -> bool {
+        self.settings_category == SettingsCategory::About
+            && self.durable.cards.iter().any(|card| {
+                card.kind == CardKind::Settings
+                    && card.existence.is_open()
+                    && self.workspace.visibility(card.id) == Some(VisibilityClass::Visible)
+            })
     }
 
     /// Focus returning is when a stale window is about to be used again.
@@ -1725,6 +1770,7 @@ impl Cagents {
         if std::mem::replace(&mut self.update_ui.checking, true) {
             return Task::none();
         }
+        self.update_ui.last_attempt = Some(std::time::Instant::now());
         cosmic::task::future(async {
             let result = tokio::task::spawn_blocking(|| {
                 crate::update::check(&crate::update::CancellationToken::default())
@@ -1812,9 +1858,21 @@ impl Cagents {
             (None, true) => next_check_label(state.check_failures),
             (None, false) => "Automatic checks are off.".into(),
         };
+        // Automatic checks keep the page current; a button is offered only
+        // to recover from a failure, or to check when they are off.
+        let check_label = if quiet {
+            None
+        } else if !self.settings.check_for_updates {
+            Some("Check for updates")
+        } else if failed || state.check_failures > 0 {
+            Some("Try again")
+        } else {
+            None
+        };
         UpdateSummary {
             status,
             failed,
+            check_label,
             can_check: !development && !state.checking && !state.updating(),
             apply_blocker: available
                 .as_ref()
@@ -1877,6 +1935,12 @@ impl Cagents {
                 self.start_update_check(false)
             }
             Action::CheckNow => self.start_update_check(true),
+            Action::AboutShown => {
+                if !self.about_check_due() {
+                    return Task::none();
+                }
+                self.start_update_check(false)
+            }
             Action::CopyInstallerCommand => match &self.update_ui.result {
                 Some(UpdateState::InstallerAvailable { command, .. }) => {
                     chat_ui::invalidate_copy_intent();
@@ -2935,6 +2999,41 @@ pub(in crate::app) mod tests {
         app.update_ui.result = None;
         drop(app.update_update_ui(Action::CopyInstallerCommand));
         assert!(app.status.is_none());
+    }
+
+    #[test]
+    fn about_checks_by_itself_and_offers_a_button_only_to_recover_or_when_off() {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        app.settings.check_for_updates = true;
+        assert!(app.about_check_due(), "never checked");
+        app.update_ui.last_attempt = Some(std::time::Instant::now());
+        assert!(!app.about_check_due(), "a fresh check is not repeated");
+        app.update_ui.last_attempt =
+            std::time::Instant::now().checked_sub(ABOUT_STALE + Duration::from_secs(1));
+        assert!(app.update_ui.last_attempt.is_some());
+        assert!(app.about_check_due(), "an old check is");
+
+        app.update_ui.result = Some(UpdateState::Current {
+            version: "9.1.0".into(),
+        });
+        app.update_ui.last_checked = Some(std::time::SystemTime::now());
+        let summary = app.summarize_updates(false);
+        assert_eq!(summary.status, "cagents is up to date");
+        assert_eq!(summary.check_label, None, "current, so nothing to press");
+
+        app.update_ui.check_failures = 1;
+        assert_eq!(app.summarize_updates(false).check_label, Some("Try again"));
+        app.update_ui.check_failures = 0;
+        app.update_ui.check_error = Some("network is unreachable".into());
+        assert_eq!(app.summarize_updates(false).check_label, Some("Try again"));
+        app.update_ui.check_error = None;
+
+        app.settings.check_for_updates = false;
+        assert!(!app.about_check_due(), "off means only on request");
+        assert_eq!(
+            app.summarize_updates(false).check_label,
+            Some("Check for updates")
+        );
     }
 
     #[test]
