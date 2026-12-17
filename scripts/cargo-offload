@@ -1400,6 +1400,23 @@ def workspace_member(unit):
     return False
 
 
+UNREADABLE_PROFILES = "unreadable-profiles"
+
+
+def record_unreadable(slot, profiles):
+    """Names the profiles the last sweep of slot could not read, or none."""
+    record = os.path.join(slot, UNREADABLE_PROFILES)
+    try:
+        if profiles:
+            with open(record + ".new", "w") as file:
+                file.write("".join(f"{profile}\n" for profile in profiles))
+            os.replace(record + ".new", record)
+        else:
+            os.unlink(record)
+    except OSError:
+        pass
+
+
 def sweep_dependencies(slot, cutoff, workspace_cutoff=None):
     """Moves out of each profile of the slot's target the compiled units
     that no build has looked at since `cutoff`, or since `workspace_cutoff`
@@ -1418,11 +1435,21 @@ def sweep_dependencies(slot, cutoff, workspace_cutoff=None):
     So does a scratch directory a killed rustc left in deps/, which would
     otherwise hide the whole profile from this sweep, and an example's output
     whose unit has gone.
+
+    A profile it cannot read, whose units therefore all stay, is named in
+    the slot's UNREADABLE_PROFILES, which the guard's trim reports.
     """
     moved = 0
     build = Path(slot).resolve() / "src/target"
     directories = layout.CargoDirectories(build, build)
-    for profile in directories.profiles(allow_unfingerprinted=True, skip_unsafe=True):
+    profiles = directories.profiles(allow_unfingerprinted=True, skip_unsafe=True, pass_empty_strays=True)
+    # Only what holds Cargo's output: target/ also holds directories of
+    # other tools' files, such as cargo-timings, which no profile is.
+    record_unreadable(slot, [str(profile.build_directory) for profile in profiles
+                             if not profile.known_layout and (profile.build_directory == build or any(
+                                 os.path.lexists(profile.build_directory / marker)
+                                 for marker in layout.PROFILE_MARKERS))])
+    for profile in profiles:
         for scratch in profile.scratch:
             try:
                 used, held = newest_file(scratch)
@@ -2629,6 +2656,18 @@ elif command == "trim":
     moved = sum(size for _, size in trimmed)
     if moved:
         say(f"moved {moved / GIB:.1f} GiB of build output out of {len(trimmed)} idle build slots")
+    # So that a profile whose compiled units no sweep can reach is never
+    # left unnoticed; in one line, as this may go to a refused build.
+    unreadable = []
+    for record in sorted(glob.glob(os.path.join(glob.escape(base), "*", "slot-*", UNREADABLE_PROFILES))):
+        try:
+            with open(record) as file:
+                unreadable += [profile for profile in file.read().split("\n") if profile]
+        except OSError:
+            pass
+    if unreadable:
+        more = f" and {len(unreadable) - 1} more" if len(unreadable) > 1 else ""
+        say(f"cannot read the build layout of {unreadable[0]}{more}, so their unused compiled units stay")
 
 elif command == "exists":
     # Whether a result the caller may copy back is there.
