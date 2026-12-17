@@ -5,11 +5,11 @@
 //! reset, each named above the plot, and a marker where the projection runs
 //! out.
 //!
-//! A time nothing observed is only a fine dotted bridge, from the last
-//! figure before it to the first after, with the wash carried on beneath it,
+//! A time nothing observed is a fine dotted bridge in a muted ink, from the
+//! last figure before it to the first after, over a markedly lighter wash,
 //! so an overnight gap reads as unobserved rather than as a fall to nothing
-//! or a hole in the chart, and a reset inside it as a rise rather than a
-//! jump out of nowhere.
+//! or a hole cut out of the chart, and a reset inside it as a rise rather
+//! than a jump out of nowhere.
 //!
 //! Every label stays inside the chart's bounds: the plot is inset from them
 //! by room for its percentages, its day names, and the names of now and the
@@ -98,6 +98,9 @@ const DASH: [f32; 2] = [5.0, 4.0];
 /// The bridge across a time nothing observed: finer than the projection's
 /// dashes, so the two are not read as one.
 const BRIDGE_DASH: [f32; 2] = [1.5, 3.0];
+/// How strong the wash beneath a time nothing observed is, of the observed
+/// wash's.
+const GAP_WASH: f32 = 0.35;
 /// A reset's upright: finer than the projection's dashes.
 const RESET_DASH: [f32; 2] = [3.0, 3.0];
 
@@ -166,8 +169,9 @@ struct Palette {
     /// at the baseline.
     area: Color,
     band: Color,
-    /// The bridge across a time nothing observed.
-    bridge: Color,
+    /// The wash beneath a time nothing observed: the same fade, markedly
+    /// lighter.
+    gap_area: Color,
     grid: Color,
     label: Color,
     /// The names of now and the reset, and the reset's upright.
@@ -183,11 +187,12 @@ impl Palette {
         // A light surface shows a wash more strongly than a dark one.
         let dark = theme.cosmic().is_dark;
         let alpha = |color: Color, a: f32| Color { a, ..color };
+        let area = if dark { 0.24 } else { 0.18 };
         Self {
             accent,
-            area: alpha(accent, if dark { 0.24 } else { 0.18 }),
+            area: alpha(accent, area),
+            gap_area: alpha(accent, area * GAP_WASH),
             band: alpha(accent, if dark { 0.07 } else { 0.05 }),
-            bridge: alpha(accent, 0.6),
             grid: crate::design::track(theme),
             label: crate::design::muted_color(theme),
             faint: crate::design::faint_color(theme),
@@ -302,25 +307,40 @@ fn marker_labels(plot: Plot, size: Size, data: &UsageChartData) -> Vec<(f32, &'s
     )
 }
 
-/// The outline of the wash beneath the observed line: from the baseline
-/// under the first reading, along every reading and across each time
-/// nothing observed, to the baseline under the last, so a gap leaves no
-/// hole in it.
-fn wash_outline(plot: Plot, data: &UsageChartData) -> Vec<Point> {
-    let mut points = data
-        .observed
-        .iter()
-        .flatten()
-        .map(|&point| plot.point(point));
-    let Some(first) = points.next() else {
-        return Vec::new();
-    };
+/// The wash beneath the observed line, piece by piece, each an outline
+/// from the baseline, along its readings and back down: one beneath each
+/// stretch, and between one stretch and the next, one beneath the bridge,
+/// marked as a time nothing observed, so a gap leaves no hole in the wash
+/// but can be told apart.
+fn wash_pieces(plot: Plot, data: &UsageChartData) -> Vec<(Vec<Point>, bool)> {
     let baseline = plot.y(0.0);
-    let mut outline = vec![Point::new(first.x, baseline), first];
-    outline.extend(points);
-    let last = outline[outline.len() - 1];
-    outline.push(Point::new(last.x, baseline));
-    outline
+    let under = |points: &mut dyn Iterator<Item = Point>| {
+        let mut outline: Vec<Point> = Vec::new();
+        for point in points {
+            if outline.is_empty() {
+                outline.push(Point::new(point.x, baseline));
+            }
+            outline.push(point);
+        }
+        let last = *outline.last()?;
+        outline.push(Point::new(last.x, baseline));
+        // Nothing to fill beneath a single moment.
+        (last.x > outline[0].x).then_some(outline)
+    };
+    let mut pieces = Vec::new();
+    for (index, stretch) in data.observed.iter().enumerate() {
+        if let Some(outline) = under(&mut stretch.iter().map(|&point| plot.point(point))) {
+            pieces.push((outline, false));
+        }
+        let next = data.observed.get(index + 1).and_then(|next| next.first());
+        if let (Some(&before), Some(&after)) = (stretch.last(), next)
+            && let Some(outline) =
+                under(&mut [before, after].into_iter().map(|point| plot.point(point)))
+        {
+            pieces.push((outline, true));
+        }
+    }
+    pieces
 }
 
 fn draw_chart(frame: &mut canvas::Frame, data: &UsageChartData, palette: Palette) {
@@ -393,22 +413,17 @@ fn draw_chart(frame: &mut canvas::Frame, data: &UsageChartData, palette: Palette
             dashed(&RESET_DASH, 1.0, palette.faint),
         );
     }
-    // One wash for the whole observed span, from full at the top to nothing
-    // at the baseline, so a stretch with little left is as faint as its
-    // height.
-    let outline = wash_outline(plot, data);
-    if outline.len() >= 4 {
-        let fade = canvas::Fill::from(
+    // The wash, from full at the top to nothing at the baseline, so a
+    // stretch with little left is as faint as its height, and markedly
+    // lighter beneath a time nothing observed.
+    let fade = |color: Color| {
+        canvas::Fill::from(
             canvas::gradient::Linear::new(Point::new(0.0, plot.area.y), Point::new(0.0, baseline))
-                .add_stop(0.0, palette.area)
-                .add_stop(
-                    1.0,
-                    Color {
-                        a: 0.0,
-                        ..palette.area
-                    },
-                ),
-        );
+                .add_stop(0.0, color)
+                .add_stop(1.0, Color { a: 0.0, ..color }),
+        )
+    };
+    for (outline, unobserved) in wash_pieces(plot, data) {
         let area = canvas::Path::new(|path| {
             path.move_to(outline[0]);
             for &point in &outline[1..] {
@@ -416,7 +431,12 @@ fn draw_chart(frame: &mut canvas::Frame, data: &UsageChartData, palette: Palette
             }
             path.close();
         });
-        frame.fill(&area, fade);
+        let color = if unobserved {
+            palette.gap_area
+        } else {
+            palette.area
+        };
+        frame.fill(&area, fade(color));
     }
     // Between one stretch and the next, a dotted bridge between their
     // figures, whether a gap or a change in what is measured parts them.
@@ -428,7 +448,7 @@ fn draw_chart(frame: &mut canvas::Frame, data: &UsageChartData, palette: Palette
             &canvas::Path::line(plot.point(before), plot.point(after)),
             canvas::Stroke {
                 line_cap: canvas::LineCap::Round,
-                ..dashed(&BRIDGE_DASH, 1.2, palette.bridge)
+                ..dashed(&BRIDGE_DASH, 1.0, palette.label)
             },
         );
     }
@@ -484,7 +504,15 @@ fn draw_chart(frame: &mut canvas::Frame, data: &UsageChartData, palette: Palette
         frame.fill_text(canvas::Text {
             align_x: Alignment::Center,
             align_y: Vertical::Bottom,
-            ..label(text, Point::new(x, plot.area.y - LABEL_GAP), palette.faint)
+            ..label(
+                text,
+                Point::new(x, plot.area.y - LABEL_GAP),
+                if text == "now" {
+                    palette.label
+                } else {
+                    palette.faint
+                },
+            )
         });
     }
     // Where the observed line hands over to the projection: the latest
@@ -536,7 +564,9 @@ fn run_out_label(
     if now >= plot.area.x && now <= plot.area.x + plot.area.width {
         uprights.push((now, now));
     }
-    // The central projection only falls, but where a window resets.
+    // Each reset's upright, and the central projection, which only falls
+    // but where a window resets.
+    uprights.extend(data.resets.iter().map(|&at| (plot.x(at), plot.x(at))));
     uprights.extend(
         data.projected
             .windows(2)
@@ -898,7 +928,7 @@ mod tests {
             accent,
             area: Color { a: 0.2, ..accent },
             band: Color { a: 0.06, ..accent },
-            bridge: Color { a: 0.6, ..accent },
+            gap_area: Color { a: 0.07, ..accent },
             grid: Color::from_rgb(0.3, 0.3, 0.3),
             label: Color::from_rgb(0.6, 0.6, 0.6),
             faint: Color::from_rgb(0.45, 0.45, 0.45),
@@ -1060,10 +1090,11 @@ mod tests {
         assert_eq!(marker_labels(plot, size, &beyond).len(), 1);
     }
 
-    /// A time nothing observed leaves no hole in the wash: it runs on
-    /// beneath the bridge, from the first reading to the last.
+    /// A time nothing observed leaves no hole in the wash, yet stands
+    /// apart: a lighter piece beneath its bridge, between the stretches'
+    /// full pieces, and the bridge in a muted ink, not the line's accent.
     #[test]
-    fn the_wash_runs_across_a_gap() {
+    fn a_gap_is_a_lighter_wash_under_a_muted_bridge() {
         let size = Size::new(400.0, 160.0);
         let data = UsageChartData {
             start: 0,
@@ -1077,19 +1108,39 @@ mod tests {
             ..UsageChartData::default()
         };
         let plot = Plot::new(size, &data);
-        let outline = wash_outline(plot, &data);
+        let pieces = wash_pieces(plot, &data);
+        let kinds: Vec<bool> = pieces.iter().map(|(_, gap)| *gap).collect();
+        // The lone reading has nothing beneath it of its own.
+        assert_eq!(kinds, [false, true, true, false]);
+        // Each piece meets the next: from the first reading to the last.
         let baseline = plot.y(0.0);
-        assert_eq!(outline.first(), Some(&Point::new(plot.x(0), baseline)));
-        assert_eq!(outline.last(), Some(&Point::new(plot.x(3_000), baseline)));
-        // Every reading on the outline, and nothing else between the ends:
-        // no drop to the baseline at the gaps.
-        assert_eq!(outline.len(), 5 + 2);
-        assert!(
-            outline[1..outline.len() - 1]
-                .iter()
-                .all(|point| point.y < baseline)
+        for pair in pieces.windows(2) {
+            assert_eq!(pair[0].0.last().unwrap().x, pair[1].0[0].x);
+        }
+        assert_eq!(pieces[0].0[0], Point::new(plot.x(0), baseline));
+        assert_eq!(
+            pieces[3].0.last(),
+            Some(&Point::new(plot.x(3_000), baseline))
         );
-        assert!(wash_outline(plot, &UsageChartData::default()).is_empty());
+        // A gap's piece runs beneath its bridge, from one figure to the next.
+        assert_eq!(
+            pieces[1].0[1..3],
+            [plot.point((500, 0.7)), plot.point((1_500, 0.6))]
+        );
+        assert!(wash_pieces(plot, &UsageChartData::default()).is_empty());
+
+        for theme in [Theme::dark(), Theme::light()] {
+            let palette = Palette::of(&theme);
+            assert!(
+                palette.gap_area.a <= palette.area.a * 0.5,
+                "markedly lighter"
+            );
+            assert!(palette.gap_area.a > 0.0, "still a wash, not a hole");
+            assert_ne!(
+                palette.label, palette.accent,
+                "the bridge is not the line's ink"
+            );
+        }
     }
 
     #[test]

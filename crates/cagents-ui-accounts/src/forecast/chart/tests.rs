@@ -268,15 +268,81 @@ fn the_resets_inside_the_span_are_marked() {
     assert_eq!(plot.end - plot.start, 6 * DAY);
     assert_eq!(plot.end, plot.now + 3 * DAY);
 
-    // Reported a period ago: its next reset is a week on.
-    let mut stale = forecast(0.4, T - 6 * DAY, pace);
-    stale.observed_at = T - 7 * DAY;
-    let plot = super::plot(&[member(&stale)], T, 3 * DAY, 3 * DAY);
+    // A reset reported before the reading counts from the next period.
+    let passed = forecast(0.4, T - 6 * DAY, pace);
+    let plot = super::plot(&[member(&passed)], T, 3 * DAY, 3 * DAY);
     assert_eq!(plot.resets, vec![T + DAY]);
+    // Every reset marked is one the projection refills at.
+    let projected = plot.projected();
+    let at = |moment| projected.iter().find(|(at, _)| *at == moment).unwrap().1;
+    assert!(at(T + DAY) > at(T + DAY - 1));
 
     // A short window's second reset inside the span is marked too.
     let mut daily = forecast(0.6, T + 6 * HOUR, pace);
     daily.period = DAY;
     let plot = super::plot(&[member(&daily)], T, 2 * DAY, 2 * DAY);
     assert_eq!(plot.resets, vec![T + 6 * HOUR, T + 30 * HOUR]);
+}
+
+#[test]
+fn resets_after_counts_only_later_resets_through_the_end() {
+    let pace = Pace::Rough(0.1 / DAY as f64);
+    let collect = |forecast: &WindowForecast, after, until| {
+        resets_after(forecast, after, until).collect::<Vec<_>>()
+    };
+    let mut unknown = forecast(0.5, T, pace);
+    unknown.resets_at = None;
+    assert!(collect(&unknown, T, T + 30 * DAY).is_empty());
+    // A reset exactly at `after` has passed: the next period's counts.
+    let at_now = forecast(0.5, T, pace);
+    assert_eq!(collect(&at_now, T, T + 7 * DAY), vec![T + 7 * DAY]);
+    // One exactly at the end is inside; one past it is not.
+    assert_eq!(collect(&at_now, T, T + 7 * DAY - 1), Vec::<u64>::new());
+    // Periods far in the past do not overflow or loop.
+    let mut ancient = forecast(0.5, 1, pace);
+    ancient.period = u64::MAX / 2;
+    assert_eq!(collect(&ancient, T, u64::MAX - 1), vec![1 + u64::MAX / 2]);
+    // The next period past `after` would overflow: none.
+    ancient.period = u64::MAX / 2 + 1;
+    assert!(collect(&ancient, u64::MAX - 1, u64::MAX).is_empty());
+}
+
+/// The chart marks only resets the projection refills at: not those of a
+/// member whose history has not begun, whom the projection leaves out, and
+/// none where nothing is projected.
+#[test]
+fn only_projected_members_mark_their_resets() {
+    let pace = Pace::Rough(0.1 / DAY as f64);
+    let series = history(&[(T - DAY, T, 0.2, T + DAY)]);
+    let begun = forecast(0.8, T + DAY, pace);
+    let not_begun = forecast(0.5, T + 2 * DAY, pace);
+    let members = [
+        Member {
+            history: Some(&series),
+            forecast: &begun,
+        },
+        Member {
+            history: None,
+            forecast: &not_begun,
+        },
+    ];
+    assert_eq!(plot(&members, T, 3 * DAY, 3 * DAY).resets, vec![T + DAY]);
+
+    let mut unknown = forecast(
+        0.5,
+        T + DAY,
+        Pace::Unknown {
+            covered: HOUR,
+            needed: 12 * HOUR,
+        },
+    );
+    unknown.verdict = Verdict::Unknown {
+        covered: HOUR,
+        needed: 12 * HOUR,
+    };
+    let unprojected = [Member {
+        history: Some(&series),
+        forecast: &unknown,
+    }];
+    assert!(plot(&unprojected, T, 3 * DAY, 3 * DAY).resets.is_empty());
 }
