@@ -47,12 +47,32 @@ pub fn region<'a, Message: 'a>(
     Element::new(HoverRegion {
         content: content.into(),
         hovered: region.clone(),
+        fill: None,
+    })
+}
+
+/// [`region`] for a row that is not itself a button, such as a waiting
+/// message whose actions are all it offers: while the pointer is over it, it
+/// is drawn in `fill`'s hovered colour with corners of `radius`, the colour
+/// the actions its [`row_end`](super::row_end) reveals are drawn on, so the
+/// row and its actions read as one.
+pub fn filled_region<'a, Message: 'a>(
+    content: impl Into<Element<'a, Message>>,
+    region: &Region,
+    fill: super::RowFill,
+    radius: f32,
+) -> Element<'a, Message> {
+    Element::new(HoverRegion {
+        content: content.into(),
+        hovered: region.clone(),
+        fill: Some((fill, radius)),
     })
 }
 
 struct HoverRegion<'a, Message> {
     content: Element<'a, Message>,
     hovered: Region,
+    fill: Option<(super::RowFill, f32)>,
 }
 
 #[derive(Default)]
@@ -182,7 +202,21 @@ impl<Message> Widget<Message, Theme, Renderer> for HoverRegion<'_, Message> {
         cursor: mouse::Cursor,
         viewport: &Rectangle,
     ) {
-        self.track(layout, cursor, viewport);
+        let hovered = self.track(layout, cursor, viewport);
+        if let Some((fill, radius)) = self.fill.filter(|_| hovered) {
+            use cosmic::iced::advanced::Renderer as _;
+            renderer.fill_quad(
+                renderer::Quad {
+                    bounds: layout.bounds(),
+                    border: cosmic::iced::Border {
+                        radius: radius.into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                fill.color(theme, true, false),
+            );
+        }
         self.content.as_widget().draw(
             &tree.children[0],
             renderer,

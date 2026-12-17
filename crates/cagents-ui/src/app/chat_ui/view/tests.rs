@@ -11544,6 +11544,103 @@ fn up_reaches_the_queue_from_an_empty_draft_and_alt_up_from_anywhere() {
     assert!(!queue_key(&unfocused, true));
 }
 
+/// Ctrl+Up takes every waiting message back, with or without a draft;
+/// with Shift it stays the editor's selection, and other arrows and
+/// modifiers keep what they do.
+#[test]
+fn ctrl_up_takes_back_the_whole_queue() {
+    use keyboard::Modifiers;
+    use keyboard::key::Named;
+    for (named, modifiers, expected) in [
+        (Named::ArrowUp, Modifiers::CTRL, true),
+        (Named::ArrowUp, Modifiers::CTRL | Modifiers::SHIFT, false),
+        (Named::ArrowUp, Modifiers::CTRL | Modifiers::ALT, false),
+        (Named::ArrowUp, Modifiers::CTRL | Modifiers::LOGO, false),
+        (Named::ArrowUp, Modifiers::ALT, false),
+        (Named::ArrowUp, Modifiers::empty(), false),
+        (Named::ArrowDown, Modifiers::CTRL, false),
+    ] {
+        assert_eq!(
+            queue_all_key(&key(named, modifiers)),
+            expected,
+            "{named:?} {modifiers:?}"
+        );
+    }
+    let mut unfocused = key(Named::ArrowUp, Modifiers::CTRL);
+    unfocused.status = text_editor::Status::Active;
+    assert!(!queue_all_key(&unfocused));
+}
+
+/// The queue reads as a heading, how many wait and the messages
+/// themselves, with no keyboard hint; folded, it keeps the heading and
+/// Send now and drops the messages.
+#[test]
+fn the_queue_heading_counts_and_folds_its_messages() {
+    let (mut runtime, _handle) = frame_cost::live_runtime(&[]);
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.busy = true;
+    snapshot.capabilities.queue_remove = true;
+    snapshot.capabilities.send_queued_now = true;
+    snapshot.queued_messages = vec![
+        chat::QueuedMessage::new("a".into(), "Check the build".into()),
+        chat::QueuedMessage::new("b".into(), "Then the docs".into()),
+    ];
+    let size = iced::Size::new(600.0, 400.0);
+    let open = texts(&mut runtime.queue_view(false).unwrap(), size);
+    for expected in ["Queued", "2", "Check the build", "Then the docs"] {
+        assert!(
+            open.iter().any(|text| text == expected),
+            "{expected} in {open:?}"
+        );
+    }
+    assert!(
+        !open.iter().any(|text| text.contains('↑')),
+        "no keyboard hint in {open:?}"
+    );
+    let renderer = crate::app::tests::headless_renderer();
+    let mut element = runtime.queue_view(false).unwrap();
+    let (tree, node) = laid_out(&mut element, &renderer, size);
+    let accessible = element.as_widget().a11y_nodes(
+        iced::advanced::Layout::new(&node),
+        &tree,
+        iced::mouse::Cursor::Unavailable,
+    );
+    let labels: Vec<_> = a11y_nodes(&accessible)
+        .filter_map(|node| node.node().label().map(str::to_owned))
+        .collect();
+    assert!(
+        labels.iter().any(|label| label == "Hide the queue"),
+        "{labels:?}"
+    );
+    let open_height = node.size().height;
+    drop(element);
+
+    runtime.queue_collapsed = true;
+    let folded = texts(&mut runtime.queue_view(false).unwrap(), size);
+    assert!(folded.iter().any(|text| text == "Queued"));
+    assert!(folded.iter().any(|text| text == "2"));
+    assert!(!folded.iter().any(|text| text.contains("Check the build")));
+    let mut element = runtime.queue_view(false).unwrap();
+    let (tree, node) = laid_out(&mut element, &renderer, size);
+    assert!(node.size().height < open_height);
+    let accessible = element.as_widget().a11y_nodes(
+        iced::advanced::Layout::new(&node),
+        &tree,
+        iced::mouse::Cursor::Unavailable,
+    );
+    let labels: Vec<_> = a11y_nodes(&accessible)
+        .filter_map(|node| node.node().label().map(str::to_owned))
+        .collect();
+    assert!(
+        labels.iter().any(|label| label == "Show the queue"),
+        "{labels:?}"
+    );
+    assert!(
+        labels.iter().any(|label| label.starts_with("Send")),
+        "Send now stays while folded: {labels:?}"
+    );
+}
+
 fn press(modifiers: keyboard::Modifiers, focused: bool) -> text_editor::KeyPress {
     let mut press = key(keyboard::key::Named::Enter, modifiers);
     if !focused {
@@ -14847,7 +14944,7 @@ fn a_disabled_send_now_says_why_on_hover() {
             iced::Size::new(900.0, 400.0)
         )
         .iter()
-        .any(|text| text == "Queued · 1 · goes in at Claude Code's next step")
+        .any(|text| text == "goes in at Claude Code's next step")
     );
     drop(element);
 

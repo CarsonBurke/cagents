@@ -1360,3 +1360,44 @@ fn copy_and_cut_chords_note_what_the_composer_copies() {
         }
     });
 }
+
+/// Images that Ctrl+Up brings back with their messages stay tied to their
+/// `[Image N]` text: deleting a reference lets its image go, as it does for
+/// one pasted into the draft.
+#[test]
+fn an_image_taken_back_with_the_whole_queue_leaves_with_its_reference() {
+    let _admission = attachment_draft::test_admission();
+    chat::attachment_assets::with_test_image(|first| {
+        let second = chat::attachment_assets::test_image("second.png");
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let card = draft_chat(&mut app);
+        let target = chat_runtime(&app, card).target;
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        runtime.followups.push(Followup::new(
+            0,
+            format!("Compare {}", token(&first)),
+            vec![first.clone()],
+            None,
+        ));
+        runtime.followups.push(Followup::new(
+            1,
+            format!("with {}", token(&second)),
+            vec![second.clone()],
+            None,
+        ));
+        assert!(runtime.reference_counts.is_none());
+        drop(app.handle_chat_ui(Action::TakeBackAllQueued(target)));
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        assert_eq!(
+            runtime.composer.text(),
+            format!("Compare {}\n\nwith {}", token(&first), token(&second))
+        );
+        assert_eq!(runtime.attachments, [first.clone(), second.clone()]);
+
+        caret_after(runtime, &token(&first));
+        edit(runtime, text_editor::Edit::Backspace);
+        assert!(!runtime.composer.text().contains(&token(&first)));
+        assert_eq!(runtime.attachments, [second.clone()]);
+        assert_eq!(sent_attachments(runtime), [second]);
+    });
+}
