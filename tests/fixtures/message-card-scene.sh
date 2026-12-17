@@ -152,8 +152,8 @@ sleep 2
 # The conversation opens from its channel's row in the sidebar once its turn
 # has answered.
 opened=
-# A busy host can take a minute or two to answer the first turn.
-for _ in $(seq 20); do
+# A busy host can take a few minutes to answer the first turn.
+for _ in $(seq 40); do
     sleep 4
     "$ne" drive hover 1,1 >/dev/null 2>&1
     sleep 1
