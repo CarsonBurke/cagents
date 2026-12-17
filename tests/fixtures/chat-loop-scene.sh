@@ -55,6 +55,16 @@
 # due), then loop-missed-note (the run's row opened on its prompt). It takes
 # about 4 minutes.
 #
+# With CAGENTS_LOOP_FOOTER=1, for a build where cagents keeps a native
+# chat's schedule, the scene is instead what a chat on a loop shows by
+# default: a job on `17,47 * * * *`, as /loop words half an hour:
+# footer-loop (the footer and the transcript's closing line),
+# footer-loop-details (its row in the inspector's Scheduled section, opened)
+# and footer-loop-cron (hovering how often it runs). A second chat's wakeup
+# is then missed, as with CAGENTS_LOOP_MISSED: footer-missed. Back on the
+# first, the footer's context menu shows its schedule: footer-menu, then
+# footer-loop-shown. It takes about 4 minutes.
+#
 # Between 2 and 3 a second conversation opens in a channel of its own, which
 # hides the looping one: loop-sidebar shows the looping channel's row, and
 # loop-sidebar-tooltip its mark's tooltip.
@@ -268,6 +278,81 @@ EOF
     sleep 3
     shot loop-missed-ran
     press 'Scheduled wakeup' && shot loop-missed-note
+    exit 0
+fi
+
+if [ "${CAGENTS_LOOP_FOOTER:-}" = 1 ]; then
+    frames <<'EOF'
+{"type":"assistant","uuid":"loop-cron-@TURN@","message":{"id":"loop-cron-@TURN@","role":"assistant","content":[{"type":"tool_use","id":"toolu_cron_@TURN@","name":"mcp__cagents__CronCreate","input":{"cron":"17,47 * * * *","prompt":"Check the CI run for main and fix what fails.","recurring":true}}]}}
+EOF
+    reply "I'll check the CI run every half hour and fix what fails."
+    printf '%s\n' 1 >"$config/fixture-first-turn-seconds"
+    "$ne" cli project open "$fixture/home/project" >/dev/null 2>&1 || log "project open failed"
+    sleep 2
+    "$ne" cli --json agent spawn --provider claude --model haiku --surface chat \
+        --repository "$fixture/home/project" --prompt 'Check CI every half hour and fix what fails.' \
+        >/dev/null || log "spawn failed"
+    open_conversation 'Open channel Check CI' 'the CI run every' || exit 1
+    rm -f "$config/fixture-frames.jsonl"
+    # The inspector, open, leaves the footer a narrow pane.
+    if "$ne" drive observe 2>/dev/null | grep -q 'Source control'; then
+        "$ne" drive key alt+i >/dev/null 2>&1
+        sleep 2
+    fi
+    shot footer-loop
+    "$ne" drive key alt+i >/dev/null 2>&1
+    wait_for 'Check the CI run' 10
+    press 'Check the CI run for main' && wait_for 'Runs ' 10
+    shot footer-loop-details
+    # How often it runs, opened, gives its cron on hover.
+    at=$(locate 'Every 30 min|Repeats|17,47')
+    if [ -n "$at" ]; then
+        "$ne" drive hover "$at" >/dev/null 2>&1
+        sleep 2
+        "$ne" shot footer-loop-cron >/dev/null && log "shot footer-loop-cron"
+    else
+        log "not found: the row's cadence"
+    fi
+    "$ne" drive key alt+i >/dev/null 2>&1
+    sleep 1
+
+    # A second chat's wakeup comes due after its agent exits.
+    frames <<'EOF'
+{"type":"assistant","uuid":"loop-wake-@TURN@","message":{"id":"loop-wake-@TURN@","role":"assistant","content":[{"type":"tool_use","id":"toolu_wake_@TURN@","name":"mcp__cagents__ScheduleWakeup","input":{"delaySeconds":60,"reason":"waiting for the release build","prompt":"/loop keep an eye on the release build"}}]}}
+EOF
+    reply "The release build is still running."
+    "$ne" cli --json agent spawn --provider claude --model haiku --surface chat \
+        --repository "$fixture/home/project" --prompt 'Keep an eye on the release build.' \
+        >/dev/null || log "second spawn failed"
+    open_conversation 'Open channel Keep an eye' 'release build is still running' || exit 1
+    if "$ne" drive observe 2>/dev/null | grep -q 'Source control'; then
+        "$ne" drive key alt+i >/dev/null 2>&1
+        sleep 2
+    fi
+    frames <<'EOF'
+{"_exit":1,"_once":true}
+EOF
+    send 'Wrap up for today.'
+    sleep 8
+    wait_for 'Missed at' 150
+    rm -f "$config/fixture-frames.jsonl"
+    shot footer-missed
+
+    # Back on the loop, the footer's context menu shows its schedule.
+    press 'Open channel Check CI'
+    wait_for 'the CI run every' 10
+    if "$ne" drive observe 2>/dev/null | grep -q 'Source control'; then
+        "$ne" drive key alt+i >/dev/null 2>&1
+        sleep 2
+    fi
+    model=$(locate 'Haiku')
+    [ -n "$model" ] || { log "not found: the footer's model"; exit 1; }
+    "$ne" drive click --button right "$model" >/dev/null 2>&1
+    sleep 1
+    "$ne" shot footer-menu >/dev/null && log "shot footer-menu"
+    press '(^| )Schedule( \[.*)?$' || "$ne" drive key Escape >/dev/null 2>&1
+    sleep 1
+    shot footer-loop-shown
     exit 0
 fi
 

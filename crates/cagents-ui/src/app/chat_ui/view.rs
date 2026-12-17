@@ -7091,7 +7091,7 @@ impl Runtime {
         }
         // What the reader acts on: a blocked permission and the schedule.
         let mut actions: Vec<Element<'_, Message>> = notice.into_iter().collect();
-        actions.extend(self.schedule_controls(fit));
+        actions.extend(self.schedule_controls(fit, status_bar.schedule));
         // Every item carries `CONTROL_PADDING` on each side, so the items
         // themselves sit only `GAP_XS` apart, as the composer's controls do.
         let trailing: Element<'_, Message> = widget::row::with_children(engine)
