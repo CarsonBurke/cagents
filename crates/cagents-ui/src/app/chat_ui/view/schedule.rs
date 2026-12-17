@@ -1,13 +1,16 @@
 //! What a conversation's provider will run again by itself: a job it
 //! repeats on a schedule, one it runs once later, or a wakeup a loop set.
-//! Without it a looping chat reads as finished. The composer footer's mark
-//! says when it runs next and opens the inspector's Scheduled section, which
-//! lists each of them, when it runs and what it asks, where each can be
-//! stopped.
+//! Without it a looping chat reads as finished, so the transcript's closing
+//! line says when it runs again ("Finished 5 min ago · runs again at
+//! 21:47"). The inspector's Scheduled section lists each of them, how often
+//! and when it runs and what it asks, where each can be stopped. The composer
+//! footer keeps out of it unless the reader asks for its mark in Settings,
+//! which then says when it runs next and opens that section.
 //!
 //! What came due while the agent had exited was missed: it no longer runs
-//! by itself. The footer says when each was due, with Run now and Discard
-//! beside it, and so does its row.
+//! by itself, and waits for the reader. The footer always says so, in one
+//! compact control that opens the section, where its row offers Run now and
+//! Discard.
 
 use super::*;
 use chat::{Schedule, ScheduledJob, Wakeup};
@@ -55,7 +58,15 @@ fn when(at: u64, now: u64) -> String {
     }
 }
 
-/// How often a job runs, as the provider put it.
+/// What a recurring job whose cron has no short wording says of how often
+/// it runs, when the provider gave no words for it either; the expression
+/// itself is shown on demand.
+const CUSTOM_CADENCE: &str = "Custom schedule";
+
+/// How often a job runs, in words: "Every 30 min", "Weekdays at 09:00".
+/// Its cron is read here, since a provider's wording may be the bare
+/// expression; one too irregular to word reads as the provider put it, or
+/// as a custom schedule.
 fn cadence(job: &ScheduledJob, now: u64) -> String {
     if !job.recurring {
         // A one-time job's cron says which minute it matches, which the
@@ -65,11 +76,22 @@ fn cadence(job: &ScheduledJob, now: u64) -> String {
             None => "Once".into(),
         };
     }
-    if job.description.is_empty() {
-        format!("Repeats ({})", job.cron)
-    } else {
-        job.description.clone()
-    }
+    crate::automations::schedule::cadence(&job.cron).unwrap_or_else(|| {
+        let described = job.description.trim();
+        let bare = described.split_whitespace().eq(job.cron.split_whitespace());
+        if described.is_empty() || bare {
+            CUSTOM_CADENCE.into()
+        } else {
+            described.to_owned()
+        }
+    })
+}
+
+/// A recurring job's cron expression, for whoever asks how its cadence was
+/// worded: "Cron 17,47 * * * *".
+fn cron_note(job: &ScheduledJob) -> Option<String> {
+    let cron = job.cron.split_whitespace().collect::<Vec<_>>().join(" ");
+    (job.recurring && !cron.is_empty()).then(|| format!("Cron {cron}"))
 }
 
 fn wakes(wakeup: &Wakeup, now: u64) -> String {
@@ -421,6 +443,9 @@ struct Row {
     when: Option<(String, String)>,
     /// What its details say, a line each.
     details: Vec<String>,
+    /// The cron expression of a recurring job, shown on demand beside how
+    /// often it runs.
+    cron: Option<String>,
 }
 
 impl Row {
@@ -443,6 +468,7 @@ impl Row {
                 .unwrap_or_else(|| cadence(job, now)),
             when: next.map(|at| Self::when(at, now, calendar, job.missed)),
             details,
+            cron: cron_note(job),
         }
     }
 
@@ -465,6 +491,7 @@ impl Row {
             },
             when: Some(Self::when(wakeup.at, now, calendar, wakeup.missed)),
             details,
+            cron: None,
         }
     }
 
@@ -552,71 +579,54 @@ pub(in crate::app::chat_ui) fn schedule_stop_control(stop: &ScheduleStop) -> Str
     format!("chat-schedule-stop-{}", stop_key(stop))
 }
 
-/// Where a missed run's Run now and Discard are: beneath the composer, or
-/// on its row in the inspector.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::app::chat_ui) enum MissedPlace {
-    Footer,
-    Row,
+/// The control IDs of a missed run's Run now and Discard on its row.
+pub(in crate::app::chat_ui) fn schedule_run_control(stop: &ScheduleStop) -> String {
+    format!("chat-schedule-run-{}", stop_key(stop))
 }
 
-/// The control IDs of a missed run's Run now and Discard in `place`.
-pub(in crate::app::chat_ui) fn schedule_run_control(
-    stop: &ScheduleStop,
-    place: MissedPlace,
-) -> String {
-    format!("chat-schedule-{}run-{}", place.prefix(), stop_key(stop))
+pub(in crate::app::chat_ui) fn schedule_discard_control(stop: &ScheduleStop) -> String {
+    format!("chat-schedule-discard-{}", stop_key(stop))
 }
 
-pub(in crate::app::chat_ui) fn schedule_discard_control(
-    stop: &ScheduleStop,
-    place: MissedPlace,
-) -> String {
-    format!("chat-schedule-{}discard-{}", place.prefix(), stop_key(stop))
-}
-
-impl MissedPlace {
-    fn prefix(self) -> &'static str {
-        match self {
-            Self::Footer => "footer-",
-            Self::Row => "",
-        }
-    }
-}
+/// The footer control that says what was missed and opens the inspector on
+/// it.
+pub(in crate::app::chat_ui) const MISSED_CONTROL: &str = "chat-schedule-missed";
 
 impl Runtime {
-    /// The footer's scheduled runs: what was missed, then the mark for what
-    /// the provider will run by itself, if anything. Each opens the
-    /// inspector on what is scheduled.
-    pub(super) fn schedule_controls(&self, fit: FooterFit) -> Vec<Element<'_, Message>> {
+    /// The footer's scheduled runs: what was missed, which waits for the
+    /// reader, then, when the reader shows it (`mark`), the mark for what
+    /// the provider will run by itself. Each opens the inspector on what is
+    /// scheduled.
+    pub(super) fn schedule_controls(
+        &self,
+        fit: FooterFit,
+        mark: bool,
+    ) -> Vec<Element<'_, Message>> {
         let now = chat::now_ms().unwrap_or_default();
         let schedule = &self.snapshot.schedule;
         let missed = rows(schedule, now)
             .into_iter()
             .filter_map(|row| Some((row.missed?, row)))
             .collect::<Vec<_>>();
-        let mut controls = self.missed_controls(&missed, now, fit);
+        let mut controls: Vec<_> = self.missed_control(&missed, now, fit).into_iter().collect();
         let (jobs, wakeup) = unmissed(schedule, now);
-        if !jobs.is_empty() || wakeup.is_some() {
+        if mark && (!jobs.is_empty() || wakeup.is_some()) {
             controls.extend(self.schedule_control(fit, now));
         }
         controls
     }
 
-    /// What was missed, in the footer. One run reads "Missed at 01:30",
-    /// followed by its Run now and Discard, as separate items of the
-    /// footer's leading group so that a narrow footer wraps them rather
-    /// than cutting off Discard. Several read "2 missed", whose rows in the
-    /// inspector each have their own, so the footer never holds buttons
-    /// that don't say which run they act on.
-    fn missed_controls(
+    /// What was missed, in the footer, as one compact control: "Missed at
+    /// 01:30", or "2 missed". It opens the inspector on their rows, where
+    /// each says what it asks beside its Run now and Discard.
+    fn missed_control(
         &self,
         missed: &[(u64, Row)],
         now: u64,
         fit: FooterFit,
-    ) -> Vec<Element<'_, Message>> {
+    ) -> Option<Element<'_, Message>> {
         let (label, name, tip) = match missed {
-            [] => return Vec::new(),
+            [] => return None,
             [(at, row)] => {
                 let label = missed_at(*at, now);
                 (
@@ -624,7 +634,7 @@ impl Runtime {
                     format!("{label}: {}", row.title),
                     crate::interaction::RichTip::new(row.title.clone()).note(format!(
                         "{label} while the agent had exited. It waits for you to run or \
-                         discard it."
+                         discard it in Scheduled."
                     )),
                 )
             }
@@ -661,24 +671,35 @@ impl Runtime {
             .align_y(Alignment::Center),
         )
         .name(name)
+        .id(card_control_id(self.target.card, MISSED_CONTROL))
         .class(crate::ui_controls::control_style(false, None))
         .padding(CONTROL_PADDING)
         .on_press(action(Action::ShowInInspector(
             self.target,
             crate::app::context_sections::Section::Scheduled,
         )));
-        let mut controls = vec![crate::interaction::tooltip_above(anchor, tip)];
-        if let [(_, row)] = missed {
-            controls.extend(self.missed_actions(row, MissedPlace::Footer));
-        }
-        controls
+        Some(crate::interaction::tooltip_above(anchor, tip))
     }
 
-    /// A missed run's Run now and Discard in `place`. Both act at once,
+    /// The closing line's way to what its "runs again" means: a quiet
+    /// control, shown on hover beside Copy, that opens the inspector's
+    /// Scheduled section. The line offers it only while it says so.
+    pub(super) fn closing_schedule_control(&self) -> Element<'static, Message> {
+        small_icon(
+            Icon::Repeat,
+            "Show what is scheduled",
+            Action::ShowInInspector(
+                self.target,
+                crate::app::context_sections::Section::Scheduled,
+            ),
+        )
+    }
+
+    /// A missed run's Run now and Discard, on its row. Both act at once,
     /// without a word to the agent: Run now starts it as soon as the agent
     /// is idle, which waits while the agent has exited, and Discard drops
     /// it.
-    fn missed_actions(&self, row: &Row, place: MissedPlace) -> [Element<'_, Message>; 2] {
+    fn missed_actions(&self, row: &Row) -> [Element<'_, Message>; 2] {
         let target = self.target;
         let now = chat::now_ms().unwrap_or_default();
         let reachable = self.can_stop_scheduled() && !self.schedule_stopping(&row.stop, now);
@@ -709,14 +730,14 @@ impl Runtime {
             .name(format!("Run {} now", row.title))
             .id(card_control_id(
                 target.card,
-                &schedule_run_control(&row.stop, place),
+                &schedule_run_control(&row.stop),
             ))
             .on_press_maybe(can_run.then(|| action(Action::RunMissed(target, row.stop.clone()))));
         let discard = button("Discard", reachable)
             .name(format!("Discard {}", row.title))
             .id(card_control_id(
                 target.card,
-                &schedule_discard_control(&row.stop, place),
+                &schedule_discard_control(&row.stop),
             ))
             .on_press_maybe(
                 reachable.then(|| action(Action::StopScheduled(target, row.stop.clone()))),
@@ -909,8 +930,15 @@ impl Runtime {
                 ", details hidden"
             });
             let title = crate::ui_controls::fade_text(row.title.clone());
+            let cadence_tip = |cadence: &str| {
+                let tip = crate::interaction::RichTip::new(cadence.to_owned());
+                match &row.cron {
+                    Some(cron) => tip.note(cron.clone()),
+                    None => tip,
+                }
+            };
             let title: Element<'_, Message> = match row.details.first() {
-                Some(cadence) => crate::interaction::tooltip(title, cadence.clone()),
+                Some(cadence) => crate::interaction::tooltip(title, cadence_tip(cadence)),
                 None => title.into(),
             };
             let label = match (faint, &row.when) {
@@ -961,7 +989,7 @@ impl Runtime {
                 );
             } else if row.missed.is_some() {
                 list_row = list_row.marks(
-                    widget::row::with_children(self.missed_actions(&row, MissedPlace::Row))
+                    widget::row::with_children(self.missed_actions(&row))
                         .spacing(step::GAP_XS)
                         .align_y(Alignment::Center),
                 );
@@ -1002,16 +1030,22 @@ impl Runtime {
             };
             children.push((hash(b"row\0"), list_row));
             if open {
+                let cadence = row.details.first().cloned();
                 let lines: Vec<Element<'_, Message>> = row
                     .when
                     .iter()
                     .map(|(_, full)| full.clone())
                     .chain(row.details)
                     .map(|line| {
-                        design::caption(line)
-                            .class(cosmic::theme::Text::Custom(design::muted_text))
-                            .width(Length::Fill)
-                            .into()
+                        // How often it runs gives its cron on hover.
+                        let tip = (Some(&line) == cadence.as_ref() && row.cron.is_some())
+                            .then(|| cadence_tip(&line));
+                        let line = design::caption(line)
+                            .class(cosmic::theme::Text::Custom(design::muted_text));
+                        match tip {
+                            Some(tip) => crate::interaction::tooltip(line, tip),
+                            None => line.width(Length::Fill).into(),
+                        }
                     })
                     .collect();
                 children.push((
@@ -1275,7 +1309,7 @@ mod tests {
         // Times today are only the clock; the next ten minutes may cross
         // midnight, in which case the day joins them.
         let label = headline(&one, now).unwrap();
-        assert!(label.starts_with("Every 10 minutes · next "), "{label}");
+        assert!(label.starts_with("Every 10 min · next "), "{label}");
         assert!(label.ends_with(&time), "{label}");
         let once = Schedule {
             jobs: vec![job("b", false, Some(next))],
@@ -1326,7 +1360,7 @@ mod tests {
         let one = paused(vec![job("a", true, Some(next))], None);
         assert_eq!(
             headline(&one, now).as_deref(),
-            Some("Every 10 minutes · paused")
+            Some("Every 10 min · paused")
         );
         assert_eq!(
             headline(&paused(Vec::new(), Some(wakeup.clone())), now).as_deref(),
@@ -1477,10 +1511,7 @@ mod tests {
             ..Default::default()
         };
         let label = headline(&late, now).unwrap();
-        assert!(
-            label.starts_with("Every 10 minutes · due since "),
-            "{label}"
-        );
+        assert!(label.starts_with("Every 10 min · due since "), "{label}");
         assert_eq!(again(&late, now).as_deref(), Some("runs again by itself"));
         let soon = Schedule {
             jobs: vec![job("a", true, Some(now + 5 * MINUTE))],
@@ -1749,9 +1780,9 @@ mod tests {
     }
 
     /// What came due while the agent had exited no longer reads as running
-    /// by itself: the footer says when it was due, beside Run now and
-    /// Discard, and so does its row. Run now waits for the agent to be
-    /// resumed; Discard does not.
+    /// by itself: the footer says when it was due, in one control that opens
+    /// its row, which offers Run now and Discard. Run now waits for the
+    /// agent to be resumed; Discard does not.
     #[test]
     fn what_was_missed_offers_run_now_and_discard() {
         let now = chat::now_ms().unwrap();
@@ -1770,7 +1801,7 @@ mod tests {
         // The mark says what still runs by itself; the footer shows what
         // was missed beside it.
         let label = headline(&schedule, now).unwrap();
-        assert!(label.starts_with("Every 10 minutes · next "), "{label}");
+        assert!(label.starts_with("Every 10 min · next "), "{label}");
         let only = Schedule {
             jobs: Vec::new(),
             ..schedule.clone()
@@ -1790,47 +1821,55 @@ mod tests {
         assert_eq!(headline(&two, now).as_deref(), Some("2 missed"));
         // A sidebar row says only what runs by itself.
         assert_eq!(row_headline([&only, &two], now), None);
-        assert_eq!(row_headline([&schedule, &two], now), Some(label));
+        assert_eq!(row_headline([&schedule, &two], now), Some(label.clone()));
 
         let (mut runtime, _handle) = super::super::prepared_runtime_for_test(&[]);
         let snapshot = Arc::make_mut(&mut runtime.snapshot);
         snapshot.schedule = schedule;
         snapshot.capabilities.stops_schedule = true;
         let wakeup = ScheduleStop::Wakeup;
-        let controls = |place| {
-            [
-                schedule_run_control(&wakeup, place),
-                schedule_discard_control(&wakeup, place),
-            ]
-        };
-        let footer = |runtime: &Runtime| {
+        let actions = [
+            schedule_run_control(&wakeup),
+            schedule_discard_control(&wakeup),
+        ];
+        let footer_controls = [
+            MISSED_CONTROL.to_owned(),
+            SCHEDULE_CONTROL.to_owned(),
+            actions[0].clone(),
+            actions[1].clone(),
+        ];
+        let footer = |runtime: &Runtime, mark: bool| {
             mounted_in(
                 runtime,
-                runtime.schedule_controls(FooterFit::Wide),
-                &controls(MissedPlace::Footer),
+                runtime.schedule_controls(FooterFit::Wide, mark),
+                &footer_controls,
             )
+            .into_iter()
+            .map(|(control, name, _)| (control, name))
+            .collect::<Vec<_>>()
         };
-        let row = |runtime: &Runtime| {
-            mounted_in(
-                runtime,
-                vec![runtime.scheduled_view(now)],
-                &controls(MissedPlace::Row),
-            )
-        };
-        let [run, discard] = controls(MissedPlace::Footer);
+        let row =
+            |runtime: &Runtime| mounted_in(runtime, vec![runtime.scheduled_view(now)], &actions);
+        // The footer says only that a run was missed, whether or not it
+        // shows the mark for what still runs by itself.
+        let missed_name = format!("Missed at {}: check CI", when(due, now));
         assert_eq!(
-            footer(&runtime),
+            footer(&runtime, false),
+            [(MISSED_CONTROL.to_owned(), missed_name.clone())]
+        );
+        assert_eq!(
+            footer(&runtime, true),
             [
-                (run.clone(), "Run check CI now".to_owned(), false),
-                (discard.clone(), "Discard check CI".to_owned(), false),
+                (MISSED_CONTROL.to_owned(), missed_name),
+                (SCHEDULE_CONTROL.to_owned(), format!("Scheduled: {label}")),
             ]
         );
-        let [row_run, row_discard] = controls(MissedPlace::Row);
+        let [run, discard] = actions.clone();
         assert_eq!(
             row(&runtime),
             [
-                (row_run.clone(), "Run check CI now".to_owned(), false),
-                (row_discard.clone(), "Discard check CI".to_owned(), false),
+                (run.clone(), "Run check CI now".to_owned(), false),
+                (discard.clone(), "Discard check CI".to_owned(), false),
             ]
         );
         let shown = rows(&runtime.snapshot.schedule, now);
@@ -1840,7 +1879,7 @@ mod tests {
         // While the agent has exited, Run now waits for it to be resumed.
         Arc::make_mut(&mut runtime.snapshot).schedule.paused = true;
         assert_eq!(
-            footer(&runtime)
+            row(&runtime)
                 .into_iter()
                 .map(|(_, _, disabled)| disabled)
                 .collect::<Vec<_>>(),
@@ -1848,14 +1887,95 @@ mod tests {
         );
         assert!(rows(&runtime.snapshot.schedule, now)[1].missed.is_some());
 
-        // Several missed read as how many in the footer, whose buttons would
-        // not say which run each acts on; their rows keep their own.
+        // Several missed read as how many; their rows each keep their own
+        // Run now and Discard.
         let snapshot = Arc::make_mut(&mut runtime.snapshot);
         snapshot.schedule = two;
         snapshot.schedule.paused = false;
-        assert_eq!(footer(&runtime), []);
-        assert_eq!(runtime.schedule_controls(FooterFit::Wide).len(), 1);
+        assert_eq!(
+            footer(&runtime, true),
+            [(
+                MISSED_CONTROL.to_owned(),
+                "2 missed scheduled runs".to_owned()
+            )]
+        );
         assert_eq!(row(&runtime).len(), 2);
+    }
+
+    /// The footer keeps out of what runs by itself unless the reader shows
+    /// its mark; the transcript's closing line says when it runs again
+    /// either way.
+    #[test]
+    fn the_footer_shows_the_schedule_only_when_asked() {
+        let now = chat::now_ms().unwrap();
+        let next = now + 10 * MINUTE;
+        let (mut runtime, _handle) = super::super::prepared_runtime_for_test(&[]);
+        Arc::make_mut(&mut runtime.snapshot).schedule = Schedule {
+            jobs: vec![job("a", true, Some(next))],
+            kept: true,
+            ..Default::default()
+        };
+        assert!(runtime.schedule_controls(FooterFit::Wide, false).is_empty());
+        let controls = [SCHEDULE_CONTROL.to_owned()];
+        let shown = mounted_in(
+            &runtime,
+            runtime.schedule_controls(FooterFit::Wide, true),
+            &controls,
+        );
+        assert_eq!(shown.len(), 1);
+        assert!(
+            shown[0].1.starts_with("Scheduled: Every 10 min · next "),
+            "{shown:?}"
+        );
+        assert_eq!(
+            again(&runtime.snapshot.schedule, now),
+            Some(format!("runs again at {}", when(next, now)))
+        );
+    }
+
+    /// How often a job runs is read from its cron, since the provider's
+    /// own words may be the bare expression; the expression is kept for
+    /// whoever asks.
+    #[test]
+    fn a_cadence_is_said_in_words_with_its_cron_on_demand() {
+        let now = chat::now_ms().unwrap();
+        let with = |cron: &str, description: &str| ScheduledJob {
+            cron: cron.into(),
+            description: description.into(),
+            ..job("a", true, Some(now + MINUTE))
+        };
+        // The provider gave the expression itself as its words.
+        let loop_job = with("17,47 * * * *", "17,47 * * * *");
+        assert_eq!(cadence(&loop_job, now), "Every 30 min");
+        assert_eq!(cron_note(&loop_job).as_deref(), Some("Cron 17,47 * * * *"));
+        assert_eq!(cadence(&with("0 9 * * 1-5", ""), now), "Weekdays at 09:00");
+        // Too irregular to word: the provider's own words, if it gave any
+        // other than the expression, else a custom schedule.
+        assert_eq!(
+            cadence(&with("0 9 1,15 * *", "Twice a month"), now),
+            "Twice a month"
+        );
+        assert_eq!(
+            cadence(&with("0 9 1,15 * *", " 0 9  1,15 * * "), now),
+            CUSTOM_CADENCE
+        );
+        assert_eq!(cadence(&with("0 9 1,15 * *", ""), now), CUSTOM_CADENCE);
+        let rows = rows(
+            &Schedule {
+                jobs: vec![with("0 9 1,15 * *", "")],
+                ..Default::default()
+            },
+            now,
+        );
+        assert_eq!(rows[0].details[0], CUSTOM_CADENCE);
+        assert_eq!(rows[0].cron.as_deref(), Some("Cron 0 9 1,15 * *"));
+        // A one-time job says when, and has no cadence to explain.
+        let once = ScheduledJob {
+            recurring: false,
+            ..with("30 14 16 12 *", "")
+        };
+        assert!(cadence(&once, now).starts_with("Once at "));
+        assert_eq!(cron_note(&once), None);
     }
 
     /// A one-time job that could not run on time says since when it is due,

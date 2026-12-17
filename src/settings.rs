@@ -2115,17 +2115,19 @@ pub enum ComposerStatusBarItem {
     Permissions,
     Context,
     Cost,
+    Schedule,
 }
 
 impl ComposerStatusBarItem {
     /// Every item the composer status bar can show or hide, in display order.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Branch,
         Self::Account,
         Self::Model,
         Self::Permissions,
         Self::Context,
         Self::Cost,
+        Self::Schedule,
     ];
 
     /// Stable TOML / field key for this item.
@@ -2137,6 +2139,7 @@ impl ComposerStatusBarItem {
             Self::Permissions => "permissions",
             Self::Context => "context",
             Self::Cost => "cost",
+            Self::Schedule => "schedule",
         }
     }
 
@@ -2149,6 +2152,7 @@ impl ComposerStatusBarItem {
             Self::Permissions => "Permissions",
             Self::Context => "Context",
             Self::Cost => "Cost",
+            Self::Schedule => "Schedule",
         }
     }
 
@@ -2165,13 +2169,16 @@ impl ComposerStatusBarItem {
             }
             Self::Context => "Show the context usage ring and percentage.",
             Self::Cost => "Show the conversation's dollar cost or estimate beside context usage.",
+            Self::Schedule => {
+                "Show when a scheduled chat runs next. A missed run that needs a decision shows either way."
+            }
         }
     }
 
     /// Whether this item is shown in the default composer status bar.
     pub const fn default_shown(self) -> bool {
         match self {
-            Self::Branch | Self::Cost => false,
+            Self::Branch | Self::Cost | Self::Schedule => false,
             Self::Account | Self::Model | Self::Permissions | Self::Context => true,
         }
     }
@@ -2179,8 +2186,9 @@ impl ComposerStatusBarItem {
 
 /// Which items appear in the status bar beneath a chat composer.
 ///
-/// Branch and cost are hidden by default to keep the bar concise; every item
-/// can be toggled individually in Settings or from the bar's context menu.
+/// Branch, cost and schedule are hidden by default to keep the bar concise;
+/// every item can be toggled individually in Settings or from the bar's
+/// context menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ComposerStatusBar {
     #[serde(default)]
@@ -2195,6 +2203,8 @@ pub struct ComposerStatusBar {
     pub context: bool,
     #[serde(default)]
     pub cost: bool,
+    #[serde(default)]
+    pub schedule: bool,
 }
 
 impl Default for ComposerStatusBar {
@@ -2206,6 +2216,7 @@ impl Default for ComposerStatusBar {
             permissions: ComposerStatusBarItem::Permissions.default_shown(),
             context: ComposerStatusBarItem::Context.default_shown(),
             cost: ComposerStatusBarItem::Cost.default_shown(),
+            schedule: ComposerStatusBarItem::Schedule.default_shown(),
         }
     }
 }
@@ -2220,6 +2231,7 @@ impl ComposerStatusBar {
             ComposerStatusBarItem::Permissions => self.permissions,
             ComposerStatusBarItem::Context => self.context,
             ComposerStatusBarItem::Cost => self.cost,
+            ComposerStatusBarItem::Schedule => self.schedule,
         }
     }
 
@@ -2232,6 +2244,7 @@ impl ComposerStatusBar {
             ComposerStatusBarItem::Permissions => self.permissions = shown,
             ComposerStatusBarItem::Context => self.context = shown,
             ComposerStatusBarItem::Cost => self.cost = shown,
+            ComposerStatusBarItem::Schedule => self.schedule = shown,
         }
     }
 }
@@ -6094,7 +6107,7 @@ mod tests {
     }
 
     #[test]
-    fn composer_status_bar_hides_branch_and_cost_by_default_and_round_trips() {
+    fn composer_status_bar_hides_branch_cost_and_schedule_by_default_and_round_trips() {
         let defaults = AppSettings::default();
         assert!(!defaults.composer_status_bar.branch);
         assert!(defaults.composer_status_bar.account);
@@ -6102,6 +6115,7 @@ mod tests {
         assert!(defaults.composer_status_bar.permissions);
         assert!(defaults.composer_status_bar.context);
         assert!(!defaults.composer_status_bar.cost);
+        assert!(!defaults.composer_status_bar.schedule);
         for item in ComposerStatusBarItem::ALL {
             assert_eq!(
                 defaults.composer_status_bar.shows(item),
@@ -6131,6 +6145,7 @@ mod tests {
         assert!(partial.composer_status_bar.permissions);
         assert!(partial.composer_status_bar.context);
         assert!(partial.composer_status_bar.cost);
+        assert!(!partial.composer_status_bar.schedule);
 
         // Every item toggles and round-trips through TOML.
         let mut custom = defaults.clone();
@@ -6148,6 +6163,7 @@ mod tests {
         let mut first = defaults.clone();
         first.composer_status_bar.branch = true;
         first.composer_status_bar.cost = true;
+        first.composer_status_bar.schedule = true;
         save_merged(&path, &defaults, &first).unwrap();
         let mut second = defaults.clone();
         second.terminal_font_size = 18.0;
@@ -6155,6 +6171,7 @@ mod tests {
         let merged = load(&path).unwrap();
         assert!(merged.composer_status_bar.branch);
         assert!(merged.composer_status_bar.cost);
+        assert!(merged.composer_status_bar.schedule);
         assert_eq!(merged.terminal_font_size, 18.0);
     }
 

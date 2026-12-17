@@ -883,6 +883,7 @@ fn settings_category_controls<'a>(
                         settings::ComposerStatusBarItem::Permissions => "approval mode",
                         settings::ComposerStatusBarItem::Context => "tokens usage ring",
                         settings::ComposerStatusBarItem::Cost => "dollars spend price",
+                        settings::ComposerStatusBarItem::Schedule => "loop cron recurring next run",
                     };
                     settings_widgets::toggle(
                         item.label(),

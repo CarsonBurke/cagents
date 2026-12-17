@@ -2273,6 +2273,29 @@ fn a_turn_without_an_outcome_reads_as_unknown_not_finished() {
         Some("Finished 5 min ago".into())
     );
     assert!(runtime.unknown_outcome_notice().is_none());
+    assert_eq!(
+        runtime.closing().map(|(.., scheduled)| scheduled),
+        Some(false)
+    );
+    // A chat that runs again by itself says so, and the same reading offers
+    // its row's way to the Scheduled section.
+    Arc::make_mut(&mut runtime.snapshot).schedule = chat::Schedule {
+        jobs: vec![chat::ScheduledJob {
+            id: "loop".into(),
+            cron: "17,47 * * * *".into(),
+            recurring: true,
+            next_at: Some(chat::now_ms().unwrap() + 20 * 60_000),
+            ..Default::default()
+        }],
+        kept: true,
+        ..Default::default()
+    };
+    let (caption, _, scheduled) = runtime.closing().unwrap();
+    assert!(
+        caption.starts_with("Finished 5 min ago · runs again at "),
+        "{caption}"
+    );
+    assert!(scheduled);
 }
 
 fn unknown_turn_snapshot(stopped_by_reader: bool) -> chat::Snapshot {
@@ -7440,7 +7463,7 @@ fn narrow_footer_keeps_its_controls_on_one_line_without_an_overflow() {
 }
 
 #[test]
-fn composer_status_bar_hides_branch_and_cost_by_default_and_toggles_every_item() {
+fn composer_status_bar_hides_branch_cost_and_schedule_by_default_and_toggles_every_item() {
     use crate::settings::{ComposerStatusBar, ComposerStatusBarItem};
 
     let roles = [
@@ -7453,8 +7476,22 @@ fn composer_status_bar_hides_branch_and_cost_by_default_and_toggles_every_item()
         branch: Some("feat/status-bar".into()),
     };
     let (mut runtime, _handle) = furnished_runtime();
+    // A chat on a loop, every half hour.
+    Arc::make_mut(&mut runtime.snapshot).schedule = chat::Schedule {
+        jobs: vec![chat::ScheduledJob {
+            id: "loop".into(),
+            cron: "17,47 * * * *".into(),
+            description: "17,47 * * * *".into(),
+            prompt: "check CI".into(),
+            recurring: true,
+            next_at: Some(chat::now_ms().unwrap() + 20 * 60_000),
+            ..Default::default()
+        }],
+        kept: true,
+        ..Default::default()
+    };
 
-    // Defaults hide branch and cost even when both are present, while keeping
+    // Defaults hide branch, cost and schedule even when present, while keeping
     // account, model, permissions, and context visible.
     let defaults = lay_out_with_status_bar(
         &runtime,
@@ -7467,6 +7504,15 @@ fn composer_status_bar_hides_branch_and_cost_by_default_and_toggles_every_item()
     let default_text = defaults.footer_text.join(" | ");
     assert!(!default_text.contains("feat/status-bar"), "{default_text}");
     assert!(!default_text.contains("$1.23"), "{default_text}");
+    assert!(!default_text.contains("Every 30 min"), "{default_text}");
+    assert!(
+        !defaults
+            .footer_names
+            .iter()
+            .any(|name| name.starts_with("Scheduled")),
+        "{:?}",
+        defaults.footer_names
+    );
     assert!(default_text.contains("Synthetic account"), "{default_text}");
     assert!(default_text.contains("Claude Sonnet 4.5"), "{default_text}");
     assert!(default_text.contains("Auto-accept edits"), "{default_text}");
@@ -7481,6 +7527,7 @@ fn composer_status_bar_hides_branch_and_cost_by_default_and_toggles_every_item()
         permissions: true,
         context: true,
         cost: true,
+        schedule: true,
     };
     for width in [900.0_f32, 520.0, 320.0] {
         let laid = lay_out_with_status_bar(
@@ -7496,6 +7543,13 @@ fn composer_status_bar_hides_branch_and_cost_by_default_and_toggles_every_item()
         let roomy = FooterFit::for_width(width) != FooterFit::Tight;
         assert_eq!(text.contains("feat/status-bar"), roomy, "{width}: {text}");
         assert_eq!(text.contains("$1.23"), roomy, "{width}: {text}");
+        // Shown, the schedule says how often in words, never its cron.
+        assert_eq!(text.contains("Every 30 min"), roomy, "{width}: {text}");
+        assert!(!text.contains("17,47"), "{width}: {text}");
+        assert!(
+            names.contains("Scheduled: Every 30 min · next"),
+            "{width}: {names}"
+        );
         let ring = laid
             .footer_names
             .iter()
@@ -7513,6 +7567,7 @@ fn composer_status_bar_hides_branch_and_cost_by_default_and_toggles_every_item()
         permissions: false,
         context: false,
         cost: false,
+        schedule: false,
     };
     let hidden = lay_out_with_status_bar(
         &runtime,

@@ -4260,13 +4260,15 @@ impl Runtime {
     /// The settled turn-state row closing an idle transcript (e.g.
     /// `"Finished 10 min ago"`), rendered one row below the final message at
     /// normal transcript font size with its outcome icon in the 14px leading
-    /// slot. When the turn ended on an assistant answer, hovering the row
-    /// reveals a quiet Copy control beside the outcome without showing a
-    /// persistent always-on copy icon at rest.
+    /// slot. Hovering the row reveals its quiet controls without showing them
+    /// at rest: Copy, when the turn ended on an assistant answer, and, while
+    /// the chat runs again by itself, one that opens the inspector's
+    /// Scheduled section, the way to what the caption's "runs again" means.
     pub(super) fn settled_turn_row(
         &self,
         caption: String,
         full: String,
+        scheduled: bool,
     ) -> Element<'static, Message> {
         let outcome = self.finished_outcome();
         let base = turn_state_row(
@@ -4275,43 +4277,47 @@ impl Runtime {
             Some(full),
             None,
         );
-        let Some(answer_id) = self.closing_answer() else {
-            return base;
-        };
-        let Some(item) = self
-            .snapshot
-            .items
-            .iter()
-            .rev()
-            .find(|item| item.id == answer_id)
-        else {
-            return base;
-        };
-        let state = self.row_copy_state(item, None);
-        let copy_action = if item.logical_copy_body().is_some()
-            && !self
-                .coordination_for(item)
-                .is_some_and(|card| card.is_card())
-        {
-            Action::CopyMessage(
-                self.target,
-                self.row_target(item),
-                self.message_copy_source(item),
-            )
-        } else if let Some(source) = self.excerpted_output_source(item) {
-            Action::CopyStep(self.target, self.row_target(item), CopyPart::Text, source)
-        } else {
-            Action::Copy(self.target, self.row_target(item), CopyPart::Text)
-        };
-        let mut controls = Vec::new();
-        if let Some(said) = state.said() {
-            controls.push(said);
+        let mut controls: Vec<_> = scheduled
+            .then(|| self.closing_schedule_control())
+            .into_iter()
+            .collect();
+        let mut telling = false;
+        if let Some(item) = self.closing_answer().and_then(|answer_id| {
+            self.snapshot
+                .items
+                .iter()
+                .rev()
+                .find(|item| item.id == answer_id)
+        }) {
+            let state = self.row_copy_state(item, None);
+            let copy_action = if item.logical_copy_body().is_some()
+                && !self
+                    .coordination_for(item)
+                    .is_some_and(|card| card.is_card())
+            {
+                Action::CopyMessage(
+                    self.target,
+                    self.row_target(item),
+                    self.message_copy_source(item),
+                )
+            } else if let Some(source) = self.excerpted_output_source(item) {
+                Action::CopyStep(self.target, self.row_target(item), CopyPart::Text, source)
+            } else {
+                Action::Copy(self.target, self.row_target(item), CopyPart::Text)
+            };
+            if let Some(said) = state.said() {
+                controls.push(said);
+            }
+            controls.push(small_icon(
+                state.icon(),
+                state.label("Copy this message"),
+                copy_action,
+            ));
+            telling = state.is_telling();
         }
-        controls.push(small_icon(
-            state.icon(),
-            state.label("Copy this message"),
-            copy_action,
-        ));
+        if controls.is_empty() {
+            return base;
+        }
         let trailing = widget::container(
             widget::row::with_children(controls)
                 .spacing(step::GAP_XS)
@@ -4322,7 +4328,7 @@ impl Runtime {
         .padding(iced::Padding::ZERO.right(step::TIMELINE_EDGE))
         .align_x(Alignment::End)
         .align_y(Alignment::Center);
-        super::hover::over_pinned(base, trailing, state.is_telling())
+        super::hover::over_pinned(base, trailing, telling)
     }
 
     /// Whether the queue docked on the composer says a message is on its way:
@@ -4580,6 +4586,12 @@ impl Runtime {
     /// ago" (and "· runs again at 01:30" while work is scheduled), and the
     /// full time for its tooltip.
     pub(super) fn closing_caption(&self) -> Option<(String, String)> {
+        self.closing().map(|(caption, full, _)| (caption, full))
+    }
+
+    /// The closing caption and its full time, as `closing_caption`, and
+    /// whether it says the chat runs again, from one reading of the clock.
+    pub(super) fn closing(&self) -> Option<(String, String, bool)> {
         let snapshot = &self.snapshot;
         let idle = snapshot.activity() == crate::agent::ActivityState::Idle
             || (self.silently_parked()
@@ -4599,11 +4611,11 @@ impl Runtime {
         let stamp = self.finished_stamp.as_ref()?;
         let mut caption = self.finished_outcome().caption(&stamp.when);
         // A chat the provider will run again by itself is not done.
-        if let Some(again) = schedule::again(&snapshot.schedule, chat::now_ms().unwrap_or_default())
-        {
+        let again = schedule::again(&snapshot.schedule, chat::now_ms().unwrap_or_default());
+        if let Some(again) = &again {
             caption = format!("{caption} · {again}");
         }
-        Some((caption, stamp.full.clone()))
+        Some((caption, stamp.full.clone(), again.is_some()))
     }
 
     /// The answer the transcript ends on, when it is the agent's own text
@@ -7114,7 +7126,7 @@ impl Runtime {
         }
         // What the reader acts on: a blocked permission and the schedule.
         let mut actions: Vec<Element<'_, Message>> = notice.into_iter().collect();
-        actions.extend(self.schedule_controls(fit));
+        actions.extend(self.schedule_controls(fit, status_bar.schedule));
         // Every item carries `CONTROL_PADDING` on each side, so the items
         // themselves sit only `GAP_XS` apart, as the composer's controls do.
         let trailing: Element<'_, Message> = widget::row::with_children(engine)

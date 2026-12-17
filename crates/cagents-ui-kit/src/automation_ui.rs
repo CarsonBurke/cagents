@@ -4556,9 +4556,14 @@ fn schedule_phrase(pattern: &SchedulePattern) -> String {
             Some(day) => format!("Every {day} at {hour:02}:{minute:02}"),
             None => "Invalid schedule".into(),
         },
-        SchedulePattern::Cron { .. } => pattern
-            .expression()
-            .map_or_else(|_| "Invalid schedule".into(), |cron| format!("Cron {cron}")),
+        // A cron in words where it has them; the expression is the editor's.
+        SchedulePattern::Cron { .. } => pattern.expression().map_or_else(
+            |_| "Invalid schedule".into(),
+            |cron| {
+                crate::automations::schedule::cadence(&cron)
+                    .unwrap_or_else(|| format!("Cron {cron}"))
+            },
+        ),
     }
 }
 
