@@ -247,7 +247,7 @@ impl ViewedShortfall {
         }
         if self.unconfirmed > 0 {
             sentences.push(format!(
-                "{} of {total} marks could not be confirmed yet; the next read of the review checks them. {}",
+                "{} of {total} marks could not be confirmed yet; Cagents checks them again shortly. {}",
                 self.unconfirmed,
                 self.unconfirmed_reason.as_deref().unwrap_or_default()
             ));
@@ -304,6 +304,7 @@ pub enum Action {
     OpenNumber(u64),
     TargetLoaded {
         generation: u64,
+        number: u64,
         result: Result<ReviewTarget, String>,
     },
     Open(ReviewTarget),
@@ -463,6 +464,9 @@ struct BrowserRequest {
     loading: bool,
     appending: bool,
     error: Option<String>,
+    /// Whether `error` says GitHub's pacing holds the read, which nothing
+    /// pressed here can hurry; the cadence reads it once that lifts.
+    paused: bool,
     last_refresh: Option<Instant>,
     /// The start time of the request that may confirm its returned rows.
     started_at: u64,
@@ -479,6 +483,7 @@ impl BrowserRequest {
         self.loading = true;
         self.appending = append;
         self.error = None;
+        self.paused = false;
         self.last_refresh = Some(Instant::now());
         self.started_at = browser_unix_ms();
         self.query = query;
@@ -637,6 +642,8 @@ pub struct State {
     list_request: BrowserRequest,
     search: Option<RepositorySearch>,
     search_request: BrowserRequest,
+    /// The pull request opening by number couldn't be read, and why.
+    open_error: Option<(u64, String)>,
     browser_query: String,
     browser_keys: BTreeMap<u64, (String, String)>,
     /// Where the list of pull requests is scrolled, and how tall its view.
@@ -679,6 +686,9 @@ pub struct State {
     collapsed_directories: BTreeSet<RepoPath>,
     selected: Option<RepoPath>,
     notice: Option<String>,
+    /// Why the last read of a loaded review failed. It stays, beside the
+    /// review read earlier, until a read succeeds.
+    read_error: Option<String>,
     /// The load whose adoption keeps `notice`: the reload a review write
     /// starts must not erase the write's own outcome.
     notice_survives_load: Option<u64>,
@@ -885,6 +895,7 @@ impl State {
             list_request: BrowserRequest::default(),
             search: None,
             search_request: BrowserRequest::default(),
+            open_error: None,
             browser_query: String::new(),
             browser_keys: BTreeMap::new(),
             browser_viewport: crate::interaction::ListScroll::default(),
@@ -918,6 +929,7 @@ impl State {
             collapsed_directories: BTreeSet::new(),
             selected: None,
             notice: None,
+            read_error: None,
             notice_survives_load: None,
             effects: Vec::new(),
             syntax_theme: crate::settings::SyntaxTheme::default(),
@@ -1290,14 +1302,18 @@ impl State {
                 None => ActionTask::none(),
             },
             Action::OpenNumber(number) => self.open_number(number),
-            Action::TargetLoaded { generation, result } => {
+            Action::TargetLoaded {
+                generation,
+                number,
+                result,
+            } => {
                 if generation != self.generation {
                     return ActionTask::none();
                 }
                 match result {
                     Ok(target) => self.open(target),
                     Err(message) => {
-                        self.list_request.error = Some(message);
+                        self.open_error = Some((number, message));
                         ActionTask::none()
                     }
                 }
@@ -1331,11 +1347,11 @@ impl State {
                         return self.load_discussion();
                     }
                     Err(message) => {
-                        self.pages.manual_refresh = false;
+                        self.pages.hidden_reread = false;
                         if self.load == LoadState::Loading {
                             self.load = LoadState::Failed(message);
                         } else {
-                            self.notice = Some(message);
+                            self.read_error = Some(message);
                         }
                     }
                 }
@@ -1488,7 +1504,7 @@ impl State {
                         ViewedOutcome::Unknown(message) => {
                             file.sync = ViewedSync::Unverified;
                             self.notice = Some(format!(
-                                "Could not confirm the viewed mark on {} yet; the next read of the review checks it. {message}",
+                                "Could not confirm the viewed mark on {} yet; Cagents checks it again shortly. {message}",
                                 path.display()
                             ));
                         }
@@ -1570,6 +1586,7 @@ impl State {
             return ActionTask::none();
         }
         let closed = self.close();
+        self.open_error = None;
         let generation = self.generation;
         let cancellation = self.cancellation.clone();
         let api = Arc::clone(&self.api);
@@ -1598,7 +1615,11 @@ impl State {
                 })
                 .await
                 .unwrap_or_else(|error| Err(format!("Pull request lookup failed: {error}")));
-                Action::TargetLoaded { generation, result }
+                Action::TargetLoaded {
+                    generation,
+                    number,
+                    result,
+                }
             },
             |action| action,
         );
@@ -1615,6 +1636,7 @@ impl State {
             return ActionTask::none();
         };
         if let Some(message) = browser_paused(self.api.as_ref(), &source) {
+            self.list_request.paused = true;
             if matches!(self.list, ListState::Ready(_)) {
                 self.list_request.error = Some(message);
             } else {
@@ -1662,6 +1684,7 @@ impl State {
         };
         if let Some(message) = browser_paused(self.api.as_ref(), &source) {
             self.search_request.error = Some(message);
+            self.search_request.paused = true;
             return ActionTask::none();
         }
         let cursor = if append { next } else { None };
@@ -1687,6 +1710,7 @@ impl State {
         let page = match result {
             Ok(page) => page,
             Err(message) => {
+                self.list_request.paused = false;
                 if matches!(self.list, ListState::Ready(_)) {
                     self.list_request.error = Some(message);
                 } else {
@@ -1736,6 +1760,7 @@ impl State {
             Ok(page) => page,
             Err(message) => {
                 self.search_request.error = Some(message);
+                self.search_request.paused = false;
                 return;
             }
         };
@@ -1826,6 +1851,7 @@ impl State {
         }
         let number = target.pull_request.number;
         self.reset_target();
+        self.open_error = None;
         if let Some(index) = self.parked_discussions.iter().position(|(saved, _)| {
             saved.repository == target.repository
                 && saved.worktree == target.worktree
@@ -1914,6 +1940,7 @@ impl State {
             self.effects.push(Effect::CloseFile);
         }
         self.notice = None;
+        self.read_error = None;
     }
 
     fn refresh(&mut self) -> ActionTask {
@@ -1925,9 +1952,10 @@ impl State {
     /// [`REVIEW_REFRESH_INTERVAL`] ago. The cadence and a return to the
     /// review both ask, so neither reads it more often than the other would.
     fn review_refresh_due(&self, now: Instant) -> bool {
-        let finishing_manual_refresh =
+        // The previous read's reread of hidden marks goes first.
+        let rereading_hidden =
             self.pages.error.is_none() && self.hidden_revalidation_origin().is_some();
-        !(self.refreshing || finishing_manual_refresh || self.discussion_is_busy())
+        !(self.refreshing || rereading_hidden || self.discussion_is_busy())
             && self.target.as_ref().is_some_and(|target| {
                 self.api
                     .polling_ready(&target.repository.authority(), false)
@@ -1951,7 +1979,6 @@ impl State {
             })
         {
             self.refreshing = true;
-            self.pages.manual_refresh = false;
             self.start_load()
         } else {
             return ActionTask::none();
@@ -1987,7 +2014,6 @@ impl State {
             LoadState::Idle => return ActionTask::none(),
         }
         self.notice = None;
-        self.pages.manual_refresh = manual;
         self.start_load()
     }
 
@@ -1997,6 +2023,7 @@ impl State {
         };
         self.last_refresh = Some(Instant::now());
         self.load_generation = self.load_generation.wrapping_add(1);
+        self.pages.hidden_reread = true;
         self.viewed_after_load.clear();
         self.pages.loading = false;
         let generation = self.generation;
@@ -2041,6 +2068,7 @@ impl State {
         if self.notice_survives_load.take() != Some(self.load_generation) {
             self.notice = None;
         }
+        self.read_error = None;
         let entries_changed = self
             .files
             .iter()
@@ -2635,31 +2663,58 @@ impl State {
     }
 
     fn pane_notice(&self, modal_open: bool) -> Element<'_, Action> {
-        let message = match (&self.load, &self.notice) {
+        let retry = (!modal_open && !self.refreshing).then_some(Action::Refresh);
+        let failure = match (&self.load, &self.read_error) {
             (LoadState::Failed(message), _) => {
-                Cow::Owned(format!("Couldn’t load this pull request. {message}"))
+                Some(format!("Couldn’t load this pull request. {message}"))
             }
-            (_, Some(notice)) => Cow::Borrowed(notice.as_str()),
-            _ => {
-                return widget::container(widget::Space::new())
-                    .width(Length::Fill)
-                    .into();
-            }
+            (LoadState::Ready, Some(message)) => Some(format!(
+                "Couldn’t read this pull request again; showing what was read before. {message}"
+            )),
+            _ => None,
         };
-        let dismiss = if matches!(self.load, LoadState::Failed(_)) {
-            icon_button(Icon::Refresh, "Try again")
-                .on_press_maybe((!modal_open).then_some(Action::Refresh))
-        } else {
-            icon_button(Icon::Close, "Dismiss")
-                .on_press_maybe((!modal_open).then_some(Action::DismissNotice))
-        };
+        let rows: Vec<Element<'_, Action>> = failure
+            .map(|message| {
+                Self::notice_row(
+                    Cow::Owned(message),
+                    icon_button(Icon::Refresh, "Try again").on_press_maybe(retry),
+                )
+            })
+            .into_iter()
+            .chain(
+                self.notice
+                    .as_deref()
+                    .filter(|_| !matches!(self.load, LoadState::Failed(_)))
+                    .map(|notice| {
+                        Self::notice_row(
+                            Cow::Borrowed(notice),
+                            icon_button(Icon::Close, "Dismiss")
+                                .on_press_maybe((!modal_open).then_some(Action::DismissNotice)),
+                        )
+                    }),
+            )
+            .collect();
+        if rows.is_empty() {
+            return widget::container(widget::Space::new())
+                .width(Length::Fill)
+                .into();
+        }
+        widget::column::with_children(rows)
+            .width(Length::Fill)
+            .into()
+    }
+
+    fn notice_row<'a>(
+        message: Cow<'a, str>,
+        action: impl Into<Element<'a, Action>>,
+    ) -> Element<'a, Action> {
         widget::container(
             widget::row::with_children(vec![
                 design::caption(message)
                     .wrapping(iced::widget::text::Wrapping::Word)
                     .width(Length::Fill)
                     .into(),
-                dismiss.into(),
+                action.into(),
             ])
             .align_y(Alignment::Center)
             .spacing(space::S)
@@ -3178,10 +3233,12 @@ impl State {
                         design::caption(format!("Couldn’t list pull requests. {message}"))
                             .wrapping(iced::widget::text::Wrapping::Word)
                             .into(),
+                    ])
+                    // Paused, it lists them as soon as GitHub allows.
+                    .push_maybe((!self.list_request.paused).then(|| {
                         crate::ui_controls::button::secondary("Try again")
                             .on_press_maybe((!modal_open).then_some(Action::LoadList))
-                            .into(),
-                    ])
+                    }))
                     .spacing(space::S),
                 )
                 .padding(Padding::from([space::S, space::M]))
@@ -3355,32 +3412,33 @@ impl State {
                 !query.is_empty() && self.list_request.error.as_ref() != Some(*error)
             });
         // The rows stay while a later read fails. The lists read again on
-        // their own once GitHub allows it; Try again doesn't wait for that.
-        let errors = self
+        // their own once GitHub allows it; Try again doesn't wait for the
+        // cadence, and isn't offered while GitHub's pacing holds the read.
+        let list_error = self
             .list_request
             .error
-            .iter()
-            .chain(search_error)
-            .map(|error| {
-                design::caption(error)
-                    .wrapping(iced::widget::text::Wrapping::Word)
-                    .into()
-            })
-            .collect::<Vec<Element<'a, Action>>>();
-        if !errors.is_empty() {
+            .as_ref()
+            .map(|error| (error, self.list_request.paused));
+        let search_error = search_error.map(|error| (error, self.search_request.paused));
+        let read_errors: Vec<_> = list_error.into_iter().chain(search_error).collect();
+        if !read_errors.is_empty() {
             let retrying = self.list_request.loading || self.search_request.loading;
-            column = column.push(
-                widget::container(
-                    widget::column::with_children(errors)
-                        .push(
-                            crate::ui_controls::button::quiet("Try again").on_press_maybe(
-                                (!modal_open && !retrying).then_some(Action::LoadList),
-                            ),
-                        )
-                        .spacing(space::XS),
-                )
-                .padding(Padding::from([space::XS, space::M])),
-            );
+            let retryable = read_errors.iter().any(|(_, paused)| !paused);
+            column = column.push(Self::browser_error(
+                read_errors
+                    .into_iter()
+                    .map(|(error, _)| Cow::Borrowed(error.as_str())),
+                retryable.then(|| (!modal_open && !retrying).then_some(Action::LoadList)),
+            ));
+        }
+        if let Some((number, error)) = &self.open_error {
+            column = column.push(Self::browser_error(
+                [Cow::Owned(format!("Couldn’t open #{number}. {error}"))],
+                Some((!modal_open).then_some(Action::BrowserFenced {
+                    generation: self.browser_generation,
+                    action: Box::new(Action::OpenNumber(*number)),
+                })),
+            ));
         }
         let (more, loading) = if query.is_empty() {
             (self.list_cursor.is_some(), self.list_request.loading)
@@ -3397,6 +3455,30 @@ impl State {
             );
         }
         column.height(Length::Fill).width(Length::Fill).into()
+    }
+}
+
+impl State {
+    /// Why a browser read failed, with Try again when `retry` offers one,
+    /// enabled when it holds an action.
+    fn browser_error<'a>(
+        reasons: impl IntoIterator<Item = Cow<'a, str>>,
+        retry: Option<Option<Action>>,
+    ) -> Element<'a, Action> {
+        let reasons = reasons.into_iter().map(|reason| {
+            design::caption(reason)
+                .wrapping(iced::widget::text::Wrapping::Word)
+                .into()
+        });
+        widget::container(
+            widget::column::with_children(reasons.collect::<Vec<Element<'a, Action>>>())
+                .push_maybe(retry.map(|action| {
+                    crate::ui_controls::button::quiet("Try again").on_press_maybe(action)
+                }))
+                .spacing(space::XS),
+        )
+        .padding(Padding::from([space::XS, space::M]))
+        .into()
     }
 }
 
@@ -3873,7 +3955,7 @@ fn load_review(
     {
         let page = initial.files;
         if !file_pages::matches_context(&page, initial_context) {
-            return Err("The viewer or pull request changed while refreshing viewed marks.".into());
+            return Err("The signed-in account or pull request changed while refreshing viewed marks. It’s read again shortly.".into());
         }
         let mut pull_request = previous.pull_request.clone();
         let discussion_stamp = initial
@@ -3931,7 +4013,10 @@ fn load_review(
                 attempts += 1;
                 continue;
             }
-            return Err("The pull request changed while loading its header.".into());
+            return Err(
+                "The pull request changed while loading its header. It’s read again shortly."
+                    .into(),
+            );
         }
         let base_branch = ValidatedBranchName::parse(pull_request.base_ref_name.as_str())
             .map_err(|error| error.to_string())?;
@@ -3940,7 +4025,7 @@ fn load_review(
                 attempts += 1;
                 continue;
             }
-            return Err("The viewer or pull request changed while loading viewed marks.".into());
+            return Err("The signed-in account or pull request changed while loading viewed marks. It’s read again shortly.".into());
         }
         let head = Oid::parse(context.head_oid.as_str()).map_err(|error| error.to_string())?;
         match git.fetch_pull_request_range(
@@ -3957,7 +4042,11 @@ fn load_review(
             Ok(_) | Err(RepositoryError::PullRequestHeadMoved { .. }) if attempts == 0 => {
                 attempts += 1;
             }
-            Ok(_) => return Err("The pull request base moved while loading.".into()),
+            Ok(_) => {
+                return Err(
+                    "The pull request base moved while loading. It’s read again shortly.".into(),
+                );
+            }
             Err(error) => return Err(error.to_string()),
         }
     };
@@ -5268,7 +5357,7 @@ pub(crate) mod tests {
         assert_eq!(state.load_generation, before + 1, "a stale one is");
         assert!(state.refreshing);
         assert!(
-            !state.pages.manual_refresh && !state.force_conversation,
+            !state.force_conversation,
             "the read is the cadence's, not a manual one"
         );
         drop(state.update(Action::BrowserFocused));
@@ -5351,6 +5440,134 @@ pub(crate) mod tests {
             !header.iter().any(|name| name.contains("efresh")),
             "{header:?}"
         );
+    }
+
+    /// What pressing the control named `name` in `element`, laid out 900
+    /// wide, asks for; nothing when there is no such control or it is off.
+    fn press_named<'a>(
+        element: impl Fn() -> Element<'a, Action>,
+        name: &str,
+    ) -> Option<Vec<Action>> {
+        use crate::ui_controls::accessibility_probe::{control_bounds, headless_renderer};
+        use cosmic::iced::advanced::{clipboard, mouse};
+        use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
+        use cosmic::iced::{Event, Size};
+        let (_, bounds) = control_bounds(element(), 900.0)
+            .into_iter()
+            .find(|(control, _)| control == name)?;
+        let at = bounds.center();
+        let mut renderer = headless_renderer();
+        let mut ui = UserInterface::build(
+            element(),
+            Size::new(900.0, 2000.0),
+            Cache::default(),
+            &mut renderer,
+        );
+        let mut messages = Vec::new();
+        let _ = ui.update(
+            &[
+                Event::Mouse(mouse::Event::CursorMoved { position: at }),
+                Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+                Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+            ],
+            mouse::Cursor::Available(at),
+            &mut renderer,
+            &mut clipboard::Null,
+            &mut messages,
+        );
+        Some(messages)
+    }
+
+    /// Every read that fails says why and offers Try again that repeats
+    /// that read, except while GitHub's pacing holds reads, which resume on
+    /// their own; a review read again successfully drops the failure.
+    #[test]
+    fn each_read_failure_offers_try_again_for_that_read() {
+        let browser_source = |host: &str| ReviewSource {
+            repository: GitHubRepoKey::new(host, None, "o", "r").unwrap(),
+            worktree: "/repo".into(),
+        };
+
+        // Opening by number retries the open, not the list.
+        let (mut state, _) = state();
+        drop(state.set_source(Some(browser_source("open-number-retry.invalid"))));
+        crate::pull_request_review::test_support::ready_due_browser(&mut state);
+        drop(state.update(Action::OpenNumber(7)));
+        drop(state.update(Action::TargetLoaded {
+            generation: state.generation,
+            number: 7,
+            result: Err("Not found.".into()),
+        }));
+        assert!(state.list_request.error.is_none());
+        assert!(
+            browser_texts(&state)
+                .iter()
+                .any(|text| text == "Couldn’t open #7. Not found.")
+        );
+        let pressed = press_named(|| state.browser(false), "Try again").unwrap();
+        assert!(
+            matches!(
+                pressed.as_slice(),
+                [Action::BrowserFenced { action, .. }] if matches!(**action, Action::OpenNumber(7))
+            ),
+            "{pressed:?}"
+        );
+
+        // Paused by GitHub's limit, the reason shows without Try again.
+        let source = browser_source("browser-paused-retry.invalid");
+        let (mut state, _) = self::state();
+        drop(state.set_source(Some(source.clone())));
+        crate::pull_request_review::test_support::ready_due_browser(&mut state);
+        crate::github::polling::failed(
+            &source.repository.authority(),
+            &crate::github::GitHubError::RateLimited {
+                limit: crate::github::polling::RateLimit::secondary(
+                    crate::github::polling::now() + 120,
+                ),
+            },
+        );
+        drop(state.update(Action::LoadList));
+        assert!(state.list_request.error.is_some());
+        assert!(press_named(|| state.browser(false), "Try again").is_none());
+        let (mut unopened, _) = self::state();
+        drop(unopened.set_source(Some(source)));
+        assert!(matches!(unopened.list, ListState::Failed(_)));
+        assert!(press_named(|| unopened.browser(false), "Try again").is_none());
+
+        // A loaded review whose next read fails keeps what it showed and
+        // offers Try again, until a read succeeds.
+        let (mut state, _) = self::state();
+        let mut selected = target(1);
+        selected.repository =
+            GitHubRepoKey::new("review-read-retry.invalid", None, "o", "r").unwrap();
+        state.target = Some(selected);
+        state.load = LoadState::Ready;
+        state.force_conversation = false;
+        state.last_refresh = Some(Instant::now() - REVIEW_REFRESH_INTERVAL);
+        drop(state.update(Action::RefreshIfDue(Instant::now())));
+        assert!(state.refreshing);
+        drop(state.update(Action::Loaded {
+            generation: state.generation,
+            load: state.load_generation,
+            result: Err("GitHub is unreachable.".into()),
+        }));
+        assert_eq!(state.load, LoadState::Ready);
+        let texts = element_texts(state.notice(false));
+        assert!(
+            texts
+                .iter()
+                .any(|text| text.contains("GitHub is unreachable.")),
+            "{texts:?}"
+        );
+        let pressed = press_named(|| state.notice(false), "Try again").unwrap();
+        assert!(
+            matches!(pressed.as_slice(), [Action::Refresh]),
+            "{pressed:?}"
+        );
+        drop(state.update(Action::Refresh));
+        finish_load(&mut state, loaded(Vec::new(), Vec::new()));
+        assert!(state.read_error.is_none());
+        assert!(element_texts(state.notice(false)).is_empty());
     }
 
     #[test]
@@ -6317,6 +6534,7 @@ pub(crate) mod tests {
         assert_ne!(state.generation, first);
         drop(state.update(Action::TargetLoaded {
             generation: first,
+            number: 99,
             result: Ok(target(99)),
         }));
         assert!(state.target.is_none());
@@ -6324,6 +6542,7 @@ pub(crate) mod tests {
         drop(state.update(Action::Close));
         drop(state.update(Action::TargetLoaded {
             generation: second,
+            number: 100,
             result: Ok(target(100)),
         }));
         assert!(state.target.is_none());
@@ -6525,7 +6744,7 @@ pub(crate) mod tests {
         assert_eq!(
             state.notice.as_deref(),
             Some(
-                "1 of 2 files could not be marked. GitHub refused. 1 of 2 marks could not be confirmed yet; the next read of the review checks them. Connection lost."
+                "1 of 2 files could not be marked. GitHub refused. 1 of 2 marks could not be confirmed yet; Cagents checks them again shortly. Connection lost."
             )
         );
         // A refresh that reports GitHub's truth reconciles the unverified mark.

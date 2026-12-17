@@ -935,6 +935,36 @@ impl Cagents {
         Some(Task::batch(tasks))
     }
 
+    /// Asks each pull request list and review on screen whether it is due a
+    /// read: at once on a return to the window, otherwise on their cadence.
+    /// Each answers through the host's shared GitHub pacing.
+    fn refresh_shown_pull_requests(&mut self, regained_focus: bool, now: Instant) -> Task<Message> {
+        let shown = self
+            .cards
+            .iter()
+            .filter_map(|(&card, runtime)| {
+                (self.workspace.visibility(card) == Some(VisibilityClass::Visible)
+                    && matches!(runtime, CardRuntime::PullRequests(_)))
+                .then_some(card)
+            })
+            .collect::<Vec<_>>();
+        Task::batch(
+            shown
+                .into_iter()
+                .map(|card| {
+                    self.apply_pull_request_review(
+                        card,
+                        if regained_focus {
+                            pull_request_review::Action::BrowserFocused
+                        } else {
+                            pull_request_review::Action::RefreshIfDue(now)
+                        },
+                    )
+                })
+                .collect::<Vec<_>>(),
+        )
+    }
+
     fn refresh(&mut self, regained_focus: bool) -> Task<Message> {
         // Device windows refresh their navigation catalog through the daemon.
         // Git, editor and filesystem refreshes below remain local-only.
@@ -969,12 +999,18 @@ impl Cagents {
                 regained_focus,
                 Instant::now(),
             );
-            return target
+            let project = target
                 .and_then(|id| self.sidebar_model.project(id))
                 .map(|project| (project.id, project.repository.clone(), project.kind))
                 .map_or_else(Task::none, |(id, repository, kind)| {
                     self.project_load_task(repository, Some(id), false, Some(kind))
                 });
+            // A device window's pull request panes read GitHub here, through
+            // the same pacing, so they keep current as a local window's do.
+            return Task::batch([
+                project,
+                self.refresh_shown_pull_requests(regained_focus, Instant::now()),
+            ]);
         }
         let now = Instant::now();
         let mut tasks = vec![self.retry_shared_checkouts(now, regained_focus)];
@@ -998,25 +1034,7 @@ impl Cagents {
         {
             tasks.push(self.reload_source_control(&key));
         }
-        let browsers = self
-            .cards
-            .iter()
-            .filter_map(|(&card, runtime)| {
-                (self.workspace.visibility(card) == Some(VisibilityClass::Visible)
-                    && matches!(runtime, CardRuntime::PullRequests(_)))
-                .then_some(card)
-            })
-            .collect::<Vec<_>>();
-        for card in browsers {
-            tasks.push(self.apply_pull_request_review(
-                card,
-                if regained_focus {
-                    pull_request_review::Action::BrowserFocused
-                } else {
-                    pull_request_review::Action::RefreshIfDue(now)
-                },
-            ));
-        }
+        tasks.push(self.refresh_shown_pull_requests(regained_focus, now));
         let projects = &self.sidebar_model.projects;
         self.refresh_ui
             .schedule

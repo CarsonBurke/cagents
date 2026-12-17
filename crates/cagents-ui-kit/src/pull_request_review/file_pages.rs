@@ -34,8 +34,14 @@ pub(super) struct Pages {
     /// of the page that last delivered each. They stay visible until demanded,
     /// then only their own page is reread.
     pub(super) revalidate: BTreeMap<RepoPath, String>,
-    /// An explicit refresh also checks marks hidden by the current filter.
-    pub(super) manual_refresh: bool,
+    /// Whether the current read of the review may still reread one page for
+    /// marks the viewed filter hides, which no scrolling would demand. Each
+    /// read spends at most one such page, so a mark cleared on GitHub
+    /// reappears within a few reads without a burst of page requests.
+    pub(super) hidden_reread: bool,
+    /// The pages reread for hidden marks since the walk through them last
+    /// began, so successive reads reach every page rather than the first.
+    pub(super) hidden_reread_done: BTreeSet<String>,
     /// The request cursor of the page that last delivered each later mark.
     /// Cursors stay valid while the head, base and viewer do.
     pub(super) origin: HashMap<RepoPath, String>,
@@ -58,7 +64,8 @@ impl Default for Pages {
             hydrate_all: false,
             seen: BTreeSet::new(),
             revalidate: BTreeMap::new(),
-            manual_refresh: false,
+            hidden_reread: false,
+            hidden_reread_done: BTreeSet::new(),
             origin: HashMap::new(),
             revalidating: None,
         }
@@ -70,6 +77,17 @@ pub(super) fn matches_context(page: &PullRequestFilePage, context: &ReviewContex
         && page.head_oid == context.head_oid
         && page.base_oid == context.base_oid
         && page.viewer == context.viewer
+}
+
+/// Why a file page is requested.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PageRead {
+    /// The next unread page.
+    Next,
+    /// A completed page, for a stale mark someone can see or asked for.
+    Reread,
+    /// A completed page, for stale marks the viewed filter hides.
+    Hidden,
 }
 
 impl State {
@@ -121,7 +139,8 @@ impl State {
                     .is_some_and(|context| matches_context(&page, context))
                 {
                     self.pages.error = Some(
-                        "The viewer or pull request changed while loading viewed marks.".into(),
+                        "The signed-in account or pull request changed while loading viewed marks."
+                            .into(),
                     );
                     return ActionTask::none();
                 }
@@ -198,7 +217,7 @@ impl State {
     /// The page to read next with whether it rereads a stale mark: the page
     /// of a demanded stale mark, otherwise the next unread page when it is
     /// demanded. Stale marks never restart pagination.
-    fn page_request(&self, force: bool) -> Option<(String, bool)> {
+    fn page_request(&self, force: bool) -> Option<(String, PageRead)> {
         if self.pages.cursor.is_none() && self.pages.revalidate.is_empty() {
             return None;
         }
@@ -226,23 +245,39 @@ impl State {
             .iter()
             .find_map(|&index| self.pages.revalidate.get(&self.files[index].entry.path))
         {
-            return Some((origin.clone(), next != Some(origin)));
+            let read = if next == Some(origin) {
+                PageRead::Next
+            } else {
+                PageRead::Reread
+            };
+            return Some((origin.clone(), read));
         }
         if let Some(next) = next {
-            return Some((next.clone(), false));
+            return Some((next.clone(), PageRead::Next));
         }
         self.hidden_revalidation_origin()
-            .map(|origin| (origin.clone(), true))
+            .map(|origin| (origin.clone(), PageRead::Hidden))
     }
 
+    /// The page this read rereads for stale marks the viewed filter hides:
+    /// the first not yet reread in the current walk, or the first of all once
+    /// the walk has covered them.
     pub(super) fn hidden_revalidation_origin(&self) -> Option<&String> {
-        if !self.hide_viewed || !self.pages.manual_refresh || self.pages.revalidate.is_empty() {
+        if !self.hide_viewed || !self.pages.hidden_reread || self.pages.revalidate.is_empty() {
             return None;
         }
-        self.files
+        let mut hidden = self
+            .files
             .iter()
             .filter(|file| file.viewed)
-            .find_map(|file| self.pages.revalidate.get(&file.entry.path))
+            .filter_map(|file| self.pages.revalidate.get(&file.entry.path));
+        let first = hidden.next()?;
+        if !self.pages.hidden_reread_done.contains(first) {
+            return Some(first);
+        }
+        hidden
+            .find(|origin| !self.pages.hidden_reread_done.contains(*origin))
+            .or(Some(first))
     }
 
     pub(super) fn load_file_page(&mut self, force: bool) -> ActionTask {
@@ -259,8 +294,7 @@ impl State {
         {
             return ActionTask::none();
         }
-        let (Some((cursor, revalidation)), Some(target)) =
-            (self.page_request(force), self.target.as_ref())
+        let (Some((cursor, read)), Some(target)) = (self.page_request(force), self.target.as_ref())
         else {
             return ActionTask::none();
         };
@@ -268,10 +302,19 @@ impl State {
         else {
             return ActionTask::none();
         };
+        let revalidation = read != PageRead::Next;
         if !revalidation && self.pages.seen.len() >= 99 {
             self.pages.error =
                 Some("Reached the file-page limit. Unloaded viewed states remain unknown.".into());
             return ActionTask::none();
+        }
+        if read == PageRead::Hidden {
+            // The walk restarts once every hidden page has been reread.
+            if !self.pages.hidden_reread_done.insert(cursor.clone()) {
+                self.pages.hidden_reread_done.clear();
+                self.pages.hidden_reread_done.insert(cursor.clone());
+            }
+            self.pages.hidden_reread = false;
         }
         self.pages.loading = true;
         self.pages.revalidating = revalidation.then(|| cursor.clone());
@@ -669,7 +712,7 @@ mod tests {
     }
 
     #[test]
-    fn manual_refresh_revalidates_the_later_marks_that_hide_their_own_rows() {
+    fn timed_reads_walk_the_pages_of_marks_that_hide_their_own_rows() {
         let mut state = thousand_files();
         let marks = |start: usize, unviewed: Option<usize>| {
             (start..start + 100)
@@ -698,36 +741,48 @@ mod tests {
         assert!(!visible(&state, 105));
         assert!(!visible(&state, 205));
 
-        let snapshot = loaded(
-            state.files.iter().map(|file| file.entry.clone()).collect(),
-            (0..100)
-                .map(|i| remote_file(&format!("file-{i:04}.rs"), true))
-                .collect(),
-        );
         let snapshot = Loaded {
             next_file_cursor: Some("page-2".into()),
-            ..snapshot
+            ..loaded(
+                state.files.iter().map(|file| file.entry.clone()).collect(),
+                (0..100)
+                    .map(|i| remote_file(&format!("file-{i:04}.rs"), true))
+                    .collect(),
+            )
         };
-        let next_poll = state.last_refresh.unwrap() + Duration::from_secs(30);
-        drop(state.update(Action::RefreshIfDue(next_poll)));
-        finish_load(&mut state, snapshot.clone());
-        assert!(!state.pages.loading);
-        assert!(!visible(&state, 105));
-        assert!(!visible(&state, 205));
+        let timed_read = |state: &mut State| {
+            let due = state.last_refresh.unwrap() + REVIEW_REFRESH_INTERVAL;
+            let load = state.load_generation;
+            drop(state.update(Action::RefreshIfDue(due)));
+            assert_eq!(state.load_generation, load + 1, "the timed read starts");
+            finish_load(state, snapshot.clone());
+        };
 
-        drop(state.update(Action::ToggleHideViewed));
-        drop(state.update(Action::Refresh));
-        drop(state.update(Action::ToggleHideViewed));
-        finish_load(&mut state, snapshot);
+        // Each timed read rereads one page of hidden marks, the next page of
+        // the walk, so no single read bursts through every page.
+        timed_read(&mut state);
         assert_eq!(state.pages.revalidating.as_deref(), Some("page-2"));
         assert!(
             !visible(&state, 105),
             "the row waits for the confirmed mark"
         );
         assert!(state.pages.cursor.is_none());
+        answer_at(
+            &mut state,
+            "page-2",
+            marks(100, Some(105)),
+            "me",
+            Some("page-3".into()),
+        );
+        assert!(visible(&state, 105));
+        assert!(!visible(&state, 106));
+        assert!(!state.pages.loading, "page three waits for the next read");
+        assert!(!visible(&state, 205));
+
         let host = state.target.as_ref().unwrap().repository.authority();
-        let load = state.load_generation;
         crate::github::polling::with_scope("hidden-review-mark-refresh-test", || {
+            let due = state.last_refresh.unwrap() + REVIEW_REFRESH_INTERVAL;
+            drop(state.update(Action::RefreshIfDue(due)));
             crate::github::polling::failed(
                 &host,
                 &crate::github::GitHubError::InvalidJson {
@@ -735,38 +790,62 @@ mod tests {
                     excerpt: Vec::new(),
                 },
             );
-            answer_at(
-                &mut state,
-                "page-2",
-                marks(100, Some(105)),
-                "me",
-                Some("page-3".into()),
-            );
+            finish_load(&mut state, snapshot.clone());
             assert!(
                 !state.pages.loading,
-                "the remaining reread waits for shared admission"
+                "the hidden reread waits for shared admission"
             );
             crate::github::polling::succeeded(&host);
-            let next_poll = state.last_refresh.unwrap() + Duration::from_secs(30);
-            drop(state.update(Action::RefreshIfDue(next_poll)));
+            let load = state.load_generation;
+            let due = state.last_refresh.unwrap() + REVIEW_REFRESH_INTERVAL;
+            drop(state.update(Action::RefreshIfDue(due)));
             assert_eq!(
                 state.load_generation, load,
-                "polling keeps the current refresh active"
+                "the pending hidden reread goes before another read"
             );
-            assert_eq!(state.pages.revalidating.as_deref(), Some("page-3"));
+            assert_eq!(
+                state.pages.revalidating.as_deref(),
+                Some("page-2"),
+                "the shown row's stale mark is confirmed first"
+            );
         });
-        assert!(visible(&state, 105));
-        assert!(!visible(&state, 106));
+        answer_at(
+            &mut state,
+            "page-2",
+            marks(100, Some(105)),
+            "me",
+            Some("page-3".into()),
+        );
+        assert_eq!(
+            state.pages.revalidating.as_deref(),
+            Some("page-3"),
+            "then this read's page of hidden marks, the walk's next"
+        );
         answer_at(&mut state, "page-3", marks(200, Some(205)), "me", None);
+        assert!(visible(&state, 105));
         assert!(visible(&state, 205));
         assert!(!state.pages.loading);
-        assert!(state.pages.cursor.is_none());
         state.selected = None;
         drop(state.update(Action::NextUnviewed));
         assert_eq!(
             state.selected,
             Some(RepoPath::parse("file-0105.rs").unwrap())
         );
+
+        // With every page walked, the next read starts the walk again rather
+        // than leaving hidden marks unchecked.
+        timed_read(&mut state);
+        assert_eq!(state.pages.revalidating.as_deref(), Some("page-2"));
+        answer_at(
+            &mut state,
+            "page-2",
+            marks(100, Some(105)),
+            "me",
+            Some("page-3".into()),
+        );
+        assert_eq!(state.pages.revalidating.as_deref(), Some("page-3"));
+        answer_at(&mut state, "page-3", marks(200, Some(205)), "me", None);
+        assert!(!state.pages.loading, "one page of hidden marks per read");
     }
 
     #[test]

@@ -1585,15 +1585,31 @@ impl<'a> View<'a> {
         let mut header =
             widget::column::with_children(vec![toolbar, options.into()]).spacing(space::XS);
         if let Some(error) = &state.error {
-            header = header.push(
-                design::caption(if state.loaded {
-                    format!("Showing the candidates read earlier: {error}")
-                } else {
-                    error.clone()
-                })
-                .class(cosmic::theme::Text::Custom(design::warning_text))
-                .width(Length::Fill),
-            );
+            let caption = design::caption(if state.loaded {
+                format!("Showing the candidates read earlier: {error}")
+            } else {
+                error.clone()
+            })
+            .class(cosmic::theme::Text::Custom(design::warning_text))
+            .wrapping(iced::widget::text::Wrapping::Word)
+            .width(Length::Fill);
+            // A list that never loaded offers Try again in its body instead.
+            header = header.push(if state.loaded {
+                widget::row::with_children(vec![
+                    caption.into(),
+                    crate::ui_controls::button::quiet("Try again")
+                        .on_press_maybe(
+                            self.gated(Action::Refresh)
+                                .filter(|_| state.reading.is_none()),
+                        )
+                        .into(),
+                ])
+                .spacing(space::S)
+                .align_y(Alignment::Center)
+                .into()
+            } else {
+                Element::from(caption)
+            });
         }
         widget::container(header)
             .padding(Padding::from([space::S, space::L]))

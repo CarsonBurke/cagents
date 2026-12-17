@@ -77,7 +77,7 @@ pub fn pending_snapshot(
             }
             let id = comment.id.clone().ok_or_else(|| {
                 Outcome::Refused(
-                    "A pending comment has no verified identity yet. Submit again once the review updates.".into(),
+                    "A pending comment has no verified identity yet, so nothing was submitted. Check the updated review, then submit again.".into(),
                 )
             })?;
             comments.push(PendingComment {
@@ -94,7 +94,7 @@ pub fn pending_snapshot(
     if comments.len() as u64 != expected || comments.windows(2).any(|pair| pair[0].id == pair[1].id)
     {
         return Err(Outcome::Refused(
-            "The pending comment list changed or is incomplete. Submit again once the review updates.".into(),
+            "The pending comment list changed or was incomplete, so nothing was submitted. Check the updated review, then submit again.".into(),
         ));
     }
     Ok(comments)
@@ -137,7 +137,7 @@ pub(super) fn same_identity(
 ) -> Result<(), Outcome> {
     if expected.pull_request_id != current.pull_request_id || expected.viewer != current.viewer {
         return Err(Outcome::Refused(
-            "The pull request or signed-in account changed. Try again once the review updates."
+            "The pull request or signed-in account changed. Check the updated review, then try again."
                 .into(),
         ));
     }
@@ -147,7 +147,7 @@ fn same_authority(expected: &ReviewContext, current: &ReviewContext) -> Result<(
     same_identity(expected, current)?;
     if expected.head_oid != current.head_oid || expected.base_oid != current.base_oid {
         return Err(Outcome::Refused(
-            "The diff revision changed. Try again once the review updates.".into(),
+            "The diff revision changed. Check the updated review, then try again.".into(),
         ));
     }
     Ok(())
@@ -248,7 +248,7 @@ fn verify_anchor_base(
             .as_ref()
             .is_none_or(|expected| expected.as_str() != merge_base)
         {
-            return Err(Outcome::Refused("The diff's merge base changed. Your draft is kept; re-anchor it once the review updates, then post it.".into()));
+            return Err(Outcome::Refused("The diff's merge base changed. Your draft is kept; re-anchor it on the updated review, then post it.".into()));
         }
     }
     Ok(())
@@ -315,7 +315,8 @@ fn execute_current(
             || expected.pending != current.pending
         {
             return Err(Outcome::Refused(
-                "The pending review changed. Discard it again once the review updates.".into(),
+                "The pending review changed. Check the updated review, then discard it again."
+                    .into(),
             ));
         }
         return outcome(api.discard_review(repository, review_id, cancellation));
@@ -334,7 +335,7 @@ fn execute_current(
             || expected.pending != current.pending
         {
             return Err(Outcome::Refused(
-                "Your pending review changed. Confirm its comments again once the review updates."
+                "Your pending review changed. Check the updated review, then confirm its comments again."
                     .into(),
             ));
         }
@@ -357,7 +358,7 @@ fn execute_current(
                 .conversation(key, cancellation)
                 .map_err(|error| Outcome::Refused(error.to_string()))?;
             if pending_snapshot(&conversation, current.pending.as_ref())? != *comments {
-                return Err(Outcome::Refused("Your pending comments changed after confirmation. Check them once the review updates, then submit.".into()));
+                return Err(Outcome::Refused("Your pending comments changed after confirmation. Check them in the updated review, then submit.".into()));
             }
         } else if !comments.is_empty() {
             return Err(Outcome::Refused(

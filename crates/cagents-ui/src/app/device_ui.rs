@@ -7662,6 +7662,81 @@ mod tests {
         }
     }
 
+    /// A device window keeps a pull request pane on screen current as a
+    /// local window does: on the cadence's tick and at once on a return to
+    /// the window, through the same pacing.
+    #[test]
+    fn a_device_windows_pull_request_list_keeps_current() {
+        const CHILD: &str = "CAGENTS_TEST_DEVICE_PULL_REQUEST_FRESHNESS";
+        const TEST: &str =
+            "app::device_ui::tests::a_device_windows_pull_request_list_keeps_current";
+        if std::env::var_os(CHILD).is_none() {
+            let root = tempfile::tempdir().unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST, "--nocapture"])
+                .env(CHILD, "1")
+                .env("XDG_CONFIG_HOME", root.path().join("config"))
+                .env("XDG_DATA_HOME", root.path().join("data"))
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+            return;
+        }
+        crate::device::save(crate::device::Device {
+            name: "freshness-test".into(),
+            host: "build-host".into(),
+            executable: "cagents".into(),
+        })
+        .unwrap();
+        crate::device::select(Some("freshness-test")).unwrap();
+        assert!(crate::device::is_remote());
+        let (mut app, _) = super::super::tests::pull_request_test_app(&[]);
+        let window = iced::window::Id::RESERVED;
+        app.core.set_main_window_id(Some(window));
+        app.active_workspace = Some("/repo".into());
+        let (browser, _) = app.add_pull_requests_card("/repo".into());
+        app.workspace.resize_viewport(2400.0);
+        app.workspace.native_scroll(0.0, 2400.0);
+        assert_eq!(
+            app.workspace.visibility(browser),
+            Some(crate::workspace::VisibilityClass::Visible)
+        );
+        let make_due = |app: &mut Cagents| {
+            let Some(CardRuntime::PullRequests(pane)) = app.cards.get_mut(&browser) else {
+                panic!("PR browser")
+            };
+            crate::pull_request_review::test_support::ready_due_browser(&mut pane.review);
+        };
+        let refreshing = |app: &Cagents| {
+            let Some(CardRuntime::PullRequests(pane)) = app.cards.get(&browser) else {
+                panic!("PR browser")
+            };
+            pane.review.browser_is_refreshing()
+        };
+        let focus = |app: &mut Cagents, focused| {
+            drop(app.update(Message::RefreshUi(
+                super::super::refresh_ui::Action::Focused(window, focused),
+            )));
+        };
+
+        focus(&mut app, true);
+        make_due(&mut app);
+        drop(app.update_refresh(super::super::refresh_ui::Action::Tick));
+        assert!(refreshing(&app), "the tick reads a due list");
+
+        focus(&mut app, false);
+        make_due(&mut app);
+        assert!(!refreshing(&app));
+        focus(&mut app, true);
+        assert!(refreshing(&app), "a return to the window reads it at once");
+    }
+
     /// A device window's pull request pane, opened or restored, reviews in
     /// place with the device's gh and Git: its file reads reach it, and
     /// Check out says how to check the pull request out on the device
