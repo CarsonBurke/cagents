@@ -1126,12 +1126,8 @@ fn report_phone_watching(
             false,
         ));
     }
-    let watch = host
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .phone_watch
-        .clone();
-    watch.report(client_id, report.phone, report.watching);
+    host.phone_watch()
+        .report(client_id, report.phone, report.watching);
     Ok(())
 }
 

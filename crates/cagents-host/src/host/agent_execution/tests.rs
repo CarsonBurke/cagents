@@ -8148,15 +8148,9 @@ fn execution_gates_reclaim_failed_and_repeated_close_churn() {
                 .unwrap()
                 .closed
         );
-        assert!(host.lock().unwrap().execution_gates.len() <= 1);
+        assert!(host.execution().agent_gates_len() <= 1);
     }
-    assert!(
-        host.lock()
-            .unwrap()
-            .execution_gates
-            .values()
-            .all(|gate| gate.upgrade().is_none())
-    );
+    assert!(!host.execution().has_live_agent_gates());
     assert!(!path.parent().unwrap().join("spawns").exists());
 }
 
@@ -8184,7 +8178,7 @@ fn execution_gates_preserve_waiters_during_reclamation() {
         let current = agent_gate(&host, agent);
         assert!(Arc::ptr_eq(&holder, &current));
         assert!(current.try_lock().is_err());
-        assert!(host.lock().unwrap().execution_gates.len() <= 2);
+        assert!(host.execution().agent_gates_len() <= 2);
     }
     drop(held);
     drop(holder);
@@ -8196,7 +8190,7 @@ fn execution_gates_preserve_waiters_during_reclamation() {
     drop(current);
     assert!(waiter.upgrade().is_none());
     drop(agent_gate(&host, AgentId::new()));
-    assert!(!host.lock().unwrap().execution_gates.contains_key(&agent));
+    assert!(!host.execution().contains_agent_gate(&agent));
 }
 
 #[test]

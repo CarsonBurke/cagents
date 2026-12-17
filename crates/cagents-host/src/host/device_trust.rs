@@ -652,12 +652,7 @@ pub(in crate::host) fn process_with(
     // A relay of an ended peer stops watching; and this computer's own
     // relays follow its links once they change.
     if ended.is_some() {
-        let posted = host
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .mail_posted
-            .clone();
-        posted.notify();
+        host.mail_posted().notify();
     }
     if relinked {
         super::agent_execution::mailbox::links_changed(host);

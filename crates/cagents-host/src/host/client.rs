@@ -953,11 +953,8 @@ fn disconnect_client(host: &SharedHost, client_id: ClientId) {
     }
     // Outside the control gate: unwatching waits for a board being assembled,
     // which must not hold up a writer waiting at the gate.
-    let (work, device_stats) = {
-        let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        (state.work.clone(), state.device_stats.clone())
-    };
-    device_stats.unwatch(client_id);
+    host.device_stats().unwatch(client_id);
+    let work = host.lock().unwrap_or_else(|p| p.into_inner()).work.clone();
     crate::device_service::image_upload::forget_connection(client_id);
     crate::device_service::file_upload::forget_connection(client_id);
     crate::device_service::file_download::forget_connection(client_id);
@@ -2591,21 +2588,20 @@ fn process_admitted_request(
         }
         ClientRequest::WatchDeviceStats => {
             drop(shared);
-            let (watch, delivery, proof) = {
-                let state = host.lock().unwrap_or_else(|p| p.into_inner());
-                (
-                    state.device_stats.clone(),
-                    state.clients.get(&client_id).map(Arc::downgrade),
-                    Arc::new(state.proof().clone()),
-                )
-            };
+            let delivery = host
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clients
+                .get(&client_id)
+                .map(Arc::downgrade);
             let unavailable = |message: &str| {
                 ProtocolError::new(ProtocolErrorCode::InvalidRequest, message, false)
             };
             let delivery =
                 delivery.ok_or_else(|| unavailable("This connection cannot be sent updates"))?;
-            let (revision, stats) = watch
-                .watch(client_id, delivery, proof)
+            let (revision, stats) = host
+                .device_stats()
+                .watch(client_id, delivery, host.proof_arc())
                 .map_err(|message| unavailable(&message))?;
             Ok((
                 ServerResponse::DeviceStats { revision, stats },

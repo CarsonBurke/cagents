@@ -660,7 +660,10 @@ mod tests {
             HostLease, RuntimePaths,
             holder_registry::{Kind, Process, Record},
         },
-        host::{lock::HostMutex, model::Registry, state::HostState},
+        host::{
+            model::Registry,
+            state::{HostLock, HostState},
+        },
         model::{
             HostIncarnation, HostSessionId, HostSessionProof, LaunchRecipe, TerminalContinuity,
             TerminalSession,
@@ -713,7 +716,7 @@ mod tests {
         let db_path = paths.directory.join("lifecycle.sqlite3");
         let mut state = HostState::new(proof);
         state.install_model(Registry::at(&db_path).unwrap());
-        (Arc::new(HostMutex::new(state)), lease, paths, db_path)
+        (Arc::new(HostLock::new(state)), lease, paths, db_path)
     }
 
     fn wait_until(mut ready: impl FnMut() -> bool) {
