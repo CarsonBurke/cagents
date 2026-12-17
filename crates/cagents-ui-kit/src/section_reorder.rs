@@ -5,9 +5,14 @@
 //! the block it now goes before; pointer motion draws a marker where the block
 //! would land and changes nothing else. A press anywhere but on a [`grip`]
 //! reaches the blocks as usual.
+//!
+//! The list may hold the scrollable its blocks scroll in, with a block pinned
+//! above it (see [`scrolled`]). Grips and blocks are then found where they are
+//! drawn, scrolled or not, and a drag near the scrollable's edges scrolls it.
 
 use crate::design;
 use cosmic::iced::advanced::Renderer as _;
+use cosmic::iced::advanced::widget::operation::scrollable::AbsoluteOffset;
 use cosmic::iced::advanced::{
     Clipboard, Layout, Shell, Widget, layout, overlay, renderer,
     widget::{Id, Operation, Tree, operation, tree},
@@ -18,6 +23,10 @@ use cosmic::{Element, Renderer, Theme};
 /// How far the pointer travels from its press before a drag begins, so a
 /// click on a grip moves nothing.
 const THRESHOLD: f32 = 4.0;
+/// How near a scrollable's top or bottom edge a drag scrolls it...
+const EDGE: f32 = 32.0;
+/// ...by at most this much a frame.
+const EDGE_STEP: f32 = 12.0;
 
 /// `blocks`, stacked, each movable by the [`grip`] inside it that names its
 /// key. `moved(key, before)` is published when a block moves: `before` is the
@@ -28,17 +37,55 @@ pub fn list<'a, K, Message: 'a>(
     moved: impl Fn(K, Option<K>) -> Message + 'a,
 ) -> Element<'a, Message>
 where
-    K: Copy + PartialEq + Send + 'static,
+    K: Copy + PartialEq + std::hash::Hash + Send + 'static,
 {
-    let (keys, children): (Vec<K>, Vec<Element<'a, Message>>) = blocks.into_iter().unzip();
+    scrolled(None, blocks, enabled, moved, |content| content)
+}
+
+/// As [`list`], with `pinned`, the first block, kept above the others, which
+/// `wrap` places in the scrollable they scroll in. The pinned block moves as
+/// any other; it is the application that pins whichever block comes first.
+pub fn scrolled<'a, K, Message: 'a>(
+    pinned: Option<(K, Element<'a, Message>)>,
+    blocks: Vec<(K, Element<'a, Message>)>,
+    enabled: bool,
+    moved: impl Fn(K, Option<K>) -> Message + 'a,
+    wrap: impl FnOnce(Element<'a, Message>) -> Element<'a, Message>,
+) -> Element<'a, Message>
+where
+    K: Copy + PartialEq + std::hash::Hash + Send + 'static,
+{
+    let mut keys = Vec::with_capacity(blocks.len() + 1);
+    let mut column = cosmic::iced::widget::Column::with_capacity(2).width(Length::Fill);
+    if let Some((key, block)) = pinned {
+        keys.push(key);
+        column = column.push(marked(block, Mark::Block(key)));
+    }
+    let mut rest = Vec::with_capacity(blocks.len());
+    for (key, block) in blocks {
+        keys.push(key);
+        rest.push((identity(key), marked(block, Mark::Block(key))));
+    }
+    // Keyed, so each block's state follows it when the order changes.
+    column = column.push(wrap(crate::interaction::keyed_list_rows(rest)));
     Element::new(Reorder {
-        content: cosmic::iced::widget::Column::with_children(children)
-            .width(Length::Fill)
-            .into(),
+        content: column.into(),
         keys,
         enabled,
         moved: Box::new(moved),
     })
+}
+
+/// The row identity a block keeps wherever it moves.
+fn identity<K: std::hash::Hash>(key: K) -> [u8; 32] {
+    use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
+    let mut identity = [0; 32];
+    identity[..8].copy_from_slice(
+        &BuildHasherDefault::<DefaultHasher>::default()
+            .hash_one(key)
+            .to_le_bytes(),
+    );
+    identity
 }
 
 /// Marks `content` as the grip that moves the block keyed `key`.
@@ -49,10 +96,14 @@ pub fn grip<'a, K, Message: 'a>(
 where
     K: Copy + PartialEq + Send + 'static,
 {
-    Element::new(Grip {
-        content: content.into(),
-        key,
-    })
+    marked(content.into(), Mark::Grip(key))
+}
+
+fn marked<'a, K, Message: 'a>(content: Element<'a, Message>, mark: Mark<K>) -> Element<'a, Message>
+where
+    K: Copy + PartialEq + Send + 'static,
+{
+    Element::new(Marked { content, mark })
 }
 
 /// Where moving `source` one place up or down among `order` puts it: the
@@ -98,26 +149,108 @@ struct Drag<K> {
     origin: Point,
     position: Point,
     moved: bool,
+    /// Where the blocks were drawn when last found, for drawing the drag.
+    blocks: Vec<Placed<K>>,
+    /// The scrollable the blocks scroll in, which the drag scrolls near its
+    /// edges.
+    scroll: Option<(Id, Rectangle)>,
 }
 
 struct State<K> {
     drag: Option<Drag<K>>,
-    modifiers: keyboard::Modifiers,
 }
 
-struct GripMark<K>(K);
+/// A block where it is drawn, and the part of the window it shows in.
+#[derive(Clone, Copy)]
+struct Placed<K> {
+    key: K,
+    bounds: Rectangle,
+    clip: Option<Rectangle>,
+}
 
-/// The grip under a point, and the grip holding keyboard focus.
+impl<K> Placed<K> {
+    fn shown(&self) -> Rectangle {
+        self.clip
+            .map_or(Some(self.bounds), |clip| self.bounds.intersection(&clip))
+            .unwrap_or(Rectangle::new(self.bounds.position(), Size::ZERO))
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Mark<K> {
+    Grip(K),
+    Block(K),
+}
+
+/// The grips, blocks and focused controls beneath the list, where they are
+/// drawn: a scrollable lays out its content unscrolled, so each found inside
+/// one is moved by its scroll and shown only within it.
 struct Find<K> {
     point: Option<Point>,
+    /// From layout to the window, by the scrollables entered.
+    offset: Vector,
+    /// The innermost scrollable's part of the window.
+    clip: Option<Rectangle>,
+    /// A scrollable's scroll and bounds, until its content is entered.
+    entering: Option<(Vector, Rectangle)>,
+    scroll: Option<(Id, Rectangle)>,
     under: Option<K>,
     grips: Vec<(K, Rectangle)>,
+    blocks: Vec<Placed<K>>,
     focused: Vec<Rectangle>,
+}
+
+impl<K> Find<K> {
+    fn new(point: Option<Point>) -> Self {
+        Self {
+            point,
+            offset: Vector::ZERO,
+            clip: None,
+            entering: None,
+            scroll: None,
+            under: None,
+            grips: Vec::new(),
+            blocks: Vec::new(),
+            focused: Vec::new(),
+        }
+    }
+
+    fn shown(&self, bounds: Rectangle) -> Rectangle {
+        bounds + self.offset
+    }
 }
 
 impl<K: Copy + Send + 'static> Operation for Find<K> {
     fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+        let outer = (self.offset, self.clip);
+        if let Some((translation, bounds)) = self.entering.take() {
+            let bounds = self.shown(bounds);
+            self.clip = Some(match self.clip {
+                Some(clip) => clip
+                    .intersection(&bounds)
+                    .unwrap_or(Rectangle::new(bounds.position(), Size::ZERO)),
+                None => bounds,
+            });
+            self.offset -= translation;
+        }
         operate(self);
+        (self.offset, self.clip) = outer;
+    }
+
+    fn scrollable(
+        &mut self,
+        id: Option<&Id>,
+        bounds: Rectangle,
+        _: Rectangle,
+        translation: Vector,
+        _: &mut dyn operation::Scrollable,
+    ) {
+        if self.scroll.is_none()
+            && let Some(id) = id
+        {
+            self.scroll = Some((id.clone(), self.shown(bounds)));
+        }
+        self.entering = Some((translation, bounds));
     }
 
     fn focusable(
@@ -127,16 +260,31 @@ impl<K: Copy + Send + 'static> Operation for Find<K> {
         state: &mut dyn operation::Focusable,
     ) {
         if state.is_focused() {
-            self.focused.push(bounds);
+            self.focused.push(self.shown(bounds));
         }
     }
 
     fn custom(&mut self, _: Option<&Id>, bounds: Rectangle, state: &mut dyn std::any::Any) {
-        if let Some(GripMark(key)) = state.downcast_ref::<GripMark<K>>() {
-            if self.point.is_some_and(|point| bounds.contains(point)) {
-                self.under = Some(*key);
+        let Some(mark) = state.downcast_ref::<Mark<K>>().copied() else {
+            return;
+        };
+        let bounds = self.shown(bounds);
+        match mark {
+            Mark::Grip(key) => {
+                let visible = |point: Point| self.clip.is_none_or(|clip| clip.contains(point));
+                if self
+                    .point
+                    .is_some_and(|point| bounds.contains(point) && visible(point))
+                {
+                    self.under = Some(key);
+                }
+                self.grips.push((key, bounds));
             }
-            self.grips.push((*key, bounds));
+            Mark::Block(key) => self.blocks.push(Placed {
+                key,
+                bounds,
+                clip: self.clip,
+            }),
         }
     }
 }
@@ -154,6 +302,17 @@ impl<K: Copy> Find<K> {
     }
 }
 
+/// The block a block dropped at `y` goes before, skipping `source`: the
+/// first whose shown part's middle is below it. A block scrolled out of
+/// sight above is passed over, so the drop lands where the reader sees it.
+fn before<K: Copy + PartialEq>(blocks: &[Placed<K>], source: K, y: f32) -> Option<K> {
+    blocks
+        .iter()
+        .filter(|block| block.key != source)
+        .find(|block| y < block.shown().center_y())
+        .map(|block| block.key)
+}
+
 impl<K: Copy + PartialEq + Send + 'static, Message> Reorder<'_, K, Message> {
     fn find(
         &mut self,
@@ -162,26 +321,20 @@ impl<K: Copy + PartialEq + Send + 'static, Message> Reorder<'_, K, Message> {
         renderer: &Renderer,
         point: Option<Point>,
     ) -> Find<K> {
-        let mut find = Find {
-            point,
-            under: None,
-            grips: Vec::new(),
-            focused: Vec::new(),
-        };
+        let mut find = Find::new(point);
         self.content
             .as_widget_mut()
             .operate(&mut tree.children[0], layout, renderer, &mut find);
         find
     }
 
-    /// The block a block dropped at `y` goes before, skipping `source`.
-    fn before(&self, layout: Layout<'_>, source: K, y: f32) -> Option<K> {
-        self.keys
-            .iter()
-            .zip(layout.children())
-            .filter(|(key, _)| **key != source)
-            .find(|(_, block)| y < block.bounds().center_y())
-            .map(|(key, _)| *key)
+    /// Finds the blocks again, where a scroll may have moved them.
+    fn place(&mut self, tree: &mut Tree, layout: Layout<'_>, renderer: &Renderer) {
+        let find = self.find(tree, layout, renderer, None);
+        if let Some(drag) = tree.state.downcast_mut::<State<K>>().drag.as_mut() {
+            drag.blocks = find.blocks;
+            drag.scroll = find.scroll;
+        }
     }
 
     /// Whether moving `source` before `before` changes the order.
@@ -189,6 +342,47 @@ impl<K: Copy + PartialEq + Send + 'static, Message> Reorder<'_, K, Message> {
         let mut order = self.keys.clone();
         apply(&mut order, source, before);
         order != self.keys
+    }
+
+    /// Scrolls the blocks' scrollable while a drag holds the pointer near
+    /// its top or bottom edge. Whether it scrolled.
+    fn scroll_near_edge(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &Renderer,
+    ) -> bool {
+        let Some(drag) = tree
+            .state
+            .downcast_ref::<State<K>>()
+            .drag
+            .as_ref()
+            .filter(|drag| drag.moved)
+        else {
+            return false;
+        };
+        let Some((id, bounds)) = drag.scroll.clone() else {
+            return false;
+        };
+        let y = drag.position.y;
+        let depth = if y < bounds.y + EDGE {
+            -(bounds.y + EDGE - y).min(EDGE)
+        } else if y > bounds.y + bounds.height - EDGE {
+            (y - (bounds.y + bounds.height - EDGE)).min(EDGE)
+        } else {
+            return false;
+        };
+        let mut scroll = operation::scrollable::scroll_by::<()>(
+            id,
+            AbsoluteOffset {
+                x: 0.0,
+                y: depth / EDGE * EDGE_STEP,
+            },
+        );
+        self.content
+            .as_widget_mut()
+            .operate(&mut tree.children[0], layout, renderer, &mut scroll);
+        true
     }
 }
 
@@ -201,10 +395,7 @@ where
     }
 
     fn state(&self) -> tree::State {
-        tree::State::new(State::<K> {
-            drag: None,
-            modifiers: keyboard::Modifiers::empty(),
-        })
+        tree::State::new(State::<K> { drag: None })
     }
 
     fn children(&self) -> Vec<Tree> {
@@ -267,9 +458,6 @@ where
         shell: &mut Shell<'_, Message>,
         viewport: &Rectangle,
     ) {
-        if let Event::Keyboard(keyboard::Event::ModifiersChanged(modifiers)) = event {
-            tree.state.downcast_mut::<State<K>>().modifiers = *modifiers;
-        }
         let cancel = !self.enabled
             || matches!(event, Event::Window(window::Event::Unfocused))
             || matches!(
@@ -317,28 +505,32 @@ where
             && let Some(point) = cursor
                 .position()
                 .filter(|point| viewport.contains(*point) && layout.bounds().contains(*point))
-            && let Some(source) = self.find(tree, layout, renderer, Some(point)).under
         {
-            tree.state.downcast_mut::<State<K>>().drag = Some(Drag {
-                source,
-                origin: point,
-                position: point,
-                moved: false,
-            });
-            // The grip's own press would focus it; let it, so the keyboard
-            // can carry on from where the pointer left off.
-            self.content.as_widget_mut().update(
-                &mut tree.children[0],
-                event,
-                layout,
-                cursor,
-                renderer,
-                clipboard,
-                shell,
-                viewport,
-            );
-            shell.capture_event();
-            return;
+            let find = self.find(tree, layout, renderer, Some(point));
+            if let Some(source) = find.under {
+                tree.state.downcast_mut::<State<K>>().drag = Some(Drag {
+                    source,
+                    origin: point,
+                    position: point,
+                    moved: false,
+                    blocks: find.blocks,
+                    scroll: find.scroll,
+                });
+                // The grip's own press would focus it; let it, so the
+                // keyboard can carry on from where the pointer left off.
+                self.content.as_widget_mut().update(
+                    &mut tree.children[0],
+                    event,
+                    layout,
+                    cursor,
+                    renderer,
+                    clipboard,
+                    shell,
+                    viewport,
+                );
+                shell.capture_event();
+                return;
+            }
         }
         let state = tree.state.downcast_mut::<State<K>>();
         if let Some(drag) = state.drag.as_mut() {
@@ -350,7 +542,7 @@ where
                 Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
                     let drag = state.drag.take().expect("a drag");
                     if drag.moved {
-                        let before = self.before(layout, drag.source, drag.position.y);
+                        let before = before(&drag.blocks, drag.source, drag.position.y);
                         if self.changes(drag.source, before) {
                             shell.publish((self.moved)(drag.source, before));
                         }
@@ -381,6 +573,12 @@ where
                     shell.request_redraw();
                     return;
                 }
+                Event::Window(window::Event::RedrawRequested(_)) => {
+                    if self.scroll_near_edge(tree, layout, renderer) {
+                        self.place(tree, layout, renderer);
+                        shell.request_redraw();
+                    }
+                }
                 _ => {}
             }
         }
@@ -394,6 +592,13 @@ where
             shell,
             viewport,
         );
+        // A wheel turned mid-drag scrolls the blocks under the pointer.
+        if matches!(event, Event::Mouse(mouse::Event::WheelScrolled { .. }))
+            && tree.state.downcast_ref::<State<K>>().drag.is_some()
+        {
+            self.place(tree, layout, renderer);
+            shell.request_redraw();
+        }
     }
 
     fn mouse_interaction(
@@ -448,19 +653,13 @@ where
             return;
         };
         let accent = design::accent_color(theme);
-        let blocks: Vec<(K, Rectangle)> = self
-            .keys
-            .iter()
-            .copied()
-            .zip(layout.children().map(|block| block.bounds()))
-            .collect();
-        let before = self.before(layout, drag.source, drag.position.y);
+        let before = before(&drag.blocks, drag.source, drag.position.y);
         let lands = self.changes(drag.source, before);
         renderer.with_layer(clipped, |renderer| {
-            if let Some((_, source)) = blocks.iter().find(|(key, _)| *key == drag.source) {
+            if let Some(source) = drag.blocks.iter().find(|block| block.key == drag.source) {
                 renderer.fill_quad(
                     renderer::Quad {
-                        bounds: *source,
+                        bounds: source.shown(),
                         border: cosmic::iced::Border {
                             radius: theme.cosmic().corner_radii.radius_s.into(),
                             ..Default::default()
@@ -473,23 +672,29 @@ where
             if !lands {
                 return;
             }
-            let y = before
-                .and_then(|before| blocks.iter().find(|(key, _)| *key == before))
-                .map_or_else(
-                    || {
-                        blocks
-                            .last()
-                            .map_or(layout.bounds().y, |(_, last)| last.y + last.height)
-                    },
-                    |(_, block)| block.y,
-                );
+            // Above the block it lands before, or below the last, kept
+            // within the part of the window that block shows in.
+            let (y, region) = match before
+                .and_then(|before| drag.blocks.iter().find(|block| block.key == before))
+            {
+                Some(block) => (block.bounds.y, block.clip),
+                None => drag
+                    .blocks
+                    .last()
+                    .map_or((layout.bounds().y, None), |last| {
+                        (last.bounds.y + last.bounds.height, last.clip)
+                    }),
+            };
+            let region = region
+                .and_then(|region| region.intersection(&clipped))
+                .unwrap_or(clipped);
             let bounds = layout.bounds();
             renderer.fill_quad(
                 renderer::Quad {
                     bounds: Rectangle {
                         x: bounds.x + design::space::XS,
                         y: (y - 1.0)
-                            .clamp(clipped.y, (clipped.y + clipped.height - 2.0).max(clipped.y)),
+                            .clamp(region.y, (region.y + region.height - 2.0).max(region.y)),
                         width: (bounds.width - 2.0 * design::space::XS).max(0.0),
                         height: 2.0,
                     },
@@ -548,12 +753,13 @@ where
     }
 }
 
-struct Grip<'a, K, Message> {
+/// A grip, or a whole block, marked for [`Find`]; otherwise its content.
+struct Marked<'a, K, Message> {
     content: Element<'a, Message>,
-    key: K,
+    mark: Mark<K>,
 }
 
-impl<K, Message> Widget<Message, Theme, Renderer> for Grip<'_, K, Message>
+impl<K, Message> Widget<Message, Theme, Renderer> for Marked<'_, K, Message>
 where
     K: Copy + PartialEq + Send + 'static,
 {
@@ -591,7 +797,7 @@ where
         renderer: &Renderer,
         operation: &mut dyn Operation,
     ) {
-        operation.custom(None, layout.bounds(), &mut GripMark(self.key));
+        operation.custom(None, layout.bounds(), &mut self.mark);
         self.content
             .as_widget_mut()
             .operate(&mut tree.children[0], layout, renderer, operation);
@@ -626,13 +832,18 @@ where
         layout: Layout<'_>,
         cursor: mouse::Cursor,
         viewport: &Rectangle,
-        _renderer: &Renderer,
+        renderer: &Renderer,
     ) -> mouse::Interaction {
-        let _ = (tree, viewport);
-        if cursor.is_over(layout.bounds()) {
-            mouse::Interaction::Grab
-        } else {
-            mouse::Interaction::None
+        match self.mark {
+            Mark::Grip(_) if cursor.is_over(layout.bounds()) => mouse::Interaction::Grab,
+            Mark::Grip(_) => mouse::Interaction::None,
+            Mark::Block(_) => self.content.as_widget().mouse_interaction(
+                &tree.children[0],
+                layout,
+                cursor,
+                viewport,
+                renderer,
+            ),
         }
     }
 
@@ -684,6 +895,21 @@ where
             .as_widget()
             .a11y_nodes(layout, &tree.children[0], cursor)
     }
+
+    fn drag_destinations(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        renderer: &Renderer,
+        destinations: &mut cosmic::iced::advanced::clipboard::DndDestinationRectangles,
+    ) {
+        self.content.as_widget().drag_destinations(
+            &tree.children[0],
+            layout,
+            renderer,
+            destinations,
+        );
+    }
 }
 
 #[cfg(test)]
@@ -692,7 +918,7 @@ mod tests {
     use cosmic::iced::advanced::clipboard;
     use cosmic::widget;
 
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
     enum Key {
         A,
         B,
@@ -743,10 +969,10 @@ mod tests {
         node: layout::Node,
     }
 
-    /// Three 40-pixel blocks, each with a 20-pixel grip at its left and a
-    /// button filling the rest.
-    fn surface() -> Surface {
-        let block = |key: Key| -> (Key, Element<'static, Action>) {
+    /// A 40-pixel block, with a 20-pixel grip at its left and a button
+    /// filling the rest.
+    fn block(key: Key) -> (Key, Element<'static, Action>) {
+        {
             (
                 key,
                 widget::row::with_children(vec![
@@ -765,28 +991,62 @@ mod tests {
                 ])
                 .into(),
             )
-        };
-        let mut element = list(
-            vec![block(Key::A), block(Key::B), block(Key::C)],
-            true,
-            Action::Moved,
-        );
-        let renderer = super::super::ui_controls::accessibility_probe::headless_renderer();
-        let mut tree = Tree::new(element.as_widget());
-        let node = element.as_widget_mut().layout(
-            &mut tree,
-            &renderer,
-            &layout::Limits::new(Size::ZERO, Size::new(200.0, 120.0)),
-        );
-        Surface {
-            element,
-            tree,
-            renderer,
-            node,
         }
     }
 
+    /// Three such blocks.
+    fn surface() -> Surface {
+        Surface::new(list(
+            vec![block(Key::A), block(Key::B), block(Key::C)],
+            true,
+            Action::Moved,
+        ))
+    }
+
+    /// A pinned, then B and C in a 60-pixel scrollable, scrolled 20 pixels
+    /// down: B's top half hides under A, and C shows from 60 to 100.
+    fn scrolled_surface() -> Surface {
+        let id = Id::new("section_reorder.test.scroll");
+        let mut surface = Surface::new(scrolled(
+            Some(block(Key::A)),
+            vec![block(Key::B), block(Key::C)],
+            true,
+            Action::Moved,
+            |content| widget::scrollable(content).id(id.clone()).height(60).into(),
+        ));
+        let mut scroll = operation::scrollable::scroll_to::<()>(
+            id,
+            AbsoluteOffset {
+                x: None,
+                y: Some(20.0),
+            },
+        );
+        surface.element.as_widget_mut().operate(
+            &mut surface.tree,
+            Layout::new(&surface.node),
+            &surface.renderer,
+            &mut scroll,
+        );
+        surface
+    }
+
     impl Surface {
+        fn new(mut element: Element<'static, Action>) -> Self {
+            let renderer = super::super::ui_controls::accessibility_probe::headless_renderer();
+            let mut tree = Tree::new(element.as_widget());
+            let node = element.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(Size::ZERO, Size::new(200.0, 120.0)),
+            );
+            Surface {
+                element,
+                tree,
+                renderer,
+                node,
+            }
+        }
+
         fn event(&mut self, event: Event, at: Point) -> Vec<Action> {
             let mut messages = Vec::new();
             self.element.as_widget_mut().update(
@@ -851,6 +1111,28 @@ mod tests {
         assert!(
             !dragged.contains(&Action::Pressed),
             "a drag's release presses nothing: {dragged:?}"
+        );
+    }
+
+    #[test]
+    fn a_scrolled_grip_is_found_where_it_is_drawn() {
+        let mut surface = scrolled_surface();
+        assert_eq!(
+            surface.drag(Point::new(10.0, 65.0), Point::new(10.0, 5.0)),
+            vec![Action::Moved(Key::C, Some(Key::A))],
+            "C's grip shows at 60 to 100, where B's would unscrolled, and moves C above the pinned A"
+        );
+        let mut surface = scrolled_surface();
+        assert_eq!(
+            surface.drag(Point::new(10.0, 30.0), Point::new(10.0, 99.0)),
+            vec![Action::Moved(Key::A, None)],
+            "at 30, B's grip is scrolled under A, whose grip it is"
+        );
+        let mut surface = scrolled_surface();
+        assert_eq!(
+            surface.drag(Point::new(10.0, 50.0), Point::new(10.0, 95.0)),
+            vec![Action::Moved(Key::B, None)],
+            "B, half shown, drops below C's shown middle"
         );
     }
 }

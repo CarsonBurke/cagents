@@ -599,30 +599,40 @@ impl Cagents {
                     .into(),
             ));
         }
-        let sections =
-            crate::section_reorder::list(blocks, !self.modal_is_open(), move |section, before| {
+        // Environment's header holds the pane's controls and the toggle
+        // that closes the inspector, so while it comes first it stays in
+        // view above the sections that scroll.
+        let pinned = (blocks.first().map(|(section, _)| *section) == Some(Section::Environment))
+            .then(|| blocks.remove(0));
+        let sections = crate::section_reorder::scrolled(
+            pinned,
+            blocks,
+            !self.modal_is_open(),
+            move |section, before| {
                 Message::ContextSection(Action::Move {
                     card,
                     section,
                     before,
                 })
-            });
-        // Arrow keys move between the card's rows, across its sections, and
-        // the list that moves them reveals a row only through a scrollable
-        // inside it.
-        let sections = crate::interaction::overflow_fade_y(
-            widget::scrollable(
-                widget::container(sections)
-                    .padding(Padding::ZERO.bottom(space::XS))
-                    .width(Length::Fill),
-            )
-            .id(super::pane_inspector::card_sections_id(card))
-            .direction(iced::widget::scrollable::Direction::Vertical(
-                design::scrollbar(),
-            ))
-            .width(Length::Fill)
-            .height(Length::Shrink),
-            design::base,
+            },
+            // Arrow keys move between the card's rows, across its sections,
+            // revealing a row through the scrollable.
+            |sections| {
+                crate::interaction::overflow_fade_y(
+                    widget::scrollable(
+                        widget::container(sections)
+                            .padding(Padding::ZERO.bottom(space::XS))
+                            .width(Length::Fill),
+                    )
+                    .id(super::pane_inspector::card_sections_id(card))
+                    .direction(iced::widget::scrollable::Direction::Vertical(
+                        design::scrollbar(),
+                    ))
+                    .width(Length::Fill)
+                    .height(Length::Shrink),
+                    design::base,
+                )
+            },
         );
         crate::interaction::keyboard_list(sections, true)
     }
@@ -820,8 +830,14 @@ impl Cagents {
         let region = crate::ui_controls::hover_reveal::Region::new();
         let mut row = Vec::with_capacity(controls.len() + 3);
         row.push(toggle.into());
+        // The grip names the section, not the branch a workspace's title
+        // adds.
+        let named = match section {
+            Section::Workspace => self.workspace_view().label(),
+            _ => &spoken,
+        };
         row.push(crate::ui_controls::hover_reveal::reveal(
-            self.section_grip(card, section, &spoken, true),
+            self.section_grip(card, section, named, true),
             &region,
         ));
         row.extend(controls);
@@ -1877,6 +1893,93 @@ mod tests {
         drop(app.reveal_context_section(card, Section::Problems));
         assert!(app.pane_inspectors.is_open(card));
         assert!(app.context_sections.is_open(Section::Problems));
+    }
+
+    /// How many scrollables the inspector toggle of `card`'s inspector
+    /// card is inside, as drawn.
+    fn toggle_scroll_depth(app: &mut Cagents, card: CardId) -> Option<usize> {
+        use cosmic::iced::{
+            Rectangle, Size, Vector,
+            advanced::{
+                Layout, layout,
+                widget::{Id, Operation, Tree, operation},
+            },
+        };
+        struct Depth {
+            target: Id,
+            depth: usize,
+            entering: bool,
+            found: Option<usize>,
+        }
+        impl Operation for Depth {
+            fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+                let entered = std::mem::take(&mut self.entering);
+                self.depth += usize::from(entered);
+                operate(self);
+                self.depth -= usize::from(entered);
+            }
+            fn scrollable(
+                &mut self,
+                _: Option<&Id>,
+                _: Rectangle,
+                _: Rectangle,
+                _: Vector,
+                _: &mut dyn operation::Scrollable,
+            ) {
+                self.entering = true;
+            }
+            fn focusable(
+                &mut self,
+                id: Option<&Id>,
+                _: Rectangle,
+                _: &mut dyn operation::Focusable,
+            ) {
+                if id == Some(&self.target) {
+                    self.found = Some(self.depth);
+                }
+            }
+        }
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let mut view = app.context_card_view(card, app.pane_inspector_toggle(card, true));
+        let mut tree = Tree::new(&view);
+        let root = view.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(
+                Size::ZERO,
+                Size::new(design::INSPECTOR_DEFAULT_WIDTH, 600.0),
+            ),
+        );
+        let mut depth = Depth {
+            target: card_control_id(card, "inspector.toggle"),
+            depth: 0,
+            entering: false,
+            found: None,
+        };
+        view.as_widget_mut()
+            .operate(&mut tree, Layout::new(&root), &renderer, &mut depth);
+        depth.found
+    }
+
+    #[test]
+    fn the_inspector_toggle_stays_in_view_while_environment_leads() {
+        let mut app = crate::app::tests::context_inspector_test_app(true);
+        let card = app.workspace.focused().unwrap();
+        app.open_pane_inspector_now(card);
+        assert_eq!(
+            toggle_scroll_depth(&mut app, card),
+            Some(0),
+            "leading, Environment's header is pinned above the sections that scroll"
+        );
+        let shown = app.context_section_order(card);
+        app.context_sections
+            .order
+            .place(Section::Environment, None, &shown);
+        assert_eq!(
+            toggle_scroll_depth(&mut app, card),
+            Some(1),
+            "moved down, it scrolls with the sections around it"
+        );
     }
 
     #[test]
