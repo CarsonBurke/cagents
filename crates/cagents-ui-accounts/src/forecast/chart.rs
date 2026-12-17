@@ -11,14 +11,9 @@
 //! since its figure is then the mean of different accounts. The projection
 //! averages the accounts the line ends with, so the two meet at now.
 //!
-//! The span reaches back as far as asked, and ahead through the latest of
-//! the members' next resets and a little beyond, so the chart shows where
-//! the window runs to, the refill at its reset and the start of the next;
-//! with no reset known it reaches as far ahead as asked.
-//!
-//! The grid is anchored to whole steps of the asked span, and now is taken
-//! at the last whole step, so a chart recomputed a minute later is the same
-//! chart and keeps its drawing.
+//! The grid is anchored to whole steps of the span, and now is taken at the
+//! last whole step, so a chart recomputed a minute later is the same chart
+//! and keeps its drawing.
 
 use cagents::account::history::{GAP, WindowHistory};
 
@@ -148,16 +143,6 @@ fn began(history: Option<&WindowHistory>) -> Option<u64> {
     history?.points.first().map(|point| point.from)
 }
 
-/// How much of a chart's span, up to its last reset, runs on after it: enough
-/// to show the refill and the next period starting, little enough that the
-/// time before it keeps the width.
-const AFTER_RESET: u64 = 10;
-
-/// How far past now a reset may lie and still set the span: a little over
-/// a weekly period, the longest a window runs, so a reset reported far off
-/// cannot stretch the chart, and its samples, without bound.
-const RESET_HORIZON: u64 = 8 * 86_400;
-
 /// `forecast`'s resets after `now`, through `until`, in time order.
 fn resets_after(forecast: &WindowForecast, now: u64, until: u64) -> impl Iterator<Item = u64> {
     let period = forecast.period.max(1);
@@ -173,23 +158,13 @@ fn resets_after(forecast: &WindowForecast, now: u64, until: u64) -> impl Iterato
         .take_while(move |reset| *reset <= until)
 }
 
-/// Samples `members` from `now - past`, Unix seconds, with now taken at its
-/// last whole step, through the latest of their next resets within
-/// [`RESET_HORIZON`] and a tenth of the span beyond, or to `now + ahead`
-/// where none has one.
+/// Samples `members` from `now - past` to `now + ahead`, Unix seconds,
+/// with now taken at its last whole step.
 pub fn plot(members: &[Member<'_>], now: u64, past: u64, ahead: u64) -> Plot {
     let step = (past.saturating_add(ahead) / SAMPLES).max(1);
     let now = now / step * step;
     let start = now.saturating_sub(past);
-    let horizon = now.saturating_add(RESET_HORIZON.max(ahead));
-    let last_reset = members
-        .iter()
-        .filter_map(|member| resets_after(member.forecast, now, horizon).next())
-        .max();
-    let end = match last_reset {
-        Some(last) => last.saturating_add((last - start) / AFTER_RESET),
-        None => now.saturating_add(ahead),
-    };
+    let end = now.saturating_add(ahead);
     // Every reset the span reaches, a member's second among them.
     let mut resets: Vec<u64> = members
         .iter()
