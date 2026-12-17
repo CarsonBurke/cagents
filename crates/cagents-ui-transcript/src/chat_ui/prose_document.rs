@@ -161,9 +161,9 @@ impl Measure {
 /// Like a browser's automatic table layout, the columns take the width
 /// their text wants when the table fits in `available`. Otherwise each
 /// keeps the width of its longest unbreakable run, which a cell can't
-/// wrap, and the room left goes to the columns with the most text to wrap,
-/// in proportion to how much more they want. Only when even those widths
-/// do not fit does the table grow wider than `available`, to scroll.
+/// wrap, and shares the room left with the others that want more. Only
+/// when even those widths do not fit does the table grow wider than
+/// `available`, to scroll.
 pub fn column_widths(
     measures: &[Measure],
     text_size: f32,
@@ -196,12 +196,29 @@ pub fn column_widths(
     if needed >= available {
         return least;
     }
-    let spare = available - needed;
-    let flexible = wanted - needed;
+    // The room left goes to every column still wanting more in equal
+    // shares, each taking no more than it wants, so a short column such as
+    // a PR or a date gets all of its text on one line before the longest
+    // text takes the rest.
+    let mut spare = available - needed;
+    let mut gained = vec![0.0f32; least.len()];
+    let mut open: Vec<usize> = (0..least.len())
+        .filter(|&column| natural[column] > least[column])
+        .collect();
+    while spare >= 1.0 && !open.is_empty() {
+        let share = spare / open.len() as f32;
+        open.retain(|&column| {
+            let wants = natural[column] - least[column] - gained[column];
+            let given = wants.min(share);
+            gained[column] += given;
+            spare -= given;
+            wants > share
+        });
+    }
     least
         .iter()
-        .zip(&natural)
-        .map(|(least, natural)| least + (spare * (natural - least) / flexible).floor())
+        .zip(gained)
+        .map(|(least, gained)| least + gained.floor())
         .collect()
 }
 /// A fingerprint of `value`, hashed alike in every run.
@@ -1262,6 +1279,8 @@ mod tests {
                 "{available}: the long text takes the room"
             );
         }
+        let widths = column_widths(&long, 10.0, 20.0, 720.0);
+        assert_eq!(widths[1], text(18.0), "a short column gets its line first");
 
         // Narrower than the columns' longest words, the table scrolls.
         let narrow = column_widths(&long, 10.0, 20.0, 100.0);
