@@ -12,8 +12,9 @@
 //! way they share a [`WriteTurn`](crate::host::lock::WriteTurn).
 //!
 //! SQLite calls the commit hook just before the commit lands, so a reader
-//! woken by the count could still miss it; the notifier waits a moment
-//! before telling windows, and the next commit is counted again regardless.
+//! woken by the count could still miss it; the notifier waits for the
+//! database's write lock before telling windows, which the committing
+//! connection holds until its commit has landed.
 
 use std::{
     collections::BTreeMap,

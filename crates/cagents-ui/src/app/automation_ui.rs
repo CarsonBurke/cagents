@@ -93,12 +93,15 @@ impl Cagents {
         }
     }
 
+    /// Whether the automations themselves are in view: an Automations card
+    /// showing its Commands tab shows the commands instead.
     fn automations_visible(&self) -> bool {
-        self.durable.cards.iter().any(|card| {
-            card.kind == CardKind::Automations
-                && card.existence.is_open()
-                && self.workspace.visibility(card.id) == Some(VisibilityClass::Visible)
-        })
+        !self.commands.shown()
+            && self.durable.cards.iter().any(|card| {
+                card.kind == CardKind::Automations
+                    && card.existence.is_open()
+                    && self.workspace.visibility(card.id) == Some(VisibilityClass::Visible)
+            })
     }
 
     fn refresh_automation_choices(&mut self) {

@@ -175,12 +175,15 @@ impl Broker {
     pub(super) fn start(host: &SharedHost, root: PathBuf) -> Result<Self, String> {
         let cleanup = open_precheck_census(&root).map_err(|error| error.to_string())?;
         let registry = agent_execution::registry(host)?;
-        let changed = AutomationsChanged::for_database(
-            registry.lock().unwrap_or_else(|p| p.into_inner()).path(),
-        );
-        let notices = super::changes::Notices::start(Arc::downgrade(host), changed)
+        let database = registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .path()
+            .to_owned();
+        let changed = AutomationsChanged::for_database(&database);
+        let notices = super::changes::Notices::start(Arc::downgrade(host), changed, database)
             .inspect_err(|error| {
-                tracing::warn!(%error, "windows will read automations only when they show them");
+                tracing::warn!(%error, "windows will not see automations change until they are read again");
             })
             .ok();
         // Registry admission already succeeded. Optional history housekeeping

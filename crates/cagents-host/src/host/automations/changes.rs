@@ -3,6 +3,7 @@
 //! seconds.
 
 use std::{
+    path::PathBuf,
     sync::{
         Arc, Weak,
         atomic::{AtomicBool, Ordering},
@@ -18,9 +19,37 @@ use crate::{
 /// How long a change waits for the rest of its burst, such as a firing's run
 /// starting beside its receipt, so a window reads once for all of it.
 const SETTLE: Duration = Duration::from_millis(150);
+/// The least time between notices, so a steady stream of commits, such as
+/// many automation agents running at once, has windows read at most once a
+/// second rather than after every commit.
+const SPACING: Duration = Duration::from_secs(1);
 /// How often an idle notifier notices it was stopped.
 const STOP_CHECK: Duration = Duration::from_secs(30);
 const RETRY: Duration = Duration::from_secs(1);
+/// How long the notifier waits for a commit it was told of to land.
+const LANDING: Duration = Duration::from_secs(5);
+
+/// Waits until no connection to `database` is committing, so a commit whose
+/// hook counted it has landed before windows read it. A writer holds the
+/// write lock until its commit is durable, which can outlast [`SETTLE`] on a
+/// busy disk. The connection is opened once, on first use.
+fn landed(database: &PathBuf, connection: &mut Option<rusqlite::Connection>) {
+    if connection.is_none() {
+        *connection = rusqlite::Connection::open_with_flags(
+            database,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .and_then(|db| db.busy_timeout(LANDING).map(|()| db))
+        .inspect_err(|error| tracing::debug!(%error, "automation changes are told without waiting for their commits"))
+        .ok();
+    }
+    if let Some(db) = connection
+        && let Err(error) = db.execute_batch("BEGIN IMMEDIATE; ROLLBACK;")
+    {
+        tracing::debug!(%error, "an automation change is told before its commit was seen to land");
+        let _ = db.execute_batch("ROLLBACK;");
+    }
+}
 
 /// Sends [`ServerMessage::AutomationsChanged`] once it starts, and after each
 /// burst of commits that changed automations, until dropped.
@@ -32,6 +61,7 @@ impl Notices {
     pub(in crate::host) fn start(
         host: Weak<HostLock>,
         changed: Arc<AutomationsChanged>,
+        database: PathBuf,
     ) -> Result<Self, String> {
         let stopped = Arc::new(AtomicBool::new(false));
         let stop = Arc::clone(&stopped);
@@ -39,6 +69,8 @@ impl Notices {
         // such as recovering runs while the workspace reopened, are told as
         // soon as it starts.
         let mut seen = None;
+        let mut connection = None;
+        let mut told: Option<std::time::Instant> = None;
         service::spawn("automation-changes", RETRY, move || {
             if let Some(seen) = seen {
                 let now = changed.wait_past(seen, STOP_CHECK);
@@ -53,10 +85,14 @@ impl Notices {
                     };
                 }
             }
-            // Lets the rest of a burst, and the commit whose hook counted
-            // it, land first.
-            std::thread::sleep(SETTLE);
+            // Lets the rest of a burst gather, and no sooner than SPACING
+            // after the last notice.
+            let spaced = told.map_or(Duration::ZERO, |told| {
+                SPACING.saturating_sub(told.elapsed())
+            });
+            std::thread::sleep(SETTLE.max(spaced));
             seen = Some(changed.generation());
+            landed(&database, &mut connection);
             let Some(host) = host.upgrade() else {
                 return service::Next::Stop;
             };
@@ -64,6 +100,7 @@ impl Notices {
                 host.lock()
                     .unwrap_or_else(|p| p.into_inner())
                     .notify_window_watchers(ServerMessage::AutomationsChanged);
+                told = Some(std::time::Instant::now());
             }
             service::Next::Continue
         })
@@ -119,7 +156,10 @@ mod tests {
             );
             (watching, unwatched)
         };
-        let notices = Notices::start(Arc::downgrade(&host), Arc::clone(&changed)).unwrap();
+        let database = directory.path().join("model.sqlite3");
+        rusqlite::Connection::open(&database).unwrap();
+        let notices =
+            Notices::start(Arc::downgrade(&host), Arc::clone(&changed), database).unwrap();
         assert_eq!(
             next(&watching),
             Some(ServerMessage::AutomationsChanged),
@@ -137,5 +177,62 @@ mod tests {
         assert_eq!(next(&watching), None, "the burst was told once");
         unwatched.close_after_drain();
         assert_eq!(next(&unwatched), None);
+    }
+
+    /// A change counted as its commit begins is told once the commit lands,
+    /// however long that takes, so the window reads what it committed.
+    #[test]
+    fn a_change_is_told_once_its_commit_lands() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("model.sqlite3");
+        let changed = AutomationsChanged::for_database(&database);
+        let writer = rusqlite::Connection::open(&database).unwrap();
+        writer.execute_batch("PRAGMA journal_mode=WAL;").unwrap();
+        let host = service::test_host();
+        let watching = {
+            let mut host = host.lock().unwrap();
+            let watching = host.register_client(1);
+            host.watch_notifications(
+                1,
+                Presence {
+                    window: "primary".into(),
+                    application: Default::default(),
+                    focused_target: None,
+                    sessions: Vec::new(),
+                    focused: None,
+                },
+            );
+            watching
+        };
+        let (sent, told) = mpsc::channel();
+        {
+            let watching = Arc::clone(&watching);
+            std::thread::spawn(move || {
+                while let Some(envelope) = watching.pop() {
+                    let _ = sent.send(envelope.into_message());
+                }
+            });
+        }
+        let _notices =
+            Notices::start(Arc::downgrade(&host), Arc::clone(&changed), database).unwrap();
+        assert_eq!(
+            told.recv_timeout(Duration::from_secs(10)),
+            Ok(ServerMessage::AutomationsChanged)
+        );
+
+        // The commit hook has counted the change; the commit is still
+        // landing.
+        writer.execute_batch("BEGIN IMMEDIATE;").unwrap();
+        changed.notify();
+        assert!(
+            told.recv_timeout(SETTLE * 4).is_err(),
+            "nothing is told before the commit lands"
+        );
+        writer.execute_batch("COMMIT;").unwrap();
+        assert_eq!(
+            told.recv_timeout(Duration::from_secs(10)),
+            Ok(ServerMessage::AutomationsChanged)
+        );
+        watching.close_after_drain();
     }
 }
