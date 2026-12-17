@@ -2088,13 +2088,12 @@ impl Lookup {
     }
 }
 
-/// What a pull request's row shows beyond its state: the lines and files it
-/// changes and its head's checks.
+/// What a pull request's row shows beyond its state: the lines it changes
+/// and its head's checks.
 #[derive(Debug, Clone, Default)]
 struct Detail {
     diff: Option<DiffStat>,
     checks: Vec<Check>,
-    changed_files: Option<u64>,
 }
 
 impl Detail {
@@ -2102,7 +2101,6 @@ impl Detail {
         Self {
             diff: found.work_diff(),
             checks: found.work_checks(),
-            changed_files: found.changed_files,
         }
     }
 }
@@ -2612,7 +2610,6 @@ fn assemble(
                     observed_at_unix_ms,
                     diff: detail.diff,
                     checks: detail.checks,
-                    changed_files: detail.changed_files,
                 },
             ))
         })

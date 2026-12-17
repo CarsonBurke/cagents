@@ -268,7 +268,6 @@ impl Observations {
             observed_at_unix_ms,
             // Its lines are those of the head they were counted on.
             diff: row.diff.filter(|_| shown.head_oid == own.head_oid),
-            changed_files: row.changed_files.filter(|_| shown.head_oid == own.head_oid),
             checks,
             pull_request: Some(shown),
             ..row.clone()
@@ -362,7 +361,6 @@ mod tests {
                 deletions: 1,
             }),
             checks,
-            changed_files: None,
         }
     }
 

@@ -8029,8 +8029,10 @@ fn a_railed_chat_reserves_no_toggle_clearance() {
     );
 }
 
+/// The inspector's toggle ends the open header's action cluster, beside the
+/// control before it, with no gap that reads as a separate group.
 #[test]
-fn inspector_open_header_reserves_a_standard_gap_before_its_toggle() {
+fn inspector_open_header_keeps_its_toggle_in_the_action_cluster() {
     use iced::advanced::widget::{Operation, operation::Focusable};
     #[derive(Default)]
     struct HeaderBounds {
@@ -8093,9 +8095,10 @@ fn inspector_open_header_reserves_a_standard_gap_before_its_toggle() {
         })
         .max_by(|a, b| (a.x + a.width).total_cmp(&(b.x + b.width)))
         .expect("an actual adjacent header control, not just its short label");
+    let gap = toggle.x - adjacent.x - adjacent.width;
     assert!(
-        toggle.x - adjacent.x - adjacent.width >= step::GAP_S - 0.1,
-        "control {adjacent:?} stops a standard gap before toggle {toggle:?}"
+        (0.0..step::GAP_S - 0.1).contains(&gap),
+        "control {adjacent:?} sits right before toggle {toggle:?}"
     );
 }
 

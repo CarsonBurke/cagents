@@ -486,6 +486,33 @@ impl Cagents {
         self.pull_request_target(project, number).map(|_| project)
     }
 
+    /// How many files `row`'s pull request changes, as an open project's
+    /// own read of GitHub last said of the head the conversation's list
+    /// shows; `None` where no open project lists it, as for one merged.
+    fn pull_request_files(&self, row: &crate::work::ConversationPullRequest) -> Option<u64> {
+        let head = &row.pull_request.as_ref()?.head_oid;
+        self.github_availability.values().find_map(|availability| {
+            let GitHubAvailability::Ready {
+                repository_key,
+                pull_requests,
+                ..
+            } = availability
+            else {
+                return None;
+            };
+            if !repository_key.same_repository(&row.repository) {
+                return None;
+            }
+            pull_requests
+                .iter()
+                .map(|(pull_request, _)| pull_request)
+                .find(|pull_request| {
+                    pull_request.number == row.number && pull_request.head_ref_oid == *head
+                })?
+                .changed_files
+        })
+    }
+
     /// Opens `key`'s work where it is reviewed, as its row's press does: a
     /// pull request in the review pane, when the settings send pull requests
     /// there and an open project's GitHub state lists it, and a worktree's
@@ -915,6 +942,7 @@ impl Cagents {
                 .is_open(context_sections::Section::Workspace),
             listed != mentions,
             &openable,
+            &|row| self.pull_request_files(row),
             &|repository, number| self.reviewable_project(repository, number).is_some(),
             &|path| {
                 self.candidates_ui
@@ -1087,7 +1115,6 @@ mod tests {
                         observed_at_unix_ms: None,
                         diff: None,
                         checks: Vec::new(),
-                        changed_files: None,
                     })
                     .collect(),
                 transcript: crate::work::TranscriptCoverage::Complete,

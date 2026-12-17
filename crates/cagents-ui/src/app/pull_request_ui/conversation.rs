@@ -904,6 +904,7 @@ pub(super) fn view<'a>(
     shown_open: bool,
     with_note: bool,
     openable: &dyn Fn(&Path) -> bool,
+    files: &dyn Fn(&ConversationPullRequest) -> Option<u64>,
     reviewable: &dyn Fn(&GitHubRepoKey, u64) -> bool,
     candidate: &dyn Fn(&Path) -> Option<CandidateLink>,
 ) -> (Vec<([u8; 32], Element<'a, Action>)>, Option<usize>) {
@@ -936,6 +937,7 @@ pub(super) fn view<'a>(
                 chosen && shown_open,
                 details,
                 openable,
+                files,
                 review,
                 item.worktree().and_then(candidate),
             ),
@@ -1219,6 +1221,7 @@ fn row_parts<'a>(
     now: u64,
     work: Work<'_>,
     openable: &dyn Fn(&Path) -> bool,
+    files: &dyn Fn(&ConversationPullRequest) -> Option<u64>,
 ) -> RowParts<'a> {
     // Choosing work in a worktree Projects doesn't list shows none of its
     // changes; its folder's tooltip says why.
@@ -1295,8 +1298,7 @@ fn row_parts<'a>(
                     None,
                 )
             };
-            let files = row
-                .changed_files
+            let files = files(row)
                 .filter(|count| *count > 0)
                 .map(|count| (count, files_said(count, false)));
             RowParts {
@@ -1394,10 +1396,11 @@ fn work_row<'a>(
     marked: bool,
     details: bool,
     openable: &dyn Fn(&Path) -> bool,
+    files: &dyn Fn(&ConversationPullRequest) -> Option<u64>,
     review: bool,
     candidate: Option<CandidateLink>,
 ) -> Element<'a, Action> {
-    let mut parts = row_parts(list, now, work, openable);
+    let mut parts = row_parts(list, now, work, openable, files);
     // A candidate filed from the row's worktree is marked at rest and
     // opened from the row's hover actions or its menu.
     if let Some(candidate) = &candidate {
@@ -1910,7 +1913,6 @@ mod tests {
             observed_at_unix_ms: None,
             diff: None,
             checks: Vec::new(),
-            changed_files: None,
         }
     }
 
@@ -2462,7 +2464,7 @@ mod tests {
         );
     }
 
-    fn merged_row(number: u64) -> ConversationPullRequest {
+    fn merged_pull_request(number: u64) -> ConversationPullRequest {
         let mut merged = row(number, Relation::Created);
         merged.pull_request.as_mut().unwrap().state = PullRequestState::Merged;
         merged
@@ -2487,7 +2489,7 @@ mod tests {
         let open: Vec<_> = (1..=3)
             .map(|number| row(number, Relation::Created))
             .collect();
-        let merged: Vec<_> = (10..=14).map(merged_row).collect();
+        let merged: Vec<_> = (10..=14).map(merged_pull_request).collect();
         fn work(rows: &[ConversationPullRequest]) -> Vec<Work<'_>> {
             rows.iter()
                 .map(|row| Work::PullRequest {
@@ -2536,7 +2538,7 @@ mod tests {
         let more: Vec<_> = long
             .iter()
             .map(|work| work.pull_request().unwrap().clone())
-            .chain([merged_row(15)])
+            .chain([merged_pull_request(15)])
             .collect();
         let more = work(&more);
         let shown = more[4].key();
@@ -2554,7 +2556,7 @@ mod tests {
         let open: Vec<_> = (1..=3)
             .map(|number| row(number, Relation::Created))
             .collect();
-        let mut merged: Vec<_> = (10..=14).map(merged_row).collect();
+        let mut merged: Vec<_> = (10..=14).map(merged_pull_request).collect();
         merged[2].pull_request.as_mut().unwrap().title = "Bound the Retry budget".into();
         let checkout = worktree("/repo/docs-locale", None);
         let mut work: Vec<Work<'_>> = open
@@ -2637,6 +2639,7 @@ mod tests {
                 false,
                 false,
                 &|_| true,
+                &|_| None,
                 &|_, _| false,
                 &|_| None,
             );
@@ -2763,6 +2766,7 @@ mod tests {
                 false,
                 false,
                 &|_| true,
+                &|_| None,
                 &|_, _| true,
                 &|_| None,
             );
@@ -3215,12 +3219,11 @@ mod tests {
             additions: 8,
             deletions: 17,
         });
-        draft.changed_files = Some(4);
         let work = Work::PullRequest {
             row: &draft,
             worktree: Some(&checked_out),
         };
-        let parts = row_parts(list, 0, work, &|_| true);
+        let parts = row_parts(list, 0, work, &|_| true, &|_| Some(4));
         assert_eq!(
             parts.files,
             Some((4, "4 files changed".to_owned())),
@@ -3272,7 +3275,7 @@ mod tests {
             worktree: None,
         };
         assert_eq!(
-            row_parts(list, 0, work, &|_| true).described(work, true, true),
+            row_parts(list, 0, work, &|_| true, &|_| None).described(work, true, true),
             "Change 3, merged, #3, shown below"
         );
         // Its glyph shows it finished, so the number stands alone; the
@@ -3283,7 +3286,7 @@ mod tests {
             worktree: None,
         };
         assert_eq!(
-            row_parts(list, 0, work, &|_| true)
+            row_parts(list, 0, work, &|_| true, &|_| None)
                 .subtitle_number
                 .as_deref(),
             Some("#3")
@@ -3293,7 +3296,7 @@ mod tests {
             row: &merged,
             worktree: None,
         };
-        let parts = row_parts(list, 0, work, &|_| true);
+        let parts = row_parts(list, 0, work, &|_| true, &|_| None);
         assert_eq!(parts.subtitle_number.as_deref(), Some("#3"));
         assert_eq!(parts.subtitle_diff, None);
         assert_eq!(
@@ -3308,7 +3311,7 @@ mod tests {
             row: &upstream,
             worktree: None,
         };
-        let parts = row_parts(list, 0, work, &|_| true);
+        let parts = row_parts(list, 0, work, &|_| true, &|_| None);
         assert_eq!(parts.subtitle_number.as_deref(), Some("upstream/repo#4"));
         assert_eq!(
             parts.described(work, false, false),
@@ -3321,7 +3324,7 @@ mod tests {
             row: &upstream,
             worktree: None,
         };
-        let parts = row_parts(list, 0, work, &|_| true);
+        let parts = row_parts(list, 0, work, &|_| true, &|_| None);
         assert_eq!(parts.subtitle_number, None);
         assert_eq!(
             parts.described(work, false, false),
@@ -3332,12 +3335,12 @@ mod tests {
         // folder's tooltip says why, and its name says so aloud.
         let edited = worktree("/repo/notes", None);
         let work = Work::Worktree(&edited);
-        let parts = row_parts(list, 0, work, &|_| false);
+        let parts = row_parts(list, 0, work, &|_| false, &|_| None);
         assert_eq!(
             parts.described(work, true, false),
             "repo/notes, shown below, 1 uncommitted change, not in Projects"
         );
-        let listed = row_parts(list, 0, work, &|_| true);
+        let listed = row_parts(list, 0, work, &|_| true, &|_| None);
         assert_eq!(
             listed.described(work, true, false),
             "repo/notes, shown below, 1 uncommitted change"
@@ -3361,7 +3364,7 @@ mod tests {
         let mut clean = edited.clone();
         clean.changed_paths = Some(0);
         assert_eq!(uncommitted(&clean), None);
-        let clean_parts = row_parts(list, 0, Work::Worktree(&clean), &|_| true);
+        let clean_parts = row_parts(list, 0, Work::Worktree(&clean), &|_| true, &|_| None);
         assert_eq!(clean_parts.files, None);
     }
 

@@ -769,7 +769,6 @@ mod tests {
         ConversationPullRequest {
             repository: repository(),
             number,
-            changed_files: None,
             relation: Relation::Mentioned,
             by_subagent: false,
             current_branch: false,
