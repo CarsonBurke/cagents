@@ -1148,14 +1148,20 @@ impl Cagents {
     fn work_copy_button(&self, card: CardId) -> Element<'_, Message> {
         let copied = self.work_copied(card);
         let format = pull_request_ui::CopyAs::from(self.settings.pull_request_copy_format);
-        let label = if copied {
-            "Copied"
-        } else {
-            match format {
-                pull_request_ui::CopyAs::Link => "Copy pull request links",
-                pull_request_ui::CopyAs::Markdown => "Copy pull requests as Markdown links",
-                _ => "Copy pull request numbers",
+        // While a search narrows the list, the button copies what it found.
+        let matching = self.work_query(card).is_some();
+        let label = match (copied, matching, format) {
+            (true, ..) => "Copied",
+            (false, false, pull_request_ui::CopyAs::Link) => "Copy pull request links",
+            (false, false, pull_request_ui::CopyAs::Markdown) => {
+                "Copy pull requests as Markdown links"
             }
+            (false, false, _) => "Copy pull request numbers",
+            (false, true, pull_request_ui::CopyAs::Link) => "Copy matching pull request links",
+            (false, true, pull_request_ui::CopyAs::Markdown) => {
+                "Copy matching pull requests as Markdown links"
+            }
+            (false, true, _) => "Copy matching pull request numbers",
         };
         let button =
             crate::ui_controls::icon_button(if copied { Icon::Check } else { Icon::Copy }, label)

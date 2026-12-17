@@ -649,16 +649,39 @@ impl Cagents {
         let openable = |path: &std::path::Path| self.lists_worktree(path);
         let work = conversation.work(here.as_deref(), &openable);
         let shown = self.work_summary(card).shown;
-        let query = self.work_query(card);
-        let rows: Vec<copy::Copied<'_>> = work
-            .iter()
-            .filter(|work| match copying {
-                Copying::Work => query
-                    .as_deref()
-                    .is_none_or(|query| conversation::matches(work, query)),
-                Copying::Merged => conversation::folds(work, shown.as_ref()),
-                Copying::One(key) => work.is(key),
+        // A mentioned row has its own menu, whether or not the settings
+        // list mentions just now.
+        let mentioned = conversation.mentioned(true);
+        let taken: Vec<conversation::Work<'_>> = match copying {
+            // Those the list draws, in its order: any it folds come after
+            // the rest, as they do beneath the Merged row.
+            Copying::Work => conversation::entries(
+                &work,
+                shown.as_ref(),
+                self.work_query(card).as_deref(),
+                true,
+            )
+            .into_iter()
+            .filter_map(|entry| match entry {
+                conversation::Entry::Work(work) => Some(work),
+                conversation::Entry::Merged { .. } => None,
             })
+            .collect(),
+            Copying::Merged => work
+                .iter()
+                .copied()
+                .filter(|work| conversation::folds(work, shown.as_ref()))
+                .collect(),
+            Copying::One(key) => work
+                .iter()
+                .chain(&mentioned)
+                .copied()
+                .filter(|work| work.is(key))
+                .take(1)
+                .collect(),
+        };
+        let rows: Vec<copy::Copied<'_>> = taken
+            .iter()
             .filter_map(|work| {
                 let row = work.pull_request()?;
                 Some(copy::Copied {
@@ -1126,7 +1149,7 @@ impl Cagents {
     }
 
     /// `card`'s Work search, lowercased, while it holds text.
-    fn work_query(&self, card: CardId) -> Option<String> {
+    pub(super) fn work_query(&self, card: CardId) -> Option<String> {
         self.pull_request_inspector
             .searches
             .get(&card)
@@ -1189,6 +1212,7 @@ impl Cagents {
             &openable,
             &|row| self.pull_request_files(row),
             &|repository, number| self.reviewable_project(repository, number).is_some(),
+            &|row| self.pull_request_branch(row).is_some(),
             &|path| {
                 self.candidates_ui
                     .by_worktree(path)
@@ -1447,6 +1471,84 @@ mod tests {
         assert!(app.work_copied(chat), "an earlier copy's timer leaves it");
         drop(app.handle_pull_request_ui(Action::CopySettled { card: chat, at }));
         assert!(!app.work_copied(chat));
+    }
+
+    /// Copies take the rows the list draws, in its order. In a list long
+    /// enough to fold its merged pull requests, the header's copy lists
+    /// them after the rest, as they sit beneath the Merged row, and that
+    /// row's menu copies just them. A mentioned row's menu copies it,
+    /// whether or not the settings list mentions just now.
+    #[test]
+    fn copies_take_the_rows_the_list_draws_in_its_order() {
+        use crate::work::{PullRequest, PullRequestState};
+        let (
+            mut app,
+            Panes {
+                conversation, chat, ..
+            },
+        ) = conversation_app();
+        app.sync_pull_request_inspector();
+        // Merged first, so folding them moves them.
+        let mut rows: Vec<(u64, Relation)> =
+            (1..=9).map(|number| (number, Relation::Created)).collect();
+        rows.push((10, Relation::Mentioned));
+        let mut action = listed(conversation, 1, &rows, true);
+        let Action::Conversation(conversation::Watch::Listed { list, .. }) = &mut action else {
+            unreachable!("listed lists");
+        };
+        for row in &mut Arc::get_mut(list).unwrap().pull_requests {
+            row.pull_request = Some(PullRequest {
+                number: row.number,
+                title: format!("Change {}", row.number),
+                url: row.url(),
+                state: if row.number <= 6 {
+                    PullRequestState::Merged
+                } else {
+                    PullRequestState::Open
+                },
+                draft: false,
+                head_oid: String::new(),
+                contains_local_head: true,
+                checks: None,
+                review: None,
+                updated_at: String::new(),
+                read: None,
+            });
+        }
+        drop(app.handle_pull_request_ui(action));
+        let copy = |app: &Cagents, copying| {
+            app.copy_pull_requests(chat, &copying, CopyAs::Number)
+                .map(|(text, _)| text)
+        };
+        let merged = copy(&app, Copying::Merged).expect("the merged ones fold");
+        let folded: Vec<u64> = merged
+            .split(' ')
+            .map(|number| number.trim_start_matches('#').parse().unwrap())
+            .collect();
+        assert!(
+            folded.len() >= 5 && folded.iter().all(|number| *number <= 6),
+            "{merged}"
+        );
+        let work = copy(&app, Copying::Work).unwrap();
+        let rest = work
+            .strip_suffix(&merged)
+            .expect("the folded ones come last");
+        for open in ["#7", "#8", "#9"] {
+            assert!(rest.contains(open), "{work}");
+        }
+        assert!(!work.contains("#10"), "a mention is not the chat's work");
+
+        let mentioned = WorkKey::PullRequest {
+            repository: GitHubRepoKey::new("listed-inspector.invalid", None, "o", "r").unwrap(),
+            number: 10,
+        };
+        for shown in [true, false] {
+            app.settings.show_mentioned_pull_requests = shown;
+            assert_eq!(
+                copy(&app, Copying::One(mentioned.clone())).as_deref(),
+                Some("#10")
+            );
+        }
     }
 
     #[test]

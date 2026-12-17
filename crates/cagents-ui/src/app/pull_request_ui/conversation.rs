@@ -940,6 +940,7 @@ pub(super) fn view<'a>(
     openable: &dyn Fn(&Path) -> bool,
     files: &dyn Fn(&ConversationPullRequest) -> Option<u64>,
     reviewable: &dyn Fn(&GitHubRepoKey, u64) -> bool,
+    named_branch: &dyn Fn(&ConversationPullRequest) -> bool,
     candidate: &dyn Fn(&Path) -> Option<CandidateLink>,
 ) -> (Vec<([u8; 32], Element<'a, Action>)>, Option<usize>) {
     let mut children = Vec::with_capacity(entries.len() + 2);
@@ -961,6 +962,7 @@ pub(super) fn view<'a>(
         let review = item
             .pull_request()
             .is_some_and(|row| reviewable(&row.repository, row.number));
+        let named = item.pull_request().is_some_and(named_branch);
         children.push((
             row_key(*item, b"row\0"),
             work_row(
@@ -973,6 +975,7 @@ pub(super) fn view<'a>(
                 openable,
                 files,
                 review,
+                named,
                 item.worktree().and_then(candidate),
             ),
         ));
@@ -1463,6 +1466,7 @@ fn work_row<'a>(
     openable: &dyn Fn(&Path) -> bool,
     files: &dyn Fn(&ConversationPullRequest) -> Option<u64>,
     review: bool,
+    named_branch: bool,
     candidate: Option<CandidateLink>,
 ) -> Element<'a, Action> {
     let mut parts = row_parts(list, now, work, openable, files);
@@ -1570,6 +1574,7 @@ fn work_row<'a>(
         card,
         work,
         review,
+        named_branch,
         candidate.map(|candidate| candidate.id),
         crate::device::selected().map(|device| device.name.as_str()),
     );
@@ -1738,13 +1743,15 @@ impl widget::menu::Action for MenuAction<'_> {
 /// its worktree, opening and linking its pull request, then showing, copying
 /// and opening its worktree. Only what the row has is offered: no worktree
 /// entries for a pull request checked out nowhere here, and no branch to copy
-/// from a detached head. In a window on `device`, the worktree is on that
+/// from a detached head, or for a pull request whose branch neither its
+/// worktree nor GitHub has named, which `named_branch` says. In a window on `device`, the worktree is on that
 /// device, so its folder opens in the device's files rather than in this
 /// computer's file manager.
 fn menu_entries(
     card: CardId,
     work: Work<'_>,
     review: bool,
+    named_branch: bool,
     candidate: Option<crate::candidates::CandidateId>,
     device: Option<&str>,
 ) -> Vec<MenuEntry> {
@@ -1774,8 +1781,13 @@ fn menu_entries(
                 Action::OpenInBrowser(url),
             ));
         }
-        // Each way to copy it, its branch among them, in one submenu.
-        entries.extend(CopyAs::ALL.map(|format| MenuEntry {
+        // Each way to copy it, its branch among them once it has one, in
+        // one submenu.
+        let branch = named_branch || work.branch().is_some();
+        let formats = CopyAs::ALL
+            .into_iter()
+            .filter(|format| branch || *format != CopyAs::Branch);
+        entries.extend(formats.map(|format| MenuEntry {
             within: Some("Copy"),
             ..item(
                 format.one(),
@@ -2742,6 +2754,7 @@ mod tests {
                 &|_| true,
                 &|_| None,
                 &|_, _| false,
+                &|_| false,
                 &|_| None,
             );
             crate::interaction::keyed_list_rows_with_spacing(rows, ROW_SPACING)
@@ -2869,6 +2882,7 @@ mod tests {
                 &|_| true,
                 &|_| None,
                 &|_, _| true,
+                &|_| false,
                 &|_| None,
             );
             let mut element = crate::interaction::keyed_list_rows_with_spacing(rows, ROW_SPACING);
@@ -3561,7 +3575,7 @@ mod tests {
             row: &pull_request,
             worktree: Some(&checked_out),
         };
-        let entries = menu_entries(card, work, true, None, None);
+        let entries = menu_entries(card, work, true, false, None, None);
         let expected: Vec<&str> = ["Review pull request", "Open in browser"]
             .into_iter()
             .chain(COPIES)
@@ -3599,20 +3613,26 @@ mod tests {
             Some(Action::ShowChanges { card: shown, key }) if shown == card && key == work.key()
         ));
 
-        // Not reviewable here, with no worktree: only its link.
+        // Not reviewable here, with no worktree: only its link, and its
+        // branch once GitHub names it.
         let elsewhere = Work::PullRequest {
             row: &pull_request,
             worktree: None,
         };
         let expected: Vec<&str> = ["Open in browser"].into_iter().chain(COPIES).collect();
         assert_eq!(
-            labels(&menu_entries(card, elsewhere, false, None, None)),
+            labels(&menu_entries(card, elsewhere, false, true, None, None)),
             expected
+        );
+        assert_eq!(
+            labels(&menu_entries(card, elsewhere, false, false, None, None)),
+            &expected[..expected.len() - 1],
+            "no branch to copy"
         );
         // A worktree with no pull request copies its branch on its own.
         let mut notes = worktree("/repo/notes", None);
         notes.branch = Some("docs/notes".into());
-        let entries = menu_entries(card, Work::Worktree(&notes), false, None, None);
+        let entries = menu_entries(card, Work::Worktree(&notes), false, false, None, None);
         assert_eq!(
             labels(&entries),
             ["Show changes", "Copy branch", "Copy path", "Open folder"]
@@ -3629,6 +3649,7 @@ mod tests {
                 card,
                 Work::Worktree(&detached),
                 false,
+                false,
                 None,
                 None
             )),
@@ -3639,6 +3660,7 @@ mod tests {
         let entries = menu_entries(
             card,
             Work::Worktree(&detached),
+            false,
             false,
             Some(candidate),
             None,
@@ -3667,6 +3689,7 @@ mod tests {
         let entries = menu_entries(
             CardId::new(),
             Work::Worktree(&detached),
+            false,
             false,
             None,
             Some("fixture-device"),
