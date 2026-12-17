@@ -15800,7 +15800,7 @@ pub(in crate::app) fn working_chat(app: &mut Cagents, session_id: &str) -> CardI
 /// the half minute before it asked again (#3498).
 #[test]
 fn a_new_chat_reads_its_work_once_the_daemon_hosts_it() {
-    use crate::app::pull_request_ui::{Action as Work, ConversationWatch, WorkPhase};
+    use crate::app::pull_request_ui::{Action as Work, ConversationWatch};
     let mut app = crate::app::tests::context_inspector_test_app(false);
     app.workspace.resize_viewport(1600.0);
     let card = draft_chat(&mut app);
@@ -15814,7 +15814,6 @@ fn a_new_chat_reads_its_work_once_the_daemon_hosts_it() {
     // A draft has done nothing, and nothing asks the daemon about it.
     let draft = conversation(&app);
     assert!(!app.inspector_watches(draft));
-    assert_eq!(app.work_phase(card), WorkPhase::Unstarted);
 
     // Sending its first message starts it: still unknown to the daemon,
     // so it reads as on its way rather than failed.
@@ -15827,7 +15826,6 @@ fn a_new_chat_reads_its_work_once_the_daemon_hosts_it() {
         "the first message gives it its own identity"
     );
     assert!(!app.inspector_watches(started));
-    assert_eq!(app.work_phase(card), WorkPhase::Reading);
 
     // The daemon answers the start with the chat, and from then it is
     // watched, its list showing as soon as it arrives.
@@ -15835,7 +15833,6 @@ fn a_new_chat_reads_its_work_once_the_daemon_hosts_it() {
     answer_start(&mut app, target, Ok(handle));
     assert_eq!(chat_runtime(&app, card).session.id, started);
     assert!(app.inspector_watches(started));
-    assert_eq!(app.work_phase(card), WorkPhase::Reading);
     let mut list = pull_request_links::fixture::fixture_list();
     list.transcript = crate::work::TranscriptCoverage::Complete;
     drop(app.update(Message::PullRequestUi(Work::Conversation(
@@ -15846,7 +15843,6 @@ fn a_new_chat_reads_its_work_once_the_daemon_hosts_it() {
             first: true,
         },
     ))));
-    assert_eq!(app.work_phase(card), WorkPhase::Listed);
 }
 
 /// A pane awaiting admission can wait there until the reader acts, and the

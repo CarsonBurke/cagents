@@ -834,8 +834,8 @@ pub fn tooltip_above_live<'a, Message: 'a>(
     .into()
 }
 
-/// A tooltip for a control as tall as its pane, such as a rail along its
-/// edge, where one above or below would open far from the pointer. It opens
+/// A tooltip for a control as tall as its pane, such as the model picker's
+/// provider rail, where one above or below would open far from the pointer. It opens
 /// at the control's leading side, level with where the pointer rested, or
 /// beside its middle when no pointer opened it.
 pub fn tooltip_beside<'a, Message: 'a>(
@@ -1446,23 +1446,6 @@ fn is_typed_text(event: &Event) -> bool {
             && !modifiers.control()
             && !modifiers.alt()
             && !modifiers.logo()
-    )
-}
-
-/// A fresh, unmodified Space press: the key that, with Enter, presses a
-/// focused button. The pinned COSMIC button answers only Enter, so a control
-/// outside a [`focus_scope`] that should answer Space too routes it with
-/// [`focused_key`], or a row of them with [`space_presses`].
-pub fn is_space_press(event: &cosmic::iced::keyboard::Event) -> bool {
-    use cosmic::iced::keyboard;
-    matches!(
-        event,
-        keyboard::Event::KeyPressed {
-            key: keyboard::Key::Character(character),
-            modifiers,
-            repeat: false,
-            ..
-        } if character.as_str() == " " && modifiers.is_empty()
     )
 }
 

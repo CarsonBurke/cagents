@@ -48,8 +48,7 @@ pub(crate) mod dialog_ui;
 mod dispatch_tests;
 mod github_avatar;
 mod ingress;
-mod inspector_activity;
-mod inspector_rail;
+mod inspector_place;
 mod inspector_toolbar;
 mod phone_ui;
 use crate::editor_assistance::{self, DocumentUpdate, OpenDocument, RoutedEvent};
@@ -3909,7 +3908,6 @@ fn user_workspace_message_blocked_while_modal(message: &Message) -> bool {
         | Message::ToggleContextInspector
         | Message::ToggleAllInspectors
         | Message::TogglePaneInspector(_)
-        | Message::ExpandPaneInspector(_)
         | Message::ClosePaneInspector(_)
         | Message::ReviewFilePanelToggle { .. }
         | Message::ReviewFilePanelResize { .. }
@@ -4162,7 +4160,6 @@ fn workspace_navigation_blocked_during_save(message: &Message) -> bool {
             | Message::ToggleContextInspector
             | Message::ToggleAllInspectors
             | Message::TogglePaneInspector(_)
-            | Message::ExpandPaneInspector(_)
             | Message::ClosePaneInspector(_)
             | Message::Repository(RepositoryAction::NewTerminal { .. })
             | Message::Repository(RepositoryAction::MarkdownLink { .. })
@@ -4867,8 +4864,6 @@ pub enum Message {
     ToggleAllInspectors,
     /// Opens or closes this pane's inspector.
     TogglePaneInspector(CardId),
-    /// Expands this pane's collapsed inspector rail over its content.
-    ExpandPaneInspector(CardId),
     /// Collapses this pane's inspector from over its content.
     ClosePaneInspector(CardId),
     ContextSection(context_sections::Action),
@@ -5340,7 +5335,6 @@ struct CardChrome {
     resize_id: widget::Id,
     inspector_toggle_id: widget::Id,
     inspector_resize_id: widget::Id,
-    inspector_rail_id: widget::Id,
     #[cfg(target_os = "linux")]
     browser_back_id: widget::Id,
     #[cfg(target_os = "linux")]
@@ -5382,7 +5376,6 @@ impl CardChrome {
             resize_id: card_control_id(id, "resize"),
             inspector_toggle_id: card_control_id(id, "inspector.toggle"),
             inspector_resize_id: card_control_id(id, "inspector.resize"),
-            inspector_rail_id: card_control_id(id, "inspector.rail"),
             #[cfg(target_os = "linux")]
             browser_back_id: card_control_id(id, "browser.back"),
             #[cfg(target_os = "linux")]
@@ -5579,7 +5572,7 @@ pub struct Cagents {
     card_indices: card_index::CardIndex,
     /// Where each folder Projects lists sits, for the inspectors' activity
     /// blocks to name a pane's place without scanning every project.
-    place_index: inspector_activity::PlaceIndex,
+    place_index: inspector_place::PlaceIndex,
     palette: palette_ui::State,
     recently_closed: Vec<(CardState, Option<WorkspaceDestination>)>,
     /// Where each open pane is on screen and what its runtime holds. Both
@@ -18927,7 +18920,7 @@ impl Application for Cagents {
             terminal_transfers: HashMap::new(),
             card_chrome: HashMap::new(),
             card_indices: card_index::CardIndex::default(),
-            place_index: inspector_activity::PlaceIndex::default(),
+            place_index: inspector_place::PlaceIndex::default(),
             palette: palette_ui::State::default(),
             recently_closed: Vec::new(),
             presence: HashMap::new(),
@@ -22529,8 +22522,9 @@ impl Cagents {
                 self.handle_terminal_transfer(action)
             }
             Message::ToggleContextInspector => match self.focused_inspector_pane() {
-                // The shortcut that expanded a rail collapses it again, as
-                // Escape does, rather than closing the inspector for good.
+                // The shortcut that showed a deferred inspector over a narrow
+                // pane defers it again, as Escape does, rather than closing
+                // it for good.
                 Some(card)
                     if self.pane_inspectors.is_expanded(card)
                         && self.pane_inspectors.is_open(card) =>
@@ -22541,14 +22535,12 @@ impl Cagents {
                 None => Task::none(),
             },
             Message::TogglePaneInspector(_)
-            | Message::ExpandPaneInspector(_)
-            | Message::ClosePaneInspector(_)
+                | Message::ClosePaneInspector(_)
                 if self.modal_is_open() =>
             {
                 Task::none()
             }
             Message::TogglePaneInspector(card) => self.toggle_pane_inspector(card),
-            Message::ExpandPaneInspector(card) => self.expand_pane_inspector(card),
             Message::ClosePaneInspector(card) => self.close_pane_inspector_overlay(card),
             Message::ContextSection(_) if self.modal_is_open() => Task::none(),
             Message::ContextSection(action) => self.handle_context_section(action),

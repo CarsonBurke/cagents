@@ -8,9 +8,9 @@
 //! pane's content instead of squeezing it. A pane closed only for being too
 //! narrow remembers that its inspector was open, so the inspector comes back
 //! when the pane widens and a restart in a smaller window loses nothing.
-//! Until then, the open inspector collapses to a rail along the pane's edge
-//! that keeps its agent's status and work in view, and expands over the
-//! pane's content when pressed; Escape collapses it again.
+//! Until then, the pane gives its content its full width and shows only the
+//! toggle, which shows the inspector over the content without changing that
+//! choice; Escape or the shortcut defers it again, and the toggle closes it.
 //!
 //! The window binds source control and files to one worktree at a time, so
 //! only one open inspector draws them: the focused pane's, or, while the
@@ -97,8 +97,9 @@ struct PaneState {
     /// Opened while the pane was too narrow for it, so it covers the pane's
     /// content, and narrowness does not close it again.
     opened_narrow: bool,
-    /// Over the content because its rail was pressed, so Escape collapses
-    /// it to the rail again rather than closing it.
+    /// Over the content of a pane too narrow to dock it, shown while it
+    /// was open but deferred, so putting it away defers it again rather
+    /// than closing it.
     expanded: bool,
 }
 
@@ -108,11 +109,10 @@ impl PaneState {
         self.open && !self.narrowed && !self.unavailable
     }
 
-    /// Whether the pane docks the inspector's rail: open, in a pane too
-    /// narrow to dock it, whether collapsed or expanded over the content.
-    /// One opened over the content from a closed pane has no rail beneath
-    /// it, so the content keeps its width while it slides in and out.
-    fn railed(&self) -> bool {
+    /// Whether the inspector is open by choice in a pane too narrow to dock
+    /// it: deferred until the pane widens, or expanded over the content
+    /// meanwhile.
+    fn deferred(&self) -> bool {
         self.open && !self.unavailable && (self.narrowed || self.expanded)
     }
 }
@@ -341,22 +341,15 @@ impl PaneInspectors {
             .map(|(card, _)| *card)
     }
 
-    /// Whether the pane docks its open inspector's rail; see
-    /// [`PaneState::railed`]. Read from the state the last sync left, so a
-    /// frame never measures a pane to draw it.
-    pub(super) fn is_railed(&self, card: CardId) -> bool {
-        self.panes.get(&card).is_some_and(PaneState::railed)
+    /// Whether the pane's inspector is open but deferred for want of room;
+    /// see [`PaneState::deferred`]. Read from the state the last sync left,
+    /// so a frame never measures a pane to draw it.
+    pub(super) fn is_deferred(&self, card: CardId) -> bool {
+        self.panes.get(&card).is_some_and(PaneState::deferred)
     }
 
-    /// Whether the inspector draws its work or counts it in a rail.
-    pub(super) fn watches(&self, card: CardId) -> bool {
-        self.panes
-            .get(&card)
-            .is_some_and(|pane| pane.shown() || pane.transition.is_some() || pane.railed())
-    }
-
-    /// Whether the pane's inspector covers its content because its rail
-    /// was pressed, rather than because it was opened there.
+    /// Whether the pane's inspector covers its content because it was shown
+    /// while deferred, rather than because it was opened there.
     pub(super) fn is_expanded(&self, card: CardId) -> bool {
         self.panes.get(&card).is_some_and(|pane| pane.expanded)
     }
@@ -414,8 +407,8 @@ impl PaneInspectors {
         true
     }
 
-    /// Whether the pane keeps its inspector open: shown, or collapsed to a
-    /// rail for want of room.
+    /// Whether the pane keeps its inspector open: shown, or deferred for
+    /// want of room.
     pub(super) fn keeps_open(&self, card: CardId) -> bool {
         self.panes
             .get(&card)
@@ -426,10 +419,10 @@ impl PaneInspectors {
     /// each with whether it is too narrow to dock one, as the user's choice
     /// for each, as [`Self::set_open`] makes it for one.
     ///
-    /// Closing takes every inspector away, a rail or an inspector expanded
+    /// Closing takes every inspector away, a deferred one or one expanded
     /// over its pane's content included, each sliding from where it is
     /// drawn now. Opening docks the inspector of a pane wide enough for it,
-    /// and gives a narrower pane its rail rather than covering its content:
+    /// and defers a narrower pane's rather than covering its content:
     /// opening every pane's at once must never hide every pane's work.
     /// Returns whether anything changed.
     pub(super) fn set_all_open(
@@ -455,9 +448,9 @@ impl PaneInspectors {
             pane.open = open;
             pane.expanded = false;
             if open && narrow {
-                // A rail, as an open inspector the pane has no room for. An
-                // overlay still sliding away keeps covering the content, as
-                // a collapsing one does, until `advance` lets go of it.
+                // Deferred, as an open inspector the pane has no room for.
+                // An overlay still sliding away keeps covering the content,
+                // as a collapsing one does, until `advance` lets go of it.
                 pane.narrowed = true;
                 pane.transition = (from > 0.0).then_some(InspectorTransition {
                     started_at: now,
@@ -496,16 +489,16 @@ impl PaneInspectors {
         changed
     }
 
-    /// Expands a pane's collapsed rail over its content, sliding from where
-    /// it is drawn now. The pane's open or closed choice stays as it was, so
-    /// widening the pane docks the inspector as before. Returns whether
-    /// anything changed.
+    /// Expands a pane's deferred inspector over its content, sliding from
+    /// where it is drawn now. The pane's open or closed choice stays as it
+    /// was, so widening the pane docks the inspector as before. Returns
+    /// whether anything changed.
     pub(super) fn expand(&mut self, card: CardId, frame: Option<Instant>, now: Instant) -> bool {
         let from = self.progress(card, frame);
         let Some(pane) = self.panes.get_mut(&card) else {
             return false;
         };
-        if !pane.railed() || pane.shown() {
+        if !pane.deferred() || pane.shown() {
             return false;
         }
         pane.narrowed = false;
@@ -521,11 +514,11 @@ impl PaneInspectors {
         true
     }
 
-    /// Collapses an inspector its rail expanded over a narrow pane's
-    /// content back to the rail, sliding from where it is drawn now. It
-    /// stays open, as it was before the rail was pressed; one opened over
-    /// the content from a closed pane is not collapsed, as Escape closes it
-    /// again instead. Returns whether anything changed.
+    /// Defers again an inspector expanded over a narrow pane's content,
+    /// sliding from where it is drawn now. It stays open, as it was before
+    /// it was expanded; one opened over the content from a closed pane is
+    /// not collapsed, as Escape closes it again instead. Returns whether
+    /// anything changed.
     pub(super) fn collapse(&mut self, card: CardId, frame: Option<Instant>, now: Instant) -> bool {
         let from = self.progress(card, frame);
         let Some(pane) = self.panes.get_mut(&card) else {
@@ -773,8 +766,9 @@ impl PaneInspectors {
                 pane.narrowed = false;
                 pane.opened_narrow = false;
                 pane.expanded = false;
-                // A rail collapsing as the pane widens docks the inspector
-                // at once rather than sliding it shut and back open.
+                // An overlay collapsing as the pane widens docks the
+                // inspector at once rather than sliding it shut and back
+                // open.
                 if pane
                     .transition
                     .is_some_and(|transition| transition.to < 1.0)
@@ -825,17 +819,12 @@ impl PaneInspectors {
     }
 }
 
+/// What a pane whose inspector is closed draws of it: the toggle floating
+/// over its content's top-right corner.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum ClosedInspectorProps {
-    Rail {
-        id: widget::Id,
-        summary: inspector_rail::Summary,
-        trailing_gap_bits: u32,
-    },
-    FloatingToggle {
-        id: widget::Id,
-        trailing_gap_bits: u32,
-    },
+pub(super) struct ClosedInspectorProps {
+    id: widget::Id,
+    trailing_gap_bits: u32,
 }
 
 pub(super) fn pane_inspector_toggle_view(
@@ -870,63 +859,39 @@ pub(super) fn with_closed_pane_inspector_view(
     toggle_shortcut: Option<&str>,
     modal_open: bool,
 ) -> Element<'static, Message> {
-    let space = || -> Element<'static, Message> { iced::widget::Space::new().into() };
-    let no_splitter = || -> Element<'static, Message> {
-        iced::widget::Space::new()
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .into()
-    };
-    let (docked, splitter, front): (
-        Element<'static, Message>,
-        Element<'static, Message>,
-        Element<'static, Message>,
-    ) = match props {
-        ClosedInspectorProps::Rail {
-            id,
-            summary,
-            trailing_gap_bits,
-        } => (
-            inspector_rail::inspector_rail_view(
-                card,
-                id.clone(),
-                summary,
-                f32::from_bits(*trailing_gap_bits),
-                toggle_shortcut,
-                modal_open,
-            ),
-            no_splitter(),
-            space(),
-        ),
-        ClosedInspectorProps::FloatingToggle {
-            id,
-            trailing_gap_bits,
-        } => {
-            let toggle = widget::container(
-                widget::container(pane_inspector_toggle_view(
-                    card,
-                    id.clone(),
-                    false,
-                    toggle_shortcut,
-                    modal_open,
-                ))
-                .class(cosmic::theme::Container::custom(floating_toggle_style)),
-            )
-            .padding(
-                Padding::ZERO
-                    .top(TOGGLE_INSET)
-                    .right(f32::from_bits(*trailing_gap_bits) + CARD_PADDING),
-            )
-            .align_x(Alignment::End)
-            .align_y(Alignment::Start)
-            .width(Length::Fill)
-            .height(Length::Shrink);
-            (space(), no_splitter(), toggle.into())
-        }
-    };
-    let row = crate::interaction::with_inspector(content, docked);
-    let front = crate::interaction::layer(splitter, front);
+    let toggle =
+        pane_inspector_toggle_view(card, props.id.clone(), false, toggle_shortcut, modal_open);
+    let toggle = floating_toggle(toggle, f32::from_bits(props.trailing_gap_bits));
+    let row = crate::interaction::with_inspector(content, iced::widget::Space::new().into());
+    let front = crate::interaction::layer(spanning_space(), toggle);
     crate::interaction::layer(row, front)
+}
+
+/// What stands in for the splitter's layer, which sizes the layer in front
+/// of it, where there is no splitter: space spanning the pane.
+fn spanning_space<'a>() -> Element<'a, Message> {
+    iced::widget::Space::new()
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
+}
+
+/// `toggle`, floating over the top-right corner of the pane's content, where
+/// it sits in the open inspector's toolbar.
+fn floating_toggle<'a>(toggle: Element<'a, Message>, trailing_gap: f32) -> Element<'a, Message> {
+    widget::container(
+        widget::container(toggle).class(cosmic::theme::Container::custom(floating_toggle_style)),
+    )
+    .padding(
+        Padding::ZERO
+            .top(TOGGLE_INSET)
+            .right(trailing_gap + CARD_PADDING),
+    )
+    .align_x(Alignment::End)
+    .align_y(Alignment::Start)
+    .width(Length::Fill)
+    .height(Length::Shrink)
+    .into()
 }
 
 impl Cagents {
@@ -996,13 +961,12 @@ impl Cagents {
         kind_availability(kind, self.active_workspace.is_some())
     }
 
-    /// Whether the pane floats its inspector's toggle over its content: it
-    /// has an inspector, does not draw it, and no rail stands in for it.
-    /// Content keeps clear of the toggle only then.
+    /// Whether the pane shows its inspector's toggle rather than the
+    /// inspector: it has one and does not draw it. A pane whose toolbar does
+    /// not end with the toggle floats it over its content, which keeps clear
+    /// of it only then.
     pub(super) fn pane_shows_inspector_toggle(&self, card: CardId) -> bool {
-        self.pane_has_inspector(card)
-            && self.pane_inspector_layout(card).is_none()
-            && !self.pane_inspectors.is_railed(card)
+        self.pane_has_inspector(card) && self.pane_inspector_layout(card).is_none()
     }
 
     /// Whether the pane has an inspector to open and show now.
@@ -1048,9 +1012,10 @@ impl Cagents {
         if open && !self.pane_has_inspector(card) {
             return Task::none();
         }
-        // A rail is an inspector already open, so opening it expands it
-        // without making the pane's choice, and Escape collapses it again.
-        if open && self.pane_inspectors.is_railed(card) && !self.pane_inspectors.is_open(card) {
+        // A deferred inspector is already open, so opening it expands it
+        // without making the pane's choice, and putting it away defers it
+        // again.
+        if open && self.pane_inspectors.is_deferred(card) && !self.pane_inspectors.is_open(card) {
             return self.expand_pane_inspector(card);
         }
         let closing_overlay =
@@ -1079,9 +1044,9 @@ impl Cagents {
         }
     }
 
-    /// Opens or closes the pane's inspector. A rail is an open inspector
-    /// collapsed for want of room, so toggling it shows the inspector over
-    /// the pane rather than closing it.
+    /// Opens or closes the pane's inspector. A deferred inspector is open
+    /// but has no room, so toggling it shows it over the pane rather than
+    /// closing it; toggled there, it closes for good.
     pub(super) fn toggle_pane_inspector(&mut self, card: CardId) -> Task<Message> {
         let open = !self.pane_inspectors.is_open(card);
         self.set_pane_inspector_open(card, open)
@@ -1164,10 +1129,10 @@ impl Cagents {
         )
     }
 
-    /// Expands the pane's rail over its content, without changing whether
-    /// the pane keeps its inspector open, and gives the inspector the
+    /// Expands the pane's deferred inspector over its content, without
+    /// changing whether the pane keeps it open, and gives the inspector the
     /// keyboard, as one opened over the content takes it.
-    pub(super) fn expand_pane_inspector(&mut self, card: CardId) -> Task<Message> {
+    fn expand_pane_inspector(&mut self, card: CardId) -> Task<Message> {
         if !self.pane_has_inspector(card)
             || !self
                 .pane_inspectors
@@ -1184,10 +1149,11 @@ impl Cagents {
     }
 
     /// Returns the inspector covering a narrow pane's content to what it
-    /// was before it covered it: one its rail expanded collapses to the
-    /// rail, which takes the keyboard back and keeps the inspector open, so
-    /// widening the pane docks it again; one opened there from a closed
-    /// pane closes again. Escape never leaves a closed inspector open.
+    /// was before it covered it: one expanded while deferred is deferred
+    /// again, still open, so widening the pane docks it again; one opened
+    /// there from a closed pane closes again. Either way the toggle takes
+    /// the keyboard back once the panel has slid away. Escape never leaves
+    /// a closed inspector open.
     pub(super) fn close_pane_inspector_overlay(&mut self, card: CardId) -> Task<Message> {
         if !self.pane_inspectors.is_open(card)
             || self.pane_inspector_layout(card) != Some(InspectorLayout::Overlay)
@@ -1213,16 +1179,13 @@ impl Cagents {
         }
         self.frame_clock.reset();
         self.sync_pane_inspectors();
-        // The rail beneath takes the keyboard once the panel has slid away,
-        // as the toggle does after a close.
         Task::batch([viewport, self.rebind_source_control()])
     }
 
     pub(super) fn advance_pane_inspector_transitions(&mut self, now: Instant) -> Task<Message> {
-        // The floating toggle, or the rail of an inspector that stays open,
-        // replaces the outgoing panel's toggle once the slide ends. Focus
-        // that control, unless the user has moved to another pane or opened
-        // a modal in the meantime. An overlay collapsing to its rail counts
+        // The pane's own toggle replaces the outgoing panel's once the slide
+        // ends. Focus it, unless the user has moved to another pane or
+        // opened a modal in the meantime. An overlay deferred again counts
         // as closing: it is no longer shown either.
         let closing_overlay = self.workspace.focused().filter(|card| {
             !self.modal_is_open()
@@ -1238,12 +1201,8 @@ impl Cagents {
         let focus = closing_overlay
             .filter(|card| self.pane_inspector_layout(*card).is_none())
             .map_or_else(Task::none, |card| {
-                let id = if self.pane_inspectors.is_railed(card) {
-                    self.pane_inspector_rail_id(card)
-                } else {
-                    self.pane_inspector_toggle_id(card)
-                };
-                workspace_widget::focus_if_unheld(id).map(cosmic::Action::App)
+                workspace_widget::focus_if_unheld(self.pane_inspector_toggle_id(card))
+                    .map(cosmic::Action::App)
             });
         Task::batch([self.rebind_source_control(), focus])
     }
@@ -1313,13 +1272,6 @@ impl Cagents {
         )
     }
 
-    pub(super) fn pane_inspector_rail_id(&self, card: CardId) -> widget::Id {
-        self.card_chrome.get(&card).map_or_else(
-            || card_control_id(card, "inspector.rail"),
-            |chrome| chrome.inspector_rail_id.clone(),
-        )
-    }
-
     /// The toggle of the pane's inspector. It is mounted once per pane, so
     /// it keeps its identity, its focus and its tooltip whether it floats
     /// over the pane's content or ends the open inspector's toolbar.
@@ -1344,18 +1296,9 @@ impl Cagents {
     /// Owned props for [`with_closed_pane_inspector_view`] when the inspector
     /// is closed (`pane_inspector_layout(card).is_none()`).
     pub(super) fn closed_inspector_props(&self, card: CardId) -> ClosedInspectorProps {
-        let trailing_gap_bits = self.card_trailing_gap(card).to_bits();
-        if self.pane_inspectors.is_railed(card) {
-            ClosedInspectorProps::Rail {
-                id: self.pane_inspector_rail_id(card),
-                summary: self.inspector_rail_summary(card),
-                trailing_gap_bits,
-            }
-        } else {
-            ClosedInspectorProps::FloatingToggle {
-                id: self.pane_inspector_toggle_id(card),
-                trailing_gap_bits,
-            }
+        ClosedInspectorProps {
+            id: self.pane_inspector_toggle_id(card),
+            trailing_gap_bits: self.card_trailing_gap(card).to_bits(),
         }
     }
 
@@ -1369,46 +1312,28 @@ impl Cagents {
         let width = self.pane_inspector_width(card);
         let progress = self.pane_inspector_progress(card);
         let open = self.pane_inspectors.is_open(card);
-        let railed = self.pane_inspectors.is_railed(card);
         let space = || -> Element<'a, Message> { iced::widget::Space::new().into() };
-        // The splitter's layer sizes the layer in front of it, so where
-        // there is no splitter it still spans the pane.
-        let no_splitter = || -> Element<'a, Message> {
-            iced::widget::Space::new()
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .into()
-        };
         let (docked, splitter, front): (
             Element<'a, Message>,
             Element<'a, Message>,
             Element<'a, Message>,
         ) = match layout {
-            None if railed => (self.inspector_rail(card), no_splitter(), space()),
-            None if toolbar_hosts_toggle => (space(), no_splitter(), space()),
-            None => {
-                let toggle = widget::container(
-                    widget::container(self.pane_inspector_toggle(card, false))
-                        .class(cosmic::theme::Container::custom(floating_toggle_style)),
-                )
-                .padding(
-                    Padding::ZERO
-                        .top(TOGGLE_INSET)
-                        .right(self.card_trailing_gap(card) + CARD_PADDING),
-                )
-                .align_x(Alignment::End)
-                .align_y(Alignment::Start)
-                .width(Length::Fill)
-                .height(Length::Shrink);
-                (space(), no_splitter(), toggle.into())
-            }
+            None if toolbar_hosts_toggle => (space(), spanning_space(), space()),
+            None => (
+                space(),
+                spanning_space(),
+                floating_toggle(
+                    self.pane_inspector_toggle(card, false),
+                    self.card_trailing_gap(card),
+                ),
+            ),
             Some(InspectorLayout::Docked) => {
                 let panel = crate::interaction::reveal_width(
                     self.pane_inspector_panel(card, width, open, InspectorLayout::Docked),
                     width,
                     progress,
                 );
-                (panel, no_splitter(), space())
+                (panel, spanning_space(), space())
             }
             Some(InspectorLayout::Overlay) => {
                 let panel = crate::interaction::reveal_width(
@@ -1438,14 +1363,9 @@ impl Cagents {
                     scrim = scrim.on_press(Message::ClosePaneInspector(card));
                 }
                 let scrim = crate::interaction::opaque(scrim);
-                let rail = if railed {
-                    self.inspector_rail(card)
-                } else {
-                    space()
-                };
                 (
-                    rail,
-                    no_splitter(),
+                    space(),
+                    spanning_space(),
                     crate::interaction::layer(scrim, panel.into()),
                 )
             }
@@ -1871,8 +1791,8 @@ pub(super) mod tests {
                         incremental.set_open_by_default(open, |card| window.availability(card));
                         full.set_open_by_default(open, |card| window.availability(card));
                     }
-                    // A rail is pressed, or Escape collapses what it
-                    // expanded.
+                    // A deferred inspector is shown, or Escape defers
+                    // again what was shown.
                     12 => {
                         let card = window.cards[next(window.cards.len())].0;
                         let at = now + Duration::from_millis(step);
@@ -2262,11 +2182,11 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn a_narrow_pane_collapses_its_open_inspector_to_a_rail_that_expands_over_it() {
+    fn a_narrow_pane_defers_its_open_inspector_and_expands_it_over_the_content() {
         let panes = cards(2);
         let (pane, closed) = (panes[0], panes[1]);
         // Open by default, so nothing the user chose is saved, and nothing
-        // the rail does may make it a choice.
+        // deferring or expanding it does may make it a choice.
         let mut inspectors = PaneInspectors::default().with_default(true);
         let sync = |inspectors: &mut PaneInspectors, narrow: bool| {
             inspectors.sync(
@@ -2280,44 +2200,42 @@ pub(super) mod tests {
         sync(&mut inspectors, false);
         close(&mut inspectors, closed);
         let choices = inspectors.choices(|_| true);
-        assert!(inspectors.is_open(pane) && !inspectors.is_railed(pane));
+        assert!(inspectors.is_open(pane) && !inspectors.is_deferred(pane));
 
-        // Too narrow to dock, the open inspector becomes a rail; the one
-        // the user closed stays closed, with no rail.
+        // Too narrow to dock, the open inspector is deferred; the one the
+        // user closed stays closed.
         sync(&mut inspectors, true);
-        assert!(!inspectors.is_open(pane) && inspectors.is_railed(pane));
+        assert!(!inspectors.is_open(pane) && inspectors.is_deferred(pane));
         assert!(!inspectors.is_visible(pane), "at once, without a slide");
-        assert!(!inspectors.is_railed(closed));
-        assert!(inspectors.watches(pane), "the rail still counts its work");
+        assert!(!inspectors.is_deferred(closed));
         assert!(!inspectors.expand(closed, None, Instant::now()));
 
-        // Pressed, it expands over the content, keeping its rail.
+        // Shown, it expands over the content, still deferred beneath.
         let now = Instant::now();
         assert!(inspectors.expand(pane, None, now));
         assert!(!inspectors.expand(pane, None, now), "already expanded");
         sync(&mut inspectors, true);
         assert!(inspectors.is_open(pane) && inspectors.opened_narrow(pane));
-        assert!(inspectors.is_railed(pane));
+        assert!(inspectors.is_deferred(pane));
         inspectors.advance(now + DIALOG_TRANSITION_DURATION);
         assert_eq!(inspectors.choices(|_| true), choices);
 
-        // Escape collapses it back to the rail, sliding away over the
-        // content first.
+        // Escape defers it again, sliding away over the content first.
         let now = Instant::now();
         assert!(inspectors.collapse(pane, None, now));
         sync(&mut inspectors, true);
         assert!(!inspectors.is_open(pane) && inspectors.is_visible(pane));
         assert!(inspectors.opened_narrow(pane), "it covers the content");
-        assert!(inspectors.is_railed(pane));
+        assert!(inspectors.is_deferred(pane));
         inspectors.advance(now + DIALOG_TRANSITION_DURATION);
         assert!(!inspectors.is_visible(pane) && !inspectors.opened_narrow(pane));
-        assert!(inspectors.is_railed(pane));
+        assert!(inspectors.is_deferred(pane));
         assert!(!inspectors.collapse(pane, None, now), "already collapsed");
         assert_eq!(inspectors.choices(|_| true), choices);
 
         // Widening docks it as it was, with nothing chosen.
         sync(&mut inspectors, false);
-        assert!(inspectors.is_open(pane) && !inspectors.is_railed(pane));
+        assert!(inspectors.is_open(pane) && !inspectors.is_deferred(pane));
         assert_eq!(inspectors.progress(pane, None), 1.0);
         assert_eq!(inspectors.choices(|_| true), choices);
 
@@ -2332,23 +2250,23 @@ pub(super) mod tests {
         assert!(inspectors.is_open(pane) && !inspectors.is_animating());
         assert_eq!(inspectors.progress(pane, None), 1.0);
 
-        // Closed by choice from over the content, the rail goes too.
+        // Closed by choice from over the content, it is no longer deferred.
         sync(&mut inspectors, true);
         assert!(inspectors.expand(pane, None, now));
         assert!(inspectors.set_open(pane, false, true, None, now));
-        assert!(!inspectors.is_railed(pane));
+        assert!(!inspectors.is_deferred(pane));
         inspectors.advance(now + DIALOG_TRANSITION_DURATION);
-        assert!(!inspectors.is_railed(pane) && !inspectors.opened_narrow(pane));
+        assert!(!inspectors.is_deferred(pane) && !inspectors.opened_narrow(pane));
 
-        // Opened over the content from closed, it was never the rail's, so
+        // Opened over the content from closed, it was never deferred, so
         // Escape's collapse leaves it for closing instead.
         assert!(inspectors.set_open(pane, true, true, None, now));
         assert!(inspectors.is_open(pane) && !inspectors.is_expanded(pane));
-        assert!(!inspectors.is_railed(pane), "no rail beneath it");
+        assert!(!inspectors.is_deferred(pane));
         assert!(!inspectors.collapse(pane, None, now));
         assert!(inspectors.is_open(pane));
 
-        // An inspector with nothing to show here has no rail either.
+        // An inspector with nothing to show here is not deferred either.
         let mut inspectors = PaneInspectors::default().with_default(true);
         inspectors.sync(
             &panes,
@@ -2357,19 +2275,19 @@ pub(super) mod tests {
             |_| true,
             |_| true,
         );
-        assert!(!inspectors.is_railed(pane));
+        assert!(!inspectors.is_deferred(pane));
         assert!(!inspectors.expand(pane, None, Instant::now()));
     }
 
     /// Showing or hiding every inspector at once makes each pane's choice
-    /// as its own toggle would: a rail or an inspector expanded over its
-    /// pane goes too, a narrow pane opens to its rail rather than covering
-    /// its content, and each pane's own toggle works as before afterwards.
+    /// as its own toggle would: a deferred inspector or one expanded over its
+    /// pane goes too, a narrow pane's is deferred rather than covering its
+    /// content, and each pane's own toggle works as before afterwards.
     #[test]
     fn every_inspector_opens_and_closes_at_once_as_each_panes_choice() {
         let panes = cards(4);
-        let (docked, railed, expanded, closed) = (panes[0], panes[1], panes[2], panes[3]);
-        let narrow = |card: CardId| card == railed || card == expanded;
+        let (docked, deferred, expanded, closed) = (panes[0], panes[1], panes[2], panes[3]);
+        let narrow = |card: CardId| card == deferred || card == expanded;
         let mut inspectors = PaneInspectors::default().with_default(true);
         let sync = |inspectors: &mut PaneInspectors| {
             inspectors.sync(
@@ -2387,12 +2305,12 @@ pub(super) mod tests {
         inspectors.advance(now + DIALOG_TRANSITION_DURATION);
         sync(&mut inspectors);
         assert!(inspectors.is_open(docked));
-        assert!(inspectors.is_railed(railed) && !inspectors.is_open(railed));
+        assert!(inspectors.is_deferred(deferred) && !inspectors.is_open(deferred));
         assert!(inspectors.is_expanded(expanded) && inspectors.is_open(expanded));
         assert!(panes[..3].iter().all(|card| inspectors.keeps_open(*card)));
         assert!(!inspectors.keeps_open(closed));
 
-        // Closing them all takes the rails and the expanded one too, each
+        // Closing them all takes the deferred and the expanded one too, each
         // sliding from where it is drawn.
         let all = || panes.iter().map(|card| (*card, narrow(*card)));
         let now = Instant::now();
@@ -2407,7 +2325,7 @@ pub(super) mod tests {
         sync(&mut inspectors);
         for card in &panes {
             assert!(!inspectors.keeps_open(*card), "{card:?}");
-            assert!(!inspectors.is_visible(*card) && !inspectors.is_railed(*card));
+            assert!(!inspectors.is_visible(*card) && !inspectors.is_deferred(*card));
             assert!(!inspectors.opened_narrow(*card) && !inspectors.is_expanded(*card));
         }
         // Each is the user's choice now, so it is saved and the default no
@@ -2425,21 +2343,21 @@ pub(super) mod tests {
             "closing them again changes nothing"
         );
 
-        // Opening them all docks the wide pane's and gives each narrow pane
-        // its rail, never an overlay over its content.
+        // Opening them all docks the wide pane's and defers each narrow
+        // pane's, never an overlay over its content.
         let now = Instant::now();
         assert!(inspectors.set_all_open(all(), true, None, now));
         inspectors.advance(now + DIALOG_TRANSITION_DURATION);
         sync(&mut inspectors);
         assert!(inspectors.is_open(docked) && inspectors.is_open(closed));
-        for card in [railed, expanded] {
-            assert!(inspectors.is_railed(card) && !inspectors.is_open(card));
+        for card in [deferred, expanded] {
+            assert!(inspectors.is_deferred(card) && !inspectors.is_open(card));
             assert!(!inspectors.opened_narrow(card) && !inspectors.is_visible(card));
         }
         choices = inspectors.choices(|_| true);
         assert_eq!(choices.opened, expected);
         assert!(choices.closed.is_empty());
-        // Widened, the railed ones dock.
+        // Widened, the deferred ones dock.
         inspectors.sync(
             &panes,
             Some(docked),
@@ -2475,7 +2393,7 @@ pub(super) mod tests {
 
     /// Showing every inspector again while an expanded one is still sliding
     /// away leaves it covering its pane's content until the slide ends,
-    /// rather than finishing it as a panel docked beside the new rail.
+    /// rather than finishing it as a panel docked in a pane with no room.
     #[test]
     fn showing_all_again_mid_slide_keeps_the_closing_overlay_over_the_content() {
         let panes = cards(1);
@@ -2503,7 +2421,7 @@ pub(super) mod tests {
         assert!(from > 0.0 && from < 1.0, "{from}");
         assert!(inspectors.set_all_open([(pane, true)], true, Some(midway), midway));
         sync(&mut inspectors);
-        assert!(inspectors.keeps_open(pane) && inspectors.is_railed(pane));
+        assert!(inspectors.keeps_open(pane) && inspectors.is_deferred(pane));
         assert!(
             inspectors.opened_narrow(pane) && inspectors.is_visible(pane),
             "it keeps covering the content while it slides"
@@ -2512,7 +2430,7 @@ pub(super) mod tests {
 
         inspectors.advance(midway + DIALOG_TRANSITION_DURATION);
         sync(&mut inspectors);
-        assert!(inspectors.is_railed(pane) && !inspectors.is_visible(pane));
+        assert!(inspectors.is_deferred(pane) && !inspectors.is_visible(pane));
         assert!(!inspectors.opened_narrow(pane) && !inspectors.is_expanded(pane));
     }
 
@@ -2534,7 +2452,7 @@ pub(super) mod tests {
         resize(&mut app, 1200.0);
         app.open_pane_inspector_now(card);
         resize(&mut app, narrow.width);
-        let expand = app.update(Message::ExpandPaneInspector(card));
+        let expand = app.update(Message::TogglePaneInspector(card));
         app.settle_pane_inspectors();
         assert_eq!(
             app.pane_inspector_layout(card),
@@ -2548,10 +2466,15 @@ pub(super) mod tests {
             card,
             narrow,
             &mut cache,
-            widget::button::focus(app.pane_inspector_rail_id(card)),
+            iced::widget::operation::focus_next(),
             &[],
         );
-        assert_ne!(focused, Some(app.pane_inspector_toggle_id(card)));
+        assert!(
+            focused
+                .as_ref()
+                .is_some_and(|id| *id != app.pane_inspector_toggle_id(card)),
+            "{focused:?} is not a control of the overlay"
+        );
 
         // The handler's own task, without the window save the update owes.
         let hide = app.toggle_all_pane_inspectors();
@@ -2560,7 +2483,7 @@ pub(super) mod tests {
         let settled =
             app.advance_pane_inspector_transitions(Instant::now() + DIALOG_TRANSITION_DURATION);
         assert!(!app.pane_inspectors.keeps_open(card));
-        assert!(!app.pane_inspectors.is_railed(card));
+        assert!(!app.pane_inspectors.is_deferred(card));
         let (_, focused) = pane_keyboard(&app, card, narrow, &mut cache, settled, &[]);
         assert_eq!(focused, Some(app.pane_inspector_toggle_id(card)));
     }
@@ -2666,11 +2589,6 @@ pub(super) mod tests {
     /// Where the pane's view lays out its inspector toggle, if it mounts one.
     fn mounted_toggle(app: &Cagents, card: CardId, size: iced::Size) -> Option<iced::Rectangle> {
         mounted_control(app, card, size, app.pane_inspector_toggle_id(card))
-    }
-
-    /// Where the pane's view lays out its inspector rail, if it mounts one.
-    fn mounted_rail(app: &Cagents, card: CardId, size: iced::Size) -> Option<iced::Rectangle> {
-        mounted_control(app, card, size, app.pane_inspector_rail_id(card))
     }
 
     /// Where the pane's view lays out the focusable control `id`, if it
@@ -2816,7 +2734,7 @@ pub(super) mod tests {
                 event: WorkspaceViewportEvent::Resized(width),
             }));
         }
-        drop(app.update(Message::ExpandPaneInspector(card)));
+        drop(app.update(Message::TogglePaneInspector(card)));
         app.settle_pane_inspectors();
         assert_eq!(
             app.pane_inspector_layout(card),
@@ -2932,7 +2850,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn escape_returns_focus_to_the_rail_which_enter_and_space_press() {
+    fn escape_returns_focus_to_the_toggle_of_a_deferred_inspector() {
         use cosmic::iced::keyboard::{self, Key, Modifiers, key::Named};
         let narrow = iced::Size::new(600.0, 800.0);
         let mut app = super::super::tests::context_inspector_test_app(true);
@@ -2943,27 +2861,25 @@ pub(super) mod tests {
                 event: WorkspaceViewportEvent::Resized(width),
             }));
         };
-        let press = |key: Key, modifiers: Modifiers, repeat: bool| {
-            iced::Event::Keyboard(keyboard::Event::KeyPressed {
-                modified_key: key.clone(),
-                key,
-                physical_key: keyboard::key::Physical::Unidentified(
-                    keyboard::key::NativeCode::Unidentified,
-                ),
-                location: keyboard::Location::Standard,
-                modifiers,
-                text: None,
-                repeat,
-            })
-        };
+        let escape = iced::Event::Keyboard(keyboard::Event::KeyPressed {
+            modified_key: Key::Named(Named::Escape),
+            key: Key::Named(Named::Escape),
+            physical_key: keyboard::key::Physical::Unidentified(
+                keyboard::key::NativeCode::Unidentified,
+            ),
+            location: keyboard::Location::Standard,
+            modifiers: Modifiers::empty(),
+            text: None,
+            repeat: false,
+        });
         // One window's widget state, kept through the whole sequence.
         let mut cache = cosmic::iced::runtime::user_interface::Cache::new();
 
-        // Open where it docks, then collapsed to its rail by a narrower pane.
+        // Open where it docks, then deferred by a narrower pane.
         resize(&mut app, 1200.0);
         app.open_pane_inspector_now(card);
         resize(&mut app, narrow.width);
-        assert!(app.pane_inspectors.is_railed(card));
+        assert!(app.pane_inspectors.is_deferred(card));
         drop(pane_keyboard(
             &app,
             card,
@@ -2973,23 +2889,16 @@ pub(super) mod tests {
             &[],
         ));
 
-        // Expanded, the overlay's toggle takes the keyboard from the rail.
-        let expand = app.update(Message::ExpandPaneInspector(card));
+        // Shown over the content, its toggle there takes the keyboard.
+        let expand = app.update(Message::TogglePaneInspector(card));
         app.settle_pane_inspectors();
         assert!(app.pane_inspectors.is_expanded(card));
         let (_, focused) = pane_keyboard(&app, card, narrow, &mut cache, expand, &[]);
         assert_eq!(focused, Some(app.pane_inspector_toggle_id(card)));
 
-        // Escape there slides the panel away, and the rail it leaves takes
-        // the keyboard, as the toggle does once a panel closes.
-        let (messages, _) = pane_keyboard(
-            &app,
-            card,
-            narrow,
-            &mut cache,
-            Task::none(),
-            &[press(Key::Named(Named::Escape), Modifiers::empty(), false)],
-        );
+        // Escape there slides the panel away, and the pane's own toggle
+        // takes the keyboard, as it does once a panel closes.
+        let (messages, _) = pane_keyboard(&app, card, narrow, &mut cache, Task::none(), &[escape]);
         let escape = messages
             .into_iter()
             .find(|message| matches!(message, Message::ClosePaneInspector(id) if *id == card))
@@ -2998,53 +2907,10 @@ pub(super) mod tests {
         drop(pane_keyboard(&app, card, narrow, &mut cache, sliding, &[]));
         let settled =
             app.advance_pane_inspector_transitions(Instant::now() + DIALOG_TRANSITION_DURATION);
-        assert!(app.pane_inspectors.is_railed(card));
+        assert!(app.pane_inspectors.is_deferred(card));
         assert_eq!(app.pane_inspector_layout(card), None);
         let (_, focused) = pane_keyboard(&app, card, narrow, &mut cache, settled, &[]);
-        assert_eq!(focused, Some(app.pane_inspector_rail_id(card)));
-
-        let space = || Key::Character(" ".into());
-        let focus_rail = || widget::button::focus(app.pane_inspector_rail_id(card));
-        for (event, expands) in [
-            (
-                press(Key::Named(Named::Enter), Modifiers::empty(), false),
-                true,
-            ),
-            (press(space(), Modifiers::empty(), false), true),
-            (press(space(), Modifiers::SHIFT, false), false),
-            (press(space(), Modifiers::CTRL, false), false),
-            (press(space(), Modifiers::empty(), true), false),
-        ] {
-            let (messages, _) = pane_keyboard(
-                &app,
-                card,
-                narrow,
-                &mut cache,
-                focus_rail(),
-                &[event.clone()],
-            );
-            let pressed = messages
-                .iter()
-                .filter(
-                    |message| matches!(message, Message::ExpandPaneInspector(id) if *id == card),
-                )
-                .count();
-            assert_eq!(pressed, usize::from(expands), "{event:?}");
-        }
-        // Unfocused, the rail leaves Space to whatever has the keyboard.
-        let (messages, _) = pane_keyboard(
-            &app,
-            card,
-            narrow,
-            &mut cosmic::iced::runtime::user_interface::Cache::new(),
-            Task::none(),
-            &[press(space(), Modifiers::empty(), false)],
-        );
-        assert!(
-            !messages
-                .iter()
-                .any(|message| matches!(message, Message::ExpandPaneInspector(_)))
-        );
+        assert_eq!(focused, Some(app.pane_inspector_toggle_id(card)));
     }
 
     #[test]
@@ -3229,7 +3095,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn the_rail_stands_in_for_an_open_inspector_exactly_where_it_cannot_dock() {
+    fn a_deferred_inspector_leaves_the_pane_only_its_toggle() {
         let narrow = iced::Size::new(600.0, 800.0);
         let wide = iced::Size::new(1200.0, 800.0);
         let mut app = super::super::tests::context_inspector_test_app(true);
@@ -3243,52 +3109,44 @@ pub(super) mod tests {
         resize(&mut app, wide);
         app.open_pane_inspector_now(card);
         let choices = app.saved_inspector_choices();
-        assert!(mounted_rail(&app, card, wide).is_none(), "docked");
 
-        // Too narrow to dock: the rail floats in the pane's top-right
-        // corner, a narrow card where the floating toggle would be.
+        // Too narrow to dock: the content keeps the pane's whole width, and
+        // only the toggle, in its corner, stands for the open inspector.
         resize(&mut app, narrow);
-        assert!(app.pane_inspectors.is_railed(card));
-        let rail = mounted_rail(&app, card, narrow).expect("the rail is drawn");
-        assert!(
-            (narrow.width - (rail.x + rail.width))
-                <= app.card_trailing_gap(card) + CARD_PADDING + 0.5,
-            "at the pane's right edge: {rail:?}"
-        );
-        assert!(rail.width <= inspector_rail::RAIL_WIDTH, "{rail:?}");
-        assert!(
-            (rail.y - TOGGLE_INSET).abs() <= 0.5 && rail.height < narrow.height / 4.0,
-            "as tall as its marks, level with the toggle: {rail:?}"
-        );
-        assert!(mounted_toggle(&app, card, narrow).is_none());
+        assert!(app.pane_inspectors.is_deferred(card));
         assert_eq!(app.pane_inspector_layout(card), None);
+        assert!(app.pane_shows_inspector_toggle(card));
+        let toggle = mounted_toggle(&app, card, narrow).expect("the toggle is drawn");
+        assert!(
+            (narrow.width - (toggle.x + toggle.width))
+                <= app.card_trailing_gap(card) + CARD_PADDING + 0.5,
+            "at the pane's right edge: {toggle:?}"
+        );
+        assert!((toggle.y - TOGGLE_INSET).abs() <= 0.5, "{toggle:?}");
         assert!(!app.pane_content_inputs_blocked(card));
 
-        // Pressed, it expands the inspector over the content, which owns
-        // the keyboard while the rail stays laid out beneath it.
-        drop(app.update(Message::ExpandPaneInspector(card)));
+        // Pressed, it shows the inspector over the content, which owns the
+        // keyboard, without changing the pane's choice.
+        drop(app.update(Message::TogglePaneInspector(card)));
         app.settle_pane_inspectors();
         assert_eq!(
             app.pane_inspector_layout(card),
             Some(InspectorLayout::Overlay)
         );
+        assert!(app.pane_inspectors.is_expanded(card));
         assert!(mounted_toggle(&app, card, narrow).is_some());
-        assert!(
-            mounted_rail(&app, card, narrow).is_none(),
-            "covered, as the content is, the rail takes no focus"
-        );
         assert_eq!(app.saved_inspector_choices(), choices);
 
-        // Escape collapses it to the rail again.
+        // Escape defers it again.
         drop(app.update(Message::ClosePaneInspector(card)));
         app.settle_pane_inspectors();
         assert_eq!(app.pane_inspector_layout(card), None);
-        assert!(mounted_rail(&app, card, narrow).is_some());
-        assert!(mounted_toggle(&app, card, narrow).is_none());
+        assert!(app.pane_inspectors.is_deferred(card));
+        assert!(mounted_toggle(&app, card, narrow).is_some());
         assert_eq!(app.saved_inspector_choices(), choices);
 
-        // The inspector shortcut expands it too, as the rail is an open
-        // inspector, and pressed again collapses it as Escape does.
+        // The inspector shortcut shows it too, as it is an open inspector,
+        // and pressed again defers it as Escape does.
         drop(app.update(Message::ToggleContextInspector));
         app.settle_pane_inspectors();
         assert_eq!(
@@ -3298,17 +3156,17 @@ pub(super) mod tests {
         drop(app.update(Message::ToggleContextInspector));
         app.settle_pane_inspectors();
         assert_eq!(app.pane_inspector_layout(card), None);
-        assert!(app.pane_inspectors.is_railed(card));
+        assert!(app.pane_inspectors.is_deferred(card));
         assert_eq!(app.saved_inspector_choices(), choices);
 
-        // A command that reveals a section there expands the rail, and
-        // leaves the pane's choice alone too.
+        // A command that reveals a section there shows it over the
+        // content, and leaves the pane's choice alone too.
         drop(app.reveal_context_section(card, context_sections::Section::Problems));
         app.settle_pane_inspectors();
         assert!(app.pane_inspectors.is_expanded(card));
         drop(app.update(Message::ClosePaneInspector(card)));
         app.settle_pane_inspectors();
-        assert!(app.pane_inspectors.is_railed(card));
+        assert!(app.pane_inspectors.is_deferred(card));
         assert_eq!(app.saved_inspector_choices(), choices);
 
         // Widening docks the inspector as it was.
@@ -3317,35 +3175,31 @@ pub(super) mod tests {
             app.pane_inspector_layout(card),
             Some(InspectorLayout::Docked)
         );
-        assert!(mounted_rail(&app, card, wide).is_none());
         assert_eq!(app.saved_inspector_choices(), choices);
 
-        // Closed from over the content, it is closed: the floating toggle
-        // returns, and nothing docks once the pane widens.
+        // Closed from over the content with its toggle, it is closed, and
+        // nothing docks once the pane widens.
         resize(&mut app, narrow);
-        drop(app.update(Message::ExpandPaneInspector(card)));
+        drop(app.update(Message::TogglePaneInspector(card)));
         app.settle_pane_inspectors();
         drop(app.update(Message::TogglePaneInspector(card)));
         app.settle_pane_inspectors();
-        assert!(!app.pane_inspectors.is_railed(card));
-        assert!(mounted_rail(&app, card, narrow).is_none());
+        assert!(!app.pane_inspectors.is_deferred(card));
         assert!(mounted_toggle(&app, card, narrow).is_some());
 
         // Opened over the content from closed, Escape closes it again, as
-        // it was: no rail, and still closed once the pane widens. No rail
-        // lies beneath it either, so the content keeps its width.
+        // it was, and still closed once the pane widens.
         drop(app.update(Message::TogglePaneInspector(card)));
         app.settle_pane_inspectors();
         assert_eq!(
             app.pane_inspector_layout(card),
             Some(InspectorLayout::Overlay)
         );
-        assert!(!app.pane_inspectors.is_railed(card));
+        assert!(!app.pane_inspectors.is_deferred(card));
         drop(app.update(Message::ClosePaneInspector(card)));
         app.settle_pane_inspectors();
         assert!(!app.pane_inspectors.is_open(card));
-        assert!(!app.pane_inspectors.is_railed(card));
-        assert!(mounted_rail(&app, card, narrow).is_none());
+        assert!(!app.pane_inspectors.is_deferred(card));
         assert!(mounted_toggle(&app, card, narrow).is_some());
         assert!(app.saved_inspector_choices().closed.contains(&card));
         resize(&mut app, wide);

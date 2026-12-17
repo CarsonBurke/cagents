@@ -3411,27 +3411,27 @@ fn an_agent_on_its_background_work_is_reported_without_asking_for_the_user() {
 }
 
 #[test]
-fn the_inspector_reads_ready_only_once_no_subagent_is_at_work() {
+fn the_conversations_own_status_reads_ready_only_once_no_subagent_is_at_work() {
     let (mut runtime, _handle) = frame_cost::live_runtime(&[]);
     let snapshot = Arc::make_mut(&mut runtime.snapshot);
     snapshot.ready = true;
     snapshot.finished_at = Some(42);
     snapshot.subagents.push(native_child_fixture());
     assert_eq!(
-        runtime.inspector_status(),
+        runtime.own_conversation_status(),
         (Some(Icon::AgentWorking), "Subagent working".to_owned())
     );
     Arc::make_mut(&mut runtime.snapshot)
         .subagents
         .push(native_child_fixture());
-    assert_eq!(runtime.inspector_status().1, "Subagents working");
+    assert_eq!(runtime.own_conversation_status().1, "Subagents working");
     // Waiting on its own background work: the chat still spins on its tab,
     // so the inspector says what it waits on, with the same quiet glyph.
     let snapshot = Arc::make_mut(&mut runtime.snapshot);
     snapshot.subagents.truncate(1);
     snapshot.subagents[0].status = chat::ToolStatus::Waiting;
     assert_eq!(
-        runtime.inspector_status(),
+        runtime.own_conversation_status(),
         (
             Some(Icon::AgentBackground),
             "Subagent waiting on background work".to_owned()
@@ -3443,19 +3443,22 @@ fn the_inspector_reads_ready_only_once_no_subagent_is_at_work() {
     second.status = chat::ToolStatus::Waiting;
     Arc::make_mut(&mut runtime.snapshot).subagents.push(second);
     assert_eq!(
-        runtime.inspector_status().1,
+        runtime.own_conversation_status().1,
         "Subagents waiting on background work"
     );
     // The conversation's own turn outranks its subagents.
     Arc::make_mut(&mut runtime.snapshot).busy = true;
-    assert_eq!(runtime.inspector_status().0, Some(Icon::AgentWorking));
+    assert_eq!(
+        runtime.own_conversation_status().0,
+        Some(Icon::AgentWorking)
+    );
     // So does its own failure, which its tab still marks while a subagent's
     // transcript is open, whether the subagents wait or work.
     let snapshot = Arc::make_mut(&mut runtime.snapshot);
     snapshot.busy = false;
     snapshot.detail = "Turn failed".into();
     assert_eq!(
-        runtime.inspector_status(),
+        runtime.own_conversation_status(),
         (Some(Icon::Error), "Failed".to_owned())
     );
     assert_eq!(
@@ -3464,7 +3467,7 @@ fn the_inspector_reads_ready_only_once_no_subagent_is_at_work() {
     );
     Arc::make_mut(&mut runtime.snapshot).subagents[0].status = chat::ToolStatus::Running;
     assert_eq!(
-        runtime.inspector_status(),
+        runtime.own_conversation_status(),
         (Some(Icon::Error), "Failed".to_owned())
     );
     let snapshot = Arc::make_mut(&mut runtime.snapshot);
@@ -3473,12 +3476,15 @@ fn the_inspector_reads_ready_only_once_no_subagent_is_at_work() {
         child.status = chat::ToolStatus::Succeeded;
     }
     assert_eq!(
-        runtime.inspector_status(),
+        runtime.own_conversation_status(),
         (Some(Icon::Check), "Finished".to_owned())
     );
     let snapshot = Arc::make_mut(&mut runtime.snapshot);
     snapshot.finished_at = None;
-    assert_eq!(runtime.inspector_status(), (None, "Ready".to_owned()));
+    assert_eq!(
+        runtime.own_conversation_status(),
+        (None, "Ready".to_owned())
+    );
 }
 
 #[test]
@@ -7984,8 +7990,22 @@ fn inspector_toggle_clearance_keeps_transcript_rows_out_of_its_footprint() {
         }
     }
     let renderer = crate::app::tests::headless_renderer();
-    for width in [420.0, 720.0, 1440.0] {
-        let (app, card) = inspector_chat_fixture(width);
+    // Closed, and open but deferred in a pane too narrow to dock it, which
+    // floats the same toggle.
+    for (width, deferred) in [
+        (420.0, false),
+        (720.0, false),
+        (1440.0, false),
+        (600.0, true),
+    ] {
+        let (mut app, card) = inspector_chat_fixture(if deferred { 1600.0 } else { width });
+        if deferred {
+            app.open_pane_inspector_now(card);
+            drop(app.workspace.resize_viewport(width));
+            app.sync_pane_inspectors();
+            assert!(app.pane_inspectors.is_deferred(card));
+        }
+        assert!(app.pane_shows_inspector_toggle(card));
         let mut element = app.card_view(card, true, false);
         let (mut tree, node) = laid_out(&mut element, &renderer, iced::Size::new(width, 800.0));
         let bounds = operated(
@@ -8012,76 +8032,6 @@ fn inspector_toggle_clearance_keeps_transcript_rows_out_of_its_footprint() {
         assert_eq!(composer.x, (width - reading) / 2.0 + step::GAP_M);
         assert_eq!(composer.width, reading - 2.0 * step::GAP_M);
     }
-}
-
-/// A rail takes the toggle's place, so a railed chat keeps no clearance for
-/// a toggle it no longer floats: its rows run to the rail's edge.
-#[test]
-fn a_railed_chat_reserves_no_toggle_clearance() {
-    use iced::advanced::widget::{Operation, operation::Focusable};
-    struct Bounds {
-        rail_id: widget::Id,
-        row: Option<iced::Rectangle>,
-        rail: Option<iced::Rectangle>,
-    }
-    impl Operation for Bounds {
-        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
-            visit(self);
-        }
-        fn custom(
-            &mut self,
-            _: Option<&widget::Id>,
-            _: iced::Rectangle,
-            state: &mut dyn std::any::Any,
-        ) {
-            if let Some(policy) = state.downcast_mut::<virtualized::PlaceholderPolicy>() {
-                policy.wanted = Some(scroll::item_id("0-prompt"));
-            }
-        }
-        fn container(&mut self, id: Option<&widget::Id>, bounds: iced::Rectangle) {
-            if id == Some(&scroll::item_id("0-prompt")) {
-                self.row = Some(bounds);
-            }
-        }
-        fn focusable(
-            &mut self,
-            id: Option<&widget::Id>,
-            bounds: iced::Rectangle,
-            _: &mut dyn Focusable,
-        ) {
-            if id == Some(&self.rail_id) {
-                self.rail = Some(bounds);
-            }
-        }
-    }
-    let renderer = crate::app::tests::headless_renderer();
-    let width = 600.0;
-    let (mut app, card) = inspector_chat_fixture(1600.0);
-    app.open_pane_inspector_now(card);
-    drop(app.workspace.resize_viewport(width));
-    app.sync_pane_inspectors();
-    assert!(app.pane_inspectors.is_railed(card));
-    assert!(!app.pane_shows_inspector_toggle(card));
-    let mut element = app.card_view(card, true, false);
-    let (mut tree, node) = laid_out(&mut element, &renderer, iced::Size::new(width, 800.0));
-    let bounds = operated(
-        &mut element,
-        &mut tree,
-        &node,
-        &renderer,
-        Bounds {
-            rail_id: app.pane_inspector_rail_id(card),
-            row: None,
-            rail: None,
-        },
-    );
-    let row = bounds.row.expect("rendered first user row");
-    let rail = bounds.rail.expect("the rail");
-    let gap = rail.x - (row.x + row.width);
-    assert!(
-        (step::GAP_S - 0.1..crate::app::pane_inspector::TOGGLE_CLEARANCE).contains(&gap),
-        "{row:?} / {rail:?}"
-    );
 }
 
 /// The inspector's toggle ends the open header's action cluster, beside the

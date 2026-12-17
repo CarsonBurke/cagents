@@ -164,9 +164,6 @@ pub struct State {
     listed: Option<Arc<ConversationPullRequests>>,
     /// `listed` as shown: each pull request as the window last saw it.
     list: Option<Arc<ConversationPullRequests>>,
-    /// The daemon could not be asked for a list, and none has arrived. The
-    /// watch keeps trying.
-    lost: bool,
     /// The Work rows in the order they are shown: the work that changed
     /// most recently first, as of [`Self::sorted_at_unix_ms`]. Between
     /// sorts no row moves, so a list that fills in while GitHub answers
@@ -235,19 +232,6 @@ impl Slot {
     }
 }
 
-/// Where the inspected conversation's list is, for what its sections show
-/// in place of rows.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Phase {
-    /// Asked for, not yet arrived.
-    Reading,
-    /// Could not be asked for; asked again shortly.
-    Unavailable,
-    Listed,
-    /// Nothing has run the conversation yet, so it has no work to list.
-    Unstarted,
-}
-
 /// The work the user chose to show in each conversation they chose any in,
 /// so returning to one shows what they left it showing, in whichever pane
 /// shows it; until then an inspector shows the work where the conversation
@@ -285,7 +269,6 @@ impl State {
                     return;
                 }
                 self.revision = revision;
-                self.lost = false;
                 // A daemon that has only begun reading the conversation
                 // again, as after it restarts, names nothing yet. The list
                 // already held stays until that read says otherwise, so its
@@ -302,9 +285,6 @@ impl State {
                 conversation,
                 error,
             } => {
-                if self.conversation == Some(conversation) {
-                    self.lost = self.list.is_none();
-                }
                 tracing::debug!(%conversation, %error, "conversation pull requests unavailable")
             }
         }
@@ -657,17 +637,6 @@ impl State {
     /// Whether the Work section lists anything.
     pub(super) fn lists_work(&self) -> bool {
         self.rows().iter().any(|row| row.relation.worked_on()) || !self.worktrees().is_empty()
-    }
-
-    /// A list whose transcript has not been read yet, and so names
-    /// nothing, is still being read, not empty.
-    pub(crate) fn phase(&self) -> Phase {
-        match (&self.list, self.lost) {
-            (Some(list), _) if unread(list) => Phase::Reading,
-            (Some(_), _) => Phase::Listed,
-            (None, true) => Phase::Unavailable,
-            (None, false) => Phase::Reading,
-        }
     }
 }
 
@@ -2102,7 +2071,6 @@ mod tests {
         assert!(state.mentioned(false).is_empty(), "unless the settings ask");
         assert_eq!(state.mentioned(true).len(), 1);
         assert!(state.lists_work());
-        assert_eq!(state.phase(), Phase::Listed);
         // Another conversation's list is not this one's.
         state.update(
             listed(TerminalId::new(), 9, Vec::new(), true),
@@ -2113,35 +2081,28 @@ mod tests {
         assert!(state.retarget(Some(TerminalId::new())));
         assert!(state.rows().is_empty());
         assert!(!state.lists_work());
-        assert_eq!(state.phase(), Phase::Reading);
         assert!(state.retarget(None));
         assert!(state.conversation.is_none());
         assert!(!state.lists_work());
     }
 
     #[test]
-    fn a_list_is_read_then_listed_and_a_lost_watch_says_so_only_until_one_arrives() {
+    fn a_lost_watch_keeps_the_list_that_arrived() {
         let conversation = TerminalId::new();
         let mut state = State::default();
         state.retarget(Some(conversation));
-        assert_eq!(state.phase(), Phase::Reading);
-        let lost = || Watch::Lost {
-            conversation,
-            error: "refused".to_owned(),
-        };
-        state.update(lost(), &Observations::default());
-        assert_eq!(state.phase(), Phase::Unavailable);
         state.update(
-            listed(conversation, 1, Vec::new(), true),
+            listed(conversation, 1, vec![row(4, Relation::Created)], true),
             &Observations::default(),
         );
-        assert_eq!(state.phase(), Phase::Listed, "an empty list is listed");
-        // A list that arrived stays what was true when the watch is lost.
-        state.update(lost(), &Observations::default());
-        assert_eq!(state.phase(), Phase::Listed);
-        // Another conversation starts reading again.
-        state.retarget(Some(TerminalId::new()));
-        assert_eq!(state.phase(), Phase::Reading);
+        state.update(
+            Watch::Lost {
+                conversation,
+                error: "refused".to_owned(),
+            },
+            &Observations::default(),
+        );
+        assert!(state.lists_work(), "what arrived stays what was true");
     }
 
     #[test]
@@ -2174,61 +2135,12 @@ mod tests {
             &Observations::default(),
         );
         assert!(state.lists_work(), "the work it listed stays");
-        assert_eq!(state.phase(), Phase::Listed);
         // The read that follows is what replaces it, even when it finds none.
         state.update(
             listed(conversation, 2, Vec::new(), false),
             &Observations::default(),
         );
         assert!(!state.lists_work());
-        assert_eq!(state.phase(), Phase::Listed);
-    }
-
-    #[test]
-    fn a_list_from_an_unread_transcript_is_still_reading() {
-        let conversation = TerminalId::new();
-        let mut state = State::default();
-        state.retarget(Some(conversation));
-        let pending = |revision, rows| {
-            let Watch::Listed {
-                conversation,
-                revision,
-                list,
-                first,
-            } = listed(conversation, revision, rows, revision == 1)
-            else {
-                unreachable!()
-            };
-            Watch::Listed {
-                conversation,
-                revision,
-                list: Arc::new(ConversationPullRequests {
-                    issues: Vec::new(),
-                    transcript: TranscriptCoverage::Pending,
-                    ..(*list).clone()
-                }),
-                first,
-            }
-        };
-        // The daemon lists a conversation before it has read its transcript:
-        // that says nothing yet, so it is not "no work".
-        state.update(pending(1, Vec::new()), &Observations::default());
-        assert_eq!(state.phase(), Phase::Reading);
-        // What a partly read transcript named is shown while the rest is read.
-        state.update(
-            pending(2, vec![row(4, Relation::Created)]),
-            &Observations::default(),
-        );
-        assert_eq!(state.phase(), Phase::Listed);
-        state.update(
-            listed(conversation, 3, Vec::new(), false),
-            &Observations::default(),
-        );
-        assert_eq!(
-            state.phase(),
-            Phase::Listed,
-            "a read transcript with no work"
-        );
     }
 
     fn worktree(path: &str, pull_request: Option<u64>) -> ConversationWorktree {

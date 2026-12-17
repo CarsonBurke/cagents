@@ -6681,7 +6681,7 @@ fn dirty_close_restores_the_actual_underlying_modal_focus_target() {
 }
 
 #[test]
-fn a_narrow_pane_collapses_its_inspector_to_a_rail_that_expands_over_it_until_escape() {
+fn a_narrow_pane_defers_its_inspector_and_shows_it_over_the_content_until_escape() {
     let mut app = context_inspector_test_app(true);
     let card = app.workspace.focused().unwrap();
     let escape = || {
@@ -6707,15 +6707,15 @@ fn a_narrow_pane_collapses_its_inspector_to_a_rail_that_expands_over_it_until_es
     let _ = app.update(escape());
     assert!(app.pane_inspectors.is_open(card));
 
-    // Too narrow for both, the pane collapses it to its rail by itself.
+    // Too narrow for both, the pane defers it by itself.
     resize(&mut app, 500.0);
     assert!(app.pane_too_narrow(card));
     assert!(!app.pane_inspectors.is_open(card));
-    assert!(app.pane_inspectors.is_railed(card));
+    assert!(app.pane_inspectors.is_deferred(card));
     assert_eq!(app.pane_inspector_layout(card), None);
     assert!(!app.workspace_inputs_blocked());
 
-    // Expanded there, it covers the pane's content and Escape collapses it.
+    // Shown there, it covers the pane's content and Escape defers it again.
     let _ = app.update(Message::TogglePaneInspector(card));
     app.settle_pane_inspectors();
     assert_eq!(
@@ -6753,7 +6753,7 @@ fn a_narrow_pane_collapses_its_inspector_to_a_rail_that_expands_over_it_until_es
     app.settle_pane_inspectors();
     assert_eq!(app.pane_inspector_layout(card), None);
     assert!(!app.pane_content_inputs_blocked(card));
-    assert!(app.pane_inspectors.is_railed(card), "back on its rail");
+    assert!(app.pane_inspectors.is_deferred(card), "deferred again");
     resize(&mut app, 1600.0);
     assert!(app.pane_inspectors.is_open(card), "and docked once wide");
 }
@@ -13582,7 +13582,7 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
             .unwrap_or_default(),
         card_chrome: HashMap::new(),
         card_indices: card_index::CardIndex::default(),
-        place_index: inspector_activity::PlaceIndex::default(),
+        place_index: inspector_place::PlaceIndex::default(),
         palette: palette_ui::State::default(),
         commands: command_ui::Commands::default(),
         recently_closed: Vec::new(),

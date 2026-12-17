@@ -777,20 +777,12 @@ fn keys(entries: &[Entry<'_>]) -> Vec<String> {
 }
 
 impl Runtime {
-    /// What the conversation itself is doing, in the glyph and words its
-    /// status line uses, for the pane's inspector. Its subagents are listed
-    /// in the inspector's Agents section, though while they alone are at
-    /// work it says so rather than Ready.
-    pub(in crate::app) fn inspector_status(&self) -> (Option<Icon>, String) {
-        self.own_conversation_status()
-    }
-
     /// While a subagent's transcript is open, the main conversation's own
     /// work, a question for the reader, a usage limit or a failure is marked
     /// on the way back to it, since its transcript is not there to say so.
     /// What its subagents do is in their own rows, so it is not repeated
-    /// here. It is the status the inspector gives the conversation, so a
-    /// usage limit reads as one rather than as a bare error.
+    /// here. It is the conversation's own status, so a usage limit reads
+    /// as one rather than as a bare error.
     pub(super) fn parent_tab_state(&self) -> Option<(Icon, String)> {
         let (glyph, label) = self.own_conversation_status();
         match glyph? {
