@@ -617,9 +617,11 @@ impl Shared {
                 .is_some_and(|read_at| read_at.elapsed() < READ_WINDOW)
     }
 
-    /// A departing window stops the fast cadence immediately. Keep explicit
-    /// refresh requests and failure backoff intact, and reuse the last answer
-    /// until its new interval expires rather than polling once more on detach.
+    /// A departing window stops the fast cadence immediately. Keep requested
+    /// polls and failure backoff intact here, and reuse the last answer
+    /// until its new interval expires rather than polling once more on
+    /// detach. A window starting to watch, through `watch`, also brings
+    /// failing polls forward, in `retry_failed_polls`.
     fn set_watching(&mut self, watching: bool) {
         if self.watching == watching {
             return;
@@ -712,11 +714,12 @@ impl Shared {
     /// starts watching the board: someone coming back to look is the moment
     /// an outage that has ended should stop showing, and the interval keeps
     /// a window that comes and goes from asking a failing GitHub more often
-    /// than a watched board polls a healthy one. A rate limit keeps its
-    /// reset, which GitHub named.
+    /// than a watched board polls a healthy one. A rate limit is not a
+    /// failure here: it clears `failures` and waits for the reset GitHub
+    /// named.
     fn retry_failed_polls(&mut self) {
         for tracked in self.projects.values_mut() {
-            if tracked.failures == 0 || tracked.paused() || tracked.forge == Forge::NotGitHub {
+            if tracked.failures == 0 || tracked.forge == Forge::NotGitHub {
                 continue;
             }
             if let Some(last) = tracked.last_poll {
@@ -3266,7 +3269,7 @@ mod tests {
     /// watched interval after its last attempt, however far its backoff had
     /// grown, but never ahead of a rate limit's reset or a healthy deadline.
     #[test]
-    fn a_window_coming_to_look_retries_a_failing_poll_but_not_a_rate_limit() {
+    fn a_window_coming_to_look_retries_a_failing_poll_and_leaves_a_rate_limit_to_its_reset() {
         let handle = polling_handle();
         let mut shared = handle.shared();
         let last = Instant::now() - forge::WATCHED_INTERVAL;
@@ -3276,6 +3279,8 @@ mod tests {
         failing.next_poll = last + forge::interval(true, 6);
         let limited = shared.track(Path::new("/fixture/limited"), "limited", 1, None);
         limited.last_poll = Some(last);
+        // As `poll_failed` leaves a rate-limited project: no failures, paused.
+        limited.failures = 0;
         limited.paused_until = Some(crate::github::polling::now() + 600);
         limited.next_poll = pause_ends(limited.paused_until.unwrap());
         let limited_deadline = limited.next_poll;
@@ -3433,7 +3438,8 @@ mod tests {
             tracked.next_poll
         };
         // watch() settles the initial board before registering its watch.
-        // Focus changes reconnect this way; they are not explicit refreshes.
+        // Settling and `set_watching` alone keep the backoff; `watch()` then
+        // brings it forward in `retry_failed_polls`, tested separately.
         handle.settle(&selected, false, handle.shared());
         {
             let mut shared = handle.shared();

@@ -557,7 +557,7 @@ cagents work --all                # every open project
 cagents work --project redact     # one project, by name or path
 cagents work --column in-review   # one column
 cagents work --limit 0            # every card
-cagents work --fresh              # rescan and poll GitHub first, up to 20 s
+cagents work --fresh              # rescan and poll GitHub first, up to 30 s
 cagents work --json               # the cards listed, as JSON, with their projects and scope
 cagents work --fields card,column # only these fields of each card, as JSON
 ```

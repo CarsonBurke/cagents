@@ -653,6 +653,8 @@ impl State {
             Action::Pin(card, column) => {
                 self.item(&card)?;
                 self.close_card_menu(&card);
+                // A new choice supersedes the warning about an earlier one.
+                self.error = None;
                 let effect = if let Some(pin) = self
                     .pins
                     .get_mut(&card)
@@ -3093,6 +3095,33 @@ mod tests {
                 format!("Pull requests for project-01 could not be read: {RATE_LIMIT}"),
             ],
         );
+    }
+
+    #[test]
+    fn a_failed_pins_warning_lasts_until_the_next_choice() {
+        let mut state = State::default();
+        connected(&mut state, 1, rate_limited(2));
+        let card = CardRef::of(&state.board.as_ref().unwrap().items[0]);
+        let Some(Effect::Pin { ticket, .. }) =
+            state.update(Action::Pin(card.clone(), Some(Column::Stale)))
+        else {
+            panic!("pin")
+        };
+        state.update(Action::Pinned(
+            ticket,
+            Err("The daemon did not save the pin".into()),
+        ));
+        assert_eq!(
+            state.error.as_deref(),
+            Some("The daemon did not save the pin")
+        );
+        let Some(Effect::Pin { ticket, .. }) = state.update(Action::Pin(card, Some(Column::Stale)))
+        else {
+            panic!("pin again")
+        };
+        assert!(state.error.is_none(), "choosing again clears the warning");
+        state.update(Action::Pinned(ticket, Ok(state.version.clone().unwrap())));
+        assert!(state.error.is_none());
     }
 
     #[test]

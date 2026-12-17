@@ -112,7 +112,7 @@ impl Context {
         if scoped && matches!(purpose, Purpose::Mutation) {
             // A mutation binds its connection to the window's own session,
             // which the daemon then answers as that session. Work's reads
-            // (Board/Refresh/WatchWork) intentionally stay open even for an
+            // (Board/WatchWork) intentionally stay open even for an
             // invalid or empty inherited scope, matching the CLI's policy.
             client
                 .authenticate(self.authority.clone())
