@@ -67,6 +67,10 @@ depends_post = ["doctor"]
 description = "Report missing prerequisites and whether the build host answers"
 run = "scripts/doctor"
 
+[tasks."prune:worktrees"]
+description = "Preview or safely prune clean merged Git worktrees and local branches (pass --apply to remove)"
+run = "scripts/prune-worktrees"
+
 # Development ----------------------------------------------------------------
 # The runner builds the matched CLI, UI and daemon through the build gate and
 # runs them as the isolated development instance. `raw` keeps the terminal

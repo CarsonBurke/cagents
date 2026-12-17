@@ -1,0 +1,473 @@
+#!/usr/bin/python3
+"""Safely prune stale linked Git worktrees and merged local branches.
+
+By default this script performs a dry run and reports what it would remove and
+why every other worktree or branch stays. Pass --apply to remove eligible
+worktrees, branches, and stale Git worktree admin records.
+
+A linked worktree is eligible for removal only when ALL of the following hold:
+- it is not the primary checkout, the current working tree, or listed with
+  --keep;
+- it is not locked and not one of the repository's reserved infrastructure
+  checkouts (.worktrees/main-build-sentinel*, .worktrees/prebuild-release*,
+  .worktrees/.prebuild, .worktrees/.install-local, .worktrees/gh-pr-status*,
+  .worktrees/cev-*);
+- it has no staged, unstaged, or untracked files and no active merge, rebase,
+  cherry-pick, revert, or bisect state; and
+- its HEAD is already an ancestor of --base (default: origin/main, falling
+  back to main), OR --include-gone is passed and its checked-out branch tracks
+  a deleted upstream ([gone], as after a GitHub squash merge).
+
+A local branch is eligible for deletion only when it is not protected
+(main, master, the --base branch, or --keep-branch), is not checked out in any
+remaining worktree, and is either an ancestor of --base or (with
+--include-gone) tracks a deleted upstream ([gone]).
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+from dataclasses import asdict, dataclass
+from pathlib import Path
+
+RESERVED_WORKTREE_NAMES = (
+    re.compile(r"^main-build-sentinel(?:$|[-.])"),
+    re.compile(r"^prebuild-release(?:$|[-.])"),
+    re.compile(r"^\.prebuild$"),
+    re.compile(r"^\.install-local$"),
+    re.compile(r"^gh-pr-status(?:$|[-.])"),
+    re.compile(r"^cev-"),
+)
+PROTECTED_BRANCHES = frozenset({"main", "master"})
+IN_PROGRESS_MARKERS = (
+    "MERGE_HEAD",
+    "REBASE_HEAD",
+    "CHERRY_PICK_HEAD",
+    "REVERT_HEAD",
+    "BISECT_LOG",
+    "rebase-merge",
+    "rebase-apply",
+)
+
+
+@dataclass(frozen=True)
+class WorktreeRecord:
+    path: Path
+    head: str | None
+    branch: str | None
+    bare: bool
+    locked: bool
+    prunable: bool
+
+
+@dataclass(frozen=True)
+class WorktreeDecision:
+    path: str
+    branch: str | None
+    action: str  # "remove" | "keep"
+    reason: str
+
+
+@dataclass(frozen=True)
+class BranchDecision:
+    branch: str
+    action: str  # "delete" | "keep"
+    reason: str
+
+
+def run_git(repo: Path, *args: str, check: bool = False) -> subprocess.CompletedProcess[str]:
+    result = subprocess.run(
+        ["git", "--no-optional-locks", "-C", str(repo), *args],
+        capture_output=True,
+        text=True,
+        stdin=subprocess.DEVNULL,
+    )
+    if check and result.returncode != 0:
+        detail = result.stderr.strip() or result.stdout.strip() or f"exit {result.returncode}"
+        raise RuntimeError(f"git {' '.join(args)} failed: {detail}")
+    return result
+
+
+def resolve_repo_root(repo: Path) -> Path:
+    top = run_git(repo, "rev-parse", "--show-toplevel", check=True).stdout.strip()
+    return Path(os.path.realpath(top))
+
+
+def resolve_common_dir(repo: Path) -> Path:
+    raw = run_git(repo, "rev-parse", "--git-common-dir", check=True).stdout.strip()
+    path = Path(raw)
+    if not path.is_absolute():
+        path = repo / path
+    return Path(os.path.realpath(path))
+
+
+def resolve_base_ref(repo: Path, requested: str | None) -> str:
+    candidates = [requested] if requested else ["origin/main", "main", "origin/master", "master"]
+    for ref in candidates:
+        assert ref is not None
+        if run_git(repo, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}").returncode == 0:
+            return ref
+    if requested:
+        raise RuntimeError(f"Base ref {requested!r} does not resolve to a commit")
+    raise RuntimeError("Could not resolve a default base ref (tried origin/main, main, origin/master, master)")
+
+
+def parse_worktrees(repo: Path) -> list[WorktreeRecord]:
+    out = run_git(repo, "worktree", "list", "--porcelain", check=True).stdout
+    records: list[WorktreeRecord] = []
+    current: dict[str, object] = {}
+
+    def flush() -> None:
+        if not current:
+            return
+        raw_path = str(current["worktree"])
+        path = Path(os.path.realpath(raw_path)) if os.path.exists(raw_path) else Path(os.path.abspath(raw_path))
+        branch = current.get("branch")
+        if isinstance(branch, str) and branch.startswith("refs/heads/"):
+            branch = branch.removeprefix("refs/heads/")
+        records.append(
+            WorktreeRecord(
+                path=path,
+                head=current.get("HEAD") if isinstance(current.get("HEAD"), str) else None,
+                branch=branch if isinstance(branch, str) else None,
+                bare=bool(current.get("bare", False)),
+                locked=bool(current.get("locked", False)),
+                prunable=bool(current.get("prunable", False)),
+            )
+        )
+        current.clear()
+
+    for line in out.splitlines():
+        if not line:
+            flush()
+            continue
+        if line.startswith("worktree "):
+            current["worktree"] = line.removeprefix("worktree ")
+        elif line.startswith("HEAD "):
+            current["HEAD"] = line.removeprefix("HEAD ")
+        elif line.startswith("branch "):
+            current["branch"] = line.removeprefix("branch ")
+        elif line == "bare":
+            current["bare"] = True
+        elif line == "locked" or line.startswith("locked "):
+            current["locked"] = True
+        elif line == "prunable" or line.startswith("prunable "):
+            current["prunable"] = True
+    flush()
+    return records
+
+
+def is_reserved_worktree(path: Path, primary: Path) -> bool:
+    worktrees_dir = primary / ".worktrees"
+    try:
+        rel = path.relative_to(worktrees_dir)
+    except ValueError:
+        return False
+    if not rel.parts:
+        return False
+    top_name = rel.parts[0]
+    return any(pattern.search(top_name) for pattern in RESERVED_WORKTREE_NAMES)
+
+
+def worktree_git_dir(path: Path) -> Path | None:
+    result = run_git(path, "rev-parse", "--git-dir")
+    if result.returncode != 0:
+        return None
+    raw = Path(result.stdout.strip())
+    if not raw.is_absolute():
+        raw = path / raw
+    return raw
+
+
+def has_in_progress_git_op(path: Path) -> bool:
+    git_dir = worktree_git_dir(path)
+    if git_dir is None:
+        return True
+    return any((git_dir / marker).exists() for marker in IN_PROGRESS_MARKERS)
+
+
+def is_clean_worktree(path: Path) -> bool:
+    result = run_git(path, "status", "--porcelain=v1", "--untracked-files=normal")
+    return result.returncode == 0 and result.stdout == ""
+
+
+def is_ancestor(repo: Path, commit: str, base_ref: str) -> bool:
+    return run_git(repo, "merge-base", "--is-ancestor", commit, base_ref).returncode == 0
+
+
+def local_branch_tracks(repo: Path) -> dict[str, tuple[str, str]]:
+    """Map local branch name -> (commit_sha, upstream_track_short)."""
+    out = run_git(
+        repo,
+        "for-each-ref",
+        "--format=%(refname:short)\t%(objectname)\t%(upstream:track)",
+        "refs/heads",
+        check=True,
+    ).stdout
+    branches: dict[str, tuple[str, str]] = {}
+    for line in out.splitlines():
+        if not line:
+            continue
+        parts = line.split("\t")
+        name = parts[0]
+        sha = parts[1] if len(parts) > 1 else ""
+        track = parts[2] if len(parts) > 2 else ""
+        branches[name] = (sha, track)
+    return branches
+
+
+def plan_prune(
+    repo: Path,
+    base_ref: str,
+    cwd: Path,
+    keep_paths: set[Path],
+    keep_branches: set[str],
+    include_gone: bool,
+) -> tuple[list[WorktreeDecision], list[BranchDecision], list[str]]:
+    records = parse_worktrees(repo)
+    if not records:
+        return [], [], []
+    primary = records[0].path
+    branches = local_branch_tracks(repo)
+
+    worktree_decisions: list[WorktreeDecision] = []
+    prunable_admin: list[str] = []
+    kept_branches_in_use: set[str] = set()
+
+    for index, record in enumerate(records):
+        if record.prunable or not record.path.exists():
+            prunable_admin.append(str(record.path))
+            continue
+
+        if index == 0 or record.bare:
+            worktree_decisions.append(WorktreeDecision(str(record.path), record.branch, "keep", "primary"))
+            if record.branch:
+                kept_branches_in_use.add(record.branch)
+            continue
+
+        if cwd == record.path or record.path in cwd.parents:
+            worktree_decisions.append(WorktreeDecision(str(record.path), record.branch, "keep", "current"))
+            if record.branch:
+                kept_branches_in_use.add(record.branch)
+            continue
+
+        if record.path in keep_paths:
+            worktree_decisions.append(WorktreeDecision(str(record.path), record.branch, "keep", "kept"))
+            if record.branch:
+                kept_branches_in_use.add(record.branch)
+            continue
+
+        if record.locked:
+            worktree_decisions.append(WorktreeDecision(str(record.path), record.branch, "keep", "locked"))
+            if record.branch:
+                kept_branches_in_use.add(record.branch)
+            continue
+
+        if is_reserved_worktree(record.path, primary):
+            worktree_decisions.append(WorktreeDecision(str(record.path), record.branch, "keep", "reserved"))
+            if record.branch:
+                kept_branches_in_use.add(record.branch)
+            continue
+
+        if has_in_progress_git_op(record.path):
+            worktree_decisions.append(WorktreeDecision(str(record.path), record.branch, "keep", "in-progress"))
+            if record.branch:
+                kept_branches_in_use.add(record.branch)
+            continue
+
+        if not is_clean_worktree(record.path):
+            worktree_decisions.append(WorktreeDecision(str(record.path), record.branch, "keep", "dirty"))
+            if record.branch:
+                kept_branches_in_use.add(record.branch)
+            continue
+
+        if not record.head:
+            worktree_decisions.append(WorktreeDecision(str(record.path), record.branch, "keep", "unknown-head"))
+            if record.branch:
+                kept_branches_in_use.add(record.branch)
+            continue
+
+        if is_ancestor(repo, record.head, base_ref):
+            worktree_decisions.append(WorktreeDecision(str(record.path), record.branch, "remove", f"merged into {base_ref}"))
+            continue
+
+        if include_gone and record.branch and branches.get(record.branch, ("", ""))[1] == "[gone]":
+            worktree_decisions.append(WorktreeDecision(str(record.path), record.branch, "remove", "upstream gone"))
+            continue
+
+        worktree_decisions.append(WorktreeDecision(str(record.path), record.branch, "keep", "unmerged"))
+        if record.branch:
+            kept_branches_in_use.add(record.branch)
+
+    base_branch_name = base_ref.removeprefix("origin/").removeprefix("refs/heads/")
+    protected = PROTECTED_BRANCHES | {base_branch_name} | keep_branches
+
+    branch_decisions: list[BranchDecision] = []
+    for name in sorted(branches):
+        sha, track = branches[name]
+        if name in protected:
+            branch_decisions.append(BranchDecision(name, "keep", "protected"))
+        elif name in kept_branches_in_use:
+            branch_decisions.append(BranchDecision(name, "keep", "checked out"))
+        elif sha and is_ancestor(repo, sha, base_ref):
+            branch_decisions.append(BranchDecision(name, "delete", f"merged into {base_ref}"))
+        elif include_gone and track == "[gone]":
+            branch_decisions.append(BranchDecision(name, "delete", "upstream gone"))
+        else:
+            branch_decisions.append(BranchDecision(name, "keep", "unmerged"))
+
+    return worktree_decisions, branch_decisions, prunable_admin
+
+
+def apply_prune(
+    repo: Path,
+    worktrees: list[WorktreeDecision],
+    branches: list[BranchDecision],
+    prunable_admin: list[str],
+) -> None:
+    for item in worktrees:
+        if item.action != "remove":
+            continue
+        # Double-check cleanliness immediately before removal so concurrent edits are never lost.
+        path = Path(item.path)
+        if not path.exists():
+            continue
+        if has_in_progress_git_op(path) or not is_clean_worktree(path):
+            raise RuntimeError(f"Refusing to remove {item.path}: worktree became dirty before removal")
+        run_git(repo, "worktree", "remove", str(path), check=True)
+
+    if prunable_admin or any(item.action == "remove" for item in worktrees):
+        run_git(repo, "worktree", "prune", check=True)
+
+    for item in branches:
+        if item.action != "delete":
+            continue
+        flag = "-d" if item.reason.startswith("merged into ") else "-D"
+        run_git(repo, "branch", flag, item.branch, check=True)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Safely prune stale clean linked Git worktrees and merged local branches (dry-run by default)."
+    )
+    parser.add_argument(
+        "--repository",
+        type=Path,
+        default=None,
+        help="Path inside the Git repository to inspect (default: current directory).",
+    )
+    parser.add_argument(
+        "--base",
+        default=None,
+        help="Base ref to test merge ancestry against (default: origin/main, else main).",
+    )
+    parser.add_argument(
+        "--apply",
+        action="store_true",
+        help="Actually remove eligible worktrees, branches, and stale admin metadata (default: dry run).",
+    )
+    parser.add_argument(
+        "--include-gone",
+        action="store_true",
+        help="Also prune clean worktrees and branches whose upstream branch was deleted ([gone]).",
+    )
+    parser.add_argument(
+        "--keep",
+        action="append",
+        default=[],
+        help="Worktree path to never prune (repeatable).",
+    )
+    parser.add_argument(
+        "--keep-branch",
+        action="append",
+        default=[],
+        help="Local branch name to never delete (repeatable).",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Print the plan/result as JSON.",
+    )
+    parser.add_argument(
+        "--verbose",
+        action="store_true",
+        help="Also print kept worktrees and branches with their reasons.",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    start_dir = Path(os.path.realpath(args.repository or Path.cwd()))
+    cwd = Path(os.path.realpath(Path.cwd()))
+    try:
+        repo = resolve_repo_root(start_dir)
+        # Ensure common dir is reachable for sanity.
+        resolve_common_dir(repo)
+        base_ref = resolve_base_ref(repo, args.base)
+        keep_paths = {Path(os.path.realpath(p)) for p in args.keep}
+        keep_branches = set(args.keep_branch)
+        worktrees, branches, prunable_admin = plan_prune(
+            repo=repo,
+            base_ref=base_ref,
+            cwd=cwd,
+            keep_paths=keep_paths,
+            keep_branches=keep_branches,
+            include_gone=args.include_gone,
+        )
+        if args.apply:
+            apply_prune(repo, worktrees, branches, prunable_admin)
+    except RuntimeError as error:
+        print(f"prune-worktrees: {error}", file=sys.stderr)
+        return 1
+
+    if args.json:
+        payload = {
+            "applied": args.apply,
+            "base": base_ref,
+            "worktrees": [asdict(item) for item in worktrees],
+            "branches": [asdict(item) for item in branches],
+            "prunable_admin": prunable_admin,
+        }
+        print(json.dumps(payload, indent=2))
+        return 0
+
+    verb = "Removed" if args.apply else "Would remove"
+    branch_verb = "Deleted" if args.apply else "Would delete"
+    removed_wt = [item for item in worktrees if item.action == "remove"]
+    deleted_br = [item for item in branches if item.action == "delete"]
+
+    for item in removed_wt:
+        label = f"{item.path} ({item.branch})" if item.branch else item.path
+        print(f"{verb} worktree: {label} [{item.reason}]")
+    for path in prunable_admin:
+        print(f"{'Pruned' if args.apply else 'Would prune'} stale worktree record: {path}")
+    for item in deleted_br:
+        print(f"{branch_verb} branch: {item.branch} [{item.reason}]")
+
+    if args.verbose:
+        for item in worktrees:
+            if item.action == "keep":
+                label = f"{item.path} ({item.branch})" if item.branch else item.path
+                print(f"Keep worktree: {label} [{item.reason}]")
+        for item in branches:
+            if item.action == "keep":
+                print(f"Keep branch: {item.branch} [{item.reason}]")
+
+    if not removed_wt and not deleted_br and not prunable_admin:
+        print(f"Nothing to prune against {base_ref}.")
+    elif not args.apply:
+        print(
+            f"Dry run complete against {base_ref}: "
+            f"{len(removed_wt)} worktree(s), {len(deleted_br)} branch(es), "
+            f"{len(prunable_admin)} stale record(s). Re-run with --apply to remove."
+        )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
