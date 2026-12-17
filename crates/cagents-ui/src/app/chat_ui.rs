@@ -2324,6 +2324,9 @@ pub(super) struct State {
     pub(super) pending_queue_checkpoints: HashSet<(CardId, ExitedQueueKey)>,
     /// An authenticated exit can be delivered before its start installs the runtime.
     completed_queues: HashMap<CardId, PendingCompletedChatQueues>,
+    /// The chats whose docked queue the reader folded, so that each action
+    /// checks only them for a queue that has since emptied.
+    folded_queues: HashSet<Target>,
     /// What the reader confirmed a card's close discards, for the
     /// conversation the question was about, so that close keeps no more
     /// than the rest to bring back.
@@ -2429,6 +2432,7 @@ impl Default for State {
             restored_queues: HashMap::new(),
             pending_queue_checkpoints: HashSet::new(),
             completed_queues: HashMap::new(),
+            folded_queues: HashSet::new(),
             confirmed_losses: HashMap::new(),
             sending_on_close: HashMap::new(),
             draft_deliveries: HashMap::new(),
@@ -6126,6 +6130,34 @@ impl Runtime {
             .collect()
     }
 
+    /// Opens the queue if it is folded and has emptied, so the next message
+    /// is not hidden as it arrives.
+    fn unfold_emptied_queue(&mut self) {
+        if self.queue_collapsed && self.queue_is_empty() {
+            self.queue_collapsed = false;
+        }
+    }
+
+    /// Whether the queue docked on the composer has no row: the same
+    /// sources [`Self::queue_view`] lists, in the same way.
+    fn queue_is_empty(&self) -> bool {
+        self.snapshot
+            .queued_messages
+            .iter()
+            .all(|queued| self.queue_taken_back(&queued.id))
+            && self
+                .commands
+                .unconfirmed()
+                .iter()
+                .all(|unconfirmed| unconfirmed.outgoing.in_transcript())
+            && self
+                .commands
+                .accepted()
+                .chain(self.commands.unsent())
+                .all(|outgoing| outgoing.in_transcript())
+            && self.followups.is_empty()
+    }
+
     fn queue_taken_back(&self, id: &str) -> bool {
         self.taken_back.iter().any(|taken| taken == id)
             || self
@@ -9575,11 +9607,6 @@ impl Runtime {
         });
         self.scroll_memory.retain_children(&snapshot.subagents);
         self.settle_recalls(&snapshot);
-        // A queue folded while it held messages opens again once it holds
-        // none, so the next ones are not hidden as they arrive.
-        if snapshot.queued_messages.is_empty() && self.followups.is_empty() {
-            self.queue_collapsed = false;
-        }
         if self.settle_commands(&snapshot, true) {
             self.prepare_local_prompt();
         }
@@ -10052,6 +10079,7 @@ impl Runtime {
             .map(|item| (item.id.clone(), ChangeToken::of(&item.content)));
         self.snapshot = snapshot;
         self.mark_snapshot_synced();
+        self.unfold_emptied_queue();
         drop(retired_metadata);
         self.presentation_evicted = false;
         tracing::trace!(target: "cagents::memory", process_id = std::process::id(), owner = "chat_runtime", chat_id = %self.session.id, resident_bytes = self.snapshot.transcript_bytes(), cache_entries = self.cache.len(), exposed_presentation_bytes = self.cache.values().map(CachedItem::retained_bytes).sum::<usize>());
@@ -20871,7 +20899,28 @@ impl Cagents {
         {
             return open;
         }
-        self.apply_chat_ui_action(action)
+        let task = self.apply_chat_ui_action(action);
+        self.unfold_emptied_queues();
+        task
+    }
+
+    /// Opens each folded queue that has emptied, whatever emptied it: the
+    /// provider's listing, a take-back or a send, so that the next message
+    /// is not hidden as it arrives.
+    fn unfold_emptied_queues(&mut self) {
+        if self.chat_ui.folded_queues.is_empty() {
+            return;
+        }
+        let folded = std::mem::take(&mut self.chat_ui.folded_queues);
+        self.chat_ui.folded_queues = folded
+            .into_iter()
+            .filter(|target| {
+                self.chat_runtime_mut(*target).is_some_and(|runtime| {
+                    runtime.unfold_emptied_queue();
+                    runtime.queue_collapsed
+                })
+            })
+            .collect();
     }
 
     pub(super) fn keep_automation_composer_edit(
@@ -24372,6 +24421,11 @@ impl Cagents {
             Action::ToggleQueue(target) => {
                 if let Some(runtime) = self.chat_runtime_mut(target) {
                     runtime.queue_collapsed = !runtime.queue_collapsed;
+                    if runtime.queue_collapsed {
+                        self.chat_ui.folded_queues.insert(target);
+                    } else {
+                        self.chat_ui.folded_queues.remove(&target);
+                    }
                 }
                 return Task::none();
             }

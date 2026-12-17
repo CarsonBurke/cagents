@@ -3649,6 +3649,35 @@ fn a_folded_queue_opens_once_it_empties() {
     assert!(!chat_runtime(&app, card).queue_collapsed);
 }
 
+/// The fold follows every row the queue lists, not the provider's listing
+/// alone: a listing gone empty leaves a queue folded while a message of its
+/// own remains, and taking that one back opens it with no listing to say so.
+#[test]
+fn a_folded_queue_stays_folded_while_any_row_remains_and_opens_when_the_last_goes() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let (card, target, handle) = provider_queue(&mut app, vec![provider_message("a", "alpha")]);
+    app.chat_runtime_mut(target)
+        .unwrap()
+        .followups
+        .push(followup(7, "held here", &[]));
+    drop(app.handle_chat_ui(Action::ToggleQueue(target)));
+    assert!(chat_runtime(&app, card).queue_collapsed);
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.queued_messages.clear();
+    });
+    assert!(
+        chat_runtime(&app, card).queue_collapsed,
+        "a row is still listed"
+    );
+    drop(app.handle_chat_ui(Action::TakeBackQueued(target, Some(QueueEntry::Local(7)))));
+    let runtime = chat_runtime(&app, card);
+    assert!(runtime.followups.is_empty());
+    assert!(
+        !runtime.queue_collapsed,
+        "the next message shows as it arrives"
+    );
+}
+
 /// What can't come back stays queued: a message already with the agent,
 /// one too large to edit here, and one already on its way back, which is
 /// not asked for twice. A refused one stays too, and the rest still come.

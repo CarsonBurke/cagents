@@ -9934,6 +9934,7 @@ impl Runtime {
                     .collect(),
             });
         }
+        debug_assert_eq!(rows.is_empty(), self.queue_is_empty());
         if rows.is_empty() {
             return None;
         }
