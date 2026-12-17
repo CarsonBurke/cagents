@@ -550,8 +550,8 @@ impl State {
             return self.address_display.text(label).into_owned();
         }
         let linked_hint = self.linked_home_hint(account);
-        if let Some(email) = account.email(&self.registry) {
-            let email = self.display_address(email);
+        if let Some(address) = account.email(&self.registry) {
+            let email = self.display_address(address);
             // A login whose records disagree is named by both.
             let email = match account
                 .usage()
@@ -563,7 +563,14 @@ impl State {
                 Some(other) => format!("{email} or {}", self.display_address(other)),
                 None => email.into_owned(),
             };
-            if let Some(hint) = linked_hint {
+            // The address names the login. Where the home lives tells it
+            // apart only from another of the provider's logins with the
+            // same address.
+            if let Some(hint) = linked_hint
+                && self.of(account.account.provider).any(|other| {
+                    other.id != account.id && other.email(&self.registry) == Some(address)
+                })
+            {
                 return format!("{hint} · {email}");
             }
             return email;
@@ -1405,11 +1412,15 @@ impl AccountState {
                         UsageStatus::Ok | UsageStatus::Warning | UsageStatus::Limited
                     ) =>
             {
-                // A warning from elsewhere is not this model's: its own
-                // allowance stands apart, and its figure speaks for it.
+                // The provider's verdict is about the account as a whole,
+                // which means the window it leads with. Any other window
+                // speaks for itself by its own figure: a week with 80% left
+                // is not running low because the session is. Nor is a
+                // model's own allowance, which stands apart.
                 let status = summary_status(snapshot, now);
                 let status = if status == UsageStatus::Warning
-                    && window.kind == account::WindowKind::Scoped
+                    && (window.kind == account::WindowKind::Scoped
+                        || lead_window(snapshot, now).is_none_or(|lead| lead != window))
                 {
                     UsageStatus::Ok
                 } else {
@@ -12592,7 +12603,7 @@ mod app_tests {
         let reported_alias = app.account_ui.display_address(reported).into_owned();
         assert_eq!(
             app.account_label(&id).as_deref(),
-            Some(format!("home-0 · {expected_alias}").as_str())
+            Some(expected_alias.as_str())
         );
         assert_eq!(
             app.account_ui.login_conflict(state),
@@ -12631,7 +12642,7 @@ mod app_tests {
         let state = app.account_ui.account(&id).unwrap();
         assert_eq!(
             app.account_label(&id).as_deref(),
-            Some(format!("home-0 · {expected_alias} or {other_alias}").as_str()),
+            Some(format!("{expected_alias} or {other_alias}").as_str()),
         );
         assert_eq!(
             app.account_ui.login_conflict(state),
@@ -12640,6 +12651,28 @@ mod app_tests {
                 other: other_alias,
             }),
         );
+    }
+
+    #[test]
+    fn a_linked_login_is_named_by_its_home_only_beside_another_with_its_address() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut app = context_inspector_test_app(false);
+        let logins = linked_logins(
+            &mut app,
+            directory.path(),
+            &[
+                "shared@example.com",
+                "shared@example.com",
+                "own@example.com",
+            ],
+        );
+        let name = |index: usize| {
+            app.account_ui
+                .display_name(app.account_ui.account(&logins[index].1).unwrap())
+        };
+        assert_eq!(name(0), "home-0 · shared@example.com");
+        assert_eq!(name(1), "home-1 · shared@example.com");
+        assert_eq!(name(2), "own@example.com");
     }
 
     #[test]
@@ -12669,10 +12702,9 @@ mod app_tests {
         // The CLI's own login is named by its address, so no line beneath
         // it says where it lives.
         assert_eq!(app.account_ui.account_origin(&system), None);
-        assert_eq!(
-            app.account_ui.display_name(state),
-            "home-0 · expected@example.com"
-        );
+        // The address alone names a linked login the provider has only
+        // once.
+        assert_eq!(app.account_ui.display_name(state), "expected@example.com");
         let conflict = app.account_ui.login_conflict(state).unwrap();
         assert_eq!(conflict.label(), "Login changed");
         assert!(conflict.detail().contains("Added as expected@example.com"));

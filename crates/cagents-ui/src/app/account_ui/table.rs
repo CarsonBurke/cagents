@@ -1513,9 +1513,9 @@ fn problem_cell<'a>(problem: Problem) -> Element<'a, Message> {
         .into()
 }
 
-/// A meter: what is left of a window, the bar of it in the tone of how low
-/// it runs, and when it resets or, where its forecast has it run out (or
-/// perhaps run out) before then, when it runs out.
+/// A meter: what is left of a window, its bar, and when it resets or,
+/// where its forecast has it run out (or perhaps run out) before then, when
+/// it runs out.
 #[allow(clippy::too_many_arguments)]
 fn meter<'a>(
     window: Option<&UsageWindow>,
@@ -1560,7 +1560,16 @@ fn meter<'a>(
     let now_seconds = unix_seconds(now) as u64;
     let countdown = reset_countdown(window, now);
     // When the forecast has the window run out before it resets, or only
-    // its fastest plausible pace does.
+    // its fastest plausible pace does. Without a forecast to go by, a
+    // window near its limit says only that it is low; one the forecast has
+    // lasting until its reset needs no warning, however little is left.
+    let low = !dim
+        && account.is_some_and(|account| {
+            matches!(
+                account.usage_tone(window, now),
+                ChipTone::Low | ChipTone::Exhausted
+            )
+        });
     let warning = match forecast.map(|forecast| forecast.verdict) {
         Some(Verdict::RunsOut { at, .. }) if at <= now_seconds => Some("out now".to_owned()),
         Some(Verdict::RunsOut { at, .. }) => Some(format!(
@@ -1568,8 +1577,11 @@ fn meter<'a>(
             cagents_ui_accounts::forecast::approximate_moment(at, now_seconds)
         )),
         Some(Verdict::MayRunOut { .. }) => Some("may run out".to_owned()),
+        Some(Verdict::LastsUntilReset { .. } | Verdict::Idle) => None,
+        _ if low => Some("low".to_owned()),
         _ => None,
     };
+    let running_low = warning.as_deref() == Some("low");
     let end: Element<'a, Message> = match warning {
         Some(when) => {
             let words = match countdown.as_ref().filter(|_| !narrow) {
@@ -1598,15 +1610,14 @@ fn meter<'a>(
             .wrapping(cosmic::iced::widget::text::Wrapping::None)
             .into(),
     };
-    // The bar takes the tone the status bar gives the window: the accent
-    // while it has room, a warning as it runs low, and red once used up.
-    let tone = if dim {
-        design::Tone::Themed(design::faint_color)
+    // The bar keeps the accent however low it runs: the glyph and its words
+    // above say when that matters, which a coloured fill cannot. Old
+    // figures are drawn faint.
+    let tone = design::Tone::Themed(if dim {
+        design::faint_color
     } else {
-        account.map_or(design::Tone::Themed(design::accent_color), |account| {
-            account.usage_tone(window, now).bar_tone()
-        })
-    };
+        design::accent_color
+    });
     let shown: Element<'a, Message> = widget::column::with_children(vec![
         widget::row::with_children(vec![
             titled(percent.into()),
@@ -1630,6 +1641,7 @@ fn meter<'a>(
             title.unwrap_or(&window.label),
             figure.text
         )),
+        running_low.then(|| "Running low".to_owned()),
         reset.clone(),
         verdict
             .as_ref()
@@ -1920,11 +1932,23 @@ fn failure_caption(account: &AccountState, now: Millis) -> Option<String> {
     if chars.next().is_some() {
         detail.push('…');
     }
-    let mut parts = vec![format!("Check failed: {detail}")];
-    if figures(account).is_some() {
+    let refreshing = account.schedule().in_flight(now) || account.queued.is_some();
+    let figures = figures(account).is_some();
+    // Where the figures' place already says "Couldn't check usage", the
+    // line beneath gives only the reason.
+    let mut parts = vec![if figures || refreshing {
+        format!("Check failed: {detail}")
+    } else {
+        let mut first = detail.chars();
+        first
+            .next()
+            .map(|c| c.to_uppercase().chain(first).collect())
+            .unwrap_or_default()
+    }];
+    if figures {
         parts.push("showing the last figures".to_owned());
     }
-    if account.schedule().in_flight(now) || account.queued.is_some() {
+    if refreshing {
         parts.push("checking again…".to_owned());
     }
     Some(parts.join(" · "))
@@ -2063,37 +2087,39 @@ fn account_cell<'a>(
             (false, Some(other)) => subtitle.push(format!("{email}, also recorded as {other}")),
         }
     }
-    // Where the login lives says which one the provider's CLI uses outside
-    // cagents.
-    if account.account.is_system() {
-        let own = format!("{}'s own login", probe::cli_name(account.account.provider));
-        // An unnamed system login is already named for where it lives.
-        if row_name != own {
-            subtitle.push(own);
-        }
-    } else if account.account.is_linked() {
-        // Where the home is matters when managing it, not when reading the
-        // row: the path is in the tooltip.
-        subtitle.push("Linked account".to_owned());
-    }
+    // The plan is the one thing the row's figures leave out: it is why one
+    // account's percent goes further than another's.
     if let Some(plan) = account.plan() {
         subtitle.push(short_plan(account.account.provider, &plan).to_owned());
     }
-    let home = account
-        .account
-        .is_linked()
-        .then(|| account.account.resolved_home())
-        .flatten()
-        .map(|home| {
-            state
-                .address_display
-                .path(&home.to_string_lossy())
-                .into_owned()
-        });
+    // Where the login lives matters when managing it, not when reading the
+    // row, so the name says it on demand: which login the provider's CLI
+    // uses outside cagents, or which home was linked.
+    let origin = if account.account.is_system() {
+        let own = format!("{}'s own login", probe::cli_name(account.account.provider));
+        // An unnamed system login is already named for where it lives.
+        (row_name != own).then_some(own)
+    } else {
+        account
+            .account
+            .is_linked()
+            .then(|| account.account.resolved_home())
+            .flatten()
+            .map(|home| {
+                format!(
+                    "Linked home: {}",
+                    state.address_display.path(&home.to_string_lossy())
+                )
+            })
+    };
     if renaming.is_some() {
         subtitle =
             vec!["Enter to save, Escape to cancel. Leave empty for the default name.".into()];
     }
+    let name = match origin.filter(|_| renaming.is_none()) {
+        Some(origin) => crate::interaction::tooltip(name, origin),
+        None => name,
+    };
     // The marks stay beside the name, and a long name fades where they
     // begin rather than pushing them under the row's figures.
     let title = if marks.is_empty() {
@@ -2109,12 +2135,7 @@ fn account_cell<'a>(
     };
     let mut lines: Vec<Element<'a, Message>> = vec![title];
     if !subtitle.is_empty() {
-        let caption: Element<'a, Message> =
-            crate::ui_controls::FadeText::caption(subtitle.join(" · ")).into();
-        lines.push(match home.filter(|_| renaming.is_none()) {
-            Some(home) => crate::interaction::tooltip(caption, format!("Home: {home}")),
-            None => caption,
-        });
+        lines.push(crate::ui_controls::FadeText::caption(subtitle.join(" · ")).into());
     }
     widget::column::with_children(lines)
         .spacing(1)
@@ -2370,8 +2391,16 @@ fn actions<'a>(
             ),
         )
     };
+    // A failed check offers "Try again" in the figures' place, which a
+    // refresh control beside it would only repeat.
+    let retry_offered = problem(state, account, now)
+        .is_some_and(|problem| matches!(problem.remedy, Some(("Try again", _))));
     let first: Element<'a, Message> = if removing {
         design::caption("Removing…").into()
+    } else if retry_offered {
+        iced::widget::Space::new()
+            .width(design::COMPACT_CONTROL_SIZE)
+            .into()
     } else {
         refresh_control(account, now).into()
     };
@@ -2938,6 +2967,54 @@ pub(in crate::app) mod tests {
     }
 
     #[test]
+    fn a_provider_warning_tones_only_the_window_it_leads_with() {
+        let resets_at = unix_seconds(1_000) + 3_600;
+        let mut account = account_with(Provider::Codex, 1, Some((0.95, resets_at)));
+        {
+            let snapshot = account.usage_for_test().snapshot.as_mut().unwrap();
+            snapshot.status = UsageStatus::Warning;
+            snapshot.windows.push(UsageWindow {
+                key: "week".into(),
+                kind: account::WindowKind::Weekly,
+                label: "Week".into(),
+                used: 0.2,
+                resets_at: Some(resets_at + 86_400),
+                span_secs: None,
+                binding: false,
+            });
+        }
+        let snapshot = figures(&account).unwrap();
+        let (session, week) = (&snapshot.windows[0], &snapshot.windows[1]);
+        assert_ne!(account.usage_tone(session, 1_000), ChipTone::Current);
+        // 80% of the week left is not running low because the session is.
+        assert_eq!(account.usage_tone(week, 1_000), ChipTone::Current);
+
+        // Without a forecast, the session says it is low in words beside a
+        // glyph, not in its bar's colour; the week says nothing of the kind.
+        let label = |window| {
+            accessible(
+                meter(
+                    Some(window),
+                    None,
+                    None,
+                    1_000,
+                    AccountUsageDisplay::Left,
+                    Some(&account),
+                    false,
+                    false,
+                ),
+                iced::Size::new(240.0, 60.0),
+            )
+            .into_iter()
+            .map(|(label, _, _)| label)
+            .collect::<Vec<_>>()
+            .join("\n")
+        };
+        assert!(label(session).contains("Running low"), "{}", label(session));
+        assert!(!label(week).contains("Running low"), "{}", label(week));
+    }
+
+    #[test]
     fn columns_no_listed_account_reports_are_left_out() {
         let mut weekly = account_with(Provider::Claude, 1, Some((0.4, 500)));
         weekly.usage_for_test().snapshot.as_mut().unwrap().windows[0].kind =
@@ -3103,18 +3180,24 @@ pub(in crate::app) mod tests {
                     2,
                     "{provider:?} {width}: {labels:?}"
                 );
-                // Every width says what failed, in the figures' place and
-                // beneath the row.
+                // Every width says that the check failed, in the figures'
+                // place, and why beneath the row, without saying it twice.
                 for expected in [
                     "Couldn't check usage",
-                    "Check failed: The provider returned no usable quota",
+                    "The provider returned no usable quota",
                 ] {
                     assert!(
                         labels.contains(&expected),
                         "{provider:?} {width}: {expected}: {labels:?}"
                     );
                 }
-                for label in ["Try again", "Check now"] {
+                // "Try again" is the row's one way to retry: a refresh
+                // control beside it would repeat it.
+                assert!(
+                    !labels.contains(&"Check now"),
+                    "{provider:?} {width}: {labels:?}"
+                );
+                for label in ["Try again"] {
                     let (_, bounds, enabled) = nodes
                         .iter()
                         .find(|(name, _, _)| name == label)
@@ -3426,7 +3509,7 @@ pub(in crate::app) mod tests {
         assert!(
             texts
                 .iter()
-                .any(|(text, _)| text == "Check failed: Codex did not answer within 30 seconds")
+                .any(|(text, _)| text == "Codex did not answer within 30 seconds")
         );
         assert!(!texts.iter().any(|(text, _)| text.contains("last figures")));
     }
@@ -3957,7 +4040,9 @@ pub(in crate::app) mod tests {
                     .find(|(name, _, _)| name == label)
                     .map(|(_, bounds, _)| *bounds)
             };
-            let session = bounds("Session: 18% left").expect("session usage remains readable");
+            // The provider warns of this session, which says it is low.
+            let session =
+                bounds("Session: 18% left. Running low").expect("session usage remains readable");
             for (label, expected) in [("Check now", true), ("Account actions", false)] {
                 let target = bounds(label).expect("essential action remains accessible");
                 assert_eq!(target.width, design::COMPACT_CONTROL_SIZE);
@@ -4145,9 +4230,10 @@ pub(in crate::app) mod tests {
             failed.remedy,
             Some(("Try again", Some(Message::AccountUi(Action::Refresh(ref retried))))) if *retried == id
         ));
+        // The figures' place says the check failed; beneath is why.
         assert_eq!(
             failure_caption(&account, now).unwrap(),
-            "Check failed: Codex could not read usage just now"
+            "Codex could not read usage just now"
         );
         account.schedule_for_test().start(Trigger::Manual, now);
         let retrying = problem_of(&account).unwrap();
