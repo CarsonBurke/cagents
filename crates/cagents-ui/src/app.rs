@@ -23015,12 +23015,20 @@ impl Cagents {
                 key,
                 request,
                 result,
-            } => handled!(self.source_control_loaded(key, request, result)),
+            } => {
+                let read = key.clone();
+                let loaded = handled!(self.source_control_loaded(key, request, result));
+                Task::batch([loaded, self.review_read_changes(&read)])
+            }
             Message::SecondarySourceControlLoaded {
                 key,
                 request,
                 result,
-            } => handled!(self.secondary_source_control_loaded(key, request, result)),
+            } => {
+                let read = key.clone();
+                let loaded = handled!(self.secondary_source_control_loaded(key, request, result));
+                Task::batch([loaded, self.review_read_changes(&read)])
+            }
             Message::SecondaryDirectoryFilesLoaded {
                 key,
                 request,

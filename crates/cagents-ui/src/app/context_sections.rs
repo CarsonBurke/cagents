@@ -214,6 +214,9 @@ pub struct Sections {
     /// Whether a chat's summary of its worktree's changes lists the files
     /// beneath it.
     pub changes_shown: bool,
+    /// Whether a long Work list lists its many merged pull requests beneath
+    /// the row they fold into.
+    pub merged_shown: bool,
     pub order: Order,
 }
 
@@ -234,6 +237,7 @@ impl Default for Sections {
             locations: true,
             workspace_view: WorkspaceView::default(),
             changes_shown: false,
+            merged_shown: false,
             order: Order::default(),
         }
     }
@@ -327,6 +331,9 @@ struct Pane<'a> {
     /// Spoken after the title, for what the count and its tone mean.
     description: Option<String>,
     controls: Vec<Element<'a, Message>>,
+    /// A control shown before the grip while the pointer is on the header
+    /// or focus is in it, such as Work's search.
+    revealed: Option<Element<'a, Message>>,
     body: Option<Element<'a, Message>>,
 }
 
@@ -513,15 +520,33 @@ impl Cagents {
         let mut panes = Vec::with_capacity(8);
         panes.push(self.environment_pane(card));
         let work = self.work_summary(card);
-        if self.work_shown(card, &work) {
-            panes.push(self.work_pane(card, &work));
+        let work_shown = self.work_shown(card, &work);
+        let mentions_shown = self.mentions_shown(card, &work);
+        // A chat's changes and files go beneath the row of the work they
+        // are, rather than in a section of their own repeating it, while
+        // an expanded list draws that row.
+        let beneath = |section, shown, mentions| {
+            shown
+                && self.context_sections.is_open(section)
+                && self.chat_card(card)
+                && self.lists_shown_work(card, &work, mentions)
+        };
+        let (mut in_work, mut in_mentions) = (None, None);
+        if beneath(Section::Work, work_shown, false) {
+            in_work = Some(self.inline_workspace(card, &work));
+        } else if beneath(Section::Mentioned, mentions_shown, true) {
+            in_mentions = Some(self.inline_workspace(card, &work));
+        } else {
+            panes.push(self.workspace_pane(card, work.scope.clone(), false));
+        }
+        if work_shown {
+            panes.push(self.work_pane(card, &work, in_work));
         }
         panes.extend(self.agents_pane(card));
         panes.extend(self.scheduled_pane(card));
-        if self.mentions_shown(card, &work) {
-            panes.push(self.mentioned_pane(card, &work));
+        if mentions_shown {
+            panes.push(self.mentioned_pane(card, &work, in_mentions));
         }
-        panes.push(self.workspace_pane(card, work.scope.clone()));
         panes.extend(self.language_server_panes(card));
         let order = &self.context_sections.order;
         panes.sort_by_key(|pane| order.rank(pane.section));
@@ -559,13 +584,14 @@ impl Cagents {
                 scope,
                 description,
                 controls,
+                revealed,
                 body,
             } = pane;
             let open = body.is_some();
             let header = if section == Section::Environment {
                 self.environment_header(card, title, tip, open, toggle.take())
             } else {
-                self.section_header(
+                self.section_header_in(
                     card,
                     section,
                     title,
@@ -575,7 +601,9 @@ impl Cagents {
                     scope,
                     description,
                     controls,
+                    revealed,
                     open,
+                    false,
                 )
             };
             let mut block = widget::column::with_capacity(2)
@@ -744,6 +772,73 @@ impl Cagents {
         )
     }
 
+    /// `pane`, the workspace section, drawn beneath the row of the work
+    /// it shows the changes and files of: its header, without the work's
+    /// name the row already gives or a grip, since it moves with the row,
+    /// then, while expanded, its body.
+    fn inline_workspace<'a>(
+        &'a self,
+        card: CardId,
+        work: &pull_request_ui::WorkSummary,
+    ) -> Element<'a, Message> {
+        let Pane {
+            section,
+            title,
+            tip,
+            spoken,
+            count,
+            description,
+            controls,
+            body,
+            ..
+        } = self.workspace_pane(card, work.scope.clone(), true);
+        let open = body.is_some();
+        // The row above names the branch a chat's changes are titled with;
+        // here they are titled with what they are.
+        let (title, spoken) = if tip.is_some() {
+            let view = self.workspace_view();
+            (
+                Cow::Borrowed(view.label()),
+                spoken.or_else(|| Some(title.into_owned())),
+            )
+        } else {
+            (title, spoken)
+        };
+        let header = self.section_header_in(
+            card,
+            section,
+            title,
+            tip,
+            spoken,
+            count,
+            None,
+            description,
+            controls,
+            None,
+            open,
+            true,
+        );
+        let mut column = widget::column::with_capacity(2)
+            .push(header)
+            .width(Length::Fill);
+        if let Some(body) = body {
+            column = column.push(body);
+        }
+        // Starting on the row's label column sets it beneath that row, apart
+        // from the section headers on the list's edge.
+        widget::container(column)
+            .padding(
+                Padding::ZERO
+                    .left(design::list::TEXT_INDENT)
+                    .bottom(space::XS),
+            )
+            .width(Length::Fill)
+            .into()
+    }
+
+    /// A section's header, as the inspector card draws it.
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
     fn section_header<'a>(
         &self,
         card: CardId,
@@ -756,6 +851,41 @@ impl Cagents {
         description: Option<String>,
         controls: Vec<Element<'a, Message>>,
         open: bool,
+    ) -> Element<'a, Message> {
+        self.section_header_in(
+            card,
+            section,
+            title,
+            tip,
+            spoken,
+            count,
+            scope,
+            description,
+            controls,
+            None,
+            open,
+            false,
+        )
+    }
+
+    /// A section's header, or, `inline`, the header of the workspace
+    /// section drawn within the Work list, which has no grip and keeps to
+    /// the list's gutter.
+    #[allow(clippy::too_many_arguments)]
+    fn section_header_in<'a>(
+        &self,
+        card: CardId,
+        section: Section,
+        title: Cow<'a, str>,
+        tip: Option<String>,
+        spoken: Option<String>,
+        count: Option<Count>,
+        scope: Option<(widget::icon::Handle, String)>,
+        description: Option<String>,
+        controls: Vec<Element<'a, Message>>,
+        revealed: Option<Element<'a, Message>>,
+        open: bool,
+        inline: bool,
     ) -> Element<'a, Message> {
         // The workspace section shown because it is alone has nothing to
         // collapse into, so it draws no disclosure.
@@ -833,15 +963,20 @@ impl Cagents {
         let mut row = Vec::with_capacity(controls.len() + 3);
         row.push(toggle.into());
         // The grip names the section, not the branch a workspace's title
-        // adds.
-        let named = match section {
-            Section::Workspace => self.workspace_view().label(),
-            _ => &spoken,
-        };
-        row.push(crate::ui_controls::hover_reveal::reveal(
-            self.section_grip(card, section, named, true),
-            &region,
-        ));
+        // adds, and leads the hover cluster.
+        if !inline {
+            let named = match section {
+                Section::Workspace => self.workspace_view().label(),
+                _ => &spoken,
+            };
+            row.push(crate::ui_controls::hover_reveal::reveal(
+                self.section_grip(card, section, named, true),
+                &region,
+            ));
+        }
+        if let Some(revealed) = revealed {
+            row.push(crate::ui_controls::hover_reveal::reveal(revealed, &region));
+        }
         row.extend(controls);
         if collapsible {
             let chevron = if open {
@@ -872,7 +1007,7 @@ impl Cagents {
                     .align_y(Alignment::Center)
                     .width(Length::Fill),
             )
-            .padding([space::XXS, design::list::GUTTER])
+            .padding([space::XXS, if inline { 0.0 } else { design::list::GUTTER }])
             .width(Length::Fill),
             &region,
         )
@@ -894,6 +1029,7 @@ impl Cagents {
             scope: None,
             description: None,
             controls: Vec::new(),
+            revealed: None,
             body: open.then(|| self.environment_section(card, elsewhere.is_some())),
         }
     }
@@ -969,7 +1105,12 @@ impl Cagents {
 
     /// `card`'s Work section, which [`Self::work_shown`] includes only once
     /// its conversation's list holds work.
-    fn work_pane(&self, card: CardId, work: &pull_request_ui::WorkSummary) -> Pane<'_> {
+    fn work_pane<'a>(
+        &'a self,
+        card: CardId,
+        work: &pull_request_ui::WorkSummary,
+        inline: Option<Element<'a, Message>>,
+    ) -> Pane<'a> {
         let open = self.context_sections.is_open(Section::Work);
         let count = work.count;
         Pane {
@@ -981,8 +1122,21 @@ impl Cagents {
             scope: None,
             description: None,
             controls: Vec::new(),
-            body: open.then(|| self.work_section(card, work)),
+            revealed: Some(self.work_search_button(card)),
+            body: open.then(|| self.work_section(card, work, inline)),
         }
+    }
+
+    /// The control that searches `card`'s Work list, folded rows included.
+    fn work_search_button(&self, card: CardId) -> Element<'_, Message> {
+        let open = self.work_search_open(card);
+        crate::ui_controls::icon_button(Icon::Search, "Search work")
+            .dense()
+            .selected(open)
+            .on_press_maybe((!self.modal_is_open()).then_some(Message::PullRequestUi(
+                pull_request_ui::Action::SearchWork(card),
+            )))
+            .into()
     }
 
     /// The chat that `card` shows, whose subagents and schedule its
@@ -1023,6 +1177,7 @@ impl Cagents {
             scope: None,
             description: count.map(|(_, _, description)| description),
             controls: Vec::new(),
+            revealed: None,
             body: open.then(|| runtime.agents_view()),
         })
     }
@@ -1046,13 +1201,19 @@ impl Cagents {
             scope: None,
             description: Some(description),
             controls: runtime.schedule_stop_all(now).into_iter().collect(),
+            revealed: None,
             body: open.then(|| runtime.scheduled_view(now)),
         })
     }
 
     /// `card`'s Mentioned section, which [`Self::mentions_shown`] includes
     /// only once its conversation names pull requests.
-    fn mentioned_pane(&self, card: CardId, work: &pull_request_ui::WorkSummary) -> Pane<'_> {
+    fn mentioned_pane<'a>(
+        &'a self,
+        card: CardId,
+        work: &pull_request_ui::WorkSummary,
+        inline: Option<Element<'a, Message>>,
+    ) -> Pane<'a> {
         let open = self.context_sections.is_open(Section::Mentioned);
         let count = work.mentioned;
         Pane {
@@ -1067,7 +1228,8 @@ impl Cagents {
                 if count == 1 { "" } else { "s" }
             )),
             controls: Vec::new(),
-            body: open.then(|| self.mentioned_section(card, work)),
+            revealed: None,
+            body: open.then(|| self.mentioned_section(card, work, inline)),
         }
     }
 
@@ -1106,7 +1268,15 @@ impl Cagents {
         }
     }
 
-    fn workspace_pane(&self, card: CardId, scope: pull_request_ui::WorkScope) -> Pane<'_> {
+    /// `card`'s workspace section, showing `scope`'s changes or files,
+    /// drawn `inline` beneath a row of the Work list, which is already
+    /// inset by the card's gutter.
+    fn workspace_pane(
+        &self,
+        card: CardId,
+        scope: pull_request_ui::WorkScope,
+        inline: bool,
+    ) -> Pane<'_> {
         let open = self.workspace_open(card);
         let key = self.pane_worktree_key(card, &scope);
         let source = key
@@ -1264,7 +1434,7 @@ impl Cagents {
             // and highlights line up with them.
             body = Some(
                 widget::container(inner)
-                    .padding([0.0, design::list::GUTTER])
+                    .padding([0.0, if inline { 0.0 } else { design::list::GUTTER }])
                     .width(Length::Fill)
                     .into(),
             );
@@ -1303,6 +1473,7 @@ impl Cagents {
             scope: header,
             description,
             controls,
+            revealed: None,
             body,
         }
     }
@@ -1313,7 +1484,7 @@ impl Cagents {
 
     /// `source`'s changes, with the part `card`'s conversation made when its
     /// edits are known in full.
-    fn changes_digest_for(
+    pub(super) fn changes_digest_for(
         &self,
         card: CardId,
         source: &sidebar::SourceControlModel,
@@ -1597,6 +1768,7 @@ impl Cagents {
                     .then(dismiss)
                     .into_iter()
                     .collect(),
+                revealed: None,
                 body: open
                     .then(|| inspector::problems_view(card, lsp).map(Message::ContextInspector)),
             });
@@ -1613,6 +1785,7 @@ impl Cagents {
                 scope: None,
                 description: None,
                 controls: vec![dismiss()],
+                revealed: None,
                 body: open.then(|| {
                     inspector::locations_view(card, *kind, locations).map(Message::ContextInspector)
                 }),
