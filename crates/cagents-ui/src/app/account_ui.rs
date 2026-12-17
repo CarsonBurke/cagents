@@ -93,7 +93,7 @@ pub(super) use table::Sort;
 
 /// How tall the popover's weekly chart is, axis labels included: compact,
 /// beside the window rows it sits under.
-const POPOVER_CHART_HEIGHT: f32 = 84.0;
+const POPOVER_CHART_HEIGHT: f32 = 91.0;
 
 /// Cap concurrent routing requests across this window's conversations.
 static ROUTING_READS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(3);
