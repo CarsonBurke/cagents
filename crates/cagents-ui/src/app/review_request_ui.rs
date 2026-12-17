@@ -898,6 +898,7 @@ mod tests {
                 .as_ptr()
         };
         let projects = app.sidebar_model.projects.clone();
+        let sidebar_revision = sidebar::SharedRevisioned::revision(&app.sidebar_model.projects);
         let revision = app.refresh_ui.review_requests.revision();
         let shown = snapshot(&app);
         let row = worktree_row(&app);
@@ -908,6 +909,11 @@ mod tests {
             "a read that found the same requests keeps the snapshot every view shares"
         );
         assert_eq!(worktree_row(&app), row, "the worktree's row is not rebuilt");
+        assert_eq!(
+            sidebar::SharedRevisioned::revision(&app.sidebar_model.projects),
+            sidebar_revision,
+            "nor is the sidebar's project list written, which would redraw it"
+        );
         assert_eq!(app.sidebar_model.projects, projects);
         assert!(
             app.notification_ui
