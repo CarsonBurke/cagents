@@ -20,6 +20,7 @@
   "build host admission and jobserver": 32,
   "Cargo build layout": 1,
   "build directory pruning": 30,
+  "worktree pruning": 2,
   "build directory seeding": 6,
   "build disk guard and gate install": 11,
   "lock holders": 37,

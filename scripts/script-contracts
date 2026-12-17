@@ -126,6 +126,8 @@ JOBS = (
         Suite("Cargo build layout", "tests/cargo_build_layout.py", sources=("scripts/cargo_build_layout.py",)),
         Suite("build directory pruning", "tests/prune_build_dirs.py",
               sources=("scripts/prune-build-dirs", "scripts/cargo_build_layout.py")),
+        Suite("worktree pruning", "tests/prune_worktrees.py",
+              sources=("scripts/prune-worktrees",)),
         Suite("build directory seeding", "tests/seed_build_dir.py",
               sources=("scripts/seed-build-dir", "scripts/cargo_build_layout.py"),
               syntax=(("sh", "scripts/seed-build-dir"),)),
