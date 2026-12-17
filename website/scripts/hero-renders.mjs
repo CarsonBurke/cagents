@@ -59,7 +59,10 @@ try {
     const [left, top] = [box.x, box.y].map((at) => Math.floor((at - 2) * HERO_SCALE) / HERO_SCALE);
     const [right, bottom] = [box.x + box.width, box.y + box.height].map((at) => Math.ceil((at + 2) * HERO_SCALE) / HERO_SCALE);
     const clip = { x: left, y: top, width: right - left, height: bottom - top };
-    const png = await page.screenshot({ type: "png", clip, fullPage: true, omitBackground: true, animations: "disabled", caret: "hide" });
+    // Animations stay on: the window's own are paused (its spinners) or
+    // driven by scrolling (the fade on text too long for its line), so they
+    // draw the same each time, and disabling them would drop that fade.
+    const png = await page.screenshot({ type: "png", clip, fullPage: true, omitBackground: true, caret: "hide" });
     await writeFile(new URL(path, site), await webp(png));
     await context.close();
     console.log(path);
