@@ -22,9 +22,12 @@ internal sealed interface MarkdownBlock {
         val text by lazy(LazyThreadSafetyMode.NONE) { content.toString() }
     }
 
-    /** [depth] is how many list items it sits within, which indents it under their text. */
-    data class Code(private val content: BlockText, val depth: Int = 0) : MarkdownBlock {
-        constructor(text: String, depth: Int = 0) : this(BlockText(text), depth)
+    /**
+     * [depth] is how many list items it sits within, which indents it under
+     * their text; [language] is the first word of its fence's info string.
+     */
+    data class Code(private val content: BlockText, val depth: Int = 0, val language: String = "") : MarkdownBlock {
+        constructor(text: String, depth: Int = 0, language: String = "") : this(BlockText(text), depth, language)
         val text by lazy(LazyThreadSafetyMode.NONE) { content.toString() }
     }
 
@@ -92,6 +95,7 @@ private sealed interface Leaf {
         val indent: Int,
         val text: BlockText = BlockText.Empty,
         val breaks: Int = 0,
+        val language: String = "",
     ) : Leaf
     data class Quote(val depth: Int, val reader: BlockReader) : Leaf
 
@@ -206,7 +210,8 @@ private class BlockReader private constructor(
         }
         fenceOf(trimmed)?.let { (fence, length) ->
             close(out)
-            leaf = Leaf.Code(keepLevelsFor(indent), fence, length, indent)
+            val language = trimmed.substring(length).trim().substringBefore(' ').substringBefore('{').substringBefore(',').trim()
+            leaf = Leaf.Code(keepLevelsFor(indent), fence, length, indent, language = language)
             return
         }
         if (isHeading(trimmed)) {
@@ -290,7 +295,7 @@ private class BlockReader private constructor(
             Leaf.None -> Unit
             Leaf.Paragraph -> if (prose.visible.length > 0) out += MarkdownBlock.Paragraph(prose.visible)
             is Leaf.Item -> out += MarkdownBlock.ListItem(open.depth, open.marker, prose.visible)
-            is Leaf.Code -> out += MarkdownBlock.Code(open.text, open.depth)
+            is Leaf.Code -> out += MarkdownBlock.Code(open.text, open.depth, open.language)
             is Leaf.Quote -> {
                 val tail = quoteTail
                 val blocks = open.reader.ending(tail?.text, unfinished, tail?.lazy == true)

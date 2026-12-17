@@ -1,5 +1,12 @@
 package dev.cagents.mobile.android.ui
 
+import kotlinx.coroutines.launch
+import android.content.ClipData
+import androidx.compose.ui.platform.ClipEntry
+import androidx.compose.ui.platform.LocalClipboard
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.material3.IconButton
 import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
@@ -7,6 +14,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -23,21 +31,11 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.Block
-import androidx.compose.material.icons.outlined.Build
+import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.Check
-import androidx.compose.material.icons.outlined.Close
-import androidx.compose.material.icons.outlined.Description
-import androidx.compose.material.icons.outlined.EditNote
-import androidx.compose.material.icons.outlined.FolderOpen
-import androidx.compose.material.icons.outlined.HourglassEmpty
 import androidx.compose.material.icons.outlined.Image
 import androidx.compose.material.icons.outlined.Inbox
-import androidx.compose.material.icons.outlined.Language
 import androidx.compose.material.icons.outlined.Psychology
-import androidx.compose.material.icons.outlined.Search
-import androidx.compose.material.icons.outlined.StopCircle
-import androidx.compose.material.icons.outlined.Terminal
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -92,10 +90,11 @@ import dev.cagents.mobile.protocol.Role
 import dev.cagents.mobile.protocol.ToolStatus
 
 /**
- * One transcript item. Prose reads in full; tool activity is one line until
- * opened. Without [onDetail], nothing opens; given [updateOn], the computer
- * whose cagents is too old to serve details, the item says so where they
- * would open.
+ * One transcript item read in full: a message, an answer, a thought, a
+ * delivery or an image. A step of work is one line until opened (see
+ * [StepRow]). Without [onDetail], nothing opens; given [updateOn], the
+ * computer whose cagents is too old to serve details, the item says so
+ * where they would open.
  */
 @Composable
 internal fun TranscriptItem(
@@ -108,120 +107,132 @@ internal fun TranscriptItem(
     if (item.isBlankThinking) return
     when (val body = item.body) {
         is ItemBody.Text -> when {
-            item.role == Role.User -> UserMessage(body.text)
+            item.role == Role.User -> UserMessage(item.id, body.text)
             body.thinking -> Thinking(item.id, body.text)
             item.role == Role.System -> SystemLine(body.text)
             else -> AssistantText(body, finished = !streaming)
         }
-        is ItemBody.Command -> ActivityRow(
-            id = item.id,
-            icon = when (body.action) {
-                CommandAction.Read -> Icons.Outlined.Description
-                CommandAction.Search -> Icons.Outlined.Search
-                CommandAction.List -> Icons.Outlined.FolderOpen
-                else -> Icons.Outlined.Terminal
-            },
-            title = body.label.ifBlank { body.command },
-            monospaceTitle = body.label.isBlank(),
-            status = body.status,
-            trailing = listOfNotNull(
-                body.exitCode?.takeIf { it != 0 }?.let { "exit $it" },
-                body.durationMs?.let(::formatDuration),
-            ).joinToString(" · "),
-        ) {
-            if (body.label.isNotBlank()) Code(body.command)
-            if (body.output.isNotBlank()) Code(body.output, clipped = body.clipped && onDetail == null)
+        is ItemBody.Command, is ItemBody.Changes, is ItemBody.WebSearch, is ItemBody.Tool ->
+            StepRow(item, TimelineContext(onDetail, updateOn, null))
+        is ItemBody.Image -> ImageRow(item.id, body, onDetail, hint)
+        is ItemBody.Delivery -> Delivery(item.id, body)
+        is ItemBody.Unknown -> SystemLine("Something this app can't show yet (${body.kind.ifBlank { "unknown" }})")
+    }
+}
+
+/** An image the agent looked at or the person sent: a tap opens it where the computer serves it. */
+@Composable
+private fun ImageRow(id: String, body: ItemBody.Image, onDetail: ((TranscriptDetail) -> Unit)?, hint: String?) {
+    val open = onDetail?.takeIf { body.available }
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .then(if (open != null) Modifier.clickable { open(TranscriptDetail(id, DetailKind.Image, body.description.ifBlank { "Image" })) } else Modifier)
+            .heightIn(min = 48.dp)
+            .padding(horizontal = 16.dp, vertical = 10.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Icon(Icons.Outlined.Image, null, Modifier.size(16.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+            Spacer(Modifier.width(10.dp))
+            Text(
+                body.description.ifBlank { "Image" },
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            Spacer(Modifier.width(8.dp))
+            Text(
+                if (open != null) "View" else "On the computer",
+                style = MaterialTheme.typography.labelMedium,
+                color = if (open != null) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        hint?.let { UpdateHint(it) }
+    }
+}
+
+/**
+ * What an opened step shows: the command and its output, the files an edit
+ * changed, a search's results, a tool's input and output, or a thought in
+ * full; and where more is saved on the computer, the way to read it.
+ */
+@Composable
+internal fun StepDetail(item: Item, onDetail: ((TranscriptDetail) -> Unit)?, hint: String?) {
+    when (val body = item.body) {
+        is ItemBody.Command -> {
+            if (body.label.isNotBlank() && body.label != body.command) {
+                Text(body.label, style = MaterialTheme.typography.bodyMedium)
+            }
+            Code(body.command, caption = "Command")
+            when {
+                body.output.isNotBlank() -> Code(body.output, clipped = body.clipped && onDetail == null, caption = outputCaption(body.exitCode))
+                body.status != ToolStatus.Running -> Text("No output.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
             if (body.clipped && onDetail != null) {
                 TextButton(onClick = { onDetail(TranscriptDetail(item.id, DetailKind.Output, "Command output")) }) {
                     Text("Read full output")
                 }
             }
-            hint?.let { UpdateHint(it) }
         }
-        is ItemBody.Changes -> {
-            val added = body.files.sumOf { it.addedLines }
-            val removed = body.files.sumOf { it.removedLines }
-            ActivityRow(
-                id = item.id,
-                icon = Icons.Outlined.EditNote,
-                title = if (body.files.size == 1) body.files.single().path.substringAfterLast('/') else "Edited ${body.files.size} files",
-                status = body.status,
-                trailing = "+$added −$removed",
+        is ItemBody.Changes -> body.files.forEach { file ->
+            Row(
+                Modifier.fillMaxWidth()
+                    .then(
+                        if (onDetail == null) Modifier else Modifier.clickable {
+                            onDetail(TranscriptDetail(item.id, DetailKind.Diff, file.path, file.path))
+                        },
+                    )
+                    .heightIn(min = 40.dp),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                body.files.forEach { file ->
-                    Row(
-                        Modifier.fillMaxWidth()
-                            .then(
-                                if (onDetail == null) Modifier else Modifier.clickable {
-                                    onDetail(TranscriptDetail(item.id, DetailKind.Diff, file.path, file.path))
-                                },
-                            )
-                            .padding(vertical = 8.dp),
-                    ) {
-                        Text(
-                            buildString {
-                                file.from?.let { append(it).append(" → ") }
-                                append(file.path)
-                            },
-                            style = MaterialTheme.typography.bodySmall,
-                            fontFamily = FontFamily.Monospace,
-                            modifier = Modifier.weight(1f),
-                        )
-                        Text(
-                            "+${file.addedLines} −${file.removedLines}",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                }
-                hint?.let { UpdateHint(it) }
+                Text(
+                    buildString {
+                        file.from?.let { append(it).append(" → ") }
+                        append(file.path)
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    fontFamily = FontFamily.Monospace,
+                    maxLines = 1,
+                    overflow = TextOverflow.StartEllipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    "+${file.addedLines} \u2212${file.removedLines}",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontFamily = FontFamily.Monospace,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
             }
         }
-        is ItemBody.WebSearch -> ActivityRow(
-            id = item.id,
-            icon = Icons.Outlined.Language,
-            title = "Searched “${body.query}”",
-            status = null,
-            trailing = if (body.results.isEmpty()) "" else "${body.results.size} results",
-        ) {
-            body.results.forEach { result ->
-                Column(Modifier.padding(vertical = 3.dp)) {
-                    Text(result.title, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Medium)
-                    Text(result.url, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                }
+        is ItemBody.WebSearch -> body.results.forEach { result ->
+            Column(Modifier.padding(vertical = 3.dp)) {
+                Text(result.title, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Medium)
+                Text(result.url, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
-        is ItemBody.Tool -> ActivityRow(
-            id = item.id,
-            icon = Icons.Outlined.Build,
-            title = toolName(body.name),
-            status = body.status,
-            trailing = "",
-        ) {
-            if (body.input.isNotBlank() && body.input != "{}") Code(body.input)
-            if (body.output.isNotBlank()) Code(body.output, clipped = body.clipped && onDetail == null)
+        is ItemBody.Tool -> {
+            if (body.input.isNotBlank() && body.input != "{}") Code(body.input, caption = "Input")
+            if (body.output.isNotBlank()) Code(body.output, clipped = body.clipped && onDetail == null, caption = "Output")
             if (body.outputClipped && onDetail != null) {
                 TextButton(onClick = { onDetail(TranscriptDetail(item.id, DetailKind.Output, "Tool output")) }) {
                     Text("Read full output")
                 }
             }
-            hint?.let { UpdateHint(it) }
         }
-        is ItemBody.Image -> ActivityRow(
-            id = item.id,
-            icon = Icons.Outlined.Image,
-            title = body.description.ifBlank { "Image" },
-            status = null,
-            trailing = if (body.available && onDetail != null) "View" else "on the computer",
-            expandable = hint != null,
-            onClick = if (body.available && onDetail != null) {
-                { onDetail(TranscriptDetail(item.id, DetailKind.Image, body.description.ifBlank { "Image" })) }
-            } else null,
-        ) { hint?.let { UpdateHint(it) } }
-        is ItemBody.Delivery -> Delivery(item.id, body)
-        is ItemBody.Unknown -> SystemLine("Something this app can't show yet (${body.kind.ifBlank { "unknown" }})")
+        is ItemBody.Text -> MarkdownText(
+            body.text,
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        else -> Unit
     }
+    hint?.let { UpdateHint(it) }
 }
+
+private fun outputCaption(exitCode: Int?): String = if (exitCode != null && exitCode != 0) "Output · exit $exitCode" else "Output"
 
 /**
  * What [body] says in place of the details it would open, were [computer]'s
@@ -247,20 +258,45 @@ private fun UpdateHint(text: String) {
     )
 }
 
+/**
+ * The person's message, at the end edge in the accent's wash, as on the
+ * desktop. A long one folds after a dozen lines until it is asked for.
+ */
 @Composable
-private fun UserMessage(text: String) {
-    Box(Modifier.fillMaxWidth().padding(start = 48.dp, end = 12.dp, top = 10.dp, bottom = 4.dp), contentAlignment = Alignment.CenterEnd) {
+private fun UserMessage(id: String, text: String) {
+    var whole by rememberSaveable(id) { mutableStateOf(false) }
+    // Folded where it runs past twelve lines as laid out, as the desktop folds a long message.
+    var overflows by remember(text) { mutableStateOf(false) }
+    Box(Modifier.fillMaxWidth().padding(start = 48.dp, end = 12.dp, top = 12.dp, bottom = 6.dp), contentAlignment = Alignment.CenterEnd) {
         Surface(
             color = MaterialTheme.colorScheme.primaryContainer,
             contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
-            shape = RoundedCornerShape(20.dp, 20.dp, 6.dp, 20.dp),
+            shape = RoundedCornerShape(14.dp),
         ) {
-            SelectionContainer {
-                Text(text, style = MaterialTheme.typography.bodyLarge, modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp))
+            Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp).animateContentSize()) {
+                SelectionContainer {
+                    Text(
+                        text,
+                        style = MaterialTheme.typography.bodyLarge,
+                        maxLines = if (whole) Int.MAX_VALUE else USER_FOLD_LINES,
+                        overflow = TextOverflow.Ellipsis,
+                        onTextLayout = { if (!whole) overflows = it.hasVisualOverflow },
+                    )
+                }
+                if (whole || overflows) {
+                    TextButton(
+                        onClick = { whole = !whole },
+                        contentPadding = PaddingValues(horizontal = 0.dp),
+                    ) {
+                        Text(if (whole) "Show less" else "Show more", style = MaterialTheme.typography.labelLarge)
+                    }
+                }
             }
         }
     }
 }
+
+private const val USER_FOLD_LINES = 12
 
 @Composable
 private fun AssistantText(body: ItemBody.Text, finished: Boolean) {
@@ -318,7 +354,12 @@ private fun MarkdownColumn(blocks: List<MarkdownBlock>, style: TextStyle, color:
 @Composable
 private fun MarkdownBlockView(block: MarkdownBlock, style: TextStyle, color: Color, markerWidth: Dp, step: Dp) {
     when (block) {
-        is MarkdownBlock.Code -> Code(block.text, modifier = Modifier.padding(start = step * block.depth))
+        is MarkdownBlock.Code -> Code(
+            block.text,
+            modifier = Modifier.padding(start = step * block.depth),
+            caption = block.language.ifEmpty { "Code" },
+            copyable = true,
+        )
         is MarkdownBlock.Heading -> Text(
             inlineMarkdown(block.text),
             style = if (block.level <= 2) MaterialTheme.typography.titleMedium else MaterialTheme.typography.titleSmall,
@@ -520,74 +561,6 @@ private fun SystemLine(text: String) {
     )
 }
 
-/** A compact, tappable line for tool activity; its detail opens beneath it. */
-@Composable
-private fun ActivityRow(
-    id: String,
-    icon: ImageVector,
-    title: String,
-    status: ToolStatus?,
-    trailing: String,
-    monospaceTitle: Boolean = false,
-    expandable: Boolean = true,
-    onClick: (() -> Unit)? = null,
-    detail: @Composable () -> Unit,
-) {
-    var open by rememberSaveable(id) { mutableStateOf(false) }
-    Column(
-        Modifier
-            .fillMaxWidth()
-            .then(when {
-                onClick != null -> Modifier.clickable(onClick = onClick)
-                expandable -> Modifier.clickable { open = !open }
-                else -> Modifier
-            })
-            .padding(horizontal = 16.dp, vertical = 5.dp)
-            .animateContentSize(),
-    ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Icon(icon, null, Modifier.size(16.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
-            Spacer(Modifier.width(10.dp))
-            Text(
-                title,
-                style = MaterialTheme.typography.bodyMedium,
-                fontFamily = if (monospaceTitle) FontFamily.Monospace else null,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f),
-            )
-            if (trailing.isNotEmpty()) {
-                Spacer(Modifier.width(8.dp))
-                Text(trailing, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            }
-            status?.let {
-                Spacer(Modifier.width(8.dp))
-                StatusIcon(it)
-            }
-        }
-        if (open) {
-            Column(Modifier.padding(start = 26.dp, top = 6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                detail()
-            }
-        }
-    }
-}
-
-@Composable
-private fun StatusIcon(status: ToolStatus) {
-    val colors = LocalStatusColors.current
-    when (status) {
-        ToolStatus.Running -> CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 1.5.dp)
-        ToolStatus.Succeeded, ToolStatus.Ended -> Icon(Icons.Outlined.Check, "Succeeded", Modifier.size(16.dp), tint = colors.success)
-        ToolStatus.Failed -> Icon(Icons.Outlined.Close, "Failed", Modifier.size(16.dp), tint = MaterialTheme.colorScheme.error)
-        ToolStatus.Denied -> Icon(Icons.Outlined.Block, "Denied", Modifier.size(16.dp), tint = MaterialTheme.colorScheme.error)
-        ToolStatus.Stopped -> Icon(Icons.Outlined.StopCircle, "Stopped", Modifier.size(16.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
-        ToolStatus.Waiting -> Icon(Icons.Outlined.HourglassEmpty, "Waiting", Modifier.size(16.dp), tint = colors.attention)
-        ToolStatus.Unknown -> Unit
-    }
-}
-
 @Composable
 private fun Delivery(id: String, body: ItemBody.Delivery) {
     var open by rememberSaveable(id) { mutableStateOf(false) }
@@ -623,18 +596,32 @@ private fun Delivery(id: String, body: ItemBody.Delivery) {
  * Text kept as written, in monospace. A long line scrolls sideways rather
  * than wrapping; while more of it lies past an edge, that edge fades out
  * and a thin bar beneath shows how much there is and where the view is.
+ * A [caption] heads it, as a code block's language does, with a copy
+ * button when [copyable].
  */
 @Composable
-fun Code(text: String, clipped: Boolean = false, preserveTrailingWhitespace: Boolean = false, modifier: Modifier = Modifier) {
+fun Code(
+    text: String,
+    clipped: Boolean = false,
+    preserveTrailingWhitespace: Boolean = false,
+    modifier: Modifier = Modifier,
+    caption: String? = null,
+    copyable: Boolean = false,
+) {
     val background = MaterialTheme.colorScheme.surfaceContainerHigh
     val thumb = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f)
     val horizontal = rememberScrollState()
+    val shown = if (preserveTrailingWhitespace) text else text.trimEnd()
     Surface(
         color = background,
         shape = RoundedCornerShape(8.dp),
         modifier = modifier.fillMaxWidth(),
     ) {
         Column {
+            if (caption != null) {
+                CodeCaption(caption, shown.takeIf { copyable })
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
+            }
             if (clipped) {
                 Text(
                     "Earlier output is on the computer",
@@ -651,11 +638,56 @@ fun Code(text: String, clipped: Boolean = false, preserveTrailingWhitespace: Boo
                     .horizontalScroll(horizontal),
             ) {
                 Text(
-                    if (preserveTrailingWhitespace) text else text.trimEnd(),
+                    shown,
                     style = MaterialTheme.typography.bodySmall,
                     fontFamily = FontFamily.Monospace,
                     softWrap = false,
                     modifier = Modifier.padding(10.dp).widthIn(min = 0.dp),
+                )
+            }
+        }
+    }
+}
+
+/** A code frame's heading: its language, or what it holds, and a button that copies [copy] when given. */
+@Composable
+private fun CodeCaption(caption: String, copy: String?) {
+    val clipboard = LocalClipboard.current
+    val scope = rememberCoroutineScope()
+    var copied by remember { mutableStateOf(false) }
+    LaunchedEffect(copied) {
+        if (copied) {
+            kotlinx.coroutines.delay(1500)
+            copied = false
+        }
+    }
+    Row(
+        Modifier.fillMaxWidth().heightIn(min = 32.dp).padding(start = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            caption,
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        if (copy != null) {
+            IconButton(
+                onClick = {
+                    scope.launch {
+                        clipboard.setClipEntry(ClipEntry(ClipData.newPlainText(caption, copy)))
+                        copied = true
+                    }
+                },
+                modifier = Modifier.size(48.dp),
+            ) {
+                Icon(
+                    if (copied) Icons.Outlined.Check else Icons.Outlined.ContentCopy,
+                    if (copied) "Copied" else "Copy this block",
+                    Modifier.size(16.dp),
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
         }
@@ -699,15 +731,6 @@ private fun Modifier.sidewaysScrollAffordance(state: ScrollState, background: Co
         size = Size(length, height),
         cornerRadius = CornerRadius(height / 2),
     )
-}
-
-private fun toolName(name: String): String =
-    if (name.startsWith("mcp__")) name.removePrefix("mcp__").replace("__", " · ") else name
-
-private fun formatDuration(ms: Long): String = when {
-    ms < 1000 -> "${ms}ms"
-    ms < 60_000 -> "%.1fs".format(ms / 1000.0)
-    else -> "${ms / 60_000}m ${(ms % 60_000) / 1000}s"
 }
 
 private val inlinePattern = Regex("""`([^`]+)`|\*\*([^*]+)\*\*|(?<![\w*])\*([^*\s][^*]*)\*(?![\w*])""")
