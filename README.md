@@ -32,8 +32,9 @@ restart the UI while your agents keep working.
 ## Work with your agents
 
 - **Several accounts per provider.** Add each Claude Code and Codex login, see
-  how much of every allowance is left, and choose an account per conversation
-  or let Automatic move to another plan when one runs out.
+  how much of every allowance is left and when one will run out, and choose an
+  account per conversation or let Automatic move to another plan when one runs
+  out.
 - **Terminal or native chat.** Switch a supported agent session between a real
   terminal and a native chat view of the same conversation.
 - **Parallel worktrees.** Create a worktree from a branch name or Linear issue.
@@ -60,8 +61,8 @@ restart the UI while your agents keep working.
 
 | | |
 | --- | --- |
-| ![Three Claude Code accounts and a weekly usage forecast](website/src/screens/accounts-dark.webp) | ![A token refresh fix and its diff in native chat](website/src/screens/agents-dark.webp) |
-| Compare allowances and forecasts | See an edit in native chat |
+| ![Claude Code's accounts on Automatic, with their weekly usage history](website/src/screens/accounts-dark.webp) | ![A token refresh fix and its diff in native chat](website/src/screens/agents-dark.webp) |
+| Compare accounts and choose where new chats start | See an edit in native chat |
 | ![A conversation about an empty cart beside the working-tree diff](website/src/screens/review-dark.webp) | ![Active branches and agent status in the Work board](website/src/screens/worktrees-dark.webp) |
 | Review the diff beside the conversation | Check active work across projects |
 

@@ -63,7 +63,7 @@ export const features = {
     description: "Sign in to as many Claude Code and Codex accounts as you have, see each one's session and weekly allowance, and let cagents move to another when one runs out.",
     screenshot: "accounts",
     highlights: [
-      "Session and weekly allowance for every login",
+      "Session and week left on every login, and when it runs out",
       "Automatic moves to another account when one runs out",
       "Pin an account to a conversation or a project",
     ],

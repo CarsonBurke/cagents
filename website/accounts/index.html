@@ -15,8 +15,9 @@
           <h1 id="page-title">All your Claude Code and Codex accounts in one app</h1>
           <p class="lede">
             Keep work and personal plans signed in side by side. cagents shows
-            how much of each one's session and weekly allowance is left, and
-            moves your next conversation to another account when one runs out.
+            how much of each one's session and week is left, warns when one
+            will run out before it resets, and moves your next conversation to
+            another account when one does.
           </p>
           <!--feature-actions-->
         </div>
@@ -54,9 +55,11 @@
           </p>
           <ul class="points">
             <li><h3>For one conversation</h3><p>Pick an account from the chat's account picker before you send the first message.</p></li>
-            <li><h3>For a project</h3><p>Choose “Use for this project” from an account's menu, and new chats and terminals in every worktree of that project use that login.</p></li>
+            <li><h3>For new chats</h3><p>Choose an account's radio in Accounts, or “Use for new chats” from its menu.</p></li>
+            <li><h3>Back to Automatic</h3><p>Choose Automatic in Accounts to hand the choice back to cagents. A dashed ring marks the account it picked.</p></li>
+            <li><h3>For a project</h3><p>Choose “Use for <em>project</em> only” from an account's menu, and new chats and terminals in every worktree of that project use that login.</p></li>
             <li><h3>From the command line</h3><p><code>cagents account default claude automatic</code> sets or restores a provider's default.</p></li>
-            <li><h3>Reset usage from the menu</h3><p>When an account nears its limit and its plan offers a reset, use it from the account's menu. cagents asks you to confirm first.</p></li>
+            <li><h3>Use a usage reset</h3><p>When an account nears its limit and its plan offers a reset, use it from beneath the account's row. cagents asks you to confirm first.</p></li>
           </ul>
         </div>
         <div class="stage">
@@ -89,7 +92,8 @@
         <dl class="specs">
           <div><dt>Several accounts</dt><dd>Claude Code and Codex, as many as you have</dd></div>
           <div><dt>One sign-in</dt><dd>Antigravity, with a Google account; Oh My Pi manages its own accounts</dd></div>
-          <div><dt>Usage shown</dt><dd>Each reported window, such as session and weekly, with time to reset and plan badges like Max 5x</dd></div>
+          <div><dt>Usage shown</dt><dd>What's left of each reported window, such as session and week, when it resets and when it will run out first; each login's plan, such as Max 5x</dd></div>
+          <div><dt>Problems</dt><dd>Named on the account's row with the fix: Couldn't check usage with Try again, Signed out with Sign in again, Used up with when it comes back</dd></div>
           <div><dt>Command line</dt><dd><code>cagents account info</code> shows what's left on each account; <code>cagents ls</code> names each session's account and flags any running low</dd></div>
         </dl>
       </section>
