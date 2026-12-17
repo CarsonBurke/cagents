@@ -523,16 +523,14 @@ fn settings_category_controls<'a>(
                     );
                 }
                 if let Some(label) = updates.check_label {
-                update_row.push(
-                    ui_controls::button::secondary(label)
-                        .id(widget::Id::new("settings.updates.check"))
-                        .on_press_maybe(
-                            updates
-                                .can_check
-                                .then_some(Action::CheckForUpdates),
-                        )
-                        .into(),
-                );
+                    update_row.push(
+                        ui_controls::button::secondary(label)
+                            .id(widget::Id::new("settings.updates.check"))
+                            .on_press_maybe(
+                                updates.can_check.then_some(Action::CheckForUpdates),
+                            )
+                            .into(),
+                    );
                 }
             }
             let mut fields = vec![setting_field(

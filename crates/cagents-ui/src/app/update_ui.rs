@@ -1770,9 +1770,6 @@ impl Cagents {
         )
     }
 
-    /// Asks the release server whether a newer build exists. A check the
-    /// user asked for joins one already in flight rather than racing it, and
-    /// is the only kind whose failure is reported.
     fn open_update_log(&mut self, path: &std::path::Path) -> Task<Message> {
         match Url::from_file_path(path) {
             Ok(url) => self.open_external_url(url),
@@ -1786,6 +1783,9 @@ impl Cagents {
         }
     }
 
+    /// Asks the release server whether a newer build exists. A check the
+    /// user asked for joins one already in flight rather than racing it;
+    /// one it or About started reports its failure on About.
     fn start_update_check(&mut self, origin: CheckOrigin) -> Task<Message> {
         if !crate::update::discovers_releases() || self.update_ui.updating() {
             return Task::none();
@@ -1847,8 +1847,10 @@ impl Cagents {
                 .filter(|job| job.is_failed_newer_release(version)),
             _ => None,
         };
-        // The last check failed, though an earlier one may have succeeded.
-        let check_failed = state.check_error.is_some() || state.check_failures > 0;
+        // The last check failed. Background checks that never got through
+        // (a laptop starting offline) stay quiet until one has succeeded.
+        let check_failed = state.check_error.is_some()
+            || (state.check_failures > 0 && state.last_checked.is_some());
         let (status, failed) = if state.checking {
             ("Checking for updates…".to_owned(), false)
         } else if let Some(error) = &state.check_error {
@@ -1910,12 +1912,13 @@ impl Cagents {
             None
         } else if !self.settings.check_for_updates {
             Some("Check for updates")
-        } else if failed_job.is_some() {
-            None
         } else if check_failed {
             Some("Try again")
-        } else {
+        } else if failed_job.is_some() || state.check_failures == 0 {
             None
+        } else {
+            // Still retrying quietly, but the person may ask now.
+            Some("Try again")
         };
         UpdateSummary {
             status,
@@ -3069,6 +3072,14 @@ pub(in crate::app) mod tests {
             std::time::Instant::now().checked_sub(ABOUT_STALE + Duration::from_secs(1));
         assert!(app.update_ui.last_attempt.is_some());
         assert!(app.about_check_due(), "an old check is");
+
+        // Starting offline is no failure: background retries stay quiet.
+        app.update_ui.check_failures = 1;
+        let summary = app.summarize_updates(false);
+        assert_eq!(summary.status, "Not checked yet");
+        assert!(!summary.failed);
+        assert_eq!(summary.check_label, Some("Try again"));
+        app.update_ui.check_failures = 0;
 
         app.update_ui.result = Some(UpdateState::Current {
             version: "9.1.0".into(),
