@@ -1206,6 +1206,169 @@ fn a_retried_request_closes_its_partial_attempt() {
     assert!(stream_block_counts(&adapter).0 == 0);
 }
 
+/// The frames of a call that started streaming in `message` and was cut off
+/// before any of its input arrived, under `parent`.
+fn cut_off_call(parent: Option<&str>, message: &str, tool: &str) -> Vec<Value> {
+    [
+        json!({"type":"message_start","message":{"id":message}}),
+        json!({"type":"content_block_start","index":0,
+            "content_block":{"type":"tool_use","id":tool,"name":"Bash","input":{}}}),
+        json!({"type":"content_block_delta","index":0,
+            "delta":{"type":"input_json_delta","partial_json":""}}),
+    ]
+    .into_iter()
+    .map(|event| json!({"type":"stream_event","parent_tool_use_id":parent,"event":event}))
+    .collect()
+}
+
+fn receive_all(adapter: &mut Claude, frames: impl IntoIterator<Item = Value>) -> Vec<Event> {
+    let mut events = Vec::new();
+    for frame in frames {
+        let step = adapter.receive(frame).unwrap();
+        assert_eq!(errors(&step.events), Vec::<&str>::new());
+        events.extend(step.events);
+    }
+    events
+}
+
+/// The row a call shows from its first fragment says nothing of its command
+/// until the command arrives. A call cut off before then, which the
+/// request's retry replaces without closing, never ran: its row leaves
+/// rather than staying "running" an unknown command for good.
+#[test]
+fn a_call_its_retry_replaces_unclosed_leaves_the_transcript() {
+    let mut adapter = Claude::default();
+    let started = receive_all(&mut adapter, cut_off_call(None, "msg-1", "tool-1"));
+    assert!(started.iter().any(|event| matches!(event,
+        Event::Item(Item { id, content: ItemContent::Command { command, .. }, .. })
+            if id == "tool-1" && command.is_empty())));
+
+    let retried = stream_message(
+        &mut adapter,
+        None,
+        "msg-2",
+        &[json!({"type":"tool_use","id":"tool-2","name":"Bash","input":{"command":"ls"}})],
+    );
+    assert_eq!(
+        retried
+            .iter()
+            .filter_map(|event| match event {
+                Event::ItemsRemoved { ids } => Some(ids.as_slice()),
+                _ => None,
+            })
+            .collect::<Vec<_>>(),
+        [["tool-1".to_owned()].as_slice()]
+    );
+    assert!(retried.iter().any(|event| matches!(event,
+        Event::Item(Item { id, content: ItemContent::Command { command, .. }, .. })
+            if id == "tool-2" && command == "ls")));
+    assert!(stream_block_counts(&adapter).0 == 0 && adapter.streams.by_parent.is_empty());
+}
+
+/// A message that stops, or a turn that ends, with a call still unclosed
+/// and never carried whole drops that call too; one its assistant frame
+/// carried stays, and so does everything else the message said.
+#[test]
+fn a_call_its_message_ends_without_stays_only_once_carried() {
+    for end in ["message_stop", "result"] {
+        let mut adapter = Claude::default();
+        let mut frames = cut_off_call(None, "msg-1", "cut");
+        frames.extend([
+            stream(json!({"type":"content_block_start","index":1,
+                "content_block":{"type":"tool_use","id":"carried","name":"Bash","input":{}}})),
+            json!({"type":"assistant","uuid":"a1","message":{"id":"msg-1","content":[
+                {"type":"tool_use","id":"carried","name":"Bash","input":{"command":"ls"}}]}}),
+            stream(json!({"type":"content_block_start","index":2,
+                "content_block":{"type":"text","text":"Partial"}})),
+        ]);
+        receive_all(&mut adapter, frames);
+        let ended = receive_all(
+            &mut adapter,
+            [if end == "result" {
+                json!({"type":"result","subtype":"success","is_error":false,"result":""})
+            } else {
+                stream(json!({"type":"message_stop"}))
+            }],
+        );
+        let removed: Vec<&String> = ended
+            .iter()
+            .flat_map(|event| match event {
+                Event::ItemsRemoved { ids } => ids.as_slice(),
+                _ => &[],
+            })
+            .collect();
+        assert_eq!(removed, ["cut"], "{end}");
+        assert!(adapter.streams.by_parent.is_empty(), "{end}");
+    }
+}
+
+/// A command whose block stops before any of its input arrived was cut
+/// off: no command has no input. It leaves the transcript rather than
+/// becoming a raw "Bash" call, and an assistant frame that carries it after
+/// all brings it back whole.
+#[test]
+fn a_command_that_stops_without_input_leaves_until_carried() {
+    let mut adapter = Claude::default();
+    receive_all(&mut adapter, cut_off_call(None, "msg-1", "tool-1"));
+    let stopped = receive_all(
+        &mut adapter,
+        [stream(json!({"type":"content_block_stop","index":0}))],
+    );
+    assert_eq!(
+        stopped,
+        [Event::ItemsRemoved {
+            ids: vec!["tool-1".into()]
+        }]
+    );
+    let ended = receive_all(&mut adapter, [stream(json!({"type":"message_stop"}))]);
+    assert_eq!(ended, []);
+
+    // Its stop arriving after the frame that carried it changes nothing.
+    let mut adapter = Claude::default();
+    receive_all(&mut adapter, cut_off_call(None, "msg-1", "tool-1"));
+    let carried = receive_all(
+        &mut adapter,
+        [
+            json!({"type":"assistant","uuid":"a1","message":{"id":"msg-1","content":[
+            {"type":"tool_use","id":"tool-1","name":"Bash","input":{"command":"ls"}}]}}),
+        ],
+    );
+    assert!(carried.iter().any(|event| matches!(event,
+        Event::Item(Item { content: ItemContent::Command { command, .. }, .. }) if command == "ls")));
+    let stopped = receive_all(
+        &mut adapter,
+        [
+            stream(json!({"type":"content_block_stop","index":0})),
+            stream(json!({"type":"message_stop"})),
+        ],
+    );
+    assert_eq!(stopped, []);
+}
+
+/// A subagent's cut-off call leaves that subagent's transcript.
+#[test]
+fn a_subagents_unclosed_call_leaves_its_transcript() {
+    let mut adapter = Claude::default();
+    receive_all(&mut adapter, cut_off_call(Some("agent"), "msg-1", "tool-1"));
+    let restarted = receive_all(&mut adapter, cut_off_call(Some("agent"), "msg-2", "tool-2"));
+    assert!(restarted.contains(&Event::SubagentItemsRemoved {
+        id: "agent".into(),
+        ids: vec!["tool-1".into()],
+    }));
+    let ended = receive_all(
+        &mut adapter,
+        [json!({"type":"stream_event","parent_tool_use_id":"agent",
+            "event":{"type":"message_stop"}})],
+    );
+    assert_eq!(
+        ended,
+        [Event::SubagentItemsRemoved {
+            id: "agent".into(),
+            ids: vec!["tool-2".into()],
+        }]
+    );
+}
+
 /// A message with more blocks than the bound degrades to whole blocks
 /// rather than ending the conversation, and the bound still holds.
 #[test]

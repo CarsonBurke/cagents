@@ -1220,6 +1220,10 @@ pub(super) trait Presented<'c> {
         else {
             return None;
         };
+        // A command not yet known is told by its title; see `step_label`.
+        if command.trim().is_empty() {
+            return None;
+        }
         let said =
             |reading: &Reading| command_said(reading, *status, &|path| path.to_owned(), None);
         Some(match self.reading(item) {
@@ -3296,6 +3300,35 @@ mod tests {
             group(&items, &unasked(), plain)[0].summary,
             "Ran cargo test --lib module_295"
         );
+    }
+
+    /// A group whose one command is not yet known, as while the model
+    /// writes it, names it as a command, or by its description, rather
+    /// than reading "Running" with nothing after it.
+    #[test]
+    fn a_group_of_a_command_not_yet_known_names_it_as_one() {
+        for (label, summary) in [
+            ("", "Running a command"),
+            ("Run the tests", "Run the tests"),
+        ] {
+            let items = [Item {
+                id: "step".into(),
+                role: Role::Assistant,
+                content: ItemContent::Command {
+                    label: label.into(),
+                    command: String::new(),
+                    working_directory: String::new(),
+                    action: CommandAction::Run,
+                    status: ToolStatus::Running,
+                    exit_code: None,
+                    duration_ms: None,
+                    output: String::new(),
+                },
+                started_at: None,
+                at: None,
+            }];
+            assert_eq!(group(&items, &unasked(), plain)[0].summary, summary);
+        }
     }
 
     /// A group still preparing an edit says so, rather than summarizing only

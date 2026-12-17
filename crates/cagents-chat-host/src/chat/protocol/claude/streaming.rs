@@ -70,6 +70,15 @@ impl ActiveMessage {
         }
     }
 
+    /// The tool calls this message began streaming, by item ID.
+    fn calls(self) -> impl Iterator<Item = String> {
+        self.blocks
+            .into_values()
+            .flatten()
+            .filter(|block| matches!(block.item.content, ItemContent::Tool { .. }))
+            .map(|block| block.item.id)
+    }
+
     fn shrink_sparse_blocks(&mut self) {
         // Open streams share the block limit. A stream that has released most
         // indices should also release its table before other streams grow.
@@ -89,21 +98,28 @@ pub(super) struct ActiveMessages {
 }
 
 impl ActiveMessages {
-    fn start<'a>(&mut self, parent: &str, id: Result<&'a str, String>) -> Result<&'a str, String> {
+    /// Starts `parent`'s message `id`, returning the tool calls of the
+    /// message it displaces, if any.
+    fn start<'a>(
+        &mut self,
+        parent: &str,
+        id: Result<&'a str, String>,
+    ) -> Result<(&'a str, Vec<String>), String> {
         if self.by_parent.len() >= MAX_PENDING && !self.by_parent.contains_key(parent) {
             return Err("Too many simultaneous Claude streams".into());
         }
         let id = id?;
+        let mut displaced = Vec::new();
         if let Some(message) = self.by_parent.get_mut(parent) {
             // A duplicate start leaves its existing indices intact.
             if message.id != id {
                 self.block_count -= message.blocks.len();
-                *message = ActiveMessage::new(id);
+                displaced.extend(std::mem::replace(message, ActiveMessage::new(id)).calls());
             }
         } else {
             self.by_parent.insert(parent.into(), ActiveMessage::new(id));
         }
-        Ok(id)
+        Ok((id, displaced))
     }
 
     fn start_block(
@@ -156,10 +172,14 @@ impl ActiveMessages {
         Ok(message.blocks.get(&index).and_then(Option::as_ref))
     }
 
-    pub(super) fn stop(&mut self, parent: &str) {
-        if let Some(message) = self.by_parent.remove(parent) {
-            self.block_count -= message.blocks.len();
-        }
+    /// Ends `parent`'s message, returning the tool calls it began.
+    #[must_use]
+    fn stop(&mut self, parent: &str) -> Vec<String> {
+        let Some(message) = self.by_parent.remove(parent) else {
+            return Vec::new();
+        };
+        self.block_count -= message.blocks.len();
+        message.calls().collect()
     }
 
     pub(super) fn remove_items(&mut self, parent: &str, ids: &[String]) {
@@ -261,14 +281,46 @@ fn streamed(item: &Item, input: &StreamedInput, cwd: &Path) -> Item {
 }
 
 impl Claude {
+    /// Ends `parent`'s streaming message, if one is open.
+    pub(super) fn end_stream(&mut self, parent: &str, step: &mut Step) {
+        let calls = self.streams.stop(parent);
+        self.discard_unfinished_calls(parent, calls, step);
+    }
+
+    /// A tool call whose message ended, or was replaced by a retried
+    /// request, before its block stopped or an assistant frame carried it
+    /// was cut off while the model wrote it. It never ran, and its row
+    /// would otherwise stay "running" with as much of its input as had
+    /// arrived, often none, for as long as the conversation stays open.
+    fn discard_unfinished_calls(&mut self, parent: &str, calls: Vec<String>, step: &mut Step) {
+        let ids: Vec<String> = calls
+            .into_iter()
+            .filter(|id| !self.tools.contains_key(&ScopedId::new(Some(parent), id)))
+            .collect();
+        if ids.is_empty() {
+            return;
+        }
+        // Inside `stream` a child's events are routed after the fact; a
+        // child's removal is already in its routed form, which routing keeps.
+        step.events.push(if parent.is_empty() {
+            Event::ItemsRemoved { ids }
+        } else {
+            Event::SubagentItemsRemoved {
+                id: parent.into(),
+                ids,
+            }
+        });
+    }
+
     pub(super) fn stream(&mut self, frame: &Value, step: &mut Step) -> Result<(), String> {
         let event = &frame["event"];
         let parent = string(frame, "parent_tool_use_id");
         match required(event, "type")? {
             "message_start" => {
-                let id = self
+                let (id, displaced) = self
                     .streams
                     .start(parent, required(&event["message"], "id"))?;
+                self.discard_unfinished_calls(parent, displaced, step);
                 if parent.is_empty() {
                     self.confirm_root_message(frame, id, step);
                     self.update_usage(&event["message"]["usage"], step);
@@ -482,7 +534,16 @@ impl Claude {
                     return Ok(());
                 }
                 if let ItemContent::Tool { name, input, .. } = &item.content {
-                    let parsed = if input.is_empty() {
+                    let key = ScopedId::new(Some(parent), &item.id);
+                    // A command, a search or an edit always has input; a call
+                    // of one that stops with none was cut off before any of
+                    // it arrived, unless an assistant frame already carried
+                    // the call whole.
+                    let needs_input = !matches!(ToolProjection::of(name), ToolProjection::Raw);
+                    let parsed = if input.is_empty() && needs_input && self.tools.contains_key(&key)
+                    {
+                        return Ok(());
+                    } else if input.is_empty() && !needs_input {
                         Value::Null
                     } else if let Ok(parsed) = serde_json::from_str::<Value>(input) {
                         parsed
@@ -490,11 +551,10 @@ impl Claude {
                         // Claude Code closes a block cut off by a retried
                         // request with a synthetic stop. Its call was
                         // discarded, never run, so it leaves the transcript.
-                        let key = ScopedId::new(Some(parent), &item.id);
+                        let ids = vec![item.id.clone()];
                         self.forget_tool(&key);
-                        step.events.push(Event::ItemsRemoved {
-                            ids: vec![item.id.clone()],
-                        });
+                        self.streams.remove_items(parent, &ids);
+                        step.events.push(Event::ItemsRemoved { ids });
                         return Ok(());
                     };
                     // Classification needs the whole input, so the fragments
@@ -531,7 +591,7 @@ impl Claude {
                     self.update_usage(&event["usage"], step);
                 }
             }
-            "message_stop" => self.streams.stop(parent),
+            "message_stop" => self.end_stream(parent, step),
             "ping" => {}
             "error" => {
                 let message = content_text(&event["error"]);

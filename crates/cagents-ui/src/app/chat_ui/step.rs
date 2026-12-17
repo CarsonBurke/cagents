@@ -1328,6 +1328,7 @@ impl Runtime {
             }
             ItemContent::Command {
                 working_directory,
+                command,
                 output,
                 ..
             } => {
@@ -1340,16 +1341,20 @@ impl Runtime {
                             .into(),
                     );
                 }
-                rows.push(self.tool_code_surface(
-                    item,
-                    cached,
-                    CopyPart::Input,
-                    &turn::command_caption(
-                        working_directory,
-                        &self.session.launch.recipe.working_directory,
-                    ),
-                    Some(Self::OUTPUT_HEIGHT),
-                ));
+                // A command not yet known, as while the model writes it, has
+                // nothing to show in its box.
+                if !command.trim().is_empty() {
+                    rows.push(self.tool_code_surface(
+                        item,
+                        cached,
+                        CopyPart::Input,
+                        &turn::command_caption(
+                            working_directory,
+                            &self.session.launch.recipe.working_directory,
+                        ),
+                        Some(Self::OUTPUT_HEIGHT),
+                    ));
+                }
                 if output.is_empty() {
                     rows.push(design::caption("No output.").into());
                 } else {

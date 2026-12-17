@@ -2102,7 +2102,7 @@ impl Claude {
                 "Claude went idle without confirming compaction".into(),
             ));
         }
-        self.streams.stop("");
+        self.end_stream("", &mut step);
         if self.interruption == Some(StopProgress::Accepted { reader: true }) {
             step.events.push(Event::ReaderStopAccepted);
         }
@@ -7675,7 +7675,7 @@ impl Claude {
                         self.tasks.retain(|running| running != &task);
                         self.task_ended(&task, status);
                     }
-                    self.streams.stop(parent);
+                    self.end_stream(parent, &mut step);
                     if frame["is_error"].as_bool() == Some(true) && !detail.is_empty() {
                         step.events.push(Event::SubagentItem {
                             id: parent.into(),
@@ -7897,7 +7897,7 @@ impl Claude {
                     },
                     &mut step,
                 );
-                self.streams.stop("");
+                self.end_stream("", &mut step);
                 // Result input totals span multiple API calls; they are not the
                 // context occupancy of the last individual model call.
                 if let Some(tokens) = frame["usage"]["input_tokens"].as_u64() {
