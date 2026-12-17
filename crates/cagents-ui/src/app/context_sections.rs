@@ -1299,15 +1299,6 @@ impl Cagents {
                 let state = self.card_state(card);
                 match state.map(|card| &card.kind) {
                     Some(CardKind::Browser(_)) => self.sidebar_state.active_worktree().cloned(),
-                    Some(CardKind::PullRequests(view)) => self
-                        .sidebar_model
-                        .projects
-                        .iter()
-                        .find(|project| project.repository == view.repository)
-                        .and_then(|project| {
-                            self.sidebar_model.worktree_at(project.primary_worktree())
-                        })
-                        .or_else(|| self.sidebar_state.active_worktree().cloned()),
                     _ => state
                         .and_then(super::worktree_ui::card_directory)
                         .and_then(|path| self.sidebar_model.worktree_at(path))
