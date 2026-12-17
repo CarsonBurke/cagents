@@ -1424,10 +1424,14 @@ impl AccountState {
                     .iter()
                     .find(|warned| warned.binding && warned.kind != account::WindowKind::Scoped)
                     .or_else(|| lead_window(snapshot, now));
-                let explained_elsewhere = snapshot
-                    .windows
-                    .iter()
-                    .any(|other| other != window && other.used > design::BUDGET_WARNING);
+                // A window the provider marked keeps its warning; otherwise
+                // another current window over the line explains it.
+                let explained_elsewhere = !warned.is_some_and(|warned| warned.binding)
+                    && snapshot.windows.iter().any(|other| {
+                        other != window
+                            && other.used > design::BUDGET_WARNING
+                            && !snapshot.window_has_reset(other, now)
+                    });
                 let status = if status == UsageStatus::Warning
                     && (window.kind == account::WindowKind::Scoped
                         || warned.is_none_or(|warned| warned != window)
