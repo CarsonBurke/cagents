@@ -964,7 +964,6 @@ name = "cagents"
 version = "0.2.19"
 dependencies = [
  "arc-swap",
- "ashpd 0.12.3",
  "async-channel",
  "base64 0.22.1",
  "bitflags 2.13.1",
