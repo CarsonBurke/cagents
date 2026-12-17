@@ -50,21 +50,27 @@ pub(super) const TOGGLE_CLEARANCE: f32 = TOGGLE_INSET + design::PRIMARY_CONTROL_
 ///
 /// The inspector shows a pane's work: its conversation's pull requests, the
 /// worktree's changes and files, an editor's language-server results. A
-/// terminal, chat or editor names its worktree, and a pull request pane its
-/// repository. A browser names none: it shows the worktree a worktree's or
-/// channel's workspace is scoped to, so it has an inspector only there; see
-/// [`Cagents::inspector_availability`]. An application page - Settings,
-/// Accounts, Automations, the Work board of every worktree - belongs to no
-/// worktree, so its inspector could only show whichever worktree the window
-/// last bound, which has nothing to do with the page.
+/// terminal, chat or editor names its worktree. A browser names none: it
+/// shows the worktree a worktree's or channel's workspace is scoped to, so it
+/// has an inspector only there; see [`Cagents::inspector_availability`].
+///
+/// A pull request pane reviews someone's branch with its own list, summary
+/// and changed files, so a checkout's changes and files beside it would
+/// describe a different branch from the one under review. An application
+/// page - Settings, Accounts, Automations, the Work board of every worktree -
+/// belongs to no worktree, so its inspector could only show whichever
+/// worktree the window last bound, which has nothing to do with the page.
 pub(super) fn offers_inspector(kind: &CardKind) -> bool {
     match kind {
         CardKind::Terminal(_)
         | CardKind::Chat(_)
         | CardKind::Browser(_)
-        | CardKind::PullRequests(_)
         | CardKind::Repository(_) => true,
-        CardKind::Settings | CardKind::Accounts | CardKind::Automations | CardKind::Work => false,
+        CardKind::PullRequests(_)
+        | CardKind::Settings
+        | CardKind::Accounts
+        | CardKind::Automations
+        | CardKind::Work => false,
     }
 }
 
@@ -3365,15 +3371,6 @@ pub(super) mod tests {
                 }),
             ),
             (
-                "pull requests",
-                CardKind::PullRequests(crate::model::PullRequestView {
-                    repository: directory.clone(),
-                    selected_number: Some(1),
-                    file_panel_width: None,
-                    file_panel_collapsed: None,
-                }),
-            ),
-            (
                 "repository",
                 CardKind::Repository(crate::model::RepositoryView {
                     project: ProjectId::new(),
@@ -3398,6 +3395,16 @@ pub(super) mod tests {
         for page in &PAGES {
             assert!(!offers_inspector(page), "{page:?} has no inspector");
         }
+        let review = CardKind::PullRequests(crate::model::PullRequestView {
+            repository: PathBuf::from("/work/project"),
+            selected_number: Some(1),
+            file_panel_width: None,
+            file_panel_collapsed: None,
+        });
+        assert!(
+            !offers_inspector(&review),
+            "a pull request pane has no inspector"
+        );
     }
 
     /// A listed worktree of the sidebar's test model, and its primary one.
@@ -3683,77 +3690,37 @@ pub(super) mod tests {
         assert!(app.pane_inspectors.is_open(browser));
     }
 
-    /// A pull request pane's inspector shows the repository whose pull
-    /// requests it lists, not whichever worktree was focused before it. In a
-    /// worktree's or channel's workspace, the scope wins, as for every pane.
+    /// A pull request pane reviews its branch in its own list, summary and
+    /// files, so it mounts no toggle, and neither the shortcut, the toggle's
+    /// message nor a command that shows its result in the inspector opens
+    /// one, even when a saved layout kept it open.
     #[test]
-    fn a_pull_request_panes_inspector_shows_its_own_repository() {
+    fn a_pull_request_pane_has_no_inspector() {
         let (mut app, card) = worktree_app();
+        app.pane_inspectors = PaneInspectors::restore(Some(vec![card]), false);
         app.card_state_mut(card).unwrap().kind =
             CardKind::PullRequests(crate::model::PullRequestView {
                 repository: MAIN.into(),
-                selected_number: None,
+                selected_number: Some(38),
                 file_panel_width: None,
                 file_panel_collapsed: None,
             });
         app.sync_pane_inspectors();
-        assert!(app.pane_has_inspector(card));
-        app.open_pane_inspector_now(card);
-        assert_eq!(app.pane_inspectors.source_control(), Some(card));
-        assert_eq!(active_worktree(&app).as_deref(), Some(Path::new(MAIN)));
-
-        app.active_workspace = Some(FIX.into());
-        app.sync_pane_inspectors();
-        drop(app.rebind_source_control());
-        assert_eq!(active_worktree(&app).as_deref(), Some(Path::new(FIX)));
-    }
-
-    /// A device project is keyed by its Git directory, which names no row,
-    /// so a pull request pane listing it binds the project's main checkout
-    /// on the device rather than no worktree, whose placeholder would offer
-    /// to open a folder on this computer.
-    #[test]
-    fn a_device_pull_request_panes_inspector_shows_the_main_checkout() {
-        let (mut app, card) = worktree_app();
-        let key = PathBuf::from("/srv/git/demo.git");
-        let checkout = PathBuf::from("/srv/checkouts/demo");
-        let project_id = crate::model::ProjectId::new();
-        let mut project = crate::sidebar::SidebarProject::new(
-            project_id,
-            crate::repository::RepositoryId(project_id.as_uuid()),
-            "demo".into(),
-            key.clone(),
-            vec![crate::sidebar::SidebarWorktree::from_repository(
-                &crate::repository::WorktreeRecord {
-                    id: crate::repository::stable_worktree_id(&checkout),
-                    path: checkout.clone(),
-                    branch: Some("refs/heads/main".into()),
-                    head_oid: None,
-                    detached: false,
-                    bare: false,
-                    lock: crate::repository::WorktreeLock {
-                        locked: false,
-                        reason: None,
-                    },
-                    prunable_reason: None,
-                    created_at_unix_ms: None,
-                },
-                None,
-            )],
-            Vec::new(),
+        assert!(!app.pane_has_inspector(card));
+        assert_eq!(
+            mounted_toggle(&app, card, iced::Size::new(1200.0, 800.0)),
+            None
         );
-        project.device_primary = Some(checkout.clone());
-        app.sidebar_model.projects.push(project);
-        app.card_state_mut(card).unwrap().kind =
-            CardKind::PullRequests(crate::model::PullRequestView {
-                repository: key,
-                selected_number: None,
-                file_panel_width: None,
-                file_panel_collapsed: None,
-            });
-        app.sync_pane_inspectors();
-        app.open_pane_inspector_now(card);
-        assert_eq!(active_worktree(&app), Some(checkout));
+        assert_eq!(app.focused_inspector_pane(), None);
+
+        drop(app.update(Message::ToggleContextInspector));
+        drop(app.update(Message::TogglePaneInspector(card)));
+        drop(app.set_pane_inspector_open(card, true));
+        app.settle_pane_inspectors();
+        assert!(!app.pane_inspectors.is_visible(card));
+        assert_eq!(app.pane_inspector_layout(card), None);
+        assert_eq!(app.pane_inspectors.source_control(), None);
+        assert!(app.saved_open_inspectors().is_empty());
     }
 
     #[test]
