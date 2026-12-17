@@ -81,6 +81,9 @@ pub(super) enum RowBuild {
     ClosingCaption {
         caption: String,
         full: String,
+        /// Whether the caption says the chat runs again, so its control to
+        /// the Scheduled section shows exactly when the words do.
+        scheduled: bool,
     },
     Queued,
     LocalUnconfirmed(usize),
@@ -135,7 +138,7 @@ struct SuffixKey {
         Option<(String, String)>,
         Option<String>,
     )>,
-    closing_caption: Option<(TurnOutcome, String, String, Option<u64>)>,
+    closing_caption: Option<(TurnOutcome, String, String, bool, Option<u64>)>,
     unloaded_after_bits: u32,
     queued_hash: Option<u64>,
     local_unconfirmed: usize,
@@ -822,7 +825,7 @@ impl Runtime {
             }
         }
         let mut specs = Vec::new();
-        let closing_caption_raw = self.closing_caption();
+        let closing_caption_raw = self.closing();
         let unknown_outcome = (self.finished_outcome() == TurnOutcome::Unknown
             && closing_caption_raw.is_some()
             && self.finished_stamp.is_some())
@@ -831,7 +834,9 @@ impl Runtime {
                 self.composer_is_untouched(),
                 self.snapshot.unknown_turn_stopped_by_reader,
                 self.finished_stamp.as_ref().map(|stamp| stamp.when.clone()),
-                closing_caption_raw.clone(),
+                closing_caption_raw
+                    .clone()
+                    .map(|(caption, full, _)| (caption, full)),
                 schedule::again(&self.snapshot.schedule, chat::now_ms().unwrap_or_default()),
             )
         });
@@ -839,7 +844,7 @@ impl Runtime {
         // turn-state row one row below the final message at normal font size,
         // rather than pinning a persistent copy icon inside the answer's footer.
         let closing_caption = if unknown_outcome.is_none() {
-            closing_caption_raw.map(|(caption, full)| {
+            closing_caption_raw.map(|(caption, full, scheduled)| {
                 let copy_hash = self.closing_answer().map(|id| {
                     let mut hasher = crate::fingerprint::hasher();
                     id.hash(&mut hasher);
@@ -848,7 +853,7 @@ impl Runtime {
                     }
                     hasher.finish()
                 });
-                (self.finished_outcome(), caption, full, copy_hash)
+                (self.finished_outcome(), caption, full, scheduled, copy_hash)
             })
         } else {
             None
@@ -863,7 +868,7 @@ impl Runtime {
                 footer: 0.0,
                 build: RowBuild::UnknownOutcome,
             });
-        } else if let Some((_, caption, full, _)) = &closing_caption {
+        } else if let Some((_, caption, full, scheduled, _)) = &closing_caption {
             specs.push(LogicalRowSpec {
                 key: 0,
                 revision: 0,
@@ -874,6 +879,7 @@ impl Runtime {
                 build: RowBuild::ClosingCaption {
                     caption: caption.clone(),
                     full: full.clone(),
+                    scheduled: *scheduled,
                 },
             });
         }
@@ -1846,9 +1852,11 @@ impl Runtime {
             RowBuild::UnknownOutcome => self
                 .unknown_outcome_notice()
                 .unwrap_or_else(|| widget::Space::new().into()),
-            RowBuild::ClosingCaption { caption, full } => {
-                self.settled_turn_row(caption.clone(), full.clone())
-            }
+            RowBuild::ClosingCaption {
+                caption,
+                full,
+                scheduled,
+            } => self.settled_turn_row(caption.clone(), full.clone(), *scheduled),
             RowBuild::Queued => self
                 .queued
                 .as_ref()

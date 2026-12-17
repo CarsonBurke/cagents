@@ -4223,6 +4223,7 @@ impl Runtime {
         &self,
         caption: String,
         full: String,
+        scheduled: bool,
     ) -> Element<'static, Message> {
         let outcome = self.finished_outcome();
         let base = turn_state_row(
@@ -4231,7 +4232,10 @@ impl Runtime {
             Some(full),
             None,
         );
-        let mut controls: Vec<_> = self.closing_schedule_control().into_iter().collect();
+        let mut controls: Vec<_> = scheduled
+            .then(|| self.closing_schedule_control())
+            .into_iter()
+            .collect();
         let mut telling = false;
         if let Some(item) = self.closing_answer().and_then(|answer_id| {
             self.snapshot
@@ -4537,6 +4541,12 @@ impl Runtime {
     /// ago" (and "· runs again at 01:30" while work is scheduled), and the
     /// full time for its tooltip.
     pub(super) fn closing_caption(&self) -> Option<(String, String)> {
+        self.closing().map(|(caption, full, _)| (caption, full))
+    }
+
+    /// The closing caption and its full time, as `closing_caption`, and
+    /// whether it says the chat runs again, from one reading of the clock.
+    pub(super) fn closing(&self) -> Option<(String, String, bool)> {
         let snapshot = &self.snapshot;
         let idle = snapshot.activity() == crate::agent::ActivityState::Idle
             || (self.silently_parked()
@@ -4556,11 +4566,11 @@ impl Runtime {
         let stamp = self.finished_stamp.as_ref()?;
         let mut caption = self.finished_outcome().caption(&stamp.when);
         // A chat the provider will run again by itself is not done.
-        if let Some(again) = schedule::again(&snapshot.schedule, chat::now_ms().unwrap_or_default())
-        {
+        let again = schedule::again(&snapshot.schedule, chat::now_ms().unwrap_or_default());
+        if let Some(again) = &again {
             caption = format!("{caption} · {again}");
         }
-        Some((caption, stamp.full.clone()))
+        Some((caption, stamp.full.clone(), again.is_some()))
     }
 
     /// The answer the transcript ends on, when it is the agent's own text

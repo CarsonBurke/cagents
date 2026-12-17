@@ -2273,6 +2273,29 @@ fn a_turn_without_an_outcome_reads_as_unknown_not_finished() {
         Some("Finished 5 min ago".into())
     );
     assert!(runtime.unknown_outcome_notice().is_none());
+    assert_eq!(
+        runtime.closing().map(|(.., scheduled)| scheduled),
+        Some(false)
+    );
+    // A chat that runs again by itself says so, and the same reading offers
+    // its row's way to the Scheduled section.
+    Arc::make_mut(&mut runtime.snapshot).schedule = chat::Schedule {
+        jobs: vec![chat::ScheduledJob {
+            id: "loop".into(),
+            cron: "17,47 * * * *".into(),
+            recurring: true,
+            next_at: Some(chat::now_ms().unwrap() + 20 * 60_000),
+            ..Default::default()
+        }],
+        kept: true,
+        ..Default::default()
+    };
+    let (caption, _, scheduled) = runtime.closing().unwrap();
+    assert!(
+        caption.starts_with("Finished 5 min ago · runs again at "),
+        "{caption}"
+    );
+    assert!(scheduled);
 }
 
 fn unknown_turn_snapshot(stopped_by_reader: bool) -> chat::Snapshot {

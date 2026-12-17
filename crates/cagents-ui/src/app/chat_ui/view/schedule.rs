@@ -683,17 +683,16 @@ impl Runtime {
 
     /// The closing line's way to what its "runs again" means: a quiet
     /// control, shown on hover beside Copy, that opens the inspector's
-    /// Scheduled section. `None` while nothing runs by itself.
-    pub(super) fn closing_schedule_control(&self) -> Option<Element<'static, Message>> {
-        again(&self.snapshot.schedule, chat::now_ms().unwrap_or_default())?;
-        Some(small_icon(
+    /// Scheduled section. The line offers it only while it says so.
+    pub(super) fn closing_schedule_control(&self) -> Element<'static, Message> {
+        small_icon(
             Icon::Repeat,
             "Show what is scheduled",
             Action::ShowInInspector(
                 self.target,
                 crate::app::context_sections::Section::Scheduled,
             ),
-        ))
+        )
     }
 
     /// A missed run's Run now and Discard, on its row. Both act at once,
@@ -1932,10 +1931,6 @@ mod tests {
             again(&runtime.snapshot.schedule, now),
             Some(format!("runs again at {}", when(next, now)))
         );
-        // The closing line, which says so, leads to the Scheduled section.
-        assert!(runtime.closing_schedule_control().is_some());
-        Arc::make_mut(&mut runtime.snapshot).schedule = Schedule::default();
-        assert!(runtime.closing_schedule_control().is_none());
     }
 
     /// How often a job runs is read from its cron, since the provider's
