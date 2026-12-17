@@ -145,7 +145,8 @@ const COLUMN_SPACING: f32 = space::L;
 /// The choice of account, before each row's name.
 const LEADING_WIDTH: f32 = crate::ui_controls::CHOICE_RADIO_WIDTH;
 const ACCOUNT_MIN_WIDTH: f32 = 180.0;
-const ACTIONS_WIDTH: f32 = design::COMPACT_CONTROL_SIZE * 2.0 + design::GRID_UNIT;
+/// A row's one control, its menu.
+const ACTIONS_WIDTH: f32 = design::COMPACT_CONTROL_SIZE;
 /// A provider heading's controls: its history, add and menu.
 const HEADING_ACTIONS_WIDTH: f32 = design::COMPACT_CONTROL_SIZE * 3.0 + design::GRID_UNIT * 2.0;
 const METER_WIDTH: f32 = 176.0;
@@ -1500,8 +1501,7 @@ fn problem_cell<'a>(problem: Problem) -> Element<'a, Message> {
     };
     let mut items = vec![state, iced::widget::Space::new().width(Length::Fill).into()];
     if let Some((label, press)) = problem.remedy {
-        // A remedy that can't be pressed yet says why, as the refresh
-        // control it stands in for did.
+        // A remedy that can't be pressed yet says why.
         items.push(
             crate::ui_controls::button::secondary(label)
                 .on_press_maybe(press)
@@ -1713,6 +1713,11 @@ fn row<'a>(
     let mode = app.settings.account_usage_display;
     let snapshot = figures(account);
     let problem = problem(state, account, now);
+    // A failed check whose figures' place offers Try again needs no second
+    // one beside its reason.
+    let retry_offered = problem
+        .as_ref()
+        .is_some_and(|problem| matches!(problem.remedy, Some(("Try again", _))));
     let dim = stale(account, now);
     let forecast = state.forecasts.accounts.get(&account.id);
     let pools = model_pools_of(account);
@@ -1768,7 +1773,7 @@ fn row<'a>(
             .collect()
     };
     let account_cell = account_cell(app, account, project);
-    let actions = actions(app, account, now, project, None);
+    let actions = actions(app, account, project, None);
     let mut lines: Vec<Element<'a, Message>> = Vec::new();
     let has_problem = problem.is_some();
     if layout.stacked {
@@ -1904,12 +1909,24 @@ fn row<'a>(
         && let Some(caption) = failure_caption(account, now)
     {
         let failure = account.usage().failure.clone().unwrap_or_default();
-        lines.push(beneath(crate::interaction::tooltip(
+        let caption = crate::interaction::tooltip(
             design::caption(caption)
                 .wrapping(cosmic::iced::widget::text::Wrapping::Word)
                 .width(Length::Fill),
             format!("Last check failed: {failure}"),
-        )));
+        );
+        // Where the figures' place doesn't already offer it, a failed check
+        // that isn't being retried offers Try again beside its reason. It is
+        // retried by itself meanwhile, backing off.
+        let refreshing = account.schedule().in_flight(now) || account.queued.is_some();
+        lines.push(beneath(if retry_offered || refreshing {
+            caption
+        } else {
+            widget::row::with_children(vec![caption, super::retry_failed_check(account, now)])
+                .spacing(space::S)
+                .align_y(Alignment::Center)
+                .into()
+        }));
     }
     if let Some(resets) = app.usage_reset_controls(account) {
         lines.push(beneath(resets.on_surface("accounts").view()));
@@ -1921,8 +1938,8 @@ fn row<'a>(
 
 /// What a failed check of `account` says beneath its row, in one short
 /// line: what failed, whether the figures shown are the last ones, and
-/// while a check runs, that it does. The row's own controls are the way to
-/// try again, so the line does not name them.
+/// while a check runs, that it does. Try again, in the figures' place or
+/// beside this line, is the way to ask again, so the line does not name it.
 fn failure_caption(account: &AccountState, now: Millis) -> Option<String> {
     let failure = account.usage().failure.as_ref()?;
     // Remote transport diagnostics can be longer than the probe's own fixed
@@ -2040,34 +2057,13 @@ fn account_cell<'a>(
         None => crate::ui_controls::fade_text(row_name.clone()).into(),
     };
     let mut marks: Vec<Element<'a, Message>> = Vec::new();
-    if renaming.is_none() {
-        if let Some((_, name, repository)) = project
-            && state
-                .registry
-                .is_project_default(repository, &account.account)
-        {
-            marks.push(project_chip(name));
-        }
-        // Old figures say how old beside the name, and are drawn faint. A
-        // failed check says so beneath the row instead.
-        if account.usage().failure.is_none()
-            && problem(state, account, now).is_none()
-            && let Some(observed) = old_reading(account, now)
-                .then(|| account.usage().snapshot.as_ref())
-                .flatten()
-                .and_then(|snapshot| crate::ui_controls::recorded_ms(snapshot.observed_at))
-        {
-            let calendar = crate::ui_controls::Calendar::at_unix_ms(now);
-            let updated = format!("Updated {}", calendar.full(observed));
-            marks.push(crate::interaction::tooltip(
-                crate::ui_controls::labelled(
-                    design::caption(calendar.compact(observed).text)
-                        .wrapping(cosmic::iced::widget::text::Wrapping::None),
-                    updated.clone(),
-                ),
-                updated,
-            ));
-        }
+    if renaming.is_none()
+        && let Some((_, name, repository)) = project
+        && state
+            .registry
+            .is_project_default(repository, &account.account)
+    {
+        marks.push(project_chip(name));
     }
     let email = account.email(&state.registry);
     let mut subtitle: Vec<String> = Vec::new();
@@ -2098,6 +2094,18 @@ fn account_cell<'a>(
     // account's percent goes further than another's.
     if let Some(plan) = account.plan() {
         subtitle.push(short_plan(account.account.provider, &plan).to_owned());
+    }
+    // Figures are read again on a schedule rather than streamed, so the row
+    // says, quietly, how old they are. Old ones are drawn faint as well; a
+    // failed check says so beneath the row instead.
+    if account.usage().failure.is_none()
+        && let Some(observed) = figures(account)
+            .and_then(|snapshot| crate::ui_controls::recorded_ms(snapshot.observed_at))
+    {
+        let ago = crate::ui_controls::Calendar::at_unix_ms(now)
+            .recent(observed)
+            .in_sentence();
+        subtitle.push(format!("Updated {ago}"));
     }
     // Where the login lives matters when managing it, not when reading the
     // row, so the name says it on demand: which login the provider's CLI
@@ -2207,7 +2215,7 @@ fn unreported_list<'a>(
                         .into(),
                     words,
                     Vec::new(),
-                    actions(app, account, now, project, Some(provider)),
+                    actions(app, account, project, Some(provider)),
                     ACTIONS_WIDTH,
                     AUTOMATIC_ROW_HEIGHT,
                 )
@@ -2357,64 +2365,49 @@ fn stale(account: &AccountState, now: Millis) -> bool {
         || figures(account).is_some_and(|snapshot| is_stale(snapshot, now))
 }
 
-/// Whether `account` has figures, and they are old or from before a reset
-/// as of `now`.
-fn old_reading(account: &AccountState, now: Millis) -> bool {
-    figures(account).is_some_and(|snapshot| is_stale(snapshot, now))
-}
-
 fn actions<'a>(
     app: &'a Cagents,
     account: &'a AccountState,
-    now: Millis,
     project: Option<(crate::model::ProjectId, &'a str, &'a Path)>,
     turn_off: Option<Provider>,
 ) -> Element<'a, Message> {
     let state = &app.account_ui;
-    let open = state.table.menu.as_ref() == Some(&account.id);
-    let removing = state.removing.contains(&account.id);
-    let menu_button = crate::ui_controls::icon_button(Icon::More, "Account actions")
-        .compact()
-        .id(menu_id(&account.id))
-        .on_press_maybe(
-            (!removing).then(|| Message::AccountUi(Action::Menu(Some(account.id.clone())))),
+    // A removal under way takes the menu's place: there is nothing more to
+    // do with the account meanwhile.
+    if state.removing.contains(&account.id) {
+        let spinner = widget::container(crate::ui_controls::activity_spinner(
+            f32::from(design::COMPACT_ICON_SIZE + 2),
+            design::muted_color,
+        ))
+        .center_x(design::COMPACT_CONTROL_SIZE)
+        .center_y(design::COMPACT_CONTROL_SIZE);
+        return crate::interaction::tooltip(
+            crate::ui_controls::labelled(spinner, "Removing…"),
+            "Removing…",
         );
+    }
     // Omp names, signs in to and forgets its accounts itself, which leaves
-    // nothing to do with one here but read it again. The space keeps its
-    // refresh control in line with the other rows'.
-    let menu: Element<'a, Message> = if account.account.is_brokered() {
-        iced::widget::Space::new()
+    // nothing to do with one here. Its figures, like every account's, keep
+    // themselves current.
+    if account.account.is_brokered() {
+        return iced::widget::Space::new()
             .width(design::COMPACT_CONTROL_SIZE)
-            .into()
-    } else {
-        crate::ui_controls::popover(
-            menu_button,
-            open.then(|| menu(app, account, project, turn_off)),
-            widget::popover::Position::Bottom,
-            crate::ui_controls::Close::new(
-                Message::AccountUi(Action::Menu(None)),
-                menu_id(&account.id),
-                |opener| Message::AccountUi(Action::Escape(opener)),
-            ),
-        )
-    };
-    // A failed check offers "Try again" in the figures' place, which a
-    // refresh control beside it would only repeat.
-    let retry_offered = problem(state, account, now)
-        .is_some_and(|problem| matches!(problem.remedy, Some(("Try again", _))));
-    let first: Element<'a, Message> = if removing {
-        design::caption("Removing…").into()
-    } else if retry_offered {
-        iced::widget::Space::new()
-            .width(design::COMPACT_CONTROL_SIZE)
-            .into()
-    } else {
-        refresh_control(account, now).into()
-    };
-    widget::row::with_children(vec![first, menu])
-        .spacing(space::XS)
-        .align_y(Alignment::Center)
-        .into()
+            .into();
+    }
+    let open = state.table.menu.as_ref() == Some(&account.id);
+    crate::ui_controls::popover(
+        crate::ui_controls::icon_button(Icon::More, "Account actions")
+            .compact()
+            .id(menu_id(&account.id))
+            .on_press(Message::AccountUi(Action::Menu(Some(account.id.clone())))),
+        open.then(|| menu(app, account, project, turn_off)),
+        widget::popover::Position::Bottom,
+        crate::ui_controls::Close::new(
+            Message::AccountUi(Action::Menu(None)),
+            menu_id(&account.id),
+            |opener| Message::AccountUi(Action::Escape(opener)),
+        ),
+    )
 }
 
 /// The answers of the question forgetting `account` asks in its menu.
@@ -3223,8 +3216,8 @@ pub(in crate::app) mod tests {
                         "{provider:?} {width}: {expected}: {labels:?}"
                     );
                 }
-                // "Try again" is the row's one way to retry: a refresh
-                // control beside it would repeat it.
+                // "Try again" is the row's one way to retry, and there is
+                // no refresh control at all.
                 assert!(
                     !labels.contains(&"Check now"),
                     "{provider:?} {width}: {labels:?}"
@@ -3461,6 +3454,12 @@ pub(in crate::app) mod tests {
             assert!(bounds.x >= 0.0 && bounds.x + bounds.width <= size.width + 0.1);
             assert!(bounds.y + bounds.height <= size.height + 0.1);
             assert!(size.height > healthy[index].1.height);
+            // With figures in their place, the reason beside them is where a
+            // failed check offers to ask again.
+            assert!(
+                texts.iter().any(|(text, _)| text == "Try again"),
+                "{width}: {texts:?}"
+            );
             if index == 0 {
                 wide_caption_height = Some(bounds.height);
             }
@@ -3500,6 +3499,15 @@ pub(in crate::app) mod tests {
             );
             assert!(!texts.iter().any(|(text, _)| text == "Check failed"));
             assert!(!texts.iter().any(|(text, _)| text == "Available"));
+            // Current figures keep themselves so: nothing offers a check,
+            // and the row says quietly how old they are.
+            assert!(!texts.iter().any(|(text, _)| text == "Try again"));
+            assert!(
+                texts
+                    .iter()
+                    .any(|(text, _)| text.ends_with("Updated just now")),
+                "{width}: {texts:?}"
+            );
         }
         // Long transport diagnostics cannot turn the visible row into an
         // unbounded body. Unicode stays intact, and what the figures are is
@@ -3875,7 +3883,7 @@ pub(in crate::app) mod tests {
         let mut renderer = crate::app::tests::headless_renderer();
         let messages = {
             let state = app.account_ui.account(account).unwrap();
-            let element = actions(app, state, app.account_ui.now_ms, None, None);
+            let element = actions(app, state, None, None);
             let mut ui = UserInterface::build(
                 element,
                 Size::new(700.0, 600.0),
@@ -4076,7 +4084,10 @@ pub(in crate::app) mod tests {
             // The provider warns of this session, which says it is low.
             let session =
                 bounds("Session: 18% left. Running low").expect("session usage remains readable");
-            for (label, expected) in [("Check now", true), ("Account actions", false)] {
+            // The menu is the row's one control: usage keeps itself current.
+            assert!(bounds("Check now").is_none(), "{reported} {width}");
+            {
+                let label = "Account actions";
                 let target = bounds(label).expect("essential action remains accessible");
                 assert_eq!(target.width, design::COMPACT_CONTROL_SIZE);
                 assert_eq!(target.height, design::COMPACT_CONTROL_SIZE);
@@ -4087,15 +4098,9 @@ pub(in crate::app) mod tests {
                     target.x + target.width <= width && target.y + target.height <= size.height
                 );
                 let messages = press(table(&app, width), size, label);
-                if expected {
-                    assert!(
-                        matches!(messages.as_slice(), [Message::AccountUi(Action::Refresh(account))] if account == &id)
-                    );
-                } else {
-                    assert!(
-                        matches!(messages.as_slice(), [Message::AccountUi(Action::Menu(Some(account)))] if account == &id)
-                    );
-                }
+                assert!(
+                    matches!(messages.as_slice(), [Message::AccountUi(Action::Menu(Some(account)))] if account == &id)
+                );
             }
             session
         };

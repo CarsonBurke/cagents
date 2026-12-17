@@ -153,6 +153,8 @@ pub(super) struct State {
     shown_reviews: Vec<CardId>,
     /// Whether a Work pane listing candidates was on screen then.
     shown_candidates: bool,
+    /// Whether the Accounts pane was on screen then.
+    pub(super) shown_accounts: bool,
 }
 
 /// When each project was last read, which ones something has made worth
@@ -900,6 +902,7 @@ impl Cagents {
             // shown again once reading resumes, and reads what fell due.
             self.refresh_ui.shown_reviews.clear();
             self.refresh_ui.shown_candidates = false;
+            self.refresh_ui.shown_accounts = false;
             return None;
         }
         let mut shown = 0;
@@ -926,7 +929,10 @@ impl Cagents {
         let candidates = self.candidates_on_screen();
         let candidates_newly = candidates && !self.refresh_ui.shown_candidates;
         self.refresh_ui.shown_candidates = candidates;
-        if newly.is_empty() && !candidates_newly {
+        let accounts = self.accounts_pane_on_screen();
+        let accounts_newly = accounts && !self.refresh_ui.shown_accounts;
+        self.refresh_ui.shown_accounts = accounts;
+        if newly.is_empty() && !candidates_newly && !accounts_newly {
             return None;
         }
         let now = Instant::now();
@@ -938,6 +944,9 @@ impl Cagents {
             .collect::<Vec<_>>();
         if candidates_newly {
             tasks.push(self.candidates_caught_up());
+        }
+        if accounts_newly {
+            tasks.push(self.accounts_pane_shown_again());
         }
         Some(Task::batch(tasks))
     }
