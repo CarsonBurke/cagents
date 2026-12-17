@@ -12,9 +12,10 @@
 //! A file is the same file however an edit names it: a path relative to the
 //! conversation's folder and the same path in full are one card.
 
-use super::edit_card::{self, Change, File, Preview, Slot};
+use super::edit_card::{self, CardLine, Change, File, Preview, Slot, Styled};
 use super::*;
 use crate::chat::{ChangeKind, FileChange, FileChangeKey, FileChangeSource, ToolStatus};
+use crate::settings::SyntaxTheme;
 use std::borrow::Cow;
 use std::path::Path;
 
@@ -159,6 +160,12 @@ impl Edit<'_> {
     fn read(&self, index: usize) -> Option<&Preview> {
         self.cached?.edits.get(index)?.get()
     }
+
+    /// How the lines of its `index`th change's preview are drawn in
+    /// `theme`, once styled in the background.
+    fn styled(&self, index: usize, theme: SyntaxTheme) -> Option<Arc<Styled>> {
+        Slot::styled(&self.cached?.edits, index, &self.changes[index].path, theme)
+    }
 }
 
 /// One file as an exchange's edits add up.
@@ -174,7 +181,7 @@ struct Tally<'a> {
     first: &'a ChangeKind,
     last: &'a ChangeKind,
     counts: Option<(u64, u64)>,
-    lines: Vec<edit_card::Line>,
+    lines: Vec<CardLine>,
     /// Changed lines its edits have.
     changed: u64,
     /// Whether a patch of it is still being read.
@@ -235,10 +242,40 @@ fn tally<'a>(edits: &[Edit<'a>], directory: &Path) -> (Vec<Tally<'a>>, Vec<usize
     (tallies, owners)
 }
 
+impl Tally<'_> {
+    /// What its edits did to the file, as its card says it, where paths are
+    /// named relative to `directory`.
+    fn change(&self, directory: &Path) -> Change {
+        match (self.first, self.last) {
+            (ChangeKind::Added, ChangeKind::Deleted) => Change::Discarded,
+            (_, ChangeKind::Deleted) => Change::Deleted,
+            (ChangeKind::Added, _) => Change::Added,
+            _ => match self.from {
+                Some(from) => Change::Renamed(turn::shown_path(from, directory).into_owned()),
+                None => Change::Edited,
+            },
+        }
+    }
+}
+
 /// How many of `files` an exchange draws a card for.
 fn shown(files: usize, unfolded: bool) -> usize {
     let cards = if unfolded { UNFOLDED_CARDS } else { CARDS };
     if files > cards + 1 { cards } else { files }
+}
+
+impl CachedItem {
+    /// How far its changes' previews have come for the reader's `theme`:
+    /// how many were read, and how many styled in it. A card drawn from them
+    /// is drawn again as either grows, so a row showing one hashes this.
+    pub(super) fn edit_previews(&self, theme: SyntaxTheme) -> (usize, usize) {
+        self.edits.iter().fold((0, 0), |(read, styled), slot| {
+            (
+                read + usize::from(slot.get().is_some()),
+                styled + usize::from(slot.is_styled(theme)),
+            )
+        })
+    }
 }
 
 impl Runtime {
@@ -335,14 +372,9 @@ impl Runtime {
                 &edit.item.id,
                 Arc::as_ptr(edit.item) as usize,
                 edit.cached.map(|cached| cached.revision),
-                // A patch read in the background since.
-                edit.cached.map(|cached| {
-                    cached
-                        .edits
-                        .iter()
-                        .filter(|slot| slot.get().is_some())
-                        .count()
-                }),
+                // A patch read or styled in the background since.
+                edit.cached
+                    .map(|cached| cached.edit_previews(self.syntax_theme)),
             )
                 .hash(hasher);
         }
@@ -397,9 +429,13 @@ impl Runtime {
                     });
             }
         }
+        let directory = self.working_directory();
         let cards: f32 = cards
             .iter()
-            .map(|card| match card {
+            .zip(&tallies)
+            .map(|(card, tally)| match card {
+                // A deleted file's card is its heading alone.
+                _ if !tally.change(directory).shows_lines() => edit_card::estimate(0, 0),
                 Some((changed, lines, opened)) => edit_card::estimate(
                     lines + usize::from(*changed > *lines as u64),
                     opened.saturating_sub(1),
@@ -443,28 +479,33 @@ impl Runtime {
                 );
                 tally.changed = tally.changed.saturating_add(preview.changed());
                 let room = edit_card::PREVIEW_LINES.saturating_sub(tally.lines.len());
-                tally.lines.extend(preview.lines.iter().take(room).cloned());
+                if room > 0 && tally.change(directory).shows_lines() {
+                    let styled = edit.styled(index, self.syntax_theme);
+                    tally.lines.extend(
+                        preview
+                            .lines
+                            .iter()
+                            .take(room)
+                            .enumerate()
+                            .map(|(line, shown)| {
+                                CardLine::new(shown.clone(), styled.as_ref(), line)
+                            }),
+                    );
+                }
             }
         }
         let files = tallies
             .into_iter()
             .take(shown)
             .map(|tally| {
-                let change = match (tally.first, tally.last) {
-                    (ChangeKind::Added, ChangeKind::Deleted) => Change::Discarded,
-                    (_, ChangeKind::Deleted) => Change::Deleted,
-                    (ChangeKind::Added, _) => Change::Added,
-                    _ => match tally.from {
-                        Some(from) => {
-                            Change::Renamed(turn::shown_path(from, directory).into_owned())
-                        }
-                        None => Change::Edited,
-                    },
-                };
+                let change = tally.change(directory);
                 let (counts, mut lines, hidden) = if tally.pending {
                     // Shown whole once every patch is read, rather than
                     // growing a line at a time.
                     (None, Vec::new(), 0)
+                } else if !change.shows_lines() {
+                    // A deleted file's card is its heading alone.
+                    (tally.counts, Vec::new(), 0)
                 } else {
                     let hidden = tally.changed.saturating_sub(tally.lines.len() as u64);
                     (tally.counts, tally.lines, hidden)
@@ -718,7 +759,7 @@ mod tests {
         assert_eq!(
             auth.lines
                 .iter()
-                .map(|line| (line.added, &*line.text))
+                .map(|line| (line.line.added, line.text()))
                 .collect::<Vec<_>>(),
             [
                 (false, "let token = read();"),
@@ -729,6 +770,11 @@ mod tests {
             "the first changed lines of both edits, in order"
         );
         assert_eq!(auth.hidden, 0);
+        let deleted = &files[2].file;
+        assert!(
+            deleted.lines.is_empty() && deleted.hidden == 0,
+            "a deleted file's card says so, without its lines"
+        );
         assert!(runtime.turn_edits_estimate(turn) > 0.0);
     }
 
@@ -932,7 +978,7 @@ mod tests {
             deliver
                 .lines
                 .iter()
-                .map(|line| (line.opens, &*line.text))
+                .map(|line| (line.line.opens, line.text()))
                 .collect::<Vec<_>>(),
             [
                 (true, "let a = 1;"),
@@ -1004,6 +1050,44 @@ mod tests {
             retained() > unread,
             "a preview kept counts toward the cache's budget"
         );
+    }
+
+    #[test]
+    fn a_card_is_drawn_again_once_its_lines_are_styled() {
+        let runtime = exchange(vec![edit(
+            "e1",
+            ToolStatus::Succeeded,
+            &[(
+                "src/a.rs",
+                ChangeKind::Updated,
+                "@@ -1 +1 @@\n-let a = 1;\n+let a = 2;\n",
+            )],
+        )]);
+        let turn = &runtime.turns[0];
+        let item = &runtime.snapshot.items[turn.steps[0].index];
+        let cached = runtime
+            .cache
+            .get(row_cache_key(&runtime.parent_cache_keys, item))
+            .expect("the edit's presentation");
+        let hash = || {
+            let mut hasher = crate::fingerprint::hasher();
+            runtime.hash_turn_edits(turn, &mut hasher);
+            std::hash::Hasher::finish(&hasher)
+        };
+        assert_eq!(cached.edit_previews(runtime.syntax_theme), (0, 0));
+        let unread = hash();
+        let asked = std::time::Instant::now();
+        // Drawing the card asks for its patch to be read, then styled.
+        while cached.edit_previews(runtime.syntax_theme) != (1, 1) {
+            runtime.turn_edits(turn);
+            assert!(
+                asked.elapsed().as_secs() < 10,
+                "the reader styles the lines"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(runtime.turn_edits(turn).files[0].file.lines.len(), 2);
+        assert_ne!(hash(), unread, "the row showing the card is built again");
     }
 
     #[test]

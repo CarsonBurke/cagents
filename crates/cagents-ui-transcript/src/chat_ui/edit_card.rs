@@ -11,20 +11,34 @@
 //! walks what it kept, never the patch. A large patch is read by a
 //! background reader instead (see [`Slot::preview`]), since counting its
 //! lines walks all of it.
+//!
+//! The lines read as the repository's diff and the editor show a change:
+//! their syntax coloured for the file's language, over a light tint of
+//! what happened to them, with the words an edit replaced picked out. That
+//! styling is worked out by the same background reader once per change
+//! ([`Slot::styled`]), so a frame only walks the few spans it kept. A
+//! deleted file's card says so rather than showing its lines, and a new
+//! file's lines are shown as the code they are, since a tint that marks
+//! every one of them alike says nothing the heading does not.
 
 use crate::design::{self, space};
+use crate::diff_view::{self, DiffPalette, DiffRowKind, SnippetHighlighter, SyntaxSpan};
+use crate::settings::SyntaxTheme;
 use crate::ui_controls::{self, FadeEdge, Icon};
 use cosmic::Element;
 use cosmic::iced::{self, Alignment, Length};
 use cosmic::widget;
 use std::collections::VecDeque;
+use std::ops::Range;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock};
 
 static PREVIEWS_VERSION: AtomicU64 = AtomicU64::new(0);
 
 /// Monotonic counter incremented whenever an edit card [`Slot`] finishes
-/// reading its [`Preview`], inline or on the background reader.
+/// reading its [`Preview`], inline or on the background reader, or styling
+/// it.
 pub fn previews_version() -> u64 {
     PREVIEWS_VERSION.load(Ordering::Acquire)
 }
@@ -56,14 +70,187 @@ const DIVIDER_GAP: f32 = space::XS;
 /// microseconds; a larger one is read in the background.
 pub const INLINE_BYTES: usize = 16 * 1024;
 
-pub use cagents::chat::edit_preview::{Line, PREVIEW_LINES, Preview, dedent};
+pub use cagents::chat::edit_preview::{Line, PREVIEW_LINES, Preview};
 
-/// What a card shows of one change: its [`Preview`], once read.
+/// What a card shows of one change: its [`Preview`], once read, and how its
+/// lines are drawn, once styled.
 #[derive(Default)]
 pub struct Slot {
     preview: OnceLock<Preview>,
     /// Whether the background reader was asked for it.
     asked: AtomicBool,
+    styling: Mutex<Styling>,
+}
+
+/// A slot's [`Styled`] lines, and the syntax theme they were last asked in.
+#[derive(Default)]
+struct Styling {
+    styled: Option<Arc<Styled>>,
+    asked: Option<SyntaxTheme>,
+}
+
+/// How a preview's lines are drawn: the words each one's edit replaced, and
+/// its syntax in both palettes of a syntax theme.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Styled {
+    theme: SyntaxTheme,
+    lines: Box<[LineStyle]>,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct LineStyle {
+    /// The words that changed, as byte ranges of the line's text; the whole
+    /// line for one with no partner, which changed as a whole.
+    changed: Vec<Range<usize>>,
+    /// Its syntax, light palette first.
+    syntax: [Vec<SyntaxSpan>; 2],
+}
+
+impl Styled {
+    /// Styles `preview`'s lines, of the file at `path`, in `theme`.
+    ///
+    /// A removed line is paired with the added line that replaced it within
+    /// their run of changes, as the full patch pairs them, and each side of
+    /// each hunk is highlighted as the run of code it is, its grammar chosen
+    /// by the file's name.
+    pub fn of(preview: &Preview, path: &str, theme: SyntaxTheme) -> Self {
+        let lines = &preview.lines;
+        let mut styles: Vec<LineStyle> = lines.iter().map(|_| LineStyle::default()).collect();
+        // The full patch's budgets for one comparison, which a card's few
+        // short lines never reach.
+        let (mut pairing, mut intraline) = (1_000_000, 4_000_000);
+        let uncancelled = crate::repository::CancellationToken::new();
+        let mut start = 0;
+        while start < lines.len() {
+            let end = start
+                + 1
+                + lines[start + 1..]
+                    .iter()
+                    .take_while(|line| !line.starts_run)
+                    .count();
+            let (added, removed): (Vec<usize>, Vec<usize>) =
+                (start..end).partition(|&index| lines[index].added);
+            let text = |side: &[usize]| -> Vec<&str> {
+                side.iter().map(|&index| &*lines[index].text).collect()
+            };
+            let (before, after) = diff_view::replacement_changes(
+                &text(&removed),
+                &text(&added),
+                &mut pairing,
+                &mut intraline,
+                &uncancelled,
+            )
+            .unwrap_or_else(|_| unreachable!("a fresh token is never cancelled"));
+            for (index, changed) in removed
+                .into_iter()
+                .zip(before)
+                .chain(added.into_iter().zip(after))
+            {
+                styles[index].changed = changed;
+            }
+            start = end;
+        }
+        let token = diff_view::syntax_token(Path::new(path));
+        let mut offset = 0;
+        for hunk in lines.chunk_by(|_, next| !next.opens) {
+            // A hunk's removed lines are the file before it and its added
+            // lines the file after, each read on from the line before.
+            let mut sides: [Option<SnippetHighlighter>; 2] = [None, None];
+            for (index, line) in hunk.iter().enumerate() {
+                let highlighter = sides[usize::from(line.added)]
+                    .get_or_insert_with(|| SnippetHighlighter::new(&token, theme));
+                styles[offset + index].syntax = highlighter.line(&line.text);
+            }
+            offset += hunk.len();
+        }
+        Self {
+            theme,
+            lines: styles.into_boxed_slice(),
+        }
+    }
+
+    fn retained_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self
+                .lines
+                .iter()
+                .map(|line| {
+                    std::mem::size_of::<LineStyle>()
+                        + line.changed.capacity() * std::mem::size_of::<Range<usize>>()
+                        + line
+                            .syntax
+                            .iter()
+                            .map(|spans| spans.capacity() * std::mem::size_of::<SyntaxSpan>())
+                            .sum::<usize>()
+                })
+                .sum::<usize>()
+    }
+}
+
+/// A changed line as a card draws it: the line its preview read, the
+/// indentation the card leaves off it, and how it is styled, once it is.
+#[derive(Debug, Clone)]
+pub struct CardLine {
+    pub line: Line,
+    /// The leading bytes left off: the indentation its hunk shares, which
+    /// [`dedent`] finds. The line keeps them, as its styling counts them.
+    cut: usize,
+    /// Its preview's styling, and which of the preview's lines it is.
+    style: Option<(Arc<Styled>, usize)>,
+}
+
+impl CardLine {
+    /// `line`, the `index`th of a preview styled as `styled`, if it is yet.
+    pub fn new(line: Line, styled: Option<&Arc<Styled>>, index: usize) -> Self {
+        Self {
+            line,
+            cut: 0,
+            style: styled.map(|styled| (styled.clone(), index)),
+        }
+    }
+
+    /// The text the card shows.
+    pub fn text(&self) -> &str {
+        &self.line.text[self.cut..]
+    }
+
+    fn style(&self) -> Option<&LineStyle> {
+        self.style
+            .as_ref()
+            .and_then(|(styled, index)| styled.lines.get(*index))
+    }
+}
+
+impl std::borrow::Borrow<Line> for CardLine {
+    fn borrow(&self) -> &Line {
+        &self.line
+    }
+}
+
+impl PartialEq for CardLine {
+    fn eq(&self, other: &Self) -> bool {
+        self.line == other.line
+            && self.cut == other.cut
+            && match (&self.style, &other.style) {
+                (Some((styled, index)), Some((theirs, their_index))) => {
+                    index == their_index && Arc::ptr_eq(styled, theirs)
+                }
+                (None, None) => true,
+                _ => false,
+            }
+    }
+}
+
+impl Eq for CardLine {}
+
+/// Takes off each hunk's common indentation, which says nothing in a few
+/// lines lifted out of their file and would push them toward the card's
+/// edge, as [`cagents::chat::edit_preview::dedent`] does for the phone.
+pub fn dedent(lines: &mut [CardLine]) {
+    let cuts = cagents::chat::edit_preview::cuts(lines);
+    for (line, cut) in lines.iter_mut().zip(cuts) {
+        line.cut = cut;
+    }
 }
 
 impl Slot {
@@ -135,9 +322,97 @@ impl Slot {
         None
     }
 
-    /// The heap its preview keeps.
+    /// How the lines of `slots[index]`'s preview, of the file at `path`, are
+    /// drawn in `theme`: worked out once by the background reader, which
+    /// wakes [`read`]'s receivers when it is done. Until then, as another
+    /// theme styled them, if one did, so a theme switch does not flash its
+    /// cards plain; `None` for a preview not read or styled yet, drawn
+    /// without it meanwhile.
+    pub fn styled(
+        slots: &Arc<[Slot]>,
+        index: usize,
+        path: &str,
+        theme: SyntaxTheme,
+    ) -> Option<Arc<Styled>> {
+        let slot = &slots[index];
+        let preview = slot.preview.get()?;
+        if preview.lines.is_empty() {
+            return None;
+        }
+        let mut styling = slot
+            .styling
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(styled) = styling
+            .styled
+            .as_ref()
+            .filter(|styled| styled.theme == theme)
+        {
+            return Some(styled.clone());
+        }
+        if styling.asked != Some(theme) {
+            styling.asked = Some(theme);
+            let (slots, path) = (Arc::downgrade(slots), path.to_owned());
+            // Ahead of patches waiting to be read: a few lines are styled in
+            // well under a frame, and the card is already drawn without it.
+            READER.ask_first(Box::new(move || {
+                let Some(slots) = slots.upgrade() else {
+                    return;
+                };
+                let slot = &slots[index];
+                let Some(preview) = slot.preview.get() else {
+                    return;
+                };
+                // Asked for since in another theme, which wants this one's
+                // styling no more.
+                if slot
+                    .styling
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .asked
+                    != Some(theme)
+                {
+                    return;
+                }
+                // Lines that cannot be styled are drawn as they are rather
+                // than stopping the reader for every card after them.
+                let styled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    Styled::of(preview, &path, theme)
+                }))
+                .ok();
+                let mut styling = slot
+                    .styling
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                if styling.asked == Some(theme) {
+                    styling.styled = styled.map(Arc::new);
+                    PREVIEWS_VERSION.fetch_add(1, Ordering::Release);
+                }
+            }));
+        }
+        styling.styled.clone()
+    }
+
+    /// Whether its preview is styled in `theme`.
+    pub fn is_styled(&self, theme: SyntaxTheme) -> bool {
+        self.styling
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .styled
+            .as_ref()
+            .is_some_and(|styled| styled.theme == theme)
+    }
+
+    /// The heap its preview and styling keep.
     pub fn retained_bytes(&self) -> usize {
         self.preview.get().map_or(0, Preview::retained_bytes)
+            + self
+                .styling
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .styled
+                .as_deref()
+                .map_or(0, Styled::retained_bytes)
     }
 }
 
@@ -159,16 +434,28 @@ static READER: LazyLock<Reader> = LazyLock::new(|| Reader {
 
 impl Reader {
     fn ask(&'static self, job: Box<dyn FnOnce() + Send>) {
+        self.queue(job, false);
+    }
+
+    /// Asks for `job` before the jobs already waiting.
+    fn ask_first(&'static self, job: Box<dyn FnOnce() + Send>) {
+        self.queue(job, true);
+    }
+
+    fn queue(&'static self, job: Box<dyn FnOnce() + Send>, first: bool) {
         self.started.call_once(|| {
             std::thread::Builder::new()
                 .name("edit-card-reader".into())
                 .spawn(|| READER.run())
                 .expect("the edit card reader starts");
         });
-        self.queue
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .push_back(job);
+        let mut queue = self.queue.lock().unwrap_or_else(|error| error.into_inner());
+        if first {
+            queue.push_front(job);
+        } else {
+            queue.push_back(job);
+        }
+        drop(queue);
         self.work.notify_one();
     }
 
@@ -241,6 +528,12 @@ impl Change {
         }
     }
 
+    /// Whether its card shows the lines that changed. A deleted file's are
+    /// the whole of it, and that it was deleted is the gist.
+    pub fn shows_lines(&self) -> bool {
+        !matches!(self, Self::Deleted | Self::Discarded)
+    }
+
     fn icon(&self) -> Icon {
         match self {
             Self::Added => Icon::AddedFile,
@@ -260,7 +553,7 @@ pub struct File {
     /// them could be counted.
     pub counts: Option<(u64, u64)>,
     /// Its first changed lines.
-    pub lines: Vec<Line>,
+    pub lines: Vec<CardLine>,
     /// The changed lines its edits have past those.
     pub hidden: u64,
     /// Whether a patch of it is still being read, in the background: the
@@ -350,6 +643,9 @@ impl File {
             .width(Length::Fill)
             .into(),
         ];
+        if !self.change.shows_lines() {
+            return card(rows, self.name(), open, id);
+        }
         if self.pending {
             rows.push(
                 widget::container(design::caption("Reading…").line_height(
@@ -361,11 +657,21 @@ impl File {
                 .into(),
             );
         }
+        let palette = DiffPalette::new(&cosmic::theme::active());
+        // A new file's lines are all added: drawn as the code they are,
+        // since a tint and a marker on every one say only what its heading
+        // does.
+        let code = self.change == Change::Added && self.lines.iter().all(|shown| shown.line.added);
         for (index, shown) in self.lines.iter().enumerate() {
-            if shown.opens && index > 0 {
+            if shown.line.opens && index > 0 {
                 rows.push(divider());
             }
-            rows.push(line(shown));
+            let kind = match (code, shown.line.added) {
+                (true, _) => DiffRowKind::Context,
+                (false, true) => DiffRowKind::Addition,
+                (false, false) => DiffRowKind::Deletion,
+            };
+            rows.push(line(shown, kind, &palette));
         }
         if self.hidden > 0 {
             rows.push(
@@ -384,15 +690,26 @@ impl File {
                 .into(),
             );
         }
-        widget::button::custom(widget::column::with_children(rows).width(Length::Fill))
-            .id(id)
-            .name(self.name())
-            .padding(design::BORDER_WIDTH)
-            .width(Length::Fill)
-            .class(card_style())
-            .on_press_maybe(open)
-            .into()
+        card(rows, self.name(), open, id)
     }
+}
+
+/// `rows` in a card's frame, as the control `id` named `name`, opening the
+/// full patch with `open` when pressed.
+fn card<M: Clone + 'static>(
+    rows: Vec<Element<'static, M>>,
+    name: String,
+    open: Option<M>,
+    id: widget::Id,
+) -> Element<'static, M> {
+    widget::button::custom(widget::column::with_children(rows).width(Length::Fill))
+        .id(id)
+        .name(name)
+        .padding(design::BORDER_WIDTH)
+        .width(Length::Fill)
+        .class(card_style())
+        .on_press_maybe(open)
+        .into()
 }
 
 /// What sets apart lines from different hunks or edits: a strip of the
@@ -418,53 +735,121 @@ fn divider<M: 'static>() -> Element<'static, M> {
     .into()
 }
 
-/// A changed line: its marker in the tone of what happened to it, and its
-/// text in the reader's ink, over that tone's wash.
-fn line<M: 'static>(line: &Line) -> Element<'static, M> {
-    let added = line.added;
-    let marker = widget::text(if added { "+" } else { "−" })
-        .size(CODE_SIZE)
-        .font(iced::Font::MONOSPACE)
-        .line_height(iced::widget::text::LineHeight::Absolute(iced::Pixels(
-            LINE_HEIGHT,
-        )))
-        .class(cosmic::theme::Text::Custom(if added {
-            design::added_text
-        } else {
-            design::removed_text
-        }))
-        .align_x(Alignment::Center)
-        .width(MARKER_WIDTH);
-    widget::container(
-        widget::row::with_children(vec![
-            marker.into(),
-            ui_controls::fade_text(String::from(line.text.clone()))
+/// A changed line as `kind` draws it: its marker in the tone of what
+/// happened to it, over that tone's light tint, and its text in its syntax's
+/// colours, with the words an edit replaced picked out, as the repository's
+/// diff draws them. A line not styled yet is drawn in the reader's ink.
+fn line<M: 'static>(
+    shown: &CardLine,
+    kind: DiffRowKind,
+    palette: &DiffPalette,
+) -> Element<'static, M> {
+    let marker: Element<'static, M> = match kind {
+        DiffRowKind::Addition | DiffRowKind::Deletion => {
+            let added = kind == DiffRowKind::Addition;
+            widget::text(if added { "+" } else { "−" })
                 .size(CODE_SIZE)
+                .font(iced::Font::MONOSPACE)
                 .line_height(iced::widget::text::LineHeight::Absolute(iced::Pixels(
                     LINE_HEIGHT,
                 )))
-                .font(iced::Font::MONOSPACE)
-                .class(cosmic::theme::Text::Default)
-                .width(Length::Fill)
-                .into(),
-        ])
-        .spacing(space::XS)
-        .align_y(Alignment::Center),
+                .class(cosmic::theme::Text::Custom(if added {
+                    design::added_text
+                } else {
+                    design::removed_text
+                }))
+                .align_x(Alignment::Center)
+                .width(MARKER_WIDTH)
+                .into()
+        }
+        _ => widget::Space::new().width(MARKER_WIDTH).into(),
+    };
+    let mut text = ui_controls::fade_text(shown.text().to_owned())
+        .size(CODE_SIZE)
+        .line_height(iced::widget::text::LineHeight::Absolute(iced::Pixels(
+            LINE_HEIGHT,
+        )))
+        .font(iced::Font::MONOSPACE)
+        .class(cosmic::theme::Text::Default)
+        .width(Length::Fill);
+    if let Some(style) = shown.style() {
+        text = text.styled(stretches(&shown.line.text, shown.cut, style, kind, palette));
+    }
+    let row = widget::container(
+        widget::row::with_children(vec![marker, text.into()])
+            .spacing(space::XS)
+            .align_y(Alignment::Center),
     )
     .padding(iced::Padding::ZERO.right(space::S))
     .height(LINE_HEIGHT)
-    .width(Length::Fill)
-    .class(cosmic::theme::Container::custom(move |theme| {
-        widget::container::Style {
-            background: Some(iced::Background::Color(if added {
-                design::diff_added_color(theme)
-            } else {
-                design::diff_removed_color(theme)
-            })),
-            ..Default::default()
+    .width(Length::Fill);
+    match kind {
+        DiffRowKind::Addition | DiffRowKind::Deletion => {
+            let background = palette.row_background(kind);
+            row.class(cosmic::theme::Container::custom(move |_| {
+                widget::container::Style {
+                    background: Some(iced::Background::Color(background)),
+                    ..Default::default()
+                }
+            }))
+            .into()
         }
-    }))
-    .into()
+        // On the card's own surface, which deepens under the pointer.
+        _ => row.into(),
+    }
+}
+
+/// The stretches `text`, a line styled as `style`, is drawn in as `kind`,
+/// from its byte `cut` on: the spans the repository's diff draws such a
+/// line in, as stretches of the text the card shows, those alike in style
+/// run together.
+fn stretches(
+    text: &str,
+    cut: usize,
+    style: &LineStyle,
+    kind: DiffRowKind,
+    palette: &DiffPalette,
+) -> Vec<ui_controls::Stretch> {
+    let spans = diff_view::styled_line_spans::<()>(
+        text,
+        &style.changed,
+        &style.syntax[usize::from(palette.dark)],
+        kind,
+        palette,
+        Some(iced::font::Family::Monospace),
+    );
+    let mut stretches: Vec<ui_controls::Stretch> = Vec::with_capacity(spans.len());
+    let mut at = 0;
+    for span in spans {
+        let range = at..at + span.text.len();
+        at = range.end;
+        let range = range.start.max(cut) - cut..range.end.saturating_sub(cut);
+        if range.is_empty() {
+            continue;
+        }
+        let stretch = ui_controls::Stretch {
+            range,
+            color: span.color.unwrap_or(palette.foreground()),
+            font: span.font,
+            ground: span
+                .highlight
+                .and_then(|highlight| match highlight.background {
+                    iced::Background::Color(color) => Some(color),
+                    _ => None,
+                }),
+        };
+        match stretches.last_mut() {
+            Some(last)
+                if last.range.end == stretch.range.start
+                    && (last.color, last.font, last.ground)
+                        == (stretch.color, stretch.font, stretch.ground) =>
+            {
+                last.range.end = stretch.range.end;
+            }
+            _ => stretches.push(stretch),
+        }
+    }
+    stretches
 }
 
 /// A card's frame: a raised surface inside a hairline. The pointer over it
@@ -558,6 +943,139 @@ mod tests {
         assert_eq!(
             slots[1].get().and_then(|preview| preview.counts),
             Some((4096, 0))
+        );
+    }
+
+    /// `diff` read and styled as a card of `path` styles it.
+    fn styled(diff: &str, path: &str) -> (Preview, Arc<Styled>) {
+        let preview = Preview::read(diff);
+        let styled = Arc::new(Styled::of(&preview, path, SyntaxTheme::default()));
+        (preview, styled)
+    }
+
+    #[test]
+    fn a_replaced_line_marks_only_the_words_that_changed() {
+        let (preview, styled) = styled(
+            "@@ -1,2 +1,3 @@\n-let total = count + 1;\n+let total = count + 2;\n context\n+fn added() {}\n",
+            "src/total.rs",
+        );
+        let changed: Vec<_> = styled
+            .lines
+            .iter()
+            .map(|line| line.changed.clone())
+            .collect();
+        assert_eq!(
+            changed,
+            [vec![20..21], vec![20..21], vec![0..13]],
+            "the pair's one changed word, and a line after unchanged ones changed whole"
+        );
+        for (line, style) in preview.lines.iter().zip(&styled.lines) {
+            for palette in &style.syntax {
+                assert!(!palette.is_empty(), "{:?} is highlighted", line.text);
+            }
+        }
+
+        // Drawn, only the changed word stands on a ground of its own, and a
+        // line that changed whole has none: its tint already says so.
+        for theme in [cosmic::Theme::dark(), cosmic::Theme::light()] {
+            let palette = DiffPalette::new(&theme);
+            let grounds = |index: usize, kind: DiffRowKind| -> Vec<Range<usize>> {
+                let line = CardLine::new(preview.lines[index].clone(), Some(&styled), index);
+                let style = line.style().expect("styled");
+                stretches(&line.line.text, 0, style, kind, &palette)
+                    .into_iter()
+                    .filter(|stretch| stretch.ground.is_some())
+                    .map(|stretch| stretch.range)
+                    .collect()
+            };
+            assert_eq!(grounds(0, DiffRowKind::Deletion), [20..21]);
+            assert_eq!(grounds(1, DiffRowKind::Addition), [20..21]);
+            assert!(grounds(2, DiffRowKind::Addition).is_empty());
+            // As a new file's code, on the card's own surface.
+            assert!(grounds(2, DiffRowKind::Context).is_empty());
+        }
+    }
+
+    #[test]
+    fn a_dedented_line_is_styled_from_where_it_is_cut() {
+        let (preview, styled) = styled(
+            "@@ -1,2 +1,2 @@\n-    let limit = 1;\n+    let limit = 3;\n",
+            "src/limit.rs",
+        );
+        let mut lines: Vec<CardLine> = preview
+            .lines
+            .iter()
+            .enumerate()
+            .map(|(index, line)| CardLine::new(line.clone(), Some(&styled), index))
+            .collect();
+        dedent(&mut lines);
+        assert_eq!(lines[1].text(), "let limit = 3;");
+        let palette = DiffPalette::new(&cosmic::Theme::dark());
+        let drawn = stretches(
+            &lines[1].line.text,
+            lines[1].cut,
+            lines[1].style().expect("styled"),
+            DiffRowKind::Addition,
+            &palette,
+        );
+        assert_eq!(drawn.first().map(|stretch| stretch.range.start), Some(0));
+        assert_eq!(
+            drawn.last().map(|stretch| stretch.range.end),
+            Some(lines[1].text().len())
+        );
+        assert!(
+            drawn
+                .windows(2)
+                .all(|pair| pair[0].range.end == pair[1].range.start)
+        );
+        let ground: Vec<_> = drawn
+            .iter()
+            .filter(|stretch| stretch.ground.is_some())
+            .map(|stretch| &lines[1].text()[stretch.range.clone()])
+            .collect();
+        assert_eq!(ground, ["3"]);
+    }
+
+    #[test]
+    fn a_deleted_files_card_is_its_heading_alone() {
+        use cosmic::iced::advanced::{layout, widget::Tree};
+        let renderer = crate::tests::headless_renderer();
+        let height = |change: Change, hidden: u64| {
+            let preview = Preview::read(&format!(
+                "@@ -1,3453 +0,0 @@\n{}",
+                "-fn removed() {}\n".repeat(3453)
+            ));
+            let file = File {
+                path: "src/removed.rs".into(),
+                change,
+                counts: preview.counts,
+                lines: preview
+                    .lines
+                    .iter()
+                    .enumerate()
+                    .map(|(index, line)| CardLine::new(line.clone(), None, index))
+                    .collect(),
+                hidden,
+                pending: false,
+            };
+            let mut card = file.view::<()>(None, widget::Id::unique());
+            let mut tree = Tree::new(card.as_widget());
+            card.as_widget_mut()
+                .layout(
+                    &mut tree,
+                    &renderer,
+                    &layout::Limits::new(iced::Size::ZERO, iced::Size::new(600.0, 4000.0)),
+                )
+                .size()
+                .height
+        };
+        assert!(!Change::Deleted.shows_lines() && !Change::Discarded.shows_lines());
+        assert_eq!(height(Change::Deleted, 3449), estimate(0, 0));
+        assert_eq!(height(Change::Discarded, 3449), estimate(0, 0));
+        assert_eq!(
+            height(Change::Edited, 3449),
+            estimate(PREVIEW_LINES + 1, 0),
+            "an edit shows its first lines and counts the rest"
         );
     }
 

@@ -565,6 +565,10 @@ impl Runtime {
                             aliases.push(scroll::item_id(&item.id));
                             let step_cached =
                                 self.cache.get(row_cache_key(&self.parent_cache_keys, item));
+                            // A running or failed change draws its cards here.
+                            if step_cached.is_some_and(|cached| !cached.edits.is_empty()) {
+                                has_edits = true;
+                            }
                             inspect_item(placed.index, Some(placed.slot), step_cached);
                         }
                     }
@@ -1150,7 +1154,14 @@ impl Runtime {
             preview_request_hash,
             figures_version: self.figures.version(),
             page_previews_version: self.page_previews.version(),
-            edit_previews_version: edit_card::previews_version(),
+            // Edit cards anywhere read and style their previews in the
+            // background, bumping one shared version; a transcript drawing
+            // none of them has nothing to rebuild when they land.
+            edit_previews_version: if memo.turns.iter().any(|turn| turn.has_edits) {
+                edit_card::previews_version()
+            } else {
+                0
+            },
             closing_answer_hash,
             live_tail,
             strip_global,

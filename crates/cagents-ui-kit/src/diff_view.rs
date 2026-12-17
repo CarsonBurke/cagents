@@ -561,7 +561,7 @@ impl DiffSyntax {
 /// The bundled grammar token for `path`: named files that a bare extension
 /// would misread, then the lowercased extension, then the file name. CUDA uses
 /// the bundled C++ grammar (there is no bundled CUDA grammar).
-pub(crate) fn syntax_token(path: &Path) -> String {
+pub fn syntax_token(path: &Path) -> String {
     let name = path
         .file_name()
         .and_then(|name| name.to_str())
@@ -2791,6 +2791,11 @@ impl DiffPalette {
         }
     }
 
+    /// The ink of a line's text where its syntax gives it none.
+    pub fn foreground(&self) -> cosmic::iced::Color {
+        self.foreground
+    }
+
     pub fn row_background(&self, kind: DiffRowKind) -> cosmic::iced::Color {
         match kind {
             DiffRowKind::Addition => self.added,
@@ -3036,6 +3041,54 @@ fn substantive_similarity(before: &[&str], after: &[&str]) -> u32 {
     } else {
         (shared * 2000 / total) as u32
     }
+}
+
+/// The words that changed in one run of a patch's changed lines: `removed`
+/// lines replaced by `added` ones, each line's changes as byte ranges of
+/// its text, in the order given.
+///
+/// A removed line is paired with the added line that replaced it, as
+/// [`replacement_matches`] finds them, and only a pair has words picked out
+/// ([`intraline_changes`]); a line with no partner changed as a whole, since
+/// lying next to another is not evidence that it replaced it. The budgets
+/// are spent as those two spend them, across every run of one comparison.
+pub fn replacement_changes(
+    removed: &[&str],
+    added: &[&str],
+    pairing_budget: &mut usize,
+    intraline_budget: &mut usize,
+    cancellation: &CancellationToken,
+) -> Result<(Vec<Vec<Range<usize>>>, Vec<Vec<Range<usize>>>), Cancelled> {
+    fn display<'a>(lines: &[&'a str]) -> Vec<DisplayLine<'a>> {
+        lines.iter().map(|line| display_line(line)).collect()
+    }
+    let matches = replacement_matches(
+        &display(removed),
+        &display(added),
+        pairing_budget,
+        cancellation,
+    )?;
+    let mut old_changes = Vec::with_capacity(removed.len());
+    let mut new_changes = Vec::with_capacity(added.len());
+    let mut matches = matches.into_iter().peekable();
+    while old_changes.len() < removed.len() || new_changes.len() < added.len() {
+        let (old, new) = (old_changes.len(), new_changes.len());
+        let (next_old, next_new) = matches
+            .peek()
+            .copied()
+            .unwrap_or((removed.len(), added.len()));
+        if old == next_old && new == next_new {
+            matches.next();
+            let (before, after) = intraline_changes(removed[old], added[new], intraline_budget);
+            old_changes.push(before);
+            new_changes.push(after);
+        } else if old < next_old {
+            old_changes.push(whole_line_change(removed[old]));
+        } else {
+            new_changes.push(whole_line_change(added[new]));
+        }
+    }
+    Ok((old_changes, new_changes))
 }
 
 pub fn whole_line_change(text: &str) -> Vec<Range<usize>> {

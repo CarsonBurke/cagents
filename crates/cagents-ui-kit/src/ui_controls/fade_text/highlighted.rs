@@ -1,5 +1,6 @@
-//! One line of text with stretches set apart in colours of their own, or in
-//! bold, fading where it runs out of room, those stretches included.
+//! One line of text with stretches set apart in colours of their own, in
+//! bold or a face of their own and over grounds of their own, fading where
+//! it runs out of room, those stretches included.
 
 use std::ops::Range;
 
@@ -15,7 +16,7 @@ use cosmic::iced::widget::text::{Catalog as _, LineHeight, Wrapping};
 use cosmic::iced::{Color, Font, Length, Pixels, Point, Rectangle, Size, mouse};
 use cosmic::{Element, Renderer, Theme};
 
-use super::{Drawn, FadeText, Mark, Region, regions, within};
+use super::{Drawn, Face, FadeText, Mark, Region, regions, within};
 
 type Paragraph = <Renderer as core_text::Renderer>::Paragraph;
 
@@ -28,6 +29,10 @@ type Paragraph = <Renderer as core_text::Renderer>::Paragraph;
 /// full strength through that, so the spans here carry none: the line is
 /// shaped once and drawn in its own colour everywhere but over the marks,
 /// and in each mark's colour over it, each faded alike.
+///
+/// Where every mark's colour is fixed, as highlighted code's is, the part of
+/// the line that does not fade is drawn from a second paragraph whose spans
+/// carry those colours, in one pass, rather than once for each mark.
 pub(super) fn element<'a, Message: 'a>(text: FadeText<'a>) -> Element<'a, Message> {
     // A line break, one byte, runs on as one space, so the marks' byte
     // ranges still hold.
@@ -42,30 +47,51 @@ pub(super) fn element<'a, Message: 'a>(text: FadeText<'a>) -> Element<'a, Messag
     let (size, line_height, font) = text.role.format();
     let font = text.font.unwrap_or(font);
     let stretches = stretches(&content, &text.marks);
-    let bold = |bold: bool| {
-        if bold {
-            Font {
-                weight: cosmic::iced::font::Weight::Bold,
-                ..font
-            }
-        } else {
-            font
-        }
+    let face = |face: Face| match face {
+        Face::Line => font,
+        Face::Bold => Font {
+            weight: cosmic::iced::font::Weight::Bold,
+            ..font
+        },
+        Face::Font(font) => font,
     };
+    let spans: Vec<Span<'static, (), Font>> = stretches
+        .iter()
+        .map(|(range, mark)| {
+            Span::new(content[range.clone()].to_owned())
+                .font(face(mark.map_or(Face::Line, |mark| text.marks[mark].face)))
+        })
+        .collect();
+    let fixed = |mark: &Mark| match mark.class {
+        cosmic::theme::Text::Color(color) => Some(color),
+        _ => None,
+    };
+    let coloured = text
+        .marks
+        .iter()
+        .all(|mark| fixed(mark).is_some())
+        .then(|| {
+            spans
+                .iter()
+                .zip(&stretches)
+                .map(
+                    |(span, (_, mark))| match mark.and_then(|mark| fixed(&text.marks[mark])) {
+                        Some(color) => span.clone().color(color),
+                        None => span.clone(),
+                    },
+                )
+                .collect()
+        });
     Element::new(Highlighted {
-        spans: stretches
-            .iter()
-            .map(|(range, mark)| {
-                Span::new(content[range.clone()].to_owned())
-                    .font(bold(mark.is_some_and(|mark| text.marks[mark].bold)))
-            })
-            .collect(),
+        spans,
+        coloured,
         marked: stretches
             .iter()
             .enumerate()
             .filter_map(|(index, (_, mark))| mark.map(|mark| (index, mark)))
             .collect(),
         classes: text.marks.iter().map(|mark| mark.class).collect(),
+        grounds: text.marks.iter().map(|mark| mark.ground).collect(),
         content,
         size: text.size.unwrap_or(size),
         line_height: text.line_height.unwrap_or(line_height),
@@ -109,10 +135,15 @@ fn stretches(content: &str, marks: &[Mark]) -> Vec<(Range<usize>, Option<usize>)
 struct Highlighted {
     content: String,
     spans: Vec<Span<'static, (), Font>>,
+    /// The same spans in their marks' colours, where every mark's colour is
+    /// fixed.
+    coloured: Option<Vec<Span<'static, (), Font>>>,
     /// Each marked span, by index, with its mark's index.
     marked: Vec<(usize, usize)>,
     /// Each mark's colour.
     classes: Vec<cosmic::theme::Text>,
+    /// Each mark's ground, where it has one.
+    grounds: Vec<Option<Color>>,
     size: f32,
     line_height: LineHeight,
     font: Font,
@@ -130,6 +161,9 @@ struct Highlighted {
 #[derive(Default)]
 struct State {
     spans: Vec<Span<'static, (), Font>>,
+    coloured_spans: Option<Vec<Span<'static, (), Font>>>,
+    /// [`Highlighted::coloured`], shaped as `paragraph` is.
+    coloured: Option<Paragraph>,
     format: Option<(u32, LineHeight)>,
     /// The font system's version the paragraph was shaped against: a font
     /// loaded since may shape it differently.
@@ -186,7 +220,15 @@ impl<Message> Widget<Message, Theme, Renderer> for Highlighted {
             .read()
             .map_or(None, |fonts| Some(fonts.version()));
         let format = Some((self.size.to_bits(), self.line_height));
-        if state.spans != self.spans || state.format != format || state.fonts != fonts {
+        let shaped = state.format == format && state.fonts == fonts;
+        if !shaped || state.coloured_spans != self.coloured {
+            state.coloured = self
+                .coloured
+                .as_deref()
+                .map(|spans| Paragraph::with_spans(self.text(spans)));
+            state.coloured_spans = self.coloured.clone();
+        }
+        if !shaped || state.spans != self.spans {
             state.paragraph = Paragraph::with_spans(self.text(&self.spans));
             // Set right to left, marks lie across the line in the opposite
             // order to the text's; drawing walks them left to right.
@@ -253,22 +295,67 @@ impl<Message> Widget<Message, Theme, Renderer> for Highlighted {
             a: color.a * alpha,
             ..color
         };
+        let across = |across: &Range<f32>| {
+            Rectangle {
+                x: across.start,
+                width: across.end - across.start,
+                y: viewport.y,
+                height: viewport.height,
+            }
+            .intersection(viewport)
+        };
+        let grounded = self.grounds.iter().any(Option::is_some);
         for region in regions {
             let origin = bounds.x - region.shift;
-            // Each stretch across is drawn once, in the colour it is set
-            // in, so no glyph is drawn twice.
-            for (across, mark) in pieces(
-                region.clip.x..region.clip.x + region.clip.width,
-                origin,
-                &state.marks,
-            ) {
-                let Some(clip) = Rectangle {
-                    x: across.start,
-                    width: across.end - across.start,
-                    y: viewport.y,
-                    height: viewport.height,
+            let at_once = region.alpha >= 1.0 && state.coloured.is_some();
+            // Where the region is drawn at once and nothing stands on a
+            // ground, the stretches across need not be found at all.
+            let pieces = if grounded || !at_once {
+                pieces(
+                    region.clip.x..region.clip.x + region.clip.width,
+                    origin,
+                    &state.marks,
+                )
+            } else {
+                Vec::new()
+            };
+            // Grounds first, under every glyph.
+            for (range, mark) in &pieces {
+                let Some(ground) = mark.and_then(|mark| self.grounds[mark]) else {
+                    continue;
+                };
+                let Some(clip) = across(range) else {
+                    continue;
+                };
+                let Some(quad) = Rectangle {
+                    y: bounds.y,
+                    height: bounds.height,
+                    ..clip
                 }
                 .intersection(viewport) else {
+                    continue;
+                };
+                renderer::Renderer::fill_quad(
+                    renderer,
+                    renderer::Quad {
+                        bounds: quad,
+                        ..renderer::Quad::default()
+                    },
+                    faded(ground, region.alpha),
+                );
+            }
+            if at_once && let Some(coloured) = &state.coloured {
+                // The spans carry their own colours, so the stretch that
+                // does not fade is drawn at once.
+                if let Some(clip) = across(&(region.clip.x..region.clip.x + region.clip.width)) {
+                    renderer.fill_paragraph(coloured, Point::new(origin, bounds.y), base, clip);
+                }
+                continue;
+            }
+            // Each stretch across is drawn once, in the colour it is set
+            // in, so no glyph is drawn twice.
+            for (range, mark) in pieces {
+                let Some(clip) = across(&range) else {
                     continue;
                 };
                 let color = mark.map_or(base, |mark| colors[mark]);
@@ -353,7 +440,8 @@ mod tests {
             .map(|range| Mark {
                 range: range.clone(),
                 class: cosmic::theme::Text::Accent,
-                bold: true,
+                face: Face::Bold,
+                ground: None,
             })
             .collect()
     }
@@ -485,6 +573,42 @@ mod tests {
                 "{plain:?} against {tinted:?}"
             );
         }
+    }
+
+    #[test]
+    fn code_in_fixed_colours_is_also_shaped_in_them_to_draw_at_once() {
+        use super::super::Stretch;
+        let line = "let total = count + 1;";
+        let stretch = |range: Range<usize>, ground: Option<Color>| Stretch {
+            range,
+            color: Color::from_rgb(0.8, 0.2, 0.2),
+            font: None,
+            ground,
+        };
+        let code = || {
+            fade_text(line).styled([
+                stretch(0..3, None),
+                stretch(12..17, Some(Color::from_rgb(0.1, 0.3, 0.1))),
+            ])
+        };
+        let (tree, node) = laid_out(code().into(), 400.0);
+        let state = tree.state.downcast_ref::<State>();
+        let coloured = state.coloured.as_ref().expect("every colour is fixed");
+        assert_eq!(
+            coloured.min_bounds(),
+            state.paragraph.min_bounds(),
+            "colour changes no glyph"
+        );
+        assert_eq!(state.marks.len(), 2);
+        let (_, plain) = laid_out(fade_text(line).into(), 400.0);
+        assert!((node.size().width - plain.size().width).abs() < 0.5);
+
+        // A mark whose colour follows the theme is drawn mark by mark.
+        let (tree, _) = laid_out(
+            code().tint(18..19, cosmic::theme::Text::Accent).into(),
+            400.0,
+        );
+        assert!(tree.state.downcast_ref::<State>().coloured.is_none());
     }
 
     #[test]

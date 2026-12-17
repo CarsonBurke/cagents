@@ -21,6 +21,10 @@ pub struct Line {
     /// apart from the lines before it: they lie elsewhere in the file, or
     /// in another edit.
     pub opens: bool,
+    /// Whether it starts a run of changed lines: the first shown of its
+    /// hunk, or the first after an unchanged one. Lines removed in a run
+    /// were replaced, if by anything, by the lines added in the same run.
+    pub starts_run: bool,
 }
 
 /// What a card shows of one file's change, read from its patch.
@@ -96,12 +100,15 @@ impl Preview {
         // one whose header gave no counts, which runs to the next header.
         let mut remaining: Option<(u64, u64)> = Some((0, 0));
         let mut changed = 0_u64;
-        // Whether the next line shown is the first of its hunk.
+        // Whether the next line shown is the first of its hunk, and the
+        // first after an unchanged line.
         let mut opens = true;
+        let mut starts_run = true;
         for line in diff[start..].lines() {
             if line.starts_with("@@") {
                 remaining = hunk_counts(line);
                 opens = true;
+                starts_run = true;
                 continue;
             }
             if remaining == Some((0, 0)) {
@@ -122,10 +129,14 @@ impl Preview {
                         added,
                         text: kept(text),
                         opens: std::mem::take(&mut opens),
+                        starts_run: std::mem::take(&mut starts_run),
                     });
                 } else if preview.counts.is_some() {
                     return preview;
                 }
+            }
+            if sign.is_none() {
+                starts_run = true;
             }
             if let Some((old, new)) = &mut remaining {
                 if sign != Some(true) {
@@ -163,21 +174,31 @@ impl Preview {
 /// lines lifted out of their file and would push them toward the card's
 /// edge. Hunks are dedented apart, as they lie in different places.
 pub fn dedent(lines: &mut [Line]) {
-    for hunk in lines.chunk_by_mut(|_, next| !next.opens) {
-        let indent = hunk
-            .iter()
-            .filter(|line| !line.text.trim().is_empty())
-            .map(|line| line.text.len() - line.text.trim_start_matches(' ').len())
-            .min()
-            .unwrap_or(0);
-        if indent == 0 {
-            continue;
-        }
-        for line in hunk {
-            let cut = indent.min(line.text.len() - line.text.trim_start_matches(' ').len());
+    let cuts = cuts(lines);
+    for (line, cut) in lines.iter_mut().zip(cuts) {
+        if cut > 0 {
             line.text = line.text[cut..].into();
         }
     }
+}
+
+/// How many leading bytes [`dedent`] takes off each of `lines`, for a
+/// caller that keeps the lines whole, such as one whose styling is measured
+/// in the line's own bytes.
+pub fn cuts<T: std::borrow::Borrow<Line>>(lines: &[T]) -> Vec<usize> {
+    let indent = |line: &Line| line.text.len() - line.text.trim_start_matches(' ').len();
+    let mut cuts = Vec::with_capacity(lines.len());
+    for hunk in lines.chunk_by(|_, next| !next.borrow().opens) {
+        let common = hunk
+            .iter()
+            .map(std::borrow::Borrow::borrow)
+            .filter(|line: &&Line| !line.text.trim().is_empty())
+            .map(&indent)
+            .min()
+            .unwrap_or(0);
+        cuts.extend(hunk.iter().map(|line| common.min(indent(line.borrow()))));
+    }
+    cuts
 }
 
 #[cfg(test)]
@@ -259,6 +280,7 @@ mod tests {
             added: true,
             text: text.into(),
             opens: false,
+            starts_run: false,
         };
         let mut lines = vec![
             line("        let a = 1;"),
@@ -292,6 +314,33 @@ mod tests {
                 "const RETRIES: u32 = 3;"
             ],
             "the flush hunk keeps the deep one from losing its indentation"
+        );
+    }
+
+    #[test]
+    fn a_run_of_changes_starts_after_unchanged_lines_and_at_each_hunk() {
+        let preview = read("@@ -1,3 +1,3 @@\n-a\n+b\n context\n-c\n+d\n@@ -40 +40 @@\n-e\n");
+        let runs: Vec<_> = preview.lines.iter().map(|line| line.starts_run).collect();
+        assert_eq!(runs, [true, false, true, false]);
+        let lines = |texts: &[(&str, bool)]| -> Vec<Line> {
+            texts
+                .iter()
+                .map(|&(text, opens)| Line {
+                    added: false,
+                    text: text.into(),
+                    opens,
+                    starts_run: opens,
+                })
+                .collect()
+        };
+        assert_eq!(
+            cuts(&lines(&[
+                ("    a", true),
+                ("      b", false),
+                ("  c", true)
+            ])),
+            [4, 4, 2],
+            "each hunk is cut by its own indentation"
         );
     }
 
