@@ -36,9 +36,13 @@ restart the UI while your agents keep working.
   account per conversation or let Automatic move to another plan when one runs
   out.
 - **Terminal or native chat.** Switch a supported agent session between a real
-  terminal and a native chat view of the same conversation.
-- **Parallel worktrees.** Create a worktree from a branch name or Linear issue.
-  See which agents are working, waiting, or have unread output.
+  terminal and a native chat view of the same conversation. Speak messages with
+  local, on-device [dictation](docs/user-guide.md#dictation) (`Ctrl+Shift+Space`
+  on Linux, `Cmd+Shift+Space` on macOS) powered by `cagents-dictate`.
+- **Parallel worktrees and candidates.** Create a worktree from a branch name or
+  Linear issue. See which agents are working, waiting, or have unread output,
+  and review work agents file for review in
+  [Candidates](docs/user-guide.md#candidates) (`Ctrl+Shift+K` / `Cmd+Shift+K`).
 - **Review in place.** Read diffs, stage changes, commit, browse branch history,
   and review pull requests with GitHub's viewed marks kept in sync.
 - **Keyboard navigation.** Move through a horizontal strip of chats, terminals,
