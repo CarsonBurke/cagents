@@ -258,7 +258,9 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for Tile<'_, Message> {
         match event {
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
                 if hovered {
-                    state.focused = true;
+                    // A chip in the message opens its image but leaves the
+                    // keyboard in the text, so the next key edits it.
+                    state.focused = !self.inline;
                     if let Some(open) = &self.on_open {
                         shell.publish(open.clone());
                     }

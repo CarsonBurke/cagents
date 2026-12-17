@@ -4988,6 +4988,42 @@ mod tests {
         editor.set_inline_boxes(&std::sync::Arc::from([]));
         lay_out(&mut editor, 700.0);
         assert!(boxes(&editor).is_empty());
+
+        // Tokens with nothing between them, even the same one twice, are a
+        // box each rather than one box over both.
+        let mut editor = NativeEditor::with_text("[Image 9][Image 9][Image 458]");
+        editor.set_inline_boxes(&tokens);
+        lay_out(&mut editor, 700.0);
+        assert_eq!(
+            boxes(&editor),
+            [
+                (0, 0..9, 42.0, 20.0),
+                (0, 9..18, 42.0, 20.0),
+                (0, 18..29, 56.0, 20.0)
+            ]
+        );
+
+        // A character typed just after a token is text, even when a caret
+        // move shapes its line before the next layout does.
+        let mut editor = NativeEditor::with_text("a [Image 9]");
+        editor.set_inline_boxes(&tokens);
+        lay_out(&mut editor, 700.0);
+        editor.perform(Action::Move(Motion::DocumentEnd));
+        editor.perform(Action::Edit(Edit::Insert('Z')));
+        editor.perform(Action::Move(Motion::Left));
+        editor.perform(Action::Move(Motion::Right));
+        lay_out(&mut editor, 700.0);
+        assert_eq!(boxes(&editor), [(0, 2..11, 42.0, 20.0)]);
+
+        // A paste that carries the caret past the window gives the lines
+        // scrolled into view their boxes in the same layout.
+        let mut editor = NativeEditor::with_text("");
+        editor.set_inline_boxes(&tokens);
+        lay_out(&mut editor, 700.0);
+        let pasted = format!("{}last [Image 9]", "line\n".repeat(40));
+        editor.perform(Action::Edit(Edit::Paste(std::sync::Arc::new(pasted))));
+        lay_out(&mut editor, 700.0);
+        assert_eq!(boxes(&editor), [(40, 5..14, 42.0, 20.0)]);
     }
 
     /// An overscan lets the native editor draw, and be clicked, past its

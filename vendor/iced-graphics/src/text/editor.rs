@@ -37,35 +37,48 @@ struct Internal {
 
 impl Internal {
     /// cagents: gives the lines about to be shaped their boxes: every line
-    /// once the tokens change, else the lines in and around the viewport
-    /// whose text changed since they were shaped. A line out of view keeps
-    /// what it had until it is scrolled to and shaped.
-    fn apply_inline_boxes(&mut self) {
+    /// once the tokens change, else every line in and around the viewport,
+    /// whatever shaped it since. A line whose boxes already match keeps its
+    /// shaping, so this costs a search of the window's text; a line out of
+    /// view keeps what it had until it is scrolled to. Returns whether any
+    /// line took new attributes.
+    fn apply_inline_boxes(&mut self) -> bool {
         if self.inline_tokens.is_empty() && !self.inline_applied {
             self.inline_stale = false;
-            return;
+            return false;
         }
         let all = std::mem::take(&mut self.inline_stale);
         let defaults = text::to_attributes(self.font);
         let tokens = self.inline_tokens.clone();
         let boxed = defaults.clone().color(cosmic_text::Color::rgba(0, 0, 0, 0));
+        // Each occurrence carries its own metadata, because the list merges
+        // equal neighbours: two tokens with nothing between them would
+        // otherwise be one span and one box.
         let list_for = |line: &str| {
             let mut list = cosmic_text::AttrsList::new(&defaults);
-            for (token, width) in tokens.iter().filter(|(token, _)| !token.is_empty()) {
-                for (start, _) in line.match_indices(token.as_str()) {
-                    list.add_span(
-                        start..start + token.len(),
-                        &boxed.clone().inline_box(*width),
-                    );
-                }
+            let mut occurrences: Vec<(usize, &str, f32)> = tokens
+                .iter()
+                .filter(|(token, _)| !token.is_empty())
+                .flat_map(|(token, width)| {
+                    line.match_indices(token.as_str())
+                        .map(move |(start, found)| (start, found, *width))
+                })
+                .collect();
+            occurrences.sort_unstable_by_key(|(start, ..)| *start);
+            for (occurrence, (start, found, width)) in occurrences.into_iter().enumerate() {
+                list.add_span(
+                    start..start + found.len(),
+                    &boxed.clone().metadata(occurrence + 1).inline_box(width),
+                );
             }
             list
         };
         let buffer = buffer_mut_from_editor(&mut self.editor);
+        let mut changed = false;
         if all {
             for line in buffer.lines.iter_mut() {
                 let list = list_for(line.text());
-                let _ = line.set_attrs_list(list);
+                changed |= line.set_attrs_list(list);
             }
         } else {
             let metrics = buffer.metrics();
@@ -83,10 +96,8 @@ impl Internal {
                 if reach > height + below + line_height {
                     break;
                 }
-                if line.shape_opt().is_none() {
-                    let list = list_for(line.text());
-                    let _ = line.set_attrs_list(list);
-                }
+                let list = list_for(line.text());
+                changed |= line.set_attrs_list(list);
                 reach += line.layout_opt().map_or(line_height, |layout| {
                     layout
                         .iter()
@@ -96,6 +107,7 @@ impl Internal {
             }
         }
         self.inline_applied = !self.inline_tokens.is_empty();
+        changed
     }
 
     fn edit(
@@ -772,8 +784,18 @@ impl editor::Editor for Editor {
             }
 
             internal.apply_inline_boxes();
+            let scroll = buffer_from_editor(&internal.editor).scroll();
 
             internal.editor.shape_as_needed(font_system.raw(), false);
+
+            // Shaping can scroll to the caret, as after a paste that carries
+            // it past the window: the lines that came into view take their
+            // boxes too.
+            if buffer_from_editor(&internal.editor).scroll() != scroll
+                && internal.apply_inline_boxes()
+            {
+                internal.editor.shape_as_needed(font_system.raw(), false);
+            }
         });
     }
 

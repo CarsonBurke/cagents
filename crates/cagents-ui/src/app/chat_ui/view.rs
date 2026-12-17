@@ -7409,23 +7409,20 @@ impl Runtime {
         })
     }
 
-    /// The draft's attachments as one compact strip above the message: a
-    /// chip per image, with its thumbnail, and per file, wrapping onto more
-    /// rows in a narrow pane rather than hiding any off its edge.
     /// How many times the draft's text names `attachment`, an image whose
     /// chip then stands there, or `None` for one the tray shows instead: a
-    /// file, or an image without a reference of cagents' own.
+    /// file, an image without a reference of cagents' own, or any image
+    /// while the draft's references are not counted, so that none goes
+    /// unshown.
     pub(super) fn inline_occurrences(&self, attachment: &Attachment) -> Option<usize> {
         let reference = attachment.reference.as_ref()?;
-        let count = self
-            .reference_counts
-            .as_ref()
-            .map_or(1, |counts| counts.count(reference.number));
+        let count = self.reference_counts.as_ref()?.count(reference.number);
         (count > 0).then_some(count)
     }
 
     /// The draft's images as chips at their references in the text,
-    /// numbered from 1 in the order the message holds them. The number is
+    /// numbered from 1 in the order the text first names each, which is
+    /// also their order for the keyboard and assistive tools. The number is
     /// the message's own; the reference, and the image it names, are
     /// unchanged.
     pub(super) fn inline_chips(
@@ -7443,15 +7440,24 @@ impl Runtime {
             )
         };
         let mut chips = Vec::new();
-        let mut number = 0;
-        for (index, attachment) in self.attachments.iter().enumerate() {
+        let Some(counts) = &self.reference_counts else {
+            return chips;
+        };
+        let named = counts.order().iter().filter_map(|named| {
+            self.attachments.iter().enumerate().find(|(_, attachment)| {
+                attachment
+                    .reference
+                    .as_ref()
+                    .is_some_and(|reference| reference.number == *named)
+            })
+        });
+        for ((index, attachment), number) in named.zip(1..) {
             let Some(occurrences) = self.inline_occurrences(attachment) else {
                 continue;
             };
             let Some(reference) = &attachment.reference else {
                 continue;
             };
-            number += 1;
             let token = reference.token();
             let source =
                 attachment_source(attachment).filter(|source| *source != reference.label());
@@ -7477,16 +7483,26 @@ impl Runtime {
                 .marked(marked)
                 .on_open((!transitioning).then(|| action(Action::OpenAttachment(target, index))))
                 .on_history(undo.clone(), redo.clone());
+                // Only a chip that opens its image says so.
+                let element = if transitioning {
+                    tile.into()
+                } else {
+                    crate::interaction::tooltip_above(tile, "Preview")
+                };
                 chips.push(crate::ui_controls::field::InlineChip {
                     token: token.clone(),
                     width,
-                    element: crate::interaction::tooltip_above(tile, "Preview"),
+                    element,
                 });
             }
         }
         chips
     }
 
+    /// The attachments the text does not name, as one compact strip above
+    /// the message: a tile per image without a reference, with its
+    /// thumbnail, and per file, wrapping onto more rows in a narrow pane
+    /// rather than hiding any off its edge.
     fn attachment_tray(&self, target: Target, transitioning: bool) -> Option<Element<'_, Message>> {
         let tiles: Vec<_> = self
             .attachments

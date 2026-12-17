@@ -52,6 +52,23 @@ struct EditorState {
     /// The focus this editor let go when it became disabled, which it takes
     /// back once it is enabled again unless the person has moved on since.
     lent_focus: Cell<bool>,
+    /// Which chip each child tree after the editor's belongs to: its token
+    /// and which occurrence of that token it is, so that a chip keeps its
+    /// own hover and focus when another before it goes.
+    chips: Vec<(String, usize)>,
+}
+
+/// Each chip's token and which occurrence of that token it is.
+fn chip_keys<Message>(chips: &[InlineChip<'_, Message>]) -> Vec<(String, usize)> {
+    let mut seen: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    chips
+        .iter()
+        .map(|chip| {
+            let occurrence = seen.entry(chip.token.as_str()).or_default();
+            *occurrence += 1;
+            (chip.token.clone(), *occurrence - 1)
+        })
+        .collect()
 }
 impl<'a, Message: Clone + 'static> TextEditor<'a, Message> {
     pub fn new(name: impl Into<Cow<'a, str>>, content: &'a text_editor::Content<Renderer>) -> Self {
@@ -322,6 +339,7 @@ impl<Message: Clone + 'static> Widget<Message, Theme, Renderer> for TextEditor<'
             identity: State::new(self.id.clone(), &self.name),
             lines: RefCell::default(),
             lent_focus: Cell::default(),
+            chips: chip_keys(&self.chips),
         })
     }
     fn children(&self) -> Vec<Tree> {
@@ -340,12 +358,19 @@ impl<Message: Clone + 'static> Widget<Message, Theme, Renderer> for TextEditor<'
         }
         self.inner.set_id(state.identity.id.clone());
         tree.children[0].diff(&mut self.inner as &mut dyn Widget<Message, Theme, Renderer>);
-        tree.children.truncate(1 + self.chips.len());
-        for (index, chip) in self.chips.iter_mut().enumerate() {
-            match tree.children.get_mut(1 + index) {
-                Some(child) => child.diff(chip.element.as_widget_mut()),
-                None => tree.children.push(Tree::new(&chip.element)),
+        let keys = chip_keys(&self.chips);
+        let state = tree.state.downcast_mut::<EditorState>();
+        if state.chips != keys {
+            let old_keys = std::mem::replace(&mut state.chips, keys.clone());
+            let mut old: std::collections::HashMap<_, _> =
+                old_keys.into_iter().zip(tree.children.drain(1..)).collect();
+            for (key, chip) in keys.iter().zip(&self.chips) {
+                let child = old.remove(key).unwrap_or_else(|| Tree::new(&chip.element));
+                tree.children.push(child);
             }
+        }
+        for (child, chip) in tree.children[1..].iter_mut().zip(&mut self.chips) {
+            child.diff(chip.element.as_widget_mut());
         }
     }
     fn id(&self) -> Option<Id> {
@@ -674,7 +699,7 @@ impl<Message: Clone + 'static> Widget<Message, Theme, Renderer> for TextEditor<'
         if self.chips.is_empty() {
             return editor;
         }
-        // The chips are the editor's neighbours, in the order of the text.
+        // The chips follow the editor, in the order the caller gives them.
         let chips = self
             .chips
             .iter()

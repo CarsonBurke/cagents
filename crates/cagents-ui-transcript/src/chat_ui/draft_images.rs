@@ -114,10 +114,13 @@ fn nearby(line: &str, column: usize) -> impl Iterator<Item = (Range<usize>, u64)
 }
 
 /// Counts duplicate references so that editing one occurrence does not
-/// detach an image still named elsewhere. The draft seeds these counts once;
-/// subsequent edits need only their changed bytes and the two edges.
+/// detach an image still named elsewhere, and keeps the order in which the
+/// draft first names each, which the composer numbers its chips by. The
+/// draft seeds these once; subsequent edits need only their changed bytes
+/// and the two edges, and read the draft again only to reorder when they
+/// add or remove a reference.
 #[derive(Default)]
-pub struct ReferenceCounts(HashMap<u64, usize>);
+pub struct ReferenceCounts(HashMap<u64, usize>, Vec<u64>);
 
 impl ReferenceCounts {
     pub fn read(content: &Content) -> Self {
@@ -125,11 +128,20 @@ impl ReferenceCounts {
         for index in 0..content.line_count() {
             content.with_line(index, |line| {
                 for (_, number) in numbered_spans(&line.text) {
-                    *counts.0.entry(number).or_default() += 1;
+                    let count = counts.0.entry(number).or_default();
+                    if *count == 0 {
+                        counts.1.push(number);
+                    }
+                    *count += 1;
                 }
             });
         }
         counts
+    }
+
+    /// The numbers the draft names, in the order it first names each.
+    pub fn order(&self) -> &[u64] {
+        &self.1
     }
 
     pub fn contains(&self, number: u64) -> bool {
@@ -147,7 +159,7 @@ impl ReferenceCounts {
     pub fn update(&mut self, content: &Content, change: &TextChange) -> HashMap<u64, bool> {
         let start = change.start;
         let end = change.inserted_end();
-        content
+        let changed = content
             .with_line(start.line, |line| {
                 let first = line
                     .text
@@ -163,15 +175,24 @@ impl ReferenceCounts {
                     })
                     .expect("native edit's end line")
             })
-            .expect("native edit's start line")
+            .expect("native edit's start line");
+        match changed {
+            Some(previous) => {
+                self.1 = Self::read(content).1;
+                previous
+            }
+            None => HashMap::new(),
+        }
     }
 
+    /// The previous presence of each number whose count changed, or `None`
+    /// when the edit added or removed no reference.
     fn replace_window(
         &mut self,
         left: &str,
         change: &TextChange,
         right: &str,
-    ) -> HashMap<u64, bool> {
+    ) -> Option<HashMap<u64, bool>> {
         // An ordinary keystroke in prose or JSON usually cannot change an
         // image reference. Check for its opening bracket before allocating
         // either window.
@@ -179,7 +200,7 @@ impl ReferenceCounts {
             .into_iter()
             .any(|part| part.contains('['))
         {
-            return HashMap::new();
+            return None;
         }
 
         let mut counts: HashMap<u64, (usize, usize)> = HashMap::new();
@@ -198,12 +219,13 @@ impl ReferenceCounts {
                 }
             }
         }
-        counts
+        counts.retain(|_, (old, new)| old != new);
+        if counts.is_empty() {
+            return None;
+        }
+        let previous = counts
             .into_iter()
             .filter_map(|(number, (old, new))| {
-                if old == new {
-                    return None;
-                }
                 let total = self.0.entry(number).or_default();
                 let before = *total != 0;
                 *total = total
@@ -216,7 +238,8 @@ impl ReferenceCounts {
                 }
                 (before != after).then_some((number, before))
             })
-            .collect()
+            .collect();
+        Some(previous)
     }
 }
 
@@ -872,6 +895,7 @@ mod tests {
             );
             assert_eq!(indexed.0, HashMap::from([(number, count)]));
             assert_eq!(indexed.0, ReferenceCounts::read(&content).0);
+            assert_eq!(indexed.order(), ReferenceCounts::read(&content).order());
         }
     }
 

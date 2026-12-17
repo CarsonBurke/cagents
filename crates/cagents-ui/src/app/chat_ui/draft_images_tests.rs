@@ -1401,6 +1401,33 @@ fn an_image_taken_back_with_the_whole_queue_leaves_with_its_reference() {
     });
 }
 
+/// The label and bounds of the accessible node `id` in the laid-out chat,
+/// if it is there.
+fn chip_node(
+    app: &Cagents,
+    card: CardId,
+    id: iced::widget::Id,
+) -> Option<(Option<String>, iced_accessibility::accesskit::Rect)> {
+    let renderer = crate::app::tests::headless_renderer();
+    let mut element = app.chat_view(card);
+    let (tree, node) = laid_out(&mut element, &renderer, iced::Size::new(720.0, 720.0));
+    let accessible = element.as_widget().a11y_nodes(
+        iced::advanced::Layout::new(&node),
+        &tree,
+        iced::mouse::Cursor::Unavailable,
+    );
+    let id = iced_accessibility::A11yId::from(id);
+    a11y_nodes(&accessible)
+        .find(|node| *node.id() == id)
+        .map(|node| {
+            let node = node.node();
+            (
+                node.label().map(str::to_owned),
+                node.bounds().expect("the node has bounds"),
+            )
+        })
+}
+
 /// Each image the text names stands where its reference does, as a chip
 /// numbered from 1 in this message whatever its device-wide number, once per
 /// reference; only what the text does not name stays in the tray.
@@ -1432,29 +1459,11 @@ fn chips_stand_at_their_references_numbered_from_one_per_message() {
         let draft = runtime.composer.text();
         assert_eq!(draft.matches(&token(&second)).count(), 2);
 
-        let renderer = crate::app::tests::headless_renderer();
-        let viewport = iced::Size::new(720.0, 720.0);
-        let mut element = app.chat_view(card);
-        let (tree, node) = laid_out(&mut element, &renderer, viewport);
-        let accessible = element.as_widget().a11y_nodes(
-            iced::advanced::Layout::new(&node),
-            &tree,
-            iced::mouse::Cursor::Unavailable,
-        );
-        let node_of = |id: iced::widget::Id| {
-            let id = iced_accessibility::A11yId::from(id);
-            a11y_nodes(&accessible)
-                .find(|node| *node.id() == id)
-                .map(|node| node.node())
-        };
         let chip = |index, occurrence| {
-            let node = node_of(view::inline_chip_id(card, index, occurrence))
-                .unwrap_or_else(|| panic!("chip {index}.{occurrence} is laid out"));
-            (
-                node.label().map(str::to_owned),
-                node.bounds().expect("the chip has bounds"),
-            )
+            chip_node(&app, card, view::inline_chip_id(card, index, occurrence))
+                .unwrap_or_else(|| panic!("chip {index}.{occurrence} is laid out"))
         };
+        let node_of = |id| chip_node(&app, card, id);
         let (second_label, second_at) = chip(0, 0);
         let (again_label, again_at) = chip(0, 1);
         let (third_label, third_at) = chip(1, 0);
@@ -1472,5 +1481,118 @@ fn chips_stand_at_their_references_numbered_from_one_per_message() {
         for index in 0..2 {
             assert!(node_of(view::attachment_tile_id(card, index)).is_none());
         }
+    });
+}
+
+/// Chips count in the order the text names their images, not the order the
+/// images came: one pasted ahead of another is 1, and the other 2.
+#[test]
+fn chips_count_in_the_order_the_text_names_them() {
+    let _admission = attachment_draft::test_admission();
+    chat::attachment_assets::with_test_image(|later| {
+        let earlier = chat::attachment_assets::test_image("earlier.png");
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let target = draft_with_images(&mut app, "then ", &[later.clone()]);
+        let card = target.card;
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        attachment_draft::move_to(
+            &mut runtime.composer,
+            text_editor::Cursor {
+                position: text_editor::Position { line: 0, column: 0 },
+                selection: None,
+            },
+        );
+        let ticket = runtime.begin_attachment_insert();
+        assert!(runtime.finish_attachment_insert(&ticket, "", vec![earlier.clone()]));
+        let text = runtime.composer.text();
+        assert!(text.find(&token(&earlier)) < text.find(&token(&later)));
+        assert_eq!(runtime.attachments, [later, earlier]);
+        let label = |index| {
+            chip_node(&app, card, view::inline_chip_id(card, index, 0))
+                .and_then(|(label, _)| label)
+                .unwrap()
+        };
+        assert!(label(1).starts_with("Image 1"), "{}", label(1));
+        assert!(label(0).starts_with("Image 2"), "{}", label(0));
+    });
+}
+
+/// A press on a chip opens its image and leaves the keyboard in the text:
+/// the next Backspace edits the message rather than removing the image.
+#[test]
+fn a_chip_press_opens_its_image_and_keeps_the_keyboard_in_the_text() {
+    use iced::advanced::{Layout, Shell, clipboard};
+    let _admission = attachment_draft::test_admission();
+    chat::attachment_assets::with_test_image(|image| {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let target = draft_with_images(&mut app, "Look ", &[image]);
+        let card = target.card;
+        let (_, at) = chip_node(&app, card, view::inline_chip_id(card, 0, 0)).unwrap();
+        let renderer = crate::app::tests::headless_renderer();
+        let viewport = iced::Rectangle::with_size(iced::Size::new(720.0, 720.0));
+        let mut element = app.chat_view(card);
+        let (mut tree, node) = laid_out(&mut element, &renderer, viewport.size());
+        operated(
+            &mut element,
+            &mut tree,
+            &node,
+            &renderer,
+            iced::advanced::widget::operation::focusable::focus::<()>(card_control_id(
+                card,
+                "chat-composer",
+            )),
+        );
+        let pointer = iced::mouse::Cursor::Available(crate::app::chat_ui::test_support::centre(at));
+        let mut send = |event: iced::Event| {
+            let mut messages = Vec::new();
+            element.as_widget_mut().update(
+                &mut tree,
+                &event,
+                Layout::new(&node),
+                pointer,
+                &renderer,
+                &mut clipboard::Null,
+                &mut Shell::new(&mut messages),
+                &viewport,
+            );
+            messages
+        };
+        send(iced::Event::Mouse(iced::mouse::Event::CursorMoved {
+            position: pointer.position().unwrap(),
+        }));
+        let pressed = send(iced::Event::Mouse(iced::mouse::Event::ButtonPressed(
+            iced::mouse::Button::Left,
+        )));
+        assert!(
+            pressed.iter().any(|message| matches!(
+                message,
+                Message::ChatUi(Action::OpenAttachment(found, 0)) if *found == target
+            )),
+            "{pressed:?}"
+        );
+        send(iced::Event::Mouse(iced::mouse::Event::ButtonReleased(
+            iced::mouse::Button::Left,
+        )));
+        let typed = send(iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+            key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Backspace),
+            modified_key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Backspace),
+            physical_key: iced::keyboard::key::Physical::Code(iced::keyboard::key::Code::Backspace),
+            location: iced::keyboard::Location::Standard,
+            modifiers: iced::keyboard::Modifiers::empty(),
+            text: None,
+            repeat: false,
+        }));
+        assert!(
+            !typed
+                .iter()
+                .any(|message| matches!(message, Message::ChatUi(Action::RemoveAttachment(..)))),
+            "{typed:?}"
+        );
+        assert!(
+            typed
+                .iter()
+                .any(|message| matches!(message, Message::ChatUi(Action::Composer(found, _)) if *found == target)),
+            "the message takes the key: {typed:?}"
+        );
     });
 }
