@@ -75,7 +75,7 @@ impl Field {
             [_] => return Some(cycle),
             [first, second, ..] => second - first,
         };
-        (cycle % gap == 0
+        (cycle.is_multiple_of(gap)
             && list.len() as u32 == cycle / gap
             && list.windows(2).all(|pair| pair[1] - pair[0] == gap))
         .then_some(gap)
