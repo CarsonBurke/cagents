@@ -3163,6 +3163,16 @@ impl RemoteActor {
         )
     }
 
+    /// As [`Self::accepts_mailbox_evidence`], for a helper that also opens
+    /// the frame an agent's owner sends it.
+    pub(in crate::chat::runtime) fn accepts_owner_frames(&self) -> bool {
+        self.accepts_mailbox_evidence()
+            && has_frame_capability(
+                &self.0.identity.record,
+                crate::agent_execution::mailbox::OWNER_FRAMES_CAPABILITY,
+            )
+    }
+
     pub(in crate::chat::runtime) fn deliver_mailbox(
         &self,
         run: crate::model::RunId,
@@ -4063,6 +4073,9 @@ impl Server {
                 build
                     .capabilities
                     .push(crate::agent_execution::mailbox::EVIDENCE_CAPABILITY.into());
+                build
+                    .capabilities
+                    .push(crate::agent_execution::mailbox::OWNER_FRAMES_CAPABILITY.into());
             }
             let identity = ActorIdentity {
                 instance: uuid::Uuid::new_v4(),

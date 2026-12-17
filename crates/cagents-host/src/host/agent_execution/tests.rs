@@ -2755,6 +2755,141 @@ fn retained_old_alias_preflights_current_agent_before_real_holder_release() {
     assert!(!owner.root.is_current());
 }
 
+/// A session that started an agent and gives it more work is named as the
+/// sender of that prompt, to the agent and in its conversation, rather than
+/// passed off as the person's. The task it started the agent with, and
+/// what the person's own CLI sends, stay the prompt as written.
+#[test]
+fn an_owning_sessions_follow_up_arrives_as_its_message() {
+    use crate::agent_execution::mailbox::short;
+    if isolated("an_owning_sessions_follow_up_arrives_as_its_message").is_some() {
+        return;
+    }
+    let (host, request, path) = fixture();
+    let root = path.parent().unwrap();
+    std::fs::write(root.join("capture-user-frames"), "").unwrap();
+    let frames = || std::fs::read_to_string(root.join("user-frames")).unwrap();
+    let parent = submit(&host, &Authority::default(), request.clone()).unwrap();
+    assert_eq!(settled(&host, parent.run.id).state, State::Succeeded);
+    let parent_session = registry(&host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .agent(parent.agent.id)
+        .unwrap()
+        .session
+        .unwrap()
+        .id();
+    let authority = registry(&host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .retained_agent_authority(parent_session)
+        .unwrap();
+    let child = submit(
+        &host,
+        &authority,
+        Submit {
+            prompt: "Measure the gate".into(),
+            idempotency_key: "child".into(),
+            ..request.clone()
+        },
+    )
+    .unwrap();
+    assert_eq!(settled(&host, child.run.id).state, State::Succeeded);
+    let follow_up = |authority: &Authority, agent, prompt: &str, key: &str| {
+        let accepted = submit(
+            &host,
+            authority,
+            Submit {
+                name: None,
+                destination: Destination::Existing(agent),
+                prompt: prompt.into(),
+                idempotency_key: key.into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(settled(&host, accepted.run.id).state, State::Succeeded);
+    };
+    follow_up(
+        &authority,
+        child.agent.id,
+        "Build on the review",
+        "owner-follow-up",
+    );
+    follow_up(
+        &Authority::default(),
+        parent.agent.id,
+        "Carry on yourself",
+        "person-follow-up",
+    );
+
+    let sent = frames();
+    let sent: Vec<_> = sent.lines().collect();
+    assert_eq!(sent.len(), 4, "{sent:?}");
+    let parent_short = short(parent_session);
+    assert!(
+        sent[1].contains("\"Measure the gate\"") && !sent[1].contains("[cagents "),
+        "the task is the agent's own: {}",
+        sent[1]
+    );
+    // Named by the session's title where it has one, after its ID.
+    assert!(
+        sent[2].contains(&format!("[cagents message from session {parent_short}"))
+            && sent[2].contains(
+                "; it started you as its agent]\\nBuild on the review\\n[Your final answer this turn goes back to them]"
+            ),
+        "{}",
+        sent[2]
+    );
+    assert!(!sent[2].contains(" · seal "), "{}", sent[2]);
+    assert!(
+        sent[3].contains("\"Carry on yourself\"") && !sent[3].contains("[cagents "),
+        "the person's own prompt: {}",
+        sent[3]
+    );
+
+    let session = registry(&host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .agent(child.agent.id)
+        .unwrap()
+        .session
+        .unwrap()
+        .id();
+    let handle = host.lock().unwrap().chats[&session].handle.clone();
+    let snapshot = handle.snapshot(None).unwrap();
+    let prompts: Vec<_> = snapshot
+        .items
+        .iter()
+        .filter(|item| item.role == chat::Role::User)
+        .map(|item| item.content.clone())
+        .collect();
+    assert!(
+        matches!(&prompts[0], chat::ItemContent::Text { text, .. } if text == "Measure the gate"),
+        "{prompts:?}"
+    );
+    let chat::ItemContent::Delivery {
+        kind: chat::DeliveryKind::Message,
+        from,
+        sender,
+        summary,
+        body,
+    } = &prompts[1]
+    else {
+        panic!("the follow-up is the owner's message: {prompts:?}");
+    };
+    assert!(
+        *sender == parent_short || *from == format!("agent {parent_short}"),
+        "{from:?} {sender:?}"
+    );
+    assert_eq!(
+        (summary.as_str(), body.as_str()),
+        ("", "Build on the review")
+    );
+}
+
 #[test]
 fn committed_native_dispatch_is_idempotent_and_children_have_real_scoped_authority() {
     if isolated("committed_native_dispatch_is_idempotent_and_children_have_real_scoped_authority")

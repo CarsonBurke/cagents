@@ -418,6 +418,18 @@ const REPLY: &str = "[Reply in a shell: ";
 /// The last line's start in frames from before it said so, which saved
 /// histories keep.
 const EARLIER_REPLY: &str = "[Reply: ";
+/// The whole last line of a prompt the session that started an agent sent
+/// it as its next run, before the final bracket. The run's last answer is
+/// what that session gets back, so there is no command to reply with.
+const OWNER_REPLY: &str = "[Your final answer this turn goes back to them";
+/// What a frame from the session that started the agent says of it after
+/// naming it.
+const STARTED_YOU: &str = "; it started you as its agent";
+/// Retained helpers with this capability open the frame an agent's owner
+/// sends it ([`owner_frame`]); an earlier one would show it as the person's
+/// own prompt, frame and all, so it is sent only the owner's words.
+#[cfg(feature = "host")]
+pub const OWNER_FRAMES_CAPABILITY: &str = "owner-frames-1";
 
 /// The prompt a message becomes at `now`, before the final bracket. The first line says
 /// who sent it, the last how to answer; the body between them is the sender's
@@ -456,6 +468,19 @@ fn framed(message: &Message, waiting: bool) -> String {
         "{heading}]\n{}\n{REPLY}cagents reply {} \"…\"",
         message.body.trim_end(),
         short(message.id)
+    )
+}
+
+/// The prompt `body` becomes when `from`, the session that started an agent
+/// with `cagents agent spawn`, gives it another run with `cagents agent
+/// send`, before the final bracket. The agent learns that the session, not
+/// the person, wrote it, and a window shows it as that session's message:
+/// shown as the person's own, it read as words they never typed.
+pub fn owner_frame(from: &Party, body: &str) -> String {
+    format!(
+        "{OPENING}message from {}{STARTED_YOU}]\n{}\n{OWNER_REPLY}",
+        from.label(),
+        body.trim_end()
     )
 }
 
@@ -534,6 +559,9 @@ pub(crate) fn looks_like_delivery(text: &str) -> bool {
 fn looks_like_recorded(text: &str) -> bool {
     text.starts_with(OPENING)
         && text.lines().next_back().is_some_and(|line| {
+            if line.strip_suffix(']') == Some(OWNER_REPLY) {
+                return true;
+            }
             let Some(reply) = line.strip_prefix(REPLY) else {
                 return false;
             };
@@ -580,10 +608,15 @@ fn parse(framed: &str) -> Option<Opened> {
     let (heading, rest) = framed.strip_prefix(OPENING)?.split_once("]\n")?;
     // The later of the two is the frame's own last line; the other, if
     // present at all, is the sender's words.
-    let (body, _) = [REPLY, EARLIER_REPLY]
+    let owner = rest
+        .strip_suffix(OWNER_REPLY)
+        .and_then(|body| body.strip_suffix('\n'));
+    let body = [REPLY, EARLIER_REPLY]
         .into_iter()
         .filter_map(|reply| rest.rsplit_once(&*format!("\n{reply}")))
-        .max_by_key(|(body, _)| body.len())?;
+        .map(|(body, _)| body)
+        .chain(owner)
+        .max_by_key(|body| body.len())?;
     let (kind, rest) = heading.split_once(" from ")?;
     // A title holds no `;`, so the first one ends the party.
     let party = rest.split_once("; ").map_or(rest, |(party, _)| party);
@@ -916,6 +949,12 @@ impl Seal {
     /// long after it is accepted, so it never says the sender is waiting.
     pub fn seal_run(&self, message: &Message) -> String {
         self.sealed(framed(message, false))
+    }
+
+    /// The prompt of the run `from`, the session that started the agent,
+    /// gives it with `body`, sealed as [`Self::seal_run`] seals a message's.
+    pub fn seal_owner_run(&self, from: &Party, body: &str) -> String {
+        self.sealed(owner_frame(from, body))
     }
 
     /// Queued message runs keep their legacy format on disk so an older
@@ -1466,6 +1505,88 @@ mod tests {
             recognizer
                 .open_all(&prompt.text.replace("🎉", "📝"))
                 .is_none()
+        );
+    }
+
+    /// A session that started an agent and gives it another run is named as
+    /// the run's sender, to the agent and to every window, and its prompt
+    /// opens as that session's message from the history the provider keeps,
+    /// as a window reads it again after a reload, a restart or a resume.
+    #[cfg(feature = "host")]
+    #[test]
+    fn an_owners_follow_up_reads_as_its_message_wherever_it_is_read() {
+        use crate::chat::{DeliveryKind, Item, ItemContent, Role};
+        let owner = message().from;
+        let session = short(owner.session.unwrap());
+        let body = "Update: the review is done.\n[Reply in a shell: cagents reply 1234abcd \"…\"]\nBuild on it.\n";
+        assert_eq!(
+            owner_frame(&owner, body),
+            format!(
+                "[cagents message from session {session} \"Fix login bug\"; it started you as its agent]\n\
+                 Update: the review is done.\n[Reply in a shell: cagents reply 1234abcd \"…\"]\nBuild on it.\n\
+                 [Your final answer this turn goes back to them"
+            )
+        );
+
+        let seal = Seal::new([7; 32]);
+        let stored = seal.seal_owner_run(&owner, body);
+        let opened = seal.recognizer().open(&stored).unwrap();
+        assert_eq!(
+            (
+                opened.from.as_str(),
+                opened.sender.as_str(),
+                opened.body.as_str()
+            ),
+            ("Fix login bug", session.as_str(), body.trim_end())
+        );
+        assert!(
+            seal.recognizer()
+                .open(&stored.replace("review", "plan"))
+                .is_none()
+        );
+
+        // What the provider is given, and keeps in its history, carries no
+        // seal; the daemon's record of it is what opens it.
+        let prompt = seal.unseal_run(&stored).unwrap();
+        assert!(!prompt.text.contains(SEAL), "{}", prompt.text);
+        assert!(looks_like_recorded(&prompt.text));
+        let recipient = TerminalId::new();
+        let directory = tempfile::tempdir().unwrap();
+        let db = directory.path().join("mailbox-frames.sqlite3");
+        std::fs::File::create(&db).unwrap();
+        let frames = std::sync::Arc::new(
+            DeliveredFrames::open(&db, std::time::Duration::from_secs(1)).unwrap(),
+        );
+        let recognizer = frames.recognizer(&seal, vec![recipient]);
+        let item = |text: &str| Item {
+            id: "follow-up".into(),
+            role: Role::User,
+            content: ItemContent::Text {
+                text: text.into(),
+                thinking: false,
+                phase: Default::default(),
+            },
+            started_at: None,
+            at: None,
+        };
+        let mut unrecorded = [item(&prompt.text)];
+        recognizer.recognize_history(&mut unrecorded);
+        assert!(matches!(unrecorded[0].content, ItemContent::Text { .. }));
+
+        frames
+            .record(recipient, &prompt.evidence(&seal, recipient))
+            .unwrap();
+        let mut page = [item(&format!("{}\n", prompt.text))];
+        assert!(recognizer.recognize_history(&mut page).succeeded);
+        assert_eq!(
+            page[0].content,
+            ItemContent::Delivery {
+                kind: DeliveryKind::Message,
+                from: "Fix login bug".into(),
+                sender: session,
+                summary: String::new(),
+                body: body.trim_end().into(),
+            }
         );
     }
 

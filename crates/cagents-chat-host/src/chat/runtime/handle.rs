@@ -480,6 +480,14 @@ impl Handle {
             Owner::Remote(remote) => remote.accepts_mailbox_evidence(),
         }
     }
+    /// Whether the conversation shows the frame an agent's owner sends it as
+    /// that session's message ([`crate::agent_execution::mailbox::owner_frame`]).
+    pub fn accepts_owner_frames(&self) -> bool {
+        match &self.0 {
+            Owner::Local(_) => true,
+            Owner::Remote(remote) => remote.accepts_owner_frames(),
+        }
+    }
     /// Gives a recorded mailbox prompt to `run`, as the agent takes it.
     pub fn deliver_mailbox(
         &self,

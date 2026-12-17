@@ -1866,6 +1866,8 @@ fn dispatch(
         .starts_with(crate::agent_execution::MESSAGE_RUN_KEY)
     {
         mailbox::deliver_run(host, session.id, run, &handle, request.prompt)
+    } else if let Some(prompt) = owner_run_prompt(host, accepted, &request, &handle) {
+        mailbox::deliver_run(host, session.id, run, &handle, prompt)
     } else {
         submit_work(Some(host), session.id, &handle, || {
             handle.command_for_run(
@@ -1892,6 +1894,35 @@ fn dispatch(
         chat::runtime::Rejection::Unacknowledged(error) => (State::Interrupted, error),
     })?;
     Ok(())
+}
+
+/// The prompt of a later run that the session which started the agent gave
+/// it, framed as that session's message; `None` keeps the prompt as it came.
+///
+/// Only a session's follow-up is framed. The person's own CLI, an
+/// automation and the browser speak for the person; a saved command's run
+/// gives the command's instructions, not the session's words; and an
+/// agent's first prompt is the task its pane and title are named by. A
+/// conversation whose helper predates the frame would show it whole, as the
+/// person's message, so it is given the words alone.
+fn owner_run_prompt(
+    host: &SharedHost,
+    accepted: &Accepted,
+    request: &Submit,
+    handle: &chat::runtime::Handle,
+) -> Option<String> {
+    let Origin::Child { parent } = accepted.agent.origin else {
+        return None;
+    };
+    if !matches!(request.destination, Destination::Existing(_))
+        || request
+            .idempotency_key
+            .starts_with(super::model::command_runs::COMMAND_RUN_KEY)
+        || !handle.accepts_owner_frames()
+    {
+        return None;
+    }
+    mailbox::owner_run_prompt(host, parent, &request.prompt)
 }
 
 /// Saves a daemon-hosted Codex or ACP conversation's provider-confirmed ID
