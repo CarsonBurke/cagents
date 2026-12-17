@@ -14,8 +14,11 @@ use crate::scan::{self, Scan, Summary};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
+use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, BufWriter, Read, Write};
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{DirBuilderExt as _, MetadataExt, OpenOptionsExt as _, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -107,6 +110,110 @@ struct Entry {
     scan: Arc<Scan>,
 }
 
+impl Entry {
+    /// Whether `self` describes a newer state of the same transcript path than
+    /// `other`, so a concurrent writer with an older snapshot does not roll
+    /// back a newer scan already persisted on disk.
+    fn is_newer_than(&self, other: &Self) -> bool {
+        self.version.modified > other.version.modified
+            || (self.version.modified == other.version.modified
+                && (self.version.changed > other.version.changed
+                    || (self.version.changed == other.version.changed
+                        && self.version.same_file(&other.version)
+                        && self.version.len > other.version.len)))
+    }
+}
+
+/// Advisory `flock` guard on `<catalog>.lock`, explicitly unlocked on drop so a
+/// forked child that briefly inherited the descriptor cannot hold the fence.
+struct CatalogLock(File);
+
+impl CatalogLock {
+    fn lock_path(path: &Path) -> PathBuf {
+        let mut os = OsString::from(path.as_os_str());
+        os.push(".lock");
+        PathBuf::from(os)
+    }
+
+    fn acquire(path: &Path, operation: libc::c_int) -> io::Result<Self> {
+        let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)?;
+        let lock_path = Self::lock_path(path);
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&lock_path)?;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Catalog lock path is not a regular file",
+            ));
+        }
+        loop {
+            // SAFETY: `file` owns a live file descriptor for the duration of
+            // the `flock` call.
+            let rc = unsafe { libc::flock(file.as_raw_fd(), operation) };
+            if rc == 0 {
+                return Ok(Self(file));
+            }
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::Interrupted {
+                return Err(error);
+            }
+        }
+    }
+}
+
+impl Drop for CatalogLock {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` owns a live descriptor locked by this guard.
+        let _ = unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
+    }
+}
+
+enum ReadOutcome {
+    Loaded(Stored),
+    Oversized,
+    MissingOrInvalid,
+}
+
+fn read_stored(path: &Path) -> ReadOutcome {
+    let Ok(file) = File::open(path) else {
+        return ReadOutcome::MissingOrInvalid;
+    };
+    let Ok(metadata) = file.metadata() else {
+        return ReadOutcome::MissingOrInvalid;
+    };
+    if !metadata.is_file() {
+        return ReadOutcome::MissingOrInvalid;
+    }
+    if metadata.len() > STORE_LIMIT {
+        return ReadOutcome::Oversized;
+    }
+    let mut bytes = Vec::new();
+    if file.take(STORE_LIMIT + 1).read_to_end(&mut bytes).is_err() {
+        return ReadOutcome::MissingOrInvalid;
+    }
+    if bytes.len() as u64 > STORE_LIMIT {
+        return ReadOutcome::Oversized;
+    }
+    let Ok(stored) = postcard::from_bytes::<Stored>(&bytes) else {
+        return ReadOutcome::MissingOrInvalid;
+    };
+    if stored.format != STORE_FORMAT {
+        return ReadOutcome::MissingOrInvalid;
+    }
+    ReadOutcome::Loaded(stored)
+}
+
 #[derive(Serialize, Deserialize)]
 struct Stored {
     format: u32,
@@ -150,7 +257,6 @@ impl Stored {
         self.entries.truncate(keep);
 
         let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
-        use std::os::unix::fs::DirBuilderExt as _;
         std::fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
@@ -164,6 +270,7 @@ impl Stored {
         postcard::to_io(&self, BufWriter::new(&mut temporary))
             .map_err(io::Error::other)?
             .flush()?;
+        temporary.as_file().sync_all()?;
         temporary.persist(path).map_err(|error| error.error)?;
         Ok(())
     }
@@ -340,35 +447,20 @@ impl Cache {
         if self.restored.swap(true, Ordering::Relaxed) {
             return;
         }
-        let Ok(file) = std::fs::File::open(path) else {
+        if !path.exists() {
             return;
+        }
+        let _lock = CatalogLock::acquire(path, libc::LOCK_SH).ok();
+        let stored = match read_stored(path) {
+            ReadOutcome::Loaded(stored) => stored,
+            ReadOutcome::Oversized => {
+                // Replace an oversized legacy catalog even when the scan finds
+                // nothing to save. The original transcripts need no changes.
+                self.changed.store(true, Ordering::Relaxed);
+                return;
+            }
+            ReadOutcome::MissingOrInvalid => return,
         };
-        let Ok(metadata) = file.metadata() else {
-            return;
-        };
-        if !metadata.is_file() {
-            return;
-        }
-        if metadata.len() > STORE_LIMIT {
-            // Replace an oversized legacy catalog even when the scan finds
-            // nothing to save. The original transcripts need no changes.
-            self.changed.store(true, Ordering::Relaxed);
-            return;
-        }
-        let mut bytes = Vec::new();
-        if file.take(STORE_LIMIT + 1).read_to_end(&mut bytes).is_err() {
-            return;
-        }
-        if bytes.len() as u64 > STORE_LIMIT {
-            self.changed.store(true, Ordering::Relaxed);
-            return;
-        }
-        let Ok(stored) = postcard::from_bytes::<Stored>(&bytes) else {
-            return;
-        };
-        if stored.format != STORE_FORMAT {
-            return;
-        }
         let Ok(mut entries) = self.entries.lock() else {
             return;
         };
@@ -378,35 +470,91 @@ impl Cache {
     }
 
     /// Saves the catalog for the next run when it changed, keeping only the
-    /// transcripts in `live` when every one was looked at.
+    /// transcripts in `live` when every one was looked at. Serializes against
+    /// concurrent windows via an advisory lock and merges any newer or
+    /// still-existing entries saved on disk by another window.
     pub fn save(&self, path: &Path, live: Option<&HashSet<&Path>>) -> io::Result<()> {
-        let stored = {
+        let (mut merged, pruned) = {
             let Ok(mut entries) = self.entries.lock() else {
                 return Ok(());
             };
+            let mut pruned = HashSet::new();
             if let Some(live) = live {
-                let before = entries.len();
-                entries.retain(|path, _| live.contains(path.as_path()));
-                if entries.len() != before {
+                entries.retain(|entry_path, _| {
+                    if live.contains(entry_path.as_path()) {
+                        true
+                    } else {
+                        pruned.insert(entry_path.clone());
+                        false
+                    }
+                });
+                if !pruned.is_empty() {
                     self.changed.store(true, Ordering::Relaxed);
                 }
             }
             if !self.changed.swap(false, Ordering::Relaxed) {
                 return Ok(());
             }
-            Stored {
-                format: STORE_FORMAT,
-                entries: entries
-                    .iter()
-                    .map(|(path, entry)| (path.clone(), entry.clone()))
-                    .collect(),
-            }
+            (entries.clone(), pruned)
         };
-        let result = stored.save(path, STORE_LIMIT);
-        if result.is_err() {
-            self.changed.store(true, Ordering::Relaxed);
+        let result = (|| -> io::Result<Vec<(PathBuf, Entry)>> {
+            let _lock = CatalogLock::acquire(path, libc::LOCK_EX)?;
+            let mut backfilled = Vec::new();
+            if let ReadOutcome::Loaded(disk) = read_stored(path) {
+                for (disk_path, disk_entry) in disk.entries {
+                    if pruned.contains(&disk_path) {
+                        continue;
+                    }
+                    match merged.get_mut(&disk_path) {
+                        Some(local_entry) => {
+                            if disk_entry.is_newer_than(local_entry) {
+                                *local_entry = disk_entry.clone();
+                                backfilled.push((disk_path, disk_entry));
+                            }
+                        }
+                        None => {
+                            if merged.len() < CACHE_LIMIT
+                                && (live.is_none() || std::fs::symlink_metadata(&disk_path).is_ok())
+                            {
+                                merged.insert(disk_path.clone(), disk_entry.clone());
+                                backfilled.push((disk_path, disk_entry));
+                            }
+                        }
+                    }
+                }
+            }
+            let stored = Stored {
+                format: STORE_FORMAT,
+                entries: merged.into_iter().collect(),
+            };
+            stored.save(path, STORE_LIMIT)?;
+            Ok(backfilled)
+        })();
+        match result {
+            Ok(backfilled) => {
+                if !backfilled.is_empty()
+                    && let Ok(mut entries) = self.entries.lock()
+                {
+                    for (entry_path, entry) in backfilled {
+                        if entries.len() >= CACHE_LIMIT && !entries.contains_key(&entry_path) {
+                            break;
+                        }
+                        match entries.get_mut(&entry_path) {
+                            Some(existing) if entry.is_newer_than(existing) => *existing = entry,
+                            Some(_) => {}
+                            None => {
+                                entries.insert(entry_path, entry);
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            }
+            Err(error) => {
+                self.changed.store(true, Ordering::Relaxed);
+                Err(error)
+            }
         }
-        result
     }
 }
 
@@ -1288,5 +1436,197 @@ mod tests {
         let stored = postcard::from_bytes::<Stored>(&bytes).unwrap();
         assert_eq!(stored.format, STORE_FORMAT);
         assert!(stored.entries.is_empty());
+    }
+
+    #[test]
+    fn concurrent_windows_preserve_each_others_catalog_entries_on_save() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = directory.path().join("cache/resume-catalog");
+        let first_path = directory.path().join("window-a.jsonl");
+        let second_path = directory.path().join("window-b.jsonl");
+        let write = |path: &Path, id: &str, text: &str| {
+            std::fs::write(
+                path,
+                format!(
+                    "{}\n",
+                    json!({"type":"user","sessionId":id,"cwd":directory.path(),"message":{"content":text}})
+                ),
+            )
+            .unwrap();
+        };
+        write(
+            &first_path,
+            "00000000-0000-4000-8000-0000000000a1",
+            "Window A conversation",
+        );
+        write(
+            &second_path,
+            "00000000-0000-4000-8000-0000000000b2",
+            "Window B conversation",
+        );
+
+        let window_a = Cache::default();
+        let window_b = Cache::default();
+        assert_eq!(
+            window_a
+                .find(Provider::Claude, &candidate(0, &first_path))
+                .unwrap()
+                .title,
+            "Window A conversation"
+        );
+        assert_eq!(
+            window_b
+                .find(Provider::Claude, &candidate(0, &second_path))
+                .unwrap()
+                .title,
+            "Window B conversation"
+        );
+
+        window_a
+            .save(&store, Some(&HashSet::from([first_path.as_path()])))
+            .unwrap();
+        window_b
+            .save(&store, Some(&HashSet::from([second_path.as_path()])))
+            .unwrap();
+
+        let reloaded = Cache::default();
+        reloaded.restore(&store);
+        let entries = reloaded.entries.lock().unwrap();
+        assert_eq!(entries.len(), 2);
+        assert!(entries.contains_key(&first_path));
+        assert!(entries.contains_key(&second_path));
+    }
+
+    #[test]
+    fn saving_a_stale_cache_keeps_a_newer_entry_already_on_disk() {
+        use std::io::Write;
+        let directory = tempfile::tempdir().unwrap();
+        let store = directory.path().join("cache/resume-catalog");
+        let path = directory.path().join("shared.jsonl");
+        let id = "00000000-0000-4000-8000-0000000000c3";
+        std::fs::write(
+            &path,
+            format!(
+                "{}\n",
+                json!({"type":"user","sessionId":id,"cwd":directory.path(),"message":{"content":"Initial title"}})
+            ),
+        )
+        .unwrap();
+
+        let stale_window = Cache::default();
+        assert_eq!(
+            stale_window
+                .find(Provider::Claude, &candidate(0, &path))
+                .unwrap()
+                .title,
+            "Initial title"
+        );
+
+        // Append a custom title so a second window observes a newer version of
+        // the same file and persists it first.
+        let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+        writeln!(
+            file,
+            "{}",
+            json!({"type":"custom-title","sessionId":id,"customTitle":"Updated title"})
+        )
+        .unwrap();
+        file.flush().unwrap();
+        let newer_candidate = candidate(0, &path);
+
+        let fresh_window = Cache::default();
+        assert_eq!(
+            fresh_window
+                .find(Provider::Claude, &newer_candidate)
+                .unwrap()
+                .title,
+            "Updated title"
+        );
+        fresh_window.save(&store, None).unwrap();
+
+        // Stale window now saves its earlier snapshot; the newer on-disk entry
+        // must survive.
+        stale_window.save(&store, None).unwrap();
+
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let reloaded = Cache::default();
+        reloaded.restore(&store);
+        let found = reloaded.find(Provider::Claude, &newer_candidate).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(found.title, "Updated title");
+    }
+
+    #[test]
+    fn pruned_missing_transcript_is_not_resurrected_from_on_disk_catalog() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = directory.path().join("cache/resume-catalog");
+        let kept = directory.path().join("kept.jsonl");
+        let gone = directory.path().join("gone.jsonl");
+        let id = "00000000-0000-4000-8000-0000000000d4";
+        for path in [&kept, &gone] {
+            std::fs::write(
+                path,
+                format!(
+                    "{}\n",
+                    json!({"type":"user","sessionId":id,"cwd":directory.path(),"message":{"content":"Tracked"}})
+                ),
+            )
+            .unwrap();
+        }
+        let cache = Cache::default();
+        assert!(cache.find(Provider::Claude, &candidate(0, &kept)).is_some());
+        assert!(cache.find(Provider::Claude, &candidate(0, &gone)).is_some());
+        cache.save(&store, None).unwrap();
+
+        std::fs::remove_file(&gone).unwrap();
+        cache
+            .save(&store, Some(&HashSet::from([kept.as_path()])))
+            .unwrap();
+
+        let reloaded = Cache::default();
+        reloaded.restore(&store);
+        let entries = reloaded.entries.lock().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert!(entries.contains_key(&kept));
+        assert!(!entries.contains_key(&gone));
+    }
+
+    #[test]
+    fn save_waits_for_the_catalog_lock_held_by_another_writer() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = directory.path().join("cache/resume-catalog");
+        let path = directory.path().join("locked.jsonl");
+        let id = "00000000-0000-4000-8000-0000000000e5";
+        std::fs::write(
+            &path,
+            format!(
+                "{}\n",
+                json!({"type":"user","sessionId":id,"cwd":directory.path(),"message":{"content":"Locked save"}})
+            ),
+        )
+        .unwrap();
+
+        let cache = Arc::new(Cache::default());
+        assert!(cache.find(Provider::Claude, &candidate(0, &path)).is_some());
+
+        let held = CatalogLock::acquire(&store, libc::LOCK_EX).unwrap();
+        let finished = Arc::new(AtomicBool::new(false));
+        let finished_writer = finished.clone();
+        let cache_writer = cache.clone();
+        let store_writer = store.clone();
+        let handle = std::thread::spawn(move || {
+            cache_writer.save(&store_writer, None).unwrap();
+            finished_writer.store(true, Ordering::SeqCst);
+        });
+
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        assert!(!finished.load(Ordering::SeqCst));
+        drop(held);
+        handle.join().unwrap();
+        assert!(finished.load(Ordering::SeqCst));
+
+        let reloaded = Cache::default();
+        reloaded.restore(&store);
+        assert!(reloaded.entries.lock().unwrap().contains_key(&path));
     }
 }
