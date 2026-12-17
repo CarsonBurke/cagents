@@ -849,6 +849,14 @@ impl Cagents {
     /// Conversations with a current list in a mounted inspector. Compute this
     /// once per label sync, rather than scanning every inspector for each chat.
     pub(super) fn listed_watched_conversations(&self) -> HashSet<TerminalId> {
+        if !self
+            .pull_request_inspector
+            .conversations
+            .values()
+            .any(|state| state.latest_list().is_some())
+        {
+            return HashSet::new();
+        }
         let listed: HashSet<_> = self
             .pull_request_inspector
             .conversations

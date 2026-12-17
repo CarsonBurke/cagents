@@ -11602,41 +11602,46 @@ impl Cagents {
         drop(watched_part);
         let stale_part = part(Phase::Projection, "labels stale chats");
         let memory = &self.pull_request_memory;
-        let stale = self
-            .cards
-            .iter()
-            .filter_map(|(card, runtime)| match runtime {
-                CardRuntime::Chat(runtime) => {
-                    let conversation = runtime.session.id;
-                    let built_from = LabelSources {
-                        board,
-                        worktrees,
-                        conversation,
-                        watched: watched.contains(&conversation),
-                        tooled: runtime.pull_request_tooled.revision(),
-                        remembered: memory.revision(conversation),
-                    };
-                    let lapsed = runtime
-                        .pull_request_inspected
-                        .lapses_at()
-                        .is_some_and(|at| at <= now);
-                    (lapsed || runtime.pull_request_labels_built_from != Some(built_from))
-                        .then_some((*card, built_from))
-                }
-                _ => None,
-            })
-            .collect::<Vec<_>>();
+        let mut stale = Vec::new();
+        let mut cards_lapse_at = None::<u64>;
+        for (card, runtime) in &self.cards {
+            let CardRuntime::Chat(runtime) = runtime else {
+                continue;
+            };
+            let conversation = runtime.session.id;
+            let built_from = LabelSources {
+                board,
+                worktrees,
+                conversation,
+                watched: watched.contains(&conversation),
+                tooled: runtime.pull_request_tooled.revision(),
+                remembered: memory.revision(conversation),
+            };
+            let inspected_lapse_at = runtime.pull_request_inspected.lapses_at();
+            let lapsed = inspected_lapse_at.is_some_and(|at| at <= now);
+            if lapsed || runtime.pull_request_labels_built_from != Some(built_from) {
+                stale.push((*card, built_from));
+            } else if let Some(at) = inspected_lapse_at {
+                cards_lapse_at = Some(cards_lapse_at.map_or(at, |soonest| soonest.min(at)));
+            }
+        }
         drop(stale_part);
+        let relabeled = !stale.is_empty();
         for (card, built_from) in stale {
             self.relabel_chat(card, built_from, now);
         }
-        self.refresh_ui.labels_lapse_at = self
-            .cards
-            .values()
-            .filter_map(|runtime| match runtime {
-                CardRuntime::Chat(runtime) => runtime.pull_request_inspected.lapses_at(),
-                _ => None,
-            })
+        if relabeled {
+            cards_lapse_at = self
+                .cards
+                .values()
+                .filter_map(|runtime| match runtime {
+                    CardRuntime::Chat(runtime) => runtime.pull_request_inspected.lapses_at(),
+                    _ => None,
+                })
+                .min();
+        }
+        self.refresh_ui.labels_lapse_at = cards_lapse_at
+            .into_iter()
             .chain(self.pull_request_board.lapses_at())
             .chain(pull_requests_lapse_at)
             .min();
@@ -11652,20 +11657,17 @@ impl Cagents {
         use crate::ui_controls::Holds;
         let refresh = &self.refresh_ui;
         let mut lapse_at = None::<u64>;
-        let stale: Vec<(usize, Holds)> = self
-            .sidebar_model
-            .projects
-            .iter()
-            .enumerate()
-            .filter_map(|(index, project)| {
-                let listed_at = refresh.listed_at(project.id);
-                if let Some(at) = Holds::next_lapse(now, listed_at) {
-                    lapse_at = Some(lapse_at.map_or(at, |soonest| soonest.min(at)));
-                }
-                let holds = Holds::at(now, listed_at);
-                (!project.pull_requests_held_as(holds)).then_some((index, holds))
-            })
-            .collect();
+        let mut stale = Vec::new();
+        for (index, project) in self.sidebar_model.projects.iter().enumerate() {
+            let listed_at = refresh.listed_at(project.id);
+            if let Some(at) = Holds::next_lapse(now, listed_at) {
+                lapse_at = Some(lapse_at.map_or(at, |soonest| soonest.min(at)));
+            }
+            let holds = Holds::at(now, listed_at);
+            if !project.pull_requests_held_as(holds) {
+                stale.push((index, holds));
+            }
+        }
         // Only the projects whose holds changed are borrowed mutably, since
         // that marks the whole list revised. The views that copy the
         // projects' rows have already been projected for this update, so
