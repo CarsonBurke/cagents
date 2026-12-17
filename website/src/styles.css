@@ -3545,6 +3545,17 @@ main:has(> .closing:last-child) + .footer {
   display: grid;
 }
 
+/* The plan, as the app's accent badge. */
+.a-account-head .a-tier {
+  margin-left: auto;
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: color-mix(in srgb, var(--t-accent) 18%, transparent);
+  color: var(--t-accent);
+  font-size: 11px;
+  font-weight: 600;
+}
+
 .a-allowance {
   display: grid;
   gap: 5px;
