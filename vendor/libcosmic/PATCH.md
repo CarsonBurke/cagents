@@ -172,3 +172,12 @@ as its own surface stops answering keys at once.
 
 `interaction::tests::a_front_taking_the_keyboard_closes_a_dropdown_beneath`
 in `crates/cagents-ui-kit/src/interaction.rs` covers it.
+
+# Window controls in the ink
+
+A focused `Container::HeaderBar` gave the icons inside it, the window's
+minimize, maximize and close controls among them, the accent text color, while
+its text took the surface's ink. In a light theme that drew the window
+controls blue beside the application's neutral toolbar icons. A focused header
+now gives its icons the same ink as its text; an unfocused one still mutes
+both, and the controls' own hover fill is unchanged.

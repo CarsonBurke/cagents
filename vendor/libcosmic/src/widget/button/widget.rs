@@ -520,7 +520,7 @@ impl<'a, Message: 'a + Clone> Widget<Message, crate::Theme, crate::Renderer>
 
         let mut icon_color = styling.icon_color.unwrap_or(renderer_style.icon_color);
 
-        // Menu roots should share the accent color that icons get in the header.
+        // Menu roots share the color that icons get in the header.
         let mut text_color = if matches!(self.style, crate::theme::Button::MenuRoot) {
             icon_color
         } else {
