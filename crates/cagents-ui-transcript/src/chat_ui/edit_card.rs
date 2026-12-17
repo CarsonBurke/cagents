@@ -324,8 +324,10 @@ impl Slot {
 
     /// How the lines of `slots[index]`'s preview, of the file at `path`, are
     /// drawn in `theme`: worked out once by the background reader, which
-    /// wakes [`read`]'s receivers when it is done. `None` until then, and
-    /// for a preview not read yet, which is drawn without it meanwhile.
+    /// wakes [`read`]'s receivers when it is done. Until then, as another
+    /// theme styled them, if one did, so a theme switch does not flash its
+    /// cards plain; `None` for a preview not read or styled yet, drawn
+    /// without it meanwhile.
     pub fn styled(
         slots: &Arc<[Slot]>,
         index: usize,
@@ -361,6 +363,17 @@ impl Slot {
                 let Some(preview) = slot.preview.get() else {
                     return;
                 };
+                // Asked for since in another theme, which wants this one's
+                // styling no more.
+                if slot
+                    .styling
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .asked
+                    != Some(theme)
+                {
+                    return;
+                }
                 // Lines that cannot be styled are drawn as they are rather
                 // than stopping the reader for every card after them.
                 let styled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -377,7 +390,7 @@ impl Slot {
                 }
             }));
         }
-        None
+        styling.styled.clone()
     }
 
     /// Whether its preview is styled in `theme`.

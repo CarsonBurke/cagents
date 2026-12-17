@@ -565,6 +565,10 @@ impl Runtime {
                             aliases.push(scroll::item_id(&item.id));
                             let step_cached =
                                 self.cache.get(row_cache_key(&self.parent_cache_keys, item));
+                            // A running or failed change draws its cards here.
+                            if step_cached.is_some_and(|cached| !cached.edits.is_empty()) {
+                                has_edits = true;
+                            }
                             inspect_item(placed.index, Some(placed.slot), step_cached);
                         }
                     }

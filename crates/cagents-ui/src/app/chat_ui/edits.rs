@@ -264,6 +264,20 @@ fn shown(files: usize, unfolded: bool) -> usize {
     if files > cards + 1 { cards } else { files }
 }
 
+impl CachedItem {
+    /// How far its changes' previews have come for the reader's `theme`:
+    /// how many were read, and how many styled in it. A card drawn from them
+    /// is drawn again as either grows, so a row showing one hashes this.
+    pub(super) fn edit_previews(&self, theme: SyntaxTheme) -> (usize, usize) {
+        self.edits.iter().fold((0, 0), |(read, styled), slot| {
+            (
+                read + usize::from(slot.get().is_some()),
+                styled + usize::from(slot.is_styled(theme)),
+            )
+        })
+    }
+}
+
 impl Runtime {
     /// The edits that worked among `turn`'s steps, in the order they were
     /// made.
@@ -358,22 +372,9 @@ impl Runtime {
                 &edit.item.id,
                 Arc::as_ptr(edit.item) as usize,
                 edit.cached.map(|cached| cached.revision),
-                // A patch read in the background since.
-                edit.cached.map(|cached| {
-                    cached
-                        .edits
-                        .iter()
-                        .filter(|slot| slot.get().is_some())
-                        .count()
-                }),
-                // Or styled since.
-                edit.cached.map(|cached| {
-                    cached
-                        .edits
-                        .iter()
-                        .filter(|slot| slot.is_styled(self.syntax_theme))
-                        .count()
-                }),
+                // A patch read or styled in the background since.
+                edit.cached
+                    .map(|cached| cached.edit_previews(self.syntax_theme)),
             )
                 .hash(hasher);
         }
@@ -1049,6 +1050,44 @@ mod tests {
             retained() > unread,
             "a preview kept counts toward the cache's budget"
         );
+    }
+
+    #[test]
+    fn a_card_is_drawn_again_once_its_lines_are_styled() {
+        let runtime = exchange(vec![edit(
+            "e1",
+            ToolStatus::Succeeded,
+            &[(
+                "src/a.rs",
+                ChangeKind::Updated,
+                "@@ -1 +1 @@\n-let a = 1;\n+let a = 2;\n",
+            )],
+        )]);
+        let turn = &runtime.turns[0];
+        let item = &runtime.snapshot.items[turn.steps[0].index];
+        let cached = runtime
+            .cache
+            .get(row_cache_key(&runtime.parent_cache_keys, item))
+            .expect("the edit's presentation");
+        let hash = || {
+            let mut hasher = crate::fingerprint::hasher();
+            runtime.hash_turn_edits(turn, &mut hasher);
+            std::hash::Hasher::finish(&hasher)
+        };
+        assert_eq!(cached.edit_previews(runtime.syntax_theme), (0, 0));
+        let unread = hash();
+        let asked = std::time::Instant::now();
+        // Drawing the card asks for its patch to be read, then styled.
+        while cached.edit_previews(runtime.syntax_theme) != (1, 1) {
+            runtime.turn_edits(turn);
+            assert!(
+                asked.elapsed().as_secs() < 10,
+                "the reader styles the lines"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(runtime.turn_edits(turn).files[0].file.lines.len(), 2);
+        assert_ne!(hash(), unread, "the row showing the card is built again");
     }
 
     #[test]

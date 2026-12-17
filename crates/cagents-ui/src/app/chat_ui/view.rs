@@ -4975,6 +4975,11 @@ impl Runtime {
                 self.page_previews.revisions(page.id).hash(&mut revision);
             }
         }
+        // A change's cards are drawn again as their patches are read and
+        // styled in the background.
+        if !cached.edits.is_empty() {
+            (self.syntax_theme, cached.edit_previews(self.syntax_theme)).hash(&mut revision);
+        }
         // A picture is drawn again as its pixels are read, or given up on.
         if matches!(item.content, ItemContent::Image { .. }) {
             (
@@ -9096,6 +9101,11 @@ impl Runtime {
                 )
             })
             .hash(hasher);
+        // A running or failed change draws its cards in its step, again as
+        // their patches are read and styled in the background.
+        if let Some(cached) = cached.filter(|cached| !cached.edits.is_empty()) {
+            (self.syntax_theme, cached.edit_previews(self.syntax_theme)).hash(hasher);
+        }
         // What a Markdown image draws lives with the conversation, so a
         // preview that finished decoding redraws the row showing it.
         if cached.is_some_and(CachedItem::shows_figures) {

@@ -304,13 +304,21 @@ impl<Message> Widget<Message, Theme, Renderer> for Highlighted {
             }
             .intersection(viewport)
         };
+        let grounded = self.grounds.iter().any(Option::is_some);
         for region in regions {
             let origin = bounds.x - region.shift;
-            let pieces = pieces(
-                region.clip.x..region.clip.x + region.clip.width,
-                origin,
-                &state.marks,
-            );
+            let at_once = region.alpha >= 1.0 && state.coloured.is_some();
+            // Where the region is drawn at once and nothing stands on a
+            // ground, the stretches across need not be found at all.
+            let pieces = if grounded || !at_once {
+                pieces(
+                    region.clip.x..region.clip.x + region.clip.width,
+                    origin,
+                    &state.marks,
+                )
+            } else {
+                Vec::new()
+            };
             // Grounds first, under every glyph.
             for (range, mark) in &pieces {
                 let Some(ground) = mark.and_then(|mark| self.grounds[mark]) else {
@@ -336,9 +344,7 @@ impl<Message> Widget<Message, Theme, Renderer> for Highlighted {
                     faded(ground, region.alpha),
                 );
             }
-            if region.alpha >= 1.0
-                && let Some(coloured) = &state.coloured
-            {
+            if at_once && let Some(coloured) = &state.coloured {
                 // The spans carry their own colours, so the stretch that
                 // does not fade is drawn at once.
                 if let Some(clip) = across(&(region.clip.x..region.clip.x + region.clip.width)) {
