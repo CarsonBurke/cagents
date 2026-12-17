@@ -5,13 +5,14 @@
 // modes' names (src/chat/permission_mode.rs), its title bar controls
 // (crates/cagents-ui/src/app/chrome_ui.rs) and its sidebar states
 // (crates/cagents-ui-kit/src/sidebar/attention.rs).
+import { editCard } from "./edit-card.js";
 import { escapeHtml } from "./html.js";
 
 export const ICONS = [
   "claude", "codex", "antigravity", "muse", "omp", "settings", "alarm", "board", "sidebar", "worktree", "command",
   "draft-pull-request", "split-panel", "search", "plus", "check", "chevron-down", "chevron-right", "chevron-up",
   "attention", "microphone", "terminal", "close", "diff", "plan", "permission", "question", "waiting", "avatar",
-  "phone", "chat", "stop", "minus", "utilities", "changes", "window-minimize", "window-maximize", "window-close",
+  "phone", "chat", "stop", "minus", "utilities", "changes", "added-file", "delete", "window-minimize", "window-maximize", "window-close",
 ];
 
 export const i = (name, className = "") => `<svg class="i${className ? ` ${className}` : ""}" aria-hidden="true"><use href="#app-icon-${name}" /></svg>`;
@@ -266,8 +267,8 @@ export const part = {
   p: (html) => `<p>${html}</p>`,
   list: (items) => `<ul>${items.map((item) => `<li>${item}</li>`).join("")}</ul>`,
   code: (html) => `<pre class="a-code">${html}</pre>`,
-  diff: (file, plus, minus, lines) =>
-    `<div class="a-diff"><div class="a-diff-head">${i("diff")}<span>${escapeHtml(file)}</span><span class="a-plus">+${plus}</span><span class="a-minus">−${minus}</span></div>${lines.map(([sign, text]) => `<div class="${sign === "+" ? "a-add" : "a-del"}">${sign}${escapeHtml(text)}</div>`).join("")}</div>`,
+  // A file's edit card (lib/edit-card.js).
+  edit: (file, options) => editCard(file, { ...options, icon: (name) => i(name) }),
   // Claude's plan request (protocol/claude/plan.rs): approving comes first,
   // in the first mode offered.
   planReview: (steps) =>

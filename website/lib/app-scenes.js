@@ -3,7 +3,7 @@
 // the reader clicks through, one canned transcript per pane.
 import { part } from "./app-window.js";
 
-const { user, tool, p, list, code, diff, planReview, approval, finished } = part;
+const { user, tool, p, list, code, edit, planReview, approval, finished } = part;
 
 const PROJECTS = {
   acme: { name: "acme-api", colours: ["#e0457b", "#7a2a6b"] },
@@ -40,15 +40,19 @@ export const SHOWCASE = {
         chat("claude", "Fix the token refresh race", { model: "Opus 5.5", mode: "Ask before edits", account: "work", state: { working: true }, working: true, context: 0.71, plan: [["done", "Reproduce with 50 concurrent requests"], ["done", "Hold the token behind the refresh lock"], ["now", "Run the focused auth tests"]] }, [
           user("Fix the token refresh race in the auth middleware, then run the focused tests."),
           tool("utilities", "Edited 2 files, ran 3 commands, read 4 files"),
-          p("Found it. Two requests that arrive while a token is expiring both see the old token, and the second refresh revokes the one the first just stored. The fix keeps the token behind the refresh lock:"),
-          code(`<span class="k">pub async fn</span> <span class="f">current_token</span>(&amp;<span class="s">self</span>) -&gt; <span class="t">Result</span>&lt;<span class="t">Token</span>&gt; {
-    <span class="k">let mut</span> slot = <span class="s">self</span>.slot.<span class="m">lock</span>().<span class="k">await</span>;
-    <span class="k">if</span> slot.<span class="m">expires_within</span>(<span class="t">Duration</span>::<span class="m">from_secs</span>(<span class="n">30</span>)) {
-        *slot = <span class="s">self</span>.client.<span class="m">refresh</span>(&amp;slot.refresh_token).<span class="k">await</span>?;
-    }
-    <span class="t">Ok</span>(slot.<span class="m">clone</span>())
-}`),
-          diff("src/auth/refresh.rs", 18, 4, [["-", "    let token = self.slot.read().await.clone();"], ["+", "    let mut slot = self.slot.lock().await;"]]),
+          p("Found it. Two requests that arrive while a token is expiring both see the old token, and the second refresh revokes the one the first just stored. The fix keeps the token behind the refresh lock, and a new test sends 50 requests at an expiring token."),
+          edit("src/auth/refresh.rs", { added: 18, removed: 4, lines: [
+            ["-", "    let token = self.slot.read().await.clone();"],
+            ["-", "    if token.expires_within(Duration::from_secs(30)) {"],
+            ["+", "    let mut slot = self.slot.lock().await;"],
+            ["+", "    if slot.expires_within(Duration::from_secs(30)) {"],
+          ] }),
+          edit("tests/refresh_race.rs", { change: "added", added: 41, lines: [
+            ["+", "use acme_api::auth::Refresher;"],
+            ["+", "use tokio::task::JoinSet;"],
+            ["+", ""],
+            ["+", "#[tokio::test]"],
+          ] }),
         ]),
         terminal("cargo test auth::", `${prompt("acme-api", "fix/token-refresh")} cargo test auth::
 <span class="tg tbold">   Compiling</span> acme-api (lib test)
@@ -67,7 +71,7 @@ test result: <span class="tg">ok</span>. 14 passed; 0 failed; <span class="ty">0
 ${prompt("acme-api", "fix/token-refresh", true)} git diff --stat
  src/auth/refresh.rs   | 22 <span class="tg">++++++++++</span><span class="tr">---</span>
  tests/refresh_race.rs | 41 <span class="tg">++++++++++++++</span>
- 2 files changed, <span class="tg">63 insertions(+)</span>, <span class="tr">4 deletions(-)</span>
+ 2 files changed, <span class="tg">59 insertions(+)</span>, <span class="tr">4 deletions(-)</span>
 
 ${prompt("acme-api", "fix/token-refresh", true)} <span class="a-cursor"></span>`),
         chat("codex", "Add a regression test", { model: "GPT-6.1 Sol", mode: "Workspace write", account: "chatgpt", state: { unread: 1 } }, []),
@@ -126,7 +130,13 @@ export const HERO = {
         base + <span class="m">jitter</span>(base / <span class="n">4</span>)
     })
 }`),
-          diff("src/webhooks/deliver.rs", 42, 9, [["-", "    client.post(&endpoint.url).json(&event).send().await?;"], ["+", "    queue.enqueue(Delivery::new(endpoint, event)).await?;"]]),
+          edit("src/webhooks/deliver.rs", { added: 42, removed: 9, lines: [
+            ["-", "pub async fn deliver(client: &Client, event: Event) -> Result<()> {"],
+            ["-", "    client.post(&event.url).json(&event).send().await?;"],
+            ["+", "pub async fn deliver(queue: &Queue, event: Event) -> Result<()> {"],
+            ["+", "    queue.enqueue(Delivery::new(event)).await?;"],
+          ] }),
+          edit("src/webhooks/inline.rs", { change: "deleted", removed: 37 }),
         ]),
         chat("codex", "Review the retry backoff", { model: "GPT-6.1 Sol", mode: "Read only", account: "chatgpt", state: { unread: 1 }, context: 0.83 }, [
           user("Review the retry change on this branch before it merges."),
@@ -136,7 +146,10 @@ export const HERO = {
             "<b>Dead letters.</b> After the sixth failure the delivery is dropped silently. Store it in <code>webhook_dead_letters</code> so support can replay it.",
             "<b>Clock skew.</b> <code>next_attempt</code> schedules from the queue's clock; use the attempt's own <code>failed_at</code> so a slow worker doesn't shorten the wait.",
           ]),
-          diff("src/webhooks/queue.rs", 6, 1, [["-", "        Err(_) if attempt >= 6 => return Ok(()),"], ["+", "        Err(error) if attempt >= 6 => dead_letters.store(delivery, error).await?,"]]),
+          edit("src/webhooks/queue.rs", { added: 6, removed: 1, lines: [
+            ["-", "        Err(_) if attempt >= 6 => return Ok(()),"],
+            ["+", "        Err(error) if attempt >= 6 => dead_letters.store(delivery, error).await?,"],
+          ] }),
           p("I can push these as a follow-up commit on this branch."),
         ]),
         terminal("cargo test webhooks", `${prompt("acme-api", "feat/webhook-retries", true)} cargo test webhooks
