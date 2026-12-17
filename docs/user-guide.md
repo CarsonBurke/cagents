@@ -840,8 +840,9 @@ cagents automation audit AUTOMATION_ID --limit 50
 cagents automation run FIRING_ID
 ```
 
-**Lifecycle** in the native automation details, or `automation audit`, lists
-committed management changes and system pause, block and recovery receipts.
+**Lifecycle** in the native automation details (**Show lifecycle receipts**,
+which stay current while shown), or `automation audit`, lists committed
+management changes and system pause, block and recovery receipts.
 Each receipt identifies its exact revision, time, cause and actor class; these
 classes describe an admitted user management request or a system operation,
 not a person's identity. Run outcomes remain in **Run history**. Audit reads do

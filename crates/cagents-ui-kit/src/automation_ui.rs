@@ -1137,6 +1137,9 @@ pub struct State {
     /// A command failure belongs to the user's action, not to later reads.
     error_is_command: bool,
     notice: Option<String>,
+    /// A poll of the open automation still owes a read of the list beside
+    /// it, at the end of its own reads.
+    list_owed: bool,
     targets: Vec<TargetChoice>,
     accounts: Vec<AccountChoice>,
     models: Models,
@@ -1558,6 +1561,10 @@ impl State {
             .enumerate()
             .map(|(index, firing)| (firing.id, index))
             .collect();
+        // A page with nothing after it is every run there is.
+        if page.next.is_none() {
+            self.history_next = None;
+        }
         for firing in page.firings {
             match indices.get(&firing.id) {
                 Some(&index) => self.history[index] = firing,
@@ -1566,6 +1573,18 @@ impl State {
         }
         self.history
             .sort_unstable_by_key(|firing| std::cmp::Reverse(history_key(firing)));
+        // New runs joining a pane left open would otherwise grow it without
+        // end; keep as many as the daemon retains for one automation, and
+        // leave the rest to "Older runs".
+        if self.history.len() > crate::automations::HISTORY_RETAINED_ROWS {
+            self.history
+                .truncate(crate::automations::HISTORY_RETAINED_ROWS);
+            self.history_next = self
+                .history
+                .last()
+                .map(|firing| history_cursor(history_key(firing)));
+            self.history_refresh = None;
+        }
     }
 
     fn refresh_older_history(&mut self, newest: Option<HistoryKey>, more: bool) -> Option<Effect> {
@@ -1733,8 +1752,87 @@ impl State {
         self.session_titles = titles;
     }
 
-    /// Reads the selected automation's latest decisions about permission
-    /// prompts, or all it kept, if a permission prompt starts it.
+    /// Reads the loaded list again: the first page wholesale while that is
+    /// all there is, otherwise the next page of a pass over the pages read.
+    fn read_list(&mut self) -> Option<Effect> {
+        if self.rows.len() <= PAGE {
+            return self.request(
+                Pending::RefreshList,
+                Request::List {
+                    after: None,
+                    limit: PAGE,
+                },
+            );
+        }
+        let refresh = self.loaded_list_refresh.unwrap_or(LoadedListRefresh {
+            after: None,
+            through: self.rows.iter().map(|row| row.id).max()?,
+        });
+        self.request(
+            Pending::RefreshLoadedList(refresh),
+            Request::List {
+                after: refresh.after,
+                limit: PAGE,
+            },
+        )
+    }
+
+    /// The list beside an open automation, read last in each poll of it, so
+    /// automations added, removed or run elsewhere show there too.
+    fn read_list_beside(&mut self) -> Option<Effect> {
+        if !std::mem::take(&mut self.list_owed)
+            || self.selected.is_none()
+            || self.run.is_some()
+            || self.all_history
+            || self.draft.is_some()
+            || self.confirmation.is_some()
+        {
+            return None;
+        }
+        self.read_list()
+    }
+
+    /// The poll's reads of an open automation after its runs: decisions,
+    /// lifecycle receipts while shown, why the system paused it, then the
+    /// list beside it.
+    fn read_after_history(&mut self) -> Option<Effect> {
+        self.read_decisions()
+            .or_else(|| self.read_lifecycle())
+            .or_else(|| {
+                (!matches!(self.history_status, HistoryStatus::Failed(_)))
+                    .then(|| self.read_pause_cause())
+                    .flatten()
+            })
+            .or_else(|| self.read_list_beside())
+    }
+
+    /// When a read of the list no longer holds the open automation where it
+    /// would be, it was removed elsewhere: close it and say so.
+    fn notice_selected_removed(&mut self, listed_through: Option<Uuid>, complete: bool) {
+        let Some(selected) = &self.selected else {
+            return;
+        };
+        let id = selected.id;
+        if self.rows.iter().any(|row| row.id == id)
+            || !(complete || listed_through.is_some_and(|through| id <= through))
+        {
+            return;
+        }
+        let name = selected.definition.name.clone();
+        self.forget_lifecycle();
+        self.selected = None;
+        self.decisions = None;
+        self.history.clear();
+        self.history_next = None;
+        self.history_refresh = None;
+        self.history_status = HistoryStatus::Unrequested;
+        self.last_firings.remove(&id);
+        self.clear_error();
+        self.notice = Some(format!(
+            "\u{201c}{name}\u{201d} was removed. Past runs remain in history."
+        ));
+    }
+
     /// Reads the newest lifecycle receipts again while they show, after the
     /// poll's other reads of the open automation.
     fn read_lifecycle(&mut self) -> Option<Effect> {
@@ -1777,6 +1875,10 @@ impl State {
             *current = page;
             return;
         }
+        if page.next.is_none() {
+            current.earlier_events_unavailable = page.earlier_events_unavailable;
+            current.next = None;
+        }
         for event in page.events {
             if !current
                 .events
@@ -1794,6 +1896,8 @@ impl State {
             .truncate(crate::automations::MAX_LIFECYCLE_EVENTS);
     }
 
+    /// Reads the selected automation's latest decisions about permission
+    /// prompts, or all it kept, if a permission prompt starts it.
     fn read_decisions(&mut self) -> Option<Effect> {
         let id = self
             .selected
@@ -2016,7 +2120,7 @@ impl State {
                         self.set_error(error, false);
                     }
                 }
-                return None;
+                return self.read_after_history();
             }
             if let Pending::Decisions { id } = pending {
                 if let Some(decisions) = self
@@ -2035,7 +2139,7 @@ impl State {
                         Err(error) => decisions.error = Some(error),
                     }
                 }
-                return self.read_lifecycle();
+                return self.read_lifecycle().or_else(|| self.read_list_beside());
             }
             if let Pending::PauseCause { id, updated_ms } = pending {
                 // A cause that couldn't be read leaves the header as it was;
@@ -2059,11 +2163,16 @@ impl State {
                         cause,
                     });
                 }
-                return None;
+                return self.read_list_beside();
             }
             if let Pending::RefreshLoadedList(refresh) = pending {
                 match result {
-                    Ok(Response::Listed(rows)) => self.refresh_loaded_list(refresh, rows),
+                    Ok(Response::Listed(rows)) => {
+                        self.refresh_loaded_list(refresh, rows);
+                        // The pass removes a listed range's missing rows, the
+                        // open automation's among them.
+                        self.notice_selected_removed(None, true);
+                    }
                     result => {
                         let error = result
                             .err()
@@ -2092,11 +2201,19 @@ impl State {
                     // open, so a poll's success must not erase why it did not.
                     let opening_run = matches!(pending, Pending::ViewRun) && self.run.is_none();
                     self.set_error(error, pending.command() || opening_run);
+                    // An open automation that can't be read may have been
+                    // removed elsewhere, which the list beside it shows.
+                    if matches!(pending, Pending::RefreshAutomation) {
+                        return self.read_list_beside();
+                    }
                 }
                 Ok(Response::Listed(rows)) => {
                     self.list_status = ListStatus::Loaded;
                     self.more = rows.len() == PAGE;
                     self.after = rows.last().map(|row| row.id);
+                    let open_row = self.selected.as_ref().and_then(|selected| {
+                        self.rows.iter().find(|row| row.id == selected.id).cloned()
+                    });
                     if !matches!(pending, Pending::List { append: true }) {
                         self.rows.clear();
                     }
@@ -2116,6 +2233,20 @@ impl State {
                     }
                     self.last_firings
                         .retain(|id, _| self.rows.iter().any(|row| row.id == *id));
+                    if matches!(pending, Pending::RefreshList) {
+                        let complete = !self.more;
+                        let through = self.after;
+                        self.notice_selected_removed(through, complete);
+                        // An open automation past the page read keeps its row.
+                        if let Some(row) = open_row.filter(|row| {
+                            self.selected
+                                .as_ref()
+                                .is_some_and(|selected| selected.id == row.id)
+                                && !self.rows.iter().any(|listed| listed.id == row.id)
+                        }) {
+                            self.rows.push(row);
+                        }
+                    }
                     // Refreshing with an automation open also reads it and its
                     // newest runs; its poll keeps a stable page instead.
                     if matches!(pending, Pending::List { append: false })
@@ -2183,8 +2314,7 @@ impl State {
                         }
                         return self
                             .refresh_older_history(newest, more)
-                            .or_else(|| self.read_decisions())
-                            .or_else(|| self.read_lifecycle());
+                            .or_else(|| self.read_after_history());
                     }
                     if !matches!(pending, Pending::History { append: true }) {
                         self.history.clear();
@@ -2205,7 +2335,7 @@ impl State {
                     });
                     self.history_next = page.next;
                     if matches!(pending, Pending::History { append: false }) {
-                        return self.read_decisions().or_else(|| self.read_lifecycle());
+                        return self.read_after_history();
                     }
                 }
                 Ok(Response::Audit(page))
@@ -2215,6 +2345,7 @@ impl State {
                             && page.events.iter().all(|event| event.automation == id)) =>
                 {
                     self.merge_newest_lifecycle(page);
+                    return self.read_list_beside();
                 }
                 Ok(Response::Audit(mut page)) => {
                     if let Pending::Lifecycle { id, append } = pending
@@ -2292,7 +2423,8 @@ impl State {
                 }
                 Ok(Response::CancellationRequested) => {
                     self.notice = Some(
-                        "Cancellation requested. Refresh the run for its confirmed outcome.".into(),
+                        "Cancellation requested. The run shows its outcome once it is confirmed."
+                            .into(),
                     )
                 }
                 Ok(Response::Proposal(_) | Response::Proposals(_)) => {
@@ -2335,6 +2467,24 @@ impl State {
             self.history_next = None;
             return self.request(Pending::ViewRun, Request::ShowRun { run });
         }
+        // Hiding the receipts reads nothing, so it is never held up by a
+        // request in flight; one still reading them is dropped.
+        if matches!(action, Action::Lifecycle)
+            && let Some(id) = self.selected.as_ref().map(|selected| selected.id)
+            && self.lifecycle_open == Some(id)
+        {
+            self.lifecycle_open = None;
+            if matches!(
+                self.pending,
+                Some((
+                    _,
+                    Pending::Lifecycle { .. } | Pending::RefreshLifecycle { .. }
+                ))
+            ) {
+                self.pending = None;
+            }
+            return None;
+        }
         if let Some((_, pending)) = self.pending {
             if !pending.background_read() || matches!(action, Action::Tick) {
                 return None;
@@ -2369,6 +2519,7 @@ impl State {
                 );
             }
             if let Some(automation) = &self.selected {
+                self.list_owed = true;
                 return self.request(
                     Pending::RefreshAutomation,
                     Request::Show { id: automation.id },
@@ -2384,26 +2535,7 @@ impl State {
                     },
                 );
             }
-            if self.rows.len() <= PAGE {
-                return self.request(
-                    Pending::RefreshList,
-                    Request::List {
-                        after: None,
-                        limit: PAGE,
-                    },
-                );
-            }
-            let refresh = self.loaded_list_refresh.unwrap_or(LoadedListRefresh {
-                after: None,
-                through: self.rows.iter().map(|row| row.id).max()?,
-            });
-            return self.request(
-                Pending::RefreshLoadedList(refresh),
-                Request::List {
-                    after: refresh.after,
-                    limit: PAGE,
-                },
-            );
+            return self.read_list();
         }
         if let Action::Confirm(generation) = action {
             let confirmation = self.confirmation.take()?;
@@ -8187,9 +8319,67 @@ mod tests {
         );
     }
 
+    /// Answers one poll of `state` the way the daemon would, from these
+    /// runs, receipts and list, and returns the requests it made.
+    fn answer_poll(
+        state: &mut State,
+        selected: &Automation,
+        runs: &[Firing],
+        receipts: &[crate::automations::LifecycleEvent],
+        list: Option<&[Summary]>,
+    ) -> Vec<Request> {
+        use crate::automations::LifecyclePage;
+        let mut effect = state.update(Action::Tick);
+        let mut requests = Vec::new();
+        while let Some(Effect::Request { sequence, request }) = effect {
+            requests.push(request.clone());
+            let response = match request {
+                Request::Show { id }
+                    if list.is_none_or(|list| list.iter().any(|row| row.id == id)) =>
+                {
+                    Ok(Response::Automation(Box::new(selected.clone())))
+                }
+                Request::Show { .. } => Err("No such automation".to_owned()),
+                Request::History { before, .. } => {
+                    let older = runs
+                        .iter()
+                        .filter(|firing| {
+                            before.as_ref().is_none_or(|before| {
+                                history_key(firing) < (before.created_ms, before.id)
+                            })
+                        })
+                        .cloned()
+                        .collect::<Vec<_>>();
+                    let more = older.len() > PAGE;
+                    Ok(Response::History(history_page(
+                        older.into_iter().take(PAGE).collect(),
+                        more,
+                    )))
+                }
+                Request::Audit { before: None, .. } => Ok(Response::Audit(LifecyclePage {
+                    events: receipts.to_vec(),
+                    next: receipts.last().map(|event| event.sequence),
+                    earlier_events_unavailable: false,
+                })),
+                Request::List { after: None, .. } => {
+                    Ok(Response::Listed(list.expect("the list is read").to_vec()))
+                }
+                other => panic!("unexpected poll read {other:?}"),
+            };
+            effect = state.update(Action::Received {
+                sequence,
+                result: std::sync::Arc::new(response),
+            });
+        }
+        requests
+    }
+
     #[test]
     fn shown_lifecycle_receipts_stay_current_until_hidden() {
-        use crate::automations::{LifecycleActor, LifecycleCause, LifecycleEvent, LifecyclePage};
+        use crate::automations::{
+            FiringState, LifecycleActor, LifecycleCause, LifecycleEvent, LifecyclePage,
+            SkippedOccurrences,
+        };
         let selected = automation();
         let id = selected.id;
         let event = |sequence| LifecycleEvent {
@@ -8203,8 +8393,28 @@ mod tests {
             blocked: false,
             firing: None,
         };
+        // More than a page of runs, the oldest a group of skipped occurrences
+        // the poll keeps reading below the newest page.
+        let mut runs = (0..=PAGE as u64)
+            .rev()
+            .map(|i| {
+                let mut firing = history_firing(1000 + i, FiringState::Succeeded);
+                firing.automation = id;
+                firing
+            })
+            .collect::<Vec<_>>();
+        runs.last_mut().unwrap().state = FiringState::Skipped;
+        runs.last_mut().unwrap().skipped_occurrences = Some(SkippedOccurrences {
+            count: 2,
+            first_occurrence_ms: 1000,
+            last_occurrence_ms: 1000,
+        });
+        let list = [selected.summary(None)];
         let mut state = State {
             selected: Some(selected.clone()),
+            rows: list.to_vec(),
+            list_status: ListStatus::Loaded,
+            history: runs.clone(),
             history_status: HistoryStatus::Loaded,
             ..Default::default()
         };
@@ -8219,35 +8429,33 @@ mod tests {
                 earlier_events_unavailable: false,
             }))),
         });
-        // One poll: answer the reads it chains until it settles, and return
-        // the newest receipts it asked for.
-        let poll = |state: &mut State, newest: Vec<u64>| -> bool {
-            let mut effect = state.update(Action::Tick);
-            let mut audited = false;
-            while let Some(Effect::Request { sequence, request }) = effect {
-                let response = match request {
-                    Request::Show { .. } => Response::Automation(Box::new(selected.clone())),
-                    Request::History { .. } => Response::History(history_page(vec![], false)),
-                    Request::Audit { before: None, .. } => {
-                        audited = true;
-                        Response::Audit(LifecyclePage {
-                            events: newest.iter().copied().map(event).collect(),
-                            next: Some(*newest.last().unwrap()),
-                            earlier_events_unavailable: false,
-                        })
-                    }
-                    other => panic!("unexpected poll read {other:?}"),
-                };
-                effect = state.update(Action::Received {
-                    sequence,
-                    result: std::sync::Arc::new(Ok(response)),
-                });
-            }
-            audited
-        };
+        let requests = answer_poll(
+            &mut state,
+            &selected,
+            &runs,
+            &[event(5), event(4), event(3)],
+            Some(&list),
+        );
         assert!(
-            poll(&mut state, vec![5, 4, 3]),
-            "shown receipts are read again"
+            requests.iter().any(|request| matches!(
+                request,
+                Request::History {
+                    before: Some(_),
+                    ..
+                }
+            )),
+            "the poll reads below the newest page: {requests:?}"
+        );
+        assert!(
+            matches!(
+                requests.as_slice(),
+                [
+                    ..,
+                    Request::Audit { before: None, .. },
+                    Request::List { .. }
+                ]
+            ),
+            "and still reads the receipts, then the list beside: {requests:?}"
         );
         let page = state.lifecycle.as_ref().unwrap();
         assert_eq!(
@@ -8265,11 +8473,103 @@ mod tests {
             state.update(Action::Lifecycle).is_none(),
             "hiding reads nothing"
         );
+        let requests = answer_poll(&mut state, &selected, &runs, &[event(6)], Some(&list));
         assert!(
-            !poll(&mut state, vec![6, 5, 4]),
-            "hidden receipts aren't polled"
+            !requests
+                .iter()
+                .any(|request| matches!(request, Request::Audit { .. })),
+            "hidden receipts aren't polled: {requests:?}"
         );
         Outline::of(&state, 900.0, 4000.0).last("Show lifecycle receipts");
+    }
+
+    #[test]
+    fn the_list_beside_an_open_automation_follows_changes_and_its_removal() {
+        let selected = automation();
+        let mut other = automation();
+        other.id = Uuid::from_u128(selected.id.as_u128().wrapping_add(1));
+        other.definition.name = "Added elsewhere".into();
+        let mut state = State {
+            selected: Some(selected.clone()),
+            rows: vec![selected.summary(None)],
+            list_status: ListStatus::Loaded,
+            history_status: HistoryStatus::Loaded,
+            ..Default::default()
+        };
+        let list = [selected.summary(None), other.summary(None)];
+        answer_poll(&mut state, &selected, &[], &[], Some(&list));
+        assert_eq!(
+            state.rows.iter().map(|row| row.id).collect::<Vec<_>>(),
+            [selected.id, other.id],
+            "an automation added elsewhere joins the list beside the open one"
+        );
+        assert_eq!(
+            state.selected.as_ref().map(|open| open.id),
+            Some(selected.id)
+        );
+
+        // Removed elsewhere: its read fails, and the list says why.
+        let list = [other.summary(None)];
+        answer_poll(&mut state, &selected, &[], &[], Some(&list));
+        assert!(state.selected.is_none(), "the removed automation closes");
+        assert_eq!(
+            state.rows.iter().map(|row| row.id).collect::<Vec<_>>(),
+            [other.id]
+        );
+        assert!(
+            state.error.is_none(),
+            "its failed read is explained, not shown"
+        );
+        assert_eq!(
+            state.notice.as_deref(),
+            Some(
+                format!(
+                    "\u{201c}{}\u{201d} was removed. Past runs remain in history.",
+                    selected.definition.name
+                )
+                .as_str()
+            )
+        );
+    }
+
+    #[test]
+    fn a_pane_left_open_keeps_a_bounded_history() {
+        use crate::automations::{FiringState, HISTORY_RETAINED_ROWS};
+        let loaded = (0..HISTORY_RETAINED_ROWS as u64)
+            .rev()
+            .map(|i| history_firing(10_000 + i, FiringState::Succeeded))
+            .collect::<Vec<_>>();
+        let mut state = State {
+            all_history: true,
+            history: loaded.clone(),
+            history_next: Some(history_cursor(history_key(loaded.last().unwrap()))),
+            history_status: HistoryStatus::Loaded,
+            ..Default::default()
+        };
+        let new = (0..10)
+            .rev()
+            .map(|i| history_firing(20_000 + i, FiringState::Succeeded))
+            .collect::<Vec<_>>();
+        let page = new
+            .iter()
+            .chain(&loaded[..PAGE - 10])
+            .cloned()
+            .collect::<Vec<_>>();
+        let Some(Effect::Request { sequence, .. }) = state.update(Action::Tick) else {
+            panic!("history poll expected");
+        };
+        state.update(Action::Received {
+            sequence,
+            result: std::sync::Arc::new(Ok(Response::History(history_page(page, true)))),
+        });
+        assert_eq!(state.history.len(), HISTORY_RETAINED_ROWS);
+        assert_eq!(state.history[0].id, new[0].id);
+        let last = state.history.last().unwrap();
+        assert_eq!(
+            state.history_next,
+            Some(history_cursor(history_key(last))),
+            "\"Older runs\" goes on from the last run kept"
+        );
     }
 
     #[test]
@@ -9774,6 +10074,10 @@ mod tests {
                 result: std::sync::Arc::new(reply),
             });
             settle_pause_cause(&mut state);
+            // The poll ends with the list beside the automation.
+            if let Some((sequence, Pending::RefreshList)) = state.pending {
+                receive_list(&mut state, sequence, vec![owner.summary(None)]);
+            }
             assert_eq!(state.error.as_deref(), Some(refusal));
         }
         assert_eq!(state.history_status, HistoryStatus::Loaded);
@@ -10380,7 +10684,7 @@ mod tests {
         let owner = automation();
         let first = detail(&owner);
         let other = detail(&owner);
-        let message = "Cancellation requested. Refresh the run for its confirmed outcome.";
+        let message = "Cancellation requested. The run shows its outcome once it is confirmed.";
         let mut state = canceled(&owner, &first);
         assert_eq!(state.notice.as_deref(), Some(message));
         Outline::of(&state, 900.0, 700.0).text(message);
