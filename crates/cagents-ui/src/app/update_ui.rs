@@ -7,6 +7,19 @@ use std::collections::BTreeMap;
 
 mod notice;
 
+/// What started an update check.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum CheckOrigin {
+    /// The startup or six-hourly check, whose failures space out the next.
+    #[default]
+    Background,
+    /// About coming into view. Its failure shows there, and leaves the
+    /// background check's backoff to the background check.
+    About,
+    /// The person pressed a button.
+    Person,
+}
+
 #[derive(Default)]
 pub(super) struct State {
     result: Option<UpdateState>,
@@ -49,12 +62,13 @@ pub(super) struct State {
     last_attempt: Option<std::time::Instant>,
     /// Background checks that failed in a row, which spaces out the next.
     check_failures: u32,
-    /// Why the last check the user asked for failed. A background check's
-    /// failure is only logged: a laptop that starts offline has not failed
-    /// to update anything.
+    /// Why the last check the user asked for, or About ran, failed. A
+    /// background check's failure is only logged: a laptop that starts
+    /// offline has not failed to update anything.
     check_error: Option<String>,
-    /// Whether the check in flight was asked for, so its failure is shown.
-    manual_check: bool,
+    /// What started the check in flight, which decides where its failure
+    /// goes.
+    check_origin: CheckOrigin,
     /// On-demand diagnostic records for update notices, keyed by update job ID.
     notice_records: BTreeMap<String, notice::UpdateNoticeRecord>,
 }
@@ -233,6 +247,8 @@ pub enum Action {
     ToggleNoticeDetails(String),
     CopyNoticeDetails(String),
     OpenNoticeLog(String),
+    /// From About: the log of the update that failed.
+    OpenUpdateLog,
     CancelApply,
     /// Apply the waiting update with the interruption impact shown in its popover.
     InterruptWaiting(String),
@@ -1757,12 +1773,27 @@ impl Cagents {
     /// Asks the release server whether a newer build exists. A check the
     /// user asked for joins one already in flight rather than racing it, and
     /// is the only kind whose failure is reported.
-    fn start_update_check(&mut self, manual: bool) -> Task<Message> {
+    fn open_update_log(&mut self, path: &std::path::Path) -> Task<Message> {
+        match Url::from_file_path(path) {
+            Ok(url) => self.open_external_url(url),
+            Err(()) => {
+                self.status = Some(TransientNotice::error(format!(
+                    "Could not open the update log at {}",
+                    path.display()
+                )));
+                Task::none()
+            }
+        }
+    }
+
+    fn start_update_check(&mut self, origin: CheckOrigin) -> Task<Message> {
         if !crate::update::discovers_releases() || self.update_ui.updating() {
             return Task::none();
         }
-        if manual {
-            self.update_ui.manual_check = true;
+        // A check already running reports to the person who asked for one;
+        // otherwise it keeps the origin it started with.
+        if origin == CheckOrigin::Person {
+            self.update_ui.check_origin = origin;
             self.update_ui.check_error = None;
             // The header's "Check again" after a failed update lands here.
             self.update_ui.error = None;
@@ -1770,6 +1801,7 @@ impl Cagents {
         if std::mem::replace(&mut self.update_ui.checking, true) {
             return Task::none();
         }
+        self.update_ui.check_origin = origin;
         self.update_ui.last_attempt = Some(std::time::Instant::now());
         cosmic::task::future(async {
             let result = tokio::task::spawn_blocking(|| {
@@ -1808,6 +1840,15 @@ impl Cagents {
             }
             _ => None,
         };
+        let failed_job = match &state.result {
+            Some(UpdateState::Current { version }) => state
+                .job
+                .as_ref()
+                .filter(|job| job.is_failed_newer_release(version)),
+            _ => None,
+        };
+        // The last check failed, though an earlier one may have succeeded.
+        let check_failed = state.check_error.is_some() || state.check_failures > 0;
         let (status, failed) = if state.checking {
             ("Checking for updates…".to_owned(), false)
         } else if let Some(error) = &state.check_error {
@@ -1817,6 +1858,8 @@ impl Cagents {
                 "Update checks are off in development builds".to_owned(),
                 false,
             )
+        } else if let Some(job) = failed_job {
+            (notice::present_update_failure(job).summary, true)
         } else {
             match &state.result {
                 Some(UpdateState::Available { release }) => {
@@ -1830,14 +1873,8 @@ impl Cagents {
                     ),
                     false,
                 ),
-                Some(UpdateState::Current { version }) => state
-                    .job
-                    .as_ref()
-                    .filter(|job| job.is_failed_newer_release(version))
-                    .map_or_else(
-                        || ("cagents is up to date".to_owned(), false),
-                        |job| (notice::present_update_failure(job).summary, true),
-                    ),
+                _ if check_failed => ("Could not check for updates".to_owned(), true),
+                Some(UpdateState::Current { .. }) => ("cagents is up to date".to_owned(), false),
                 Some(UpdateState::Unsupported { reason }) => (reason.clone(), false),
                 None => ("Not checked yet".to_owned(), false),
             }
@@ -1846,12 +1883,19 @@ impl Cagents {
             _ if quiet => {
                 "A source build does not download releases; install cagents to update it.".into()
             }
-            (Some(checked), true) => format!(
-                "Last checked {}. {}",
-                elapsed_label(checked, now),
-                next_check_label(state.check_failures)
-            ),
-            (Some(checked), false) => format!("Last checked {}.", elapsed_label(checked, now)),
+            (Some(checked), automatic) => {
+                let last = if check_failed {
+                    "Last successful check"
+                } else {
+                    "Last checked"
+                };
+                let last = format!("{last} {}.", elapsed_label(checked, now));
+                if automatic {
+                    format!("{last} {}", next_check_label(state.check_failures))
+                } else {
+                    last
+                }
+            }
             (None, true) if state.check_failures == 0 => {
                 "Checks at startup and every six hours.".into()
             }
@@ -1860,11 +1904,15 @@ impl Cagents {
         };
         // Automatic checks keep the page current; a button is offered only
         // to recover from a failure, or to check when they are off.
-        let check_label = if quiet {
+        // A failed update is recovered from its log, not by checking again.
+        let open_log = failed_job.is_some_and(|job| !job.log_path.as_os_str().is_empty());
+        let check_label = if quiet || state.checking {
             None
         } else if !self.settings.check_for_updates {
             Some("Check for updates")
-        } else if failed || state.check_failures > 0 {
+        } else if failed_job.is_some() {
+            None
+        } else if check_failed {
             Some("Try again")
         } else {
             None
@@ -1873,6 +1921,7 @@ impl Cagents {
             status,
             failed,
             check_label,
+            open_log,
             can_check: !development && !state.checking && !state.updating(),
             apply_blocker: available
                 .as_ref()
@@ -1932,14 +1981,14 @@ impl Cagents {
                 if !self.settings.check_for_updates {
                     return Task::none();
                 }
-                self.start_update_check(false)
+                self.start_update_check(CheckOrigin::Background)
             }
-            Action::CheckNow => self.start_update_check(true),
+            Action::CheckNow => self.start_update_check(CheckOrigin::Person),
             Action::AboutShown => {
                 if !self.about_check_due() {
                     return Task::none();
                 }
-                self.start_update_check(false)
+                self.start_update_check(CheckOrigin::About)
             }
             Action::CopyInstallerCommand => match &self.update_ui.result {
                 Some(UpdateState::InstallerAvailable { command, .. }) => {
@@ -1961,7 +2010,7 @@ impl Cagents {
             },
             Action::Checked(result) => {
                 self.update_ui.checking = false;
-                let manual = std::mem::take(&mut self.update_ui.manual_check);
+                let origin = std::mem::take(&mut self.update_ui.check_origin);
                 match result {
                     Ok(result) => {
                         self.update_ui.last_checked = Some(std::time::SystemTime::now());
@@ -1980,13 +2029,18 @@ impl Cagents {
                             return self.apply_update_action(Action::Poll);
                         }
                     }
-                    Err(error) if manual => {
+                    Err(error) if origin == CheckOrigin::Person => {
                         // The header's "Check again" has already cleared the
                         // failure it showed, and `check_error` is only shown
                         // on the About page, so say so where the user is.
                         self.status = Some(TransientNotice::error(format!(
                             "Could not check for updates: {error}"
                         )));
+                        self.update_ui.check_error = Some(error);
+                    }
+                    // About shows its own failure; the background check's
+                    // schedule and backoff stay its own.
+                    Err(error) if origin == CheckOrigin::About => {
                         self.update_ui.check_error = Some(error);
                     }
                     Err(error) => {
@@ -2063,16 +2117,19 @@ impl Cagents {
                 else {
                     return Task::none();
                 };
-                match Url::from_file_path(&path) {
-                    Ok(url) => self.open_external_url(url),
-                    Err(()) => {
-                        self.status = Some(TransientNotice::error(format!(
-                            "Could not open the update log at {}",
-                            path.display()
-                        )));
-                        Task::none()
-                    }
-                }
+                self.open_update_log(&path)
+            }
+            Action::OpenUpdateLog => {
+                let Some(path) = self
+                    .update_ui
+                    .job
+                    .as_ref()
+                    .map(|job| job.log_path.clone())
+                    .filter(|path| !path.as_os_str().is_empty())
+                else {
+                    return Task::none();
+                };
+                self.open_update_log(&path)
             }
             Action::ReviewJob => {
                 self.update_ui.set_aside = None;
@@ -2932,13 +2989,13 @@ pub(in crate::app) mod tests {
         // A check the user asked for says why it failed, where they asked.
         app.update_ui.checking = true;
         app.status = None;
-        app.update_ui.manual_check = true;
+        app.update_ui.check_origin = CheckOrigin::Person;
         drop(app.update_update_ui(Action::Checked(Err("network is unreachable".into()))));
         assert!(app.update_ui.check_error.is_some());
         // The header control that sent it is gone, so a notice says why.
         assert!(app.status.is_some());
         assert!(app.summarize_updates(false).failed);
-        assert!(!app.update_ui.manual_check);
+        assert_eq!(app.update_ui.check_origin, CheckOrigin::Background);
 
         // Success clears both the failure and the backoff.
         app.update_ui.checking = true;
@@ -3021,12 +3078,43 @@ pub(in crate::app) mod tests {
         assert_eq!(summary.status, "cagents is up to date");
         assert_eq!(summary.check_label, None, "current, so nothing to press");
 
+        // A failed check after a good one says so, not "up to date".
         app.update_ui.check_failures = 1;
-        assert_eq!(app.summarize_updates(false).check_label, Some("Try again"));
+        let summary = app.summarize_updates(false);
+        assert_eq!(summary.status, "Could not check for updates");
+        assert!(summary.failed);
+        assert!(summary.detail.starts_with("Last successful check"));
+        assert_eq!(summary.check_label, Some("Try again"));
+        app.update_ui.checking = true;
+        assert_eq!(
+            app.summarize_updates(false).check_label,
+            None,
+            "nothing to press while a check runs"
+        );
+        app.update_ui.checking = false;
         app.update_ui.check_failures = 0;
-        app.update_ui.check_error = Some("network is unreachable".into());
+
+        // A check About ran that fails shows there, and leaves the
+        // background check's backoff alone.
+        app.update_ui.checking = true;
+        app.update_ui.check_origin = CheckOrigin::About;
+        drop(app.update_update_ui(Action::Checked(Err("network is unreachable".into()))));
+        assert_eq!(app.update_ui.check_failures, 0);
+        assert!(app.update_ui.check_error.is_some());
         assert_eq!(app.summarize_updates(false).check_label, Some("Try again"));
         app.update_ui.check_error = None;
+
+        // A failed update is recovered from its log; checking changes nothing.
+        let mut failed = awaiting_confirmation();
+        failed.version = "9.2.0".into();
+        failed.phase = UpdatePhase::Failed;
+        failed.confirmation = None;
+        app.update_ui.job = Some(failed);
+        let summary = app.summarize_updates(false);
+        assert!(summary.failed);
+        assert!(summary.open_log);
+        assert_eq!(summary.check_label, None);
+        app.update_ui.job = None;
 
         app.settings.check_for_updates = false;
         assert!(!app.about_check_due(), "off means only on request");
