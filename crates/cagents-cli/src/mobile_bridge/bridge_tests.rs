@@ -63,6 +63,7 @@ fn a_phone_from_before_features_still_connects_and_keeps_its_details() {
             "slash_commands",
             "start_work",
             "multiple_images",
+            "step_titles",
             "answer_unwatched",
         ])
     );

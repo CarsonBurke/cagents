@@ -631,6 +631,12 @@ pub enum Feature {
     /// The `conversation.send_images` op: a message with up to
     /// [`MAX_UPLOAD_IMAGES`] PNGs, where `conversation.send_image` sends one.
     MultipleImages,
+    /// Each step item's [`Item::step`], each changed file's
+    /// [`FileChange::preview`] and [`ConversationState::finished`]: a step
+    /// named as the desktop's row names it, what it counts as in its group's
+    /// summary, the first lines an edit changed, and how a settled
+    /// conversation's last turn ended.
+    StepTitles,
     /// A feature from a newer server.
     #[serde(other)]
     Unknown,
@@ -1192,6 +1198,35 @@ pub struct ConversationState {
     /// [`Feature::ChatSettings`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fast_mode: Option<FastMode>,
+    /// How the last turn ended and when, once the conversation is at rest:
+    /// what closes the desktop's transcript, "Finished 5 min ago". Sent under
+    /// [`Feature::StepTitles`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished: Option<TurnEnd>,
+}
+
+/// How a settled conversation's last turn ended, as
+/// [`ConversationState::finished`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnEnd {
+    pub outcome: TurnOutcome,
+    /// Unix milliseconds when it ended.
+    pub at: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnOutcome {
+    Finished,
+    /// An ordinary finish beside an error that still stands.
+    FinishedWithError,
+    /// The person stopped it.
+    Stopped,
+    Failed,
+    /// It ended without its provider saying how; also what a client reads
+    /// an outcome from a newer server as.
+    #[serde(other)]
+    Unknown,
 }
 
 /// What a conversation's provider supports, as [`ConversationState::controls`].
@@ -1403,6 +1438,69 @@ pub struct Item {
     /// Unix milliseconds when it last changed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub at: Option<u64>,
+    /// What a step's row says it did, for every item but text and
+    /// deliveries. Sent under [`Feature::StepTitles`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step: Option<StepTitle>,
+}
+
+/// A step as the desktop's row names it, "Read src/report.rs", and what it
+/// counts as in its group's summary, "Edited 2 files, ran 3 commands".
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StepTitle {
+    /// Said as the step stands: "Reading", "Read", "Tried to read". Empty
+    /// where the label says it all.
+    #[serde(default)]
+    pub verb: String,
+    #[serde(default)]
+    pub label: String,
+    /// The label is the path of the one file the step acted on, relative
+    /// to the conversation's directory where it lies inside it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub path: bool,
+    pub tally: StepTally,
+    /// How many of its tally it counts as: the files an edit names or a
+    /// command reads. Absent for one.
+    #[serde(default = "one", skip_serializing_if = "is_one")]
+    pub count: u64,
+}
+
+fn one() -> u64 {
+    1
+}
+
+fn is_one(count: &u64) -> bool {
+    *count == 1
+}
+
+/// What a step counts as in its group's summary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StepTally {
+    /// Changed files: "edited 2 files".
+    Edit,
+    /// An edit still describing itself: "preparing an edit".
+    Preparing,
+    /// "ran 3 commands".
+    Run,
+    /// "read a file".
+    Read,
+    /// "searched".
+    Search,
+    /// "listed a directory".
+    List,
+    /// "searched the web".
+    Web,
+    /// "used a tool".
+    Tool,
+    /// "read a skill".
+    Skill,
+    /// "added context".
+    Context,
+    /// "viewed an image".
+    Image,
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1522,6 +1620,12 @@ pub struct FileChange {
     pub from: Option<String>,
     pub added_lines: u64,
     pub removed_lines: u64,
+    /// The first changed lines, as the desktop's edit card shows them: each
+    /// led by `+` or `-`, without context lines or the indentation each
+    /// hunk's lines share, and an empty string between lines from different
+    /// hunks. Sent under [`Feature::StepTitles`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub preview: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

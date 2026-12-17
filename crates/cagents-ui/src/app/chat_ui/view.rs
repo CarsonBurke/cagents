@@ -1783,68 +1783,20 @@ fn bounded<'a>(
 /// check its work and carry on.
 pub(super) const CHECK_AND_CONTINUE_LABEL: &str = "Check and continue";
 
-/// How the conversation's last turn ended, as its stamp and status say it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(super) enum TurnOutcome {
-    Finished,
-    /// An ordinary finish beside an error that still stands.
-    FinishedWithError,
-    /// The person stopped it, in the words its stopped step and the
-    /// timeline's marker use.
-    Stopped,
-    Failed,
-    /// It ended without its provider saying how: its work may have
-    /// finished, partly or not at all.
-    Unknown,
+pub(super) use crate::chat::turn_outcome::TurnOutcome;
+
+/// The glyph a turn's outcome is marked with.
+pub(super) trait OutcomeIcon {
+    fn icon(self) -> Icon;
 }
 
-impl TurnOutcome {
-    /// How a turn that finished with `snapshot` ended, as its provider said.
-    pub(super) fn of(snapshot: &chat::Snapshot) -> Self {
-        match snapshot.detail.as_str() {
-            chat::TURN_INTERRUPTED => Self::Stopped,
-            chat::TURN_OUTCOME_UNKNOWN => Self::Unknown,
-            "Turn failed" => Self::Failed,
-            _ => Self::Finished,
-        }
-    }
-
-    /// The outcome said beside an error that still stands: an ordinary
-    /// finish is said to have one, and any other outcome already says more.
-    pub(super) fn with_error(self, errs: bool) -> Self {
-        if self == Self::Finished && errs {
-            Self::FinishedWithError
-        } else {
-            self
-        }
-    }
-
-    pub(super) fn label(self) -> &'static str {
-        match self {
-            Self::Finished => "Finished",
-            Self::FinishedWithError => "Finished with error",
-            Self::Stopped => "Stopped",
-            Self::Failed => "Failed",
-            Self::Unknown => "Outcome unknown",
-        }
-    }
-
-    pub(super) fn icon(self) -> Icon {
+impl OutcomeIcon for TurnOutcome {
+    fn icon(self) -> Icon {
         match self {
             Self::Finished => Icon::Check,
             Self::Stopped => Icon::Ended,
             Self::Unknown => Icon::Unconfirmed,
             Self::FinishedWithError | Self::Failed => Icon::Error,
-        }
-    }
-
-    /// The caption closing a settled transcript, given when the turn ended
-    /// as it reads in a sentence: "Finished 5 min ago". A turn whose outcome
-    /// is unknown only ended, so it says that, then what is not known.
-    pub(super) fn caption(self, when: &str) -> String {
-        match self {
-            Self::Unknown => format!("Ended {when} · outcome unknown"),
-            outcome => format!("{} {when}", outcome.label()),
         }
     }
 }

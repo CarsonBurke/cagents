@@ -9249,19 +9249,8 @@ impl Runtime {
                     outcome,
                 })
             });
-        } else if let Some(stamp) = &mut self.finished_stamp
-            && stamp.outcome == view::TurnOutcome::Finished
-        {
-            // The provider can say how a turn ended after it came to rest.
-            // Only that account of this same turn moves an ordinary finish;
-            // a later notice does not.
-            let outcome = view::TurnOutcome::of(&snapshot);
-            if matches!(
-                outcome,
-                view::TurnOutcome::Stopped | view::TurnOutcome::Unknown
-            ) {
-                stamp.outcome = outcome;
-            }
+        } else if let Some(stamp) = &mut self.finished_stamp {
+            stamp.outcome = stamp.outcome.since(&snapshot);
         }
         self.follow_resolved_subagent(&snapshot);
         if self.snapshot.session_id != snapshot.session_id {

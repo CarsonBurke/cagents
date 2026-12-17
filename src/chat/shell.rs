@@ -112,7 +112,6 @@ enum Token {
 /// lex, as an unterminated quote is a command no shell ran as written, or
 /// when it holds a compound command: a loop's or a conditional's body runs
 /// any number of times, which its words alone do not tell.
-#[cfg(any(test, feature = "ui", feature = "test-support"))]
 pub(crate) fn commands(line: &str) -> Option<Vec<Simple>> {
     commands_at(line, 0)
 }

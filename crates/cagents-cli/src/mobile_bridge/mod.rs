@@ -217,6 +217,7 @@ const FEATURES: &[api::Feature] = &[
     api::Feature::SlashCommands,
     api::Feature::StartWork,
     api::Feature::MultipleImages,
+    api::Feature::StepTitles,
 ];
 
 /// How long the computer waits to take an answer given outside its

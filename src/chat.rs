@@ -4,13 +4,13 @@ use crate::agent::{ActivityState, Provider};
 use crate::model::LaunchRecipe;
 use serde::{Deserialize, Serialize};
 pub mod acp_levels;
-#[cfg(any(test, feature = "ui", feature = "test-support"))]
 pub mod command_reading;
 pub mod compose;
 #[cfg(any(test, feature = "ui", feature = "test-support"))]
 pub mod coordination;
 #[cfg(any(feature = "ui", feature = "host"))]
 pub mod draft_permission;
+pub mod edit_preview;
 pub mod failure;
 pub mod fresh;
 pub mod managed_permission;
@@ -26,8 +26,10 @@ pub mod readable;
 mod request_answer;
 mod request_summary;
 pub mod schedule;
-#[cfg(any(test, feature = "ui", feature = "host", feature = "test-support"))]
 pub(crate) mod shell;
+pub mod step_title;
+pub mod tool_title;
+pub mod turn_outcome;
 pub use request_answer::{AnswerError, PlainAnswer, QUICK_CHOICES, QUICK_LABEL_CHARS, QuickAnswer};
 pub use request_summary::{
     ApprovalLine, ApprovalTarget, CLAUDE_QUESTION_WAITING, CODEX_OPTIONAL_QUESTION,

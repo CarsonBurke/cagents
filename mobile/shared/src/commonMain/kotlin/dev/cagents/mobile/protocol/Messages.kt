@@ -74,6 +74,9 @@ enum class Feature(override val wire: String) : WireEnum {
 
     /** Sending up to [MAX_UPLOAD_IMAGES] photos with one message, where [ConversationDetails] sends one. */
     MultipleImages("multiple_images"),
+
+    /** [Item.step], [FileChange.preview] and [ConversationState.finished]: steps named as the desktop names them. */
+    StepTitles("step_titles"),
 }
 
 /**
@@ -378,7 +381,30 @@ data class ConversationState(
     val reasoning: String? = null,
     @SerialName("permission_mode") val permissionMode: String? = null,
     @SerialName("fast_mode") val fastMode: FastMode? = null,
+    /** How a settled conversation's last turn ended; absent while it works. Sent under [Feature.StepTitles]. */
+    val finished: TurnEnd? = null,
 )
+
+/** What closes a settled transcript, as the desktop's "Finished 5 min ago": [at] is Unix milliseconds. */
+@Serializable
+data class TurnEnd(val outcome: TurnOutcome = TurnOutcome.Unknown, val at: Long? = null)
+
+@Serializable(with = TurnOutcome.Serializer::class)
+enum class TurnOutcome(override val wire: String) : WireEnum {
+    Finished("finished"),
+
+    /** An ordinary finish beside an error that still stands. */
+    FinishedWithError("finished_with_error"),
+
+    /** The person stopped it. */
+    Stopped("stopped"),
+    Failed("failed"),
+
+    /** Ended without its provider saying how; also what a value from a newer server reads as. */
+    Unknown("unknown");
+
+    object Serializer : WireEnumSerializer<TurnOutcome>("TurnOutcome", entries, Unknown)
+}
 
 /** What the provider does with what the person writes while a turn runs. */
 @Serializable
@@ -554,7 +580,54 @@ data class Item(
     val body: ItemBody,
     val startedAt: Long? = null,
     val at: Long? = null,
+    /** What the desktop's row for this step says; absent for text and deliveries. Sent under [Feature.StepTitles]. */
+    val step: StepTitle? = null,
 )
+
+/**
+ * A step as the desktop's row names it, "[verb] [label]" ("Read src/report.rs"),
+ * and what it counts as in its group's summary: [count] of [tally].
+ * [path] says the label is the path of the one file it acted on.
+ */
+@Serializable
+data class StepTitle(
+    val verb: String = "",
+    val label: String = "",
+    val path: Boolean = false,
+    val tally: StepTally = StepTally.Unknown,
+    val count: Int = 1,
+)
+
+@Serializable(with = StepTally.Serializer::class)
+enum class StepTally(override val wire: String) : WireEnum {
+    /** Changed files, counted by path. */
+    Edit("edit"),
+
+    /** An edit still describing itself. */
+    Preparing("preparing"),
+    Run("run"),
+
+    /** Files read. */
+    Read("read"),
+    Search("search"),
+    List("list"),
+
+    /** A web search. */
+    Web("web"),
+    Tool("tool"),
+    Skill("skill"),
+
+    /** Context added to the conversation. */
+    Context("context"),
+
+    /** An image viewed. */
+    Image("image"),
+
+    /** A kind from a newer server; count it as a tool. */
+    Unknown("");
+
+    object Serializer : WireEnumSerializer<StepTally>("StepTally", entries, Unknown)
+}
 
 @Serializable(with = Role.Serializer::class)
 enum class Role(override val wire: String) : WireEnum {
@@ -694,6 +767,11 @@ data class FileChange(
     val from: String? = null,
     @SerialName("added_lines") val addedLines: Long = 0,
     @SerialName("removed_lines") val removedLines: Long = 0,
+    /**
+     * The first changed lines, as the desktop's edit card shows them: each led by `+` or `-`,
+     * dedented, with an empty string between hunks. Sent under [Feature.StepTitles].
+     */
+    val preview: List<String> = emptyList(),
 )
 
 @Serializable(with = ChangeKind.Serializer::class)

@@ -1,6 +1,7 @@
 //! On-demand access to content owned by a watched transcript.
 use std::{
     io::Cursor,
+    path::PathBuf,
     sync::{Arc, Mutex},
 };
 
@@ -10,7 +11,10 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use cagents::{chat, terminal::ipc::ServerResponse};
+use cagents::{
+    chat::{self, step_title},
+    terminal::ipc::ServerResponse,
+};
 
 const IMAGE_PAGE_BYTES: usize = 192 * 1024;
 const MAX_UPLOAD_EDGE: u32 = 2048;
@@ -78,13 +82,17 @@ impl Shared {
 pub struct Scope {
     identity: Uuid,
     shared: Arc<Shared>,
+    /// The watched conversation's directory, which the phone's file paths
+    /// are named relative to.
+    directory: PathBuf,
 }
 
 impl Scope {
-    pub fn new(shared: Arc<Shared>) -> Self {
+    pub fn new(shared: Arc<Shared>, directory: PathBuf) -> Self {
         Self {
             identity: Uuid::new_v4(),
             shared,
+            directory,
         }
     }
 
@@ -327,9 +335,8 @@ pub fn read(
                 binding,
             }))
         }
-        (Request::Diff { path, .. }, chat::ItemContent::Changes { changes, .. })
-            if changes.iter().any(|change| change.path == path) =>
-        {
+        (Request::Diff { path, .. }, chat::ItemContent::Changes { changes, .. }) => {
+            let change = changed_file(changes, &path, &scope.directory).ok_or_else(no_detail)?;
             let (position, revision) = match cursor {
                 None => (None, 0),
                 Some(Continuation::Diff { position, revision }) => (Some(position), revision),
@@ -338,7 +345,7 @@ pub fn read(
             Ok(Page::Daemon(Read::Diff {
                 key: chat::FileChangeKey {
                     source: chat::FileChangeSource::Conversation,
-                    path,
+                    path: change.path.clone(),
                 },
                 position,
                 revision,
@@ -354,11 +361,30 @@ pub fn read(
         ) => scope
             .image_page(reference, binding, cursor)
             .map(Page::Local),
-        _ => Err(error(
-            api::ErrorCode::NotFound,
-            "This item has no such detail.",
-        )),
+        _ => Err(no_detail()),
     }
+}
+
+fn no_detail() -> api::Error {
+    error(api::ErrorCode::NotFound, "This item has no such detail.")
+}
+
+/// The change among `changes` that `path` names: as the daemon wrote it,
+/// which older phones send, or as the phone is now sent it, relative to
+/// `directory`.
+fn changed_file<'a>(
+    changes: &'a [chat::FileChange],
+    path: &str,
+    directory: &std::path::Path,
+) -> Option<&'a chat::FileChange> {
+    changes
+        .iter()
+        .find(|change| change.path == path)
+        .or_else(|| {
+            changes
+                .iter()
+                .find(|change| step_title::edited_file(&change.path, directory) == path)
+        })
 }
 
 impl Scope {
@@ -818,7 +844,7 @@ mod tests {
             bytes: 20,
         };
         let prefix = source.clone();
-        let scope = Scope::new(Arc::default());
+        let scope = Scope::new(Arc::default(), PathBuf::new());
         let offset = 4;
         let cursor = Continuation::Output {
             source: prefix.clone(),
@@ -850,7 +876,14 @@ mod tests {
             read(request(), &snapshot, &scope),
             Ok(Page::Daemon(Read::Output { source, offset: 4, .. })) if source == prefix
         ));
-        assert!(read(request(), &snapshot, &Scope::new(Arc::default())).is_err());
+        assert!(
+            read(
+                request(),
+                &snapshot,
+                &Scope::new(Arc::default(), PathBuf::new())
+            )
+            .is_err()
+        );
         source.revision += 1;
         snapshot.text_copy_sources.conversation = vec![Some(source)];
         assert!(read(request(), &snapshot, &scope).is_err());
@@ -859,8 +892,8 @@ mod tests {
     #[test]
     fn diff_cursors_belong_to_the_original_item_path_and_watch() {
         let shared = Arc::new(Shared::default());
-        let scope = Scope::new(shared.clone());
-        let replacement = Scope::new(shared);
+        let scope = Scope::new(shared.clone(), PathBuf::new());
+        let replacement = Scope::new(shared, PathBuf::new());
         let first = "src/first.rs";
         let second = "src/second.rs";
         let item = |id: &str| {
@@ -911,6 +944,49 @@ mod tests {
         assert!(read(request("first", first), &snapshot, &replacement).is_err());
     }
 
+    /// The phone is sent a changed file's path relative to the
+    /// conversation's directory, and an older one the daemon's own path;
+    /// either opens the change, read by the daemon's path.
+    #[test]
+    fn a_diff_is_found_by_the_path_the_phone_was_sent() {
+        let scope = Scope::new(Arc::default(), PathBuf::from("/home/person/project"));
+        let absolute = "/home/person/project/src/lib.rs";
+        let snapshot = chat::Snapshot {
+            items: vec![Arc::new(chat::Item {
+                id: "edit".into(),
+                role: chat::Role::Assistant,
+                at: None,
+                started_at: None,
+                content: chat::ItemContent::Changes {
+                    status: chat::ToolStatus::Succeeded,
+                    changes: vec![chat::FileChange {
+                        path: absolute.into(),
+                        kind: chat::ChangeKind::Updated,
+                        diff: String::new(),
+                        lines: chat::LineOrigin::File,
+                    }],
+                },
+            })],
+            ..Default::default()
+        };
+        let key = |path: &str| match read(
+            Request::Diff {
+                item: "edit".into(),
+                path: path.into(),
+                cursor: None,
+            },
+            &snapshot,
+            &scope,
+        ) {
+            Ok(Page::Daemon(Read::Diff { key, .. })) => Ok(key.path),
+            Ok(_) => panic!("a diff reads from the daemon"),
+            Err(error) => Err(error.code),
+        };
+        assert_eq!(key("src/lib.rs"), Ok(absolute.to_owned()));
+        assert_eq!(key(absolute), Ok(absolute.to_owned()));
+        assert_eq!(key("src/main.rs"), Err(api::ErrorCode::NotFound));
+    }
+
     #[test]
     fn validates_detail_sizes_before_queueing() {
         assert!(
@@ -956,7 +1032,7 @@ mod tests {
             })],
             ..Default::default()
         };
-        let scope = Scope::new(Arc::default());
+        let scope = Scope::new(Arc::default(), PathBuf::new());
         assert!(matches!(
             read(
                 Request::Image {

@@ -22,8 +22,12 @@ import dev.cagents.mobile.protocol.RunState
 import dev.cagents.mobile.protocol.SendMode
 import dev.cagents.mobile.protocol.SendNow
 import dev.cagents.mobile.protocol.ServerLine
+import dev.cagents.mobile.protocol.StepTally
+import dev.cagents.mobile.protocol.StepTitle
 import dev.cagents.mobile.protocol.Surface
 import dev.cagents.mobile.protocol.ToolStatus
+import dev.cagents.mobile.protocol.TurnEnd
+import dev.cagents.mobile.protocol.TurnOutcome
 import dev.cagents.mobile.protocol.WaitingFor
 import dev.cagents.mobile.protocol.decodeServerLine
 import dev.cagents.mobile.protocol.encodeHello
@@ -271,6 +275,52 @@ class RecordedMessagesTest {
         assertEquals(DeliveryKind.Report, delivery.delivery)
         assertEquals("Explore", delivery.from)
         assertEquals("Found it", delivery.body)
+    }
+
+    @Test
+    fun stepsArriveNamedAsTheDesktopNamesThem() {
+        assertTrue(assertIs<ServerLine.WelcomeLine>(server("welcome step titles")).welcome.supports(Feature.StepTitles))
+        assertFalse(assertIs<ServerLine.WelcomeLine>(server("welcome start work")).welcome.supports(Feature.StepTitles))
+
+        val update = event<Event.Conversation>("event conversation step titles").update
+        val items = update.items.associateBy { it.id }
+        assertEquals(StepTitle("Read", "src/report.rs", path = true, tally = StepTally.Read), items["read"]?.step)
+        assertEquals(StepTitle("Searched", "for invoice in src", tally = StepTally.Search), items["search"]?.step)
+        assertEquals(StepTitle("Edited", "2 files", tally = StepTally.Edit, count = 2), items["edit"]?.step)
+        assertEquals(StepTitle("Updated the plan", "1 of 3 done", tally = StepTally.Tool), items["plan"]?.step)
+        assertEquals(StepTally.Web, items["web"]?.step?.tally)
+        assertEquals(StepTitle("Viewed", "A screenshot", tally = StepTally.Image), items["image"]?.step)
+
+        val files = assertIs<ItemBody.Changes>(items["edit"]?.body).files
+        assertEquals(
+            listOf("-let total = 0;", "+let total = sum(lines);", "", "+const RETRIES: u32 = 3;"),
+            files.first().preview,
+        )
+        assertEquals(listOf("+pub mod report;"), files.last().preview)
+
+        assertEquals(TurnEnd(TurnOutcome.FinishedWithError, 1700000000000), update.state.finished)
+
+        // A computer without the feature sends none of it.
+        val plain = event<Event.Conversation>("item changes").update
+        assertTrue(plain.items.all { it.step == null })
+        assertTrue(assertIs<ItemBody.Changes>(plain.items.first { it.id == "c" }.body).files.single().preview.isEmpty())
+        assertNull(plain.state.finished)
+    }
+
+    @Test
+    fun unknownStepTalliesAndOutcomesStillDecode() {
+        val line = """{"type":"event","event":"conversation","data":{"session":"s","reset":false,""" +
+            """"state":{"activity":"idle","busy":false,"ready":true,"exited":false,"has_earlier":false,"loading_earlier":false,""" +
+            """"finished":{"outcome":"vanished","at":5}},""" +
+            """"items":[{"id":"x","role":"assistant","kind":"tool","name":"n","step":{"verb":"Did","tally":"teleport"}}]}}"""
+        val update = assertIs<Event.Conversation>(assertIs<ServerLine.EventLine>(decodeServerLine(line)).event).update
+        assertEquals(StepTitle("Did", tally = StepTally.Unknown), update.items.single().step)
+        assertEquals(TurnEnd(TurnOutcome.Unknown, 5), update.state.finished)
+
+        val unreadable = line.replace("""{"verb":"Did","tally":"teleport"}""", """{"verb":7,"count":"many"}""")
+        val item = assertIs<Event.Conversation>(assertIs<ServerLine.EventLine>(decodeServerLine(unreadable)).event).update.items.single()
+        assertEquals("n", assertIs<ItemBody.Tool>(item.body).name)
+        assertNull(item.step)
     }
 
     @Test

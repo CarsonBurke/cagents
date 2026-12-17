@@ -127,6 +127,7 @@ fn state() -> ConversationState {
         reasoning: None,
         permission_mode: None,
         fast_mode: None,
+        finished: None,
     }
 }
 
@@ -137,6 +138,24 @@ fn item(id: &str, role: Role, body: ItemBody) -> Item {
         body,
         started_at: Some(1),
         at: Some(2),
+        step: None,
+    }
+}
+
+fn step(id: &str, body: ItemBody, title: StepTitle) -> Item {
+    Item {
+        step: Some(title),
+        ..item(id, Role::Assistant, body)
+    }
+}
+
+fn titled(verb: &str, label: &str, path: bool, tally: StepTally, count: u64) -> StepTitle {
+    StepTitle {
+        verb: verb.into(),
+        label: label.into(),
+        path,
+        tally,
+        count,
     }
 }
 
@@ -880,6 +899,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                                 from: Some("src/old.rs".into()),
                                 added_lines: 3,
                                 removed_lines: 1,
+                                preview: Vec::new(),
                             }],
                             status: ToolStatus::Succeeded,
                         },
@@ -1645,6 +1665,129 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                     idempotency_key: "c3e9a1f4-5b7d-4e2a-9f80-1d6b3a5c7e94".into(),
                 },
             ),
+        ),
+        (
+            "welcome step titles",
+            server(ServerLine::Welcome(Welcome {
+                api: 1,
+                server_version: "0.2.19".into(),
+                host: Some("desktop".into()),
+                conversation_details: true,
+                features: vec![Feature::ConversationDetails, Feature::StepTitles],
+                push: None,
+                withheld: Vec::new(),
+            })),
+        ),
+        (
+            "event conversation step titles",
+            event(Event::Conversation(Box::new(ConversationUpdate {
+                catalog: None,
+                session: session(),
+                reset: false,
+                read_checkpoint: None,
+                state: ConversationState {
+                    activity: Activity::Idle,
+                    busy: false,
+                    // The error the outcome reports still stands.
+                    requests: Vec::new(),
+                    queued: Vec::new(),
+                    finished: Some(TurnEnd {
+                        outcome: TurnOutcome::FinishedWithError,
+                        at: 1700000000000,
+                    }),
+                    ..state()
+                },
+                order: None,
+                items: vec![
+                    step(
+                        "read",
+                        ItemBody::Command {
+                            label: String::new(),
+                            command: "sed -n 1,80p src/report.rs".into(),
+                            action: CommandAction::Run,
+                            status: ToolStatus::Succeeded,
+                            exit_code: Some(0),
+                            duration_ms: Some(12),
+                            output: String::new(),
+                            clipped: false,
+                        },
+                        titled("Read", "src/report.rs", true, StepTally::Read, 1),
+                    ),
+                    step(
+                        "search",
+                        ItemBody::Command {
+                            label: String::new(),
+                            command: "rg -n invoice src".into(),
+                            action: CommandAction::Run,
+                            status: ToolStatus::Succeeded,
+                            exit_code: Some(0),
+                            duration_ms: Some(8),
+                            output: String::new(),
+                            clipped: false,
+                        },
+                        titled("Searched", "for invoice in src", false, StepTally::Search, 1),
+                    ),
+                    step(
+                        "edit",
+                        ItemBody::Changes {
+                            files: vec![
+                                FileChange {
+                                    path: "src/report.rs".into(),
+                                    change: ChangeKind::Updated,
+                                    from: None,
+                                    added_lines: 2,
+                                    removed_lines: 1,
+                                    preview: vec![
+                                        "-let total = 0;".into(),
+                                        "+let total = sum(lines);".into(),
+                                        "".into(),
+                                        "+const RETRIES: u32 = 3;".into(),
+                                    ],
+                                },
+                                FileChange {
+                                    path: "src/lib.rs".into(),
+                                    change: ChangeKind::Added,
+                                    from: None,
+                                    added_lines: 1,
+                                    removed_lines: 0,
+                                    preview: vec!["+pub mod report;".into()],
+                                },
+                            ],
+                            status: ToolStatus::Succeeded,
+                        },
+                        titled("Edited", "2 files", false, StepTally::Edit, 2),
+                    ),
+                    step(
+                        "plan",
+                        ItemBody::Tool {
+                            name: "TodoWrite".into(),
+                            input: r#"{"todos":[{"content":"Read","status":"completed"},{"content":"Fix","status":"in_progress"},{"content":"Test","status":"pending"}]}"#.into(),
+                            output: String::new(),
+                            clipped: false,
+                            output_clipped: false,
+                            status: ToolStatus::Succeeded,
+                        },
+                        titled("Updated the plan", "1 of 3 done", false, StepTally::Tool, 1),
+                    ),
+                    step(
+                        "web",
+                        ItemBody::WebSearch {
+                            query: "serde flatten".into(),
+                            results: Vec::new(),
+                        },
+                        titled("Searched the web for", "serde flatten", false, StepTally::Web, 1),
+                    ),
+                    step(
+                        "image",
+                        ItemBody::Image {
+                            description: "A screenshot".into(),
+                            available: true,
+                        },
+                        titled("Viewed", "A screenshot", false, StepTally::Image, 1),
+                    ),
+                ],
+                appends: Vec::new(),
+            }))),
         ),
         (
             "event closing",

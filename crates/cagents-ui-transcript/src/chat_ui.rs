@@ -28,6 +28,6 @@ pub mod revised;
 pub mod row_owners;
 pub mod syntax_fences;
 pub mod text_copy;
-pub mod tool_title;
+pub use cagents::chat::tool_title;
 pub mod unloaded;
 pub mod virtualized;
