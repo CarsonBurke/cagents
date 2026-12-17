@@ -96,6 +96,10 @@ const TREE_INDENT: u16 = 12;
 /// The slot an icon sits in, matching the sidebar's rows.
 const ROW_ICON_WIDTH: f32 = 20.0;
 
+/// How often an open review, and the browser's lists, are read while on
+/// screen in the focused window, through the host's shared GitHub pacing.
+const REVIEW_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
+
 /// How many lines a pull request title may wrap to before it is elided.
 const SUMMARY_TITLE_LINES: usize = 3;
 
@@ -243,7 +247,7 @@ impl ViewedShortfall {
         }
         if self.unconfirmed > 0 {
             sentences.push(format!(
-                "{} of {total} marks could not be confirmed; refresh to check. {}",
+                "{} of {total} marks could not be confirmed yet; the next read of the review checks them. {}",
                 self.unconfirmed,
                 self.unconfirmed_reason.as_deref().unwrap_or_default()
             ));
@@ -496,7 +500,7 @@ impl BrowserRequest {
         !self.loading
             && self
                 .last_refresh
-                .is_none_or(|last| now.saturating_duration_since(last) >= Duration::from_secs(30))
+                .is_none_or(|last| now.saturating_duration_since(last) >= REVIEW_REFRESH_INTERVAL)
     }
 }
 
@@ -1185,6 +1189,10 @@ impl State {
                         self.load_search(false)
                     };
                     ActionTask::batch([open, search])
+                } else if self.review_refresh_due(Instant::now()) {
+                    // Back to an open review that went stale while the window
+                    // was elsewhere: read it now rather than at the next tick.
+                    self.refresh_mode(false)
                 } else {
                     ActionTask::none()
                 }
@@ -1355,17 +1363,7 @@ impl State {
                     };
                     return ActionTask::batch([open, search]);
                 }
-                let finishing_manual_refresh =
-                    self.pages.error.is_none() && self.hidden_revalidation_origin().is_some();
-                if !(self.refreshing || finishing_manual_refresh || self.discussion_is_busy())
-                    && self.target.as_ref().is_some_and(|target| {
-                        self.api
-                            .polling_ready(&target.repository.authority(), false)
-                    })
-                    && self.last_refresh.is_some_and(|last| {
-                        now.saturating_duration_since(last) >= Duration::from_secs(30)
-                    })
-                {
+                if self.review_refresh_due(now) {
                     self.refresh_mode(false)
                 } else {
                     ActionTask::none()
@@ -1490,7 +1488,7 @@ impl State {
                         ViewedOutcome::Unknown(message) => {
                             file.sync = ViewedSync::Unverified;
                             self.notice = Some(format!(
-                                "Could not confirm the viewed mark on {}; refresh to check. {message}",
+                                "Could not confirm the viewed mark on {} yet; the next read of the review checks it. {message}",
                                 path.display()
                             ));
                         }
@@ -1920,6 +1918,46 @@ impl State {
 
     fn refresh(&mut self) -> ActionTask {
         self.refresh_mode(true)
+    }
+
+    /// Whether the open review is due its automatic read at `now`: idle,
+    /// allowed by the host's shared GitHub pacing, and last read at least
+    /// [`REVIEW_REFRESH_INTERVAL`] ago. The cadence and a return to the
+    /// review both ask, so neither reads it more often than the other would.
+    fn review_refresh_due(&self, now: Instant) -> bool {
+        let finishing_manual_refresh =
+            self.pages.error.is_none() && self.hidden_revalidation_origin().is_some();
+        !(self.refreshing || finishing_manual_refresh || self.discussion_is_busy())
+            && self.target.as_ref().is_some_and(|target| {
+                self.api
+                    .polling_ready(&target.repository.authority(), false)
+            })
+            && self
+                .last_refresh
+                .is_some_and(|last| now.saturating_duration_since(last) >= REVIEW_REFRESH_INTERVAL)
+    }
+
+    /// Reads the review again behind a notice saying it changed, so the
+    /// change itself answers the notice, which stays through that read. A
+    /// read already under way does instead.
+    fn reload_keeping_notice(&mut self) -> ActionTask {
+        let task = if self.refreshing || self.load == LoadState::Loading {
+            ActionTask::none()
+        } else if self.load == LoadState::Ready
+            && !self.discussion_is_busy()
+            && self.target.as_ref().is_some_and(|target| {
+                self.api
+                    .polling_ready(&target.repository.authority(), false)
+            })
+        {
+            self.refreshing = true;
+            self.pages.manual_refresh = false;
+            self.start_load()
+        } else {
+            return ActionTask::none();
+        };
+        self.notice_survives_load = Some(self.load_generation);
+        task
     }
 
     fn refresh_mode(&mut self, manual: bool) -> ActionTask {
@@ -2445,10 +2483,11 @@ impl State {
             ),
         );
         let busy = self.refreshing || self.load == LoadState::Loading;
-        // The spinner has a permanent slot and the refresh control stays
-        // mounted while busy: swapping one for the other would move the named
-        // controls after it by an index, and iced reconciles named children
-        // by the index their name held last frame.
+        // The review reads itself again on its own, so there is no control
+        // for it, only this spinner while a read runs. It has a permanent
+        // slot: mounting it only while busy would move the named controls
+        // after it by an index, and iced reconciles named children by the
+        // index their name held last frame.
         let activity: Element<'_, Action> = widget::container(if busy {
             crate::ui_controls::activity_spinner(14.0, design::muted_icon_color)
         } else {
@@ -2470,16 +2509,6 @@ impl State {
         };
         let mut controls: Vec<Element<'_, Action>> = vec![
             checkout.id(self.question_ids.checkout.clone()).into(),
-            icon_button(
-                Icon::Refresh,
-                if busy {
-                    "Refreshing pull request"
-                } else {
-                    "Refresh pull request"
-                },
-            )
-            .on_press_maybe((!modal_open && !busy).then_some(Action::Refresh))
-            .into(),
             icon_button(Icon::PopOut, "Open on GitHub")
                 .on_press_maybe((!modal_open).then(|| Action::OpenUrl(pull_request.url.clone())))
                 .into(),
@@ -3278,20 +3307,11 @@ impl State {
             crate::ui_controls::field::search("Search title, #123, @author", &self.browser_query)
                 .on_input(Action::BrowserQuery)
                 .into(),
-            widget::row::with_children(vec![
-                crate::ui_controls::field::select(
-                    &BrowserFilter::ALL,
-                    Some(self.browser_filter as usize),
-                    Action::BrowserFilterIndex,
-                )
-                .into(),
-                icon_button(Icon::Refresh, "Refresh pull requests")
-                    .on_press_maybe(
-                        (!modal_open && !self.list_request.loading).then_some(Action::LoadList),
-                    )
-                    .into(),
-            ])
-            .spacing(space::S)
+            crate::ui_controls::field::select(
+                &BrowserFilter::ALL,
+                Some(self.browser_filter as usize),
+                Action::BrowserFilterIndex,
+            )
             .into(),
             design::caption(if query.is_empty() {
                 format!(
@@ -3334,10 +3354,30 @@ impl State {
             self.search_request.error.as_ref().filter(|error| {
                 !query.is_empty() && self.list_request.error.as_ref() != Some(*error)
             });
-        for error in self.list_request.error.iter().chain(search_error) {
+        // The rows stay while a later read fails. The lists read again on
+        // their own once GitHub allows it; Try again doesn't wait for that.
+        let errors = self
+            .list_request
+            .error
+            .iter()
+            .chain(search_error)
+            .map(|error| {
+                design::caption(error)
+                    .wrapping(iced::widget::text::Wrapping::Word)
+                    .into()
+            })
+            .collect::<Vec<Element<'a, Action>>>();
+        if !errors.is_empty() {
+            let retrying = self.list_request.loading || self.search_request.loading;
             column = column.push(
                 widget::container(
-                    design::caption(error).wrapping(iced::widget::text::Wrapping::Word),
+                    widget::column::with_children(errors)
+                        .push(
+                            crate::ui_controls::button::quiet("Try again").on_press_maybe(
+                                (!modal_open && !retrying).then_some(Action::LoadList),
+                            ),
+                        )
+                        .spacing(space::XS),
                 )
                 .padding(Padding::from([space::XS, space::M])),
             );
@@ -3365,7 +3405,9 @@ fn browser_paused(api: &dyn GitHubReviewApi, source: &ReviewSource) -> Option<St
     (!api.polling_ready(&source.repository.authority(), true)).then(|| {
         api.polling_rate_limit(&source.repository.authority())
             .map(|limit| limit.to_string())
-            .unwrap_or_else(|| "GitHub refresh is paused. Try again shortly.".into())
+            .unwrap_or_else(|| {
+                "Reading GitHub is paused for a moment and resumes on its own.".into()
+            })
     })
 }
 
@@ -3831,7 +3873,7 @@ fn load_review(
     {
         let page = initial.files;
         if !file_pages::matches_context(&page, initial_context) {
-            return Err("The viewer or pull request changed while refreshing viewed marks. Refresh to retry.".into());
+            return Err("The viewer or pull request changed while refreshing viewed marks.".into());
         }
         let mut pull_request = previous.pull_request.clone();
         let discussion_stamp = initial
@@ -3889,7 +3931,7 @@ fn load_review(
                 attempts += 1;
                 continue;
             }
-            return Err("The pull request changed while loading its header. Refresh to load a consistent revision.".into());
+            return Err("The pull request changed while loading its header.".into());
         }
         let base_branch = ValidatedBranchName::parse(pull_request.base_ref_name.as_str())
             .map_err(|error| error.to_string())?;
@@ -3898,18 +3940,24 @@ fn load_review(
                 attempts += 1;
                 continue;
             }
-            return Err(
-                "The viewer or pull request changed while loading viewed marks. Refresh to retry."
-                    .into(),
-            );
+            return Err("The viewer or pull request changed while loading viewed marks.".into());
         }
         let head = Oid::parse(context.head_oid.as_str()).map_err(|error| error.to_string())?;
         match git.fetch_pull_request_range(
-            &target.worktree, &remote, target.pull_request.number, &base_branch, &head, cancellation,
+            &target.worktree,
+            &remote,
+            target.pull_request.number,
+            &base_branch,
+            &head,
+            cancellation,
         ) {
-            Ok(range) if range.base_tip.as_str() == context.base_oid => break (pull_request, context, files, range, discussion_stamp),
-            Ok(_) | Err(RepositoryError::PullRequestHeadMoved { .. }) if attempts == 0 => { attempts += 1; }
-            Ok(_) => return Err("The pull request base moved while loading. Refresh to fetch a consistent review range.".into()),
+            Ok(range) if range.base_tip.as_str() == context.base_oid => {
+                break (pull_request, context, files, range, discussion_stamp);
+            }
+            Ok(_) | Err(RepositoryError::PullRequestHeadMoved { .. }) if attempts == 0 => {
+                attempts += 1;
+            }
+            Ok(_) => return Err("The pull request base moved while loading.".into()),
             Err(error) => return Err(error.to_string()),
         }
     };
@@ -5195,6 +5243,115 @@ pub(crate) mod tests {
         }
     }
 
+    /// Coming back to the window reads a review that went stale meanwhile
+    /// at once, through the same pacing as the cadence, instead of leaving
+    /// it to the next tick or a button. A fresh one, or a host GitHub has
+    /// paused, is left alone.
+    #[test]
+    fn returning_to_a_stale_review_reads_it_through_the_shared_pacing() {
+        let host = "review-focus-return.invalid";
+        let (mut state, _) = state();
+        let mut selected = target(1);
+        selected.repository = GitHubRepoKey::new(host, None, "o", "r").unwrap();
+        state.target = Some(selected);
+        state.load = LoadState::Ready;
+
+        state.last_refresh = Some(Instant::now() - Duration::from_secs(10));
+        let before = state.load_generation;
+        drop(state.update(Action::BrowserFocused));
+        assert_eq!(state.load_generation, before, "a fresh review is not read");
+        assert!(!state.refreshing);
+
+        state.last_refresh = Some(Instant::now() - REVIEW_REFRESH_INTERVAL);
+        drop(state.update(Action::BrowserFocused));
+        assert_eq!(state.load_generation, before + 1, "a stale one is");
+        assert!(state.refreshing);
+        assert!(
+            !state.pages.manual_refresh && !state.force_conversation,
+            "the read is the cadence's, not a manual one"
+        );
+        drop(state.update(Action::BrowserFocused));
+        assert_eq!(state.load_generation, before + 1, "one read at a time");
+        finish_load(&mut state, loaded(vec![], vec![]));
+
+        state.last_refresh = Some(Instant::now() - REVIEW_REFRESH_INTERVAL);
+        crate::github::polling::failed(
+            host,
+            &crate::github::GitHubError::Inspection("offline".into()),
+        );
+        drop(state.update(Action::BrowserFocused));
+        assert_eq!(
+            state.load_generation,
+            before + 1,
+            "a host in backoff waits for its pacing"
+        );
+        assert!(!state.refreshing);
+    }
+
+    /// The review and the browser keep themselves current, so neither has a
+    /// control for reading them again; a list that fails offers Try again.
+    #[test]
+    fn neither_the_review_nor_the_browser_offers_a_refresh() {
+        use crate::ui_controls::accessibility_probe::control_bounds;
+        fn names(element: Element<'_, Action>) -> Vec<String> {
+            control_bounds(element, 900.0)
+                .into_iter()
+                .map(|(name, _)| name)
+                .collect()
+        }
+        let (mut state, _) = state();
+        drop(state.set_source(Some(ReviewSource {
+            repository: target(1).repository,
+            worktree: "/repo".into(),
+        })));
+        drop(state.update(Action::ListLoaded {
+            generation: state.list_request.generation,
+            result: Ok(PullRequestPage {
+                pull_requests: vec![pull_request(1)],
+                next_cursor: None,
+            }),
+        }));
+        let browser = names(state.browser(false));
+        assert!(
+            !browser.iter().any(|name| name.contains("efresh")),
+            "{browser:?}"
+        );
+        assert!(
+            !browser.iter().any(|name| name == "Try again"),
+            "{browser:?}"
+        );
+
+        // A later read fails: the rows stay, with the reason and Try again.
+        drop(state.update(Action::LoadList));
+        drop(state.update(Action::ListLoaded {
+            generation: state.list_request.generation,
+            result: Err("GitHub is unreachable.".into()),
+        }));
+        assert!(state.listed_target(1).is_some());
+        assert!(
+            browser_texts(&state)
+                .iter()
+                .any(|text| text == "GitHub is unreachable.")
+        );
+        let browser = names(state.browser(false));
+        assert!(
+            browser.iter().any(|name| name == "Try again"),
+            "{browser:?}"
+        );
+
+        state.target = Some(target(1));
+        state.load = LoadState::Ready;
+        let header = names(state.header(false, false));
+        assert!(
+            header.iter().any(|name| name == "Open on GitHub"),
+            "{header:?}"
+        );
+        assert!(
+            !header.iter().any(|name| name.contains("efresh")),
+            "{header:?}"
+        );
+    }
+
     #[test]
     fn blocked_repository_search_keeps_rows_and_reports_its_pending_query() {
         let (mut state, _) = state();
@@ -6367,7 +6524,7 @@ pub(crate) mod tests {
         assert_eq!(
             state.notice.as_deref(),
             Some(
-                "1 of 2 files could not be marked. GitHub refused. 1 of 2 marks could not be confirmed; refresh to check. Connection lost."
+                "1 of 2 files could not be marked. GitHub refused. 1 of 2 marks could not be confirmed yet; the next read of the review checks them. Connection lost."
             )
         );
         // A refresh that reports GitHub's truth reconciles the unverified mark.

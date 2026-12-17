@@ -253,7 +253,7 @@ pub fn plan(
             .is_some_and(|source| source.same_repository(&head.repository))
     {
         return Err(
-            "The pull request branch, source or head changed. Refresh its review before checking out.".into(),
+            "The pull request branch, source or head changed. Check it out again once its review updates.".into(),
         );
     }
     let remotes = git.remotes()?;

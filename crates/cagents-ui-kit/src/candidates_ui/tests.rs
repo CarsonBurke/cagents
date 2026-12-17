@@ -922,11 +922,15 @@ fn every_header_control_stays_whole_inside_a_narrow_pane() {
         )
     };
     let names = whole(&state);
+    // The view reads itself again, so the header has no control for it.
+    assert!(
+        !names.iter().any(|name| name.contains("again")),
+        "{names:?}"
+    );
     for expected in [
         "Board",
         "Worktrees",
         "Candidates",
-        "Read candidates again",
         "Candidates waiting for review",
         "Candidates that became pull requests",
         "Filter by pull request",

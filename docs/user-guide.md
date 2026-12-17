@@ -299,9 +299,14 @@ opening reviews in another workspace or moving focus to them.
 The shared browser in cagents and ceditor loads 50 PRs at a time. **Load more
 pull requests** follows the next cursor with no fixed total limit. Search by
 title, number, or author and filter drafts or check status across the loaded
-rows; the counts make that scope visible. An open, focused review refreshes
-every 30 seconds, keeping its file marks and discussion current.
-The same refresh updates its title, checks, review decision, and base branch.
+rows; the counts make that scope visible. The list and an open review keep
+themselves current, so neither has a refresh button: while on screen in the
+focused window they are read again every 30 seconds, and as soon as the window
+regains focus or the pane comes back into view once that much time has passed.
+Each read waits for GitHub's pacing, so a rate limit or a failure pauses it
+until GitHub allows reads again. A read of the review updates its file marks,
+discussion, title, checks, review decision, and base branch. When a read
+fails, the reason shows with **Try again**.
 
 **Needs your review** means GitHub currently requests the authenticated viewer's
 review. **Re-requested** additionally requires an earlier request for the same
@@ -645,6 +650,11 @@ The Work pane's fourth view lists the work agents filed for review with
 tab bar, `Ctrl+Shift+K` (`Cmd+Shift+K` on macOS) and the command palette's
 **Open candidates** open the pane on it, and a worktree or pull request
 conversation with a candidate links to it.
+
+The view keeps itself current: while it is on screen in the focused window it
+reads the list again every 15 seconds and an open candidate every 5, and when
+the window regains focus or the pane comes back into view it reads a list
+older than that at once. A list that couldn't be read offers **Try again**.
 
 Candidates are on by default. To remove them, turn off **Show candidates**
 under **Settings → General → Work**. The view, its button, links, palette

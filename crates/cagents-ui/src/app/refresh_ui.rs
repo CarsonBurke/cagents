@@ -147,6 +147,12 @@ pub(super) struct State {
     /// When, by Unix milliseconds, a pull request link next shows a state
     /// nothing has confirmed for too long.
     pub(super) labels_lapse_at: Option<u64>,
+    /// The pull request panes on screen when the window last could read,
+    /// so one that comes into view catches up then rather than at the
+    /// next tick.
+    shown_reviews: Vec<CardId>,
+    /// Whether a Work pane listing candidates was on screen then.
+    shown_candidates: bool,
 }
 
 /// When each project was last read, which ones something has made worth
@@ -871,10 +877,62 @@ impl Cagents {
             self.accounts_focus_changed(focused, true),
             self.installation_focus_regained(),
             self.review_requests_focus_regained(),
+            self.candidates_caught_up(),
             // What automations did about prompts while away shows on the
             // prompts they left at once, not at the next poll.
             self.update_prompt_answering(crate::prompt_answering_ui::Action::Refresh),
         ])
+    }
+
+    /// Panes that read themselves again only while on screen in the focused
+    /// window catch up as soon as one comes into view, by scrolling, a
+    /// change of channel or workspace, or a dialog closing, rather than at
+    /// their next tick. They read only what is due, so this adds no reads
+    /// the tick would not have made. Regaining focus catches every pane up
+    /// through [`Self::refresh`] instead.
+    pub(super) fn catch_up_panes_shown_again(&mut self) -> Option<Task<Message>> {
+        if !self.refresh_ui.focused || self.modal_is_open() || self.update_prepared {
+            // What comes into view meanwhile is caught up once reading resumes.
+            return None;
+        }
+        let mut shown = 0;
+        let mut newly = Vec::new();
+        for (&card, runtime) in &self.cards {
+            if matches!(runtime, CardRuntime::PullRequests(_))
+                && self.workspace.visibility(card) == Some(VisibilityClass::Visible)
+            {
+                shown += 1;
+                if !self.refresh_ui.shown_reviews.contains(&card) {
+                    newly.push(card);
+                }
+            }
+        }
+        if !newly.is_empty() || shown != self.refresh_ui.shown_reviews.len() {
+            let cards = &self.cards;
+            let workspace = &self.workspace;
+            self.refresh_ui.shown_reviews.retain(|card| {
+                matches!(cards.get(card), Some(CardRuntime::PullRequests(_)))
+                    && workspace.visibility(*card) == Some(VisibilityClass::Visible)
+            });
+            self.refresh_ui.shown_reviews.extend_from_slice(&newly);
+        }
+        let candidates = self.candidates_on_screen();
+        let candidates_newly = candidates && !self.refresh_ui.shown_candidates;
+        self.refresh_ui.shown_candidates = candidates;
+        if newly.is_empty() && !candidates_newly {
+            return None;
+        }
+        let now = Instant::now();
+        let mut tasks = newly
+            .into_iter()
+            .map(|card| {
+                self.apply_pull_request_review(card, pull_request_review::Action::RefreshIfDue(now))
+            })
+            .collect::<Vec<_>>();
+        if candidates_newly {
+            tasks.push(self.candidates_caught_up());
+        }
+        Some(Task::batch(tasks))
     }
 
     fn refresh(&mut self, regained_focus: bool) -> Task<Message> {

@@ -1024,7 +1024,7 @@ impl State {
                         Ok(comments) => comments,
                         Err(Outcome::Refused(message) | Outcome::Unknown(message)) => {
                             self.notice = Some(message);
-                            return ActionTask::none();
+                            return self.reload_keeping_notice();
                         }
                         Err(Outcome::Applied) => unreachable!(),
                     };

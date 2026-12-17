@@ -252,7 +252,8 @@ pub enum Action {
     Dismiss(widget::Id),
     /// Shows one of the pane's other views instead.
     Layout(Layout),
-    /// Reads the list again: the poll, or the user.
+    /// Reads the list and the open page again: the poll, or Try again on
+    /// a list that couldn't be read.
     Refresh,
     /// Reads the open page again, not the list.
     RefreshPage,
@@ -1502,20 +1503,6 @@ impl<'a> View<'a> {
             self.shortcuts,
             Action::Filter,
         );
-        let refresh: Element<'a, Action> = if state.reading() {
-            crate::interaction::tooltip(
-                widget::container(crate::ui_controls::activity_spinner(
-                    14.0,
-                    design::muted_color,
-                ))
-                .center(Length::Fixed(design::PRIMARY_CONTROL_SIZE)),
-                "Reading candidates…",
-            )
-        } else {
-            icon_button(Icon::Refresh, "Read candidates again")
-                .on_press_maybe(self.gated(Action::Refresh))
-                .into()
-        };
         crate::ui_controls::pane_toolbar(
             design::title("Candidates").wrapping(iced::widget::text::Wrapping::None),
         )
@@ -1527,7 +1514,6 @@ impl<'a> View<'a> {
                 _ => Action::Layout(Layout::Candidates),
             }),
         )
-        .push(refresh)
         .spacing(space::S)
         .line_spacing(space::XS)
         .line_height(design::PRIMARY_CONTROL_SIZE)
@@ -2301,6 +2287,17 @@ impl State {
 
     pub fn page_mut(&mut self) -> Option<&mut Page> {
         self.page.as_mut()
+    }
+
+    /// The ticket the list read in flight will answer with.
+    pub fn reading_ticket(&self) -> Option<u64> {
+        self.reading
+    }
+
+    /// Makes the list `by` older than it is.
+    pub fn age_list(&mut self, by: std::time::Duration) {
+        let by = u64::try_from(by.as_millis()).unwrap_or(u64::MAX);
+        self.listed_ms = self.listed_ms.saturating_sub(by);
     }
 }
 

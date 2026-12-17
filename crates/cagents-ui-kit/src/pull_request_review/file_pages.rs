@@ -120,7 +120,9 @@ impl State {
                     .as_ref()
                     .is_some_and(|context| matches_context(&page, context))
                 {
-                    self.pages.error = Some("The viewer or pull request changed. Refresh to load consistent viewed marks.".into());
+                    self.pages.error = Some(
+                        "The viewer or pull request changed while loading viewed marks.".into(),
+                    );
                     return ActionTask::none();
                 }
                 // A reread page never advances pagination.
@@ -130,8 +132,7 @@ impl State {
                         .as_ref()
                         .is_some_and(|next| next == &cursor || self.pages.seen.contains(next))
                     {
-                        self.pages.error =
-                            Some("GitHub repeated a file cursor. Refresh to retry.".into());
+                        self.pages.error = Some("GitHub repeated a file cursor.".into());
                         return ActionTask::none();
                     }
                     self.pages.seen.insert(cursor.clone());

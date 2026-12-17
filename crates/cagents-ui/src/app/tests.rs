@@ -17726,6 +17726,105 @@ fn a_visible_pull_request_browser_refreshes_beside_the_focused_chat() {
     assert!(pane.review.browser_is_refreshing());
 }
 
+/// A pull request pane that comes into view, by scrolling, a change of
+/// channel or a dialog closing, reads what is due at once rather than at
+/// the next tick; one already in view, or one in an unfocused window, waits.
+#[test]
+fn a_pull_request_browser_coming_into_view_catches_up_at_once() {
+    let (mut app, _) = pull_request_test_app(&[]);
+    app.active_workspace = Some("/repo".into());
+    let (browser, _) = app.add_pull_requests_card("/repo".into());
+    let refreshing = |app: &Cagents| {
+        let Some(CardRuntime::PullRequests(pane)) = app.cards.get(&browser) else {
+            panic!("PR browser")
+        };
+        pane.review.browser_is_refreshing()
+    };
+    if let Some(CardRuntime::PullRequests(pane)) = app.cards.get_mut(&browser) {
+        crate::pull_request_review::test_support::ready_due_browser(&mut pane.review);
+    }
+    drop(app.new_native_chat(crate::agent::Provider::Codex, Some("/repo".into())));
+    app.refresh_ui.focused = true;
+    app.workspace.resize_viewport(600.0);
+    app.workspace.native_scroll(0.0, 600.0);
+    assert_ne!(
+        app.workspace.visibility(browser),
+        Some(VisibilityClass::Visible)
+    );
+    assert!(app.catch_up_panes_shown_again().is_none());
+    assert!(!refreshing(&app));
+
+    // Out of view in an unfocused window it waits for focus.
+    app.refresh_ui.focused = false;
+    app.workspace.resize_viewport(2400.0);
+    app.workspace.native_scroll(0.0, 2400.0);
+    assert_eq!(
+        app.workspace.visibility(browser),
+        Some(VisibilityClass::Visible)
+    );
+    assert!(app.catch_up_panes_shown_again().is_none());
+    assert!(!refreshing(&app));
+
+    app.refresh_ui.focused = true;
+    assert!(app.catch_up_panes_shown_again().is_some());
+    assert!(
+        refreshing(&app),
+        "the stale list is read as it comes into view"
+    );
+    assert!(
+        app.catch_up_panes_shown_again().is_none(),
+        "a pane already in view waits for its cadence"
+    );
+}
+
+/// Coming back to the window catches the Candidates view up at once when
+/// its list is older than its poll, instead of at the poll's first tick.
+#[test]
+fn the_candidates_view_catches_up_when_the_window_returns() {
+    use crate::candidates_ui::{Action, Listed};
+    let mut app = context_inspector_test_app(false);
+    let window = window::Id::RESERVED;
+    app.core.set_main_window_id(Some(window));
+    let focus = |app: &mut Cagents, focused| {
+        drop(app.update(Message::RefreshUi(refresh_ui::Action::Focused(
+            window, focused,
+        ))));
+    };
+    focus(&mut app, true);
+    drop(app.update(Message::RunCommand(
+        workspace_widget::GlobalShortcut::OpenCandidates,
+    )));
+    assert!(app.candidates_on_screen());
+    let answer = |app: &mut Cagents| {
+        let ticket = app
+            .candidates_ui
+            .reading_ticket()
+            .expect("a read in flight");
+        drop(app.update(Message::CandidatesUi(Action::Listed(
+            ticket,
+            Ok(Listed {
+                candidates: Vec::new(),
+                sessions: Vec::new(),
+                truncated: false,
+            }),
+        ))));
+        assert!(!app.candidates_ui.reading());
+    };
+    answer(&mut app);
+
+    // Away briefly: the list is still fresh, so nothing is read.
+    focus(&mut app, false);
+    focus(&mut app, true);
+    assert!(!app.candidates_ui.reading());
+
+    // Away for longer than the poll: it is read on return.
+    focus(&mut app, false);
+    app.candidates_ui.age_list(Duration::from_secs(16));
+    focus(&mut app, true);
+    assert!(app.candidates_ui.reading());
+    answer(&mut app);
+}
+
 #[test]
 fn pull_request_browser_expires_through_the_app_and_recovers_after_a_successful_read() {
     use crate::pull_request_review::{Action, test_support::browser_reply};
