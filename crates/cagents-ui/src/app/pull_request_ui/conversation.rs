@@ -70,7 +70,7 @@ impl<'a> Work<'a> {
         }
     }
 
-    fn is(&self, key: &WorkKey) -> bool {
+    pub(crate) fn is(&self, key: &WorkKey) -> bool {
         match (self, key) {
             (Self::PullRequest { row, .. }, WorkKey::PullRequest { repository, number }) => {
                 row.number == *number && row.repository.same_repository(repository)
@@ -92,7 +92,7 @@ impl<'a> Work<'a> {
     }
 
     /// The branch checked out in its worktree, when it has one here.
-    fn branch(self) -> Option<&'a str> {
+    pub(crate) fn branch(self) -> Option<&'a str> {
         match self {
             Self::PullRequest { worktree, .. } => worktree?.branch.as_deref(),
             Self::Worktree(worktree) => worktree.branch.as_deref(),
@@ -873,6 +873,12 @@ pub(crate) fn matches(work: &Work<'_>, query: &str) -> bool {
         || holds(&work.scope_label())
 }
 
+/// Whether `work` is one of the merged pull requests a long list folds
+/// away: any merged one but the work `shown`.
+pub(crate) fn folds(work: &Work<'_>, shown: Option<&WorkKey>) -> bool {
+    merged(work) && !shown.is_some_and(|key| work.is(key))
+}
+
 /// The rows a list of `work` draws. With a `query`, already lowercased,
 /// only the work it matches, folded or not, so a search finds merged pull
 /// requests too. Otherwise, when many have merged in a long list, they fold
@@ -892,7 +898,7 @@ pub(crate) fn entries<'w>(
             .map(|work| Entry::Work(*work))
             .collect();
     }
-    let folds = |work: &&Work<'_>| merged(work) && !shown.is_some_and(|key| work.is(key));
+    let folds = |work: &&Work<'_>| folds(work, shown);
     let count = work.iter().filter(folds).count();
     if count < FOLD_MERGED_AT || work.len() < FOLD_LIST_AT {
         return work.iter().map(|work| Entry::Work(*work)).collect();
@@ -983,8 +989,35 @@ pub(super) fn view<'a>(
     (children, after_shown)
 }
 
+/// The glyph of a way to copy pull requests.
+const fn copy_icon(format: CopyAs) -> Icon {
+    match format {
+        CopyAs::Branch => Icon::Branch,
+        _ => Icon::Copy,
+    }
+}
+
+/// The context menu copying the pull requests `copying` names in `card`'s
+/// Work list, one entry for each way to copy them.
+pub(crate) fn copy_menu(card: CardId, copying: Copying) -> Vec<widget::menu::Tree<Action>> {
+    let menu: Vec<MenuEntry> = CopyAs::ALL
+        .map(|format| MenuEntry {
+            label: Cow::Borrowed(format.many()),
+            icon: copy_icon(format),
+            action: Action::CopyPullRequests {
+                card,
+                copying: copying.clone(),
+                format: Some(format),
+            },
+            divided: false,
+            within: None,
+        })
+        .into();
+    menu_items(&menu)
+}
+
 /// The row `count` merged pull requests fold into, which lists them beneath
-/// it while `open`.
+/// it while `open`, and copies them from its menu.
 fn merged_row<'a>(card: CardId, count: usize, open: bool) -> Element<'a, Action> {
     let chevron = if open {
         Icon::ChevronDown
@@ -999,7 +1032,7 @@ fn merged_row<'a>(card: CardId, count: usize, open: bool) -> Element<'a, Action>
     .spacing(space::XS)
     .align_y(Alignment::Center)
     .width(Length::Fill);
-    crate::ui_controls::list_row(None, "")
+    let row = crate::ui_controls::list_row(None, "")
         .label(label)
         .icon_element(crate::ui_controls::pull_request_state_glyph(
             Some(crate::sidebar::WorktreePullRequestState::Merged),
@@ -1015,8 +1048,8 @@ fn merged_row<'a>(card: CardId, count: usize, open: bool) -> Element<'a, Action>
             if open { "shown" } else { "folded" }
         ))
         .dense()
-        .on_press(Action::ToggleMerged(card))
-        .into()
+        .on_press(Action::ToggleMerged(card));
+    crate::interaction::context_menu_lazy(row, move || copy_menu(card, Copying::Merged))
 }
 
 /// Why the list may be incomplete or out of date, when it may be.
@@ -1540,20 +1573,41 @@ fn work_row<'a>(
         candidate.map(|candidate| candidate.id),
         crate::device::selected().map(|device| device.name.as_str()),
     );
-    crate::interaction::context_menu_lazy(row, move || {
-        let mut entries = Vec::with_capacity(menu.len() + 1);
-        for entry in &menu {
-            if entry.divided {
-                entries.push(widget::menu::Item::Divider);
-            }
-            entries.push(widget::menu::Item::Button(
-                entry.label.clone().into_owned(),
-                Some(entry.icon.handle()),
-                MenuAction(&entry.action),
-            ));
+    crate::interaction::context_menu_lazy(row, move || menu_items(&menu))
+}
+
+/// `menu` as the context menu draws it, each run of entries `within` one
+/// submenu gathered into it.
+fn menu_items(menu: &[MenuEntry]) -> Vec<widget::menu::Tree<Action>> {
+    fn button(entry: &MenuEntry) -> widget::menu::Item<MenuAction<'_>, String> {
+        widget::menu::Item::Button(
+            entry.label.clone().into_owned(),
+            Some(entry.icon.handle()),
+            MenuAction(&entry.action),
+        )
+    }
+    let mut entries = Vec::with_capacity(menu.len() + 1);
+    let mut rest = menu;
+    while let Some(entry) = rest.first() {
+        if entry.divided {
+            entries.push(widget::menu::Item::Divider);
         }
-        widget::menu::items(&HashMap::new(), entries)
-    })
+        let Some(folder) = entry.within else {
+            entries.push(button(entry));
+            rest = &rest[1..];
+            continue;
+        };
+        let inside = rest
+            .iter()
+            .take_while(|entry| entry.within == Some(folder))
+            .count();
+        entries.push(widget::menu::Item::Folder(
+            folder.to_owned(),
+            rest[..inside].iter().map(button).collect(),
+        ));
+        rest = &rest[inside..];
+    }
+    widget::menu::items(&HashMap::new(), entries)
 }
 
 /// A Work row's second line: the lines changed, the files glyph and count,
@@ -1654,6 +1708,9 @@ struct MenuEntry {
     action: Action,
     /// Whether a rule sets it apart from the entries above it.
     divided: bool,
+    /// The submenu it is in, which the entries beside it that name the same
+    /// one share.
+    within: Option<&'static str>,
 }
 
 /// A menu entry's action, which the menu turns into its message as it is
@@ -1696,6 +1753,7 @@ fn menu_entries(
         icon,
         action,
         divided: false,
+        within: None,
     };
     let mut entries = Vec::with_capacity(8);
     if let Some(id) = candidate {
@@ -1713,17 +1771,22 @@ fn menu_entries(
             entries.push(item(
                 "Open in browser",
                 Icon::PopOut,
-                Action::OpenInBrowser(url.clone()),
-            ));
-            entries.push(item(
-                "Copy link",
-                Icon::Copy,
-                Action::Copy {
-                    text: url.into(),
-                    notice: format!("Copied the link to #{}", row.number),
-                },
+                Action::OpenInBrowser(url),
             ));
         }
+        // Each way to copy it, its branch among them, in one submenu.
+        entries.extend(CopyAs::ALL.map(|format| MenuEntry {
+            within: Some("Copy"),
+            ..item(
+                format.one(),
+                copy_icon(format),
+                Action::CopyPullRequests {
+                    card,
+                    copying: Copying::One(work.key()),
+                    format: Some(format),
+                },
+            )
+        }));
     }
     if let Some(path) = work.worktree() {
         let divided = !entries.is_empty();
@@ -1738,7 +1801,7 @@ fn menu_entries(
                 },
             )
         });
-        if let Some(branch) = work.branch() {
+        if let Some(branch) = work.branch().filter(|_| work.pull_request().is_none()) {
             entries.push(item(
                 "Copy branch",
                 Icon::Branch,
@@ -1763,6 +1826,7 @@ fn menu_entries(
             icon: Icon::OpenFolder,
             action: Action::OpenFolder(path.to_path_buf()),
             divided: false,
+            within: None,
         });
     }
     entries
@@ -3462,22 +3526,33 @@ mod tests {
         assert_eq!(open_label(7, false), "Open #7 in browser");
     }
 
-    /// A row's menu opens and links its pull request, then shows, copies and
-    /// opens its worktree; it offers only what the row has.
+    /// A row's menu opens its pull request and copies it each way, then
+    /// shows, copies and opens its worktree; it offers only what the row
+    /// has.
     #[test]
     fn a_rows_menu_offers_what_the_row_has() {
-        fn labels(entries: &[MenuEntry]) -> Vec<&str> {
+        fn labels(entries: &[MenuEntry]) -> Vec<String> {
             entries
                 .iter()
                 .flat_map(|entry| {
                     entry
                         .divided
-                        .then_some("—")
+                        .then(|| "—".to_owned())
                         .into_iter()
-                        .chain([entry.label.as_ref()])
+                        .chain([match entry.within {
+                            Some(folder) => format!("{folder} › {}", entry.label),
+                            None => entry.label.to_string(),
+                        }])
                 })
                 .collect()
         }
+        const COPIES: [&str; 5] = [
+            "Copy › Number",
+            "Copy › Link",
+            "Copy › Markdown link",
+            "Copy › Title and link",
+            "Copy › Branch name",
+        ];
         let card = CardId::new();
         let pull_request = row(9, Relation::Created);
         let mut checked_out = worktree("/repo/fix-cache", Some(9));
@@ -3487,19 +3562,12 @@ mod tests {
             worktree: Some(&checked_out),
         };
         let entries = menu_entries(card, work, true, None, None);
-        assert_eq!(
-            labels(&entries),
-            [
-                "Review pull request",
-                "Open in browser",
-                "Copy link",
-                "—",
-                "Show changes",
-                "Copy branch",
-                "Copy path",
-                "Open folder",
-            ]
-        );
+        let expected: Vec<&str> = ["Review pull request", "Open in browser"]
+            .into_iter()
+            .chain(COPIES)
+            .chain(["—", "Show changes", "Copy path", "Open folder"])
+            .collect();
+        assert_eq!(labels(&entries), expected, "its branch is copied with it");
         let action = |label: &str| {
             entries
                 .iter()
@@ -3511,12 +3579,13 @@ mod tests {
             Some(Action::Open { number: 9, .. })
         ));
         assert!(matches!(
-            action("Copy link"),
-            Some(Action::Copy { text, .. }) if text == "https://github.com/me/repo/pull/9"
+            action("Link"),
+            Some(Action::CopyPullRequests {
+                card: copied,
+                copying: Copying::One(key),
+                format: Some(CopyAs::Link),
+            }) if copied == card && key == work.key()
         ));
-        assert!(
-            matches!(action("Copy branch"), Some(Action::Copy { text, .. }) if text == "fix/cache")
-        );
         assert!(matches!(
             action("Copy path"),
             Some(Action::Copy { text, .. }) if text == "/repo/fix-cache"
@@ -3535,10 +3604,23 @@ mod tests {
             row: &pull_request,
             worktree: None,
         };
+        let expected: Vec<&str> = ["Open in browser"].into_iter().chain(COPIES).collect();
         assert_eq!(
             labels(&menu_entries(card, elsewhere, false, None, None)),
-            ["Open in browser", "Copy link"]
+            expected
         );
+        // A worktree with no pull request copies its branch on its own.
+        let mut notes = worktree("/repo/notes", None);
+        notes.branch = Some("docs/notes".into());
+        let entries = menu_entries(card, Work::Worktree(&notes), false, None, None);
+        assert_eq!(
+            labels(&entries),
+            ["Show changes", "Copy branch", "Copy path", "Open folder"]
+        );
+        assert!(matches!(
+            &entries[1].action,
+            Action::Copy { text, .. } if text == "docs/notes"
+        ));
         // A worktree on a detached head has no branch to copy.
         let mut detached = worktree("/repo/notes", None);
         detached.branch = None;

@@ -8,6 +8,7 @@
 use super::*;
 
 mod conversation;
+mod copy;
 mod memory;
 
 pub(super) use memory::Memory as PullRequestMemory;
@@ -16,7 +17,12 @@ use memory::can_label_links;
 pub(super) use conversation::{Phase as WorkPhase, WorkKey};
 // The inspected conversation's chats label their links from the same list.
 pub(super) use conversation::Watch as ConversationWatch;
+pub(super) use conversation::copy_menu;
 pub(super) use conversation::watch_retry_delay;
+pub(super) use copy::{CopyAs, Copying};
+
+/// How long the Work header's copy button says it copied.
+const COPIED_SHOWN: Duration = Duration::from_millis(1500);
 
 #[derive(Debug, Clone)]
 pub enum Action {
@@ -47,6 +53,19 @@ pub enum Action {
     Copy {
         text: String,
         notice: String,
+    },
+    /// Put `card`'s pull requests that `copying` names on the clipboard,
+    /// `format`, or as the settings choose.
+    CopyPullRequests {
+        card: CardId,
+        copying: Copying,
+        format: Option<CopyAs>,
+    },
+    /// The Work header's copy button stops saying it copied, unless it
+    /// copied again since `at`.
+    CopySettled {
+        card: CardId,
+        at: Instant,
     },
     /// Open a row's worktree in the file manager, or in a device window,
     /// in the device's files.
@@ -260,6 +279,9 @@ pub struct State {
     /// The worktree a pane's press asked to review before its changes were
     /// read, so they open once they are.
     unread_review: Option<(CardId, ActiveWorktreeKey)>,
+    /// The pane whose Work header copied its pull requests, and when, while
+    /// its copy button says so.
+    copied: Option<(CardId, Instant)>,
 }
 
 impl State {
@@ -469,6 +491,45 @@ impl Cagents {
                 self.status = Some(TransientNotice::success(notice));
                 iced::clipboard::write(text)
             }
+            Action::CopyPullRequests {
+                card,
+                copying,
+                format,
+            } => {
+                let format =
+                    format.unwrap_or_else(|| self.settings.pull_request_copy_format.into());
+                let header = copying == Copying::Work;
+                let Some((text, notice)) = self.copy_pull_requests(card, &copying, format) else {
+                    self.status = Some(TransientNotice::warning(match format {
+                        CopyAs::Branch => "GitHub hasn't named a branch for these pull requests",
+                        _ => "No pull requests to copy",
+                    }));
+                    return Task::none();
+                };
+                chat_ui::invalidate_copy_intent();
+                self.status = Some(TransientNotice::success(notice));
+                let written = iced::clipboard::write(text);
+                if !header {
+                    return written;
+                }
+                // The header's button shows it copied for a moment, as the
+                // chat's copy buttons do.
+                let at = Instant::now();
+                self.pull_request_inspector.copied = Some((card, at));
+                Task::batch([
+                    written,
+                    cosmic::task::future(async move {
+                        tokio::time::sleep(COPIED_SHOWN).await;
+                        Message::PullRequestUi(Action::CopySettled { card, at })
+                    }),
+                ])
+            }
+            Action::CopySettled { card, at } => {
+                self.pull_request_inspector
+                    .copied
+                    .take_if(|copied| *copied == (card, at));
+                Task::none()
+            }
             // A device window's worktree is on the device, where this
             // computer's file manager can't reach.
             Action::OpenFolder(path) if crate::device::is_remote() => {
@@ -538,6 +599,70 @@ impl Cagents {
                 })?
                 .changed_files
         })
+    }
+
+    /// The head branch of `row` the project's own GitHub read names, for a
+    /// pull request checked out nowhere here.
+    fn pull_request_branch(&self, row: &crate::work::ConversationPullRequest) -> Option<&str> {
+        self.github_availability.values().find_map(|availability| {
+            let GitHubAvailability::Ready {
+                repository_key,
+                pull_requests,
+                ..
+            } = availability
+            else {
+                return None;
+            };
+            if !repository_key.same_repository(&row.repository) {
+                return None;
+            }
+            pull_requests
+                .iter()
+                .map(|(pull_request, _)| pull_request)
+                .find(|pull_request| pull_request.number == row.number)
+                .map(|pull_request| pull_request.head_ref_name.as_str())
+                .filter(|branch| !branch.is_empty())
+        })
+    }
+
+    /// What copying the pull requests `copying` names in `card`'s Work list
+    /// `format` puts on the clipboard, with the notice saying so.
+    fn copy_pull_requests(
+        &self,
+        card: CardId,
+        copying: &Copying,
+        format: CopyAs,
+    ) -> Option<(String, String)> {
+        let conversation = self.pull_request_inspector.conversation(card)?;
+        let here = self.inspected_here(card);
+        let openable = |path: &std::path::Path| self.lists_worktree(path);
+        let work = conversation.work(here.as_deref(), &openable);
+        let shown = self.work_summary(card).shown;
+        let query = self.work_query(card);
+        let rows: Vec<copy::Copied<'_>> = work
+            .iter()
+            .filter(|work| match copying {
+                Copying::Work => query
+                    .as_deref()
+                    .is_none_or(|query| conversation::matches(work, query)),
+                Copying::Merged => conversation::folds(work, shown.as_ref()),
+                Copying::One(key) => work.is(key),
+            })
+            .filter_map(|work| {
+                let row = work.pull_request()?;
+                Some(copy::Copied {
+                    repository: &row.repository,
+                    number: row.number,
+                    url: row.url(),
+                    title: row
+                        .pull_request
+                        .as_ref()
+                        .map(|pull_request| pull_request.title.as_str()),
+                    branch: work.branch().or_else(|| self.pull_request_branch(row)),
+                })
+            })
+            .collect();
+        copy::clip(&rows, format)
     }
 
     /// Opens `key`'s work where it is reviewed, as its row's press does: a
@@ -998,6 +1123,25 @@ impl Cagents {
             .filter(|query| !query.is_empty())
     }
 
+    /// Whether `card`'s Work list holds a pull request to copy.
+    pub(super) fn copies_work(&self, card: CardId) -> bool {
+        self.pull_request_inspector
+            .conversation(card)
+            .is_some_and(|conversation| {
+                conversation
+                    .rows()
+                    .iter()
+                    .any(|row| row.relation.worked_on())
+            })
+    }
+
+    /// Whether `card`'s Work header copy button just copied.
+    pub(super) fn work_copied(&self, card: CardId) -> bool {
+        self.pull_request_inspector
+            .copied
+            .is_some_and(|(copied, _)| copied == card)
+    }
+
     /// Whether `card`'s Work search is open.
     pub(super) fn work_search_open(&self, card: CardId) -> bool {
         self.pull_request_inspector.searches.contains_key(&card)
@@ -1213,6 +1357,85 @@ mod tests {
             }),
             first,
         })
+    }
+
+    /// The Work header copies every pull request listed, or those its
+    /// search finds, as the settings choose; a row's menu copies that row's
+    /// the way it names. Only the header's button shows it copied.
+    #[test]
+    fn copying_takes_the_pull_requests_it_names() {
+        let (
+            mut app,
+            Panes {
+                conversation, chat, ..
+            },
+        ) = conversation_app();
+        app.sync_pull_request_inspector();
+        let rows = [(4, Relation::Created), (5, Relation::Pushed)];
+        drop(app.handle_pull_request_ui(listed(conversation, 1, &rows, true)));
+        let copy = |app: &Cagents, copying, format| {
+            app.copy_pull_requests(chat, &copying, format)
+                .map(|(text, _)| text)
+        };
+        let mut all: Vec<String> = copy(&app, Copying::Work, CopyAs::Number)
+            .unwrap()
+            .split(' ')
+            .map(str::to_owned)
+            .collect();
+        all.sort();
+        assert_eq!(all, ["#4", "#5"]);
+        let five = WorkKey::PullRequest {
+            repository: GitHubRepoKey::new("listed-inspector.invalid", None, "o", "r").unwrap(),
+            number: 5,
+        };
+        assert_eq!(
+            copy(&app, Copying::One(five.clone()), CopyAs::Markdown).as_deref(),
+            Some("[#5](https://listed-inspector.invalid/o/r/pull/5)"),
+            "a row GitHub hasn't answered for links to its address"
+        );
+        assert_eq!(
+            copy(&app, Copying::Merged, CopyAs::Number),
+            None,
+            "none merged"
+        );
+
+        drop(app.handle_pull_request_ui(Action::SearchWorkInput {
+            card: chat,
+            query: "#4".into(),
+        }));
+        assert_eq!(
+            copy(&app, Copying::Work, CopyAs::Number).as_deref(),
+            Some("#4")
+        );
+
+        app.settings.pull_request_copy_format = crate::settings::PullRequestCopyFormat::Link;
+        drop(app.handle_pull_request_ui(Action::CopyPullRequests {
+            card: chat,
+            copying: Copying::One(five),
+            format: None,
+        }));
+        assert!(
+            !app.work_copied(chat),
+            "a row's copy says so in a notice only"
+        );
+        assert_eq!(
+            app.status.as_ref().map(|notice| notice.message.as_str()),
+            Some("Copied the link to #5")
+        );
+        drop(app.handle_pull_request_ui(Action::CopyPullRequests {
+            card: chat,
+            copying: Copying::Work,
+            format: None,
+        }));
+        assert!(app.work_copied(chat));
+        let (_, at) = app.pull_request_inspector.copied.unwrap();
+        drop(app.handle_pull_request_ui(Action::CopySettled {
+            card: chat,
+            at: at - Duration::from_millis(1),
+        }));
+        assert!(app.work_copied(chat), "an earlier copy's timer leaves it");
+        drop(app.handle_pull_request_ui(Action::CopySettled { card: chat, at }));
+        assert!(!app.work_copied(chat));
     }
 
     #[test]
