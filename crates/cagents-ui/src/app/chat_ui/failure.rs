@@ -1890,6 +1890,25 @@ impl Runtime {
         heading_mark(incident.kind, !cleared && current, false)
     }
 
+    /// Whether a timeline notice has anything to disclose beyond the `summary`
+    /// already shown inline: a reason, a shortened child preview, or raw
+    /// diagnostic text that differs from `summary`.
+    fn notice_has_details(&self, incident: &Incident, summary: &str) -> bool {
+        if incident.explained {
+            return false;
+        }
+        if incident.reason.is_some() {
+            return true;
+        }
+        if self.failure_originals_retained(&incident.key).is_some() {
+            return true;
+        }
+        let summary = summary.trim();
+        self.diagnostic_sources(incident)
+            .filter_map(|source| self.failure_source(source))
+            .any(|text| text.trim() != summary)
+    }
+
     /// A notice as a line of the timeline, read in order with the work
     /// around it: its mark, what happened and, where there is something to
     /// do, what. Pressing it shows the details it has.
@@ -1900,8 +1919,8 @@ impl Runtime {
         cleared: bool,
         line: Line,
     ) -> Element<'static, Message> {
-        let open = self.failure_ui.expanded.contains(&incident.key);
-        let expandable = !incident.explained;
+        let expandable = self.notice_has_details(incident, &summary);
+        let open = expandable && self.failure_ui.expanded.contains(&incident.key);
         let mut words: Vec<Element<'static, Message>> = vec![
             design::transcript(summary.clone())
                 .width(Length::Fill)
@@ -3799,5 +3818,93 @@ mod tests {
             next.busy = false;
         });
         assert_eq!(runtime.failures, vec![first_note]);
+    }
+
+    #[test]
+    fn single_line_notice_matching_raw_diagnostic_is_not_expandable() {
+        use iced::advanced::{Layout, layout, widget::Tree};
+        use iced_accessibility::accesskit::Role;
+
+        let renderer = crate::app::tests::headless_renderer();
+        let limits = layout::Limits::new(iced::Size::ZERO, iced::Size::new(480.0, 800.0));
+
+        let button_labels = |runtime: &Runtime, incident: &Incident| -> Vec<String> {
+            let mut element = runtime.failure_view(incident);
+            let mut tree = Tree::new(element.as_widget());
+            let node = element
+                .as_widget_mut()
+                .layout(&mut tree, &renderer, &limits);
+            let accessible = element.as_widget().a11y_nodes(
+                Layout::new(&node),
+                &tree,
+                iced::mouse::Cursor::Unavailable,
+            );
+            accessible
+                .root()
+                .iter()
+                .chain(accessible.children())
+                .filter(|node| node.node().role() == Role::Button)
+                .filter_map(|node| node.node().label().map(str::to_owned))
+                .collect()
+        };
+
+        // Plain single-line uncategorized error (even with both Note and Local
+        // sources repeating the identical text) has nothing beyond its inline
+        // summary, so it shows no expand toggle and no redundant Copy details.
+        let plain = "No newer cached transcript is available";
+        let (mut runtime, _handle) = live_runtime(
+            Provider::Claude,
+            vec![text("prompt-1", chat::Role::User, "Hello")],
+        );
+        runtime.note(plain.into());
+        runtime.error = Some(plain.into());
+        runtime.refresh_failure_ui();
+        assert_eq!(runtime.failure_ui.incidents.len(), 1);
+        let key = runtime.failure_ui.incidents[0].key.clone();
+        assert!(!runtime.notice_has_details(&runtime.failure_ui.incidents[0], plain));
+        assert!(button_labels(&runtime, &runtime.failure_ui.incidents[0]).is_empty());
+        // Even if expanded state somehow contains the key, no redundant drawer renders.
+        runtime.failure_ui.expanded.edit().insert(key.clone());
+        runtime.cache_failure_preview(&key);
+        assert!(button_labels(&runtime, &runtime.failure_ui.incidents[0]).is_empty());
+
+        // Notices with distinct raw diagnostics remain expandable and offer
+        // Copy details when opened.
+        let cases = [
+            "First line failed\nSecond line with trace id req_123".to_owned(),
+            "API Error: 500 Upstream gateway timed out".to_owned(),
+            "x".repeat(200),
+            r#"{"error":"structured_failure"}"#.to_owned(),
+        ];
+        for raw in cases {
+            let (mut runtime, handle) = live_runtime(
+                Provider::Claude,
+                vec![text("prompt-1", chat::Role::User, "Hello")],
+            );
+            publish_error(&mut runtime, &handle, &raw);
+            assert_eq!(runtime.failure_ui.incidents.len(), 1);
+            let incident = &runtime.failure_ui.incidents[0];
+            let key = incident.key.clone();
+            let summary = incident.summary.clone();
+            assert!(
+                runtime.notice_has_details(incident, &summary),
+                "distinct diagnostic must stay expandable: {raw}"
+            );
+            let collapsed_buttons = button_labels(&runtime, incident);
+            assert_eq!(
+                collapsed_buttons.len(),
+                1,
+                "collapsed expandable notice must expose its toggle button: {raw}"
+            );
+            runtime.failure_ui.expanded.edit().insert(key.clone());
+            runtime.cache_failure_preview(&key);
+            let expanded_buttons = button_labels(&runtime, &runtime.failure_ui.incidents[0]);
+            assert!(
+                expanded_buttons
+                    .iter()
+                    .any(|label| label.starts_with("Copy original diagnostics for ")),
+                "expanded notice must expose Copy details: {raw}, got {expanded_buttons:?}"
+            );
+        }
     }
 }

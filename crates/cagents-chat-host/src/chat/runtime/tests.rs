@@ -4045,6 +4045,172 @@ fn a_failed_fill_is_not_shown_or_retried_but_the_readers_request_is() {
     assert_eq!(window.error.as_deref(), Some("history refused"));
     handle.close().unwrap();
 }
+
+#[test]
+fn at_edge_pagination_is_idempotent_without_asking_the_provider_or_failing() {
+    struct EdgeFixture {
+        has_earlier: bool,
+        asked: Arc<std::sync::atomic::AtomicUsize>,
+    }
+    impl Adapter for EdgeFixture {
+        fn initialize(&mut self) -> Result<Step, String> {
+            Ok(Step {
+                events: vec![
+                    Event::Ready(true),
+                    Event::History {
+                        items: vec![text("older", "older"), text("newer", "newer")],
+                        has_earlier: self.has_earlier,
+                        unfetched: None,
+                    },
+                ],
+                ..Step::default()
+            })
+        }
+        fn command(&mut self, command: Command) -> Result<Step, String> {
+            self.asked.fetch_add(1, Ordering::SeqCst);
+            match command {
+                Command::LoadEarlier if self.has_earlier => {
+                    self.has_earlier = false;
+                    Ok(Step {
+                        events: vec![Event::History {
+                            items: vec![text("oldest", "oldest")],
+                            has_earlier: false,
+                            unfetched: None,
+                        }],
+                        ..Step::default()
+                    })
+                }
+                Command::LoadLater => Err("Newer history is served by the transcript cache".into()),
+                _ => Err(format!("unexpected provider command: {command:?}")),
+            }
+        }
+        fn receive(&mut self, _: Value) -> Result<Step, String> {
+            Ok(Step::default())
+        }
+    }
+
+    for exited in [false, true] {
+        // Already at both edges (has_earlier = false, has_later = false):
+        // LoadLater and LoadEarlier both succeed idempotently without replacing
+        // the window, setting an error, or asking the provider adapter.
+        let spec = ProcessSpec {
+            stdout_noise: None,
+            followed: false,
+            execution: None,
+            messages: None,
+            unset_environment: Default::default(),
+            transport: TransportSpec::JsonLines,
+            program: if exited { "/bin/true" } else { "/bin/cat" }.into(),
+            arguments: Vec::new(),
+            working_directory: std::env::temp_dir(),
+            environment: BTreeMap::new(),
+        };
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let notifications = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut adapter: Box<dyn Adapter> = Box::new(EdgeFixture {
+            has_earlier: false,
+            asked: Arc::clone(&asked),
+        });
+        let mut initial = adapter.initialize().unwrap();
+        let store = preflight(&spec, &mut initial).unwrap();
+        let notified = Arc::clone(&notifications);
+        let handle = LocalHandle::start(spec, adapter, initial, store, None, move |update| {
+            if matches!(update, Update::Presentation) {
+                notified.fetch_add(1, Ordering::SeqCst);
+            }
+        })
+        .unwrap();
+        handle.set_visible(true);
+        if exited {
+            until(&handle, |snapshot| snapshot.exited && handle.is_completed());
+        } else {
+            until(&handle, |snapshot| snapshot.ready);
+        }
+        let before = handle.snapshot(None).unwrap();
+        assert!(!before.has_earlier);
+        assert!(!before.has_later);
+        assert!(before.error.is_none());
+
+        for command in [Command::LoadLater, Command::LoadEarlier] {
+            let prev = handle.snapshot(None).unwrap();
+            let before_notifications = notifications.load(Ordering::SeqCst);
+            handle
+                .command(command.clone())
+                .unwrap_or_else(|error| panic!("exited={exited} {command:?} failed: {error}"));
+            let after = handle.snapshot(None).unwrap();
+            assert!(
+                after.generation > prev.generation,
+                "exited={exited} {command:?} must bump generation so stale UI snapshots refresh"
+            );
+            assert_eq!(after.items, prev.items);
+            assert!(after.error.is_none());
+            assert_eq!(
+                asked.load(Ordering::SeqCst),
+                0,
+                "exited={exited} {command:?} at edge must never ask the provider adapter"
+            );
+            if exited {
+                assert!(
+                    notifications.load(Ordering::SeqCst) > before_notifications,
+                    "exited {command:?} at edge must notify presentation"
+                );
+            }
+        }
+        handle.close().unwrap();
+
+        // With provider_earlier = true: live actor still asks the provider
+        // adapter once, then becomes an idempotent no-op once exhausted;
+        // exited actor still refuses LoadEarlier so the user is asked to resume.
+        let spec = ProcessSpec {
+            stdout_noise: None,
+            followed: false,
+            execution: None,
+            messages: None,
+            unset_environment: Default::default(),
+            transport: TransportSpec::JsonLines,
+            program: if exited { "/bin/true" } else { "/bin/cat" }.into(),
+            arguments: Vec::new(),
+            working_directory: std::env::temp_dir(),
+            environment: BTreeMap::new(),
+        };
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut adapter: Box<dyn Adapter> = Box::new(EdgeFixture {
+            has_earlier: true,
+            asked: Arc::clone(&asked),
+        });
+        let mut initial = adapter.initialize().unwrap();
+        let store = preflight(&spec, &mut initial).unwrap();
+        let handle = LocalHandle::start(spec, adapter, initial, store, None, |_| {}).unwrap();
+        if exited {
+            until(&handle, |snapshot| snapshot.exited && handle.is_completed());
+            // LoadLater at the live end is still a no-op even when earlier
+            // history exists on the provider.
+            handle.command(Command::LoadLater).unwrap();
+            assert_eq!(asked.load(Ordering::SeqCst), 0);
+            // LoadEarlier with uncached provider history still asks to resume.
+            assert!(handle.command(Command::LoadEarlier).is_err());
+        } else {
+            until(&handle, |snapshot| snapshot.ready);
+            // Prime the window so store.cached_earlier is computed.
+            let initial_snapshot = handle.snapshot(None).unwrap();
+            assert!(initial_snapshot.has_earlier);
+            // LoadLater at the live end never falls through to the adapter.
+            handle.command(Command::LoadLater).unwrap();
+            assert_eq!(asked.load(Ordering::SeqCst), 0);
+            // LoadEarlier asks the provider when provider_earlier is true.
+            handle.command(Command::LoadEarlier).unwrap();
+            assert_eq!(asked.load(Ordering::SeqCst), 1);
+            let loaded = handle.snapshot(None).unwrap();
+            assert!(!loaded.has_earlier);
+            assert_eq!(loaded.items[0].id, "oldest");
+            // Now at the very start: a racing LoadEarlier is a clean no-op.
+            handle.command(Command::LoadEarlier).unwrap();
+            assert_eq!(asked.load(Ordering::SeqCst), 1);
+            assert!(handle.snapshot(None).unwrap().error.is_none());
+        }
+        handle.close().unwrap();
+    }
+}
 impl Adapter for Echo {
     fn initialize(&mut self) -> Result<Step, String> {
         Ok(Step {

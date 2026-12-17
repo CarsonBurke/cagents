@@ -1851,8 +1851,8 @@ impl LocalHandle {
                 Command::LoadEarlier | Command::LoadLater | Command::Refresh | Command::Seek { .. }
             )
         {
-            let cached = page_command(&self.0.store, &command).map_err(Rejection::Refused)?;
-            if command == Command::LoadEarlier && !cached {
+            let outcome = page_command(&self.0.store, &command).map_err(Rejection::Refused)?;
+            if command == Command::LoadEarlier && outcome == store::PageResult::AskProvider {
                 return Err(Rejection::Refused("Earlier cached history is exhausted; the exited provider must be explicitly resumed to load more".into()));
             }
             self.0
@@ -5585,13 +5585,19 @@ impl Actor {
                 Command::LoadEarlier | Command::LoadLater | Command::Refresh | Command::Seek { .. }
             ) {
                 match page_command(&self.store, &command) {
-                    Ok(cached) => {
+                    Ok(store::PageResult::Cached) => {
                         self.touch();
-                        if cached {
-                            self.apply(Event::HistoryRecovered);
-                            let _ = reply.send(Ok(()));
-                            continue;
-                        }
+                        self.apply(Event::HistoryRecovered);
+                        let _ = reply.send(Ok(()));
+                        continue;
+                    }
+                    Ok(store::PageResult::AlreadyAtEdge) => {
+                        self.touch();
+                        let _ = reply.send(Ok(()));
+                        continue;
+                    }
+                    Ok(store::PageResult::AskProvider) => {
+                        self.touch();
                         // An earlier page asked for to fill the window is
                         // still on its way, and it answers the reader too:
                         // a second request would be refused as a second load.
@@ -7231,7 +7237,7 @@ fn release_idle_frame_buffer(buffer: &mut Vec<u8>) -> bool {
     true
 }
 
-fn page_command(store: &Mutex<Store>, command: &Command) -> Result<bool, String> {
+fn page_command(store: &Mutex<Store>, command: &Command) -> Result<store::PageResult, String> {
     let mut store = store.lock().unwrap_or_else(|p| p.into_inner());
     match command {
         Command::LoadEarlier => store.earlier(),
@@ -7239,9 +7245,9 @@ fn page_command(store: &Mutex<Store>, command: &Command) -> Result<bool, String>
         Command::Seek { index } => store.seek(*index),
         Command::Refresh => {
             store.latest();
-            Ok(false)
+            Ok(store::PageResult::AskProvider)
         }
-        _ => Ok(false),
+        _ => Ok(store::PageResult::AskProvider),
     }
 }
 fn reserve_frame(bytes: &mut Vec<u8>, additional: usize) -> Result<(), String> {
