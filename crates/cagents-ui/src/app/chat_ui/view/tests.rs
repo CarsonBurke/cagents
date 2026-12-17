@@ -17260,8 +17260,26 @@ fn flat_single_finished_command_with_streaming_trailing_thought_renders_flat_and
 fn a_message_without_a_summary_previews_what_it_says() {
     use chat::DeliveryKind::*;
     let body = "Update from the review. Findings:\n\n- No implementation bugs.\n- The gate tracks **critic** error.";
+    let content = ItemContent::Delivery {
+        kind: Message,
+        from: "Coordinate the gate study".into(),
+        sender: "1a2b3c4d".into(),
+        summary: String::new(),
+        body: body.into(),
+    };
+    let preview = super::super::coordination::delivery_preview(&content);
+    assert_eq!(
+        preview.as_deref(),
+        Some(
+            "Update from the review. Findings: • No implementation bugs. • The gate tracks critic error."
+        )
+    );
+    let preview = preview.as_deref();
+    let line = |title: &str, summary: &str, body: &str| {
+        delivery_message_line(Message, title, summary, body, preview)
+    };
     let Some(disclosure::Headline::Line { text, kept }) =
-        delivery_message_line(Message, "Message from Coordinate the gate study", "", body)
+        line("Message from Coordinate the gate study", "", body)
     else {
         panic!("a message row previews its body");
     };
@@ -17270,18 +17288,40 @@ fn a_message_without_a_summary_previews_what_it_says() {
         text,
         "Message from Coordinate the gate study: Update from the review. Findings: • No implementation bugs. • The gate tracks critic error."
     );
+    // A long name gives way as a sent message's recipient does.
+    let long = format!("Message from {}", "Gate study ".repeat(6));
+    let Some(disclosure::Headline::Line { kept, .. }) = line(&long, "", body) else {
+        panic!("a long sender's row previews too");
+    };
+    assert!(kept.chars().count() <= "Message from ".len() + 33, "{kept}");
     // A summary the body repeats is no summary.
-    assert!(delivery_message_line(Message, "Message from tester", body, body).is_some());
+    assert!(line("Message from tester", body, body).is_some());
     // A summary the sender wrote already follows the name.
+    assert!(line("Message from tester: CI is down", "CI is down", body).is_none());
     assert!(
-        delivery_message_line(
-            Message,
-            "Message from tester: CI is down",
-            "CI is down",
-            body
-        )
-        .is_none()
+        delivery_message_line(Report, "Agent \"Review\" finished", "", body, preview).is_none()
     );
-    assert!(delivery_message_line(Report, "Agent \"Review\" finished", "", body).is_none());
-    assert!(delivery_message_line(Message, "Message from tester", "", "  \n").is_none());
+    assert!(delivery_message_line(Message, "Message from tester", "", "  ", None).is_none());
+    let blank = ItemContent::Delivery {
+        kind: Message,
+        from: "tester".into(),
+        sender: String::new(),
+        summary: String::new(),
+        body: "  \n".into(),
+    };
+    assert_eq!(super::super::coordination::delivery_preview(&blank), None);
+}
+
+#[test]
+fn only_a_cagents_sender_opens_as_a_session() {
+    use chat::DeliveryKind::*;
+    assert_eq!(
+        delivery_sender_session(Message, "1a2b3c4d"),
+        Some("1a2b3c4d")
+    );
+    // A Claude teammate's task ID, a name, a report's agent and a batch.
+    assert_eq!(delivery_sender_session(Message, "a1892b93e88999a7d"), None);
+    assert_eq!(delivery_sender_session(Message, "tester12"), None);
+    assert_eq!(delivery_sender_session(Report, "1a2b3c4d"), None);
+    assert_eq!(delivery_sender_session(Message, ""), None);
 }

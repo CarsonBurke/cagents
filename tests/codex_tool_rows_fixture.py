@@ -521,10 +521,18 @@ class CodexToolRowsFixture(unittest.TestCase):
             [listed] = later.request({"id": 10, "method": "thread/turns/list", "params": {
                 "threadId": played.thread}}, str(home))
             self.assertEqual(said(listed["result"]["data"]), list(reversed(answers)))
-            # Without it, only the last turn comes back, as before.
+            # Without it, only the last turn comes back, as before, and a
+            # thread keeps no earlier turns.
             Path(home, "fixture-thread-history").unlink()
             [last] = PEER["Scenario"]().request(resume, str(home))
             self.assertEqual(said(last["result"]["initialTurnsPage"]["data"]), answers[1:])
+            Path(home, "fixture-turn.json").write_text(json.dumps(
+                {"name": "History", "items": [], "answer": "Third answer."}))
+            for reply in played.request({"id": 11, "method": "turn/start", "params": {
+                    "threadId": played.thread}}, str(home)):
+                if "_sleep" not in reply:
+                    played.observe(reply)
+            self.assertEqual(len(played.earlier), 1, "only turns kept while it asked")
 
     def test_a_finished_turn_is_appended_to_the_rollout_with_its_edits(self):
         import json

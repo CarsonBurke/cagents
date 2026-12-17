@@ -531,8 +531,10 @@ class Scenario:
             save_state(self.home, self.state())
 
     def _set_latest(self, turn):
-        """`turn` as the main thread's latest, keeping the one it follows."""
-        if self.latest and self.latest["id"] != turn["id"]:
+        """`turn` as the main thread's latest, keeping the one it follows
+        where CODEX_HOME/fixture-thread-history asks for every turn."""
+        if self.latest and self.latest["id"] != turn["id"] and self.home \
+                and (Path(self.home) / "fixture-thread-history").is_file():
             self.earlier.append(self.latest)
         self.latest = copy.deepcopy(turn)
 

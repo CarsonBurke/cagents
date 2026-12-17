@@ -435,15 +435,44 @@ pub struct Submit {
 /// key can claim to carry a message.
 pub const MESSAGE_RUN_KEY: &str = "cagents-message:";
 
+/// Prefixes the idempotency key of a run an agent session gave an agent it
+/// started, followed by that session's ID: `cagents-owner:SESSION:KEY`. The
+/// daemon writes it when it accepts the run, where it knows who asked, so
+/// the run is delivered as that session's message rather than as the
+/// person's words. Clients cannot use it, as with [`MESSAGE_RUN_KEY`].
+pub const OWNER_RUN_KEY: &str = "cagents-owner:";
+
+/// The key a run `session` asked for is kept under: the session, then the
+/// caller's own `key`, or its digest where the two would not fit in a key.
+/// The same request always maps to the same key, so a retry finds its run.
+pub fn owner_run_key(session: TerminalId, key: &str) -> String {
+    use sha2::Digest as _;
+    let keyed = format!("{OWNER_RUN_KEY}{session}:{key}");
+    if keyed.len() <= 256 {
+        return keyed;
+    }
+    let digest = sha2::Sha256::digest(key.as_bytes());
+    let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+    format!("{OWNER_RUN_KEY}{session}:sha256:{hex}")
+}
+
+/// The session whose message a run is, from its key; see [`owner_run_key`].
+pub fn owner_run_session(key: &str) -> Option<TerminalId> {
+    let (session, _) = key.strip_prefix(OWNER_RUN_KEY)?.split_once(':')?;
+    session.parse().ok()
+}
+
 impl Submit {
     /// [`Submit::validate`] for a request a client made, whose idempotency
     /// key cannot use the daemon's reserved message-run namespace.
     pub fn validate_client(&self) -> Result<(), String> {
         self.validate()?;
-        if self.idempotency_key.starts_with(MESSAGE_RUN_KEY) {
-            return Err(format!(
-                "Idempotency keys starting with {MESSAGE_RUN_KEY} are reserved for messages"
-            ));
+        for reserved in [MESSAGE_RUN_KEY, OWNER_RUN_KEY] {
+            if self.idempotency_key.starts_with(reserved) {
+                return Err(format!(
+                    "Idempotency keys starting with {reserved} are reserved for messages"
+                ));
+            }
         }
         Ok(())
     }

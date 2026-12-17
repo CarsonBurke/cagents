@@ -1411,7 +1411,7 @@ fn spawn_details(reading: &Coordination, spawn: &Spawn, observed_model: Option<&
 /// few enough that, in the narrowest chat pane, the status after it keeps
 /// its place, and enough for "the conversation that started it". A listed
 /// agent's name is bounded by [`ROW_NAME_CHARS`] instead.
-const LABEL_CHARS: usize = 32;
+pub(super) const LABEL_CHARS: usize = 32;
 
 /// The part of a launch's row that holds what its agent reported, which find
 /// unfolds where it matches.
@@ -1422,7 +1422,7 @@ pub(super) const REPORT_PART: &str = "report";
 const ROW_NAME_CHARS: usize = 80;
 
 /// How much of an agent's name the way into it, in a row's detail, shows.
-const OPEN_LABEL_CHARS: usize = 40;
+pub(super) const OPEN_LABEL_CHARS: usize = 40;
 /// How much of a message a row's tooltip shows.
 const TIP_CHARS: usize = 600;
 const TIP_LINES: usize = 12;
@@ -1447,6 +1447,21 @@ fn one_line_of(text: &str) -> String {
 /// shows what was said after whom it is from or to.
 pub(super) fn message_preview(markdown: &str) -> String {
     one_line_of(&plain(markdown))
+}
+
+/// What an incoming message's row previews of it, prepared with the item
+/// rather than in each frame: the start of its body, or `None` for any
+/// other item and for a message with nothing to show.
+pub(super) fn delivery_preview(content: &chat::ItemContent) -> Option<String> {
+    let chat::ItemContent::Delivery {
+        kind: chat::DeliveryKind::Message,
+        body,
+        ..
+    } = content
+    else {
+        return None;
+    };
+    Some(message_preview(body)).filter(|preview| !preview.is_empty())
 }
 
 /// Markdown as the plain text a reader sees in it: its words, list markers

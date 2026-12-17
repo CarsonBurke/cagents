@@ -2823,10 +2823,29 @@ fn an_owning_sessions_follow_up_arrives_as_its_message() {
         "Carry on yourself",
         "person-follow-up",
     );
+    // What a person types into the agent's console is accepted under the
+    // agent's own origin, as the console accepts it, and is theirs.
+    let typed = registry(&host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .submit_agent(
+            &child.agent.origin,
+            &Submit {
+                name: None,
+                destination: Destination::Existing(child.agent.id),
+                prompt: "Typed at the console".into(),
+                idempotency_key: "console-input".into(),
+            },
+            now(),
+        )
+        .unwrap();
+    dispatch_accepted(&host, typed.clone()).unwrap();
+    assert_eq!(settled(&host, typed.run.id).state, State::Succeeded);
 
     let sent = frames();
     let sent: Vec<_> = sent.lines().collect();
-    assert_eq!(sent.len(), 4, "{sent:?}");
+    assert_eq!(sent.len(), 5, "{sent:?}");
     let parent_short = short(parent_session);
     assert!(
         sent[1].contains("\"Measure the gate\"") && !sent[1].contains("[cagents "),
@@ -2837,7 +2856,7 @@ fn an_owning_sessions_follow_up_arrives_as_its_message() {
     assert!(
         sent[2].contains(&format!("[cagents message from session {parent_short}"))
             && sent[2].contains(
-                "; it started you as its agent]\\nBuild on the review\\n[Your final answer this turn goes back to them]"
+                "; it started you as its agent]\\nBuild on the review\\n[Your final answer this turn is the result they read]"
             ),
         "{}",
         sent[2]
@@ -2847,6 +2866,11 @@ fn an_owning_sessions_follow_up_arrives_as_its_message() {
         sent[3].contains("\"Carry on yourself\"") && !sent[3].contains("[cagents "),
         "the person's own prompt: {}",
         sent[3]
+    );
+    assert!(
+        sent[4].contains("\"Typed at the console\"") && !sent[4].contains("[cagents "),
+        "console input is the person's: {}",
+        sent[4]
     );
 
     let session = registry(&host)
@@ -2880,14 +2904,44 @@ fn an_owning_sessions_follow_up_arrives_as_its_message() {
     else {
         panic!("the follow-up is the owner's message: {prompts:?}");
     };
-    assert!(
-        *sender == parent_short || *from == format!("agent {parent_short}"),
-        "{from:?} {sender:?}"
-    );
+    // The exact session that sent it.
+    assert_eq!(*sender, parent_short, "{from:?}");
     assert_eq!(
         (summary.as_str(), body.as_str()),
         ("", "Build on the review")
     );
+    assert!(
+        matches!(&prompts[2], chat::ItemContent::Text { text, .. } if text == "Typed at the console"),
+        "{prompts:?}"
+    );
+}
+
+/// Only an agent session's own follow-up is kept as its message: the
+/// person's has no session, and a sign-in retry repeats the agent's first
+/// task, whoever asked for it.
+#[test]
+fn only_a_sessions_own_follow_up_is_kept_as_its_message() {
+    use crate::agent_execution::{OWNER_RUN_KEY, owner_run_session};
+    let session = TerminalId::new();
+    let owned = follow_up_key(Some(session), false, "follow-up".into());
+    assert!(owned.starts_with(OWNER_RUN_KEY), "{owned}");
+    assert_eq!(owner_run_session(&owned), Some(session));
+    // The same request maps to the same key, so a retry finds its run.
+    assert_eq!(
+        owned,
+        follow_up_key(Some(session), false, "follow-up".into())
+    );
+    assert_eq!(follow_up_key(None, false, "typed".into()), "typed");
+    let retry = format!("resume-sign-in:{}", RunId::new());
+    assert_eq!(follow_up_key(Some(session), true, retry.clone()), retry);
+    assert_eq!(owner_run_session(&retry), None);
+    // A key too long to keep beside the session is kept by its digest.
+    let long = "k".repeat(256);
+    let kept = follow_up_key(Some(session), false, long.clone());
+    assert!(kept.len() <= 256, "{}", kept.len());
+    assert_eq!(owner_run_session(&kept), Some(session));
+    assert_eq!(kept, follow_up_key(Some(session), false, long));
+    assert_ne!(kept, follow_up_key(Some(session), false, "k".repeat(255)));
 }
 
 #[test]

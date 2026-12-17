@@ -419,9 +419,9 @@ const REPLY: &str = "[Reply in a shell: ";
 /// histories keep.
 const EARLIER_REPLY: &str = "[Reply: ";
 /// The whole last line of a prompt the session that started an agent sent
-/// it as its next run, before the final bracket. The run's last answer is
-/// what that session gets back, so there is no command to reply with.
-const OWNER_REPLY: &str = "[Your final answer this turn goes back to them";
+/// it as its next run, before the final bracket. That session reads the
+/// run's last answer as its result, so there is no command to reply with.
+const OWNER_REPLY: &str = "[Your final answer this turn is the result they read";
 /// What a frame from the session that started the agent says of it after
 /// naming it.
 const STARTED_YOU: &str = "; it started you as its agent";
@@ -1524,7 +1524,7 @@ mod tests {
             format!(
                 "[cagents message from session {session} \"Fix login bug\"; it started you as its agent]\n\
                  Update: the review is done.\n[Reply in a shell: cagents reply 1234abcd \"…\"]\nBuild on it.\n\
-                 [Your final answer this turn goes back to them"
+                 [Your final answer this turn is the result they read"
             )
         );
 

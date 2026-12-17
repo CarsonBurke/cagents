@@ -892,44 +892,38 @@ fn session_title(
         .filter(|title| !title.is_empty())
 }
 
-/// The prompt of a run that `parent`, the lineage that started an agent,
-/// gives it with `body`: sealed in a frame that names the session, as a
+/// The prompt of a run that `session`, of `lineage`, gave an agent it
+/// started, with `body`: sealed in a frame that names the session, as a
 /// message's run is, so that the agent and every window know the session
-/// wrote it, not the person. `None` without a seal to make one with.
-///
-/// The session is the lineage's live one, as it is named now; a lineage
-/// with none here, such as one on a linked computer, is named by its ID.
-pub(super) fn owner_run_prompt(host: &SharedHost, parent: Lineage, body: &str) -> Option<String> {
-    let seal = host
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .mailbox_seal
-        .clone()?;
+/// wrote it, not the person. `None` without a seal to make one with, or
+/// without the record of delivered frames that lets history recognise it:
+/// a sealed frame no window can recognise would show its seal.
+pub(super) fn owner_run_prompt(
+    host: &SharedHost,
+    session: TerminalId,
+    lineage: Option<Lineage>,
+    body: &str,
+) -> Option<String> {
+    let seal = {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        state.delivered_frames.as_ref()?;
+        state.mailbox_seal.clone()?
+    };
     let live = directory::live_sessions(host);
-    let from = registry(host)
-        .ok()
-        .and_then(|registry| {
-            let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-            let lineages = routing_lineages(&registry, &live, None).ok()?;
-            let session = live
-                .iter()
-                .filter(|entry| !entry.exited)
-                .map(|entry| entry.id)
-                .find(|id| lineages.get(id).copied().unwrap_or(Lineage(*id)) == parent)?;
-            let model = registry.model().ok()?;
-            Some(Party {
-                lineage: Some(parent),
-                session: Some(session),
-                title: session_title(&live, &model, session),
-                device: None,
-            })
-        })
-        .unwrap_or(Party {
-            lineage: Some(parent),
-            session: None,
-            title: None,
-            device: None,
-        });
+    let title = registry(host).ok().and_then(|registry| {
+        let model = registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .model()
+            .ok()?;
+        session_title(&live, &model, session)
+    });
+    let from = Party {
+        lineage,
+        session: Some(session),
+        title,
+        device: None,
+    };
     Some(seal.seal_owner_run(&from, body))
 }
 

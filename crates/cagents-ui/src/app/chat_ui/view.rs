@@ -3076,24 +3076,46 @@ fn delivery_agent_name(title: &str) -> Option<&str> {
 }
 
 /// A message's row, where its sender gave no summary: whom it is from, then
-/// the start of what it says, as a sent message's row reads, so the
-/// conversation can be followed without opening each one. Whom it is from
-/// is what a narrow row keeps.
+/// `preview`, the start of what it says, as a sent message's row reads, so
+/// the conversation can be followed without opening each one. A narrow row
+/// keeps whom it is from, its name shortened as a sent message's row
+/// shortens whom it went to.
 fn delivery_message_line(
     kind: chat::DeliveryKind,
     title: &str,
     summary: &str,
     body: &str,
+    preview: Option<&str>,
 ) -> Option<disclosure::Headline> {
     let summarized = !summary.trim().is_empty() && summary.trim() != body.trim();
     if kind != chat::DeliveryKind::Message || summarized {
         return None;
     }
-    let preview = super::coordination::message_preview(body);
-    (!preview.is_empty()).then(|| disclosure::Headline::Line {
+    let preview = preview?;
+    let kept = match title.strip_prefix(kind.verb()).map(str::trim_start) {
+        Some(name) if !name.is_empty() => format!(
+            "{} {}",
+            kind.verb(),
+            Runtime::short_description(name, super::coordination::LABEL_CHARS)
+        ),
+        _ => title.to_owned(),
+    };
+    Some(disclosure::Headline::Line {
         text: format!("{title}: {preview}"),
-        kept: title.to_owned(),
+        kept,
     })
+}
+
+/// The session a message came from, where its row can open it: a cagents
+/// message names its sender by the first eight hex digits of the session's
+/// ID. A provider's own teammate or subagent IDs are not sessions.
+fn delivery_sender_session(kind: chat::DeliveryKind, sender: &str) -> Option<&str> {
+    (kind == chat::DeliveryKind::Message
+        && sender.len() == 8
+        && sender
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)))
+    .then_some(sender)
 }
 
 /// The name in an agent's report headline, also used in its accessible heading.
@@ -10721,8 +10743,17 @@ impl Runtime {
                 kept: name.clone(),
                 text: name,
             },
-            None => (stopped.is_none() && remainder.is_empty())
-                .then(|| delivery_message_line(*kind, title, summary, body))
+            // Open, the message itself is beneath its row.
+            None => (stopped.is_none() && remainder.is_empty() && !expanded)
+                .then(|| {
+                    delivery_message_line(
+                        *kind,
+                        title,
+                        summary,
+                        body,
+                        cached.message_preview.as_deref(),
+                    )
+                })
                 .flatten()
                 .unwrap_or_else(|| disclosure::Headline::Text(title.chars().take(1024).collect())),
         };
@@ -10764,6 +10795,29 @@ impl Runtime {
         let heading_row = crate::interaction::tooltip(heading_row, heading.clone());
         let mut rows = Vec::new();
         if (expanded || monitor) && has_body {
+            // The way into the session that sent it, as a sent message's
+            // detail holds the way into whom it went to.
+            if expanded && let Some(session) = delivery_sender_session(*kind, sender) {
+                let name = if from.is_empty() {
+                    session
+                } else {
+                    from.as_str()
+                };
+                rows.push(
+                    widget::row::with_children([
+                        widget::Space::new().width(Length::Fill).into(),
+                        widget::button::link(format!(
+                            "Open {}",
+                            Self::short_description(name, super::coordination::OPEN_LABEL_CHARS)
+                        ))
+                        .on_press(action(Action::OpenSession(session.to_owned())))
+                        .into(),
+                    ])
+                    .align_y(Alignment::Center)
+                    .width(Length::Fill)
+                    .into(),
+                );
+            }
             if expanded && !remainder.is_empty() {
                 rows.push(selectable_prose::plain(
                     remainder.to_owned(),
