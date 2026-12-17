@@ -103,12 +103,38 @@ pub struct FadeText<'a> {
 }
 
 /// A stretch of a line set apart from the rest: drawn in a colour of its
-/// own, and in bold when it is a match.
+/// own, in bold when it is a match or in a face of its own when it is
+/// highlighted code, and over a ground of its own where one is given.
 struct Mark {
     /// Byte range into the content.
     range: Range<usize>,
     class: cosmic::theme::Text,
-    bold: bool,
+    face: Face,
+    ground: Option<cosmic::iced::Color>,
+}
+
+/// The face a [`Mark`] is set in.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Face {
+    /// The line's own.
+    Line,
+    /// The line's own, in bold.
+    Bold,
+    Font(Font),
+}
+
+/// A stretch of a line set in a style of its own; see [`FadeText::styled`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct Stretch {
+    /// Byte range into the line, after the stretch before it.
+    pub range: Range<usize>,
+    pub color: cosmic::iced::Color,
+    /// Its face, where not the line's own, such as highlighted code's bold
+    /// or italic.
+    pub font: Option<Font>,
+    /// What it is drawn over, where not the line's own surface, such as the
+    /// words a change replaced.
+    pub ground: Option<cosmic::iced::Color>,
 }
 
 /// The [`design`] text a line is set as, whose size, line box and face it
@@ -306,7 +332,8 @@ impl<'a> FadeText<'a> {
         self.marks.extend(ranges.iter().map(|range| Mark {
             range: range.clone(),
             class,
-            bold: true,
+            face: Face::Bold,
+            ground: None,
         }));
         self
     }
@@ -318,8 +345,26 @@ impl<'a> FadeText<'a> {
         self.marks.push(Mark {
             range,
             class,
-            bold: false,
+            face: Face::Line,
+            ground: None,
         });
+        self
+    }
+
+    /// Sets each of `stretches`, in order, in its own colour and face and
+    /// over its own ground, as highlighted code is: they fade with the rest
+    /// of the line.
+    ///
+    /// Stretches in a fixed colour are drawn with one pass over the part of
+    /// the line that does not fade, however many there are, so a line of
+    /// code costs about what a plain line does.
+    pub fn styled(mut self, stretches: impl IntoIterator<Item = Stretch>) -> Self {
+        self.marks.extend(stretches.into_iter().map(|stretch| Mark {
+            range: stretch.range,
+            class: cosmic::theme::Text::Color(stretch.color),
+            face: stretch.font.map_or(Face::Line, Face::Font),
+            ground: stretch.ground,
+        }));
         self
     }
 

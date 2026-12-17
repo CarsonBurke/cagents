@@ -947,11 +947,6 @@ impl Runtime {
                         }),
                 };
                 let pending = preview.is_none();
-                let (counts, mut lines, hidden) = match preview {
-                    Some(preview) => (preview.counts, preview.lines.clone(), preview.hidden()),
-                    None => (None, Vec::new(), 0),
-                };
-                super::edit_card::dedent(&mut lines);
                 let kind = match &change.kind {
                     ChangeKind::Added => super::edit_card::Change::Added,
                     ChangeKind::Deleted => super::edit_card::Change::Deleted,
@@ -960,6 +955,39 @@ impl Runtime {
                         turn::shown_path(from, directory).into_owned(),
                     ),
                 };
+                let styled = match owner {
+                    Some(_) if index < cached.edits.len() && kind.shows_lines() => {
+                        super::edit_card::Slot::styled(
+                            &cached.edits,
+                            index,
+                            &change.path,
+                            self.syntax_theme,
+                        )
+                    }
+                    _ => None,
+                };
+                let (counts, mut lines, hidden) = match preview {
+                    // A deleted file's card is its heading alone.
+                    Some(preview) if !kind.shows_lines() => (preview.counts, Vec::new(), 0),
+                    Some(preview) => (
+                        preview.counts,
+                        preview
+                            .lines
+                            .iter()
+                            .enumerate()
+                            .map(|(line, shown)| {
+                                super::edit_card::CardLine::new(
+                                    shown.clone(),
+                                    styled.as_ref(),
+                                    line,
+                                )
+                            })
+                            .collect(),
+                        preview.hidden(),
+                    ),
+                    None => (None, Vec::new(), 0),
+                };
+                super::edit_card::dedent(&mut lines);
                 let file = super::edit_card::File {
                     path: turn::shown_path(&change.path, directory).into_owned(),
                     change: kind,

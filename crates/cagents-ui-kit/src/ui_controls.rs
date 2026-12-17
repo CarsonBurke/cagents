@@ -12,7 +12,7 @@ pub use decorative::decorative;
 mod display;
 mod editable;
 mod fade_text;
-pub use fade_text::{FadeEdge, FadeText, fade_text, file_label};
+pub use fade_text::{FadeEdge, FadeText, Stretch, fade_text, file_label};
 pub mod field;
 mod find_options;
 pub mod gallery;
