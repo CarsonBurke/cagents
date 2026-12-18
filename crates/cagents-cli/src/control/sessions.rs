@@ -185,6 +185,38 @@ pub(super) fn list(arguments: SessionsArgs) -> Result<CommandOutput, AppError> {
         return Err(unexpected_reply());
     };
     let directory = listing.context.into_sessions();
+    if arguments.tree {
+        let topology = cagents::agent_execution::topology::build_topology(&directory);
+        let scope_word = fields::word(&directory.scope);
+        return Ok(listing_output(
+            "sessions",
+            &topology,
+            super::human_output(),
+            topology_human,
+            |topology| {
+                json!({
+                    "scope": scope_word,
+                    "topology": topology,
+                })
+            },
+        ));
+    }
+    if arguments.rollup {
+        let report = cagents::agent_execution::topology::build_rollup(&directory);
+        let scope_word = fields::word(&directory.scope);
+        return Ok(listing_output(
+            "sessions",
+            &report,
+            super::human_output(),
+            rollup_human,
+            |report| {
+                json!({
+                    "scope": scope_word,
+                    "rollup": report,
+                })
+            },
+        ));
+    }
     // Selected fields report no pane placement.
     let placement = if selected.is_empty() {
         listing.placement
@@ -256,6 +288,170 @@ fn annotate_placement(data: &mut Value, placement: &BTreeMap<TerminalId, PanePla
             None => {}
         }
     }
+}
+
+fn format_tokens(tokens: u64) -> String {
+    if tokens >= 1_000_000 {
+        format!("{:.1}M", tokens as f64 / 1_000_000.0)
+    } else if tokens >= 1_000 {
+        format!("{:.1}k", tokens as f64 / 1_000.0)
+    } else {
+        tokens.to_string()
+    }
+}
+
+fn format_member_line(member: &Member) -> String {
+    let id = member.session.id.to_string();
+    let short = &id[..id.len().min(8)];
+    let provider = member
+        .session
+        .provider
+        .map_or("shell", |provider| provider.executable());
+    let state = if member.exited {
+        "exited".to_owned()
+    } else {
+        fields::word(member.session.state)
+            .as_str()
+            .unwrap_or("unknown")
+            .to_owned()
+    };
+    let title = member
+        .session
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|title| !title.is_empty())
+        .unwrap_or("(untitled)");
+    let mut extras = Vec::new();
+    if member.session.relation == Relation::Myself {
+        extras.push("me".to_owned());
+    }
+    if let Some(context) = &member.context {
+        let mut label = format!("ctx {}", format_tokens(context.tokens));
+        if let Some(fraction) = context.used_fraction() {
+            label.push_str(&format!(" ({:.0}%)", fraction * 100.0));
+        }
+        extras.push(label);
+    }
+    if let Some(request) = &member.request {
+        extras.push(format!("needs: {}", request.summary));
+    }
+    if extras.is_empty() {
+        format!("{short}  {provider}  {state}  {title}")
+    } else {
+        format!(
+            "{short}  {provider}  {state}  {title}  [{}]",
+            extras.join(", ")
+        )
+    }
+}
+
+fn push_topology_node(
+    node: &cagents::agent_execution::topology::TopologyNode,
+    prefix: &str,
+    connector: Option<&str>,
+    lines: &mut Vec<String>,
+) {
+    match connector {
+        Some(connector) => lines.push(format!(
+            "{prefix}{connector}{}",
+            format_member_line(&node.member)
+        )),
+        None => lines.push(format_member_line(&node.member)),
+    }
+    let count = node.children.len();
+    for (index, child) in node.children.iter().enumerate() {
+        let is_last = index + 1 == count;
+        let child_connector = if is_last { "└─ " } else { "├─ " };
+        let next_prefix = match connector {
+            None => String::new(),
+            Some("├─ ") => format!("{prefix}│  "),
+            Some(_) => format!("{prefix}   "),
+        };
+        push_topology_node(child, &next_prefix, Some(child_connector), lines);
+    }
+}
+
+fn topology_human(topology: &cagents::agent_execution::topology::Topology) -> String {
+    if topology.roots.is_empty() {
+        return "No sessions".to_owned();
+    }
+    let mut lines = vec![format!(
+        "Sessions: {} total ({} working, {} waiting, {} idle, {} exited; {} delegated)",
+        topology.total_sessions,
+        topology.active_sessions,
+        topology.waiting_sessions,
+        topology.idle_sessions,
+        topology.exited_sessions,
+        topology.delegated_agents,
+    )];
+    for root in &topology.roots {
+        push_topology_node(root, "", None, &mut lines);
+    }
+    lines.join("\n")
+}
+
+fn format_scope_summary(rollup: &cagents::agent_execution::topology::ScopeRollup) -> String {
+    let mut parts = vec![format!("{} sessions", rollup.total_sessions)];
+    let mut states = Vec::new();
+    if rollup.active_sessions > 0 {
+        states.push(format!("{} working", rollup.active_sessions));
+    }
+    if rollup.waiting_sessions > 0 {
+        states.push(format!("{} waiting", rollup.waiting_sessions));
+    }
+    if rollup.idle_sessions > 0 {
+        states.push(format!("{} idle", rollup.idle_sessions));
+    }
+    if rollup.exited_sessions > 0 {
+        states.push(format!("{} exited", rollup.exited_sessions));
+    }
+    if !states.is_empty() {
+        parts.push(format!("({})", states.join(", ")));
+    }
+    if rollup.delegated_agents > 0 {
+        parts.push(format!("{} delegated", rollup.delegated_agents));
+    }
+    if rollup.total_context_tokens > 0 {
+        let mut ctx = format!("ctx {}", format_tokens(rollup.total_context_tokens));
+        if let Some(max) = rollup.max_context_fraction {
+            ctx.push_str(&format!(" (max {:.0}%)", max * 100.0));
+        }
+        parts.push(ctx);
+    }
+    parts.join("  ")
+}
+
+fn rollup_human(report: &cagents::agent_execution::topology::RollupReport) -> String {
+    if report.projects.is_empty() {
+        return "No sessions".to_owned();
+    }
+    let mut lines = vec![format!("Total: {}", format_scope_summary(&report.totals))];
+    for project in &report.projects {
+        lines.push(format!(
+            "{}  {}",
+            project.project_name,
+            format_scope_summary(&project.rollup)
+        ));
+        let count = project.worktrees.len();
+        for (index, worktree) in project.worktrees.iter().enumerate() {
+            let connector = if index + 1 == count {
+                "└─ "
+            } else {
+                "├─ "
+            };
+            let name = worktree
+                .path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| worktree.path.display().to_string());
+            lines.push(format!(
+                "  {connector}{name}  {}",
+                format_scope_summary(&worktree.rollup)
+            ));
+        }
+    }
+    lines.join("\n")
 }
 
 /// How a listing's hints name commands: `program` is this CLI, and `again`
@@ -3164,5 +3360,59 @@ pub(super) mod tests {
             row(Relation::Child, State::Succeeded),
             "my agent 00000000, run succeeded"
         );
+    }
+
+    #[test]
+    fn topology_and_rollup_human_format_nested_sessions_and_usage() {
+        let mut lead = entry();
+        lead.title = Some("Lead".into());
+        lead.delegation = None;
+        lead.state = ActivityState::Working;
+        lead.project = Some(PathBuf::from("/repos/cagents"));
+        lead.project_name = Some("cagents".into());
+        lead.worktree = Some(PathBuf::from("/repos/cagents"));
+        let mut lead_member = live(lead.clone());
+        lead_member.context = Some(cagents::agent_execution::directory::ContextUsage {
+            tokens: 40_000,
+            budget: Some(200_000),
+        });
+
+        let mut worker = entry();
+        worker.id = TerminalId::new();
+        worker.title = Some("Worker".into());
+        worker.state = ActivityState::Approval;
+        worker.project = Some(PathBuf::from("/repos/cagents"));
+        worker.project_name = Some("cagents".into());
+        worker.worktree = Some(PathBuf::from("/repos/cagents/.worktrees/feat"));
+        worker.delegation.as_mut().unwrap().owner = Owner::Session(lead.lineage);
+        let mut worker_member = live(worker);
+        worker_member.context = Some(cagents::agent_execution::directory::ContextUsage {
+            tokens: 50_000,
+            budget: Some(100_000),
+        });
+
+        let sessions = Sessions {
+            caller: Some(lead_member),
+            scope: Scope::All,
+            sessions: vec![worker_member],
+        };
+        let tree = topology_human(&cagents::agent_execution::topology::build_topology(
+            &sessions,
+        ));
+        assert!(
+            tree.contains(
+                "Sessions: 2 total (1 working, 1 waiting, 0 idle, 0 exited; 1 delegated)"
+            )
+        );
+        assert!(tree.contains("Lead"));
+        assert!(
+            tree.contains("└─ ") && tree.contains("Worker") && tree.contains("ctx 50.0k (50%)")
+        );
+
+        let rollup = rollup_human(&cagents::agent_execution::topology::build_rollup(&sessions));
+        assert!(rollup.contains("Total: 2 sessions"));
+        assert!(rollup.contains("ctx 90.0k (max 50%)"));
+        assert!(rollup.contains("cagents"));
+        assert!(rollup.contains("feat"));
     }
 }
