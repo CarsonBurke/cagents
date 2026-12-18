@@ -920,6 +920,8 @@ pub(crate) struct HostState {
     /// Accounts chosen for launches whose conversations have yet to start.
     pub(super) account_reservations: super::agent_execution::account_selection::SharedReservations,
     pub(super) chats: BTreeMap<TerminalId, super::chat::Record>,
+    /// Shared watcher for Claude settings files across attached Claude chats.
+    pub(super) claude_settings: Arc<super::chat::settings_watch::Watcher>,
     /// The attached windows holding follow-ups the person wrote for each
     /// conversation's next turn, which the courier lets go first.
     pub(super) held_followups: SharedHeldFollowups,
@@ -1029,9 +1031,27 @@ impl HostState {
         })
     }
 
+    /// Keep the Claude settings watcher aligned with whether `id` is a live
+    /// attached Claude conversation.
+    pub(super) fn sync_claude_settings_watch(&self, id: TerminalId) {
+        if !self.shutting_down
+            && let Some(record) = self.chats.get(&id)
+            && record.session.launch.provider == crate::agent::Provider::Claude
+            && !record.subscribers.is_empty()
+            && !record.handle.is_read_only_history()
+            && record.handle.provider_running()
+        {
+            self.claude_settings
+                .watch(id, record.handle.clone(), &record.session.launch.recipe);
+        } else {
+            self.claude_settings.unwatch(id);
+        }
+    }
+
     /// Publishes metadata from the chat `id`, just put in `chats`.
     pub(super) fn chat_added(&mut self, id: TerminalId) {
         self.stopped_automation_chats.remove(&id);
+        self.sync_claude_settings_watch(id);
         if let (Some(work), Some(record)) = (self.services.work(), self.chats.get(&id)) {
             work.chat_added(id, record.session.launch.provider);
         }
@@ -1191,6 +1211,7 @@ impl HostState {
             native_chat_capacity: crate::native_chat_capacity::DEFAULT_LIMIT as usize,
             account_reservations: Default::default(),
             chats: BTreeMap::new(),
+            claude_settings: super::chat::settings_watch::Watcher::new(),
             held_followups: SharedHeldFollowups::default(),
             chat_handoffs: BTreeMap::new(),
             direct_chat_resumes: BTreeMap::new(),
@@ -1578,6 +1599,7 @@ impl HostState {
 
     pub(super) fn remove_chat(&mut self, id: TerminalId) -> Option<super::chat::Record> {
         let record = self.chats.remove(&id)?;
+        self.claude_settings.unwatch(id);
         self.chat_work_instances.remove(&id);
         self.execution.remove_console_run_read(id);
         self.stopped_automation_chats.remove(&id);
@@ -2025,8 +2047,13 @@ impl HostState {
         for receipt in self.chat_handoffs.values_mut() {
             receipt.detach(client_id);
         }
-        for record in self.chats.values_mut() {
+        for (&chat_id, record) in &mut self.chats {
             recheck_history |= record.detach(client_id);
+            if record.subscribers.is_empty()
+                && record.session.launch.provider == crate::agent::Provider::Claude
+            {
+                self.claude_settings.unwatch(chat_id);
+            }
         }
         if recheck_history {
             self.recheck_history_readers();
@@ -3452,6 +3479,7 @@ impl HostState {
 
     fn begin_shutdown(&mut self) {
         self.shutting_down = true;
+        self.claude_settings.clear();
         self.shutdown_signal.send_replace(());
         self.mail_posted.notify();
     }

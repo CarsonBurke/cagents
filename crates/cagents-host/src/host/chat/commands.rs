@@ -1232,6 +1232,7 @@ pub(super) fn process_inner(
                 ));
             }
             let attachment = record.subscribe(client);
+            state.sync_claude_settings_watch(session.id);
             drop(state);
             let response =
                 current_session_snapshot(host, attachment.0, attachment.1, attachment.2)?;
@@ -1254,6 +1255,7 @@ pub(super) fn process_inner(
             if record.detach(client) {
                 state.recheck_history_readers();
             }
+            state.sync_claude_settings_watch(chat_id);
             let released = state.held_followups.set_held(chat_id, client, false);
             drop(state);
             // A message waiting behind what this window held may go now.
