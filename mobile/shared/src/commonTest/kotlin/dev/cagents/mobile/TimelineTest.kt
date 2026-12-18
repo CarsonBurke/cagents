@@ -92,10 +92,14 @@ class TimelineTest {
     }
 
     @Test
-    fun aRunningGroupSaysWhatItDidWithoutAnEnding() {
-        val steps = group(run("a"), run("b", ToolStatus.Running)).single() as TimelineRow.Steps
-        assertEquals(StepGlyph.Running, steps.glyph)
-        assertEquals("Ran 2 commands", steps.summary)
+    fun aRunningGroupSaysWhatIsInFlightWithoutAnEnding() {
+        val mixed = group(run("a"), run("b", ToolStatus.Running)).single() as TimelineRow.Steps
+        assertEquals(StepGlyph.Running, mixed.glyph)
+        assertEquals("Ran 1 command, running 1", mixed.summary)
+
+        val allRunning = group(run("a", ToolStatus.Running), run("b", ToolStatus.Running)).single() as TimelineRow.Steps
+        assertEquals(StepGlyph.Running, allRunning.glyph)
+        assertEquals("Running 2 commands", allRunning.summary)
     }
 
     @Test

@@ -481,9 +481,70 @@ fn a_group_claims_no_outcome_until_a_step_reports_one() {
         "a live group reports that it is live; the step that failed says so on its own row"
     );
     assert_eq!(
-        turns[0].summary, "Ran 2 commands",
-        "still working outranks how the finished steps went"
+        turns[0].summary, "Ran 1 command, running 1",
+        "still working outranks how the finished steps went and reflects live status"
     );
+}
+
+#[test]
+fn running_step_groups_use_present_tense_for_in_flight_work() {
+    let read_file = |id: &str, path: &str, status: ToolStatus| Item {
+        id: id.into(),
+        role: Role::Assistant,
+        content: ItemContent::Command {
+            label: path.into(),
+            command: format!("cat {path}"),
+            working_directory: "/tmp".into(),
+            action: CommandAction::Read,
+            status,
+            exit_code: None,
+            duration_ms: None,
+            output: String::new(),
+        },
+        started_at: None,
+        at: None,
+    };
+
+    let all_running = vec![
+        text("u1", Role::User, Phase::Final, false),
+        command("c1", ToolStatus::Running),
+        command("c2", ToolStatus::Running),
+    ];
+    let turns = group(&all_running, &unasked(), plain);
+    assert_eq!(turns[0].glyph(), Some(ToolStatus::Running.into()));
+    assert_eq!(turns[0].summary, "Running 2 commands");
+
+    let mixed_commands = vec![
+        text("u1", Role::User, Phase::Final, false),
+        command("c1", ToolStatus::Succeeded),
+        command("c2", ToolStatus::Running),
+    ];
+    let turns = group(&mixed_commands, &unasked(), plain);
+    assert_eq!(turns[0].summary, "Ran 1 command, running 1");
+
+    let mixed_kinds = vec![
+        text("u1", Role::User, Phase::Final, false),
+        read_file("r1", "src/lib.rs", ToolStatus::Succeeded),
+        command("c1", ToolStatus::Running),
+    ];
+    let turns = group(&mixed_kinds, &unasked(), plain);
+    assert_eq!(turns[0].summary, "Running a command, read a file");
+
+    let running_reads = vec![
+        text("u1", Role::User, Phase::Final, false),
+        read_file("r1", "src/a.rs", ToolStatus::Running),
+        read_file("r2", "src/b.rs", ToolStatus::Running),
+    ];
+    let turns = group(&running_reads, &unasked(), plain);
+    assert_eq!(turns[0].summary, "Reading 2 files");
+
+    let mixed_reads = vec![
+        text("u1", Role::User, Phase::Final, false),
+        read_file("r1", "src/a.rs", ToolStatus::Succeeded),
+        read_file("r2", "src/b.rs", ToolStatus::Running),
+    ];
+    let turns = group(&mixed_reads, &unasked(), plain);
+    assert_eq!(turns[0].summary, "Read 1 file, reading 1");
 }
 
 #[test]

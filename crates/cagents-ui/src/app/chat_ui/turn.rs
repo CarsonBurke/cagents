@@ -1387,37 +1387,62 @@ fn summarize_steps<'c, T: Borrow<Item>>(
     tried: bool,
 ) -> Option<String> {
     let said = |done: &'static str, tried_to: &'static str| if tried { tried_to } else { done };
-    let mut edited = std::collections::BTreeSet::new();
+    let mut edited_done = std::collections::BTreeSet::new();
+    let mut edited_running = std::collections::BTreeSet::new();
     // Edits are named by the files they changed, which is not how many
     // edits there were: a failed edit retried on the same file is two.
-    let mut edits = 0;
-    let (mut ran, mut read, mut searched, mut listed, mut web, mut used, mut viewed) =
-        (0, 0, 0, 0, 0, 0, 0);
+    let (mut edits_done, mut edits_running) = (0usize, 0usize);
+    let (mut ran_done, mut ran_running) = (0usize, 0usize);
+    let (mut read_done, mut read_running) = (0usize, 0usize);
+    let (mut searched_done, mut searched_running) = (0usize, 0usize);
+    let (mut listed_done, mut listed_running) = (0usize, 0usize);
+    let (mut web_done, mut web_running) = (0usize, 0usize);
+    let (mut used_done, mut used_running) = (0usize, 0usize);
+    let (mut viewed_done, mut viewed_running) = (0usize, 0usize);
     // An edit whose input is still arriving names no file yet, and a
     // summary that left it out would hide a step that is still working.
-    let mut preparing = 0;
-    let mut coordinating = 0;
+    let mut preparing = 0usize;
+    let (mut coordinating_done, mut coordinating_running) = (0usize, 0usize);
     // A skill is read, and context is added, rather than a tool used.
-    let (mut skills, mut context) = (0, 0);
+    let (mut skills_done, mut skills_running) = (0usize, 0usize);
+    let (mut context_done, mut context_running) = (0usize, 0usize);
     for placed in steps {
         let item = items.get(placed.index)?.borrow();
+        let running = item.content.status() == Some(ToolStatus::Running);
         if let Some(coordinated) = presented.coordinated(item)
             && coordinated.involves_agents()
         {
             // A command that coordinated several times counts each.
-            coordinating += coordinated
+            let count = coordinated
                 .steps()
                 .iter()
                 .filter(|step| step.reading.involves_agents())
                 .count();
+            if running {
+                coordinating_running += count;
+            } else {
+                coordinating_done += count;
+            }
             continue;
         }
         let Some((tally, count)) = step_title::tally(&item.content, presented.reading(item)) else {
             continue;
         };
+        let add = |done: &mut usize, active: &mut usize| {
+            if running {
+                *active += count;
+            } else {
+                *done += count;
+            }
+        };
         match tally {
             Tally::Edit => {
-                edits += 1;
+                let (edits, edited) = if running {
+                    (&mut edits_running, &mut edited_running)
+                } else {
+                    (&mut edits_done, &mut edited_done)
+                };
+                *edits += 1;
                 if let ItemContent::Changes { changes, .. } = &item.content {
                     edited.extend(changes.iter().map(|change| match presented.directory() {
                         Some(directory) => edited_file(&change.path, directory),
@@ -1426,46 +1451,118 @@ fn summarize_steps<'c, T: Borrow<Item>>(
                 }
             }
             Tally::Preparing => preparing += 1,
-            Tally::Run => ran += count,
-            Tally::Read => read += count,
-            Tally::Search => searched += count,
-            Tally::List => listed += count,
-            Tally::Web => web += count,
-            Tally::Tool => used += count,
-            Tally::Skill => skills += count,
-            Tally::Context => context += count,
-            Tally::Image => viewed += count,
+            Tally::Run => add(&mut ran_done, &mut ran_running),
+            Tally::Read => add(&mut read_done, &mut read_running),
+            Tally::Search => add(&mut searched_done, &mut searched_running),
+            Tally::List => add(&mut listed_done, &mut listed_running),
+            Tally::Web => add(&mut web_done, &mut web_running),
+            Tally::Tool => add(&mut used_done, &mut used_running),
+            Tally::Skill => add(&mut skills_done, &mut skills_running),
+            Tally::Context => add(&mut context_done, &mut context_running),
+            Tally::Image => add(&mut viewed_done, &mut viewed_running),
         }
     }
     let counted = |count: usize, one: &str, many: &str| match count {
         1 => format!("a {one}"),
         count => format!("{count} {many}"),
     };
+    let numbered = |count: usize, one: &str, many: &str| {
+        let unit = if count == 1 { one } else { many };
+        format!("{count} {unit}")
+    };
+    let push_pair = |parts: &mut Vec<String>,
+                     done: usize,
+                     running: usize,
+                     past: &'static str,
+                     base: &'static str,
+                     present: &'static str,
+                     one: &str,
+                     many: &str| match (done, running) {
+        (0, 0) => {}
+        (done, 0) => parts.push(format!("{} {}", said(past, base), counted(done, one, many))),
+        (0, running) => parts.push(format!("{present} {}", counted(running, one, many))),
+        (done, running) => parts.push(format!(
+            "{past} {}, {present} {running}",
+            numbered(done, one, many)
+        )),
+    };
     let mut parts = Vec::new();
     // Where the line goes on to count failed or refused steps, it counts
     // edits too, so "1 failed" is one of the edits it names and not one of
     // the files: "Made 2 edits to a file · 1 failed".
-    if counts_steps && edits != edited.len() {
-        let edits = match edits {
-            1 => "an edit".to_owned(),
-            edits => format!("{edits} edits"),
-        };
-        // An edit that named no file says only that it was made.
-        let made = said("made", "make");
-        parts.push(if edited.is_empty() {
-            format!("{made} {edits}")
-        } else {
-            format!(
-                "{made} {edits} to {}",
+    let push_edits = |parts: &mut Vec<String>,
+                      edits: usize,
+                      edited: &std::collections::BTreeSet<Cow<'_, str>>,
+                      past_make: &'static str,
+                      past_edit: &'static str,
+                      force_numbered: bool| {
+        if counts_steps && edits != edited.len() {
+            let edits_label = if !force_numbered && edits == 1 {
+                "an edit".to_owned()
+            } else {
+                numbered(edits, "edit", "edits")
+            };
+            parts.push(if edited.is_empty() {
+                format!("{past_make} {edits_label}")
+            } else {
+                format!(
+                    "{past_make} {edits_label} to {}",
+                    counted(edited.len(), "file", "files")
+                )
+            });
+        } else if !edited.is_empty() {
+            let files = if force_numbered {
+                numbered(edited.len(), "file", "files")
+            } else {
                 counted(edited.len(), "file", "files")
-            )
-        });
-    } else if !edited.is_empty() {
-        parts.push(format!(
-            "{} {}",
+            };
+            parts.push(format!("{past_edit} {files}"));
+        }
+    };
+    match (edits_done > 0, edits_running > 0) {
+        (false, false) => {}
+        (true, false) => push_edits(
+            &mut parts,
+            edits_done,
+            &edited_done,
+            said("made", "make"),
             said("edited", "edit"),
-            counted(edited.len(), "file", "files")
-        ));
+            false,
+        ),
+        (false, true) => push_edits(
+            &mut parts,
+            edits_running,
+            &edited_running,
+            "making",
+            "editing",
+            false,
+        ),
+        (true, true) => {
+            if !counts_steps && !edited_done.is_empty() && !edited_running.is_empty() {
+                parts.push(format!(
+                    "edited {}, editing {}",
+                    numbered(edited_done.len(), "file", "files"),
+                    edited_running.len()
+                ));
+            } else {
+                push_edits(
+                    &mut parts,
+                    edits_done,
+                    &edited_done,
+                    said("made", "make"),
+                    said("edited", "edit"),
+                    true,
+                );
+                push_edits(
+                    &mut parts,
+                    edits_running,
+                    &edited_running,
+                    "making",
+                    "editing",
+                    false,
+                );
+            }
+        }
     }
     if preparing > 0 {
         parts.push(match preparing {
@@ -1473,71 +1570,180 @@ fn summarize_steps<'c, T: Borrow<Item>>(
             count => format!("preparing {count} edits"),
         });
     }
-    if ran > 0 {
-        parts.push(format!(
-            "{} {}",
-            said("ran", "run"),
-            counted(ran, "command", "commands")
-        ));
-    }
-    match (read, skills) {
-        (0, 0) => {}
-        (read, 0) => parts.push(format!("read {}", counted(read, "file", "files"))),
-        (0, skills) => parts.push(format!("read {}", counted(skills, "skill", "skills"))),
-        (read, skills) => parts.push(format!(
-            "read {} and {}",
-            counted(read, "file", "files"),
-            counted(skills, "skill", "skills")
+    push_pair(
+        &mut parts,
+        ran_done,
+        ran_running,
+        "ran",
+        "run",
+        "running",
+        "command",
+        "commands",
+    );
+    match (read_done, skills_done, read_running, skills_running) {
+        (0, 0, 0, 0) => {}
+        (done, 0, running, 0) if done > 0 && running > 0 => parts.push(format!(
+            "read {}, reading {running}",
+            numbered(done, "file", "files")
         )),
+        (0, done, 0, running) if done > 0 && running > 0 => parts.push(format!(
+            "read {}, reading {running}",
+            numbered(done, "skill", "skills")
+        )),
+        (rd, sd, rr, sr) => {
+            match (rd, sd) {
+                (0, 0) => {}
+                (read, 0) => parts.push(format!("read {}", counted(read, "file", "files"))),
+                (0, skills) => parts.push(format!("read {}", counted(skills, "skill", "skills"))),
+                (read, skills) => parts.push(format!(
+                    "read {} and {}",
+                    counted(read, "file", "files"),
+                    counted(skills, "skill", "skills")
+                )),
+            }
+            match (rr, sr) {
+                (0, 0) => {}
+                (read, 0) => parts.push(format!("reading {}", counted(read, "file", "files"))),
+                (0, skills) => {
+                    parts.push(format!("reading {}", counted(skills, "skill", "skills")))
+                }
+                (read, skills) => parts.push(format!(
+                    "reading {} and {}",
+                    counted(read, "file", "files"),
+                    counted(skills, "skill", "skills")
+                )),
+            }
+        }
     }
-    if searched > 0 {
-        let word = said("searched", "search");
-        parts.push(match searched {
-            1 => word.to_owned(),
-            count => format!("{word} {count} times"),
-        });
+    match (searched_done, searched_running) {
+        (0, 0) => {}
+        (done, 0) => {
+            let word = said("searched", "search");
+            parts.push(match done {
+                1 => word.to_owned(),
+                count => format!("{word} {count} times"),
+            });
+        }
+        (0, running) => parts.push(match running {
+            1 => "searching".to_owned(),
+            count => format!("searching {count} times"),
+        }),
+        (done, running) => {
+            let done_part = match done {
+                1 => "searched once".to_owned(),
+                count => format!("searched {count} times"),
+            };
+            let run_part = match running {
+                1 => "searching".to_owned(),
+                count => format!("searching {count}"),
+            };
+            parts.push(format!("{done_part}, {run_part}"));
+        }
     }
-    if listed > 0 {
-        parts.push(format!(
-            "{} {}",
-            said("listed", "list"),
-            counted(listed, "directory", "directories")
-        ));
+    push_pair(
+        &mut parts,
+        listed_done,
+        listed_running,
+        "listed",
+        "list",
+        "listing",
+        "directory",
+        "directories",
+    );
+    match (web_done, web_running) {
+        (0, 0) => {}
+        (done, 0) => {
+            let searched = said("searched", "search");
+            parts.push(match done {
+                1 => format!("{searched} the web"),
+                count => format!("{searched} the web {count} times"),
+            });
+        }
+        (0, running) => parts.push(match running {
+            1 => "searching the web".to_owned(),
+            count => format!("searching the web {count} times"),
+        }),
+        (done, running) => {
+            let done_part = match done {
+                1 => "searched the web".to_owned(),
+                count => format!("searched the web {count} times"),
+            };
+            let run_part = match running {
+                1 => "searching".to_owned(),
+                count => format!("searching {count}"),
+            };
+            parts.push(format!("{done_part}, {run_part}"));
+        }
     }
-    if web > 0 {
-        let searched = said("searched", "search");
-        parts.push(match web {
-            1 => format!("{searched} the web"),
-            count => format!("{searched} the web {count} times"),
-        });
+    push_pair(
+        &mut parts,
+        used_done,
+        used_running,
+        "used",
+        "use",
+        "using",
+        "tool",
+        "tools",
+    );
+    push_pair(
+        &mut parts,
+        viewed_done,
+        viewed_running,
+        "viewed",
+        "view",
+        "viewing",
+        "image",
+        "images",
+    );
+    match (context_done, context_running) {
+        (0, 0) => {}
+        (done, 0) => {
+            let added = said("added", "add");
+            parts.push(match done {
+                1 => format!("{added} context"),
+                count => format!("{added} context {count} times"),
+            });
+        }
+        (0, running) => parts.push(match running {
+            1 => "adding context".to_owned(),
+            count => format!("adding context {count} times"),
+        }),
+        (done, running) => {
+            let done_part = match done {
+                1 => "added context".to_owned(),
+                count => format!("added context {count} times"),
+            };
+            let run_part = match running {
+                1 => "adding".to_owned(),
+                count => format!("adding {count}"),
+            };
+            parts.push(format!("{done_part}, {run_part}"));
+        }
     }
-    if used > 0 {
-        parts.push(format!(
-            "{} {}",
-            said("used", "use"),
-            counted(used, "tool", "tools")
-        ));
-    }
-    if viewed > 0 {
-        parts.push(format!(
-            "{} {}",
-            said("viewed", "view"),
-            counted(viewed, "image", "images")
-        ));
-    }
-    if context > 0 {
-        let added = said("added", "add");
-        parts.push(match context {
-            1 => format!("{added} context"),
-            count => format!("{added} context {count} times"),
-        });
-    }
-    if coordinating > 0 {
-        let worked = said("worked", "work");
-        parts.push(match coordinating {
-            1 => format!("{worked} with another agent"),
-            count => format!("{worked} with other agents {count} times"),
-        });
+    match (coordinating_done, coordinating_running) {
+        (0, 0) => {}
+        (done, 0) => {
+            let worked = said("worked", "work");
+            parts.push(match done {
+                1 => format!("{worked} with another agent"),
+                count => format!("{worked} with other agents {count} times"),
+            });
+        }
+        (0, running) => parts.push(match running {
+            1 => "working with another agent".to_owned(),
+            count => format!("working with other agents {count} times"),
+        }),
+        (done, running) => {
+            let done_part = match done {
+                1 => "worked with another agent".to_owned(),
+                count => format!("worked with other agents {count} times"),
+            };
+            let run_part = match running {
+                1 => "working with another".to_owned(),
+                count => format!("working with {count}"),
+            };
+            parts.push(format!("{done_part}, {run_part}"));
+        }
     }
     let mut summary = parts.join(", ");
     if tried {
