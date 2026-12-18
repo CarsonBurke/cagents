@@ -86,7 +86,8 @@ fn retired_execution_routes_cold_close_reconcile_and_disk_resume_without_live_ad
             crate::notifications::Application::Cagents,
         )
         .unwrap();
-        host.lock().unwrap().notifications = Some(notifications.handle());
+        host.services()
+            .set_notifications(Some(notifications.handle()));
         (host, notifications)
     }
     let root = std::path::PathBuf::from(std::env::var_os("CAGENTS_HOLDER_ROOT").unwrap());

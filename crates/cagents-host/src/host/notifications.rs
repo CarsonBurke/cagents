@@ -800,13 +800,12 @@ impl Handle {
 /// authenticated read acceptance. The broker can page through that set while
 /// leaving any newer replacement unread.
 pub(super) fn acknowledge_predecessors(host: &SharedHost, session: TerminalId) {
-    let (notifications, registry) = {
-        let state = host.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        (
-            state.notifications.clone(),
-            state.execution_registry.clone(),
-        )
-    };
+    let notifications = host.services().notifications();
+    let registry = host
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .execution_registry
+        .clone();
     let (Some(notifications), Some(registry), Some(path)) =
         (notifications, registry, journal_path())
     else {
@@ -5006,7 +5005,8 @@ mod tests {
         let gate = {
             let mut state = host.lock().unwrap();
             state.register_client(1);
-            state.notifications = Some(Handle(Arc::clone(&shared)));
+            host.services()
+                .set_notifications(Some(Handle(Arc::clone(&shared))));
             Arc::clone(&state.control_gate)
         };
         let requester = thread::spawn(move || {

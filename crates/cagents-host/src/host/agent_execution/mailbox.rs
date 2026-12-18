@@ -2179,11 +2179,7 @@ impl Handle {
             let pending_lineages = registry.pending_message_lineages()?;
             (pending, released, heads, pending_lineages, lineages)
         };
-        let notifications = host
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .notifications
-            .clone();
+        let notifications = host.services().notifications();
         let mut due = released;
         if let Some(notifications) = notifications {
             let events = terminal_attention(

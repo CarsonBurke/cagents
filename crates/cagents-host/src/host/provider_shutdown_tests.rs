@@ -805,7 +805,8 @@ for line in sys.stdin:
     let host = Arc::new(state::HostLock::new(state));
     let notifications =
         notifications::Broker::start(&host, crate::notifications::Application::Cagents).unwrap();
-    host.lock().unwrap().notifications = Some(notifications.handle());
+    host.services()
+        .set_notifications(Some(notifications.handle()));
     let source = chat::fresh_session(
         Provider::Claude,
         TerminalId::from_uuid(Uuid::from_u128(1)),
@@ -980,7 +981,9 @@ for line in sys.stdin:
         let notifications =
             notifications::Broker::start(&successor, crate::notifications::Application::Cagents)
                 .unwrap();
-        successor.lock().unwrap().notifications = Some(notifications.handle());
+        successor
+            .services()
+            .set_notifications(Some(notifications.handle()));
         cleanup.host = Some(successor.clone());
         // The reconciliation a daemon runs before its listener admits a client.
         super::chat::retained_actor::reconcile_previous_boot_history(&successor).unwrap();

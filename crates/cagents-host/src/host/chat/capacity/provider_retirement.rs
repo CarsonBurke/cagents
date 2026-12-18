@@ -552,7 +552,7 @@ mod tests {
             crate::notifications::Application::Cagents,
         )
         .unwrap();
-        host.lock().unwrap().notifications = Some(broker.handle());
+        host.services().set_notifications(Some(broker.handle()));
         broker
     }
 

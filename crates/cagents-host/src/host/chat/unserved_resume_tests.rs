@@ -538,7 +538,7 @@ exec /bin/sleep 60
                 message_previews: true,
                 ..Default::default()
             }));
-            host.lock().unwrap().notifications = Some(notices.clone());
+            host.services().set_notifications(Some(notices.clone()));
             {
                 let _budget =
                     chat::runtime::scope_provider_startup_budget_for_test(Duration::from_secs(4));

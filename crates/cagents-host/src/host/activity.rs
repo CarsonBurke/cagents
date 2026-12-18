@@ -390,7 +390,7 @@ fn candidates(host: &SharedHost) -> Option<(Vec<Candidate>, bool)> {
         if state.shutting_down {
             return None;
         }
-        let waiting = state.notifications.clone().map(|notifications| {
+        let waiting = state.services.notifications().map(|notifications| {
             (
                 notifications,
                 state.proof().boot_id.clone(),
@@ -424,7 +424,7 @@ fn candidates(host: &SharedHost) -> Option<(Vec<Candidate>, bool)> {
             .terminals
             .iter()
             .filter_map(|(&id, record)| {
-                if let Some(notifications) = &state.notifications
+                if let Some(notifications) = state.services.notifications()
                     && !state.notification_closed.contains(&id)
                 {
                     if let Some(exited) = record.handle.exited_waiting_agent() {
@@ -588,7 +588,7 @@ fn observe(host: &Weak<HostLock>, candidate: &Candidate) -> Outcome {
                 .get(&candidate.id)
                 .is_some_and(|record| record.handle.same_worker(&candidate.handle))
             && candidate.handle.cached_agent_process().as_ref() == Some(&candidate.process)
-            && let Some(notifications) = &state.notifications
+            && let Some(notifications) = state.services.notifications()
         {
             match observation.clear_attention {
                 Some(AttentionClear::TurnStarted) => {

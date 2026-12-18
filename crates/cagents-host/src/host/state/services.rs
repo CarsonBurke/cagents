@@ -2,7 +2,8 @@
 //! subsystems (`work`, `candidates`, `schedules`, `automations`,
 //! `prompt_answering`, `browser_cdp`, `mobile_relay`, `prompt_cache`,
 //! `chat_deliveries`, `background_chat_closes`, `delivered_frames`,
-//! `channel_titles`, `workspace_registry`, `mailbox`, and `mailbox_seal`).
+//! `channel_titles`, `workspace_registry`, `mailbox`, `mailbox_seal`, and
+//! `notifications`).
 //!
 //! # Lock order
 //!
@@ -35,6 +36,7 @@ struct Inner {
     workspace_registry: Option<Arc<Mutex<super::super::model::Registry>>>,
     mailbox: Option<super::super::agent_execution::mailbox::Handle>,
     mailbox_seal: Option<Arc<crate::agent_execution::mailbox::Seal>>,
+    notifications: Option<super::super::notifications::Handle>,
 }
 
 impl Default for Inner {
@@ -58,6 +60,7 @@ impl Default for Inner {
             workspace_registry: None,
             mailbox: None,
             mailbox_seal: None,
+            notifications: None,
         }
     }
 }
@@ -380,6 +383,24 @@ impl ServiceHandles {
             .unwrap_or_else(PoisonError::into_inner)
             .mailbox_seal = seal;
     }
+
+    pub(in crate::host) fn notifications(&self) -> Option<super::super::notifications::Handle> {
+        self.0
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .notifications
+            .clone()
+    }
+
+    pub(in crate::host) fn set_notifications(
+        &self,
+        handle: Option<super::super::notifications::Handle>,
+    ) {
+        self.0
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .notifications = handle;
+    }
 }
 
 #[cfg(test)]
@@ -416,6 +437,7 @@ mod tests {
             assert!(worker_host.services().workspace_registry().is_none());
             assert!(worker_host.services().mailbox().is_none());
             assert!(worker_host.services().mailbox_seal().is_none());
+            assert!(worker_host.services().notifications().is_none());
             let _ = worker_host.services().prompt_cache();
             worker_host.tally_updates().notify_one();
             worker_host

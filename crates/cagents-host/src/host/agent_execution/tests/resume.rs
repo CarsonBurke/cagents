@@ -1372,7 +1372,7 @@ exit 3
         message_previews: true,
         ..Default::default()
     }));
-    host.lock().unwrap().notifications = Some(notices.clone());
+    host.services().set_notifications(Some(notices.clone()));
 
     let (send, settled) = mpsc::channel();
     let boot_host = host.clone();
@@ -1497,7 +1497,7 @@ fn retained_boot_start(fail: bool) {
         message_previews: true,
         ..Default::default()
     }));
-    host.lock().unwrap().notifications = Some(notices.clone());
+    host.services().set_notifications(Some(notices.clone()));
 
     let mut saved = chat::fresh_session(
         Provider::Claude,

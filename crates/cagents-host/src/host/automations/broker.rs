@@ -632,11 +632,7 @@ impl Handle {
         // Attention custody is independent of execution admission. Never poll
         // journal receipts behind the shutdown/update control writer, which
         // may be joining this coordinator. No receiver wait crosses any gate.
-        let notifications = host
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .notifications
-            .clone();
+        let notifications = host.services().notifications();
         {
             let mut attention = self.0.attention.lock().unwrap_or_else(|p| p.into_inner());
             match attention.pump(&self.0.registry, notifications.as_ref()) {
@@ -686,11 +682,7 @@ impl Handle {
     }
 
     fn advance_notifications(&self, host: &SharedHost) -> Option<Duration> {
-        let notifications = host
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .notifications
-            .clone();
+        let notifications = host.services().notifications();
         let notifications = notifications?;
         match self
             .0
@@ -3081,7 +3073,7 @@ mod tests {
         // This is the actual stopped-enqueue behavior, not a fake successful
         // journal receipt. No notification thread/portal/provider is started.
         let (notifications, _) = crate::host::notifications::Handle::inert_for_test();
-        host.lock().unwrap().notifications = Some(notifications);
+        host.services().set_notifications(Some(notifications));
         let registry = Arc::new(Mutex::new(model));
         let handle = Handle(Arc::new(Inner {
             host: Arc::downgrade(&host),

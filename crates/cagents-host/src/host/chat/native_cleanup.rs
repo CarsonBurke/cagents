@@ -530,7 +530,7 @@ fn close_retained_inner(
         }
         state.native_closing.remove(&source.id);
         state.native_adoption_failures.clear(source.id);
-        if let Some(notifications) = &state.notifications {
+        if let Some(notifications) = state.services.notifications() {
             notifications.retire(source.id);
         }
         drop(state);

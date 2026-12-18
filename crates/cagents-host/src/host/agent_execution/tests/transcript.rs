@@ -261,11 +261,9 @@ fn transcript_reads_the_saved_provider_of_a_stopped_managed_console() {
         crate::notifications::Application::Cagents,
     )
     .unwrap();
-    {
-        let mut state = host.lock().unwrap();
-        state.enable_holder_recovery();
-        state.notifications = Some(notifications.handle());
-    }
+    host.services()
+        .set_notifications(Some(notifications.handle()));
+    host.lock().unwrap().enable_holder_recovery();
     let cli = root.join("console/cagents");
     std::fs::write(&cli, "#!/bin/sh\nexec cat >/dev/null\n").unwrap();
     std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -834,7 +832,8 @@ fn retained_identity_case(fail_census: bool, confirmation: Confirmation, home: P
         crate::notifications::Application::Cagents,
     )
     .unwrap();
-    host.lock().unwrap().notifications = Some(notifications.handle());
+    host.services()
+        .set_notifications(Some(notifications.handle()));
     let db = rusqlite::Connection::open(&path).unwrap();
     let accepted = submit(&host, &Authority::default(), request).unwrap();
     let store = registry(&host).unwrap();
