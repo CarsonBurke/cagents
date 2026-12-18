@@ -16694,6 +16694,20 @@ fn the_plan_card_heads_its_steps_with_how_many_are_done() {
             "{expected:?} in {said:?}"
         );
     }
+    let renderer = crate::app::tests::headless_renderer();
+    let (tree, node) = laid_out(&mut card, &renderer, iced::Size::new(520.0, 1000.0));
+    let accessible = card.as_widget().a11y_nodes(
+        cosmic::iced::advanced::Layout::new(&node),
+        &tree,
+        iced::mouse::Cursor::Unavailable,
+    );
+    let a11y_labels: Vec<String> = super::super::test_support::a11y_nodes(&accessible)
+        .filter_map(|node| node.node().label().map(str::to_owned))
+        .collect();
+    assert!(
+        a11y_labels.iter().any(|label| label == "1 of 3 steps done"),
+        "expected accessible progress label in {a11y_labels:?}"
+    );
 }
 
 #[test]
