@@ -151,6 +151,11 @@ pub(super) struct State {
     /// project-list half of [`Cagents::hold_pull_requests`], avoiding a full
     /// project/PR/worktree scan on every unrelated UI message.
     pub(super) projects_hold_cache: Option<(u64, u64, u64, Option<u64>)>,
+    /// Cached `(projects_rev, listed_rev, github_rev, checked_at, board_lapses_at)`
+    /// for [`Cagents::sync_pull_request_labels`], skipping `pull_request_board.refresh`
+    /// in O(1) when neither projects, GitHub availability, poll times, nor
+    /// hold expiry moved.
+    pub(super) board_refresh_cache: Option<(u64, u64, u64, u64, Option<u64>)>,
     /// The pull request panes on screen when the window last could read,
     /// so one that comes into view catches up then rather than at the
     /// next tick.

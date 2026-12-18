@@ -680,27 +680,44 @@ impl Board {
         polled_at: impl Fn(ProjectId) -> Option<u64>,
         now: u64,
     ) -> bool {
+        // Read each project's `polled_at` once instead of repeating map
+        // lookups across poll observation, lapse computation, and freshness.
+        let mut polled_changed = self.polled.len() != projects.len();
+        let mut lapses_at = None::<u64>;
+        let mut all_current = self.projects.len() == projects.len();
+        for (index, project) in projects.iter().enumerate() {
+            let polled = polled_at(project.id);
+            if !polled_changed && self.polled[index] != (project.id, polled) {
+                polled_changed = true;
+            }
+            if let Some(at) = Holds::next_lapse(now, polled) {
+                lapses_at = Some(lapses_at.map_or(at, |soonest| soonest.min(at)));
+            }
+            if all_current {
+                let listed = &self.projects[index];
+                if listed.project != project.id
+                    || listed.holds != Holds::at(now, polled)
+                    || listed.revision != project.pull_requests_revision()
+                    || listed.key.as_ref() != repository(project.id)
+                {
+                    all_current = false;
+                }
+            }
+        }
+        if polled_changed {
+            self.observe_polls(projects, &repository, &polled_at);
+        }
+        self.lapses_at = lapses_at;
+        if all_current {
+            return false;
+        }
         let holds = |project| Holds::at(now, polled_at(project));
-        self.observe_polls(projects, &repository, &polled_at);
-        self.lapses_at = projects
-            .iter()
-            .filter_map(|project| Holds::next_lapse(now, polled_at(project.id)))
-            .min();
         let current = |listed: &Listed, project: &SidebarProject| {
             listed.project == project.id
                 && listed.holds == holds(project.id)
                 && listed.revision == project.pull_requests_revision()
                 && listed.key.as_ref() == repository(project.id)
         };
-        if self.projects.len() == projects.len()
-            && self
-                .projects
-                .iter()
-                .zip(projects)
-                .all(|(listed, project)| current(listed, project))
-        {
-            return false;
-        }
         let mut previous = std::mem::take(&mut self.projects)
             .into_iter()
             .map(|listed| (listed.project, listed))

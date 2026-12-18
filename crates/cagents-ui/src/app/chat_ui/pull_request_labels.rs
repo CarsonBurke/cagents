@@ -25,18 +25,39 @@ impl Cagents {
         let board_part = part(Phase::Projection, "labels board refresh");
         let now = unix_ms();
         let pull_requests_lapse_at = self.hold_pull_requests(now);
-        let github = &self.github_availability;
-        let refresh = &self.refresh_ui;
-        self.pull_request_board.refresh(
-            &self.sidebar_model.projects,
-            |project| {
-                github
-                    .get(&project)
-                    .and_then(GitHubAvailability::repository_key)
+        let projects_rev = crate::sidebar::SharedRevisioned::revision(&self.sidebar_model.projects);
+        let listed_rev = self.refresh_ui.listed_revision();
+        let github_rev = self.github_availability.revision();
+        let board_cached = self.refresh_ui.board_refresh_cache.is_some_and(
+            |(cached_projects, cached_listed, cached_github, cached_at, cached_lapse)| {
+                cached_projects == projects_rev
+                    && cached_listed == listed_rev
+                    && cached_github == github_rev
+                    && now >= cached_at
+                    && cached_lapse.is_none_or(|at| now < at)
             },
-            |project| refresh.listed_at(project),
-            now,
         );
+        if !board_cached {
+            let github = &self.github_availability;
+            let refresh = &self.refresh_ui;
+            self.pull_request_board.refresh(
+                &self.sidebar_model.projects,
+                |project| {
+                    github
+                        .get(&project)
+                        .and_then(GitHubAvailability::repository_key)
+                },
+                |project| refresh.listed_at(project),
+                now,
+            );
+            self.refresh_ui.board_refresh_cache = Some((
+                projects_rev,
+                listed_rev,
+                github_rev,
+                now,
+                self.pull_request_board.lapses_at(),
+            ));
+        }
         // Where each pull request is checked out, for the link cards; it
         // reads the sidebar again only when the projects changed.
         self.pull_request_board

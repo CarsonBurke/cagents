@@ -13989,7 +13989,7 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         pull_request_board: chat_ui::PullRequestBoard::default(),
         workspace_view_generation: 0,
         workspace_scroll_id: widget::Id::new("workspace-strip-0"),
-        github_availability: HashMap::new(),
+        github_availability: window_state::GitHubAvailabilityMap::default(),
         review_repositories: HashMap::new(),
         review_watches: HashMap::new(),
         repository_generations: HashMap::new(),

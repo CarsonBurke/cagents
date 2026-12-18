@@ -2546,4 +2546,52 @@ mod workload {
         let after_lapse = app.hold_pull_requests(lapse);
         assert_ne!(after_lapse, Some(lapse));
     }
+
+    #[test]
+    fn sync_pull_request_labels_caches_board_refresh_until_inputs_or_availability_change() {
+        let (mut app, _) = super::tests::conversation_app();
+        let project = ProjectId::new();
+        let sidebar_project = crate::sidebar::SidebarProject::new(
+            project,
+            crate::repository::RepositoryId::new(),
+            "demo".into(),
+            PathBuf::from("/tmp/demo"),
+            Vec::new(),
+            Vec::new(),
+        );
+        app.sidebar_model.projects.push(sidebar_project);
+        let listed_at = super::unix_ms();
+        app.refresh_ui.set_listed(project, listed_at);
+
+        app.sync_pull_request_labels();
+        let first_cache = app.refresh_ui.board_refresh_cache.expect("cache populated");
+        let first_gen = app.pull_request_board.generation();
+
+        // Steady-state call with unchanged inputs reuses the cached stamp.
+        app.sync_pull_request_labels();
+        assert_eq!(app.refresh_ui.board_refresh_cache, Some(first_cache));
+        assert_eq!(app.pull_request_board.generation(), first_gen);
+
+        // Changing GitHub availability bumps its revision and invalidates the cache.
+        let repo_key =
+            crate::github::GitHubRepoKey::new("github.com", None, "owner", "demo").unwrap();
+        app.github_availability.insert(
+            project,
+            crate::github::GitHubAvailability::Ready {
+                repository_key: repo_key,
+                pull_requests: Vec::new(),
+                read: None,
+            },
+        );
+        app.sync_pull_request_labels();
+        let after_github = app.refresh_ui.board_refresh_cache.expect("cache refreshed");
+        assert_ne!(after_github.2, first_cache.2);
+        assert!(app.pull_request_board.generation() > first_gen);
+
+        // Updating `listed_at` bumps `listed_revision` and invalidates the cache.
+        app.refresh_ui.set_listed(project, listed_at + 100);
+        app.sync_pull_request_labels();
+        let after_listed = app.refresh_ui.board_refresh_cache.expect("cache refreshed");
+        assert_ne!(after_listed.1, after_github.1);
+    }
 }

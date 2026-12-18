@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use cosmic::iced::{self, window};
 
-use crate::github::GitHubRepoKey;
+use crate::github::{GitHubAvailability, GitHubRepoKey};
 use crate::model::{CardId, ProjectId, ProjectState, WorkspaceState, WorktreeState};
 use crate::session::SessionRuntime;
 use crate::settings::{self, AppSettings};
@@ -18,6 +18,54 @@ use super::{
     DIALOG_TRANSITION_DURATION, SaveHealthState, SettingsCategory, context_sections,
     pane_inspector, pull_request_ui, slots,
 };
+
+/// Per-project GitHub availability with a monotonic revision counter so
+/// postlude stages can skip per-project board refresh scans in O(1) when
+/// nothing changed.
+#[derive(Debug, Default)]
+pub(super) struct GitHubAvailabilityMap {
+    map: HashMap<ProjectId, GitHubAvailability>,
+    revision: u64,
+}
+
+impl GitHubAvailabilityMap {
+    pub(super) fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub(super) fn insert(
+        &mut self,
+        project: ProjectId,
+        availability: GitHubAvailability,
+    ) -> Option<GitHubAvailability> {
+        self.revision = self.revision.wrapping_add(1);
+        self.map.insert(project, availability)
+    }
+
+    pub(super) fn remove(&mut self, project: &ProjectId) -> Option<GitHubAvailability> {
+        let removed = self.map.remove(project);
+        if removed.is_some() {
+            self.revision = self.revision.wrapping_add(1);
+        }
+        removed
+    }
+}
+
+impl std::ops::Deref for GitHubAvailabilityMap {
+    type Target = HashMap<ProjectId, GitHubAvailability>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.map
+    }
+}
+
+impl std::ops::Index<&ProjectId> for GitHubAvailabilityMap {
+    type Output = GitHubAvailability;
+
+    fn index(&self, index: &ProjectId) -> &Self::Output {
+        &self.map[index]
+    }
+}
 
 /// Everything `bootstrap` resolves before iced exists, named rather than
 /// positional: this used to be a nine-wide tuple mutated through `bootstrap.7`.
