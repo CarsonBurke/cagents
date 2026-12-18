@@ -1219,6 +1219,9 @@ impl Cagents {
                 let host = cagents::companion::Product::Browser.beside_current().ok();
                 self.report_notice(browser_host::unsandboxed_notice(why, host.as_deref()));
             }
+            BrowserEvent::CookiesWithoutKeyring => {
+                self.report_notice(browser_host::cookies_without_keyring_notice());
+            }
             BrowserEvent::AgentConnected(connected) => {
                 if let Some(CardRuntime::Browser(browser)) = self.cards.get_mut(&id) {
                     browser.agent_connected = connected;

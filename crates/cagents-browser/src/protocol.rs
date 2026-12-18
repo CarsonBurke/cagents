@@ -1061,6 +1061,11 @@ pub enum Event {
     OfferImport {
         reason: ImportOffer,
     },
+    /// Sent once after [`Event::Ready`] by a pane host whose profile stores
+    /// cookies without the system keyring (`basic`) and has not yet told the
+    /// person. Never sent by the snapshot host or for agents' in-memory
+    /// profiles.
+    CookiesWithoutKeyring,
     /// Download `id` of the person's pane, by Chromium's numbering, which no
     /// other download of the host's life shares.
     Download {
@@ -1300,7 +1305,8 @@ impl Event {
             | Self::Pong { .. }
             | Self::Snapshot { .. }
             | Self::CookiesImported { .. }
-            | Self::OfferImport { .. } => None,
+            | Self::OfferImport { .. }
+            | Self::CookiesWithoutKeyring => None,
         }
     }
 }

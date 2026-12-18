@@ -35,6 +35,11 @@ pub struct ProfileState {
     /// person was told so; `None` once they run inside it again.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unsandboxed: Option<Unsandboxed>,
+    /// Whether the person was told that this profile stores cookies under
+    /// Chromium's built-in `basic` key instead of a system keyring; cleared
+    /// once the profile runs on a keyring again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub basic_keyring_noticed: bool,
 }
 
 impl ProfileState {
@@ -71,6 +76,23 @@ impl ProfileState {
         let notify = why.is_some() && why != self.unsandboxed;
         self.unsandboxed = why;
         notify
+    }
+
+    /// Records whether this launch stores cookies under `basic` (without the
+    /// system keyring) and returns whether the person should be told: once on
+    /// `basic`, and again if a keyring ran in between and is later lost.
+    pub fn basic_keyring(&mut self, store: PasswordStore) -> bool {
+        match store {
+            PasswordStore::Basic => {
+                let notify = !self.basic_keyring_noticed;
+                self.basic_keyring_noticed = true;
+                notify
+            }
+            _ => {
+                self.basic_keyring_noticed = false;
+                false
+            }
+        }
     }
 
     fn path(profile: &Path) -> PathBuf {
@@ -116,6 +138,7 @@ mod tests {
             password_store: Some(PasswordStore::Libsecret),
             import_offered: None,
             unsandboxed: None,
+            basic_keyring_noticed: false,
         };
         state.save(profile.path()).unwrap();
         assert_eq!(ProfileState::load(profile.path()), state);
@@ -181,6 +204,7 @@ mod tests {
             password_store: Some(Libsecret),
             import_offered: None,
             unsandboxed: None,
+            basic_keyring_noticed: false,
         };
         assert_eq!(
             launch(&mut pinned_unoffered, Basic, Some(Libsecret)),
@@ -221,5 +245,37 @@ mod tests {
             r#"{"password_store":null,"import_offered":null,"unsandboxed":"refused"}"#
         );
         assert!(!ProfileState::load(profile.path()).unsandboxed(Some(Unsandboxed::Refused)));
+    }
+
+    #[test]
+    fn the_person_is_told_once_when_cookies_run_without_a_keyring_and_again_after_loss() {
+        use PasswordStore::{Basic, Libsecret};
+
+        let mut state = ProfileState::default();
+        assert!(
+            state.basic_keyring(Basic),
+            "first launch on basic notifies once"
+        );
+        assert!(
+            !state.basic_keyring(Basic),
+            "subsequent launches on basic do not repeat the notice"
+        );
+        assert!(
+            !state.basic_keyring(Libsecret),
+            "moving to a system keyring clears the flag silently"
+        );
+        assert!(!state.basic_keyring_noticed);
+        assert!(
+            state.basic_keyring(Basic),
+            "falling back to basic after a pinned keyring is lost notifies again"
+        );
+
+        let profile = tempfile::tempdir().unwrap();
+        state.save(profile.path()).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(profile.path().join(FILE)).unwrap(),
+            r#"{"password_store":null,"import_offered":null,"basic_keyring_noticed":true}"#
+        );
+        assert!(!ProfileState::load(profile.path()).basic_keyring(Basic));
     }
 }

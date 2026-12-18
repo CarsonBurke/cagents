@@ -21,7 +21,10 @@ use std::{
     collections::{BTreeSet, HashMap, VecDeque},
     io,
     path::PathBuf,
-    sync::{Mutex, OnceLock},
+    sync::{
+        Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use cagents_browser::{
@@ -39,30 +42,41 @@ struct Profile {
     path: PathBuf,
     store: PasswordStore,
     offer: Mutex<Option<ImportOffer>>,
+    basic_notice: AtomicBool,
 }
 
 static PROFILE: OnceLock<Profile> = OnceLock::new();
 
-/// Names the person's profile, its store this launch and whether the person
-/// should be offered an import.
-pub fn set_profile(path: PathBuf, store: PasswordStore, offer: Option<ImportOffer>) {
+/// Names the person's profile, its store this launch, whether the person
+/// should be offered an import, and whether to tell them once that cookies
+/// are stored without the system keyring.
+pub fn set_profile(
+    path: PathBuf,
+    store: PasswordStore,
+    offer: Option<ImportOffer>,
+    basic_notice: bool,
+) {
     let _ = PROFILE.set(Profile {
         path,
         store,
         offer: Mutex::new(offer),
+        basic_notice: AtomicBool::new(basic_notice),
     });
 }
 
-/// Asks the UI to offer the import, if the profile wants it offered.
+/// Asks the UI to offer the import and/or show the one-time no-keyring notice,
+/// if the profile wants either.
 pub fn offer() {
-    let reason = PROFILE.get().and_then(|profile| {
-        *profile
-            .offer
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    });
+    let Some(profile) = PROFILE.get() else { return };
+    let reason = *profile
+        .offer
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(reason) = reason {
         host::send(Event::OfferImport { reason }, Vec::new());
+    }
+    if profile.basic_notice.swap(false, Ordering::AcqRel) {
+        host::send(Event::CookiesWithoutKeyring, Vec::new());
     }
 }
 
