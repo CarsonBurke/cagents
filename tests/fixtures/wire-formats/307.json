@@ -3,7 +3,7 @@
     "Container": "cagents::terminal::ipc::ClientEnvelope"
   },
   "server": {
-    "Container": "cagents::terminal::ipc::ServerEnvelope"
+    "Container": "cagents::terminal::ipc::types::ServerEnvelope"
   },
   "containers": {
     "cagents::account::Account": {
@@ -9602,6 +9602,41 @@
         [
           "UserOverride",
           "Unit"
+        ],
+        [
+          "Capacity",
+          {
+            "Struct": [
+              [
+                "remaining_basis_points",
+                "U16"
+              ],
+              [
+                "committed_basis_points",
+                "U16"
+              ],
+              [
+                "risk_basis_points",
+                "U16"
+              ],
+              [
+                "risk_window",
+                {
+                  "Container": "cagents::account::routing::ScoredWindow"
+                }
+              ],
+              [
+                "safe",
+                "Bool"
+              ],
+              [
+                "reset_ms",
+                {
+                  "Option": "U64"
+                }
+              ]
+            ]
+          }
         ]
       ]
     },
@@ -12523,82 +12558,6 @@
         ]
       ]
     },
-    "cagents::terminal::ipc::ChatCapacity": {
-      "Struct": [
-        [
-          "used",
-          "U32"
-        ],
-        [
-          "resident",
-          "U32"
-        ],
-        [
-          "spawning",
-          "U32"
-        ],
-        [
-          "limit",
-          "U32"
-        ],
-        [
-          "residents",
-          {
-            "Seq": {
-              "Container": "cagents::terminal::ipc::ChatCapacityResident"
-            }
-          }
-        ],
-        [
-          "omitted_residents",
-          "U32"
-        ]
-      ]
-    },
-    "cagents::terminal::ipc::ChatCapacityResident": {
-      "Struct": [
-        [
-          "chat_id",
-          "Bytes"
-        ],
-        [
-          "provider",
-          {
-            "Container": "cagents::agent::Provider"
-          }
-        ],
-        [
-          "status",
-          "Str"
-        ],
-        [
-          "release_blocked",
-          {
-            "Option": "Str"
-          }
-        ]
-      ]
-    },
-    "cagents::terminal::ipc::ChatCloseOutcome": {
-      "Enum": [
-        [
-          "Missing",
-          "Unit"
-        ],
-        [
-          "Pending",
-          "Unit"
-        ],
-        [
-          "Finished",
-          {
-            "Newtype": {
-              "Container": "core::result::Result<(), alloc::string::String>"
-            }
-          }
-        ]
-      ]
-    },
     "cagents::terminal::ipc::ChatExecutionEnvironment": {
       "Newtype": {
         "Map": [
@@ -12606,64 +12565,6 @@
           "Str"
         ]
       }
-    },
-    "cagents::terminal::ipc::ChatInventoryPage": {
-      "Struct": [
-        [
-          "receipt",
-          "Bytes"
-        ],
-        [
-          "offset",
-          "U32"
-        ],
-        [
-          "sessions",
-          {
-            "Seq": {
-              "Container": "cagents::chat::Session"
-            }
-          }
-        ],
-        [
-          "complete",
-          "Bool"
-        ]
-      ]
-    },
-    "cagents::terminal::ipc::ChatReleaseInspection": {
-      "Struct": [
-        [
-          "proof",
-          {
-            "Container": "cagents::terminal::ipc::ChatReleaseProof"
-          }
-        ],
-        [
-          "release_blocked",
-          {
-            "Option": "Str"
-          }
-        ]
-      ]
-    },
-    "cagents::terminal::ipc::ChatReleaseProof": {
-      "Struct": [
-        [
-          "session",
-          {
-            "Container": "cagents::chat::Session"
-          }
-        ],
-        [
-          "execution_instance",
-          "Bytes"
-        ],
-        [
-          "generation",
-          "U64"
-        ]
-      ]
     },
     "cagents::terminal::ipc::ClientEnvelope": {
       "Struct": [
@@ -12709,7 +12610,7 @@
                 "resume",
                 {
                   "Seq": {
-                    "Container": "cagents::terminal::ipc::ResumeCursor"
+                    "Container": "cagents::terminal::ipc::types::ResumeCursor"
                   }
                 }
               ]
@@ -12733,7 +12634,7 @@
               [
                 "options",
                 {
-                  "Container": "cagents::terminal::ipc::TerminalSpawnOptions"
+                  "Container": "cagents::terminal::ipc::types::TerminalSpawnOptions"
                 }
               ]
             ]
@@ -12846,7 +12747,7 @@
               [
                 "scroll",
                 {
-                  "Container": "cagents::terminal::ipc::TerminalScroll"
+                  "Container": "cagents::terminal::ipc::types::TerminalScroll"
                 }
               ]
             ]
@@ -12863,7 +12764,7 @@
               [
                 "size",
                 {
-                  "Container": "cagents::terminal::ipc::WireTerminalSize"
+                  "Container": "cagents::terminal::ipc::types::WireTerminalSize"
                 }
               ]
             ]
@@ -12880,7 +12781,7 @@
               [
                 "visibility",
                 {
-                  "Container": "cagents::terminal::ipc::TerminalVisibility"
+                  "Container": "cagents::terminal::ipc::types::TerminalVisibility"
                 }
               ]
             ]
@@ -12968,7 +12869,7 @@
               [
                 "operation",
                 {
-                  "Container": "cagents::terminal::ipc::ShutdownOperation"
+                  "Container": "cagents::terminal::ipc::lifecycle::ShutdownOperation"
                 }
               ]
             ]
@@ -13234,7 +13135,7 @@
               [
                 "capability",
                 {
-                  "Container": "cagents::terminal::ipc::ShutdownCapability"
+                  "Container": "cagents::terminal::ipc::lifecycle::ShutdownCapability"
                 }
               ],
               [
@@ -13640,7 +13541,7 @@
               [
                 "options",
                 {
-                  "Container": "cagents::terminal::ipc::TerminalSpawnOptions"
+                  "Container": "cagents::terminal::ipc::types::TerminalSpawnOptions"
                 }
               ]
             ]
@@ -13679,7 +13580,7 @@
               [
                 "proof",
                 {
-                  "Container": "cagents::terminal::ipc::ChatReleaseProof"
+                  "Container": "cagents::terminal::ipc::lifecycle::ChatReleaseProof"
                 }
               ],
               [
@@ -13734,7 +13635,7 @@
                 "end",
                 {
                   "Seq": {
-                    "Container": "cagents::terminal::ipc::ProcessStart"
+                    "Container": "cagents::terminal::ipc::lifecycle::ProcessStart"
                   }
                 }
               ]
@@ -13867,7 +13768,7 @@
               [
                 "pane",
                 {
-                  "Container": "cagents::terminal::ipc::PaneChatStart"
+                  "Container": "cagents::terminal::ipc::types::PaneChatStart"
                 }
               ],
               [
@@ -14101,7 +14002,7 @@
               [
                 "topic",
                 {
-                  "Container": "cagents::terminal::ipc::MobileWatch"
+                  "Container": "cagents::terminal::ipc::types::MobileWatch"
                 }
               ]
             ]
@@ -14241,7 +14142,7 @@
           "RegisterMobileBridge",
           {
             "Newtype": {
-              "Container": "cagents::terminal::ipc::MobileBridgeEndpoints"
+              "Container": "cagents::terminal::ipc::types::MobileBridgeEndpoints"
             }
           }
         ],
@@ -14411,7 +14312,7 @@
               [
                 "options",
                 {
-                  "Container": "cagents::terminal::ipc::TerminalSpawnOptions"
+                  "Container": "cagents::terminal::ipc::types::TerminalSpawnOptions"
                 }
               ]
             ]
@@ -14470,7 +14371,7 @@
               [
                 "origin",
                 {
-                  "Container": "cagents::terminal::ipc::PaneResumeOrigin"
+                  "Container": "cagents::terminal::ipc::types::PaneResumeOrigin"
                 }
               ],
               [
@@ -14523,162 +14424,6 @@
               ]
             ]
           }
-        ]
-      ]
-    },
-    "cagents::terminal::ipc::DaemonStatus": {
-      "Struct": [
-        [
-          "version",
-          "Str"
-        ],
-        [
-          "startup",
-          {
-            "Container": "cagents::terminal::ipc::StartupState"
-          }
-        ],
-        [
-          "shutdown",
-          {
-            "Option": {
-              "Container": "cagents::terminal::ipc::ShutdownState"
-            }
-          }
-        ]
-      ]
-    },
-    "cagents::terminal::ipc::ExitedQueuePage": {
-      "Struct": [
-        [
-          "receipt",
-          "Bytes"
-        ],
-        [
-          "total",
-          "U32"
-        ],
-        [
-          "offset",
-          "U32"
-        ],
-        [
-          "bytes",
-          {
-            "Seq": "U8"
-          }
-        ]
-      ]
-    },
-    "cagents::terminal::ipc::LostProcess": {
-      "Struct": [
-        [
-          "process",
-          {
-            "Container": "cagents::terminal::ipc::ProcessStart"
-          }
-        ],
-        [
-          "name",
-          "Str"
-        ],
-        [
-          "command",
-          "Str"
-        ],
-        [
-          "proved",
-          "Bool"
-        ]
-      ]
-    },
-    "cagents::terminal::ipc::MobileBridgeEndpoints": {
-      "Struct": [
-        [
-          "from",
-          {
-            "Container": "core::net::ip_addr::IpAddr"
-          }
-        ],
-        [
-          "to",
-          {
-            "Container": "core::net::ip_addr::IpAddr"
-          }
-        ]
-      ]
-    },
-    "cagents::terminal::ipc::MobileWatch": {
-      "Enum": [
-        [
-          "Sessions",
-          "Unit"
-        ],
-        [
-          "Notifications",
-          "Unit"
-        ],
-        [
-          "Conversation",
-          {
-            "Newtype": "Bytes"
-          }
-        ],
-        [
-          "BridgePresence",
-          "Unit"
-        ]
-      ]
-    },
-    "cagents::terminal::ipc::PaneChatStart": {
-      "Struct": [
-        [
-          "registry",
-          "Bytes"
-        ],
-        [
-          "card",
-          "Bytes"
-        ],
-        [
-          "source",
-          {
-            "Container": "cagents::chat::Session"
-          }
-        ],
-        [
-          "allow_local",
-          "Bool"
-        ]
-      ]
-    },
-    "cagents::terminal::ipc::PaneResumeOrigin": {
-      "Struct": [
-        [
-          "registry",
-          "Bytes"
-        ],
-        [
-          "card",
-          "Bytes"
-        ],
-        [
-          "source",
-          {
-            "Container": "cagents::chat::Session"
-          }
-        ]
-      ]
-    },
-    "cagents::terminal::ipc::ProcessStart": {
-      "Struct": [
-        [
-          "pid",
-          "I32"
-        ],
-        [
-          "start",
-          "U64"
         ]
       ]
     },
@@ -14822,68 +14567,8 @@
           "managed_account_removed",
           {
             "Newtype": {
-              "Container": "cagents::terminal::ipc::RemovedAccount"
+              "Container": "cagents::terminal::ipc::lifecycle::RemovedAccount"
             }
-          }
-        ]
-      ]
-    },
-    "cagents::terminal::ipc::RemovedAccount": {
-      "Struct": [
-        [
-          "provider",
-          {
-            "Container": "cagents::agent::Provider"
-          }
-        ],
-        [
-          "key",
-          "Bytes"
-        ],
-        [
-          "restorable_home",
-          "Bool"
-        ]
-      ]
-    },
-    "cagents::terminal::ipc::ResumeCursor": {
-      "Struct": [
-        [
-          "terminal_id",
-          "Bytes"
-        ],
-        [
-          "generation",
-          "U64"
-        ],
-        [
-          "event_sequence",
-          "U64"
-        ]
-      ]
-    },
-    "cagents::terminal::ipc::ServerEnvelope": {
-      "Struct": [
-        [
-          "version",
-          "U16"
-        ],
-        [
-          "request_id",
-          {
-            "Option": "U64"
-          }
-        ],
-        [
-          "proof",
-          {
-            "Container": "cagents::model::HostSessionProof"
-          }
-        ],
-        [
-          "message",
-          {
-            "Container": "cagents::terminal::ipc::ServerMessage"
           }
         ]
       ]
@@ -15056,7 +14741,7 @@
               [
                 "terminal",
                 {
-                  "Container": "cagents::terminal::ipc::TerminalDescriptor"
+                  "Container": "cagents::terminal::ipc::types::TerminalDescriptor"
                 }
               ]
             ]
@@ -15255,7 +14940,7 @@
               [
                 "topic",
                 {
-                  "Container": "cagents::terminal::ipc::MobileWatch"
+                  "Container": "cagents::terminal::ipc::types::MobileWatch"
                 }
               ]
             ]
@@ -15380,7 +15065,7 @@
                 "resumed",
                 {
                   "Seq": {
-                    "Container": "cagents::terminal::ipc::TerminalDescriptor"
+                    "Container": "cagents::terminal::ipc::types::TerminalDescriptor"
                   }
                 }
               ]
@@ -15395,7 +15080,7 @@
                 "terminals",
                 {
                   "Seq": {
-                    "Container": "cagents::terminal::ipc::TerminalDescriptor"
+                    "Container": "cagents::terminal::ipc::types::TerminalDescriptor"
                   }
                 }
               ]
@@ -15409,7 +15094,7 @@
               [
                 "terminal",
                 {
-                  "Container": "cagents::terminal::ipc::TerminalDescriptor"
+                  "Container": "cagents::terminal::ipc::types::TerminalDescriptor"
                 }
               ]
             ]
@@ -15422,7 +15107,7 @@
               [
                 "terminal",
                 {
-                  "Container": "cagents::terminal::ipc::TerminalDescriptor"
+                  "Container": "cagents::terminal::ipc::types::TerminalDescriptor"
                 }
               ]
             ]
@@ -15463,7 +15148,7 @@
           "shutdown_preflight",
           {
             "Newtype": {
-              "Container": "cagents::terminal::ipc::ShutdownPreflight"
+              "Container": "cagents::terminal::ipc::lifecycle::ShutdownPreflight"
             }
           }
         ],
@@ -15479,7 +15164,7 @@
           "shutdown_outcome",
           {
             "Newtype": {
-              "Container": "cagents::terminal::ipc::ShutdownOutcome"
+              "Container": "cagents::terminal::ipc::lifecycle::ShutdownOutcome"
             }
           }
         ],
@@ -15564,7 +15249,7 @@
               [
                 "outcome",
                 {
-                  "Container": "cagents::terminal::ipc::TerminalCloseResult"
+                  "Container": "cagents::terminal::ipc::lifecycle::TerminalCloseResult"
                 }
               ]
             ]
@@ -15818,7 +15503,7 @@
               [
                 "capacity",
                 {
-                  "Container": "cagents::terminal::ipc::ChatCapacity"
+                  "Container": "cagents::terminal::ipc::lifecycle::ChatCapacity"
                 }
               ],
               [
@@ -15837,7 +15522,7 @@
               [
                 "inspection",
                 {
-                  "Container": "cagents::terminal::ipc::ChatReleaseInspection"
+                  "Container": "cagents::terminal::ipc::lifecycle::ChatReleaseInspection"
                 }
               ]
             ]
@@ -15850,7 +15535,7 @@
               [
                 "inspection",
                 {
-                  "Container": "cagents::terminal::ipc::ChatReleaseInspection"
+                  "Container": "cagents::terminal::ipc::lifecycle::ChatReleaseInspection"
                 }
               ],
               [
@@ -15893,7 +15578,7 @@
           "startup_state",
           {
             "Newtype": {
-              "Container": "cagents::terminal::ipc::StartupState"
+              "Container": "cagents::terminal::ipc::lifecycle::StartupState"
             }
           }
         ],
@@ -15905,7 +15590,7 @@
                 "processes",
                 {
                   "Seq": {
-                    "Container": "cagents::terminal::ipc::LostProcess"
+                    "Container": "cagents::terminal::ipc::lifecycle::LostProcess"
                   }
                 }
               ]
@@ -15982,7 +15667,7 @@
                 "terminals",
                 {
                   "Seq": {
-                    "Container": "cagents::terminal::ipc::TerminalDescriptor"
+                    "Container": "cagents::terminal::ipc::types::TerminalDescriptor"
                   }
                 }
               ],
@@ -16165,7 +15850,7 @@
                 "queued",
                 {
                   "Option": {
-                    "Container": "cagents::terminal::ipc::ExitedQueuePage"
+                    "Container": "cagents::terminal::ipc::lifecycle::ExitedQueuePage"
                   }
                 }
               ],
@@ -16241,7 +15926,7 @@
               [
                 "page",
                 {
-                  "Container": "cagents::terminal::ipc::ExitedQueuePage"
+                  "Container": "cagents::terminal::ipc::lifecycle::ExitedQueuePage"
                 }
               ]
             ]
@@ -16259,7 +15944,7 @@
                 "queued",
                 {
                   "Option": {
-                    "Container": "cagents::terminal::ipc::ExitedQueuePage"
+                    "Container": "cagents::terminal::ipc::lifecycle::ExitedQueuePage"
                   }
                 }
               ]
@@ -16297,7 +15982,7 @@
                 "endpoints",
                 {
                   "Seq": {
-                    "Container": "cagents::terminal::ipc::MobileBridgeEndpoints"
+                    "Container": "cagents::terminal::ipc::types::MobileBridgeEndpoints"
                   }
                 }
               ]
@@ -16308,7 +15993,7 @@
           "chat_close_outcome",
           {
             "Newtype": {
-              "Container": "cagents::terminal::ipc::ChatCloseOutcome"
+              "Container": "cagents::terminal::ipc::lifecycle::ChatCloseOutcome"
             }
           }
         ],
@@ -16316,7 +16001,7 @@
           "chat_listed_page",
           {
             "Newtype": {
-              "Container": "cagents::terminal::ipc::ChatInventoryPage"
+              "Container": "cagents::terminal::ipc::lifecycle::ChatInventoryPage"
             }
           }
         ],
@@ -16324,7 +16009,7 @@
           "terminal_lineage",
           {
             "Newtype": {
-              "Container": "cagents::terminal::ipc::TerminalLineageEvidence"
+              "Container": "cagents::terminal::ipc::types::TerminalLineageEvidence"
             }
           }
         ],
@@ -16348,7 +16033,7 @@
           "daemon_status",
           {
             "Newtype": {
-              "Container": "cagents::terminal::ipc::DaemonStatus"
+              "Container": "cagents::terminal::ipc::lifecycle::DaemonStatus"
             }
           }
         ],
@@ -16388,179 +16073,6 @@
         ]
       ]
     },
-    "cagents::terminal::ipc::ShutdownCapability": {
-      "Struct": [
-        [
-          "proof",
-          {
-            "Container": "cagents::model::HostSessionProof"
-          }
-        ],
-        [
-          "token",
-          "Str"
-        ],
-        [
-          "inventory_generation",
-          "U64"
-        ],
-        [
-          "live_terminals",
-          "U64"
-        ],
-        [
-          "background_subagents",
-          "U64"
-        ],
-        [
-          "background_identity",
-          "Str"
-        ],
-        [
-          "expires_at_unix_ms",
-          "I64"
-        ]
-      ]
-    },
-    "cagents::terminal::ipc::ShutdownOperation": {
-      "Enum": [
-        [
-          "Preflight",
-          "Unit"
-        ],
-        [
-          "Stop",
-          {
-            "Struct": [
-              [
-                "require_empty",
-                "Bool"
-              ],
-              [
-                "expected_generation",
-                {
-                  "Option": "U64"
-                }
-              ]
-            ]
-          }
-        ],
-        [
-          "Confirm",
-          {
-            "Struct": [
-              [
-                "capability",
-                {
-                  "Container": "cagents::terminal::ipc::ShutdownCapability"
-                }
-              ]
-            ]
-          }
-        ]
-      ]
-    },
-    "cagents::terminal::ipc::ShutdownOutcome": {
-      "Enum": [
-        [
-          "accepted",
-          {
-            "Struct": [
-              [
-                "live_terminals_before",
-                "U64"
-              ],
-              [
-                "termination_requested",
-                "Bool"
-              ]
-            ]
-          }
-        ],
-        [
-          "empty_required",
-          {
-            "Struct": [
-              [
-                "current_count",
-                "U64"
-              ]
-            ]
-          }
-        ],
-        [
-          "inventory_changed",
-          {
-            "Struct": [
-              [
-                "current_count",
-                "U64"
-              ]
-            ]
-          }
-        ],
-        [
-          "expired",
-          "Unit"
-        ],
-        [
-          "daemon_restarted",
-          "Unit"
-        ],
-        [
-          "invalid_capability",
-          "Unit"
-        ],
-        [
-          "already_shutting_down",
-          "Unit"
-        ],
-        [
-          "confirmation_required",
-          {
-            "Struct": [
-              [
-                "current_count",
-                "U64"
-              ]
-            ]
-          }
-        ]
-      ]
-    },
-    "cagents::terminal::ipc::ShutdownPreflight": {
-      "Struct": [
-        [
-          "capability",
-          {
-            "Container": "cagents::terminal::ipc::ShutdownCapability"
-          }
-        ]
-      ]
-    },
-    "cagents::terminal::ipc::ShutdownState": {
-      "Enum": [
-        [
-          "running",
-          "Unit"
-        ],
-        [
-          "draining",
-          "Unit"
-        ],
-        [
-          "cleanup_failed",
-          {
-            "Struct": [
-              [
-                "failed_attempts",
-                "U8"
-              ]
-            ]
-          }
-        ]
-      ]
-    },
     "cagents::terminal::ipc::SnapshotContent": {
       "Enum": [
         [
@@ -16595,233 +16107,6 @@
                 }
               ]
             ]
-          }
-        ]
-      ]
-    },
-    "cagents::terminal::ipc::StartupState": {
-      "Enum": [
-        [
-          "ready",
-          "Unit"
-        ],
-        [
-          "restoring",
-          {
-            "Struct": [
-              [
-                "awaiting",
-                "U64"
-              ]
-            ]
-          }
-        ],
-        [
-          "retained",
-          {
-            "Struct": [
-              [
-                "detail",
-                "Str"
-              ]
-            ]
-          }
-        ]
-      ]
-    },
-    "cagents::terminal::ipc::TerminalCloseResult": {
-      "Enum": [
-        [
-          "Closed",
-          "Unit"
-        ],
-        [
-          "Active",
-          "Unit"
-        ],
-        [
-          "Unknown",
-          {
-            "Newtype": "Str"
-          }
-        ]
-      ]
-    },
-    "cagents::terminal::ipc::TerminalDescriptor": {
-      "Struct": [
-        [
-          "screen_lost_after_crash",
-          "Bool"
-        ],
-        [
-          "session",
-          {
-            "Container": "cagents::model::TerminalSession"
-          }
-        ],
-        [
-          "generation",
-          "U64"
-        ],
-        [
-          "event_sequence",
-          "U64"
-        ],
-        [
-          "oldest_event_sequence",
-          "U64"
-        ],
-        [
-          "attached",
-          "Bool"
-        ],
-        [
-          "transcript",
-          {
-            "Option": {
-              "Container": "cagents::model::TranscriptMetadata"
-            }
-          }
-        ],
-        [
-          "activity",
-          {
-            "Option": {
-              "Container": "cagents::model::TerminalOutputActivity"
-            }
-          }
-        ],
-        [
-          "agent_activity",
-          {
-            "Option": {
-              "Container": "cagents::agent::Activity"
-            }
-          }
-        ],
-        [
-          "upgrade_sources",
-          {
-            "Seq": {
-              "Container": "cagents::model::TerminalSession"
-            }
-          }
-        ],
-        [
-          "upgrade_relaunches",
-          {
-            "Seq": {
-              "Container": "cagents::terminal::ipc::UpgradeRelaunch"
-            }
-          }
-        ],
-        [
-          "title",
-          {
-            "Option": "Str"
-          }
-        ],
-        [
-          "lineage",
-          {
-            "Option": {
-              "Container": "cagents::terminal::ipc::TerminalLineage"
-            }
-          }
-        ]
-      ]
-    },
-    "cagents::terminal::ipc::TerminalLineage": {
-      "Struct": [
-        [
-          "token",
-          "Bytes"
-        ],
-        [
-          "relaunched",
-          "Bool"
-        ],
-        [
-          "digest",
-          {
-            "Tuple": [
-              "U8",
-              "U8",
-              "U8",
-              "U8",
-              "U8",
-              "U8",
-              "U8",
-              "U8",
-              "U8",
-              "U8",
-              "U8",
-              "U8",
-              "U8",
-              "U8",
-              "U8",
-              "U8",
-              "U8",
-              "U8",
-              "U8",
-              "U8",
-              "U8",
-              "U8",
-              "U8",
-              "U8",
-              "U8",
-              "U8",
-              "U8",
-              "U8",
-              "U8",
-              "U8",
-              "U8",
-              "U8"
-            ]
-          }
-        ]
-      ]
-    },
-    "cagents::terminal::ipc::TerminalLineageEvidence": {
-      "Struct": [
-        [
-          "source",
-          {
-            "Option": {
-              "Container": "cagents::model::TerminalSession"
-            }
-          }
-        ],
-        [
-          "relaunch",
-          {
-            "Option": {
-              "Container": "cagents::terminal::ipc::UpgradeRelaunch"
-            }
-          }
-        ]
-      ]
-    },
-    "cagents::terminal::ipc::TerminalScroll": {
-      "Enum": [
-        [
-          "lines",
-          {
-            "Newtype": "I64"
-          }
-        ],
-        [
-          "top",
-          "Unit"
-        ],
-        [
-          "bottom",
-          "Unit"
-        ],
-        [
-          "row",
-          {
-            "Newtype": "U64"
           }
         ]
       ]
@@ -16883,72 +16168,6 @@
         [
           "detached",
           "Bool"
-        ]
-      ]
-    },
-    "cagents::terminal::ipc::TerminalSpawnOptions": {
-      "Struct": [
-        [
-          "0",
-          "U16"
-        ],
-        [
-          "1",
-          "U16"
-        ],
-        [
-          "2",
-          "U32"
-        ],
-        [
-          "3",
-          "U32"
-        ],
-        [
-          "4",
-          "U64"
-        ],
-        [
-          "5",
-          "Bool"
-        ],
-        [
-          "6",
-          {
-            "Container": "cagents::terminal::theme::TerminalTheme"
-          }
-        ]
-      ]
-    },
-    "cagents::terminal::ipc::TerminalVisibility": {
-      "Enum": [
-        [
-          "visible",
-          "Unit"
-        ],
-        [
-          "hidden",
-          "Unit"
-        ],
-        [
-          "hibernated",
-          "Unit"
-        ]
-      ]
-    },
-    "cagents::terminal::ipc::UpgradeRelaunch": {
-      "Struct": [
-        [
-          "source",
-          {
-            "Container": "cagents::model::TerminalSession"
-          }
-        ],
-        [
-          "recipe",
-          {
-            "Container": "cagents::model::LaunchRecipe"
-          }
         ]
       ]
     },
@@ -17300,26 +16519,6 @@
         ]
       ]
     },
-    "cagents::terminal::ipc::WireTerminalSize": {
-      "Struct": [
-        [
-          "columns",
-          "U16"
-        ],
-        [
-          "rows",
-          "U16"
-        ],
-        [
-          "cell_width_px",
-          "U32"
-        ],
-        [
-          "cell_height_px",
-          "U32"
-        ]
-      ]
-    },
     "cagents::terminal::ipc::WireUnderline": {
       "Enum": [
         [
@@ -17345,6 +16544,842 @@
         [
           "dashed",
           "Unit"
+        ]
+      ]
+    },
+    "cagents::terminal::ipc::lifecycle::ChatCapacity": {
+      "Struct": [
+        [
+          "used",
+          "U32"
+        ],
+        [
+          "resident",
+          "U32"
+        ],
+        [
+          "spawning",
+          "U32"
+        ],
+        [
+          "limit",
+          "U32"
+        ],
+        [
+          "residents",
+          {
+            "Seq": {
+              "Container": "cagents::terminal::ipc::lifecycle::ChatCapacityResident"
+            }
+          }
+        ],
+        [
+          "omitted_residents",
+          "U32"
+        ]
+      ]
+    },
+    "cagents::terminal::ipc::lifecycle::ChatCapacityResident": {
+      "Struct": [
+        [
+          "chat_id",
+          "Bytes"
+        ],
+        [
+          "provider",
+          {
+            "Container": "cagents::agent::Provider"
+          }
+        ],
+        [
+          "status",
+          "Str"
+        ],
+        [
+          "release_blocked",
+          {
+            "Option": "Str"
+          }
+        ]
+      ]
+    },
+    "cagents::terminal::ipc::lifecycle::ChatCloseOutcome": {
+      "Enum": [
+        [
+          "Missing",
+          "Unit"
+        ],
+        [
+          "Pending",
+          "Unit"
+        ],
+        [
+          "Finished",
+          {
+            "Newtype": {
+              "Container": "core::result::Result<(), alloc::string::String>"
+            }
+          }
+        ]
+      ]
+    },
+    "cagents::terminal::ipc::lifecycle::ChatInventoryPage": {
+      "Struct": [
+        [
+          "receipt",
+          "Bytes"
+        ],
+        [
+          "offset",
+          "U32"
+        ],
+        [
+          "sessions",
+          {
+            "Seq": {
+              "Container": "cagents::chat::Session"
+            }
+          }
+        ],
+        [
+          "complete",
+          "Bool"
+        ]
+      ]
+    },
+    "cagents::terminal::ipc::lifecycle::ChatReleaseInspection": {
+      "Struct": [
+        [
+          "proof",
+          {
+            "Container": "cagents::terminal::ipc::lifecycle::ChatReleaseProof"
+          }
+        ],
+        [
+          "release_blocked",
+          {
+            "Option": "Str"
+          }
+        ]
+      ]
+    },
+    "cagents::terminal::ipc::lifecycle::ChatReleaseProof": {
+      "Struct": [
+        [
+          "session",
+          {
+            "Container": "cagents::chat::Session"
+          }
+        ],
+        [
+          "execution_instance",
+          "Bytes"
+        ],
+        [
+          "generation",
+          "U64"
+        ]
+      ]
+    },
+    "cagents::terminal::ipc::lifecycle::DaemonStatus": {
+      "Struct": [
+        [
+          "version",
+          "Str"
+        ],
+        [
+          "startup",
+          {
+            "Container": "cagents::terminal::ipc::lifecycle::StartupState"
+          }
+        ],
+        [
+          "shutdown",
+          {
+            "Option": {
+              "Container": "cagents::terminal::ipc::lifecycle::ShutdownState"
+            }
+          }
+        ]
+      ]
+    },
+    "cagents::terminal::ipc::lifecycle::ExitedQueuePage": {
+      "Struct": [
+        [
+          "receipt",
+          "Bytes"
+        ],
+        [
+          "total",
+          "U32"
+        ],
+        [
+          "offset",
+          "U32"
+        ],
+        [
+          "bytes",
+          {
+            "Seq": "U8"
+          }
+        ]
+      ]
+    },
+    "cagents::terminal::ipc::lifecycle::LostProcess": {
+      "Struct": [
+        [
+          "process",
+          {
+            "Container": "cagents::terminal::ipc::lifecycle::ProcessStart"
+          }
+        ],
+        [
+          "name",
+          "Str"
+        ],
+        [
+          "command",
+          "Str"
+        ],
+        [
+          "proved",
+          "Bool"
+        ]
+      ]
+    },
+    "cagents::terminal::ipc::lifecycle::ProcessStart": {
+      "Struct": [
+        [
+          "pid",
+          "I32"
+        ],
+        [
+          "start",
+          "U64"
+        ]
+      ]
+    },
+    "cagents::terminal::ipc::lifecycle::RemovedAccount": {
+      "Struct": [
+        [
+          "provider",
+          {
+            "Container": "cagents::agent::Provider"
+          }
+        ],
+        [
+          "key",
+          "Bytes"
+        ],
+        [
+          "restorable_home",
+          "Bool"
+        ]
+      ]
+    },
+    "cagents::terminal::ipc::lifecycle::ShutdownCapability": {
+      "Struct": [
+        [
+          "proof",
+          {
+            "Container": "cagents::model::HostSessionProof"
+          }
+        ],
+        [
+          "token",
+          "Str"
+        ],
+        [
+          "inventory_generation",
+          "U64"
+        ],
+        [
+          "live_terminals",
+          "U64"
+        ],
+        [
+          "background_subagents",
+          "U64"
+        ],
+        [
+          "background_identity",
+          "Str"
+        ],
+        [
+          "expires_at_unix_ms",
+          "I64"
+        ]
+      ]
+    },
+    "cagents::terminal::ipc::lifecycle::ShutdownOperation": {
+      "Enum": [
+        [
+          "Preflight",
+          "Unit"
+        ],
+        [
+          "Stop",
+          {
+            "Struct": [
+              [
+                "require_empty",
+                "Bool"
+              ],
+              [
+                "expected_generation",
+                {
+                  "Option": "U64"
+                }
+              ]
+            ]
+          }
+        ],
+        [
+          "Confirm",
+          {
+            "Struct": [
+              [
+                "capability",
+                {
+                  "Container": "cagents::terminal::ipc::lifecycle::ShutdownCapability"
+                }
+              ]
+            ]
+          }
+        ]
+      ]
+    },
+    "cagents::terminal::ipc::lifecycle::ShutdownOutcome": {
+      "Enum": [
+        [
+          "accepted",
+          {
+            "Struct": [
+              [
+                "live_terminals_before",
+                "U64"
+              ],
+              [
+                "termination_requested",
+                "Bool"
+              ]
+            ]
+          }
+        ],
+        [
+          "empty_required",
+          {
+            "Struct": [
+              [
+                "current_count",
+                "U64"
+              ]
+            ]
+          }
+        ],
+        [
+          "inventory_changed",
+          {
+            "Struct": [
+              [
+                "current_count",
+                "U64"
+              ]
+            ]
+          }
+        ],
+        [
+          "expired",
+          "Unit"
+        ],
+        [
+          "daemon_restarted",
+          "Unit"
+        ],
+        [
+          "invalid_capability",
+          "Unit"
+        ],
+        [
+          "already_shutting_down",
+          "Unit"
+        ],
+        [
+          "confirmation_required",
+          {
+            "Struct": [
+              [
+                "current_count",
+                "U64"
+              ]
+            ]
+          }
+        ]
+      ]
+    },
+    "cagents::terminal::ipc::lifecycle::ShutdownPreflight": {
+      "Struct": [
+        [
+          "capability",
+          {
+            "Container": "cagents::terminal::ipc::lifecycle::ShutdownCapability"
+          }
+        ]
+      ]
+    },
+    "cagents::terminal::ipc::lifecycle::ShutdownState": {
+      "Enum": [
+        [
+          "running",
+          "Unit"
+        ],
+        [
+          "draining",
+          "Unit"
+        ],
+        [
+          "cleanup_failed",
+          {
+            "Struct": [
+              [
+                "failed_attempts",
+                "U8"
+              ]
+            ]
+          }
+        ]
+      ]
+    },
+    "cagents::terminal::ipc::lifecycle::StartupState": {
+      "Enum": [
+        [
+          "ready",
+          "Unit"
+        ],
+        [
+          "restoring",
+          {
+            "Struct": [
+              [
+                "awaiting",
+                "U64"
+              ]
+            ]
+          }
+        ],
+        [
+          "retained",
+          {
+            "Struct": [
+              [
+                "detail",
+                "Str"
+              ]
+            ]
+          }
+        ]
+      ]
+    },
+    "cagents::terminal::ipc::lifecycle::TerminalCloseResult": {
+      "Enum": [
+        [
+          "Closed",
+          "Unit"
+        ],
+        [
+          "Active",
+          "Unit"
+        ],
+        [
+          "Unknown",
+          {
+            "Newtype": "Str"
+          }
+        ]
+      ]
+    },
+    "cagents::terminal::ipc::types::MobileBridgeEndpoints": {
+      "Struct": [
+        [
+          "from",
+          {
+            "Container": "core::net::ip_addr::IpAddr"
+          }
+        ],
+        [
+          "to",
+          {
+            "Container": "core::net::ip_addr::IpAddr"
+          }
+        ]
+      ]
+    },
+    "cagents::terminal::ipc::types::MobileWatch": {
+      "Enum": [
+        [
+          "Sessions",
+          "Unit"
+        ],
+        [
+          "Notifications",
+          "Unit"
+        ],
+        [
+          "Conversation",
+          {
+            "Newtype": "Bytes"
+          }
+        ],
+        [
+          "BridgePresence",
+          "Unit"
+        ]
+      ]
+    },
+    "cagents::terminal::ipc::types::PaneChatStart": {
+      "Struct": [
+        [
+          "registry",
+          "Bytes"
+        ],
+        [
+          "card",
+          "Bytes"
+        ],
+        [
+          "source",
+          {
+            "Container": "cagents::chat::Session"
+          }
+        ],
+        [
+          "allow_local",
+          "Bool"
+        ]
+      ]
+    },
+    "cagents::terminal::ipc::types::PaneResumeOrigin": {
+      "Struct": [
+        [
+          "registry",
+          "Bytes"
+        ],
+        [
+          "card",
+          "Bytes"
+        ],
+        [
+          "source",
+          {
+            "Container": "cagents::chat::Session"
+          }
+        ]
+      ]
+    },
+    "cagents::terminal::ipc::types::ResumeCursor": {
+      "Struct": [
+        [
+          "terminal_id",
+          "Bytes"
+        ],
+        [
+          "generation",
+          "U64"
+        ],
+        [
+          "event_sequence",
+          "U64"
+        ]
+      ]
+    },
+    "cagents::terminal::ipc::types::ServerEnvelope": {
+      "Struct": [
+        [
+          "version",
+          "U16"
+        ],
+        [
+          "request_id",
+          {
+            "Option": "U64"
+          }
+        ],
+        [
+          "proof",
+          {
+            "Container": "cagents::model::HostSessionProof"
+          }
+        ],
+        [
+          "message",
+          {
+            "Container": "cagents::terminal::ipc::ServerMessage"
+          }
+        ]
+      ]
+    },
+    "cagents::terminal::ipc::types::TerminalDescriptor": {
+      "Struct": [
+        [
+          "screen_lost_after_crash",
+          "Bool"
+        ],
+        [
+          "session",
+          {
+            "Container": "cagents::model::TerminalSession"
+          }
+        ],
+        [
+          "generation",
+          "U64"
+        ],
+        [
+          "event_sequence",
+          "U64"
+        ],
+        [
+          "oldest_event_sequence",
+          "U64"
+        ],
+        [
+          "attached",
+          "Bool"
+        ],
+        [
+          "transcript",
+          {
+            "Option": {
+              "Container": "cagents::model::TranscriptMetadata"
+            }
+          }
+        ],
+        [
+          "activity",
+          {
+            "Option": {
+              "Container": "cagents::model::TerminalOutputActivity"
+            }
+          }
+        ],
+        [
+          "agent_activity",
+          {
+            "Option": {
+              "Container": "cagents::agent::Activity"
+            }
+          }
+        ],
+        [
+          "upgrade_sources",
+          {
+            "Seq": {
+              "Container": "cagents::model::TerminalSession"
+            }
+          }
+        ],
+        [
+          "upgrade_relaunches",
+          {
+            "Seq": {
+              "Container": "cagents::terminal::ipc::types::UpgradeRelaunch"
+            }
+          }
+        ],
+        [
+          "title",
+          {
+            "Option": "Str"
+          }
+        ],
+        [
+          "lineage",
+          {
+            "Option": {
+              "Container": "cagents::terminal::ipc::types::TerminalLineage"
+            }
+          }
+        ]
+      ]
+    },
+    "cagents::terminal::ipc::types::TerminalLineage": {
+      "Struct": [
+        [
+          "token",
+          "Bytes"
+        ],
+        [
+          "relaunched",
+          "Bool"
+        ],
+        [
+          "digest",
+          {
+            "Tuple": [
+              "U8",
+              "U8",
+              "U8",
+              "U8",
+              "U8",
+              "U8",
+              "U8",
+              "U8",
+              "U8",
+              "U8",
+              "U8",
+              "U8",
+              "U8",
+              "U8",
+              "U8",
+              "U8",
+              "U8",
+              "U8",
+              "U8",
+              "U8",
+              "U8",
+              "U8",
+              "U8",
+              "U8",
+              "U8",
+              "U8",
+              "U8",
+              "U8",
+              "U8",
+              "U8",
+              "U8",
+              "U8"
+            ]
+          }
+        ]
+      ]
+    },
+    "cagents::terminal::ipc::types::TerminalLineageEvidence": {
+      "Struct": [
+        [
+          "source",
+          {
+            "Option": {
+              "Container": "cagents::model::TerminalSession"
+            }
+          }
+        ],
+        [
+          "relaunch",
+          {
+            "Option": {
+              "Container": "cagents::terminal::ipc::types::UpgradeRelaunch"
+            }
+          }
+        ]
+      ]
+    },
+    "cagents::terminal::ipc::types::TerminalScroll": {
+      "Enum": [
+        [
+          "lines",
+          {
+            "Newtype": "I64"
+          }
+        ],
+        [
+          "top",
+          "Unit"
+        ],
+        [
+          "bottom",
+          "Unit"
+        ],
+        [
+          "row",
+          {
+            "Newtype": "U64"
+          }
+        ]
+      ]
+    },
+    "cagents::terminal::ipc::types::TerminalSpawnOptions": {
+      "Struct": [
+        [
+          "0",
+          "U16"
+        ],
+        [
+          "1",
+          "U16"
+        ],
+        [
+          "2",
+          "U32"
+        ],
+        [
+          "3",
+          "U32"
+        ],
+        [
+          "4",
+          "U64"
+        ],
+        [
+          "5",
+          "Bool"
+        ],
+        [
+          "6",
+          {
+            "Container": "cagents::terminal::theme::TerminalTheme"
+          }
+        ]
+      ]
+    },
+    "cagents::terminal::ipc::types::TerminalVisibility": {
+      "Enum": [
+        [
+          "visible",
+          "Unit"
+        ],
+        [
+          "hidden",
+          "Unit"
+        ],
+        [
+          "hibernated",
+          "Unit"
+        ]
+      ]
+    },
+    "cagents::terminal::ipc::types::UpgradeRelaunch": {
+      "Struct": [
+        [
+          "source",
+          {
+            "Container": "cagents::model::TerminalSession"
+          }
+        ],
+        [
+          "recipe",
+          {
+            "Container": "cagents::model::LaunchRecipe"
+          }
+        ]
+      ]
+    },
+    "cagents::terminal::ipc::types::WireTerminalSize": {
+      "Struct": [
+        [
+          "columns",
+          "U16"
+        ],
+        [
+          "rows",
+          "U16"
+        ],
+        [
+          "cell_width_px",
+          "U32"
+        ],
+        [
+          "cell_height_px",
+          "U32"
         ]
       ]
     },
@@ -17848,7 +17883,7 @@
         [
           "capability",
           {
-            "Container": "cagents::terminal::ipc::ShutdownCapability"
+            "Container": "cagents::terminal::ipc::lifecycle::ShutdownCapability"
           }
         ],
         [
