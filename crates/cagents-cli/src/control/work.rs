@@ -292,6 +292,42 @@ fn setup(
                 ),
             })
         }
+        WorkSetupCommand::Untrust { project } => {
+            if context.scoped() {
+                return Err(AppError::new(
+                    "work_setup_user_only",
+                    "Revoking .cagents/worktree.toml trust requires the user's local CLI, outside a hosted agent session",
+                ));
+            }
+            let start = match project {
+                Some(path) => path,
+                None => std::env::current_dir()
+                    .map_err(|error| AppError::new("work_setup", error.to_string()))?,
+            };
+            let primary = resolve_primary_checkout(&start)?;
+            let revoked =
+                cagents::worktree_setup::untrust(&primary, &cancel).map_err(setup_error)?;
+            let human = if revoked {
+                format!(
+                    "Revoked .cagents/worktree.toml trust in {}",
+                    primary.display()
+                )
+            } else {
+                format!(
+                    "No .cagents/worktree.toml trust recorded in {}",
+                    primary.display()
+                )
+            };
+            Ok(CommandOutput {
+                command: "work.setup.untrust",
+                data: json!({
+                    "primary": primary,
+                    "revoked": revoked,
+                    "trusted": false,
+                }),
+                human,
+            })
+        }
         WorkSetupCommand::Prepare {
             worktree,
             project,
@@ -2497,5 +2533,55 @@ mod tests {
         assert_eq!(failed.kind, "work_setup_failed");
         assert!(failed.message.contains("boom"));
         assert!(linked.join(".env").exists());
+
+        // Untrust revokes recorded trust, is idempotent, and blocks subsequent runs.
+        let scoped = hosted_agent_context();
+        let scoped_err = match execute_with_context(
+            WorkCommand::Setup {
+                command: WorkSetupCommand::Untrust {
+                    project: Some(primary.clone()),
+                },
+            },
+            &scoped,
+        ) {
+            Err(error) => error,
+            Ok(_) => panic!("hosted session must not untrust worktree setup"),
+        };
+        assert_eq!(scoped_err.kind, "work_setup_user_only");
+
+        let revoked = execute_with_context(
+            WorkCommand::Setup {
+                command: WorkSetupCommand::Untrust {
+                    project: Some(primary.clone()),
+                },
+            },
+            &user,
+        )
+        .unwrap();
+        assert_eq!(revoked.command, "work.setup.untrust");
+        assert_eq!(revoked.data["revoked"], json!(true));
+        assert_eq!(revoked.data["trusted"], json!(false));
+
+        let again = execute_with_context(
+            WorkCommand::Setup {
+                command: WorkSetupCommand::Untrust {
+                    project: Some(primary.clone()),
+                },
+            },
+            &user,
+        )
+        .unwrap();
+        assert_eq!(again.data["revoked"], json!(false));
+
+        let shown = execute_with_context(
+            WorkCommand::Setup {
+                command: WorkSetupCommand::Show {
+                    project: Some(primary),
+                },
+            },
+            &user,
+        )
+        .unwrap();
+        assert_eq!(shown.data["trusted"], json!(false));
     }
 }

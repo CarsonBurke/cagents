@@ -51,7 +51,7 @@ pub enum WorkCommand {
         #[arg(long, value_name = "N", help = super::LIMIT_HELP)]
         limit: Option<usize>,
     },
-    /// Inspect, trust, or prepare a repository's `.cagents/worktree.toml` setup.
+    /// Inspect, trust, untrust, prepare, or run a repository's `.cagents/worktree.toml` setup.
     Setup {
         #[command(subcommand)]
         command: WorkSetupCommand,
@@ -74,6 +74,12 @@ pub enum WorkSetupCommand {
         /// Require this exact SHA-256 fingerprint from `cagents work setup show`.
         #[arg(long)]
         fingerprint: Option<String>,
+    },
+    /// Revoke any recorded trust for the repository's `.cagents/worktree.toml` setup commands.
+    Untrust {
+        /// Repository or worktree path (default: current directory).
+        #[arg(long)]
+        project: Option<PathBuf>,
     },
     /// Copy approved files from `.cagents/worktree.toml` into a linked worktree and print the prepared command.
     Prepare {

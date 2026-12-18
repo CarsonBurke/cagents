@@ -528,6 +528,21 @@ pub fn trust(
     Ok(())
 }
 
+/// Revoke any recorded local Git setup trust for this repository.
+/// Returns `Ok(true)` if trust was removed, or `Ok(false)` if none was recorded.
+pub fn untrust(primary: &Path, cancel: &CancellationToken) -> Result<bool, SetupError> {
+    let output = git(
+        primary,
+        ["config", "--local", "--unset-all", TRUST_KEY].map(OsString::from),
+        cancel,
+    )?;
+    match output.exit_code {
+        Some(0) => Ok(true),
+        Some(5) => Ok(false),
+        _ => Err(error("could not revoke this project's setup trust")),
+    }
+}
+
 fn pattern_components(pattern: &str) -> Result<Vec<&str>, SetupError> {
     if pattern.is_empty() || pattern.contains(['\0', '\\']) || Path::new(pattern).is_absolute() {
         return Err(error("copy patterns must be nonempty relative glob paths"));
