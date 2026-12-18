@@ -1049,7 +1049,16 @@ impl Cagents {
         // offers them; an agent's page appearing doesn't interrupt with it.
         // CEF's profile keeps them and asks when to offer.
         if let BrowserEvent::OfferImport(reason) = event {
-            self.browser_import.offer = Some(reason);
+            if self.browser_import.open() {
+                // The person already opened the import dialog by hand; answer
+                // the host's offer now instead of re-opening the dialog later (#8094).
+                self.browser_import.offer = None;
+                if let Some(CardRuntime::Browser(browser)) = self.cards.get(&id) {
+                    let _ = browser.handle.import_offered();
+                }
+            } else {
+                self.browser_import.offer = Some(reason);
+            }
         }
         if self.browser_import.offer.is_some()
             && !self.modal_is_open()
