@@ -510,10 +510,7 @@ pub(in crate::host) fn authenticate(
     authority: &Authority,
 ) -> Result<(), ProtocolError> {
     if authority.token().is_none() {
-        let requires_authority = host
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .client_requires_session_authority(client_id);
+        let requires_authority = host.client_standing().requires_session_authority(client_id);
         return require_external_peer(requires_authority);
     }
     // A peer capability acts only on the connection whose proof it answered.
@@ -528,10 +525,7 @@ pub(in crate::host) fn authenticate(
     }
     // The person typing in a shell they opened presents that shell's own
     // capability, which leaves their connection theirs.
-    let shell = host
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .client_person_shell(client_id);
+    let shell = host.client_standing().person_shell(client_id);
     if let Some(shell) = shell
         && super::caller(host, authority)
             .map_err(denied)?
@@ -548,19 +542,9 @@ pub(in crate::host) fn authenticate(
             ));
         }
     };
-    let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
-    match state.agent_clients.get(&client_id) {
-        Some(bound) if *bound != lineage => Err(denied(
-            "This connection already acts for another agent session",
-        )),
-        _ => {
-            state.agent_clients.insert(client_id, lineage);
-            state
-                .agent_client_authorities
-                .insert(client_id, authority.clone());
-            Ok(())
-        }
-    }
+    host.client_standing()
+        .bind_agent(client_id, lineage, authority.clone())
+        .map_err(denied)
 }
 
 fn require_external_peer(requires_authority: bool) -> Result<(), ProtocolError> {
@@ -582,11 +566,7 @@ fn connection_authority(host: &SharedHost, client_id: ClientId) -> Result<Standi
     if host.peers().relays(client_id) {
         return Err(denied(RELAY_REFUSAL));
     }
-    let state = host.lock().unwrap_or_else(|p| p.into_inner());
-    Ok((
-        state.agent_clients.get(&client_id).copied(),
-        state.client_requires_session_authority(client_id),
-    ))
+    Ok(host.client_standing().standing(client_id))
 }
 
 pub(in crate::host) fn admit_user(
@@ -853,11 +833,8 @@ fn acts_for(host: &SharedHost, authority: &Authority, lineage: Lineage) -> bool 
 
 /// The authority the agent connection `client_id` authenticated with.
 fn recorded_authority(host: &SharedHost, client_id: ClientId) -> Result<Authority, ProtocolError> {
-    host.lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .agent_client_authorities
-        .get(&client_id)
-        .cloned()
+    host.client_standing()
+        .authority(client_id)
         .ok_or_else(|| denied("This connection's agent authority is no longer recorded"))
 }
 
@@ -870,11 +847,8 @@ pub(in crate::host) fn reset_actor(
         return Ok(None);
     };
     let authority = host
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .agent_client_authorities
-        .get(&client_id)
-        .cloned()
+        .client_standing()
+        .authority(client_id)
         .ok_or_else(|| denied("This connection's agent authority is no longer recorded"))?;
     let (origin, session) = super::caller(host, &authority).map_err(denied)?;
     if origin != (Origin::Child { parent: lineage }) {
@@ -1049,10 +1023,7 @@ pub(in crate::host) fn mover(
 ) -> Result<Mover, ProtocolError> {
     match agent_session(host, client_id)? {
         None => Ok(Mover::Person {
-            shell: host
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .client_person_shell(client_id),
+            shell: host.client_standing().person_shell(client_id),
         }),
         Some((lineage, Some(session))) => Ok(Mover::Agent {
             lineage,
@@ -1382,11 +1353,7 @@ fn carries_foreign_peer_capability(
 }
 
 pub(in crate::host) fn acting_for(host: &SharedHost, client_id: ClientId) -> Option<Lineage> {
-    host.lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .agent_clients
-        .get(&client_id)
-        .copied()
+    host.client_standing().acting_for(client_id)
 }
 
 /// An agent may start only a new terminal. One that names a predecessor or an

@@ -8071,7 +8071,7 @@ fn an_agents_connection_changes_only_the_terminals_its_lineage_controls() {
         input(USER, terminal).unwrap();
     }
     host.lock().unwrap().unregister_client(AGENT);
-    assert!(!host.lock().unwrap().agent_clients.contains_key(&AGENT));
+    assert!(!host.client_standing().is_agent(AGENT));
     close(&host, &authority(agent), child.agent.id).unwrap();
     close(&host, &authority(asking), delegated.agent.id).unwrap();
     for terminal in terminals {
@@ -11516,8 +11516,8 @@ fn a_session_connection_cannot_become_a_relay() {
     )
     .unwrap();
     let client = 52;
-    host.lock()
-        .unwrap()
+    host.client_standing()
+        .lock()
         .agent_clients
         .insert(client, crate::agent_execution::Lineage(TerminalId::new()));
     let nonce = device_trust::challenge(&host, client).unwrap();

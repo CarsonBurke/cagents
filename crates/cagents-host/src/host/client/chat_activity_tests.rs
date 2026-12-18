@@ -66,6 +66,8 @@ fn host(directory: &std::path::Path) -> (SharedHost, TerminalId, crate::model::A
     state.install_model(registry);
     // As Authenticate leaves an agent session's connection.
     state
+        .client_standing
+        .lock()
         .agent_clients
         .insert(AGENT, Lineage(TerminalId::new()));
     (Arc::new(HostLock::new(state)), chat, child)

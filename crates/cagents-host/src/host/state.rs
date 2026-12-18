@@ -163,6 +163,7 @@ pub(crate) struct HostLock {
     codex_listeners: super::chat::SharedCodexListenerRoots,
     upgrade_evidence: SharedUpgradeEvidence,
     peers: super::device_trust::SharedPeers,
+    client_standing: SharedClientStanding,
     exited_queue_transfers: super::chat::queue_transfer::SharedTransfers,
     chat_inventory_transfers: super::chat::inventory::SharedTransfers,
 }
@@ -190,6 +191,7 @@ impl HostLock {
         let codex_listeners = state.codex_listeners.clone();
         let upgrade_evidence = state.upgrade_evidence.clone();
         let peers = state.peers.clone();
+        let client_standing = state.client_standing.clone();
         let exited_queue_transfers = state.exited_queue_transfers.clone();
         let chat_inventory_transfers = state.chat_inventory_transfers.clone();
         Self {
@@ -215,6 +217,7 @@ impl HostLock {
             codex_listeners,
             upgrade_evidence,
             peers,
+            client_standing,
             exited_queue_transfers,
             chat_inventory_transfers,
         }
@@ -331,6 +334,10 @@ impl HostLock {
 
     pub(in crate::host) fn peers(&self) -> &super::device_trust::SharedPeers {
         &self.peers
+    }
+
+    pub(in crate::host) fn client_standing(&self) -> &SharedClientStanding {
+        &self.client_standing
     }
 
     pub(in crate::host) fn exited_queue_transfers(
@@ -459,11 +466,148 @@ struct MobileSubscription {
     pending: Cell<bool>,
 }
 
-struct ClientPeer {
+pub(in crate::host) struct ClientPeer {
     pid: Option<u32>,
     requires_session_authority: bool,
     /// What the daemon saw of the peer's process inside a terminal.
     presenter: Option<std::sync::Arc<crate::agent_execution::Presenter>>,
+}
+
+#[derive(Default)]
+pub(in crate::host) struct ClientStanding {
+    peers: BTreeMap<ClientId, ClientPeer>,
+    pub(in crate::host) agent_clients: BTreeMap<ClientId, crate::agent_execution::Lineage>,
+    pub(in crate::host) agent_client_authorities:
+        BTreeMap<ClientId, crate::agent_execution::Authority>,
+}
+
+impl ClientStanding {
+    pub(in crate::host) fn requires_session_authority(&self, client: ClientId) -> bool {
+        self.peers
+            .get(&client)
+            .is_some_and(|peer| peer.requires_session_authority)
+    }
+}
+
+/// Leaf-locked per-connection peer provenance and agent standing, shared
+/// between `HostLock` and `HostState` so IPC dispatch, presenter lookup,
+/// connection-standing checks, and peer/agent authentication never serialize
+/// on `HostMutex<HostState>`.
+///
+/// Lock order: `HostMutex<HostState>` -> `SharedClientStanding` -> `SharedPeers`.
+#[derive(Clone, Default)]
+pub(in crate::host) struct SharedClientStanding(Arc<std::sync::Mutex<ClientStanding>>);
+
+impl SharedClientStanding {
+    pub(in crate::host) fn lock(&self) -> std::sync::MutexGuard<'_, ClientStanding> {
+        self.0.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    pub(in crate::host) fn record_peer(
+        &self,
+        client: ClientId,
+        pid: Option<u32>,
+        requires_session_authority: bool,
+        presenter: Option<std::sync::Arc<crate::agent_execution::Presenter>>,
+    ) {
+        self.lock().peers.insert(
+            client,
+            ClientPeer {
+                pid,
+                requires_session_authority,
+                presenter,
+            },
+        );
+    }
+
+    pub(in crate::host) fn disconnect(&self, client: ClientId) {
+        let mut standing = self.lock();
+        standing.peers.remove(&client);
+        standing.agent_clients.remove(&client);
+        standing.agent_client_authorities.remove(&client);
+    }
+
+    pub(in crate::host) fn presenter(
+        &self,
+        client: ClientId,
+    ) -> Option<std::sync::Arc<crate::agent_execution::Presenter>> {
+        self.lock()
+            .peers
+            .get(&client)
+            .and_then(|peer| peer.presenter.clone())
+    }
+
+    pub(in crate::host) fn person_shell(&self, client: ClientId) -> Option<TerminalId> {
+        self.lock()
+            .peers
+            .get(&client)
+            .and_then(|peer| peer.presenter.as_ref())
+            .filter(|presenter| presenter.person)
+            .map(|presenter| presenter.terminal)
+    }
+
+    pub(in crate::host) fn peer_pid(&self, client: ClientId) -> Option<u32> {
+        self.lock().peers.get(&client).and_then(|peer| peer.pid)
+    }
+
+    pub(in crate::host) fn requires_session_authority(&self, client: ClientId) -> bool {
+        self.lock()
+            .peers
+            .get(&client)
+            .is_some_and(|peer| peer.requires_session_authority)
+    }
+
+    pub(in crate::host) fn acting_for(
+        &self,
+        client: ClientId,
+    ) -> Option<crate::agent_execution::Lineage> {
+        self.lock().agent_clients.get(&client).copied()
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    pub(in crate::host) fn is_agent(&self, client: ClientId) -> bool {
+        self.lock().agent_clients.contains_key(&client)
+    }
+
+    pub(in crate::host) fn standing(
+        &self,
+        client: ClientId,
+    ) -> (Option<crate::agent_execution::Lineage>, bool) {
+        let standing = self.lock();
+        (
+            standing.agent_clients.get(&client).copied(),
+            standing
+                .peers
+                .get(&client)
+                .is_some_and(|peer| peer.requires_session_authority),
+        )
+    }
+
+    pub(in crate::host) fn authority(
+        &self,
+        client: ClientId,
+    ) -> Option<crate::agent_execution::Authority> {
+        self.lock().agent_client_authorities.get(&client).cloned()
+    }
+
+    pub(in crate::host) fn bind_agent(
+        &self,
+        client: ClientId,
+        lineage: crate::agent_execution::Lineage,
+        authority: crate::agent_execution::Authority,
+    ) -> Result<(), &'static str> {
+        let mut standing = self.lock();
+        match standing.agent_clients.get(&client) {
+            Some(bound) if *bound != lineage => {
+                Err("This connection already acts for another agent session")
+            }
+            _ => {
+                standing.agent_clients.insert(client, lineage);
+                standing.agent_client_authorities.insert(client, authority);
+                Ok(())
+            }
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -607,10 +751,7 @@ pub(crate) struct HostState {
     #[cfg(target_os = "linux")]
     pub(super) workspace_deferred_interaction: BTreeMap<TerminalId, uuid::Uuid>,
     /// Connections that authenticated as an agent session, and its lineage.
-    pub(super) agent_clients: BTreeMap<ClientId, crate::agent_execution::Lineage>,
-    /// The capability each of those connections authenticated with last,
-    /// from which its own permission ceiling is read.
-    pub(super) agent_client_authorities: BTreeMap<ClientId, crate::agent_execution::Authority>,
+    pub(super) client_standing: SharedClientStanding,
     /// What linked computers' sessions hold on their connections.
     pub(super) peers: super::device_trust::SharedPeers,
     /// Lock-independent background service handles shared with [`HostLock`].
@@ -660,7 +801,6 @@ pub(crate) struct HostState {
     /// They reconnect for a baseline that includes startup reconciliation.
     #[cfg(target_os = "linux")]
     reopening_model_watchers: BTreeMap<ClientId, ReopeningModelWatch>,
-    client_peers: BTreeMap<ClientId, ClientPeer>,
     pub(super) notification_closed: BTreeSet<TerminalId>,
     notification_watchers: BTreeMap<ClientId, crate::notifications::Presence>,
     mobile_watchers: BTreeMap<ClientId, MobileSubscription>,
@@ -927,8 +1067,7 @@ impl HostState {
             workspace_deferred_native: BTreeMap::new(),
             #[cfg(target_os = "linux")]
             workspace_deferred_interaction: BTreeMap::new(),
-            agent_clients: BTreeMap::new(),
-            agent_client_authorities: BTreeMap::new(),
+            client_standing: SharedClientStanding::default(),
             peers: Default::default(),
             services: services::ServiceHandles::default(),
             rollouts: Arc::default(),
@@ -944,7 +1083,6 @@ impl HostState {
             model_watchers: BTreeSet::new(),
             #[cfg(target_os = "linux")]
             reopening_model_watchers: BTreeMap::new(),
-            client_peers: BTreeMap::new(),
             notification_closed: BTreeSet::new(),
             notification_watchers: BTreeMap::new(),
             mobile_watchers: BTreeMap::new(),
@@ -1033,47 +1171,9 @@ impl HostState {
         presenter: Option<std::sync::Arc<crate::agent_execution::Presenter>>,
     ) {
         if self.clients.contains_key(&client) {
-            self.client_peers.insert(
-                client,
-                ClientPeer {
-                    pid,
-                    requires_session_authority,
-                    presenter,
-                },
-            );
+            self.client_standing
+                .record_peer(client, pid, requires_session_authority, presenter);
         }
-    }
-
-    /// What the daemon saw of `client`'s process inside a terminal, which
-    /// its requests' authorities carry.
-    pub(super) fn client_presenter(
-        &self,
-        client: ClientId,
-    ) -> Option<std::sync::Arc<crate::agent_execution::Presenter>> {
-        self.client_peers
-            .get(&client)
-            .and_then(|peer| peer.presenter.clone())
-    }
-
-    /// The shell the person opened and types `client`'s commands in, when
-    /// they do.
-    pub(super) fn client_person_shell(&self, client: ClientId) -> Option<TerminalId> {
-        self.client_peers
-            .get(&client)
-            .and_then(|peer| peer.presenter.as_ref())
-            .filter(|presenter| presenter.person)
-            .map(|presenter| presenter.terminal)
-    }
-
-    /// The process that opened `client`'s connection, when the kernel said.
-    pub(super) fn client_peer_pid(&self, client: ClientId) -> Option<u32> {
-        self.client_peers.get(&client).and_then(|peer| peer.pid)
-    }
-
-    pub(super) fn client_requires_session_authority(&self, client: ClientId) -> bool {
-        self.client_peers
-            .get(&client)
-            .is_some_and(|peer| peer.requires_session_authority)
     }
 
     /// Subscribes `client_id` to terminal-inventory edges. Repeating it is
@@ -1097,13 +1197,11 @@ impl HostState {
             notifications.presence(client_id, None);
         }
         self.clients.remove(&client_id);
-        self.client_peers.remove(&client_id);
         self.watchers.remove(&client_id);
         self.model_watchers.remove(&client_id);
         #[cfg(target_os = "linux")]
         self.forget_reopening_model(client_id);
-        self.agent_clients.remove(&client_id);
-        self.agent_client_authorities.remove(&client_id);
+        self.client_standing.disconnect(client_id);
         self.peers.disconnect(client_id);
     }
 
@@ -1902,13 +2000,11 @@ impl HostState {
         if let Some(delivery) = self.clients.remove(&client_id) {
             delivery.close_after_drain();
         }
-        self.client_peers.remove(&client_id);
         self.watchers.remove(&client_id);
         self.model_watchers.remove(&client_id);
         #[cfg(target_os = "linux")]
         self.forget_reopening_model(client_id);
-        self.agent_clients.remove(&client_id);
-        self.agent_client_authorities.remove(&client_id);
+        self.client_standing.disconnect(client_id);
         self.peers.disconnect(client_id);
         handles
     }
@@ -2976,9 +3072,8 @@ impl HostState {
             return Err("An account operation is still using its credential directories".into());
         }
         let verified = |id: &ClientId| {
-            self.client_peers
-                .get(id)
-                .and_then(|peer| peer.pid)
+            self.client_standing
+                .peer_pid(*id)
                 .is_some_and(|pid| windows.iter().any(|window| window.pid() == pid))
         };
         if !verified(&client) || self.model_watchers.iter().any(|id| !verified(id)) {

@@ -455,11 +455,7 @@ pub(super) fn process_admitted_request(
                     .mobile_snapshot_started(client_id, crate::terminal_ipc::MobileWatch::Sessions);
             }
             let peer = matches!(operation, crate::agent_execution::Operation::Hook(_))
-                .then(|| {
-                    host.lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .client_peer_pid(client_id)
-                })
+                .then(|| host.client_standing().peer_pid(client_id))
                 .flatten();
             let reply = super::super::agent_execution::process_request_from_peer(
                 host, authority, operation, peer,

@@ -112,11 +112,7 @@ pub(super) fn serve(
             if capability == Some(AutomationOpenPane::CAPABILITY) {
                 // Delay only delivery on this connection. Dispatch has
                 // released the control and agent gates and published the edit.
-                reply_fixture::delay_open_pane_reply(|| {
-                    host.lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .client_peer_pid(client_id)
-                });
+                reply_fixture::delay_open_pane_reply(|| host.client_standing().peer_pid(client_id));
             }
             let reply = super::super::delivery::Outbound::named(reply);
             if let Some(replay) = replay {
@@ -381,10 +377,7 @@ fn dispatch(
             super::super::agent_execution::terminals::admit(host, client_id, &baseline)?;
             super::super::account_lifecycle::admit(host, &baseline)?;
             super::super::worktree_removal::admit(host, &baseline)?;
-            let peer = host
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .client_peer_pid(client_id);
+            let peer = host.client_standing().peer_pid(client_id);
             let text = super::super::agent_execution::mailbox::take_for_hook(
                 host,
                 &request.authority,

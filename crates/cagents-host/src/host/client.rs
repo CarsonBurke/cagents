@@ -642,10 +642,7 @@ fn serve_connection_inner<R: Into<crate::terminal_ipc::PreparedResponse>>(
         // than the connection. The panic hook has already recorded it.
         let mut request = envelope.request;
         if let Some(authority) = request.authority_mut()
-            && let Some(presenter) = host
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .client_presenter(client_id)
+            && let Some(presenter) = host.client_standing().presenter(client_id)
         {
             authority.presented_by(presenter);
         }
