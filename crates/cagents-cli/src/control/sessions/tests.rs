@@ -1635,3 +1635,97 @@ fn ls_grammar_accepts_provider_and_attention_filters_across_views() {
     assert!(!args.attention);
     assert!(args.rollup);
 }
+
+#[test]
+fn rollup_and_topology_human_surface_cold_caches_providers_accounts_and_blocks() {
+    const HOUR_MS: u64 = 3_600_000;
+    let now = 30 * HOUR_MS;
+    let mut claude_entry = entry();
+    claude_entry.id = TerminalId::new();
+    claude_entry.provider = Some(cagents::agent::Provider::Claude);
+    claude_entry.title = Some("Planner".into());
+    claude_entry.delegation = None;
+    claude_entry.state = ActivityState::Approval;
+    claude_entry.project = Some(PathBuf::from("/repos/cagents"));
+    claude_entry.project_name = Some("cagents".into());
+    claude_entry.worktree = Some(PathBuf::from("/repos/cagents"));
+    let mut claude_member = live(claude_entry);
+    claude_member.request = Some(cagents::chat::RequestSummary {
+        kind: cagents::chat::RequestKind::Approval,
+        summary: "approve cargo test".into(),
+        id: "req-1".into(),
+        token: "tok-1".into(),
+        quick: Vec::new(),
+    });
+    claude_member.account = Some(SessionAccount {
+        id: "claude/system".parse().unwrap(),
+        label: Some("work".into()),
+        status: None,
+        remaining: Vec::new(),
+        stale: false,
+        observed_at: None,
+        ordinary_usage_allowed: None,
+    });
+    claude_member.cache = Some(cagents::agent_execution::directory::PromptCache {
+        requested_at: now - 2 * HOUR_MS,
+        ttl_ms: HOUR_MS,
+        basis: cagents::agent_execution::directory::TtlBasis::Assumed,
+        context_tokens: 180_000,
+    });
+
+    let mut codex_entry = entry();
+    codex_entry.id = TerminalId::new();
+    codex_entry.provider = Some(cagents::agent::Provider::Codex);
+    codex_entry.title = Some("Reviewer".into());
+    codex_entry.delegation = None;
+    codex_entry.state = ActivityState::Idle;
+    codex_entry.project = Some(PathBuf::from("/repos/cagents"));
+    codex_entry.project_name = Some("cagents".into());
+    codex_entry.worktree = Some(PathBuf::from("/repos/cagents"));
+    let mut codex_member = live(codex_entry);
+    codex_member.limit = Some(UsageLimit {
+        summary: "5h limit reached".into(),
+        reset: None,
+        resets_at: None,
+    });
+    codex_member.account = Some(SessionAccount {
+        id: "codex/system".parse().unwrap(),
+        label: Some("personal".into()),
+        status: None,
+        remaining: Vec::new(),
+        stale: false,
+        observed_at: None,
+        ordinary_usage_allowed: None,
+    });
+
+    let sessions = Sessions {
+        caller: None,
+        scope: Scope::All,
+        sessions: vec![claude_member, codex_member],
+    };
+
+    let tree = topology_human(&cagents::agent_execution::topology::build_topology(
+        &sessions,
+    ));
+    assert!(
+        tree.contains("1 pending, 1 limited"),
+        "expected pending and limited counts in tree header:\n{tree}"
+    );
+    assert!(tree.contains("Pending approvals (1):"));
+
+    let rollup = rollup_human(&cagents::agent_execution::topology::build_rollup_at(
+        &sessions, now,
+    ));
+    assert!(
+        rollup.contains("1 cold cache (180.0k)"),
+        "expected cold cache summary in rollup:\n{rollup}"
+    );
+    assert!(
+        rollup.contains("Providers: claude 1, codex 1"),
+        "expected provider breakdown in rollup:\n{rollup}"
+    );
+    assert!(
+        rollup.contains("Accounts: personal 1, work 1"),
+        "expected account breakdown in rollup:\n{rollup}"
+    );
+}
