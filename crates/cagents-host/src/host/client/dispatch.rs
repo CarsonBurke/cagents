@@ -968,9 +968,7 @@ pub(super) fn process_admitted_request(
             ))
         }
         ClientRequest::WatchTerminals => {
-            host.lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .watch_terminals(client_id);
+            host.watchers().watch_terminals(client_id);
             Ok((ServerResponse::Accepted, Vec::new(), false))
         }
         ClientRequest::WatchWorkspaceModel => {

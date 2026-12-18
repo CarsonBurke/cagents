@@ -2185,14 +2185,12 @@ pub(super) fn announce(host: &SharedHost, registry: &SharedRegistry) {
     let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
     match registry.execution_delta() {
         Ok((sequence, effects)) if !effects.is_empty() => {
-            host.lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .announce_model_edit(
-                    EXECUTION_CLIENT,
-                    sequence,
-                    &crate::workspace_model::ModelEdit::AgentsChanged,
-                    &effects,
-                );
+            host.announce_model_edit(
+                EXECUTION_CLIENT,
+                sequence,
+                &crate::workspace_model::ModelEdit::AgentsChanged,
+                &effects,
+            );
         }
         Ok(_) => {}
         Err(error) => tracing::error!(%error, "cannot publish agent execution changes"),

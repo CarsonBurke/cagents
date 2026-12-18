@@ -260,8 +260,7 @@ pub(super) fn refresh(host: &SharedHost, target: Target) -> Result<Option<Dorman
     };
     let applied = apply_title(host, &mut registry, &edit)?;
     if applied.changed {
-        let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        state.announce_model_edit(0, applied.receipt.sequence, &edit, &applied.receipt.effects);
+        host.announce_model_edit(0, applied.receipt.sequence, &edit, &applied.receipt.effects);
     }
     Ok(None)
 }
@@ -397,8 +396,7 @@ fn suggest_dormant(
         })
         .map_err(|error| error.0)?;
     if applied.changed {
-        let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        state.announce_model_edit(0, applied.receipt.sequence, &edit, &applied.receipt.effects);
+        host.announce_model_edit(0, applied.receipt.sequence, &edit, &applied.receipt.effects);
     }
     Ok(())
 }

@@ -889,14 +889,12 @@ fn announce_compacted_views(
     sequence: u64,
     effects: &crate::workspace_model::delta::EditEffects,
 ) {
-    host.lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .announce_model_edit(
-            agent_execution::EXECUTION_CLIENT,
-            sequence,
-            &crate::workspace_model::ModelEdit::AgentsChanged,
-            effects,
-        );
+    host.announce_model_edit(
+        agent_execution::EXECUTION_CLIENT,
+        sequence,
+        &crate::workspace_model::ModelEdit::AgentsChanged,
+        effects,
+    );
 }
 
 /// Reserve and configure the serving socket before restore can take ownership
