@@ -559,7 +559,7 @@ impl Application for Editor {
                 }
                 Message::CloseTab(id) => self.request_close(id),
                 Message::CloseWindow => {
-                    if self.operation_recovery_pending() {
+                    if self.note_operation_recovery_close_blocked() {
                         self.notice = Some("Finish or resolve retained file operations before closing this window.".into());
                         return Task::none();
                     }
