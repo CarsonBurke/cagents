@@ -11513,7 +11513,8 @@ mod tests {
 
     #[test]
     fn review_alert_waits_for_its_repository_and_ignores_superseded_verification() {
-        use cagents::notifications::{Target, review::ReviewRequest, ui::Action as Observed};
+        use cagents::notifications::{Target, review::ReviewRequest};
+        use cagents_ui_kit::notifications_ui::Action as Observed;
         use notification_ui::Action;
         let mut app = editor();
         let request = ReviewRequest {

@@ -74,7 +74,33 @@ impl State {
             })
     }
 
-    fn existing_checkout_plan_is_current(
+    /// Verifies that the active review still owns `original` at `generation`
+    /// and matches `target`. Shared between hosts that guard PR checkout flows
+    /// across asynchronous preparation and confirmation steps.
+    pub fn checkout_origin_is_current(
+        &self,
+        generation: u64,
+        original: &ReviewTarget,
+        target: &CheckoutTarget,
+    ) -> bool {
+        self.selection_generation() == generation
+            && self.checkout_target_is_current(target)
+            && self.target.as_ref().is_some_and(|current| {
+                original.repository.same_repository(&current.repository)
+                    && original.worktree == current.worktree
+                    && original.pull_request.id == current.pull_request.id
+                    && original.pull_request.number == current.pull_request.number
+                    && original.pull_request.head_ref_name == current.pull_request.head_ref_name
+                    && original.pull_request.head_ref_oid == current.pull_request.head_ref_oid
+                    && original
+                        .pull_request
+                        .head_repository_key()
+                        .zip(current.pull_request.head_repository_key())
+                        .is_some_and(|(orig, curr)| orig.same_repository(&curr))
+            })
+    }
+
+    pub fn existing_checkout_plan_is_current(
         &self,
         target: &CheckoutTarget,
         plan: &ExistingPrCheckoutPlan,
@@ -88,6 +114,21 @@ impl State {
                 .as_ref()
                 .and_then(|review| review.pull_request.head_repository_key())
                 .is_some_and(|source| source.same_repository(&plan.request().head_repository))
+    }
+
+    /// Verifies that a prepared checkout (including any existing-worktree
+    /// reconciliation plan) still matches `target` and the currently loaded PR.
+    pub fn prepared_checkout_is_current(
+        &self,
+        target: &CheckoutTarget,
+        prepared: &checkout::PreparedCheckout,
+    ) -> bool {
+        self.checkout_target_is_current(target)
+            && prepared.repository == target.repository
+            && prepared
+                .reconciliation
+                .as_ref()
+                .is_none_or(|plan| self.existing_checkout_plan_is_current(target, plan))
     }
 
     /// Offers to reconcile the existing checkout `plan` describes, and
