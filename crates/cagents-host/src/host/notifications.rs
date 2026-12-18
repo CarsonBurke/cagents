@@ -1064,12 +1064,9 @@ fn publish(shared: &Weak<Shared>, host: &Weak<HostLock>, snapshot: Snapshot) {
         *current = snapshot;
         drop(current);
         if let Some(host) = host.upgrade() {
-            {
-                let state = host.lock().unwrap_or_else(|p| p.into_inner());
-                state.notifications_changed();
-                if terminal_waiting {
-                    state.agent_activity_wake.notify();
-                }
+            host.watchers().notifications_changed();
+            if terminal_waiting {
+                host.agent_activity_wake().notify();
             }
             if automation_waiting {
                 super::automations::wake(&host);
@@ -1311,14 +1308,12 @@ fn route_notification_action(
     notice: &Notice,
 ) -> Result<Option<crate::notifications::Destination>, String> {
     let route = || {
-        host.lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .activate_notification_destination(
-                notice.event.target(),
-                notice.event.source_session(),
-                notice.window.as_deref(),
-                notice.event.destination.as_ref(),
-            )
+        host.watchers().activate_notification_destination(
+            notice.event.target(),
+            notice.event.source_session(),
+            notice.window.as_deref(),
+            notice.event.destination.as_ref(),
+        )
     };
     if !matches!(notice.event.target, Target::Automation { .. }) {
         return Ok(Some(route()));

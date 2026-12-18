@@ -394,9 +394,7 @@ fn process_hosted(
 /// Windows offer a project's pending automation requests, and read them
 /// again when told they changed rather than polling the registry.
 fn proposals_changed(host: &SharedHost, repository: &std::path::Path) {
-    host.lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .automation_proposals_changed(repository);
+    host.watchers().automation_proposals_changed(repository);
 }
 
 pub(in crate::host) fn create(

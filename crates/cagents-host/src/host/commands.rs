@@ -187,9 +187,7 @@ pub(super) fn manage(
 }
 
 fn notify(host: &SharedHost, message: ServerMessage) {
-    host.lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .notify_window_watchers(message);
+    host.watchers().notify_window_watchers(message);
 }
 
 fn denied() -> RunError {

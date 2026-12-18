@@ -45,12 +45,12 @@ pub(super) use retention::Retirement;
 mod setup_restore;
 mod subscriptions;
 mod transcript;
+mod watchers;
 pub(super) use presentation::snapshot as client_snapshot;
 #[cfg(test)]
 use std::fs;
 use std::{
-    cell::Cell,
-    collections::{BTreeMap, BTreeSet, HashSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     path::PathBuf,
     sync::{
         Arc, Mutex, OnceLock, Weak,
@@ -65,6 +65,8 @@ pub(super) use transcript::before_metadata_read;
 pub(super) use transcript::{DescriptorProjection, resolve_current_transcript};
 
 #[cfg(test)]
+use crate::terminal_ipc::MobileBridgeEndpoints;
+#[cfg(test)]
 use crate::workspace_model::WorkspaceModel;
 use crate::{
     model::{
@@ -72,10 +74,9 @@ use crate::{
     },
     terminal::{RenderSnapshot, TerminalConfig, TerminalEvent, TerminalHandle, TerminalSendError},
     terminal_ipc::{
-        MobileBridgeEndpoints, MobileWatch, PROTOCOL_VERSION, ProtocolError, ProtocolErrorCode,
-        ServerEnvelope, ServerMessage, ShutdownCapability, ShutdownOperation, ShutdownOutcome,
-        ShutdownPreflight, StartupState, TerminalDescriptor, TerminalSnapshot,
-        TerminalSpawnOptions, TerminalVisibility, WireTerminalEvent,
+        MobileWatch, ProtocolError, ProtocolErrorCode, ServerMessage, ShutdownCapability,
+        ShutdownOperation, ShutdownOutcome, ShutdownPreflight, StartupState, TerminalDescriptor,
+        TerminalSnapshot, TerminalSpawnOptions, TerminalVisibility, WireTerminalEvent,
     },
     workspace_model::{ModelEdit, views::CapturedTerminalSource},
 };
@@ -244,6 +245,7 @@ pub(crate) struct HostLock {
     exited_queue_transfers: super::chat::queue_transfer::SharedTransfers,
     chat_inventory_transfers: super::chat::inventory::SharedTransfers,
     held_followups: SharedHeldFollowups,
+    watchers_state: watchers::SharedWatchers,
 }
 
 impl HostLock {
@@ -273,6 +275,7 @@ impl HostLock {
         let exited_queue_transfers = state.exited_queue_transfers.clone();
         let chat_inventory_transfers = state.chat_inventory_transfers.clone();
         let held_followups = state.held_followups.clone();
+        let watchers_state = state.watchers_state.clone();
         Self {
             state: Arc::new(super::lock::HostMutex::new(state)),
             proof,
@@ -300,6 +303,7 @@ impl HostLock {
             exited_queue_transfers,
             chat_inventory_transfers,
             held_followups,
+            watchers_state,
         }
     }
 
@@ -435,6 +439,39 @@ impl HostLock {
     pub(in crate::host) fn held_followups(&self) -> &SharedHeldFollowups {
         &self.held_followups
     }
+
+    pub(in crate::host) fn watchers(&self) -> &watchers::SharedWatchers {
+        &self.watchers_state
+    }
+
+    pub(in crate::host) fn notification_snapshot(&self) -> crate::notifications::Snapshot {
+        self.services.notifications().as_ref().map_or_else(
+            || crate::notifications::Snapshot {
+                diagnostic: Some("The daemon notification service is unavailable".into()),
+                ..Default::default()
+            },
+            super::notifications::Handle::snapshot,
+        )
+    }
+
+    /// Registers a mobile watch topic without taking `HostMutex<HostState>` for
+    /// non-conversation topics. `MobileWatch::Conversation` still verifies chat
+    /// membership under `HostMutex<HostState>`.
+    pub(in crate::host) fn watch_mobile(
+        &self,
+        client: ClientId,
+        topic: MobileWatch,
+    ) -> Result<(), ProtocolError> {
+        if matches!(topic, MobileWatch::Conversation(_)) {
+            self.state
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .watch_mobile(client, topic)
+        } else {
+            self.watchers_state.insert_mobile_watcher(client, topic);
+            Ok(())
+        }
+    }
 }
 
 impl std::ops::Deref for HostLock {
@@ -544,13 +581,6 @@ enum PublicationSource {
     Observed(Option<(crate::model::CardId, u64)>),
     /// Staging an existing PTY did not open the model writer.
     AfterSelection,
-}
-
-struct MobileSubscription {
-    topic: MobileWatch,
-    /// At most one edge outstanding until this watcher begins another read.
-    /// HostState serializes access to the credit with both reads and writes.
-    pending: Cell<bool>,
 }
 
 pub(in crate::host) struct ClientPeer {
@@ -889,14 +919,12 @@ pub(crate) struct HostState {
     #[cfg(target_os = "linux")]
     reopening_model_watchers: BTreeMap<ClientId, ReopeningModelWatch>,
     pub(super) notification_closed: BTreeSet<TerminalId>,
-    notification_watchers: BTreeMap<ClientId, crate::notifications::Presence>,
-    mobile_watchers: BTreeMap<ClientId, MobileSubscription>,
-    mobile_bridges: BTreeMap<ClientId, MobileBridgeEndpoints>,
+    /// Leaf-locked notification watchers, pending activations, and mobile
+    /// watch/bridge registry shared with [`HostLock`].
+    pub(super) watchers_state: watchers::SharedWatchers,
     /// Which paired phones the mobile bridges' connections watch for; push
     /// wake reads it on its own thread.
     pub(super) phone_watch: Arc<super::notifications::phone_watch::PhoneWatch>,
-    notification_activation:
-        BTreeMap<crate::notifications::Destination, crate::notifications::Target>,
     subscriptions: Subscriptions,
     last_viewport_epoch: u64,
     pub(super) shutting_down: bool,
@@ -1130,6 +1158,8 @@ impl HostState {
         self.recover_holders = true;
     }
     pub(crate) fn new(proof: HostSessionProof) -> Self {
+        let proof = Arc::new(proof);
+        let watchers_state = watchers::SharedWatchers::new(Arc::clone(&proof));
         Self {
             recover_holders: false,
             recovery_socket: None,
@@ -1137,7 +1167,7 @@ impl HostState {
             terminal_recovery_proc_root: None,
             account_lifecycle: Default::default(),
             worktree_removals: Default::default(),
-            proof: Arc::new(proof),
+            proof,
             device_id: None,
             codex_listeners: super::chat::SharedCodexListenerRoots::new(
                 super::chat::CodexListenerRoots::at(std::env::temp_dir()),
@@ -1193,11 +1223,8 @@ impl HostState {
             #[cfg(target_os = "linux")]
             reopening_model_watchers: BTreeMap::new(),
             notification_closed: BTreeSet::new(),
-            notification_watchers: BTreeMap::new(),
-            mobile_watchers: BTreeMap::new(),
-            mobile_bridges: BTreeMap::new(),
+            watchers_state,
             phone_watch: Arc::default(),
-            notification_activation: BTreeMap::new(),
             subscriptions: Subscriptions::default(),
             last_viewport_epoch: 0,
             shutting_down: false,
@@ -1271,6 +1298,8 @@ impl HostState {
             return delivery;
         }
         self.clients.insert(client_id, Arc::clone(&delivery));
+        self.watchers_state
+            .register_client(client_id, Arc::clone(&delivery));
         delivery
     }
 
@@ -1298,11 +1327,11 @@ impl HostState {
     /// subscriptions, which is all a committed shutdown may still do.
     pub(crate) fn forget_client_delivery(&mut self, client_id: ClientId) {
         self.terminal_list_cursors.remove(&client_id);
-        self.forget_mobile_client(client_id);
+        self.phone_watch.forget(client_id);
         self.chat_resolutions.remove(&client_id);
         self.exited_queue_transfers.remove(client_id);
         self.chat_inventory_transfers.remove(client_id);
-        if self.notification_watchers.remove(&client_id).is_some()
+        if self.watchers_state.disconnect_client(client_id).is_some()
             && let Some(notifications) = self.services.notifications()
         {
             notifications.presence(client_id, None);
@@ -1396,45 +1425,36 @@ impl HostState {
         self.mobile_sessions_changed();
     }
 
-    pub(super) fn notification_snapshot(&self) -> crate::notifications::Snapshot {
-        self.services.notifications().as_ref().map_or_else(
-            || crate::notifications::Snapshot {
-                diagnostic: Some("The daemon notification service is unavailable".into()),
-                ..Default::default()
-            },
-            super::notifications::Handle::snapshot,
-        )
-    }
-
+    #[cfg(test)]
     pub(super) fn watch_notifications(
         &mut self,
         client: ClientId,
         presence: crate::notifications::Presence,
     ) -> Option<crate::notifications::Target> {
-        let activation = self.notification_activation.remove(&presence.destination());
-        if let Some(notifications) = self.services.notifications() {
-            notifications.presence(client, Some(presence.clone()));
-        }
-        if let Some(previous) = self.notification_watchers.insert(client, presence) {
+        let notifications = self.services.notifications();
+        let (previous, activation) =
+            self.watchers_state
+                .watch_notifications(client, presence, notifications.as_ref());
+        if let Some(previous) = previous {
             self.recheck_dropped_window_history(&previous);
         }
         activation
     }
 
     pub(super) fn command_window_open(&self) -> bool {
-        self.notification_watchers
-            .values()
-            .any(|presence| presence.application == crate::notifications::Application::Cagents)
+        self.watchers_state.command_window_open()
     }
 
     pub(super) fn window_claims_session(&self, session: TerminalId) -> bool {
-        self.notification_watchers
-            .values()
-            .any(|presence| presence.sessions.contains(&session))
+        self.watchers_state.window_claims_session(session)
     }
 
-    fn recheck_dropped_window_history(&self, previous: &crate::notifications::Presence) {
-        if previous.sessions.iter().any(|id| {
+    pub(super) fn recheck_dropped_window_history(&self, previous: &crate::notifications::Presence) {
+        self.recheck_dropped_session_ids(&previous.sessions);
+    }
+
+    pub(super) fn recheck_dropped_session_ids(&self, dropped: &[TerminalId]) {
+        if dropped.iter().any(|id| {
             self.chats
                 .get(id)
                 .is_some_and(super::chat::Record::unsubscribed_history)
@@ -1449,67 +1469,8 @@ impl HostState {
         &self,
         presence: &crate::notifications::Presence,
     ) -> (Vec<TerminalId>, Vec<TerminalId>) {
-        if presence.sessions.is_empty() {
-            return (Vec::new(), Vec::new());
-        }
-        let claimed: HashSet<_> = self
-            .notification_watchers
-            .values()
-            .filter(|current| {
-                current.application == presence.application && current.window == presence.window
-            })
-            .flat_map(|current| current.sessions.iter().copied())
-            .collect();
-        let mut seen = HashSet::with_capacity(presence.sessions.len());
-        presence
-            .sessions
-            .iter()
-            .copied()
-            .filter(|session| seen.insert(*session))
-            .partition(|session| !claimed.contains(session))
-    }
-
-    pub(super) fn notification_presence(&mut self, presence: crate::notifications::Presence) {
-        let mut dropped_history = false;
-        for (&client, current) in &mut self.notification_watchers {
-            if current.destination() == presence.destination() {
-                dropped_history |= current.sessions.iter().any(|id| {
-                    !presence.sessions.contains(id)
-                        && self
-                            .chats
-                            .get(id)
-                            .is_some_and(super::chat::Record::unsubscribed_history)
-                });
-                *current = presence.clone();
-                if let Some(notifications) = self.services.notifications() {
-                    notifications.presence(client, Some(presence.clone()));
-                }
-            }
-        }
-        if dropped_history {
-            self.recheck_history_readers();
-        }
-    }
-
-    /// Tells every window watching notifications that `repository`'s pending
-    /// automation requests changed, so one offering them reads them again.
-    pub(in crate::host) fn automation_proposals_changed(&self, repository: &std::path::Path) {
-        self.notify_window_watchers(ServerMessage::AutomationProposalsChanged {
-            repository: repository.to_path_buf(),
-        });
-    }
-
-    pub(super) fn notify_window_watchers(&self, message: ServerMessage) {
-        for client in self.notification_watchers.keys() {
-            if let Some(delivery) = self.clients.get(client) {
-                let _ = delivery.push(ServerEnvelope {
-                    version: PROTOCOL_VERSION,
-                    request_id: None,
-                    proof: self.proof().clone(),
-                    message: message.clone(),
-                });
-            }
-        }
+        self.watchers_state
+            .partition_notification_sessions(presence)
     }
 
     pub(super) fn watch_mobile(
@@ -1527,81 +1488,43 @@ impl HostState {
         {
             return Err(not_found(chat));
         }
-        self.mobile_watchers.insert(
-            client,
-            MobileSubscription {
-                topic,
-                pending: Cell::new(false),
-            },
-        );
+        self.watchers_state.insert_mobile_watcher(client, topic);
         Ok(())
     }
 
     /// Rearm before taking the snapshot. A change racing that read is either
     /// visible in its result or advances the next snapshot.
+    #[cfg(test)]
     pub(super) fn mobile_snapshot_started(&self, client: ClientId, topic: MobileWatch) {
-        if let Some(watch) = self.mobile_watchers.get(&client)
-            && watch.topic == topic
-        {
-            watch.pending.set(false);
-        }
+        self.watchers_state.mobile_snapshot_started(client, topic);
     }
 
-    fn mobile_changed(&self, topic: MobileWatch) {
-        for (&client, watch) in &self.mobile_watchers {
-            if watch.topic == topic
-                && !watch.pending.replace(true)
-                && let Some(delivery) = self.clients.get(&client)
-            {
-                let _ = delivery.push(Outbound::broadcast(
-                    &self.proof,
-                    ServerMessage::MobileChanged { topic },
-                ));
-            }
-        }
-    }
-
+    #[cfg(test)]
     pub(super) fn register_mobile_bridge(
         &mut self,
         client: ClientId,
         endpoints: MobileBridgeEndpoints,
     ) {
-        if self.mobile_bridges.insert(client, endpoints).is_none() {
-            self.mobile_changed(MobileWatch::BridgePresence);
-        }
+        self.watchers_state
+            .register_mobile_bridge(client, endpoints);
     }
 
+    #[cfg(test)]
     pub(super) fn mobile_bridges(
         &self,
         client: ClientId,
         include_endpoints: bool,
     ) -> (usize, Vec<MobileBridgeEndpoints>) {
-        self.mobile_snapshot_started(client, MobileWatch::BridgePresence);
-        let endpoints = if include_endpoints {
-            self.mobile_bridges.values().copied().collect()
-        } else {
-            Vec::new()
-        };
-        (self.mobile_bridges.len(), endpoints)
-    }
-
-    fn forget_mobile_client(&mut self, client: ClientId) {
-        self.mobile_watchers.remove(&client);
-        self.phone_watch.forget(client);
-        if self.mobile_bridges.remove(&client).is_some() {
-            self.mobile_changed(MobileWatch::BridgePresence);
-        }
+        self.watchers_state
+            .mobile_bridges(client, include_endpoints)
     }
 
     pub(super) fn mobile_sessions_changed(&self) {
-        self.mobile_changed(MobileWatch::Sessions);
+        self.watchers_state.mobile_sessions_changed();
     }
 
     pub(super) fn mobile_chat_ended(&mut self, id: TerminalId) {
-        self.mobile_sessions_changed();
-        let topic = MobileWatch::Conversation(id);
-        self.mobile_changed(topic);
-        self.mobile_watchers.retain(|_, watch| watch.topic != topic);
+        self.watchers_state.mobile_chat_ended(id);
     }
 
     pub(super) fn remove_chat(&mut self, id: TerminalId) -> Option<super::chat::Record> {
@@ -1623,18 +1546,9 @@ impl HostState {
         Some(record)
     }
 
+    #[cfg(test)]
     pub(super) fn notifications_changed(&self) {
-        self.mobile_changed(MobileWatch::Notifications);
-        for client in self.notification_watchers.keys() {
-            if let Some(delivery) = self.clients.get(client) {
-                let _ = delivery.push(ServerEnvelope {
-                    version: PROTOCOL_VERSION,
-                    request_id: None,
-                    proof: self.proof().clone(),
-                    message: ServerMessage::NotificationsChanged,
-                });
-            }
-        }
+        self.watchers_state.notifications_changed();
     }
 
     #[cfg(test)]
@@ -1648,6 +1562,7 @@ impl HostState {
             .window
     }
 
+    #[cfg(test)]
     pub(super) fn activate_notification_destination(
         &mut self,
         target: crate::notifications::Target,
@@ -1655,52 +1570,12 @@ impl HostState {
         remembered_window: Option<&str>,
         preferred: Option<&crate::notifications::Destination>,
     ) -> crate::notifications::Destination {
-        use crate::notifications::{Application, Destination};
-        let owner = self
-            .notification_watchers
-            .iter()
-            .filter(|(_, presence)| {
-                source_session.is_some_and(|session| presence.sessions.contains(&session))
-                    || (matches!(
-                        target,
-                        crate::notifications::Target::AgentRun(_)
-                            | crate::notifications::Target::Automation { .. }
-                    ) && presence.application == Application::Cagents)
-                    || preferred.is_some_and(|destination| *destination == presence.destination())
-            })
-            .max_by_key(|(_, presence)| {
-                (
-                    source_session.is_some_and(|session| presence.focused == Some(session)),
-                    Some(presence.window.as_str()) == remembered_window,
-                    source_session.is_some_and(|session| presence.sessions.contains(&session)),
-                    presence.window == crate::instance::PRIMARY_WINDOW,
-                )
-            });
-        if let Some((&client, presence)) = owner {
-            let destination = presence.destination();
-            if let Some(delivery) = self.clients.get(&client) {
-                let _ = delivery.push(ServerEnvelope {
-                    version: PROTOCOL_VERSION,
-                    request_id: None,
-                    proof: self.proof().clone(),
-                    message: ServerMessage::NotificationActivated { target },
-                });
-            }
-            return destination;
-        }
-        let destination = preferred.cloned().unwrap_or_else(|| Destination {
-            application: Application::Cagents,
-            window: remembered_window
-                .unwrap_or(crate::instance::PRIMARY_WINDOW)
-                .to_owned(),
-        });
-        if self.notification_activation.len() < 32
-            || self.notification_activation.contains_key(&destination)
-        {
-            self.notification_activation
-                .insert(destination.clone(), target);
-        }
-        destination
+        self.watchers_state.activate_notification_destination(
+            target,
+            source_session,
+            remembered_window,
+            preferred,
+        )
     }
 
     pub(super) fn subscribe_model(&mut self, client_id: ClientId) {
@@ -2039,14 +1914,14 @@ impl HostState {
 
     pub(crate) fn unregister_client(&mut self, client_id: ClientId) -> Vec<TerminalHandle> {
         self.terminal_list_cursors.remove(&client_id);
-        self.forget_mobile_client(client_id);
+        self.phone_watch.forget(client_id);
         let mut recheck_history = self
             .chat_resolutions
             .remove(&client_id)
             .is_some_and(|attempt| attempt.is_history());
         self.exited_queue_transfers.remove(client_id);
         self.chat_inventory_transfers.remove(client_id);
-        if let Some(presence) = self.notification_watchers.remove(&client_id) {
+        if let Some(presence) = self.watchers_state.disconnect_client(client_id) {
             self.recheck_dropped_window_history(&presence);
             if let Some(notifications) = self.services.notifications() {
                 notifications.presence(client_id, None);
