@@ -23,6 +23,7 @@ use cagents_window_store as persistence;
 
 #[cfg(all(test, target_os = "linux"))]
 mod accessibility_bus_tests;
+pub mod agents_ui;
 pub mod automation_ui;
 pub mod candidates_ui;
 pub mod capability;

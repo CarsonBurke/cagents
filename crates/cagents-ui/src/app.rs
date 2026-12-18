@@ -1,5 +1,6 @@
 mod account_ui;
 mod agent_ui;
+mod agents_pane;
 mod automation_approval;
 mod automation_pane;
 mod automation_ui;
@@ -644,6 +645,7 @@ pub struct Cagents {
     work_ui: crate::work_ui::State,
     worktrees_ui: crate::worktrees_ui::State,
     candidates_ui: crate::candidates_ui::State,
+    agents_ui: crate::agents_ui::State,
     automation_approval: automation_approval::State,
     chrome_ui: chrome_ui::State,
     pull_request_inspector: pull_request_ui::State,
@@ -1811,6 +1813,7 @@ impl Application for Cagents {
             work_ui: crate::work_ui::State::default(),
             worktrees_ui: crate::worktrees_ui::State::default(),
             candidates_ui: crate::candidates_ui::State::default(),
+            agents_ui: crate::agents_ui::State::default(),
             automation_approval: automation_approval::State::default(),
             chrome_ui: chrome_ui::State::default()
                 .with_user_titles(
@@ -2119,6 +2122,7 @@ impl Application for Cagents {
             part!("prompt answering", self.prompt_answering_subscription()),
             part!("work", self.work_subscription()),
             part!("candidates", self.candidates_subscription()),
+            part!("agents", self.agents_subscription()),
             part!("device copies", self.device_copy_subscription()),
             part!(
                 "conversation pull request",

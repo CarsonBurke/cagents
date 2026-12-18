@@ -40,8 +40,11 @@ impl Cagents {
         }
         self.work_ui.offer_candidates(enabled);
         self.worktrees_ui.offer_candidates(enabled);
+        self.agents_ui.offer_candidates(enabled);
         if enabled {
-            return if self.work_ui.shows_other() && self.work_pane_visible() {
+            return if (self.work_ui.shows_worktrees() || self.work_ui.shows_candidates())
+                && self.work_pane_visible()
+            {
                 self.candidates_shown()
             } else {
                 Task::none()
@@ -162,7 +165,9 @@ impl Cagents {
         let filter = self.settings.work_pull_request_filter;
         self.candidates_ui.set_pull_request_filter(filter);
         self.worktrees_ui.set_pull_request_filter(filter);
-        if !self.work_ui.shows_other() || !self.candidates_enabled() {
+        if !(self.work_ui.shows_worktrees() || self.work_ui.shows_candidates())
+            || !self.candidates_enabled()
+        {
             return;
         }
         self.candidates_ui
@@ -218,7 +223,9 @@ impl Cagents {
     /// Whether candidates are read for a Work pane on screen: listed, or
     /// linked from its Worktrees view.
     pub(super) fn candidates_on_screen(&self) -> bool {
-        self.candidates_enabled() && self.work_ui.shows_other() && self.work_pane_visible()
+        self.candidates_enabled()
+            && (self.work_ui.shows_worktrees() || self.work_ui.shows_candidates())
+            && self.work_pane_visible()
     }
 
     /// Whether an open Work pane is on screen, the only place that lists

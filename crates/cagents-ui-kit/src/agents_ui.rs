@@ -1,0 +1,1434 @@
+//! The Work pane's Agents view: a live multi-agent orchestration topology
+//! (parent → child lineages, pending approvals, rate limits, and prompt-cache
+//! warmth) alongside per-project, per-worktree, and per-channel context
+//! rollups derived from the daemon's session directory.
+use std::collections::BTreeSet;
+
+use cosmic::{
+    Element, Theme,
+    iced::{self, Alignment, Background, Border, Length, Padding},
+    widget,
+};
+
+use crate::{
+    agent::{ActivityState, Provider},
+    agent_execution::{
+        State as DelegationState,
+        directory::{Member, Sessions},
+        topology::{
+            ChannelRollup, PendingApproval, ProjectRollup, ScopeRollup, SessionFilter, Topology,
+            TopologyNode, WorktreeRollup, build_rollup_at, build_topology, member_needs_attention,
+        },
+    },
+    design::{self, Tone, space},
+    model::TerminalId,
+    sidebar::AttentionState,
+    ui_controls::{
+        Icon, badge, control_style, icon_button, placeholder,
+        search_toggle::{Event as SearchEvent, Ids as SearchIds, SearchToggle},
+    },
+    work_ui::Layout,
+};
+
+/// The search button the filter opens from, and returns to.
+pub const FILTER_TOGGLE_ID: &str = "agents.filter.toggle";
+/// The filter's field, while it is open.
+pub const FILTER_ID: &str = "agents.filter";
+/// The toggle that narrows the view to sessions needing attention.
+pub const ATTENTION_CONTROL_ID: &str = "agents.attention";
+/// The manual refresh button.
+pub const REFRESH_CONTROL_ID: &str = "agents.refresh";
+
+const FILTER: SearchIds = SearchIds {
+    button: FILTER_TOGGLE_ID,
+    field: FILTER_ID,
+};
+
+/// Horizontal indentation per lineage depth level in the topology tree.
+const DEPTH_INDENT: f32 = 22.0;
+
+#[derive(Debug, Clone)]
+pub enum Action {
+    /// A daemon session-directory read completed for the given request ticket.
+    Loaded {
+        ticket: u64,
+        result: Result<Box<(Sessions, u64)>, String>,
+    },
+    /// User asked to refresh the live agent directory now.
+    Refresh,
+    /// Search toggle or query changed.
+    Filter(SearchEvent),
+    /// Toggle showing only sessions needing attention.
+    ToggleAttention,
+    /// Narrow to one provider, or `None` for all providers.
+    Provider(Option<Provider>),
+    /// Reset search query, attention toggle, and provider filter.
+    ClearFilters,
+    /// Focus the pane hosting this session.
+    FocusSession(TerminalId),
+    /// Switch the Work pane to another layout.
+    Layout(Layout),
+    /// Periodic wall-clock update so prompt-cache warmth stays fresh.
+    Tick(u64),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Effect {
+    Focus(widget::Id),
+    Layout(Layout),
+    Fetch(u64),
+    FocusSession(TerminalId),
+}
+
+#[derive(Debug, Default)]
+pub struct State {
+    directory: Option<Sessions>,
+    now_ms: u64,
+    loading: bool,
+    error: Option<String>,
+    filter: SearchToggle,
+    attention_only: bool,
+    provider: Option<Provider>,
+    hides_candidates: bool,
+    in_flight: Option<u64>,
+    next_ticket: u64,
+}
+
+impl State {
+    pub fn offers_candidates(&self) -> bool {
+        !self.hides_candidates
+    }
+
+    pub fn offer_candidates(&mut self, offered: bool) {
+        self.hides_candidates = !offered;
+    }
+
+    pub fn fold_filter(&mut self) {
+        self.filter.fold();
+    }
+
+    /// Starts a refresh if none is already in flight, returning its ticket.
+    pub fn begin_fetch(&mut self) -> Option<u64> {
+        if self.in_flight.is_some() {
+            return None;
+        }
+        self.next_ticket = self.next_ticket.wrapping_add(1).max(1);
+        let ticket = self.next_ticket;
+        self.in_flight = Some(ticket);
+        if self.directory.is_none() {
+            self.loading = true;
+        }
+        Some(ticket)
+    }
+
+    /// Forces a fresh read even if an older read is still in flight (its
+    /// reply will be ignored once the newer ticket supersedes it).
+    pub fn force_fetch(&mut self) -> u64 {
+        self.next_ticket = self.next_ticket.wrapping_add(1).max(1);
+        let ticket = self.next_ticket;
+        self.in_flight = Some(ticket);
+        if self.directory.is_none() {
+            self.loading = true;
+        }
+        ticket
+    }
+
+    pub fn reset(&mut self) {
+        self.directory = None;
+        self.error = None;
+        self.loading = false;
+        self.in_flight = None;
+    }
+
+    /// Installs a fixture directory directly (for tests and previews).
+    #[cfg(test)]
+    pub fn set_directory(&mut self, directory: Sessions, now_ms: u64) {
+        self.directory = Some(directory);
+        self.now_ms = now_ms;
+        self.loading = false;
+        self.error = None;
+        self.in_flight = None;
+    }
+
+    pub fn update(&mut self, action: Action) -> Option<Effect> {
+        match action {
+            Action::Loaded { ticket, result } => {
+                if self.in_flight != Some(ticket) {
+                    return None;
+                }
+                self.in_flight = None;
+                self.loading = false;
+                match result {
+                    Ok(loaded) => {
+                        let (directory, now_ms) = *loaded;
+                        self.directory = Some(directory);
+                        self.now_ms = now_ms;
+                        self.error = None;
+                    }
+                    Err(error) => {
+                        self.error = Some(error);
+                    }
+                }
+                None
+            }
+            Action::Refresh => Some(Effect::Fetch(self.force_fetch())),
+            Action::Filter(event) => self.filter.update(event, FILTER).map(Effect::Focus),
+            Action::ToggleAttention => {
+                self.attention_only = !self.attention_only;
+                None
+            }
+            Action::Provider(provider) => {
+                self.provider = if self.provider == provider {
+                    None
+                } else {
+                    provider
+                };
+                None
+            }
+            Action::ClearFilters => {
+                self.attention_only = false;
+                self.provider = None;
+                let _ = self.filter.update(SearchEvent::Close, FILTER);
+                None
+            }
+            Action::FocusSession(session) => Some(Effect::FocusSession(session)),
+            Action::Layout(layout) => Some(Effect::Layout(layout)),
+            Action::Tick(now_ms) => {
+                self.now_ms = now_ms;
+                None
+            }
+        }
+    }
+
+    fn has_active_filters(&self) -> bool {
+        self.attention_only || self.provider.is_some() || !self.filter.query().trim().is_empty()
+    }
+
+    fn available_providers(&self) -> Vec<Provider> {
+        let Some(directory) = &self.directory else {
+            return Vec::new();
+        };
+        let mut seen = BTreeSet::new();
+        for member in directory.caller.iter().chain(&directory.sessions) {
+            if let Some(provider) = member.session.provider {
+                seen.insert(provider);
+            }
+        }
+        seen.into_iter().collect()
+    }
+
+    fn filtered_directory(&self) -> Option<Sessions> {
+        let directory = self.directory.as_ref()?;
+        let filter = SessionFilter {
+            provider: self.provider,
+            attention: self.attention_only,
+        };
+        let mut narrowed = filter.filter_sessions(directory.clone());
+        let query = crate::sidebar::fold_query(self.filter.query());
+        if !query.is_empty() {
+            narrowed.caller = narrowed
+                .caller
+                .filter(|member| member_matches_query(member, &query));
+            narrowed
+                .sessions
+                .retain(|member| member_matches_query(member, &query));
+        }
+        Some(narrowed)
+    }
+
+    fn total_attention_count(&self) -> usize {
+        let Some(directory) = &self.directory else {
+            return 0;
+        };
+        let mut seen = BTreeSet::new();
+        directory
+            .caller
+            .iter()
+            .chain(&directory.sessions)
+            .filter(|member| seen.insert(member.session.id) && member_needs_attention(member))
+            .count()
+    }
+
+    pub fn view<'a>(
+        &'a self,
+        modal_open: bool,
+        shortcuts: &'a crate::settings::KeyboardShortcuts,
+    ) -> Element<'a, Action> {
+        widget::column::with_children(vec![
+            self.header(modal_open, shortcuts),
+            design::horizontal_rule(),
+            self.body(modal_open),
+        ])
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
+    }
+
+    fn header<'a>(
+        &'a self,
+        modal_open: bool,
+        shortcuts: &'a crate::settings::KeyboardShortcuts,
+    ) -> Element<'a, Action> {
+        let filter = self.filter.view(
+            FILTER,
+            "Filter agents",
+            !modal_open,
+            shortcuts,
+            Action::Filter,
+        );
+        let attention_count = self.total_attention_count();
+        let attention_label = if attention_count > 0 {
+            format!("Attention ({attention_count})")
+        } else {
+            "Attention".to_owned()
+        };
+        let attention_button = crate::interaction::tooltip(
+            widget::button::custom(
+                widget::row::with_children(vec![
+                    widget::icon(Icon::Attention.handle())
+                        .size(design::COMPACT_ICON_SIZE)
+                        .into(),
+                    design::caption(attention_label)
+                        .wrapping(iced::widget::text::Wrapping::None)
+                        .into(),
+                ])
+                .spacing(space::XXS)
+                .align_y(Alignment::Center),
+            )
+            .id(widget::Id::new(ATTENTION_CONTROL_ID))
+            .name("Filter agents needing attention")
+            .class(control_style(self.attention_only, None))
+            .padding([space::XXS, space::XS])
+            .on_press_maybe((!modal_open).then_some(Action::ToggleAttention)),
+            if self.attention_only {
+                "Showing only agents needing attention"
+            } else {
+                "Show only agents needing attention"
+            },
+        );
+
+        let mut controls: Vec<Element<'a, Action>> =
+            vec![design::title("Agents").into(), filter, attention_button];
+
+        let providers = self.available_providers();
+        if providers.len() > 1 || self.provider.is_some() {
+            for provider in providers {
+                let selected = self.provider == Some(provider);
+                controls.push(crate::interaction::tooltip(
+                    widget::button::custom(
+                        widget::row::with_children(vec![
+                            widget::icon(crate::ui_controls::provider_icon(provider))
+                                .size(design::COMPACT_ICON_SIZE)
+                                .into(),
+                            design::caption(provider.label())
+                                .wrapping(iced::widget::text::Wrapping::None)
+                                .into(),
+                        ])
+                        .spacing(space::XXS)
+                        .align_y(Alignment::Center),
+                    )
+                    .name(format!("Filter by {}", provider.label()))
+                    .class(control_style(selected, None))
+                    .padding([space::XXS, space::XS])
+                    .on_press_maybe((!modal_open).then_some(Action::Provider(Some(provider)))),
+                    if selected {
+                        format!("Showing {} agents (click to show all)", provider.label())
+                    } else {
+                        format!("Filter to {} agents", provider.label())
+                    },
+                ));
+            }
+        }
+
+        controls.push(
+            icon_button(Icon::Refresh, "Refresh agents")
+                .id(widget::Id::new(REFRESH_CONTROL_ID))
+                .on_press_maybe((!modal_open).then_some(Action::Refresh))
+                .into(),
+        );
+        controls.push(
+            crate::work_ui::layout_switch(Layout::Agents, self.offers_candidates()).map(|action| {
+                match action {
+                    crate::work_ui::Action::Layout(layout) => Action::Layout(layout),
+                    _ => Action::Layout(Layout::Agents),
+                }
+            }),
+        );
+
+        widget::container(
+            widget::row::with_children(controls)
+                .spacing(space::S)
+                .align_y(Alignment::Center),
+        )
+        .padding(Padding::from([space::S, space::L]))
+        .width(Length::Fill)
+        .into()
+    }
+
+    fn body<'a>(&'a self, modal_open: bool) -> Element<'a, Action> {
+        if self.loading && self.directory.is_none() {
+            return widget::container(
+                widget::row::with_children(vec![
+                    crate::ui_controls::activity_spinner(16.0, design::activity_color),
+                    design::body("Loading active agents…")
+                        .class(cosmic::theme::Text::Custom(design::muted_text))
+                        .into(),
+                ])
+                .spacing(space::S)
+                .align_y(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .center_x(Length::Fill)
+            .center_y(Length::Fill)
+            .into();
+        }
+
+        if let Some(error) = &self.error
+            && self.directory.is_none()
+        {
+            return widget::container(
+                widget::column::with_children(vec![
+                    placeholder("Could not read agents")
+                        .icon(Icon::Error.handle())
+                        .detail(error.as_str())
+                        .into(),
+                    widget::button::standard("Retry")
+                        .on_press_maybe((!modal_open).then_some(Action::Refresh))
+                        .into(),
+                ])
+                .spacing(space::M)
+                .align_x(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .center_x(Length::Fill)
+            .center_y(Length::Fill)
+            .into();
+        }
+
+        let Some(directory) = &self.directory else {
+            return placeholder("No active agents")
+                .icon(Icon::Agent.handle())
+                .detail(
+                    "Open a conversation or spawn an agent to inspect live lineages, pending approvals, and context rollups here.",
+                )
+                .into();
+        };
+
+        let unfiltered = build_topology(directory);
+        if unfiltered.total_sessions == 0 {
+            return placeholder("No active agents")
+                .icon(Icon::Agent.handle())
+                .detail(
+                    "Open a conversation or spawn an agent to inspect live lineages, pending approvals, and context rollups here.",
+                )
+                .into();
+        }
+
+        let filtered = self
+            .filtered_directory()
+            .unwrap_or_else(|| directory.clone());
+        let topology = build_topology(&filtered);
+        if topology.total_sessions == 0 {
+            let mut empty = vec![
+                placeholder("No agents match")
+                    .icon(Icon::Search.handle())
+                    .detail("No live or exited sessions match the active filters.")
+                    .into(),
+            ];
+            if self.has_active_filters() {
+                empty.push(
+                    widget::button::standard("Clear filters")
+                        .on_press_maybe((!modal_open).then_some(Action::ClearFilters))
+                        .into(),
+                );
+            }
+            return widget::container(
+                widget::column::with_children(empty)
+                    .spacing(space::M)
+                    .align_x(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .center_x(Length::Fill)
+            .center_y(Length::Fill)
+            .into();
+        }
+
+        let rollup = build_rollup_at(&filtered, self.now_ms);
+        let mut sections: Vec<Element<'a, Action>> = Vec::new();
+
+        if let Some(error) = &self.error {
+            sections.push(self.error_banner(error, modal_open));
+        }
+
+        sections.push(self.summary_strip(&topology, &rollup.totals, rollup.channels.len()));
+
+        if !topology.approvals.is_empty() {
+            sections.push(self.approvals_section(&topology.approvals, modal_open));
+        }
+
+        sections.push(self.lineage_section(&topology, modal_open));
+
+        if !rollup.projects.is_empty() {
+            sections.push(self.rollups_section(&rollup.projects));
+        }
+
+        if !rollup.channels.is_empty() {
+            sections.push(self.channels_section(&rollup.channels));
+        }
+
+        crate::interaction::overflow_fade_y(
+            widget::scrollable(
+                widget::container(
+                    widget::column::with_children(sections)
+                        .spacing(space::L)
+                        .width(Length::Fill),
+                )
+                .padding(design::with_vertical_rail(Padding::from([
+                    space::M,
+                    space::L,
+                ]))),
+            )
+            .direction(iced::widget::scrollable::Direction::Vertical(
+                design::scrollbar(),
+            ))
+            .width(Length::Fill)
+            .height(Length::Fill),
+            design::base,
+        )
+    }
+
+    fn error_banner<'a>(&self, error: &'a str, modal_open: bool) -> Element<'a, Action> {
+        widget::container(
+            widget::row::with_children(vec![
+                widget::icon(Icon::Warning.handle())
+                    .size(design::COMPACT_ICON_SIZE)
+                    .into(),
+                design::caption(format!("Last refresh failed: {error}"))
+                    .class(cosmic::theme::Text::Custom(design::warning_text))
+                    .width(Length::Fill)
+                    .into(),
+                widget::button::standard("Retry")
+                    .on_press_maybe((!modal_open).then_some(Action::Refresh))
+                    .into(),
+            ])
+            .spacing(space::S)
+            .align_y(Alignment::Center),
+        )
+        .padding([space::XS, space::S])
+        .width(Length::Fill)
+        .class(cosmic::theme::Container::Custom(Box::new(card_style)))
+        .into()
+    }
+
+    fn summary_strip<'a>(
+        &self,
+        topology: &Topology,
+        totals: &ScopeRollup,
+        channel_count: usize,
+    ) -> Element<'a, Action> {
+        let mut chips: Vec<Element<'a, Action>> = Vec::new();
+
+        if topology.active_sessions > 0 {
+            chips.push(
+                widget::row::with_children(vec![
+                    crate::ui_controls::activity_spinner(12.0, design::activity_color),
+                    design::caption(format!("{} active", topology.active_sessions))
+                        .wrapping(iced::widget::text::Wrapping::None)
+                        .into(),
+                ])
+                .spacing(space::XXS)
+                .align_y(Alignment::Center)
+                .into(),
+            );
+        } else {
+            chips.push(
+                design::caption("0 active")
+                    .class(cosmic::theme::Text::Custom(design::muted_text))
+                    .wrapping(iced::widget::text::Wrapping::None)
+                    .into(),
+            );
+        }
+
+        if topology.waiting_sessions > 0 {
+            chips.push(badge(
+                format!("{} waiting", topology.waiting_sessions),
+                Tone::Themed(design::warning_color),
+            ));
+        }
+
+        if topology.pending_requests > 0 {
+            chips.push(badge(
+                format!(
+                    "{} pending {}",
+                    topology.pending_requests,
+                    if topology.pending_requests == 1 {
+                        "approval"
+                    } else {
+                        "approvals"
+                    }
+                ),
+                Tone::Themed(design::warning_color),
+            ));
+        }
+
+        if topology.rate_limited_sessions > 0 {
+            chips.push(badge(
+                format!("{} rate limited", topology.rate_limited_sessions),
+                Tone::Themed(design::destructive_color),
+            ));
+        }
+
+        if topology.idle_sessions > 0 {
+            chips.push(
+                design::caption(format!("{} idle", topology.idle_sessions))
+                    .class(cosmic::theme::Text::Custom(design::muted_text))
+                    .wrapping(iced::widget::text::Wrapping::None)
+                    .into(),
+            );
+        }
+
+        if topology.exited_sessions > 0 {
+            chips.push(
+                design::caption(format!("{} exited", topology.exited_sessions))
+                    .class(cosmic::theme::Text::Custom(design::faint_text))
+                    .wrapping(iced::widget::text::Wrapping::None)
+                    .into(),
+            );
+        }
+
+        if topology.delegated_agents > 0 {
+            chips.push(
+                design::caption(format!("{} delegated", topology.delegated_agents))
+                    .class(cosmic::theme::Text::Custom(design::muted_text))
+                    .wrapping(iced::widget::text::Wrapping::None)
+                    .into(),
+            );
+        }
+
+        if totals.total_context_tokens > 0 {
+            let context_label = match totals.max_context_fraction {
+                Some(max_fraction) => format!(
+                    "{} context (peak {}%)",
+                    format_tokens(totals.total_context_tokens),
+                    (max_fraction * 100.0).round() as u64
+                ),
+                None => format!("{} context", format_tokens(totals.total_context_tokens)),
+            };
+            chips.push(
+                design::caption(context_label)
+                    .class(cosmic::theme::Text::Custom(design::muted_text))
+                    .wrapping(iced::widget::text::Wrapping::None)
+                    .into(),
+            );
+        }
+
+        if totals.cold_cache_sessions > 0 {
+            chips.push(badge(
+                format!(
+                    "{} cold cache ({})",
+                    totals.cold_cache_sessions,
+                    format_tokens(totals.cold_cache_tokens)
+                ),
+                Tone::Themed(design::warning_color),
+            ));
+        }
+
+        if channel_count > 0 {
+            chips.push(
+                design::caption(format!(
+                    "{channel_count} {}",
+                    if channel_count == 1 {
+                        "channel"
+                    } else {
+                        "channels"
+                    }
+                ))
+                .class(cosmic::theme::Text::Custom(design::faint_text))
+                .wrapping(iced::widget::text::Wrapping::None)
+                .into(),
+            );
+        }
+
+        if !totals.accounts.is_empty() {
+            chips.push(
+                design::caption(format!(
+                    "{} {}",
+                    totals.accounts.len(),
+                    if totals.accounts.len() == 1 {
+                        "account"
+                    } else {
+                        "accounts"
+                    }
+                ))
+                .class(cosmic::theme::Text::Custom(design::faint_text))
+                .wrapping(iced::widget::text::Wrapping::None)
+                .into(),
+            );
+        }
+
+        widget::container(
+            widget::row::with_children(chips)
+                .spacing(space::M)
+                .align_y(Alignment::Center)
+                .wrap()
+                .vertical_spacing(space::XS),
+        )
+        .padding([space::S, space::M])
+        .width(Length::Fill)
+        .class(cosmic::theme::Container::Custom(Box::new(card_style)))
+        .into()
+    }
+
+    fn approvals_section<'a>(
+        &self,
+        approvals: &[PendingApproval],
+        modal_open: bool,
+    ) -> Element<'a, Action> {
+        let mut items: Vec<Element<'a, Action>> = vec![
+            design::section_heading(format!("Pending approvals ({})", approvals.len())).into(),
+        ];
+
+        for approval in approvals {
+            let title = approval
+                .title
+                .as_deref()
+                .filter(|t| !t.trim().is_empty())
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| short_id(approval.session_id));
+
+            let mut meta = Vec::new();
+            if let Some(provider) = &approval.provider {
+                meta.push(provider.clone());
+            }
+            if let Some(project) = &approval.project_name {
+                meta.push(project.clone());
+            }
+
+            let mut row_items: Vec<Element<'a, Action>> = vec![
+                widget::icon(Icon::Permission.handle())
+                    .size(design::ROW_ICON_SIZE)
+                    .into(),
+                widget::column::with_children(vec![
+                    design::body(title).into(),
+                    design::caption(approval.summary.clone())
+                        .class(cosmic::theme::Text::Custom(design::warning_text))
+                        .into(),
+                ])
+                .spacing(2)
+                .width(Length::Fill)
+                .into(),
+            ];
+            if !meta.is_empty() {
+                row_items.push(
+                    design::caption(meta.join(" · "))
+                        .class(cosmic::theme::Text::Custom(design::muted_text))
+                        .wrapping(iced::widget::text::Wrapping::None)
+                        .into(),
+                );
+            }
+
+            let session_id = approval.session_id;
+            items.push(
+                widget::button::custom(
+                    widget::row::with_children(row_items)
+                        .spacing(space::S)
+                        .align_y(Alignment::Center),
+                )
+                .name(format!("Focus pending approval for {session_id}"))
+                .class(control_style(false, None))
+                .padding([space::XS, space::S])
+                .width(Length::Fill)
+                .on_press_maybe((!modal_open).then_some(Action::FocusSession(session_id)))
+                .into(),
+            );
+        }
+
+        widget::column::with_children(items)
+            .spacing(space::XS)
+            .width(Length::Fill)
+            .into()
+    }
+
+    fn lineage_section<'a>(&self, topology: &Topology, modal_open: bool) -> Element<'a, Action> {
+        let mut rows: Vec<Element<'a, Action>> = vec![
+            widget::row::with_children(vec![
+                design::section_heading("Lineage").into(),
+                design::caption(format!(
+                    "{} {}",
+                    topology.total_sessions,
+                    if topology.total_sessions == 1 {
+                        "session"
+                    } else {
+                        "sessions"
+                    }
+                ))
+                .class(cosmic::theme::Text::Custom(design::faint_text))
+                .into(),
+            ])
+            .spacing(space::S)
+            .align_y(Alignment::Center)
+            .into(),
+        ];
+
+        for root in &topology.roots {
+            self.push_topology_node(root, 0, modal_open, &mut rows);
+        }
+
+        widget::column::with_children(rows)
+            .spacing(space::XXS)
+            .width(Length::Fill)
+            .into()
+    }
+
+    fn push_topology_node<'a>(
+        &self,
+        node: &TopologyNode,
+        depth: usize,
+        modal_open: bool,
+        out: &mut Vec<Element<'a, Action>>,
+    ) {
+        out.push(self.session_row(&node.member, depth, modal_open));
+        for child in &node.children {
+            self.push_topology_node(child, depth + 1, modal_open, out);
+        }
+    }
+
+    fn session_row<'a>(
+        &self,
+        member: &Member,
+        depth: usize,
+        modal_open: bool,
+    ) -> Element<'a, Action> {
+        let glyph: Element<'a, Action> = if member.exited {
+            widget::icon(Icon::Ended.handle())
+                .size(design::ROW_ICON_SIZE)
+                .into()
+        } else if member.limit.is_some() {
+            widget::icon(Icon::UsageLimit.handle())
+                .size(design::ROW_ICON_SIZE)
+                .into()
+        } else if member.failure.is_some() {
+            widget::icon(Icon::Error.handle())
+                .size(design::ROW_ICON_SIZE)
+                .into()
+        } else {
+            match member.session.state {
+                ActivityState::Working => {
+                    crate::sidebar::attention_mark(AttentionState::Working, 14)
+                }
+                ActivityState::Approval => {
+                    crate::sidebar::attention_mark(AttentionState::Approval, design::ROW_ICON_SIZE)
+                }
+                ActivityState::Question => {
+                    crate::sidebar::attention_mark(AttentionState::Question, design::ROW_ICON_SIZE)
+                }
+                ActivityState::Plan => {
+                    crate::sidebar::attention_mark(AttentionState::Plan, design::ROW_ICON_SIZE)
+                }
+                ActivityState::Waiting => {
+                    crate::sidebar::attention_mark(AttentionState::Waiting, design::ROW_ICON_SIZE)
+                }
+                ActivityState::Idle | ActivityState::Unknown => match member.session.provider {
+                    Some(provider) => widget::icon(crate::ui_controls::provider_icon(provider))
+                        .size(design::ROW_ICON_SIZE)
+                        .into(),
+                    None => widget::icon(Icon::Terminal.handle())
+                        .size(design::ROW_ICON_SIZE)
+                        .into(),
+                },
+            }
+        };
+
+        let title = member
+            .session
+            .title
+            .as_deref()
+            .filter(|t| !t.trim().is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| short_id(member.session.id));
+
+        let mut heading_items: Vec<Element<'a, Action>> = vec![
+            design::body(title.clone())
+                .wrapping(iced::widget::text::Wrapping::None)
+                .into(),
+        ];
+
+        if let Some(delegation) = &member.session.delegation {
+            let state_label = match delegation.run_state {
+                Some(DelegationState::Accepted) => "delegated · queued",
+                Some(DelegationState::Running) => "delegated · running",
+                Some(DelegationState::Waiting) => "delegated · waiting",
+                Some(DelegationState::Succeeded) => "delegated · done",
+                Some(DelegationState::Failed) => "delegated · failed",
+                Some(DelegationState::Cancelled) => "delegated · cancelled",
+                Some(DelegationState::Interrupted) => "delegated · interrupted",
+                None => "delegated",
+            };
+            heading_items.push(
+                design::caption(state_label)
+                    .class(cosmic::theme::Text::Custom(design::faint_text))
+                    .wrapping(iced::widget::text::Wrapping::None)
+                    .into(),
+            );
+        }
+
+        if let Some(request) = &member.request
+            && !member.exited
+        {
+            heading_items.push(badge(
+                request.summary.clone(),
+                Tone::Themed(design::warning_color),
+            ));
+        } else if member.limit.is_some() && !member.exited {
+            heading_items.push(badge(
+                "rate limited",
+                Tone::Themed(design::destructive_color),
+            ));
+        } else if let Some(failure) = &member.failure
+            && !member.exited
+        {
+            heading_items.push(badge(
+                truncate_label(failure, 40),
+                Tone::Themed(design::destructive_color),
+            ));
+        }
+
+        if !member.exited
+            && let Some(cold_tokens) = member.cold_context(self.now_ms)
+        {
+            heading_items.push(badge(
+                format!("cold cache · {}", format_tokens(cold_tokens)),
+                Tone::Themed(design::warning_color),
+            ));
+        }
+
+        let mut subtitle_parts: Vec<String> = Vec::new();
+        if let Some(provider) = member.session.provider {
+            subtitle_parts.push(provider.label().to_owned());
+        }
+        if let Some(account) = &member.account {
+            let label = account
+                .label
+                .as_deref()
+                .filter(|l| !l.trim().is_empty())
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| account.id.to_string());
+            subtitle_parts.push(label);
+        }
+        if let Some(project) = &member.session.project_name {
+            subtitle_parts.push(project.clone());
+        }
+        if let Some(worktree) = &member.session.worktree
+            && let Some(name) = worktree.file_name().and_then(|n| n.to_str())
+            && member.session.project_name.as_deref() != Some(name)
+        {
+            subtitle_parts.push(name.to_owned());
+        }
+        subtitle_parts.push(state_label(member).to_owned());
+
+        let text_col = widget::column::with_children(vec![
+            widget::row::with_children(heading_items)
+                .spacing(space::XS)
+                .align_y(Alignment::Center)
+                .into(),
+            design::caption(subtitle_parts.join(" · "))
+                .class(cosmic::theme::Text::Custom(design::muted_text))
+                .wrapping(iced::widget::text::Wrapping::None)
+                .into(),
+        ])
+        .spacing(2)
+        .width(Length::Fill);
+
+        let mut row_items: Vec<Element<'a, Action>> = Vec::new();
+        if depth > 0 {
+            let indent = (depth as f32 - 1.0) * DEPTH_INDENT;
+            if indent > 0.0 {
+                row_items.push(widget::Space::new().width(indent).into());
+            }
+            row_items.push(
+                design::caption("└─")
+                    .class(cosmic::theme::Text::Custom(design::faint_text))
+                    .wrapping(iced::widget::text::Wrapping::None)
+                    .into(),
+            );
+        }
+        row_items.push(glyph);
+        row_items.push(text_col.into());
+
+        if let Some(context) = &member.context {
+            let label = match context.used_fraction() {
+                Some(fraction) => format!(
+                    "{} ({}%)",
+                    format_tokens(context.tokens),
+                    (fraction * 100.0).round() as u64
+                ),
+                None => format_tokens(context.tokens),
+            };
+            row_items.push(
+                design::caption(label)
+                    .class(cosmic::theme::Text::Custom(design::muted_text))
+                    .wrapping(iced::widget::text::Wrapping::None)
+                    .into(),
+            );
+        }
+
+        let session_id = member.session.id;
+        widget::button::custom(
+            widget::row::with_children(row_items)
+                .spacing(space::S)
+                .align_y(Alignment::Center),
+        )
+        .name(format!("Focus agent {title}"))
+        .class(control_style(false, None))
+        .padding([space::XS, space::S])
+        .width(Length::Fill)
+        .on_press_maybe((!modal_open).then_some(Action::FocusSession(session_id)))
+        .into()
+    }
+
+    fn rollups_section<'a>(&self, projects: &[ProjectRollup]) -> Element<'a, Action> {
+        let mut items: Vec<Element<'a, Action>> =
+            vec![design::section_heading("Rollups by project").into()];
+
+        for project in projects {
+            items.push(self.project_rollup_card(project));
+        }
+
+        widget::column::with_children(items)
+            .spacing(space::S)
+            .width(Length::Fill)
+            .into()
+    }
+
+    fn project_rollup_card<'a>(&self, project: &ProjectRollup) -> Element<'a, Action> {
+        let mut lines: Vec<Element<'a, Action>> = vec![
+            widget::row::with_children(vec![
+                widget::icon(Icon::Folder.handle())
+                    .size(design::ROW_ICON_SIZE)
+                    .into(),
+                design::heading(project.project_name.clone())
+                    .wrapping(iced::widget::text::Wrapping::None)
+                    .width(Length::Fill)
+                    .into(),
+                design::caption(format_scope_summary(&project.rollup))
+                    .class(cosmic::theme::Text::Custom(design::muted_text))
+                    .wrapping(iced::widget::text::Wrapping::None)
+                    .into(),
+            ])
+            .spacing(space::S)
+            .align_y(Alignment::Center)
+            .into(),
+        ];
+
+        for worktree in &project.worktrees {
+            lines.push(self.worktree_rollup_row(worktree));
+        }
+
+        widget::container(
+            widget::column::with_children(lines)
+                .spacing(space::XS)
+                .width(Length::Fill),
+        )
+        .padding([space::S, space::M])
+        .width(Length::Fill)
+        .class(cosmic::theme::Container::Custom(Box::new(card_style)))
+        .into()
+    }
+
+    fn worktree_rollup_row<'a>(&self, worktree: &WorktreeRollup) -> Element<'a, Action> {
+        let label = worktree
+            .path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|name| !name.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| crate::ui_controls::display_path(&worktree.path).into_owned());
+
+        widget::container(
+            widget::row::with_children(vec![
+                widget::icon(Icon::Worktree.handle())
+                    .size(design::COMPACT_ICON_SIZE)
+                    .into(),
+                design::caption(label)
+                    .wrapping(iced::widget::text::Wrapping::None)
+                    .width(Length::Fill)
+                    .into(),
+                design::caption(format_scope_summary(&worktree.rollup))
+                    .class(cosmic::theme::Text::Custom(design::muted_text))
+                    .wrapping(iced::widget::text::Wrapping::None)
+                    .into(),
+            ])
+            .spacing(space::S)
+            .align_y(Alignment::Center),
+        )
+        .padding(Padding::ZERO.left(space::M))
+        .width(Length::Fill)
+        .into()
+    }
+
+    fn channels_section<'a>(&self, channels: &[ChannelRollup]) -> Element<'a, Action> {
+        let mut rows: Vec<Element<'a, Action>> = vec![design::section_heading("Channels").into()];
+
+        for channel in channels {
+            let short = short_display(&channel.channel);
+            let repo_label = channel
+                .repository
+                .as_deref()
+                .and_then(repository_display_name)
+                .map(|name| format!("{name} · {short}"))
+                .unwrap_or(short);
+
+            rows.push(
+                widget::container(
+                    widget::row::with_children(vec![
+                        widget::icon(Icon::Channel.handle())
+                            .size(design::COMPACT_ICON_SIZE)
+                            .into(),
+                        design::caption(repo_label)
+                            .wrapping(iced::widget::text::Wrapping::None)
+                            .width(Length::Fill)
+                            .into(),
+                        design::caption(format_scope_summary(&channel.rollup))
+                            .class(cosmic::theme::Text::Custom(design::muted_text))
+                            .wrapping(iced::widget::text::Wrapping::None)
+                            .into(),
+                    ])
+                    .spacing(space::S)
+                    .align_y(Alignment::Center),
+                )
+                .padding([space::XS, space::M])
+                .width(Length::Fill)
+                .class(cosmic::theme::Container::Custom(Box::new(card_style)))
+                .into(),
+            );
+        }
+
+        widget::column::with_children(rows)
+            .spacing(space::XS)
+            .width(Length::Fill)
+            .into()
+    }
+}
+
+fn card_style(theme: &Theme) -> widget::container::Style {
+    widget::container::Style {
+        background: Some(Background::Color(design::raised(theme))),
+        border: Border {
+            color: design::hairline(theme),
+            width: 1.0,
+            radius: 8.0.into(),
+        },
+        ..Default::default()
+    }
+}
+
+fn member_matches_query(member: &Member, folded_query: &str) -> bool {
+    let matches = |value: &str| crate::sidebar::fold_query(value).contains(folded_query);
+    if member.session.title.as_deref().is_some_and(matches) {
+        return true;
+    }
+    if member.session.project_name.as_deref().is_some_and(matches) {
+        return true;
+    }
+    if member
+        .session
+        .worktree
+        .as_deref()
+        .and_then(|p| p.to_str())
+        .is_some_and(matches)
+    {
+        return true;
+    }
+    if member
+        .session
+        .provider
+        .is_some_and(|p| matches(p.label()) || matches(p.executable()))
+    {
+        return true;
+    }
+    if member
+        .account
+        .as_ref()
+        .and_then(|a| a.label.as_deref())
+        .is_some_and(matches)
+    {
+        return true;
+    }
+    if member.request.as_ref().is_some_and(|r| matches(&r.summary)) {
+        return true;
+    }
+    matches(&member.session.id.to_string())
+}
+
+fn state_label(member: &Member) -> &'static str {
+    if member.exited {
+        return "exited";
+    }
+    if member.limit.is_some() {
+        return "rate limited";
+    }
+    if member.failure.is_some() {
+        return "failed";
+    }
+    match member.session.state {
+        ActivityState::Working => "working",
+        ActivityState::Approval => "waiting for approval",
+        ActivityState::Question => "waiting for answer",
+        ActivityState::Plan => "waiting for plan review",
+        ActivityState::Waiting => "waiting",
+        ActivityState::Idle | ActivityState::Unknown => "idle",
+    }
+}
+
+fn short_id(id: TerminalId) -> String {
+    short_display(&id)
+}
+
+fn short_display(value: &impl std::fmt::Display) -> String {
+    value.to_string().chars().take(8).collect()
+}
+
+/// Extracts a human-readable repository name from a repository path or `.git`
+/// directory (e.g., `/home/user/demo/.git` → `"demo"`).
+fn repository_display_name(path: &std::path::Path) -> Option<&str> {
+    let name = path.file_name()?.to_str()?;
+    if name == ".git" {
+        return path
+            .parent()
+            .and_then(|parent| parent.file_name())
+            .and_then(|parent| parent.to_str())
+            .filter(|parent| !parent.is_empty());
+    }
+    (!name.is_empty()).then_some(name)
+}
+
+fn truncate_label(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{prefix}…")
+    } else {
+        prefix
+    }
+}
+
+/// Formats a token count concisely (`950`, `42.5k`, `1.2M`).
+pub fn format_tokens(tokens: u64) -> String {
+    if tokens >= 1_000_000 {
+        format!("{:.1}M tok", tokens as f64 / 1_000_000.0)
+    } else if tokens >= 1_000 {
+        format!("{:.1}k tok", tokens as f64 / 1_000.0)
+    } else {
+        format!("{tokens} tok")
+    }
+}
+
+fn format_scope_summary(rollup: &ScopeRollup) -> String {
+    let mut parts = Vec::new();
+    if rollup.active_sessions > 0 {
+        parts.push(format!("{} active", rollup.active_sessions));
+    }
+    if rollup.waiting_sessions > 0 {
+        parts.push(format!("{} waiting", rollup.waiting_sessions));
+    }
+    if rollup.idle_sessions > 0 {
+        parts.push(format!("{} idle", rollup.idle_sessions));
+    }
+    if parts.is_empty() {
+        parts.push(format!(
+            "{} {}",
+            rollup.total_sessions,
+            if rollup.total_sessions == 1 {
+                "session"
+            } else {
+                "sessions"
+            }
+        ));
+    }
+    if rollup.total_context_tokens > 0 {
+        let mut ctx = format_tokens(rollup.total_context_tokens);
+        if let Some(max_fraction) = rollup.max_context_fraction {
+            ctx.push_str(&format!(" ({}%)", (max_fraction * 100.0).round() as u64));
+        }
+        parts.push(ctx);
+    }
+    if rollup.cold_cache_sessions > 0 {
+        parts.push(format!("{} cold", rollup.cold_cache_sessions));
+    }
+    parts.join(" · ")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use crate::{
+        agent_execution::{
+            Lineage,
+            directory::{
+                ContextUsage, Delegation, Entry, Owner, Relation, Scope, SessionAccount, Surface,
+            },
+        },
+        chat::{RequestKind, RequestSummary},
+        model::AgentId,
+    };
+
+    use super::*;
+
+    fn sample_member(
+        title: &str,
+        provider: Provider,
+        state: ActivityState,
+        parent: Option<Lineage>,
+    ) -> Member {
+        let id = TerminalId::new();
+        Member {
+            session: Entry {
+                id,
+                surface: Surface::Chat,
+                provider: Some(provider),
+                title: Some(title.to_owned()),
+                channel: None,
+                view_scope: None,
+                channel_repository: None,
+                lineage_channel: None,
+                state,
+                directory: Some(PathBuf::from("/repo/worktree")),
+                worktree: Some(PathBuf::from("/repo/worktree")),
+                project: Some(PathBuf::from("/repo")),
+                project_name: Some("cagents".to_owned()),
+                delegation: parent.map(|parent_lineage| Delegation {
+                    agent: AgentId::new(),
+                    owner: Owner::Session(parent_lineage),
+                    run: None,
+                    run_state: Some(DelegationState::Running),
+                }),
+                relation: Relation::Peer,
+                lineage: Lineage(id),
+            },
+            exited: false,
+            failure: None,
+            active_at: Some(1_000),
+            limit: None,
+            account: Some(SessionAccount {
+                id: "claude/system".parse().unwrap(),
+                label: Some("work".to_owned()),
+                status: None,
+                remaining: Vec::new(),
+                observed_at: None,
+                ordinary_usage_allowed: Some(true),
+                stale: false,
+            }),
+            cache: None,
+            context: Some(ContextUsage {
+                tokens: 42_500,
+                budget: Some(200_000),
+            }),
+            request: None,
+        }
+    }
+
+    #[test]
+    fn filters_by_attention_provider_and_query_and_clears() {
+        let root = sample_member(
+            "Coordinator",
+            Provider::Claude,
+            ActivityState::Working,
+            None,
+        );
+        let mut child = sample_member(
+            "Review worker",
+            Provider::Codex,
+            ActivityState::Approval,
+            Some(root.session.lineage),
+        );
+        child.request = Some(RequestSummary {
+            kind: RequestKind::Approval,
+            summary: "Allow cargo test".to_owned(),
+            id: String::new(),
+            token: String::new(),
+            quick: Vec::new(),
+        });
+        let child_id = child.session.id;
+
+        let mut state = State::default();
+        state.set_directory(
+            Sessions {
+                scope: Scope::All,
+                caller: None,
+                sessions: vec![root, child],
+            },
+            2_000,
+        );
+
+        assert_eq!(state.total_attention_count(), 1);
+        assert_eq!(
+            state.available_providers(),
+            vec![Provider::Claude, Provider::Codex]
+        );
+
+        state.update(Action::ToggleAttention);
+        let filtered = state.filtered_directory().unwrap();
+        assert_eq!(filtered.sessions.len(), 1);
+        assert_eq!(filtered.sessions[0].session.id, child_id);
+
+        state.update(Action::Provider(Some(Provider::Claude)));
+        assert!(state.filtered_directory().unwrap().sessions.is_empty());
+
+        state.update(Action::ClearFilters);
+        assert!(!state.has_active_filters());
+        assert_eq!(state.filtered_directory().unwrap().sessions.len(), 2);
+    }
+
+    #[test]
+    fn stale_loaded_ticket_is_ignored() {
+        let mut state = State::default();
+        let first = state.force_fetch();
+        let second = state.force_fetch();
+        assert_ne!(first, second);
+
+        state.update(Action::Loaded {
+            ticket: first,
+            result: Err("stale error".into()),
+        });
+        assert!(state.error.is_none());
+        assert!(state.loading);
+
+        state.update(Action::Loaded {
+            ticket: second,
+            result: Ok(Box::new((
+                Sessions {
+                    scope: Scope::All,
+                    caller: None,
+                    sessions: Vec::new(),
+                },
+                5_000,
+            ))),
+        });
+        assert!(!state.loading);
+        assert!(state.directory.is_some());
+    }
+
+    #[test]
+    fn formats_tokens_concisely() {
+        assert_eq!(format_tokens(0), "0 tok");
+        assert_eq!(format_tokens(950), "950 tok");
+        assert_eq!(format_tokens(42_500), "42.5k tok");
+        assert_eq!(format_tokens(1_250_000), "1.2M tok");
+    }
+
+    #[test]
+    fn repository_display_name_strips_dot_git_component() {
+        assert_eq!(
+            repository_display_name(std::path::Path::new("/home/user/demo/.git")),
+            Some("demo")
+        );
+        assert_eq!(
+            repository_display_name(std::path::Path::new("/home/user/demo")),
+            Some("demo")
+        );
+    }
+}
