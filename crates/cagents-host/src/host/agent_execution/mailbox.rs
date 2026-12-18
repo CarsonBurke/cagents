@@ -716,6 +716,21 @@ fn started(
     }
 }
 
+/// Who acts on the mailbox for `authority`: the caller's session, except when
+/// the person is typing in a shell they opened — then they act as the person
+/// (unattributed sender, user's inbox), matching commands run outside cagents,
+/// while an agent CLI inside that shell still acts as its session.
+fn mailbox_caller(
+    host: &SharedHost,
+    authority: &Authority,
+) -> Result<(Origin, Option<TerminalId>), AcceptanceError> {
+    let (origin, session) = caller(host, authority)?;
+    if session.is_some_and(|id| super::presenter::person_in(authority, id)) {
+        return Ok((Origin::User, None));
+    }
+    Ok((origin, session))
+}
+
 /// Leaves a message, and returns with it the recipient's members as the
 /// sender's listing shows them, or none for a reply carried back to the
 /// linked device its original came from.
@@ -727,7 +742,7 @@ fn leave(
     if let Some(reply) = device_reply(host, authority, &outgoing)? {
         return Ok((reply.send()?, None));
     }
-    let (origin, session) = caller(host, authority)?;
+    let (origin, session) = mailbox_caller(host, authority)?;
     let (delivery, members) = leave_as(
         host,
         authority,
@@ -781,7 +796,7 @@ pub(in crate::host) fn device_reply(
     let To::Sender(handle) = &outgoing.to else {
         return Ok(None);
     };
-    let (origin, session) = caller(host, authority)?;
+    let (origin, session) = mailbox_caller(host, authority)?;
     let Some((device, replier, original)) = relayed_original(host, &origin, session, handle)?
     else {
         return Ok(None);
@@ -1117,7 +1132,7 @@ pub(in crate::host) fn inbox(
     authority: &Authority,
     query: Inbox,
 ) -> Result<Vec<Message>, AcceptanceError> {
-    let (origin, session) = caller(host, authority)?;
+    let (origin, session) = mailbox_caller(host, authority)?;
     let registry = registry(host)?;
     let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
     let lineage = session
@@ -1141,7 +1156,7 @@ pub(in crate::host) fn peek(
     authority: &Authority,
     query: Inbox,
 ) -> Result<Vec<Message>, AcceptanceError> {
-    let (origin, session) = caller(host, authority)?;
+    let (origin, session) = mailbox_caller(host, authority)?;
     let registry = registry(host)?;
     let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
     let lineage = session
@@ -1169,7 +1184,7 @@ pub(in crate::host) fn acknowledge(
     receipt: Receipt,
 ) -> Result<(), AcceptanceError> {
     receipt.validate()?;
-    let (origin, session) = caller(host, authority)?;
+    let (origin, session) = mailbox_caller(host, authority)?;
     let registry = registry(host)?;
     let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
     let lineage = session

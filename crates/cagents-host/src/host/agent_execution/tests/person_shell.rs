@@ -415,3 +415,177 @@ fn what_the_person_sends_from_their_shell_is_their_own() {
         "an agent CLI in the shell sends as its session"
     );
 }
+
+/// The person runs `cagents message send` / `cagents reply` in a shell they
+/// opened: the message comes from the person (not the shell's session),
+/// replies go to the user's inbox, and reading/replying from that shell works
+/// on the user's inbox — while an agent CLI in that shell still acts as its
+/// session.
+#[test]
+fn what_the_person_messages_from_their_shell_is_from_the_person() {
+    use crate::agent_execution::mailbox::{Inbox, Outgoing, To};
+    if isolated("host::agent_execution::tests::person_shell::what_the_person_messages_from_their_shell_is_from_the_person").is_some() {
+        return;
+    }
+    let (host, request, path) = fixture();
+    let project = path.parent().unwrap().join("project");
+    let shell = LaunchRecipe {
+        unset_environment: Default::default(),
+        program: "/bin/sh".into(),
+        arguments: vec![],
+        working_directory: project,
+        environment: Default::default(),
+    };
+    host.lock().unwrap().register_client(USER);
+    let mine = match process_request(
+        &host,
+        USER,
+        ClientRequest::Spawn {
+            session: TerminalSession {
+                owned_codex_listener: None,
+                recovery_origin: None,
+                predecessor: None,
+                id: TerminalId::new(),
+                launch: shell.clone(),
+                transcript_path: None,
+                resume_hint: None,
+                continuity: TerminalContinuity::RelaunchAvailable {
+                    recipe: shell,
+                    last_exit: None,
+                },
+            },
+            options: TerminalSpawnOptions::default(),
+        },
+    ) {
+        Ok((ServerResponse::Spawned { terminal }, _, _)) => terminal.session.id,
+        other => panic!("unexpected spawn reply {other:?}"),
+    };
+    let presented = |person| {
+        let mut authority = registry(&host)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .retained_agent_authority(mine)
+            .unwrap();
+        authority.presented_by(Arc::new(Presenter {
+            terminal: mine,
+            agents: vec![],
+            person,
+        }));
+        authority
+    };
+    let person = presented(true);
+    let agent_in_shell = presented(false);
+    let started = submit(&host, &person, request).unwrap();
+    assert_eq!(settled(&host, started.run.id).state, State::Succeeded);
+    let recipient_session = registry(&host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .agent(started.agent.id)
+        .expect("spawned agent is recorded")
+        .session
+        .as_ref()
+        .expect("spawned agent has a session")
+        .id();
+
+    let from_person = mailbox::send(
+        &host,
+        &person,
+        Outgoing {
+            to: To::Session(started.agent.id.to_string()),
+            body: "Check the build".into(),
+            wait_ms: None,
+        },
+    )
+    .expect("person sends from their shell");
+    assert_eq!(
+        from_person.message.from.lineage, None,
+        "person's message must not carry the shell's lineage"
+    );
+    assert_eq!(
+        from_person.message.from.session, None,
+        "person's message must not carry the shell's session"
+    );
+    assert_eq!(
+        from_person.message.from.title, None,
+        "person's message must not be labelled with the shell's title"
+    );
+
+    let from_agent_cli = mailbox::send(
+        &host,
+        &agent_in_shell,
+        Outgoing {
+            to: To::Session(started.agent.id.to_string()),
+            body: "Automated note".into(),
+            wait_ms: None,
+        },
+    )
+    .expect("agent CLI in the shell sends as its session");
+    assert_eq!(from_agent_cli.message.from.session, Some(mine));
+    assert_eq!(from_agent_cli.message.from.lineage, Some(Lineage(mine)));
+
+    // The recipient replies to the person's message: it routes to the user's inbox.
+    let recipient_authority = registry(&host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .retained_agent_authority(recipient_session)
+        .unwrap();
+    let reply = mailbox::send(
+        &host,
+        &recipient_authority,
+        Outgoing {
+            to: To::Sender(from_person.message.id.to_string()),
+            body: "Build is green".into(),
+            wait_ms: None,
+        },
+    )
+    .expect("recipient replies to the person");
+    assert_eq!(
+        reply.message.to.lineage, None,
+        "reply to the person goes to the user's inbox"
+    );
+
+    // The person sees the reply from their own shell and can answer it as the person.
+    let person_inbox = mailbox::peek(
+        &host,
+        &person,
+        Inbox {
+            all: true,
+            replies_to: None,
+        },
+    )
+    .unwrap();
+    assert!(
+        person_inbox.iter().any(|msg| msg.id == reply.message.id),
+        "person's shell reads the user's inbox: {person_inbox:?}"
+    );
+    let shell_inbox = mailbox::peek(
+        &host,
+        &agent_in_shell,
+        Inbox {
+            all: true,
+            replies_to: None,
+        },
+    )
+    .unwrap();
+    assert!(
+        !shell_inbox.iter().any(|msg| msg.id == reply.message.id),
+        "agent CLI in the shell reads the shell's own inbox, not the user's"
+    );
+
+    let follow_up = mailbox::send(
+        &host,
+        &person,
+        Outgoing {
+            to: To::Sender(reply.message.id.to_string()),
+            body: "Thanks".into(),
+            wait_ms: None,
+        },
+    )
+    .expect("person replies from their shell");
+    assert_eq!(follow_up.message.from.lineage, None);
+    assert_eq!(follow_up.message.from.session, None);
+    assert_eq!(follow_up.message.from.title, None);
+}
