@@ -8,8 +8,6 @@ pub(super) use crate::close_proof::KeptPane;
 use crate::close_proof::{Evidence, UNREACHABLE, prove_not_hosted_with};
 #[cfg(test)]
 pub(super) use crate::terminal::recovery::admitted;
-#[cfg(test)]
-use crate::terminal::recovery::recovery_terminal_id;
 use crate::terminal::recovery::{self, RecoveryPlan, refuse_conversation_held_elsewhere};
 pub(super) use crate::terminal::recovery::{
     adoptable_lineage, conversation_hosted_elsewhere, ensure_admitted, list_terminals_for_source,

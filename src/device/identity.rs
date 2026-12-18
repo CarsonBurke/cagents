@@ -180,7 +180,7 @@ pub(crate) struct LocalHandshake(());
 
 /// Keep `id` as this computer's daemon's, as a local handshake does, for a
 /// fixture that runs in a process of its own.
-#[cfg(all(feature = "test-support", feature = "ui", target_os = "linux"))]
+#[cfg(all(feature = "test-support", feature = "ui"))]
 pub(super) fn record_local_id_for_fixture(id: Option<DeviceId>) {
     LocalHandshake(()).record(id);
 }

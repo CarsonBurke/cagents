@@ -1257,7 +1257,7 @@ fn orphaned_terminal_process_blocks_recovery_without_being_killed() {
     let original = session(directory.path(), &proof("old"));
     for marker in [
         None,
-        Some(recovery_terminal_id(original.id, &proof("intermediate")).to_string()),
+        Some(recovery::recovery_terminal_id(original.id, &proof("intermediate")).to_string()),
     ] {
         let mut command = std::process::Command::new("/bin/sh");
         command
