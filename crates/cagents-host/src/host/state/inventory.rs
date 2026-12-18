@@ -73,7 +73,7 @@ pub(in crate::host) fn list(host: &SharedHost, client: ClientId) -> Vec<Terminal
             .map(|(&id, terminal)| {
                 state.capture_terminal(
                     terminal,
-                    state.subscriptions.attached(client, id),
+                    state.presentation.attached(client, id),
                     terminal.handle.is_completed(),
                 )
             })
@@ -128,7 +128,7 @@ fn capture_batch(
         }
         batch.push(state.capture_terminal(
             terminal,
-            state.subscriptions.attached(client, id),
+            state.presentation.attached(client, id),
             completed,
         ));
     }

@@ -104,7 +104,7 @@ fn a_pulled_capture_from_a_replaced_worker_is_not_accepted() {
         .unwrap();
     let handle_a = state.history_handle(1, id).unwrap();
     state.presentation_revision(1, id);
-    let epoch = state.subscriptions.viewports[&(1, id)].epoch;
+    let epoch = state.presentation.lock().subscriptions.viewports[&(1, id)].epoch;
     let source = handle_a.generation();
 
     let (successor, _, _) = stream(&shared, id);
@@ -116,15 +116,29 @@ fn a_pulled_capture_from_a_replaced_worker_is_not_accepted() {
         .finish_spawn(1, session(id), successor.handle.clone(), true)
         .unwrap();
     state.attach(1, id).unwrap();
-    assert!(state.subscriptions.attached(1, id));
+    assert!(state.presentation.attached(1, id));
     assert!(!state.terminals[&id].handle.same_worker(&handle_a));
-    assert!(!state.subscriptions.viewports.contains_key(&(1, id)));
+    assert!(
+        !state
+            .presentation
+            .lock()
+            .subscriptions
+            .viewports
+            .contains_key(&(1, id))
+    );
 
     assert_eq!(
         presentation::accept_pulled_capture(&mut state, 1, id, &handle_a, epoch, source).unwrap(),
         None
     );
-    assert!(!state.subscriptions.viewports.contains_key(&(1, id)));
+    assert!(
+        !state
+            .presentation
+            .lock()
+            .subscriptions
+            .viewports
+            .contains_key(&(1, id))
+    );
 }
 
 #[test]
@@ -141,7 +155,7 @@ fn a_pulled_capture_from_the_current_worker_is_accepted() {
         .unwrap();
     let handle = state.history_handle(1, id).unwrap();
     let revision = state.presentation_revision(1, id);
-    let epoch = state.subscriptions.viewports[&(1, id)].epoch;
+    let epoch = state.presentation.lock().subscriptions.viewports[&(1, id)].epoch;
     let source = handle.generation();
 
     assert_eq!(
@@ -171,7 +185,7 @@ fn a_pulled_capture_for_a_recreated_viewport_retries_on_the_same_worker() {
     state.resize_client(1, id, size).unwrap();
     let handle = state.history_handle(1, id).unwrap();
     let source = handle.generation();
-    let epoch = state.subscriptions.viewports[&(1, id)].epoch;
+    let epoch = state.presentation.lock().subscriptions.viewports[&(1, id)].epoch;
 
     state.detach(1, id).unwrap();
     state.attach(1, id).unwrap();
@@ -184,8 +198,11 @@ fn a_pulled_capture_for_a_recreated_viewport_retries_on_the_same_worker() {
         None
     );
 
-    let view = &state.subscriptions.viewports[&(1, id)];
-    let (epoch, revision) = (view.epoch, view.revision);
+    let (epoch, revision) = {
+        let pres = state.presentation.lock();
+        let view = &pres.subscriptions.viewports[&(1, id)];
+        (view.epoch, view.revision)
+    };
     assert_eq!(
         presentation::accept_pulled_capture(&mut state, 1, id, &handle, epoch, source).unwrap(),
         Some(revision)
@@ -197,7 +214,14 @@ fn a_pulled_capture_for_a_recreated_viewport_retries_on_the_same_worker() {
         presentation::accept_pulled_capture(&mut state, 1, id, &handle, epoch, source).unwrap(),
         None
     );
-    assert!(!state.subscriptions.viewports.contains_key(&(1, id)));
+    assert!(
+        !state
+            .presentation
+            .lock()
+            .subscriptions
+            .viewports
+            .contains_key(&(1, id))
+    );
 }
 
 #[test]
@@ -252,7 +276,14 @@ fn held_old_completion_and_wake_cannot_advance_or_hide_a_same_id_successor() {
                 .finish_spawn(1, session(id), successor.handle.clone(), visible)
                 .unwrap();
             assert!(!state.terminals[&id].handle.same_worker(&old.handle));
-            assert!(!state.subscriptions.viewports.contains_key(&(1, id)));
+            assert!(
+                !state
+                    .presentation
+                    .lock()
+                    .subscriptions
+                    .viewports
+                    .contains_key(&(1, id))
+            );
         }
         // Whatever installing the successor asked of it.
         successor.drain_visibility();
@@ -265,7 +296,14 @@ fn held_old_completion_and_wake_cannot_advance_or_hide_a_same_id_successor() {
         deliver(&old_pending);
         {
             let state = shared.lock().unwrap();
-            assert!(!state.subscriptions.viewports.contains_key(&(1, id)));
+            assert!(
+                !state
+                    .presentation
+                    .lock()
+                    .subscriptions
+                    .viewports
+                    .contains_key(&(1, id))
+            );
             assert_eq!(state.terminals[&id].event_sequence, 0);
         }
         assert_eq!(
@@ -290,8 +328,8 @@ fn held_old_completion_and_wake_cannot_advance_or_hide_a_same_id_successor() {
         successor.publish(3);
         deliver(&successor_pending);
         let first_revision = {
-            let state = shared.lock().unwrap();
-            let view = &state.subscriptions.viewports[&(1, id)];
+            let pres = shared.presentation().lock();
+            let view = &pres.subscriptions.viewports[&(1, id)];
             assert_eq!(view.source_generation, 3);
             view.revision
         };
@@ -300,8 +338,8 @@ fn held_old_completion_and_wake_cannot_advance_or_hide_a_same_id_successor() {
         successor.publish(4);
         deliver(&successor_pending);
         {
-            let state = shared.lock().unwrap();
-            let view = &state.subscriptions.viewports[&(1, id)];
+            let pres = shared.presentation().lock();
+            let view = &pres.subscriptions.viewports[&(1, id)];
             assert_eq!(view.source_generation, 4);
             assert!(view.revision > first_revision);
         }
@@ -331,8 +369,8 @@ fn unbound_wake_never_borrows_a_resident_worker_and_binding_does_not_retain_it()
     assert!(unbound_pending.is_empty());
     assert!(
         !shared
+            .presentation()
             .lock()
-            .unwrap()
             .subscriptions
             .viewports
             .contains_key(&(1, id))

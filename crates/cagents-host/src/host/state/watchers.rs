@@ -85,6 +85,28 @@ impl SharedWatchers {
             .contains_key(&client_id)
     }
 
+    pub(in crate::host) fn delivery(&self, client_id: ClientId) -> Option<Arc<DeliveryQueue>> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .deliveries
+            .get(&client_id)
+            .cloned()
+    }
+
+    pub(in crate::host) fn same_delivery(
+        &self,
+        client_id: ClientId,
+        delivery: &Arc<DeliveryQueue>,
+    ) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .deliveries
+            .get(&client_id)
+            .is_some_and(|current| Arc::ptr_eq(current, delivery))
+    }
+
     /// Removes a disconnecting client's delivery, mobile registrations, and
     /// notification watcher. Broadcasts `BridgePresence` if the client owned a
     /// registered mobile bridge and returns any removed notification presence.

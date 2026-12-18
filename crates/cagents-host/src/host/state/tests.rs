@@ -2997,7 +2997,7 @@ fn hidden_output_is_per_subscriber_and_rearms_without_revealing() {
         let mut state = shared.lock().unwrap_or_else(|error| error.into_inner());
         state.acknowledge_output(1, id, 1).unwrap();
         assert_eq!(
-            state.subscriptions.by_client[&1][&id],
+            state.presentation.lock().subscriptions.by_client[&1][&id],
             TerminalVisibility::Hibernated
         );
         state
@@ -3137,6 +3137,8 @@ fn redraw_delivery_excludes_hidden_and_hibernated_subscribers() {
             let client_id = index as u64 + 1;
             let delivery = state.register_client(client_id);
             state
+                .presentation
+                .lock()
                 .subscriptions
                 .attach(client_id, terminal_id, visibility);
             delivery
@@ -3215,11 +3217,15 @@ fn a_recorded_base_turns_a_redraw_edge_into_a_pushed_repaint() {
         // Stand in for the request path that delivered this capture.
         let base = handle.snapshot();
         state
+            .presentation
+            .lock()
             .subscriptions
             .record_sent(1, id, Arc::clone(&base), true);
         // ... which the client has drawn and acknowledged.
         state.presentation_observed(1, id, base.generation);
         state
+            .presentation
+            .lock()
             .subscriptions
             .viewports
             .get_mut(&(1, id))
@@ -5043,4 +5049,93 @@ fn request_gates_and_handshake_metadata_do_not_block_on_host_mutex() {
         .is_err()
     );
     assert!(crate::host::client::ensure_open(&host, None).is_err());
+}
+
+#[test]
+fn interactive_terminal_presentation_and_redraw_do_not_block_on_host_mutex() {
+    let host = Arc::new(crate::host::state::HostLock::new(test_host()));
+    let terminal_id = TerminalId::new();
+    let stream = crate::terminal::RenderStreamFixture::new(|_| {});
+    stream.publish(1);
+    let delivery = {
+        let mut state = host.lock().unwrap();
+        let delivery = state.register_client(1);
+        state.reserve_spawn(terminal_id).unwrap();
+        state
+            .finish_spawn(
+                1,
+                redraw_identity_tests::session(terminal_id),
+                stream.handle.clone(),
+                true,
+            )
+            .unwrap();
+        delivery
+    };
+    while delivery.queued() > 0 {
+        drop(delivery.pop());
+    }
+
+    // Hold HostMutex<HostState> on this thread while a worker thread runs
+    // interactive terminal presentation, input handle lookup, redraw broadcast,
+    // redraw acknowledgement, hidden output observation, snapshot, and detach
+    // entirely off HostMutex<HostState>.
+    let guard = host.lock().unwrap();
+    let worker_host = Arc::clone(&host);
+    let worker_handle = stream.handle.clone();
+    let thread = std::thread::spawn(move || {
+        assert!(worker_host.watchers().delivery(1).is_some());
+        assert!(
+            worker_host
+                .presentation()
+                .surface_handle(1, terminal_id)
+                .unwrap()
+                .same_worker(&worker_handle)
+        );
+        assert!(
+            worker_host
+                .presentation()
+                .history_handle(1, terminal_id)
+                .unwrap()
+                .same_worker(&worker_handle)
+        );
+        worker_host
+            .presentation()
+            .focus_client(1, terminal_id, true)
+            .unwrap();
+        worker_host
+            .presentation()
+            .resize_client(
+                1,
+                terminal_id,
+                crate::terminal::TerminalSize {
+                    columns: 80,
+                    rows: 24,
+                    cell_width_px: 8,
+                    cell_height_px: 16,
+                },
+            )
+            .unwrap();
+        broadcast_redraw(
+            &Arc::downgrade(&worker_host),
+            terminal_id,
+            2,
+            &worker_handle,
+        );
+        let revision = worker_host
+            .presentation()
+            .presentation_revision(1, terminal_id);
+        acknowledge_redraw(&worker_host, 1, terminal_id, revision).unwrap();
+        worker_host
+            .presentation()
+            .set_visibility(1, terminal_id, TerminalVisibility::Hidden)
+            .unwrap();
+        worker_host
+            .presentation()
+            .acknowledge_output(1, terminal_id, 1)
+            .unwrap();
+        broadcast_output(&Arc::downgrade(&worker_host), terminal_id, 10);
+        worker_host.presentation().detach(1, terminal_id).unwrap();
+    });
+    thread.join().unwrap();
+    drop(guard);
 }

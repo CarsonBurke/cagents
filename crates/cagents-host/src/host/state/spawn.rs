@@ -1283,21 +1283,16 @@ pub(super) fn publish_installed_terminal(
         // another client may have hidden the worker meanwhile. Apply the
         // published visibility as `attach` does, or a hidden worker captures
         // nothing more until it exits.
-        let old_visibility = state.subscriptions.visibility(id);
-        state.subscriptions.attach(
+        state.presentation.attach_published(
             client,
             id,
+            expected,
             if options.initially_visible {
                 TerminalVisibility::Visible
             } else {
                 TerminalVisibility::Hidden
             },
         );
-        let new_visibility = state.subscriptions.visibility(id);
-        if old_visibility != new_visibility {
-            expected.set_host_visibility(new_visibility);
-        }
-        state.rearm_output(client, id);
         state.publish_worker(client, id);
     }
     let descriptor =

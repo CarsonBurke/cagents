@@ -342,11 +342,9 @@ pub(super) fn process_admitted_request(
         ClientRequest::WatchDeviceStats => {
             drop(shared);
             let delivery = host
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .clients
-                .get(&client_id)
-                .map(Arc::downgrade);
+                .watchers()
+                .delivery(client_id)
+                .map(|delivery| Arc::downgrade(&delivery));
             let unavailable = |message: &str| {
                 ProtocolError::new(ProtocolErrorCode::InvalidRequest, message, false)
             };
@@ -367,11 +365,9 @@ pub(super) fn process_admitted_request(
             drop(shared);
             let work = host.services().work();
             let delivery = host
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .clients
-                .get(&client_id)
-                .map(Arc::downgrade);
+                .watchers()
+                .delivery(client_id)
+                .map(|delivery| Arc::downgrade(&delivery));
             let unavailable = |message: &str| {
                 ProtocolError::new(ProtocolErrorCode::InvalidRequest, message, false)
             };
@@ -394,11 +390,9 @@ pub(super) fn process_admitted_request(
             drop(shared);
             let work = host.services().work();
             let delivery = host
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .clients
-                .get(&client_id)
-                .map(Arc::downgrade);
+                .watchers()
+                .delivery(client_id)
+                .map(|delivery| Arc::downgrade(&delivery));
             let unavailable = |message: &str| {
                 ProtocolError::new(ProtocolErrorCode::InvalidRequest, message, false)
             };
@@ -799,8 +793,8 @@ pub(super) fn process_admitted_request(
         ClientRequest::RefreshAgentActivity { terminal_id } => {
             // Retained on the wire for existing clients; observation is owned
             // by the daemon and this request only reads its current snapshot.
-            let state = host.lock().unwrap_or_else(|p| p.into_inner());
-            let activity = state
+            let activity = host
+                .presentation()
                 .surface_handle(client_id, terminal_id)?
                 .agent_activity();
             Ok((
@@ -1191,9 +1185,7 @@ pub(super) fn process_admitted_request(
             None,
         ),
         ClientRequest::Detach { terminal_id } => {
-            host.lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .detach(client_id, terminal_id)?;
+            host.presentation().detach(client_id, terminal_id)?;
             Ok((ServerResponse::Detached, Vec::new(), false))
         }
         ClientRequest::Input { terminal_id, bytes } => {
@@ -1204,10 +1196,7 @@ pub(super) fn process_admitted_request(
                     false,
                 ));
             }
-            let handle = host
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .surface_handle(client_id, terminal_id)?;
+            let handle = host.presentation().surface_handle(client_id, terminal_id)?;
             handle.input(bytes).map_err(send_error)?;
             Ok((ServerResponse::Accepted, Vec::new(), false))
         }
@@ -1223,10 +1212,7 @@ pub(super) fn process_admitted_request(
                     false,
                 ));
             }
-            let handle = host
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .surface_handle(client_id, terminal_id)?;
+            let handle = host.presentation().surface_handle(client_id, terminal_id)?;
             handle.paste(text, origin).map_err(send_error)?;
             Ok((ServerResponse::Accepted, Vec::new(), false))
         }
@@ -1242,10 +1228,7 @@ pub(super) fn process_admitted_request(
                     false,
                 ));
             }
-            let handle = host
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .surface_handle(client_id, terminal_id)?;
+            let handle = host.presentation().surface_handle(client_id, terminal_id)?;
             handle.key(input).map_err(send_error)?;
             Ok((ServerResponse::Accepted, Vec::new(), false))
         }
@@ -1271,10 +1254,7 @@ pub(super) fn process_admitted_request(
                     false,
                 ));
             }
-            let handle = host
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .surface_handle(client_id, terminal_id)?;
+            let handle = host.presentation().surface_handle(client_id, terminal_id)?;
             handle.mouse(input).map_err(send_error)?;
             Ok((ServerResponse::Accepted, Vec::new(), false))
         }
@@ -1282,16 +1262,12 @@ pub(super) fn process_admitted_request(
             terminal_id,
             focused,
         } => {
-            host.lock()
-                .unwrap_or_else(|p| p.into_inner())
+            host.presentation()
                 .focus_client(client_id, terminal_id, focused)?;
             Ok((ServerResponse::Accepted, Vec::new(), false))
         }
         ClientRequest::SetTheme { terminal_id, theme } => {
-            let handle = host
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .history_handle(client_id, terminal_id)?;
+            let handle = host.presentation().history_handle(client_id, terminal_id)?;
             handle.set_theme(theme).map_err(send_error)?;
             Ok((ServerResponse::Accepted, Vec::new(), false))
         }
@@ -1308,20 +1284,14 @@ pub(super) fn process_admitted_request(
                     false,
                 ));
             }
-            let handle = host
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .history_handle(client_id, terminal_id)?;
+            let handle = host.presentation().history_handle(client_id, terminal_id)?;
             handle
                 .search_for(Some(client_id), request, query, case_sensitive)
                 .map_err(send_error)?;
             Ok((ServerResponse::Accepted, Vec::new(), false))
         }
         ClientRequest::ClearTerminalScrollback { terminal_id } => {
-            let handle = host
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .history_handle(client_id, terminal_id)?;
+            let handle = host.presentation().history_handle(client_id, terminal_id)?;
             #[cfg(feature = "development")]
             if reply_fixture::refuse_clear_scrollback() {
                 return Err(send_error(crate::terminal::TerminalSendError::Full));
@@ -1334,10 +1304,7 @@ pub(super) fn process_admitted_request(
             request,
             selection,
         } => {
-            let handle = host
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .history_handle(client_id, terminal_id)?;
+            let handle = host.presentation().history_handle(client_id, terminal_id)?;
             handle
                 .copy_selection(request, selection)
                 .map_err(send_error)?;
@@ -1357,8 +1324,7 @@ pub(super) fn process_admitted_request(
                     false,
                 ));
             }
-            host.lock()
-                .unwrap_or_else(|p| p.into_inner())
+            host.presentation()
                 .scroll_client(client_id, terminal_id, scroll)?;
             Ok((ServerResponse::Accepted, Vec::new(), false))
         }
@@ -1378,8 +1344,7 @@ pub(super) fn process_admitted_request(
                     false,
                 ));
             }
-            host.lock()
-                .unwrap_or_else(|p| p.into_inner())
+            host.presentation()
                 .resize_client(client_id, terminal_id, size.into())?;
             Ok((ServerResponse::Accepted, Vec::new(), false))
         }
@@ -1387,15 +1352,16 @@ pub(super) fn process_admitted_request(
             terminal_id,
             visibility,
         } => {
-            host.lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
+            host.presentation()
                 .set_visibility(client_id, terminal_id, visibility)?;
             Ok((ServerResponse::Accepted, Vec::new(), false))
         }
         ClientRequest::Hibernate { terminal_id } => {
-            host.lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .set_visibility(client_id, terminal_id, TerminalVisibility::Hibernated)?;
+            host.presentation().set_visibility(
+                client_id,
+                terminal_id,
+                TerminalVisibility::Hibernated,
+            )?;
             Ok((ServerResponse::Accepted, Vec::new(), false))
         }
         ClientRequest::Resume {
@@ -1407,8 +1373,7 @@ pub(super) fn process_admitted_request(
             } else {
                 TerminalVisibility::Hidden
             };
-            host.lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
+            host.presentation()
                 .set_visibility(client_id, terminal_id, visibility)?;
             Ok((ServerResponse::Accepted, Vec::new(), false))
         }
@@ -1432,8 +1397,7 @@ pub(super) fn process_admitted_request(
             ))
         }
         ClientRequest::TerminalAcknowledge { terminal_id, epoch } => {
-            host.lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
+            host.presentation()
                 .acknowledge_output(client_id, terminal_id, epoch)?;
             Ok((ServerResponse::Accepted, Vec::new(), false))
         }
@@ -1449,7 +1413,7 @@ pub(super) fn process_admitted_request(
                 let state = host.lock().unwrap_or_else(|p| p.into_inner());
                 state.ensure_retention_available(&[terminal_id])?;
                 (
-                    state.history_handle(client_id, terminal_id)?,
+                    state.presentation.history_handle(client_id, terminal_id)?,
                     state.terminals[&terminal_id].session.clone(),
                 )
             };
@@ -1630,7 +1594,7 @@ pub(super) fn process_admitted_request(
                         // bulk close has no presentation subscription.
                         state.terminals[&terminal_id].handle.clone()
                     } else {
-                        state.history_handle(client_id, terminal_id)?
+                        state.presentation.history_handle(client_id, terminal_id)?
                     },
                     state.terminals[&terminal_id].session.clone(),
                 )

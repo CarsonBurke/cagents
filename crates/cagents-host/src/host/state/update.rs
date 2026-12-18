@@ -695,7 +695,7 @@ impl HostState {
     ) -> bool {
         self.startup_custody.contains(&id)
             || self.publication_pending.contains_key(&id)
-            || !self.subscriptions.clients(id).is_empty()
+            || self.presentation.has_subscribers(id)
             || self.chats.contains_key(&id)
             || self.chats.values().any(|record| {
                 record

@@ -5,14 +5,15 @@ use crate::host::delivery::publish;
 
 pub(super) fn broadcast_output(host: &Weak<HostLock>, terminal_id: TerminalId, sequence: u64) {
     let Some(host) = host.upgrade() else { return };
-    let mut state = host.lock().unwrap_or_else(|error| error.into_inner());
-    let HostState {
-        proof,
+    let presentation = host.presentation();
+    let proof = presentation.proof();
+    let watchers = presentation.watchers();
+    let mut inner = presentation.lock();
+    let presentation::PresentationState {
         subscriptions,
-        clients,
-        terminals,
+        workers,
         ..
-    } = &mut *state;
+    } = &mut *inner;
     let Some(subscribers) = subscriptions.by_terminal.get(&terminal_id) else {
         return;
     };
@@ -28,7 +29,7 @@ pub(super) fn broadcast_output(host: &Weak<HostLock>, terminal_id: TerminalId, s
             continue;
         }
         if sequence > observation.after_sequence
-            && let Some(delivery) = clients.get(&client)
+            && let Some(delivery) = watchers.delivery(client)
         {
             observation.notified = delivery
                 .push(Outbound::broadcast(
@@ -42,11 +43,11 @@ pub(super) fn broadcast_output(host: &Weak<HostLock>, terminal_id: TerminalId, s
         }
         needs_output |= !observation.notified;
     }
-    if let Some(record) = terminals.get(&terminal_id) {
+    if let Some(worker) = workers.get(&terminal_id) {
         if needs_output {
-            record.handle.observe_next_output();
+            worker.handle.observe_next_output();
         } else {
-            record.handle.stop_observing_output();
+            worker.handle.stop_observing_output();
         }
     }
 }
@@ -276,11 +277,20 @@ pub(super) fn broadcast_redraw_to(
     let Some(host) = host.upgrade() else {
         return;
     };
+    let presentation = host.presentation();
     let mut hold = HostHold::new();
     let planned = {
-        let mut state = host.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut inner = presentation.lock();
         hold.acquired();
-        let planned = plan_redraw(&mut state, terminal_id, generation, worker, recipients);
+        let planned = plan_redraw_locked(
+            &mut inner,
+            presentation.proof(),
+            presentation.watchers(),
+            terminal_id,
+            generation,
+            worker,
+            recipients,
+        );
         hold.released();
         planned
     };
@@ -292,9 +302,16 @@ pub(super) fn broadcast_redraw_to(
         .map(PlannedFrame::encode)
         .collect::<Vec<_>>();
     let committed = {
-        let mut state = host.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut inner = presentation.lock();
         hold.acquired();
-        let committed = commit_redraw(&mut state, terminal_id, worker, encoded);
+        let committed = commit_redraw_locked(
+            &mut inner,
+            presentation.proof(),
+            presentation.watchers(),
+            terminal_id,
+            worker,
+            encoded,
+        );
         hold.released();
         committed
     };
@@ -304,21 +321,20 @@ pub(super) fn broadcast_redraw_to(
     drop(committed);
 }
 
-/// Settles a subscriber's `AcknowledgeRedraw`. One host hold records it; the
-/// worker's capture credit is returned after releasing the lock, since that
-/// may wake the host synchronously. A subscriber a redraw skipped while this
-/// frame was in flight is then sent the current screen, as a delta against
-/// the frame it just acknowledged.
+/// Settles a subscriber's `AcknowledgeRedraw`. One presentation-lock hold
+/// records it; the worker's capture credit is returned after releasing the
+/// lock, since that may wake the host synchronously. A subscriber a redraw
+/// skipped while this frame was in flight is then sent the current screen, as
+/// a delta against the frame it just acknowledged.
 pub(in crate::host) fn acknowledge_redraw(
     host: &SharedHost,
     client_id: ClientId,
     terminal_id: TerminalId,
     generation: u64,
 ) -> Result<(), ProtocolError> {
-    let acknowledgement = host
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .acknowledge_redraw(client_id, terminal_id, generation)?;
+    let acknowledgement =
+        host.presentation()
+            .acknowledge_redraw(client_id, terminal_id, generation)?;
     let presentation::RedrawAcknowledgement {
         handle,
         source,
@@ -383,8 +399,30 @@ impl PlannedFrame {
 
 /// The first hold of a redraw broadcast. Returns the frames to encode; every
 /// other outcome is settled here.
+#[cfg(test)]
 pub(super) fn plan_redraw(
     state: &mut HostState,
+    terminal_id: TerminalId,
+    generation: u64,
+    worker: &TerminalHandle,
+    recipients: Recipients,
+) -> Vec<PlannedFrame> {
+    let mut inner = state.presentation.lock();
+    plan_redraw_locked(
+        &mut inner,
+        state.presentation.proof(),
+        state.presentation.watchers(),
+        terminal_id,
+        generation,
+        worker,
+        recipients,
+    )
+}
+
+fn plan_redraw_locked(
+    inner: &mut presentation::PresentationState,
+    proof: &Arc<HostSessionProof>,
+    watchers: &watchers::SharedWatchers,
     terminal_id: TerminalId,
     generation: u64,
     worker: &TerminalHandle,
@@ -393,14 +431,14 @@ pub(super) fn plan_redraw(
     // Retirement does not drain queued callbacks. Validate the original
     // worker under the same lock as visibility and viewport work; an earlier
     // identity check could race a same-ID replacement.
-    if !state
-        .terminals
+    if !inner
+        .workers
         .get(&terminal_id)
-        .is_some_and(|record| record.handle.same_worker(worker))
+        .is_some_and(|entry| entry.handle.same_worker(worker))
     {
         return Vec::new();
     }
-    let visible = state
+    let visible = inner
         .subscriptions
         .by_terminal
         .get(&terminal_id)
@@ -412,12 +450,11 @@ pub(super) fn plan_redraw(
     if visible.is_empty() {
         // Requested under the lock, as attachment and reveal changes are, so
         // a newer request from either always replaces this one.
-        if state.subscriptions.visibility(terminal_id) == TerminalVisibility::Hidden {
+        if inner.subscriptions.visibility(terminal_id) == TerminalVisibility::Hidden {
             worker.set_host_visibility(TerminalVisibility::Hidden);
         }
         return Vec::new();
     }
-    let proof = state.proof_handle();
     // The identity check above makes this the record's own published capture.
     let capture = worker.snapshot();
     let mut planned = Vec::new();
@@ -429,19 +466,17 @@ pub(super) fn plan_redraw(
         }
         // A closed connection refuses every frame. Building one for it would
         // only free it under the commit's hold.
-        let Some(delivery) = state
-            .clients
-            .get(&client_id)
+        let Some(delivery) = watchers
+            .delivery(client_id)
             .filter(|delivery| !delivery.is_closed())
-            .cloned()
         else {
             continue;
         };
         let key = (client_id, terminal_id);
-        let mut revision = state.presentation_observed(client_id, terminal_id, generation);
+        let mut revision = inner.presentation_observed(client_id, terminal_id, generation);
         let Subscriptions {
             viewports, sent, ..
-        } = &mut state.subscriptions;
+        } = &mut inner.subscriptions;
         let Some(view) = viewports.get_mut(&key) else {
             continue;
         };
@@ -451,7 +486,7 @@ pub(super) fn plan_redraw(
             && view.size.is_none_or(|size| size.rows == capture.rows);
         if !direct {
             let _ = delivery.push(Outbound::broadcast(
-                &proof,
+                proof,
                 ServerMessage::Redraw {
                     terminal_id,
                     generation: revision,
@@ -514,8 +549,28 @@ pub(super) struct Committed {
 /// revision instead. The frame would be numbered or based on a presentation
 /// the subscriber no longer has; the notification lets it fetch the current
 /// one through the request path.
+#[cfg(test)]
 pub(super) fn commit_redraw(
     state: &mut HostState,
+    terminal_id: TerminalId,
+    worker: &TerminalHandle,
+    frames: Vec<EncodedFrame>,
+) -> Committed {
+    let mut inner = state.presentation.lock();
+    commit_redraw_locked(
+        &mut inner,
+        state.presentation.proof(),
+        state.presentation.watchers(),
+        terminal_id,
+        worker,
+        frames,
+    )
+}
+
+fn commit_redraw_locked(
+    inner: &mut presentation::PresentationState,
+    proof: &Arc<HostSessionProof>,
+    watchers: &watchers::SharedWatchers,
     terminal_id: TerminalId,
     worker: &TerminalHandle,
     frames: Vec<EncodedFrame>,
@@ -527,20 +582,15 @@ pub(super) fn commit_redraw(
     };
     // A same-ID replacement may have been installed while encoding. Nothing
     // from the retired worker may reach its subscribers.
-    if !state
-        .terminals
+    if !inner
+        .workers
         .get(&terminal_id)
-        .is_some_and(|record| record.handle.same_worker(worker))
+        .is_some_and(|entry| entry.handle.same_worker(worker))
     {
         committed.refused = frames;
         return committed;
     }
-    let proof = state.proof_handle();
-    let HostState {
-        subscriptions,
-        clients,
-        ..
-    } = state;
+    let subscriptions = &mut inner.subscriptions;
     for frame in frames {
         let planned = &frame.planned;
         let key = (planned.client_id, terminal_id);
@@ -549,9 +599,7 @@ pub(super) fn commit_redraw(
             .get(&terminal_id)
             .and_then(|subscribers| subscribers.get(&planned.client_id))
             == Some(&TerminalVisibility::Visible);
-        let same_connection = clients
-            .get(&planned.client_id)
-            .is_some_and(|current| Arc::ptr_eq(current, &planned.delivery))
+        let same_connection = watchers.same_delivery(planned.client_id, &planned.delivery)
             && !planned.delivery.is_closed();
         let unchanged_base = match (subscriptions.sent.get(&key), &planned.recorded) {
             (Some(sent), Some(recorded)) => Arc::ptr_eq(&sent.snapshot, recorded),
@@ -572,7 +620,7 @@ pub(super) fn commit_redraw(
                 view.acknowledged_source = planned.source;
                 subscriptions.record_sent(planned.client_id, terminal_id, planned.projected, true);
                 let _ = planned.delivery.push(Outbound::broadcast(
-                    &proof,
+                    proof,
                     ServerMessage::Snapshot {
                         terminal_id,
                         snapshot: wire,
@@ -583,7 +631,7 @@ pub(super) fn commit_redraw(
             }
             Some(view) => {
                 let _ = planned.delivery.push(Outbound::broadcast(
-                    &proof,
+                    proof,
                     ServerMessage::Redraw {
                         terminal_id,
                         generation: view.revision,
@@ -623,7 +671,7 @@ pub(super) fn record_event_from(
     let wire_event = WireTerminalEvent::from(event);
     let (proof, sequence, deliveries, wake_exit) = {
         let mut state = host.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let client_ids = state.subscriptions.clients(terminal_id);
+        let client_ids = state.presentation.clients(terminal_id);
         let proof = state.proof_handle();
         let Some(record) = state.terminals.get_mut(&terminal_id) else {
             return;
