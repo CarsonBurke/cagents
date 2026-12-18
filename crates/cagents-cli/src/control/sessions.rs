@@ -151,6 +151,81 @@ impl Bounds {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct WatchOptions {
+    interval: Duration,
+    json_output: bool,
+    is_terminal: bool,
+}
+
+/// Re-run `cagents ls` at `interval`, emitting a new frame only when the
+/// rendered snapshot changes.
+pub(super) fn watch(
+    arguments: &SessionsArgs,
+    interval: Duration,
+    json_output: bool,
+) -> Result<(), AppError> {
+    let stdout = io::stdout();
+    let is_terminal = stdout.is_terminal();
+    let mut writer = io::BufWriter::new(stdout.lock());
+    watch_loop(
+        || list(arguments.clone()),
+        &mut writer,
+        WatchOptions {
+            interval,
+            json_output,
+            is_terminal,
+        },
+        |duration| {
+            thread::sleep(duration);
+            true
+        },
+    )
+}
+
+fn watch_loop(
+    mut fetch: impl FnMut() -> Result<CommandOutput, AppError>,
+    writer: &mut impl Write,
+    options: WatchOptions,
+    mut wait: impl FnMut(Duration) -> bool,
+) -> Result<(), AppError> {
+    let mut last_emitted: Option<String> = None;
+    loop {
+        let mut output = fetch()?;
+        let frame = if options.json_output {
+            super::withhold_launch_environments(&mut output.data);
+            json!({ "ok": true, "command": output.command, "data": output.data }).to_string()
+        } else {
+            output.human
+        };
+        if last_emitted.as_deref() != Some(frame.as_str()) {
+            let write_result = if options.json_output {
+                writeln!(writer, "{frame}").and_then(|()| writer.flush())
+            } else if options.is_terminal {
+                let secs = options.interval.as_secs();
+                writeln!(
+                    writer,
+                    "\x1b[2J\x1b[HWatching sessions every {secs}s (Ctrl-C to stop)\n\n{frame}"
+                )
+                .and_then(|()| writer.flush())
+            } else {
+                let prefix = if last_emitted.is_some() { "---\n" } else { "" };
+                writeln!(writer, "{prefix}{frame}").and_then(|()| writer.flush())
+            };
+            if let Err(error) = write_result {
+                if error.kind() == io::ErrorKind::BrokenPipe {
+                    return Ok(());
+                }
+                return Err(AppError::new("io", error));
+            }
+            last_emitted = Some(frame);
+        }
+        if !wait(options.interval) {
+            return Ok(());
+        }
+    }
+}
+
 pub(super) fn list(arguments: SessionsArgs) -> Result<CommandOutput, AppError> {
     let limit = arguments.limit;
     let filter = cagents::agent_execution::topology::SessionFilter {
