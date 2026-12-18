@@ -184,6 +184,54 @@ impl Cagents {
         (self.durable.active_channel == Some(id), scope)
     }
 
+    /// Moves out of a legacy worktree strip into the checkout's channel when
+    /// opening a new pane, since a registered worktree's view refuses new
+    /// panes (`WORKTREE_VIEW_CLOSED`). Returns `Some(task)` when a channel was
+    /// entered, or `None` when the window is already in a channel/slots, has
+    /// no registry, or the directory belongs to no registered project checkout.
+    pub(in crate::app) fn open_checkout_channel_for_new_pane(
+        &mut self,
+        directory: &Path,
+    ) -> Option<Task<Message>> {
+        if self.durable.active_channel.is_some()
+            || self.slots_shown()
+            || self.workspace_model.identity == crate::workspace_model::NO_REGISTRY
+        {
+            return None;
+        }
+        let root = self
+            .refresh_worktree_owners(Some(directory))
+            .expect("a selected directory resolves to a root");
+        let (project_id, checkout) = self.checkout_at(&root, None)?;
+        if self.awaiting_device_checkouts(project_id) {
+            return None;
+        }
+        if let Err(error) = self.worktree_protections.protect_next(&root) {
+            self.status = Some(TransientNotice::warning(format!(
+                "Cannot open this worktree yet: {error}"
+            )));
+            return None;
+        }
+        let (id, created) = match self.channel_for_checkout(project_id, checkout.as_deref()) {
+            Some(id) => (id, false),
+            None => {
+                let title = self.new_checkout_channel_title(project_id, &root, checkout.as_deref());
+                let id = self.create_channel(
+                    project_id,
+                    title,
+                    crate::model::ChannelTitleSource::Manual,
+                    checkout,
+                )?;
+                (id, true)
+            }
+        };
+        let task = self.show_channel(id, DurableChange::Content);
+        if created {
+            self.persist();
+        }
+        (self.durable.active_channel == Some(id)).then_some(task)
+    }
+
     /// The project listing the checkout at `root`, and which of its checkouts
     /// that is: `None` for the main checkout or a folder, otherwise the
     /// linked worktree's canonical path. A project whose worktrees have not

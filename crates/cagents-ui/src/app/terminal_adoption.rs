@@ -1174,6 +1174,89 @@ mod tests {
         );
     }
 
+    #[test]
+    fn new_terminal_from_an_adopted_terminal_opens_in_its_project_channel() {
+        use crate::app::workspace_model_sync::test_model_channel;
+        use crate::workspace_model::{
+            ModelEdit, WorkspaceModel,
+            views::{Change, Scope, View},
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let repo = std::fs::canonicalize(temp.path()).unwrap();
+        let repo_str = repo.to_string_lossy().into_owned();
+
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        register_worktrees(&mut app, &[&repo_str]);
+        let scope = app
+            .worktree_view_scope(&repo)
+            .expect("the worktree has a view");
+        let model = WorkspaceModel {
+            identity: uuid::Uuid::new_v4(),
+            sequence: 1,
+            views: vec![View {
+                revision: 1,
+                ..View::empty(scope.clone())
+            }],
+            ..Default::default()
+        };
+        assert!(app.install_workspace_model_snapshot(model));
+        app.shared_views.initialize(scope, Vec::new());
+        let (sender, published) = test_model_channel();
+        app.workspace_model_tx = sender;
+        app.status = None;
+
+        // Adopt an externally spawned terminal in the project and open it from
+        // the sidebar, which places the window on the project's legacy strip.
+        let session = hosted(&repo_str);
+        drop(app.observe_hosted_terminals(vec![session.clone()]));
+        let adopted_card = cards_for(&app, session.id)[0].id;
+        drop(app.focus_attention_card(adopted_card));
+        assert_eq!(app.durable.active_channel, None);
+        assert_eq!(app.active_workspace.as_deref(), Some(repo.as_path()));
+        assert_eq!(app.workspace.focused(), Some(adopted_card));
+
+        // Pressing Ctrl+Shift+T (NewTerminal) must move into the project's
+        // channel rather than inserting into the closed Scope::Worktree strip.
+        drop(app.update(Message::NewTerminal));
+        let channel_id = app
+            .durable
+            .active_channel
+            .expect("NewTerminal enters a channel for the project");
+        let new_card = app
+            .workspace
+            .focused()
+            .expect("the new terminal is focused");
+        assert_ne!(new_card, adopted_card);
+        assert!(
+            app.durable
+                .channels
+                .iter()
+                .any(|channel| channel.id == channel_id && channel.cards.contains(&new_card)),
+            "the new terminal belongs to the active channel"
+        );
+        assert!(
+            !matches!(app.cards.get(&new_card), Some(CardRuntime::Failed(_))),
+            "the new terminal did not fail"
+        );
+
+        app.publish_view_changes();
+        let edits: Vec<_> = std::iter::from_fn(|| published.try_recv_request().ok())
+            .map(|request| request.edit)
+            .collect();
+        assert!(
+            !edits.iter().any(|edit| matches!(
+                edit,
+                ModelEdit::ChangeView {
+                    scope: Scope::Worktree { .. },
+                    change: Change::Insert { pane, .. },
+                    ..
+                } if pane.id == new_card
+            )),
+            "new terminal must never be inserted into a closed worktree view: {edits:?}"
+        );
+    }
+
     fn card_terminal(app: &Cagents, card: CardId) -> TerminalId {
         match &app.card_state(card).expect("card exists").kind {
             CardKind::Terminal(session) => session.id,

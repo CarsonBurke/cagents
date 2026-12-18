@@ -1297,15 +1297,25 @@ impl Cagents {
     /// the directory, as home keeps such panes. An empty window, or a pane
     /// that home cannot hold, opens the directory's view.
     pub(super) fn new_pane_view(&mut self, directory: &Path) -> Task<Message> {
-        if self.durable.active_channel.is_some()
-            || self.active_workspace.is_some()
-            || (self.workspace.order().next().is_some()
-                && self.worktree_scope_for(directory).is_none())
-        {
-            Task::none()
-        } else {
-            self.select_worktree(directory.to_owned(), false)
+        if self.durable.active_channel.is_some() || self.slots_shown() {
+            return Task::none();
         }
+        if let Some(active) = self.active_workspace.clone() {
+            // A registered worktree's legacy strip (such as one opened to show
+            // an adopted terminal) refuses new panes; enter its channel so the
+            // new pane opens there instead of failing (#7781).
+            if let Some(task) = self.open_checkout_channel_for_new_pane(&active) {
+                return task;
+            }
+            return Task::none();
+        }
+        if self.workspace.order().next().is_some() && self.worktree_scope_for(directory).is_none() {
+            return Task::none();
+        }
+        if let Some(task) = self.open_checkout_channel_for_new_pane(directory) {
+            return task;
+        }
+        self.select_worktree(directory.to_owned(), false)
     }
 
     /// Files `card`, just opened while the window shows `view`, in that
