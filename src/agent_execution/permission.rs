@@ -376,6 +376,12 @@ pub struct Ceiling {
     /// commands, as Antigravity's `--sandbox` does, or why one can't be ruled
     /// out: see [`Ceiling::restricted`] and [`Ceiling::sandbox`].
     sandbox: Option<std::borrow::Cow<'static, str>>,
+    /// Whether a known provider sandbox (Muse's default sandbox, or
+    /// Antigravity's `--sandbox` / `enableTerminalSandbox`) confines commands
+    /// to the workspace, capping the session's cross-provider tier at
+    /// [`Tier::AutoEdit`] while still admitting same-provider children in the
+    /// same sandbox (#7872).
+    provider_sandbox: bool,
 }
 
 /// What restricts a session beyond what its provider reports of its mode,
@@ -455,6 +461,7 @@ impl Ceiling {
             sandbox: (provider == Provider::Muse)
                 .then(|| Restriction::Sandbox.sandbox(Some(provider)))
                 .flatten(),
+            provider_sandbox: provider == Provider::Muse,
         }
     }
 
@@ -466,6 +473,7 @@ impl Ceiling {
             capped: None,
             reported: None,
             sandbox: None,
+            provider_sandbox: false,
         }
     }
 
@@ -505,7 +513,8 @@ impl Ceiling {
         let Some((provider, arguments)) = Provider::launched(recipe) else {
             return Self::unknown();
         };
-        let ceiling = Self {
+        let muse_sandboxed = muse_sandbox(provider, arguments);
+        let mut ceiling = Self {
             provider: Some(provider),
             mode: launched_mode(
                 provider,
@@ -516,16 +525,15 @@ impl Ceiling {
             ),
             capped: None,
             reported: None,
-            sandbox: muse_sandbox(provider, arguments)
-                .and_then(|restriction| restriction.sandbox(Some(provider))),
+            sandbox: muse_sandboxed.and_then(|restriction| restriction.sandbox(Some(provider))),
+            provider_sandbox: muse_sandboxed.is_some(),
         };
-        match (provider == Provider::Antigravity)
-            .then(|| antigravity_terminal_restriction(recipe, arguments))
-            .flatten()
-        {
-            Some(restriction) => ceiling.restricted(restriction),
-            None => ceiling,
+        if provider == Provider::Antigravity {
+            for restriction in antigravity_terminal_restrictions(recipe, arguments) {
+                ceiling = ceiling.restricted(restriction);
+            }
         }
+        ceiling
     }
 
     /// A native conversation's mode: the one its provider confirmed, or,
@@ -541,12 +549,13 @@ impl Ceiling {
         confirmed: Option<&str>,
         recipe: &crate::model::LaunchRecipe,
     ) -> Self {
+        let muse_sandboxed = muse_sandbox(provider, &recipe.arguments);
         let confirmed = Self {
-            sandbox: muse_sandbox(provider, &recipe.arguments)
-                .and_then(|restriction| restriction.sandbox(Some(provider))),
+            sandbox: muse_sandboxed.and_then(|restriction| restriction.sandbox(Some(provider))),
+            provider_sandbox: muse_sandboxed.is_some(),
             ..Self::confirmed(provider, confirmed)
         };
-        let ceiling = if confirmed.mode.is_some() {
+        let mut ceiling = if confirmed.mode.is_some() {
             confirmed
         } else {
             let launched = Self {
@@ -563,6 +572,7 @@ impl Ceiling {
                 capped: None,
                 reported: None,
                 sandbox: confirmed.sandbox.clone(),
+                provider_sandbox: confirmed.provider_sandbox,
             };
             if launched.mode.is_some() && launched.tier() <= Tier::Ask {
                 launched
@@ -570,18 +580,31 @@ impl Ceiling {
                 confirmed
             }
         };
-        match tool_restriction(provider, &recipe.arguments) {
-            Some(restriction) => ceiling.restricted(restriction),
-            None => ceiling,
+        for restriction in tool_restrictions(provider, &recipe.arguments) {
+            ceiling = ceiling.restricted(restriction);
         }
+        ceiling
     }
 
     /// This ceiling under `restriction`, which the provider's reported mode
-    /// omits: it keeps any stricter known mode and otherwise counts as
-    /// asking, so the agents the session starts ask a person for what the
-    /// restriction would have stopped. A sandbox also keeps the session from
-    /// starting its own terminals; see [`Ceiling::sandbox`].
+    /// omits. A provider sandbox on Muse or Antigravity confines commands as
+    /// Codex's `workspace-write` does — capping cross-provider delegation at
+    /// [`Tier::AutoEdit`] while still admitting same-provider children in the
+    /// same sandbox (#7872). Any other restriction keeps any stricter known
+    /// mode and otherwise counts as asking, so the agents the session starts
+    /// ask a person for what the restriction would have stopped. A sandbox
+    /// also keeps the session from starting its own terminals; see
+    /// [`Ceiling::sandbox`].
     pub fn restricted(mut self, restriction: Restriction) -> Self {
+        if restriction == Restriction::Sandbox
+            && matches!(self.provider, Some(Provider::Antigravity | Provider::Muse))
+        {
+            self.provider_sandbox = true;
+            if self.sandbox.is_none() {
+                self.sandbox = restriction.sandbox(self.provider);
+            }
+            return self;
+        }
         if let Some(mode) = self.mode.filter(|mode| mode.tier() > Tier::Ask) {
             self.mode = None;
             self.capped = Some(mode);
@@ -594,7 +617,22 @@ impl Ceiling {
     }
 
     pub fn tier(&self) -> Tier {
-        self.mode.map_or(Tier::Ask, Mode::tier)
+        let tier = self.mode.map_or(Tier::Ask, Mode::tier);
+        if self.provider_sandbox {
+            tier.min(Tier::AutoEdit)
+        } else {
+            tier
+        }
+    }
+
+    /// Whether a child of `provider` started under this ceiling must run with
+    /// `--sandbox` to stay inside this session's sandbox (#7872). Muse enables
+    /// its sandbox by default unless `--disable-sandbox` is passed; Antigravity
+    /// requires `--sandbox` explicitly.
+    pub fn requires_sandbox(&self, provider: Provider) -> bool {
+        self.provider_sandbox
+            && self.provider == Some(Provider::Antigravity)
+            && provider == Provider::Antigravity
     }
 
     /// The stricter of two ceilings on one caller, as on an agent CLI running
@@ -608,7 +646,10 @@ impl Ceiling {
                 && other.provider == self.provider
                 && match (self.mode, other.mode) {
                     (Some(own), Some(other_mode)) => {
-                        other_mode.within(own) && !own.within(other_mode)
+                        (other_mode.within(own) && !own.within(other_mode))
+                            || (own == other_mode
+                                && other.provider_sandbox
+                                && !self.provider_sandbox)
                     }
                     // An unranked `Tier::Ask` ceiling admits `default`, whereas
                     // `dontAsk` denies what `default` would ask about.
@@ -622,6 +663,9 @@ impl Ceiling {
         } else {
             (self, other)
         };
+        if looser.provider_sandbox && stricter.provider == looser.provider {
+            stricter.provider_sandbox = true;
+        }
         if stricter.sandbox().is_none()
             && let Some(sandbox) = looser.sandbox()
         {
@@ -669,6 +713,13 @@ impl Ceiling {
     /// How this session's mode reads in a refusal.
     fn describe(&self, agent: &str) -> String {
         match (self.mode, &self.reported) {
+            (Some(mode), _) if self.provider_sandbox => {
+                format!(
+                    "{agent} runs in {} mode {}",
+                    mode.name(),
+                    Restriction::Sandbox.describe()
+                )
+            }
             (Some(mode), _) => format!("{agent} runs in {} mode", mode.name()),
             (None, Some(reported)) => {
                 format!("{agent} runs in {reported}, so it counts as asking for approval")
@@ -827,6 +878,18 @@ impl Ceiling {
             _ => mode,
         };
         let within = match mode {
+            Some(mode) if self.provider_sandbox && self.provider == Some(provider) => {
+                let child_sandboxed = match provider {
+                    Provider::Muse => muse_sandbox(provider, arguments).is_some(),
+                    Provider::Antigravity => crate::agent::antigravity::names_sandbox(arguments),
+                    _ => false,
+                };
+                if child_sandboxed {
+                    self.admits(provider, mode)
+                } else {
+                    mode.reach() <= self.tier()
+                }
+            }
             Some(mode) => self.admits(provider, mode),
             None => self.tier() >= Tier::Ask,
         };
@@ -1029,18 +1092,20 @@ fn muse_sandbox(provider: Provider, arguments: &[String]) -> Option<Restriction>
 }
 
 /// What restricts an Antigravity terminal beyond its mode: its `--sandbox`,
-/// or its account settings' sandbox, strict review or permission rules, as
-/// [`crate::agent::antigravity::restriction`] reads them. Settings named on
+/// and its account settings' sandbox, strict review or permission rules, as
+/// [`crate::agent::antigravity::restrictions`] reads them. Settings named on
 /// the command line, other than cagents' own review policy, or account
 /// settings that can't be read, may restrict it in any of those ways.
 #[cfg(feature = "host")]
-fn antigravity_terminal_restriction(
+fn antigravity_terminal_restrictions(
     recipe: &crate::model::LaunchRecipe,
     arguments: &[String],
-) -> Option<Restriction> {
+) -> Vec<Restriction> {
     use crate::agent::antigravity;
-    if antigravity::names_sandbox(arguments) {
-        return Some(Restriction::Sandbox);
+    let mut active = Vec::new();
+    let cli_sandbox = antigravity::names_sandbox(arguments);
+    if cli_sandbox {
+        active.push(Restriction::Sandbox);
     }
     let overrides = antigravity::terminal_settings_options(arguments)
         .map(|(_, value)| value)
@@ -1049,24 +1114,39 @@ fn antigravity_terminal_restriction(
         .iter()
         .any(|value| !value.is_some_and(antigravity::is_terminal_permission_override))
     {
-        return Some(Restriction::UnreadableSettings);
+        active.push(Restriction::UnreadableSettings);
+        return active;
     }
     // Its bypass switch approves what the settings would review, but keeps
     // their sandbox and rules.
     let reviewed = antigravity::bypass_options(arguments).next().is_none();
-    let settings = match crate::chat::antigravity_account_settings(recipe) {
+    match crate::chat::antigravity_account_settings(recipe) {
         Ok(settings) => {
-            antigravity::restriction(arguments, &settings.unwrap_or_default(), reviewed)
+            for restriction in
+                antigravity::restrictions(arguments, &settings.unwrap_or_default(), reviewed)
+            {
+                if !(restriction == Restriction::Sandbox && cli_sandbox) {
+                    active.push(restriction);
+                }
+            }
         }
-        Err(_) => Some(Restriction::UnreadableSettings),
-    };
+        Err(_) => active.push(Restriction::UnreadableSettings),
+    }
     // cagents' own review policy sits over the account's settings, which
     // keep their sandbox.
-    settings.or_else(|| match overrides.last() {
-        Some(Some(antigravity::TERMINAL_STRICT_SETTINGS)) => Some(Restriction::StrictReview),
-        Some(_) => Some(Restriction::Review),
-        None => None,
-    })
+    if active
+        .iter()
+        .all(|restriction| *restriction == Restriction::Sandbox)
+    {
+        match overrides.last() {
+            Some(Some(antigravity::TERMINAL_STRICT_SETTINGS)) => {
+                active.push(Restriction::StrictReview);
+            }
+            Some(_) => active.push(Restriction::Review),
+            None => {}
+        }
+    }
+    active
 }
 
 /// Whether a Muse command line withholds writes or the shell, whatever the
@@ -1085,24 +1165,24 @@ fn withholds_tools(provider: Provider, arguments: &[String]) -> bool {
 /// on what that mode actually authorizes. Never delegate the unrestricted
 /// mode from a conversation with either kind of restriction.
 #[cfg(feature = "host")]
-fn tool_restriction(provider: Provider, arguments: &[String]) -> Option<Restriction> {
+fn tool_restrictions(provider: Provider, arguments: &[String]) -> Vec<Restriction> {
+    let mut active = Vec::new();
     if withholds_tools(provider, arguments) {
-        Some(Restriction::WithheldTools)
-    } else if provider == Provider::Antigravity
-        && crate::agent::antigravity::names_sandbox(arguments)
-    {
-        Some(Restriction::Sandbox)
-    } else if provider == Provider::Antigravity
+        active.push(Restriction::WithheldTools);
+    }
+    if provider == Provider::Antigravity && crate::agent::antigravity::names_sandbox(arguments) {
+        active.push(Restriction::Sandbox);
+    }
+    if provider == Provider::Antigravity
         && crate::agent::antigravity::terminal_settings_options(arguments)
             .last()
             .is_some_and(|(_, value)| {
                 value == Some(crate::agent::antigravity::TERMINAL_STRICT_SETTINGS)
             })
     {
-        Some(Restriction::StrictReview)
-    } else {
-        None
+        active.push(Restriction::StrictReview);
     }
+    active
 }
 
 /// Muse's switches that withhold a tool from every mode.
@@ -1341,9 +1421,19 @@ impl StatedCeiling {
 impl Ceiling {
     /// This ceiling as a linked device is told it.
     pub fn stated(&self) -> StatedCeiling {
+        // `StatedCeiling` carries no separate sandbox bit, so a sandboxed
+        // session whose mode exceeds `Tier::AutoEdit` cannot be stated at that
+        // mode without risking an unsandboxed child on the peer.
+        let mode = if self.provider_sandbox
+            && self.mode.is_some_and(|mode| mode.tier() > Tier::AutoEdit)
+        {
+            None
+        } else {
+            self.mode.map(Mode::name)
+        };
         StatedCeiling {
             provider: self.provider,
-            mode: self.mode.map(Mode::name),
+            mode,
         }
     }
 
@@ -1377,6 +1467,7 @@ impl Ceiling {
             capped: None,
             reported: None,
             sandbox: None,
+            provider_sandbox: false,
         })
     }
 }

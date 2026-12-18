@@ -17,6 +17,7 @@ fn a_stated_ceiling_reads_back_as_the_same_ceiling() {
             capped: None,
             reported: None,
             sandbox: None,
+            provider_sandbox: false,
         });
         let modes = provider
             .permission_modes()
@@ -29,6 +30,7 @@ fn a_stated_ceiling_reads_back_as_the_same_ceiling() {
                 capped: None,
                 reported: None,
                 sandbox: None,
+                provider_sandbox: false,
             });
         }
     }
@@ -39,6 +41,7 @@ fn a_stated_ceiling_reads_back_as_the_same_ceiling() {
         capped: None,
         reported: None,
         sandbox: None,
+        provider_sandbox: false,
     });
     for ceiling in ceilings {
         assert_eq!(
@@ -178,10 +181,19 @@ fn every_named_mode_is_one_its_provider_takes() {
             .is_err()
     );
     let muse = Ceiling::confirmed(Provider::Muse, Some("bypassPermissions"));
-    assert_eq!(muse.tier(), Tier::Full);
+    assert_eq!(muse.tier(), Tier::AutoEdit);
+    assert!(!muse.may_approve());
     assert_eq!(
         muse.child(Provider::Muse, None).as_deref(),
         Ok("bypassPermissions")
+    );
+    assert!(
+        muse.child(Provider::Claude, Some("bypassPermissions"))
+            .is_err()
+    );
+    assert_eq!(
+        muse.child(Provider::Claude, Some("acceptEdits")).as_deref(),
+        Ok("acceptEdits")
     );
 }
 
@@ -217,7 +229,9 @@ fn native_conversations_confirm_their_modes() {
         // Its native chat confirms its bypass switch by its meaning.
         (Provider::Antigravity, Some("bypassPermissions"), Tier::Full),
         (Provider::Muse, Some("dontAsk"), Tier::Ask),
-        (Provider::Muse, Some("auto"), Tier::AutoRun),
+        // Confirmed Muse sessions keep Muse's sandbox, capping at AutoEdit (#7872).
+        (Provider::Muse, Some("auto"), Tier::AutoEdit),
+        (Provider::Muse, Some("bypassPermissions"), Tier::AutoEdit),
     ] {
         assert_eq!(
             Ceiling::confirmed(provider, mode).tier(),
@@ -516,13 +530,15 @@ fn an_omitted_mode_carries_the_lead_s_tier_to_each_provider() {
             ],
         ),
         (
+            // Muse's default sandbox caps cross-provider children at AutoEdit
+            // while keeping its own mode for same-sandbox Muse children (#7872).
             (Provider::Muse, "bypassPermissions"),
             [
+                "acceptEdits",
+                "on-request/workspace-write",
+                "acceptEdits",
                 "bypassPermissions",
-                "never/danger-full-access",
-                "bypassPermissions",
-                "bypassPermissions",
-                "yolo",
+                "always-ask",
             ],
         ),
         (
@@ -644,6 +660,7 @@ fn an_omitted_mode_never_exceeds_the_lead() {
             capped: None,
             reported: None,
             sandbox: None,
+            provider_sandbox: false,
         },
         Ceiling::confirmed(Provider::Omp, Some("write")),
     ];
@@ -656,6 +673,7 @@ fn an_omitted_mode_never_exceeds_the_lead() {
                 capped: None,
                 reported: None,
                 sandbox: None,
+                provider_sandbox: false,
             });
         }
     }
@@ -666,6 +684,7 @@ fn an_omitted_mode_never_exceeds_the_lead() {
             capped: None,
             reported: None,
             sandbox: None,
+            provider_sandbox: false,
         });
         let named = provider
             .permission_modes()
@@ -679,6 +698,7 @@ fn an_omitted_mode_never_exceeds_the_lead() {
                 capped: None,
                 reported: None,
                 sandbox: None,
+                provider_sandbox: false,
             });
         }
     }
@@ -741,6 +761,7 @@ fn a_refusal_names_the_mode_an_omitted_one_gives() {
         capped: None,
         reported: None,
         sandbox: None,
+        provider_sandbox: false,
     };
     assert_eq!(
         never.child(Provider::Codex, Some("never/danger-full-access")),
@@ -1102,7 +1123,6 @@ fn a_muse_session_keeps_its_sandbox_unless_its_launch_turns_it_off() {
 fn a_restriction_caps_the_ceiling_at_asking() {
     for restriction in [
         Restriction::WithheldTools,
-        Restriction::Sandbox,
         Restriction::StrictReview,
         Restriction::Review,
         Restriction::PermissionRules,
@@ -1132,10 +1152,7 @@ fn a_restriction_caps_the_ceiling_at_asking() {
         );
         assert_eq!(
             capped.sandbox().is_some(),
-            matches!(
-                restriction,
-                Restriction::Sandbox | Restriction::UnreadableSettings
-            )
+            matches!(restriction, Restriction::UnreadableSettings)
         );
         // A stricter mode stays as it is.
         assert_eq!(
@@ -1145,10 +1162,39 @@ fn a_restriction_caps_the_ceiling_at_asking() {
             Tier::ReadOnly
         );
     }
-    // A later restriction never hides a sandbox.
-    let both = Ceiling::confirmed(Provider::Antigravity, Some("default"))
+    // A provider sandbox on Antigravity ranks as AutoEdit (like Codex's
+    // workspace-write) and still allows same-sandbox Antigravity children
+    // at the parent's mode (#7872).
+    let sandboxed =
+        Ceiling::confirmed(Provider::Antigravity, Some(BYPASS)).restricted(Restriction::Sandbox);
+    assert_eq!(sandboxed.tier(), Tier::AutoEdit);
+    assert!(!sandboxed.may_approve());
+    assert!(sandboxed.requires_sandbox(Provider::Antigravity));
+    assert!(!sandboxed.requires_sandbox(Provider::Claude));
+    assert_eq!(
+        sandboxed.child(Provider::Antigravity, None).as_deref(),
+        Ok(BYPASS)
+    );
+    assert_eq!(
+        sandboxed
+            .child(Provider::Claude, Some("acceptEdits"))
+            .as_deref(),
+        Ok("acceptEdits")
+    );
+    assert!(
+        sandboxed
+            .child(Provider::Claude, Some("bypassPermissions"))
+            .is_err()
+    );
+    assert_eq!(
+        sandboxed.sandbox().as_deref(),
+        Some("inside Antigravity's sandbox")
+    );
+    // A later restriction never hides a sandbox and still caps at Ask.
+    let both = Ceiling::confirmed(Provider::Antigravity, Some("auto"))
         .restricted(Restriction::Sandbox)
         .restricted(Restriction::StrictReview);
+    assert_eq!(both.tier(), Tier::Ask);
     assert_eq!(
         both.sandbox().as_deref(),
         Some("inside Antigravity's sandbox")
@@ -1176,10 +1222,23 @@ fn a_bypassed_antigravity_terminal_follows_its_account_settings() {
     // Its bypass approves what strict review would ask.
     std::fs::write(&settings, r#"{"toolPermission": "strict"}"#).unwrap();
     assert_eq!(bypass().tier(), Tier::Full);
+    std::fs::write(&settings, r#"{"enableTerminalSandbox": true}"#).unwrap();
+    let sandboxed = bypass();
+    assert_eq!(sandboxed.tier(), Tier::AutoEdit);
+    assert!(sandboxed.requires_sandbox(Provider::Antigravity));
+    assert_eq!(
+        sandboxed.child(Provider::Antigravity, None).as_deref(),
+        Ok(BYPASS)
+    );
+    assert!(
+        sandboxed
+            .child(Provider::Claude, Some("bypassPermissions"))
+            .is_err()
+    );
     for document in [
-        r#"{"enableTerminalSandbox": true}"#,
         r#"{"permissions": {"deny": ["command(rm)"]}}"#,
         r#"{"permissions": {"ask": ["command(git push)"]}}"#,
+        r#"{"enableTerminalSandbox": true, "permissions": {"deny": ["command(rm)"]}}"#,
         "{",
     ] {
         std::fs::write(&settings, document).unwrap();
@@ -1382,11 +1441,11 @@ fn a_terminal_launch_names_its_mode() {
             &["--mode", "plan", "--dangerously-skip-permissions"],
             Tier::Full,
         ),
-        // Its sandbox is not established here.
+        // Its sandbox caps bypass at AutoEdit (like Codex's workspace-write, #7872).
         (
             "agy",
             &["--dangerously-skip-permissions", "--sandbox"],
-            Tier::Ask,
+            Tier::AutoEdit,
         ),
         // Nor what Muse withholding writes leaves of its mode.
         ("muse", &["--disable-write"], Tier::Ask),
@@ -1630,14 +1689,24 @@ fn a_muse_conversation_withholding_tools_counts_as_asking() {
         );
     }
     // Without either, and with either only as the prompt, the confirmed
-    // mode stands.
+    // mode stands (capped at AutoEdit while Muse's default sandbox is on,
+    // and AutoRun when `--disable-sandbox` turns it off, #7872).
     for arguments in [&[][..], &["--", "--disable-write"][..]] {
         assert_eq!(
             Ceiling::conversation(Provider::Muse, Some("auto"), &recipe(arguments)).tier(),
-            Tier::AutoRun,
+            Tier::AutoEdit,
             "{arguments:?}"
         );
     }
+    assert_eq!(
+        Ceiling::conversation(
+            Provider::Muse,
+            Some("auto"),
+            &recipe(&["--disable-sandbox"])
+        )
+        .tier(),
+        Tier::AutoRun
+    );
     // Only Muse's switches.
     assert_eq!(
         Ceiling::conversation(
@@ -1662,10 +1731,23 @@ fn a_sandboxed_antigravity_conversation_cannot_delegate_unsandboxed_bypass() {
     };
     for mode in [BYPASS, "auto"] {
         let sandboxed = Ceiling::conversation(Provider::Antigravity, Some(mode), &recipe);
+        assert_eq!(sandboxed.tier(), Tier::AutoEdit);
         assert!(!sandboxed.may_approve());
+        assert!(sandboxed.requires_sandbox(Provider::Antigravity));
         assert_eq!(
             sandboxed.child(Provider::Antigravity, None).as_deref(),
-            Ok("default")
+            Ok(mode)
+        );
+        assert_eq!(
+            sandboxed
+                .child(Provider::Claude, Some("acceptEdits"))
+                .as_deref(),
+            Ok("acceptEdits")
+        );
+        assert!(
+            sandboxed
+                .child(Provider::Claude, Some("bypassPermissions"))
+                .is_err()
         );
         assert!(
             sandboxed
@@ -1679,6 +1761,7 @@ fn a_sandboxed_antigravity_conversation_cannot_delegate_unsandboxed_bypass() {
     recipe.arguments.clear();
     let unrestricted = Ceiling::conversation(Provider::Antigravity, Some(BYPASS), &recipe);
     assert!(unrestricted.may_approve());
+    assert!(!unrestricted.requires_sandbox(Provider::Antigravity));
     assert_eq!(
         unrestricted.child(Provider::Antigravity, None).as_deref(),
         Ok(BYPASS)
@@ -1698,17 +1781,33 @@ fn a_restricted_antigravity_terminal_cannot_delegate_auto() {
         environment: [("HOME".into(), "/nonexistent-home".into())].into(),
         unset_environment: Default::default(),
     };
+    let sandboxed = Ceiling::launched(&recipe(&["--mode", "auto", "--sandbox"]));
+    assert_eq!(sandboxed.tier(), Tier::AutoEdit);
+    assert!(sandboxed.requires_sandbox(Provider::Antigravity));
+    assert_eq!(
+        sandboxed
+            .child(Provider::Antigravity, Some("auto"))
+            .as_deref(),
+        Ok("auto")
+    );
+    assert!(sandboxed.child(Provider::Claude, Some("auto")).is_err());
     for restriction in [
-        &["--mode", "auto", "--sandbox"][..],
         &[
             "--mode",
             "auto",
             "--settings",
             crate::agent::antigravity::TERMINAL_REVIEW_SETTINGS,
+        ][..],
+        &[
+            "--mode",
+            "auto",
+            "--settings",
+            crate::agent::antigravity::TERMINAL_STRICT_SETTINGS,
         ],
         &[
             "--mode",
             "auto",
+            "--sandbox",
             "--settings",
             crate::agent::antigravity::TERMINAL_STRICT_SETTINGS,
         ],
@@ -1721,6 +1820,77 @@ fn a_restricted_antigravity_terminal_cannot_delegate_auto() {
         Ceiling::launched(&recipe(&["--mode", "plan", "--sandbox"])).tier(),
         Tier::ReadOnly
     );
+}
+
+/// Sandboxed Muse sessions rank as AutoEdit (matching Codex's workspace-write)
+/// across providers, admit same-sandbox Muse children at their own mode, and
+/// become Full only when `--disable-sandbox` or `--yolo` turns the sandbox off
+/// (#7872).
+#[cfg(feature = "host")]
+#[test]
+fn sandboxed_muse_delegation_ranking_and_same_sandbox_children() {
+    let recipe = |arguments: &[&str]| crate::model::LaunchRecipe {
+        program: "muse".into(),
+        arguments: arguments.iter().map(|&arg| arg.into()).collect(),
+        working_directory: "/".into(),
+        environment: Default::default(),
+        unset_environment: Default::default(),
+    };
+    let sandboxed = Ceiling::conversation(Provider::Muse, Some(BYPASS), &recipe(&[]));
+    assert_eq!(sandboxed.tier(), Tier::AutoEdit);
+    assert!(!sandboxed.may_approve());
+    assert_eq!(
+        sandboxed.child(Provider::Muse, Some("never")).as_deref(),
+        Ok("never")
+    );
+    assert_eq!(sandboxed.child(Provider::Muse, None).as_deref(), Ok(BYPASS));
+    assert_eq!(
+        sandboxed
+            .child(Provider::Claude, Some("acceptEdits"))
+            .as_deref(),
+        Ok("acceptEdits")
+    );
+    assert_eq!(
+        sandboxed
+            .child(Provider::Codex, Some("on-request/workspace-write"))
+            .as_deref(),
+        Ok("on-request/workspace-write")
+    );
+    assert!(sandboxed.child(Provider::Claude, Some("auto")).is_err());
+    assert!(
+        sandboxed
+            .child(Provider::Claude, Some("bypassPermissions"))
+            .is_err()
+    );
+    assert!(
+        sandboxed
+            .child(Provider::Codex, Some("never/danger-full-access"))
+            .is_err()
+    );
+    assert!(sandboxed.child(Provider::Omp, Some("write")).is_err());
+    // Terminal children cannot escape Muse's sandbox.
+    assert!(
+        sandboxed
+            .terminal_child(&recipe(&["--approval-mode", "never"]))
+            .is_ok()
+    );
+    assert!(
+        sandboxed
+            .terminal_child(&recipe(&["--approval-mode", "never", "--disable-sandbox"]))
+            .is_err()
+    );
+
+    // Turning off Muse's sandbox restores Full reach.
+    for open_flag in ["--disable-sandbox", "--yolo"] {
+        let open = Ceiling::conversation(Provider::Muse, Some(BYPASS), &recipe(&[open_flag]));
+        assert_eq!(open.tier(), Tier::Full, "{open_flag}");
+        assert!(open.may_approve(), "{open_flag}");
+        assert_eq!(
+            open.child(Provider::Claude, Some("bypassPermissions"))
+                .as_deref(),
+            Ok("bypassPermissions")
+        );
+    }
 }
 
 /// An Oh My Pi terminal whose command line names no approval mode works

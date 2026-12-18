@@ -840,10 +840,10 @@ pub trait Adapter: Send {
         false
     }
 
-    /// An enforced launch restriction the provider's mode does not report.
-    /// A conversation with one cannot give a child a mode above Ask.
-    fn delegation_restriction(&self) -> Option<crate::agent_execution::permission::Restriction> {
-        None
+    /// Enforced launch restrictions the provider's mode does not report
+    /// (for example Antigravity's sandbox, strict review, or permission rules).
+    fn delegation_restrictions(&self) -> Vec<crate::agent_execution::permission::Restriction> {
+        Vec::new()
     }
 
     /// Provider-specific launch and live-session metadata needed by the runtime

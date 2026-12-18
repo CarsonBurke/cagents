@@ -277,7 +277,7 @@ pub(super) fn create_antigravity_with_policy(
     }
     let (mut spec, mut adapter) = prepare_startup(&antigravity::PROFILE, launch, startup, records)?;
     if adapter.bypass {
-        adapter.bypass_restriction = antigravity::bypass_restriction(launch, &spec.arguments);
+        adapter.bypass_restrictions = antigravity::bypass_restrictions(launch, &spec.arguments);
     } else {
         let start = spec.arguments.len();
         adapter.permission_settings = Some(antigravity::pin_permission_settings(
@@ -648,7 +648,7 @@ struct Acp {
     permission_settings: Option<antigravity::PermissionSettings>,
     /// What still restricts a conversation started with the bypass switch,
     /// whose account settings stay unpinned.
-    bypass_restriction: Option<crate::agent_execution::permission::Restriction>,
+    bypass_restrictions: Vec<crate::agent_execution::permission::Restriction>,
     antigravity_startup_policy: Option<antigravity::StartupPermissionPolicy>,
     /// Set once ready, then advanced only by an acknowledged mode request.
     antigravity_authorized_mode: Option<String>,
@@ -749,7 +749,7 @@ impl Acp {
             last_saved_antigravity_mode: None,
             last_saved_chosen: false,
             permission_settings: None,
-            bypass_restriction: None,
+            bypass_restrictions: Vec::new(),
             antigravity_startup_policy: None,
             antigravity_authorized_mode: None,
             bypass: false,
@@ -1049,8 +1049,8 @@ impl Acp {
         )?;
         fresh.asking_settings = self.asking_settings.clone();
         if bypass {
-            fresh.bypass_restriction =
-                antigravity::bypass_restriction(&launch, &fresh_spec.arguments);
+            fresh.bypass_restrictions =
+                antigravity::bypass_restrictions(&launch, &fresh_spec.arguments);
         } else {
             let mut arguments = base;
             let start = arguments.len();

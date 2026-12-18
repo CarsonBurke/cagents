@@ -8794,7 +8794,7 @@ fn ordinary_shutdown_before_first_input_leaves_the_prompt_unsent() {
         }));
     });
     assert!(matches!(
-        dispatch(&host, &accepted, None),
+        dispatch(&host, &accepted, None, false),
         Err((State::Interrupted, _))
     ));
     assert_eq!(prompts(path.parent().unwrap()), 0);
@@ -8933,7 +8933,7 @@ fn requeue_resumed_turn(host: &SharedHost, request: Submit, root: &Path, retaine
     BEFORE_DISPATCH_INPUT.with(|slot| {
         *slot.borrow_mut() = Some(Box::new(move || resume_provider_turn(&trigger, &handle)));
     });
-    dispatch(host, &accepted, None).unwrap();
+    dispatch(host, &accepted, None, false).unwrap();
     assert!(
         registry
             .lock()

@@ -752,7 +752,7 @@ struct Inner {
 /// What a running provider process was launched to allow.
 #[derive(Clone, Default)]
 pub(super) struct ProviderPolicy {
-    pub(super) delegation_restriction: Option<crate::agent_execution::permission::Restriction>,
+    pub(super) delegation_restrictions: Vec<crate::agent_execution::permission::Restriction>,
     pub(super) antigravity_startup:
         Option<super::protocol::acp::antigravity::StartupPermissionPolicy>,
     codex_idle: Option<super::protocol::codex::IdleResumePolicy>,
@@ -762,7 +762,7 @@ impl ProviderPolicy {
     fn of(adapter: &dyn Adapter) -> Self {
         let metadata = adapter.provider_metadata();
         Self {
-            delegation_restriction: adapter.delegation_restriction(),
+            delegation_restrictions: adapter.delegation_restrictions(),
             antigravity_startup: metadata.antigravity_startup_policy(),
             codex_idle: metadata.codex_idle_policy(),
         }
