@@ -1355,8 +1355,12 @@ impl Editor {
                 tab.refresh_editor_diagnostics();
             }
             Some(DocumentUpdate::Completions(items)) => {
-                tab.runtime.set_editor_completion_list(items);
-                tab.attachment.results.completions = tab.runtime.editor_completion_targets(tab.id);
+                tab.attachment.apply_completions_for_runtime(
+                    tab.id,
+                    items,
+                    false,
+                    &mut tab.runtime,
+                );
             }
             Some(DocumentUpdate::Other(event)) => match event {
                 // Rendered beside the caret it describes, as Markdown, until
@@ -1367,14 +1371,12 @@ impl Editor {
                     // Only while the caret it describes is still on screen
                     // and still there: a late answer must not open over a
                     // moved caret, or on the next return from Preview.
-                    if let Some(at) = tab.attachment.hover_position(request) {
-                        tab.attachment.take_hover_request();
-                        if tab.runtime.editable_surface_visible()
-                            && tab.runtime.cursor_position() == Some(at)
-                        {
-                            tab.runtime.set_editor_hover(markdown.as_deref(), Some(at));
-                        }
-                    }
+                    tab.attachment.apply_hover_for_runtime(
+                        request,
+                        markdown.as_deref(),
+                        true,
+                        &mut tab.runtime,
+                    );
                 }
                 LspEvent::Status { status, .. } => {
                     if let Some(error) = language_server_failure(status) {
@@ -1387,10 +1389,7 @@ impl Editor {
                     tab.lsp_error = Some(error.to_string())
                 }
                 LspEvent::DocumentDesynced { error, .. } => {
-                    tab.attachment.results.completions.clear();
-                    tab.runtime.set_editor_hover(None, None);
-                    tab.attachment.clear_diagnostics();
-                    tab.refresh_editor_diagnostics();
+                    tab.attachment.apply_desync_for_runtime(&mut tab.runtime);
                     tab.lsp_error = Some(error.to_string());
                 }
                 _ => {}

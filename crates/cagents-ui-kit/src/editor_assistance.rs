@@ -12,8 +12,22 @@ use crate::{
         LspLocation, LspManager, LspPosition, LspRequestId, LspStatus, LspTextEdit,
         shift_diagnostics,
     },
+    model::CardId,
     repository_widget::{CompletionTarget, LspChangeText, LspIntent, RepositoryRuntime},
 };
+
+/// Outcome of attempting to apply a completion item chosen from [`Results::completions`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompletionApplyOutcome {
+    /// The completion was applied to the buffer and standing completions cleared.
+    Applied,
+    /// No completion existed at the requested index.
+    Missing,
+    /// The standing completion list changed before the action arrived.
+    ListChanged,
+    /// The editable surface was hidden (Preview/Diff) or refused the edit.
+    Rejected,
+}
 
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Results {
@@ -383,6 +397,86 @@ impl AttachmentState {
         self.hover_request
             .filter(|(expected, _)| request == *expected)
             .map(|(_, at)| at)
+    }
+
+    /// Accepts a matching hover response and displays it on `runtime` if the
+    /// editable surface is still visible (and, when `require_caret_match` is
+    /// true for caret-triggered hover, the caret is still at the requested
+    /// position). Always retires the matching hover request so a late answer
+    /// cannot linger.
+    pub fn apply_hover_for_runtime(
+        &mut self,
+        request: LspRequestId,
+        markdown: Option<&str>,
+        require_caret_match: bool,
+        runtime: &mut RepositoryRuntime,
+    ) -> bool {
+        let Some(at) = self.hover_position(request) else {
+            return false;
+        };
+        let _ = self.take_hover_request();
+        if !runtime.editable_surface_visible() {
+            return false;
+        }
+        if require_caret_match && runtime.cursor_position() != Some(at) {
+            return false;
+        }
+        runtime.set_editor_hover(markdown, Some(at));
+        true
+    }
+
+    /// Publishes received completion items into `runtime` (with or without an
+    /// inline popup) and captures their verifiable targets on this attachment.
+    pub fn apply_completions_for_runtime(
+        &mut self,
+        card: CardId,
+        items: Vec<LspCompletionItem>,
+        inline_popup: bool,
+        runtime: &mut RepositoryRuntime,
+    ) {
+        if inline_popup {
+            runtime.set_editor_completions(items);
+        } else {
+            runtime.set_editor_completion_list(items);
+        }
+        self.results.completions = runtime.editor_completion_targets(card);
+    }
+
+    /// Applies one chosen completion candidate against `runtime`, verifying
+    /// that the editable surface is visible and the candidate still matches the
+    /// standing completion list.
+    pub fn apply_completion_for_runtime(
+        &mut self,
+        card: CardId,
+        index: usize,
+        target: &CompletionTarget,
+        dismiss_results: bool,
+        runtime: &mut RepositoryRuntime,
+    ) -> CompletionApplyOutcome {
+        let Some(current) = self.results.completions.get(index) else {
+            return CompletionApplyOutcome::Missing;
+        };
+        if current != target {
+            return CompletionApplyOutcome::ListChanged;
+        }
+        if !runtime.editable_surface_visible() || !runtime.apply_completion_target(card, target) {
+            return CompletionApplyOutcome::Rejected;
+        }
+        if dismiss_results {
+            runtime.dismiss_editor_results();
+        }
+        self.results.completions.clear();
+        CompletionApplyOutcome::Applied
+    }
+
+    /// Clears every standing answer, diagnostic, hover, and editor overlay
+    /// after a `DocumentDesynced` recovery event.
+    pub fn apply_desync_for_runtime(&mut self, runtime: &mut RepositoryRuntime) {
+        self.invalidate_answers();
+        self.clear_diagnostics();
+        runtime.set_editor_diagnostics(Vec::new());
+        runtime.set_editor_hover(None, None);
+        runtime.dismiss_editor_results();
     }
 
     /// A definition response can trigger navigation only once, for its request.

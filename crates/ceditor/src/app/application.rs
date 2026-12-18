@@ -1879,19 +1879,18 @@ impl Application for Editor {
                     tab.runtime.focus_editor(id).map(cosmic::Action::App)
                 }
                 Message::Completion(id, index, target) => {
-                    if self.active != Some(id)
-                        || self.modal_open()
-                        || !self
-                            .tab(id)
-                            .is_some_and(|tab| tab.runtime.editable_surface_visible())
-                    {
+                    if self.active != Some(id) || self.modal_open() {
                         return Task::none();
                     }
                     if let Some(tab) = self.tab_mut(id)
-                        && tab.attachment.results.completions.get(index) == Some(&target)
-                        && tab.runtime.apply_completion_target(id, &target)
+                        && tab.attachment.apply_completion_for_runtime(
+                            id,
+                            index,
+                            &target,
+                            false,
+                            &mut tab.runtime,
+                        ) == editor_assistance::CompletionApplyOutcome::Applied
                     {
-                        tab.attachment.results.completions.clear();
                         let focus = tab.runtime.focus_editor(id).map(cosmic::Action::App);
                         return Task::batch([self.drain(id), focus]);
                     }
