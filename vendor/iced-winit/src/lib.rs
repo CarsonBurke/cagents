@@ -1683,6 +1683,19 @@ async fn run_instance<P>(
                         } else if window.visibility.skips_frames() {
                             window.pause_for_visibility();
                         }
+                        if let Some(obscured) =
+                            window.visibility.take_reported_obscured()
+                        {
+                            runtime.broadcast(
+                                subscription::Event::Interaction {
+                                    window: id,
+                                    event: core::Event::Window(
+                                        window::Event::Occluded(obscured),
+                                    ),
+                                    status: core::event::Status::Ignored,
+                                },
+                            );
+                        }
                     }
                     winit::event::WindowEvent::ThemeChanged(theme) => {
                         let mode = conversion::theme_mode(theme);
@@ -2057,6 +2070,17 @@ async fn run_instance<P>(
                         window.request_draw();
                     } else if window.visibility.skips_frames() {
                         window.pause_for_visibility();
+                    }
+                    if let Some(obscured) =
+                        window.visibility.take_reported_obscured()
+                    {
+                        runtime.broadcast(subscription::Event::Interaction {
+                            window: id,
+                            event: core::Event::Window(
+                                window::Event::Occluded(obscured),
+                            ),
+                            status: core::event::Status::Ignored,
+                        });
                     }
                 }
             }

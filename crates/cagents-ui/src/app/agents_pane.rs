@@ -22,7 +22,7 @@ impl Cagents {
                 && card.existence.is_open()
                 && self.workspace.visibility(card.id) == Some(VisibilityClass::Visible)
         });
-        if !self.refresh_ui.focused || !visible || !self.work_ui.shows_agents() {
+        if !self.refresh_ui.watching() || !visible || !self.work_ui.shows_agents() {
             return Subscription::none();
         }
         cosmic::iced::time::every(POLL_INTERVAL).map(|_| Message::AgentsUi(Action::Refresh))

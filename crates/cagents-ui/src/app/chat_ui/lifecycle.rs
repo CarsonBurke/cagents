@@ -1485,7 +1485,8 @@ impl Cagents {
         // and the accounts keep clocks of their own.) A visible chat with
         // times already ticks; focus adds the tick only when none does.
         // Either way it changes nothing a workspace projection reads.
-        if self.refresh_ui.focused || visible().any(|runtime| runtime.stamps_change_at.is_some()) {
+        if self.refresh_ui.watching() || visible().any(|runtime| runtime.stamps_change_at.is_some())
+        {
             subscriptions.push(
                 iced::time::every(RELABEL_INTERVAL).map(|_| Message::ChatUi(Action::RelabelTimes)),
             );

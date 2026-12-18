@@ -381,3 +381,27 @@ fn deferred_interface_edge_cases_cover_missing_reload_unhide_and_pruning() {
     assert_eq!(rebuilt.get(&4), Some(&41));
     assert_eq!(rebuilt.get(&5), Some(&51));
 }
+
+#[test]
+fn visibility_reports_combined_obscured_transitions_once_per_change() {
+    let mut visibility = Visibility::default();
+
+    // First platform report (visible) announces false once, then deduplicates.
+    assert!(!visibility.set_occluded(false));
+    assert_eq!(visibility.take_reported_obscured(), Some(false));
+    assert_eq!(visibility.take_reported_obscured(), None);
+
+    // Becoming occluded announces true once; setting hidden while already
+    // occluded does not re-emit.
+    assert!(!visibility.set_occluded(true));
+    assert_eq!(visibility.take_reported_obscured(), Some(true));
+    assert!(!visibility.set_hidden(true));
+    assert_eq!(visibility.take_reported_obscured(), None);
+
+    // Clearing only occlusion keeps the window obscured until hidden clears.
+    assert!(!visibility.set_occluded(false));
+    assert_eq!(visibility.take_reported_obscured(), None);
+    assert!(visibility.set_hidden(false));
+    assert_eq!(visibility.take_reported_obscured(), Some(false));
+    assert_eq!(visibility.take_reported_obscured(), None);
+}

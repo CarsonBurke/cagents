@@ -480,3 +480,30 @@ fn a_covered_pane_reads_what_changed_when_it_shows() {
     app.device_ui.open = false;
     assert_ne!(app.automation_subscription().units(), 0);
 }
+
+#[test]
+fn an_occluded_window_pauses_automations_reads_until_visible_again() {
+    let mut app = open_automations();
+    let main = window::Id::RESERVED;
+    app.core.set_main_window_id(Some(main));
+    drop(app.update_automation_ui(Action::Refresh));
+    listed(&mut app, 1, Ok(Response::Listed(Vec::new())));
+    drop(app.update_notifications(NotificationAction::AutomationsChanged));
+
+    // Unfocused but unoccluded still reads owed automation changes.
+    drop(app.update(Message::RefreshUi(refresh_ui::Action::Focused(main, false))));
+    drop(app.update(Message::RefreshUi(refresh_ui::Action::Occluded(
+        main, false,
+    ))));
+    assert_ne!(app.automation_subscription().units(), 0);
+
+    // Occluded pauses automation reads.
+    drop(app.update(Message::RefreshUi(refresh_ui::Action::Occluded(main, true))));
+    assert_eq!(app.automation_subscription().units(), 0, "occluded");
+
+    // Visible again resumes reading owed automation changes.
+    drop(app.update(Message::RefreshUi(refresh_ui::Action::Occluded(
+        main, false,
+    ))));
+    assert_ne!(app.automation_subscription().units(), 0);
+}

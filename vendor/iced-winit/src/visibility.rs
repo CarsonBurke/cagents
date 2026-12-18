@@ -20,6 +20,7 @@ pub struct Visibility {
     occluded: bool,
     hidden: bool,
     presented: bool,
+    reported_obscured: Option<bool>,
 }
 
 impl Visibility {
@@ -40,6 +41,20 @@ impl Visibility {
         let was_obscured = self.is_obscured();
         self.hidden = hidden;
         was_obscured && !self.is_obscured()
+    }
+
+    /// Returns the combined obscured state (`occluded || hidden`) when it
+    /// differs from the last state broadcast to subscriptions, recording it as
+    /// reported. Call only after receiving a platform visibility signal so
+    /// compositors that provide none never emit a synthetic report.
+    pub fn take_reported_obscured(&mut self) -> Option<bool> {
+        let obscured = self.is_obscured();
+        if self.reported_obscured == Some(obscured) {
+            None
+        } else {
+            self.reported_obscured = Some(obscured);
+            Some(obscured)
+        }
     }
 
     /// Records that the window presented a frame.

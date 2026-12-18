@@ -294,7 +294,7 @@ impl Cagents {
             return Subscription::none();
         }
         cosmic::iced::time::every(review_interval(
-            self.refresh_ui.focused,
+            self.refresh_ui.watching(),
             crate::daemon_health::current().unavailable(),
         ))
         .map(|_| Message::ReviewRequests(Action::Tick))

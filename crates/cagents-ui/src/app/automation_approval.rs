@@ -705,7 +705,7 @@ impl Cagents {
     /// A timer runs only while a focused window owes a read it could not
     /// make at once. Otherwise the daemon says when there is something new.
     pub(super) fn automation_approval_subscription(&self) -> Subscription<Message> {
-        if self.refresh_ui.focused && self.automation_approval_read_owed() {
+        if self.refresh_ui.watching() && self.automation_approval_read_owed() {
             cosmic::iced::time::every(
                 self.automation_approval
                     .retry_interval(&self.approval_repositories()),
@@ -770,7 +770,7 @@ impl Cagents {
     /// what held a read off, or made one owed. Reads that keep failing are
     /// left to the subscription's slower retries.
     pub(super) fn read_owed_automation_requests(&mut self) -> Task<Message> {
-        if self.refresh_ui.focused
+        if self.refresh_ui.watching()
             && self.automation_approval_read_owed()
             && self
                 .automation_approval
@@ -904,7 +904,7 @@ impl Cagents {
                 };
                 // Not offered now, so still owed for when it can be.
                 if self.modal_is_open()
-                    || !self.refresh_ui.focused
+                    || !self.refresh_ui.watching()
                     || self.chrome_ui.workspace_preview_since.is_some()
                 {
                     return Task::none();

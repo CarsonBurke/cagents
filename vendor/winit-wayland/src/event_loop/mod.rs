@@ -396,6 +396,14 @@ impl EventLoop {
                 app.window_event(&self.active_event_loop, window_id, event);
             }
 
+            if let Some(occluded) = compositor_update.occluded.take() {
+                app.window_event(
+                    &self.active_event_loop,
+                    window_id,
+                    WindowEvent::Occluded(occluded),
+                );
+            }
+
             // NOTE: Rescale changed the physical size which winit operates in, thus we should
             // resize.
             if compositor_update.resized || compositor_update.scale_changed {

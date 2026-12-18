@@ -2213,6 +2213,9 @@ impl Application for Cagents {
                 iced::Event::Window(window::Event::Unfocused) => Some(Message::RefreshUi(
                     refresh_ui::Action::Focused(event_window, false),
                 )),
+                iced::Event::Window(window::Event::Occluded(occluded)) => Some(Message::RefreshUi(
+                    refresh_ui::Action::Occluded(event_window, occluded),
+                )),
                 iced::Event::Window(event) => window_geometry_message(&event, event_window),
                 event @ iced::Event::PlatformSpecific(_) => {
                     window_edge_message(&event, event_window)
