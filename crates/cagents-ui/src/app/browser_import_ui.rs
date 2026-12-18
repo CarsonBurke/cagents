@@ -827,6 +827,13 @@ impl Cagents {
             Action::ConfirmCancel => {
                 self.browser_import.cancel.store(true, Ordering::Relaxed);
                 self.browser_import.confirm_cancel = false;
+                if let Some(CardRuntime::Browser(browser)) = self
+                    .cards
+                    .values()
+                    .find(|card| matches!(card, CardRuntime::Browser(_)))
+                {
+                    let _ = browser.handle.cancel_import();
+                }
             }
             _ => {}
         }
