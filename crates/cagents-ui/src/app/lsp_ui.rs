@@ -556,9 +556,10 @@ impl Cagents {
             }
             DocumentUpdate::Completions(items) => {
                 if let Some(CardRuntime::Repository(runtime)) = self.cards.get_mut(&card) {
-                    runtime.set_editor_completions(items);
-                    state.context.attachment.results.completions =
-                        runtime.editor_completion_targets(card);
+                    state
+                        .context
+                        .attachment
+                        .apply_completions_for_runtime(card, items, true, runtime);
                 }
                 return None;
             }
@@ -572,10 +573,13 @@ impl Cagents {
             LspEvent::Hover {
                 request, markdown, ..
             } => {
-                if let Some(at) = state.context.attachment.hover_position(request)
-                    && let Some(CardRuntime::Repository(runtime)) = self.cards.get_mut(&card)
-                {
-                    runtime.set_editor_hover(markdown.as_deref(), Some(at));
+                if let Some(CardRuntime::Repository(runtime)) = self.cards.get_mut(&card) {
+                    state.context.attachment.apply_hover_for_runtime(
+                        request,
+                        markdown.as_deref(),
+                        false,
+                        runtime,
+                    );
                 }
             }
             LspEvent::Locations {
@@ -618,11 +622,13 @@ impl Cagents {
             }
             LspEvent::DocumentDesynced { error, .. } => {
                 // The buffer is intact and the manager has already resent it;
-                // what is gone is every answer computed against the text the
-                // two sides disagreed about.
-                state.context.attachment.invalidate_answers();
+                // what is gone is every answer and diagnostic computed against
+                // the text the two sides disagreed about.
                 if let Some(CardRuntime::Repository(runtime)) = self.cards.get_mut(&card) {
-                    runtime.dismiss_editor_results();
+                    state.context.attachment.apply_desync_for_runtime(runtime);
+                } else {
+                    state.context.attachment.invalidate_answers();
+                    state.context.attachment.clear_diagnostics();
                 }
                 state.failure = Some(format!(
                     "resynchronised with the language server after {error}"
@@ -806,44 +812,40 @@ impl Cagents {
         index: usize,
         target: &repository_widget::CompletionTarget,
     ) -> Task<Message> {
-        let Some(state) = self.lsp_contexts.get(&card) else {
+        let Some(state) = self.lsp_contexts.get_mut(&card) else {
             return Task::none();
         };
-        let Some(current) = state.context.attachment.results.completions.get(index) else {
-            return Task::none();
+        let outcome = match self.cards.get_mut(&card) {
+            Some(CardRuntime::Repository(runtime)) => state
+                .context
+                .attachment
+                .apply_completion_for_runtime(card, index, target, true, runtime),
+            _ => editor_assistance::CompletionApplyOutcome::Rejected,
         };
-        // A queued action names the exact publication, document revision and
-        // edits the user chose. A label can be reused with different edits.
-        if current != target {
-            self.status = Some(TransientNotice::warning(
-                "the completion list changed; nothing was applied",
-            ));
-            return Task::none();
-        }
-        let applied = match self.cards.get_mut(&card) {
-            Some(CardRuntime::Repository(runtime)) => {
-                let applied = runtime.apply_completion_target(card, target);
-                if applied {
-                    runtime.dismiss_editor_results();
-                }
-                applied
+        match outcome {
+            editor_assistance::CompletionApplyOutcome::Missing => Task::none(),
+            editor_assistance::CompletionApplyOutcome::ListChanged => {
+                // A queued action names the exact publication, document revision and
+                // edits the user chose. A label can be reused with different edits.
+                self.status = Some(TransientNotice::warning(
+                    "the completion list changed; nothing was applied",
+                ));
+                Task::none()
             }
-            _ => false,
-        };
-        if !applied {
-            self.status = Some(TransientNotice::warning(format!(
-                "`{}` could not be applied to this buffer",
-                target.item().label
-            )));
-            return Task::none();
+            editor_assistance::CompletionApplyOutcome::Rejected => {
+                self.status = Some(TransientNotice::warning(format!(
+                    "`{}` could not be applied to this buffer",
+                    target.item().label
+                )));
+                Task::none()
+            }
+            editor_assistance::CompletionApplyOutcome::Applied => {
+                // Applying one candidate makes the rest describe text that no longer
+                // exists, and the edit itself produces a `Change` intent that must
+                // reach the server before the next request is answered against it.
+                self.drain_lsp_intents(card)
+            }
         }
-        // Applying one candidate makes the rest describe text that no longer
-        // exists, and the edit itself produces a `Change` intent that must
-        // reach the server before the next request is answered against it.
-        if let Some(state) = self.lsp_contexts.get_mut(&card) {
-            state.context.attachment.results.completions.clear();
-        }
-        self.drain_lsp_intents(card)
     }
 
     pub(super) fn request_lsp(&mut self, card: CardId, kind: LspRequestKind) -> Task<Message> {

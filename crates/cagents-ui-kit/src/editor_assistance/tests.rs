@@ -206,3 +206,69 @@ fn hover_and_navigation_require_their_own_response_identities() {
     assert!(state.accept_navigation(LspRequestId(2)));
     assert!(!state.accept_navigation(LspRequestId(2)));
 }
+
+#[test]
+fn runtime_hover_desync_and_completion_share_one_guarded_contract() {
+    let card = CardId::new();
+    let (mut runtime, _) = RepositoryRuntime::open_fixture(card, "lib.rs", "fn main() {}\n");
+    runtime.set_lsp_document(Some(LspDocumentId(1)));
+    let caret = runtime.cursor_position().expect("open buffer caret");
+    let other = LspPosition::new(0, 5);
+
+    // Caret-triggered hover rejects a moved position and consumes the request.
+    let mut state = standing_diagnostics();
+    state.hover_requested(LspRequestId(10), other);
+    assert!(!state.apply_hover_for_runtime(LspRequestId(10), Some("docs"), true, &mut runtime));
+    assert!(state.hover_request.is_none());
+
+    // Pointer-triggered hover accepts a non-caret position while editable.
+    state.hover_requested(LspRequestId(11), other);
+    assert!(state.apply_hover_for_runtime(LspRequestId(11), Some("docs"), false, &mut runtime));
+    assert!(state.hover_request.is_none());
+
+    // Caret-triggered hover accepts when caret matches.
+    state.hover_requested(LspRequestId(12), caret);
+    assert!(state.apply_hover_for_runtime(LspRequestId(12), Some("fn main"), true, &mut runtime));
+
+    // Desync clears diagnostics, answers, and pending requests atomically.
+    state.navigation_requested(LspRequestId(13));
+    state.completion_requested(LspRequestId(14), caret);
+    state.apply_desync_for_runtime(&mut runtime);
+    assert!(state.results.diagnostics.is_empty());
+    assert_eq!(state.diagnostics_version, None);
+    assert!(state.results.locations.is_none());
+    assert!(state.results.completions.is_empty());
+    assert!(state.navigation_request.is_none());
+    assert!(state.completion_request.is_none());
+
+    // Completion list publication + verifiable application.
+    let item = LspCompletionItem {
+        label: "println!".into(),
+        kind: None,
+        detail: None,
+        documentation: None,
+        sort_text: None,
+        filter_text: None,
+        preselect: false,
+        deprecated: false,
+        edit: crate::lsp::LspCompletionEdit {
+            range: LspRange::new(caret, caret),
+            replace_range: None,
+            new_text: "println!()".into(),
+            snippet: None,
+        },
+        additional_edits: Vec::new(),
+    };
+    state.apply_completions_for_runtime(card, vec![item], true, &mut runtime);
+    assert_eq!(state.results.completions.len(), 1);
+    let target = state.results.completions[0].clone();
+    assert_eq!(
+        state.apply_completion_for_runtime(card, 1, &target, true, &mut runtime),
+        CompletionApplyOutcome::Missing
+    );
+    assert_eq!(
+        state.apply_completion_for_runtime(card, 0, &target, true, &mut runtime),
+        CompletionApplyOutcome::Applied
+    );
+    assert!(state.results.completions.is_empty());
+}
