@@ -954,7 +954,7 @@ fn disconnect_client(host: &SharedHost, client_id: ClientId) {
     // Outside the control gate: unwatching waits for a board being assembled,
     // which must not hold up a writer waiting at the gate.
     host.device_stats().unwatch(client_id);
-    let work = host.lock().unwrap_or_else(|p| p.into_inner()).work.clone();
+    let work = host.services().work();
     crate::device_service::image_upload::forget_connection(client_id);
     crate::device_service::file_upload::forget_connection(client_id);
     crate::device_service::file_download::forget_connection(client_id);
@@ -2549,10 +2549,8 @@ fn process_admitted_request(
         }
         ClientRequest::Candidates { authority, request } => {
             let candidates = host
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .candidates
-                .clone()
+                .services()
+                .candidates()
                 .ok_or_else(|| super::candidates::invalid("Candidates are unavailable"))?;
             // Git discovery runs outside shared control admission. The service
             // reacquires admission before any durable candidate or agent write.
@@ -2569,18 +2567,13 @@ fn process_admitted_request(
             // GitHub for its bound, which must not hold the fence that
             // shutdown and upgrades take.
             drop(shared);
-            let work = host
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .work
-                .clone()
-                .ok_or_else(|| {
-                    ProtocolError::new(
-                        ProtocolErrorCode::InvalidRequest,
-                        "The Work board is unavailable",
-                        false,
-                    )
-                })?;
+            let work = host.services().work().ok_or_else(|| {
+                ProtocolError::new(
+                    ProtocolErrorCode::InvalidRequest,
+                    "The Work board is unavailable",
+                    false,
+                )
+            })?;
             let response = work.process(host, request).map_err(|message| {
                 ProtocolError::new(ProtocolErrorCode::InvalidRequest, message, false)
             })?;
@@ -2612,13 +2605,13 @@ fn process_admitted_request(
         ClientRequest::WatchWork => {
             // Like a board read, the first answer may wait on scans.
             drop(shared);
-            let (work, delivery) = {
-                let state = host.lock().unwrap_or_else(|p| p.into_inner());
-                (
-                    state.work.clone(),
-                    state.clients.get(&client_id).map(Arc::downgrade),
-                )
-            };
+            let work = host.services().work();
+            let delivery = host
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clients
+                .get(&client_id)
+                .map(Arc::downgrade);
             let unavailable = |message: &str| {
                 ProtocolError::new(ProtocolErrorCode::InvalidRequest, message, false)
             };
@@ -2639,13 +2632,13 @@ fn process_admitted_request(
         }
         ClientRequest::WatchConversationPullRequests { conversation } => {
             drop(shared);
-            let (work, delivery) = {
-                let state = host.lock().unwrap_or_else(|p| p.into_inner());
-                (
-                    state.work.clone(),
-                    state.clients.get(&client_id).map(Arc::downgrade),
-                )
-            };
+            let work = host.services().work();
+            let delivery = host
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clients
+                .get(&client_id)
+                .map(Arc::downgrade);
             let unavailable = |message: &str| {
                 ProtocolError::new(ProtocolErrorCode::InvalidRequest, message, false)
             };

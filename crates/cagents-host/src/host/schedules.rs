@@ -79,9 +79,8 @@ pub(super) fn start(host: &SharedHost) -> Result<Scheduler, String> {
     let directories =
         crate::instance::project_dirs().ok_or("The application data directory is unavailable")?;
     let started = start_at(host, &directories.data_dir().join(FILE_NAME));
-    host.lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .schedules_failed = started.as_ref().err().cloned();
+    host.services()
+        .set_schedules_failed(started.as_ref().err().cloned());
     started
 }
 
@@ -92,7 +91,7 @@ fn start_at(host: &SharedHost, path: &std::path::Path) -> Result<Scheduler, Stri
         .name("schedules".into())
         .spawn(move || owner.run())
         .map_err(|error| error.to_string())?;
-    host.lock().unwrap_or_else(|p| p.into_inner()).schedules = Some(handle.clone());
+    host.services().set_schedules(Some(handle.clone()));
     Ok(Scheduler {
         handle,
         thread: Some(thread),
@@ -108,14 +107,8 @@ pub(super) struct Scheduler {
 impl Drop for Scheduler {
     fn drop(&mut self) {
         if let Some(host) = self.handle.0.host.upgrade() {
-            let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
-            if state
-                .schedules
-                .as_ref()
-                .is_some_and(|handle| Arc::ptr_eq(&handle.0, &self.handle.0))
-            {
-                state.schedules = None;
-            }
+            host.services()
+                .clear_schedules_if(|handle| Arc::ptr_eq(&handle.0, &self.handle.0));
         }
         self.handle.0.wake.stop();
         if let Some(thread) = self.thread.take() {
@@ -824,7 +817,7 @@ pub(super) fn request(
             return Err(NOT_NATIVE.into());
         };
         let turn = handle.turn_generation();
-        (service(&state, "Scheduling through cagents")?, turn)
+        (service(host, "Scheduling through cagents")?, turn)
     };
     service.carry_out(lineage(host, chat)?, request, turn)
 }
@@ -839,7 +832,7 @@ pub(super) fn stop(host: &SharedHost, chat: TerminalId, stop: &Stop) -> Result<(
             .map(|record| &record.handle)
             .filter(|handle| !handle.is_completed() && !handle.is_idle())
             .map(chat::runtime::Handle::turn_generation);
-        (service(&state, "Stopping scheduled runs")?, running)
+        (service(host, "Stopping scheduled runs")?, running)
     };
     service.stop(lineage(host, chat)?, stop, running);
     Ok(())
@@ -848,10 +841,7 @@ pub(super) fn stop(host: &SharedHost, chat: TerminalId, stop: &Stop) -> Result<(
 /// Runs what the reader chose of what `chat`'s agent missed while it had
 /// exited, as soon as the conversation can take it.
 pub(super) fn run_missed(host: &SharedHost, chat: TerminalId, run: &Stop) -> Result<(), String> {
-    let service = service(
-        &host.lock().unwrap_or_else(|p| p.into_inner()),
-        "Running a missed scheduled run",
-    )?;
+    let service = service(host, "Running a missed scheduled run")?;
     service.run_missed(lineage(host, chat)?, run);
     Ok(())
 }
@@ -859,20 +849,15 @@ pub(super) fn run_missed(host: &SharedHost, chat: TerminalId, run: &Stop) -> Res
 /// Notes that the reader closed `chat`'s conversation for good: its
 /// schedule goes with it, unless another session of its lineage runs.
 pub(super) fn closed(host: &SharedHost, chat: TerminalId) {
-    let service = host
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .schedules
-        .clone();
-    if let Some(service) = service {
+    if let Some(service) = host.services().schedules() {
         service.closed(chat);
     }
 }
 
 /// The schedules service, or why `what` is unavailable without it.
-fn service(state: &super::state::HostState, what: &str) -> Result<Handle, String> {
-    match (&state.schedules, &state.schedules_failed) {
-        (Some(service), _) => Ok(service.clone()),
+fn service(host: &SharedHost, what: &str) -> Result<Handle, String> {
+    match host.services().schedules_state() {
+        (Some(service), _) => Ok(service),
         (None, Some(error)) => Err(format!(
             "{what} is unavailable: cagents could not open its schedules ({error}). Restarting \
              cagents tries again."

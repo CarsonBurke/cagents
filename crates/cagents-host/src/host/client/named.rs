@@ -955,10 +955,8 @@ fn candidate_reader(
             },
         },
     )?;
-    host.lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .candidates
-        .clone()
+    host.services()
+        .candidates()
         .ok_or_else(|| super::super::candidates::invalid("Candidates are unavailable"))
 }
 

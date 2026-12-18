@@ -373,7 +373,10 @@ fn an_update_defers_manual_and_scheduled_automation_admission() {
         return;
     }
     let fixture = SlotFixture::new();
-    fixture.host.lock().unwrap().automations = Some(fixture.handle.clone());
+    fixture
+        .host
+        .services()
+        .set_automations(Some(fixture.handle.clone()));
     let manual = fixture.create("Manual after update");
     let scheduled = fixture.create("Scheduled after update");
     let mut definition = scheduled.definition;
@@ -490,7 +493,10 @@ fn an_update_drain_holds_new_automation_turns_until_it_ends() {
         return;
     }
     let fixture = SlotFixture::new();
-    fixture.host.lock().unwrap().automations = Some(fixture.handle.clone());
+    fixture
+        .host
+        .services()
+        .set_automations(Some(fixture.handle.clone()));
     let now = service::now().unwrap();
     let (_, waiting) = fixture.waiting("Slot wait during a drain", now);
     // A firing claimed before the drain, given a slot of its own, whose run

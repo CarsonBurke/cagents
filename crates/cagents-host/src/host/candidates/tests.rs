@@ -13,7 +13,7 @@ fn named_candidate_revision_changes_after_writes_and_git_observation() {
     use std::{os::unix::net::UnixStream, thread};
 
     let (_temp, host, _repo, worktree) = fixture();
-    let handle = host.lock().unwrap().candidates.clone().unwrap();
+    let handle = host.services().candidates().unwrap();
     handle.0.refresh.lock().unwrap().next = Some(Instant::now() + Duration::from_secs(60));
     let (stream, peer) = UnixStream::pair().unwrap();
     let daemon_host = Arc::clone(&host);
@@ -149,7 +149,7 @@ fn named_candidate_reads_require_negotiation() {
 fn list_filters_before_paging_through_closed_history() {
     let (_temp, host, repo, worktree) = fixture();
     let original = create(&host, Uuid::new_v4(), &worktree);
-    let handle = host.lock().unwrap().candidates.clone().unwrap();
+    let handle = host.services().candidates().unwrap();
     let mut stored = handle.store();
     let queued = Candidate {
         id: Uuid::new_v4(),
@@ -244,7 +244,9 @@ fn fixture() -> (tempfile::TempDir, SharedHost, PathBuf, PathBuf) {
     let db = temp.path().join("candidates.sqlite3");
     let host = crate::host::service::test_host();
     let mut state = host.lock().unwrap();
-    state.candidates = Some(Handle::at(&db).unwrap());
+    state
+        .services
+        .set_candidates(Some(Handle::at(&db).unwrap()));
     state.register_client(USER);
     state.register_client(AGENT);
     state.record_client_peer(AGENT, None, true, None);
@@ -397,7 +399,7 @@ fn candidate_history_survives_git_removal_and_a_daemon_restart() {
     git(&repo, &["worktree", "remove", worktree.to_str().unwrap()]);
     git(&repo, &["branch", "-D", "work"]);
     let reopened = Handle::at(&temp.path().join("candidates.sqlite3")).unwrap();
-    host.lock().unwrap().candidates = Some(reopened);
+    host.services().set_candidates(Some(reopened));
     let Response::List(page) = send(
         &host,
         Request::List {
@@ -485,7 +487,7 @@ fn candidate_list_counts_the_latest_diff_and_backfills_archived_rows() {
 
     let id = Uuid::new_v4();
     create(&host, id, &worktree);
-    let handle = host.lock().unwrap().candidates.clone().unwrap();
+    let handle = host.services().candidates().unwrap();
     let read = || {
         handle
             .project_list_rows(&host, list(&host))
@@ -526,7 +528,7 @@ fn candidate_list_counts_the_latest_diff_and_backfills_archived_rows() {
         .execute_batch("DROP TABLE candidate_diff_stats; DROP TABLE candidate_author_identity;")
         .unwrap();
     let migrated = Handle::at(&temp.path().join("candidates.sqlite3")).unwrap();
-    host.lock().unwrap().candidates = Some(migrated.clone());
+    host.services().set_candidates(Some(migrated.clone()));
     git(&repo, &["worktree", "remove", worktree.to_str().unwrap()]);
     git(&repo, &["branch", "-D", "work"]);
     let read_migrated = || {
@@ -612,7 +614,7 @@ fn candidate_list_keeps_filed_author_identity_and_reports_live_activity() {
     .unwrap();
 
     let read = || {
-        let handle = host.lock().unwrap().candidates.clone().unwrap();
+        let handle = host.services().candidates().unwrap();
         handle
             .project_list_rows(&host, list(&host))
             .unwrap()
@@ -650,7 +652,8 @@ fn candidate_list_keeps_filed_author_identity_and_reports_live_activity() {
             [],
         )
         .unwrap();
-    host.lock().unwrap().candidates = Some(Handle::at(&file).unwrap());
+    host.services()
+        .set_candidates(Some(Handle::at(&file).unwrap()));
     let row = read();
     assert_eq!(row.candidate.title, "Edited after downgrade");
     assert!(row.candidate.session_ended);
@@ -753,7 +756,7 @@ fn install_feedback_author(
                 returning_terminal: false,
             },
         );
-        state.candidates.clone().unwrap()
+        state.services.candidates().unwrap()
     };
     handle
         .store()
@@ -886,7 +889,7 @@ fn startup_repairs_feedback_from_durable_handoffs_without_sending_again() {
     };
     let feedback = Feedback::Comment("Please preserve ordering.".into());
     let begin = |destination| {
-        let handle = host.lock().unwrap().candidates.clone().unwrap();
+        let handle = host.services().candidates().unwrap();
         let feedback_id = Uuid::new_v4();
         handle
             .store()
@@ -956,8 +959,9 @@ fn startup_repairs_feedback_from_durable_handoffs_without_sending_again() {
             description: None,
         },
     );
-    host.lock().unwrap().candidates =
-        Some(Handle::at(&temp.path().join("candidates.sqlite3")).unwrap());
+    host.services().set_candidates(Some(
+        Handle::at(&temp.path().join("candidates.sqlite3")).unwrap(),
+    ));
     repair_pending_feedback(&host);
     let repaired = timeline(&host, id, None, 50);
     let deliveries: HashMap<_, _> = repaired
@@ -1078,7 +1082,7 @@ fn lazy_channel_links_both_ways_and_reopens_a_closed_project() {
     );
     let id = Uuid::new_v4();
     let candidate = create(&host, id, &worktree);
-    let handle = host.lock().unwrap().candidates.clone().unwrap();
+    let handle = host.services().candidates().unwrap();
     assert_eq!(candidate.channel, None);
 
     // A reservation survives dying between the SQLite and workspace writes.
@@ -1342,7 +1346,7 @@ fn candidate_writes_decline_readmission_once_exit_is_reserved() {
     let (_temp, host, _repo, worktree) = fixture();
     let id = Uuid::new_v4();
     create(&host, id, &worktree);
-    let handle = host.lock().unwrap().candidates.clone().unwrap();
+    let handle = host.services().candidates().unwrap();
     let gate = client::control_gate(&host);
     let running = gate.shared();
     assert!(gate.exit_exclusive(true).is_none());

@@ -82,10 +82,8 @@ fn process_user(
     use crate::automations::{Request, Response};
     let registry = agent_execution::registry(host)?;
     let handle = || {
-        host.lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .automations
-            .clone()
+        host.services()
+            .automations()
             .ok_or_else(|| "The automation scheduler is unavailable".to_owned())
     };
     let resolves_attention = matches!(

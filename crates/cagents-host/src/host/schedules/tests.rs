@@ -440,7 +440,7 @@ mod service {
                     .unwrap();
             host.lock().unwrap().execution_registry = Some(Arc::new(Mutex::new(registry)));
             let service = Handle::open(&host, &directory.path().join(FILE_NAME)).unwrap();
-            host.lock().unwrap().schedules = Some(service.clone());
+            host.services().set_schedules(Some(service.clone()));
             Self {
                 directory,
                 host,
@@ -606,16 +606,18 @@ mod service {
 
         // Without the service, the agent hears why.
         {
-            let mut state = fixture.host.lock().unwrap();
-            state.schedules = None;
-            state.schedules_failed = Some("disk full".into());
+            let state = fixture.host.lock().unwrap();
+            state.services.set_schedules(None);
+            state
+                .services
+                .set_schedules_failed(Some("disk full".into()));
         }
         let error = request(&fixture.host, &authority, Request::List).unwrap_err();
         assert!(
             error.contains("could not open its schedules (disk full)"),
             "{error}"
         );
-        fixture.host.lock().unwrap().schedules_failed = None;
+        fixture.host.services().set_schedules_failed(None);
         let error = request(&fixture.host, &authority, Request::List).unwrap_err();
         assert!(error.contains("while cagents starts or stops"), "{error}");
     }
@@ -1064,9 +1066,9 @@ mod service {
     fn a_conversation_that_changes_wakes_the_service() {
         let fixture = Fixture::new();
         let path = fixture.directory.path().join("woken.sqlite3");
-        fixture.host.lock().unwrap().schedules = None;
+        fixture.host.services().set_schedules(None);
         let _scheduler = start_at(&fixture.host, &path).unwrap();
-        let service = fixture.host.lock().unwrap().schedules.clone().unwrap();
+        let service = fixture.host.services().schedules().unwrap();
         // Its first look finds nothing, and it waits a minute to look again.
         std::thread::sleep(Duration::from_millis(200));
         let chat = fixture.chat(true, true);

@@ -2205,7 +2205,7 @@ mod tests {
             slots: Mutex::default(),
             unretired: Mutex::default(),
         }));
-        host.lock().unwrap().automations = Some(handle.clone());
+        host.services().set_automations(Some(handle.clone()));
         let control = host.lock().unwrap().control_gate.clone();
         let _admission = control.shared();
         let without_wake = |request: Request| {
