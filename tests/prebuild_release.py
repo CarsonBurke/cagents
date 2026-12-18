@@ -1255,11 +1255,10 @@ class HandOverTests(unittest.TestCase):
         self.assertIn("running this checkout's prebuilder", stderr.getvalue())
 
     def hand_over(self, environment):
-        program = ("import importlib.machinery, importlib.util, sys\n"
-                   f"loader = importlib.machinery.SourceFileLoader('prebuild', {PROGRAM_PATH!r})\n"
-                   "spec = importlib.util.spec_from_loader(loader.name, loader)\n"
-                   "prebuild = importlib.util.module_from_spec(spec)\n"
-                   "loader.exec_module(prebuild)\n"
+        program = ("import sys\n"
+                   f"sys.path.insert(0, {str(Path(PROGRAM_PATH).parent)!r})\n"
+                   "from script_loader import load_script\n"
+                   f"prebuild = load_script('prebuild', {PROGRAM_PATH!r})\n"
                    "sys.argv = ['prebuild-release', '--repository', sys.argv[1], 'status']\n"
                    "prebuild.hand_over(prebuild.Path(sys.argv[2]))\n"
                    "print('not handed over')\n")

@@ -2,7 +2,6 @@
 """Exercise scripts/prune-build-dirs on private directories only."""
 
 import contextlib
-import importlib.machinery
 import fcntl
 import json
 import os
@@ -12,13 +11,15 @@ import signal
 import subprocess
 import sys
 import tempfile
-import types
 import threading
 import time
 import unittest
 
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+from script_loader import load_script
+
 PRUNER = ROOT / "scripts/prune-build-dirs"
 # A change time cannot be faked, so time passes for real. Most tests need
 # build output only to count as idle, and prune with no idle time at all;
@@ -439,14 +440,15 @@ class PruneBuildDirs(unittest.TestCase):
     def homes(self, registered=True):
         """The pruner's default roots and never-touched directories."""
         probe = """
-import importlib.machinery, importlib.util, json, pwd, sys
+import json, pwd, sys
+from pathlib import Path
 def unregistered(uid):
     raise KeyError(uid)
 if sys.argv[2] == "unregistered":
     pwd.getpwuid = unregistered
-loader = importlib.machinery.SourceFileLoader("pruner", sys.argv[1])
-pruner = importlib.util.module_from_spec(importlib.util.spec_from_loader("pruner", loader))
-loader.exec_module(pruner)
+sys.path.insert(0, str(Path(sys.argv[1]).resolve().parent))
+from script_loader import load_script
+pruner = load_script("pruner", sys.argv[1])
 print(json.dumps([[str(path) for path in pruner.default_roots()],
                   [str(path) for path in pruner.never()]]))
 """
@@ -803,11 +805,11 @@ print(json.dumps([[str(path) for path in pruner.default_roots()],
     # Runs the pruner with in_use and survey replaced, to reach the moments
     # between its checks that a real build could only hit by chance.
     DRIVER = """
-import importlib.machinery, importlib.util, os, sys
+import os, sys
 from pathlib import Path
-loader = importlib.machinery.SourceFileLoader("pruner", sys.argv[1])
-pruner = importlib.util.module_from_spec(importlib.util.spec_from_loader("pruner", loader))
-loader.exec_module(pruner)
+sys.path.insert(0, str(Path(sys.argv[1]).resolve().parent))
+from script_loader import load_script
+pruner = load_script("pruner", sys.argv[1])
 in_use, survey, recreate = pruner.in_use, pruner.survey, sys.argv[2]
 def late_user(directory, task=None):
     if ".cagents-pruned-" not in directory.name:
@@ -1186,12 +1188,7 @@ sys.exit(pruner.main())
         subprocess.run(self.git + ["worktree", "remove", "--force", str(checkout)], check=True)
 
     def test_what_a_command_made_meanwhile_is_merged_with_never_replaced(self):
-        loader = importlib.machinery.SourceFileLoader("prune_build_dirs", str(PRUNER))
-        sys.path.insert(0, str(PRUNER.parent))
-        self.addCleanup(sys.path.remove, str(PRUNER.parent))
-        pruner = types.ModuleType(loader.name)
-        pruner.__file__ = str(PRUNER)
-        loader.exec_module(pruner)
+        pruner = load_script("prune_build_dirs", PRUNER)
         task = self.roots / "task"
         staging = self.roots / ".task.cagents-pruned-1"
         (staging / "logs").mkdir(parents=True)

@@ -6,8 +6,6 @@ from __future__ import annotations
 import contextlib
 import fcntl
 import hashlib
-import importlib.machinery
-import importlib.util
 import io
 import json
 import os
@@ -26,6 +24,9 @@ import unittest
 from pathlib import Path
 
 REPOSITORY = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPOSITORY / "scripts"))
+from script_loader import load_script
+
 SCRIPT = REPOSITORY / "scripts" / "native-evidence"
 AUTHORITY_NAMES = ("CAGENTS_AGENT_AUTHORITY", "CAGENTS_AGENT_TOKEN", "CAGENTS_SESSION_TOKEN")
 # Bounds only a hang: every wait it guards returns as soon as its event happens.
@@ -1599,9 +1600,7 @@ class Evidence(unittest.TestCase):
         self.assertFalse((self.logs / "cargo").exists())
 
     def prepared_cef_root(self) -> Path:
-        loader = importlib.machinery.SourceFileLoader("cef_dist", str(REPOSITORY / "scripts/cef-dist"))
-        cef_dist = importlib.util.module_from_spec(importlib.util.spec_from_loader("cef_dist", loader))
-        loader.exec_module(cef_dist)
+        cef_dist = load_script("cef_dist", REPOSITORY / "scripts/cef-dist")
         root = self.root / "cef"
         prepared = cef_dist.directory(root)
         prepared.mkdir(parents=True, exist_ok=True)

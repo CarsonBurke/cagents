@@ -2204,13 +2204,12 @@ class HandOverTests(unittest.TestCase):
             self.assertIsNone(sentinel.newest_watcher(self.repo))
 
     def hand_over(self, environment):
-        program = ("import importlib.machinery, importlib.util, sys\n"
-                   f"loader = importlib.machinery.SourceFileLoader('sentinel', {str(SOURCE)!r})\n"
-                   "spec = importlib.util.spec_from_loader(loader.name, loader)\n"
-                   "sentinel = importlib.util.module_from_spec(spec)\n"
-                   "loader.exec_module(sentinel)\n"
+        program = ("import sys\n"
+                   f"sys.path.insert(0, {str(SOURCE.parent)!r})\n"
+                   "from script_loader import load_script\n"
+                   f"sentinel = load_script('sentinel', {str(SOURCE)!r})\n"
                    "sys.argv = ['main-build-sentinel', '--repository', sys.argv[1]]\n"
-                   f"sentinel.hand_over(sentinel.Path(sys.argv[2]))\n"
+                   "sentinel.hand_over(sentinel.Path(sys.argv[2]))\n"
                    "print('not handed over')\n")
         return subprocess.run([sys.executable, "-c", program, str(self.repo), str(self.repo)],
                               env=environment, check=True, capture_output=True, text=True).stdout
