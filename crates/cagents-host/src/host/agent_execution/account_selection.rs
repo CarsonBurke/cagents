@@ -153,13 +153,26 @@ impl Load {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .chats
-            .values()
-            .filter(|record| record.provider_running())
-            .map(|record| (record.session.launch.provider, record.handle.clone()))
+            .iter()
+            .filter(|(_, record)| record.provider_running())
+            .map(|(id, record)| (*id, record.session.launch.provider, record.handle.clone()))
+            .collect();
+        // An agent's conversation works through its prompts without anyone
+        // replying in between; any other is someone's interactive chat.
+        let autonomous: BTreeSet<_> = super::registry(host)
+            .and_then(|registry| {
+                registry
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .agents_hosting(chats.iter().map(|(id, ..)| *id))
+            })
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|agent| agent.session.as_ref().map(|session| session.id()))
             .collect();
         let candidates = super::account_info::Candidates::new(accounts);
         let mut load = Self::default();
-        for (provider, handle) in chats {
+        for (id, provider, handle) in chats {
             let Some(account) = candidates.select_running(provider, &handle) else {
                 continue;
             };
@@ -170,7 +183,7 @@ impl Load {
                     working: handle.activity() == crate::agent::ActivityState::Working,
                     began_at: None,
                     finished_at: handle.finished_at(),
-                    autonomous: false,
+                    autonomous: autonomous.contains(&id),
                     subagents: u32::try_from(handle.background_subagents().len())
                         .unwrap_or(u32::MAX),
                 });

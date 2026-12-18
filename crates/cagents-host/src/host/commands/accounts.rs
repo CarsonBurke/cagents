@@ -30,10 +30,9 @@ pub(super) fn select(
             .unwrap_or_else(|p| p.into_inner())
             .account_reservations,
     );
+    let accounts = AccountSelection::installation().map_err(RunError::Unavailable)?;
     let mut routing = Routing::lock(&reservations);
-    let accounts = AccountSelection::installation()
-        .map_err(RunError::Unavailable)?
-        .with_load(host, &mut routing);
+    let accounts = accounts.with_load(host, &mut routing);
     let (spec, decision) = select_from(definition, target, ceiling, override_account, &accounts)?;
     let account = accounts.select(&spec).map_err(RunError::Unavailable)?;
     let reservation = routing.reserve(&account, accounts.proposal().autonomous, accounts.now());

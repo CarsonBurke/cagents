@@ -393,10 +393,9 @@ pub(super) fn spawn<E: From<AcceptanceError>>(
             .unwrap_or_else(|p| p.into_inner())
             .account_reservations,
     );
+    let accounts = account_selection::AccountSelection::installation().map_err(invalid)?;
     let mut routing = account_selection::Routing::lock(&reservations);
-    let accounts = account_selection::AccountSelection::installation()
-        .map_err(invalid)?
-        .with_load(host, &mut routing);
+    let accounts = accounts.with_load(host, &mut routing);
     let account = accounts.select(&selected).map_err(invalid)?;
     let (account, routing) = if let Some(refresh) =
         accounts.prepare_routing_refresh(host, &selected, &account)
@@ -429,9 +428,9 @@ pub(super) fn spawn<E: From<AcceptanceError>>(
         if current.permission_mode != selected.permission_mode {
             return Err(invalid("The issuing agent's permission mode changed during the usage check. Try starting the agent again.".into()));
         }
+        let installation = account_selection::AccountSelection::installation().map_err(invalid)?;
         let mut routing = account_selection::Routing::lock(&reservations);
-        let account = account_selection::AccountSelection::installation()
-            .map_err(invalid)?
+        let account = installation
             .with_load(host, &mut routing)
             .select(&selected)
             .map_err(invalid)?;

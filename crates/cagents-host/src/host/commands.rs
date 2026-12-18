@@ -428,17 +428,8 @@ pub(super) fn accept(
             idempotency_key: request.idempotency_key.to_string(),
         },
         &run,
+        reservation,
     )?;
-    if let (
-        Some(reservation),
-        RunOutcome::Started(run)
-        | RunOutcome::ContinuedInBackground(run)
-        | RunOutcome::AwaitingConfirmation(run),
-    ) = (reservation, &outcome)
-    {
-        // Its dispatch releases the reservation once the conversation works.
-        reservation.bind(run.id);
-    }
     if matches!(
         outcome,
         RunOutcome::Started(_) | RunOutcome::ContinuedInBackground(_)
