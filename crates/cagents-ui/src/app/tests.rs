@@ -5244,7 +5244,58 @@ fn new_tab_editor_opens_where_a_new_terminal_would() {
     };
     assert_eq!(view.project, project);
     assert_eq!(view.worktree, feature);
-    assert_eq!(view.selected_file, None, "it opens on the file list");
+    assert_eq!(view.selected_file, None);
+    assert!(
+        app.pane_inspectors.is_open(editor),
+        "its pane lists no files, so its inspector opens to list them"
+    );
+    assert_eq!(
+        app.workspace_view_shown(),
+        Some(context_sections::WorkspaceView::Files),
+        "the inspector shows Files, not source control"
+    );
+}
+
+/// In a pane too narrow to dock its inspector, the new editor's Files cover
+/// its empty content, and a file picked there opens in sight: the list
+/// steps aside as Escape would put it away.
+#[test]
+fn new_editor_in_a_narrow_pane_lists_its_files_over_it_until_one_is_picked() {
+    let mut app = context_inspector_test_app(true);
+    let mut frames = AppFrames::new();
+    let (_, main, _) = editor_scope_project(&mut app);
+    app.active_workspace = Some(main);
+    drop(app.update(Message::Viewport {
+        generation: app.workspace_view_generation,
+        event: WorkspaceViewportEvent::Resized(500.0),
+    }));
+    launch_editor(&mut app, &mut frames);
+    app.settle_pane_inspectors();
+    let editor = app.workspace.focused().expect("the editor is focused");
+    assert!(app.pane_too_narrow(editor));
+    assert_eq!(
+        app.pane_inspector_layout(editor),
+        Some(InspectorLayout::Overlay)
+    );
+    assert_eq!(
+        app.workspace_view_shown(),
+        Some(context_sections::WorkspaceView::Files)
+    );
+
+    let key = app.editor_worktree().expect("the editor's worktree");
+    drop(app.route_panel_open_in(&key, &RepoPath::parse("README.md").unwrap(), Some(editor)));
+    app.settle_pane_inspectors();
+    assert_eq!(
+        app.pending_panel_open.as_ref().map(|open| open.card),
+        Some(editor),
+        "the file opens in the editor whose list it was picked from"
+    );
+    assert!(!app.pane_inspectors.is_open(editor));
+    assert_eq!(
+        app.pane_inspector_layout(editor),
+        None,
+        "nothing covers the file it opens"
+    );
 }
 
 /// Where New terminal's directory is in no listed worktree, the editor

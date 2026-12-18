@@ -709,9 +709,10 @@ impl Cagents {
         }
     }
 
-    /// Opens an editor pane on [`Self::editor_worktree`], at its file list,
-    /// where a new pane goes, and files it in that worktree's view as a new
-    /// terminal is.
+    /// Opens an editor pane on [`Self::editor_worktree`] where a new pane
+    /// goes, and files it in that worktree's view as a new terminal is. An
+    /// editor opened this way has no file yet, and its pane lists none, so
+    /// its inspector opens on Files, the list the reader picks one from.
     pub(super) fn add_editor(&mut self) -> Task<Message> {
         if self.refuse_workspace_write() || self.refuse_launch_in_history_workspace() {
             return Task::none();
@@ -726,13 +727,17 @@ impl Cagents {
             return Task::none();
         }
         let scope = self.new_pane_view(&key.canonical_path);
-        let (_, open) = self.add_repository_card(
+        let (card, open) = self.add_repository_card(
             key.project_id,
             key.canonical_path.clone(),
             key.canonical_path,
             None,
         );
-        Task::batch([scope, open])
+        let inspector = self.set_pane_inspector_open(card, true);
+        let files = self.handle_context_section(context_sections::Action::Show(
+            context_sections::WorkspaceView::Files,
+        ));
+        Task::batch([scope, open, inspector, files])
     }
 
     pub(super) fn add_terminal(&mut self, working_directory: PathBuf) -> Task<Message> {

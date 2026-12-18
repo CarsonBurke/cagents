@@ -35,7 +35,7 @@ pub fn view_with_review<'a>(
             .into(),
             FileListState::Ready(_) => information_state(
                 "No file selected",
-                "Choose a file from the repository list.",
+                "Choose a file from Files in the inspector.",
             ),
         }
     };
@@ -970,7 +970,7 @@ pub(super) fn editor_surface(
     let content = match &runtime.document {
         DocumentState::None => information_state(
             "No file selected",
-            "Choose a file from the repository list.",
+            "Choose a file from Files in the inspector.",
         ),
         // A Reload keeps the buffer it may replace on screen, as it was,
         // until the file is read: the reader's place and the editor's

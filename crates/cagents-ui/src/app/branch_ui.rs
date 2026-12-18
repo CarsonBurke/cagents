@@ -615,7 +615,7 @@ impl Cagents {
         }
         let (card, prepare) =
             match self.repository_panel_destination(&key.canonical_path, path.as_path(), opener) {
-                Some(card) => (card, self.focus_pane(card)),
+                Some(card) => (card, self.reveal_repository_pane(card)),
                 None => self.add_repository_card(
                     key.project_id,
                     key.canonical_path.clone(),
