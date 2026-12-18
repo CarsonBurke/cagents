@@ -162,6 +162,9 @@ pub(crate) struct HostLock {
     exited_queue_archive: super::chat::queue_transfer::SharedArchive,
     codex_listeners: super::chat::SharedCodexListenerRoots,
     upgrade_evidence: SharedUpgradeEvidence,
+    peers: super::device_trust::SharedPeers,
+    exited_queue_transfers: super::chat::queue_transfer::SharedTransfers,
+    chat_inventory_transfers: super::chat::inventory::SharedTransfers,
 }
 
 impl HostLock {
@@ -186,6 +189,9 @@ impl HostLock {
         let exited_queue_archive = state.exited_queue_archive.clone();
         let codex_listeners = state.codex_listeners.clone();
         let upgrade_evidence = state.upgrade_evidence.clone();
+        let peers = state.peers.clone();
+        let exited_queue_transfers = state.exited_queue_transfers.clone();
+        let chat_inventory_transfers = state.chat_inventory_transfers.clone();
         Self {
             state: Arc::new(super::lock::HostMutex::new(state)),
             proof,
@@ -208,6 +214,9 @@ impl HostLock {
             exited_queue_archive,
             codex_listeners,
             upgrade_evidence,
+            peers,
+            exited_queue_transfers,
+            chat_inventory_transfers,
         }
     }
 
@@ -318,6 +327,22 @@ impl HostLock {
         store: Option<Arc<crate::upgrade::handoff::Store>>,
     ) {
         self.upgrade_evidence.replace(store);
+    }
+
+    pub(in crate::host) fn peers(&self) -> &super::device_trust::SharedPeers {
+        &self.peers
+    }
+
+    pub(in crate::host) fn exited_queue_transfers(
+        &self,
+    ) -> &super::chat::queue_transfer::SharedTransfers {
+        &self.exited_queue_transfers
+    }
+
+    pub(in crate::host) fn chat_inventory_transfers(
+        &self,
+    ) -> &super::chat::inventory::SharedTransfers {
+        &self.chat_inventory_transfers
     }
 }
 
@@ -587,7 +612,7 @@ pub(crate) struct HostState {
     /// from which its own permission ceiling is read.
     pub(super) agent_client_authorities: BTreeMap<ClientId, crate::agent_execution::Authority>,
     /// What linked computers' sessions hold on their connections.
-    pub(super) peers: super::device_trust::Peers,
+    pub(super) peers: super::device_trust::SharedPeers,
     /// Lock-independent background service handles shared with [`HostLock`].
     pub(super) services: services::ServiceHandles,
     /// Recent parsed Codex transcripts shared by the daemon's request workers.
@@ -706,8 +731,8 @@ pub(crate) struct HostState {
     pub(super) upgrade_chats: BTreeMap<TerminalId, Vec<crate::upgrade::handoff::ChatSource>>,
     pub(super) chat_resolutions: BTreeMap<ClientId, super::chat::upgrade_resolution::Attempt>,
     pub(super) history_retirement: Option<std::sync::mpsc::SyncSender<()>>,
-    pub(super) exited_queue_transfers: super::chat::queue_transfer::Transfers,
-    pub(super) chat_inventory_transfers: super::chat::inventory::Transfers,
+    pub(super) exited_queue_transfers: super::chat::queue_transfer::SharedTransfers,
+    pub(super) chat_inventory_transfers: super::chat::inventory::SharedTransfers,
     pub(super) exited_queue_archive: super::chat::queue_transfer::SharedArchive,
     /// Where this daemon's upgrade handoff keeps durable evidence, including
     /// retained conversations a restore could not reattach.

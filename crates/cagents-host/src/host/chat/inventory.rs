@@ -10,6 +10,7 @@ use crate::{
 };
 use std::{
     collections::{BTreeMap, VecDeque},
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 use uuid::Uuid;
@@ -20,6 +21,28 @@ const SNAPSHOT_LIFETIME: Duration = Duration::from_secs(120);
 #[derive(Default)]
 pub(in crate::host) struct Transfers {
     active: BTreeMap<ClientId, Snapshot>,
+}
+
+/// Leaf-locked handle to the host's chat inventory overflow [`Transfers`],
+/// shared between `HostLock` and `HostState` so listing and paging never
+/// contend on `HostMutex<HostState>`.
+///
+/// Lock order: if both `HostMutex<HostState>` and this lock are held (such as
+/// during client disconnect), `HostMutex<HostState>` is always acquired first.
+#[derive(Clone, Default)]
+pub(in crate::host) struct SharedTransfers(Arc<Mutex<Transfers>>);
+
+impl SharedTransfers {
+    pub(in crate::host) fn remove(&self, client: ClientId) {
+        self.0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(client);
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Transfers> {
+        self.0.lock().unwrap_or_else(|p| p.into_inner())
+    }
 }
 
 struct Snapshot {
@@ -132,8 +155,7 @@ pub(in crate::host) fn reply(
         unreachable!("measured the chat inventory");
     };
 
-    let mut state = host.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let transfers = &mut state.chat_inventory_transfers;
+    let mut transfers = host.chat_inventory_transfers().lock();
     transfers.remove(client);
     if size <= MAX_FRAME_BYTES {
         return Ok(ServerResponse::ChatListed { sessions });
@@ -155,8 +177,7 @@ pub(super) fn read(
     receipt: Uuid,
     offset: u32,
 ) -> Result<ServerResponse, ProtocolError> {
-    let mut state = host.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let transfers = &mut state.chat_inventory_transfers;
+    let mut transfers = host.chat_inventory_transfers().lock();
     transfers.prune(Instant::now());
     let snapshot = transfers.active.get_mut(&client).ok_or_else(|| {
         retryable_unavailable("The chat inventory transfer ended. Start the listing again")

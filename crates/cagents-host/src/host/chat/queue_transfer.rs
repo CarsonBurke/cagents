@@ -32,6 +32,52 @@ pub(in crate::host) struct Transfers {
     active: BTreeMap<ClientId, Transfer>,
 }
 
+/// Leaf-locked handle to the host's retired-queue [`Transfers`], shared
+/// between `HostLock` and `HostState` so resume preparation and paging do not
+/// contend on `HostMutex<HostState>`.
+///
+/// Lock order: if both `HostMutex<HostState>` and this lock are held (such as
+/// during client disconnect or validated queue attachment), `HostMutex<HostState>`
+/// is always acquired first.
+#[derive(Clone, Default)]
+pub(in crate::host) struct SharedTransfers(std::sync::Arc<Mutex<Transfers>>);
+
+impl SharedTransfers {
+    pub(in crate::host) fn remove(&self, client: ClientId) {
+        self.0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(client);
+    }
+
+    pub(super) fn begin(
+        &self,
+        client: ClientId,
+        source: TerminalId,
+        bytes: Vec<u8>,
+        now: Instant,
+    ) -> Result<ExitedQueuePage, ProtocolError> {
+        self.0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .begin(client, source, bytes, now)
+    }
+
+    pub(super) fn read(
+        &self,
+        client: ClientId,
+        source: TerminalId,
+        receipt: Uuid,
+        offset: u32,
+        now: Instant,
+    ) -> Result<ExitedQueuePage, ProtocolError> {
+        self.0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .read(client, source, receipt, offset, now)
+    }
+}
+
 struct Transfer {
     source: TerminalId,
     receipt: Uuid,
