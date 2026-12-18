@@ -18,12 +18,16 @@ use cosmic::iced::advanced::{
     Clipboard, Layout, Shell, Widget, layout, overlay, renderer,
     widget::{self, Operation, Tree, operation, tree},
 };
-use cosmic::iced::{Event, Length, Rectangle, Size, Vector, mouse};
+use cosmic::iced::{Event, Length, Rectangle, Size, Vector, mouse, touch};
 use cosmic::{Element, Renderer, Theme};
 
 #[derive(Default)]
 struct RegionFlags {
     hovered: Cell<bool>,
+    /// Whether hover-revealed actions have been painted for at least one frame
+    /// and may therefore accept a pointer press. Prevents a first touch tap on
+    /// an unhovered row from firing a hidden action in the same event batch.
+    actions_live: Cell<bool>,
     pressable: Cell<bool>,
 }
 
@@ -37,6 +41,7 @@ impl Default for Region {
     fn default() -> Self {
         Self(Rc::new(RegionFlags {
             hovered: Cell::new(false),
+            actions_live: Cell::new(false),
             pressable: Cell::new(true),
         }))
     }
@@ -50,6 +55,12 @@ impl Region {
     /// Whether the pointer was over the region at its last event or draw.
     pub(super) fn hovered(&self) -> bool {
         self.0.hovered.get()
+    }
+
+    /// Whether hover-revealed controls have been shown for at least a frame
+    /// and may therefore accept a pointer press.
+    pub(super) fn actions_live(&self) -> bool {
+        self.0.actions_live.get()
     }
 
     /// Whether the row itself presses like a button (`region`) rather than
@@ -101,14 +112,17 @@ struct HoverRegion<'a, Message> {
 #[derive(Default)]
 struct RegionState {
     hovered: bool,
+    /// Whether the hovered state has been painted for at least one frame.
+    /// Persists in widget tree state across `view()` rebuilds and resets as
+    /// soon as the pointer leaves the region.
+    shown_frame: Cell<bool>,
 }
 
 impl<Message> HoverRegion<'_, Message> {
-    fn track(&self, layout: Layout<'_>, cursor: mouse::Cursor, viewport: &Rectangle) -> bool {
-        let hovered = cursor.is_over(layout.bounds()) && cursor.is_over(*viewport);
+    fn sync(&self, hovered: bool, actions_live: bool) {
         self.hovered.0.hovered.set(hovered);
+        self.hovered.0.actions_live.set(actions_live);
         self.hovered.0.pressable.set(self.fill.is_none());
-        hovered
     }
 }
 
@@ -181,12 +195,22 @@ impl<Message> Widget<Message, Theme, Renderer> for HoverRegion<'_, Message> {
         shell: &mut Shell<'_, Message>,
         viewport: &Rectangle,
     ) {
-        let hovered = self.track(layout, cursor, viewport);
+        let hovered = cursor.is_over(layout.bounds()) && cursor.is_over(*viewport);
         let state = tree.state.downcast_mut::<RegionState>();
+        if !hovered {
+            state.shown_frame.set(false);
+        } else if matches!(
+            event,
+            Event::Window(cosmic::iced::window::Event::RedrawRequested(_))
+        ) && state.hovered
+        {
+            state.shown_frame.set(true);
+        }
         if state.hovered != hovered {
             state.hovered = hovered;
             shell.request_redraw();
         }
+        self.sync(hovered, hovered && state.shown_frame.get());
         self.content.as_widget_mut().update(
             &mut tree.children[0],
             event,
@@ -226,7 +250,10 @@ impl<Message> Widget<Message, Theme, Renderer> for HoverRegion<'_, Message> {
         cursor: mouse::Cursor,
         viewport: &Rectangle,
     ) {
-        let hovered = self.track(layout, cursor, viewport);
+        let hovered = cursor.is_over(layout.bounds()) && cursor.is_over(*viewport);
+        let state = tree.state.downcast_ref::<RegionState>();
+        state.shown_frame.set(hovered);
+        self.sync(hovered, hovered);
         if let Some((fill, radius)) = self.fill.filter(|_| hovered) {
             use cosmic::iced::advanced::Renderer as _;
             renderer.fill_quad(
@@ -408,9 +435,16 @@ impl<Message> Widget<Message, Theme, Renderer> for Reveal<'_, Message> {
             };
         }
         // Hidden, it answers the keyboard, which reaches it only through
-        // focus, but not the pointer.
+        // focus, but not the pointer. Revealed by hover, it does not take a
+        // pointer press until it has been shown for at least a frame.
         let pointer = matches!(event, Event::Mouse(_) | Event::Touch(_));
-        let cursor = if self.shown(tree) || !pointer {
+        let press = matches!(
+            event,
+            Event::Mouse(mouse::Event::ButtonPressed(_))
+                | Event::Touch(touch::Event::FingerPressed { .. })
+        );
+        let live = self.hovered.actions_live() || tree.state.downcast_ref::<RevealState>().focused;
+        let cursor = if !pointer || (self.shown(tree) && (!press || live)) {
             cursor
         } else {
             mouse::Cursor::Unavailable

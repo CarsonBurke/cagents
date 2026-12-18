@@ -2929,38 +2929,49 @@ mod tests {
             // The pointer over the shown browser action, over the end of the
             // title, opens the pull request rather than the row.
             let at = browser.center();
-            let send =
-                |element: &mut Element<'_, Action>, tree: &mut Tree, node: &layout::Node, event| {
-                    let mut messages = Vec::new();
-                    element.as_widget_mut().update(
-                        tree,
-                        &iced::Event::Mouse(event),
-                        Layout::new(node),
-                        mouse::Cursor::Available(at),
-                        &renderer,
-                        &mut clipboard::Null,
-                        &mut Shell::new(&mut messages),
-                        &viewport,
-                    );
-                    messages
-                };
+            let send = |element: &mut Element<'_, Action>,
+                        tree: &mut Tree,
+                        node: &layout::Node,
+                        event: iced::Event| {
+                let mut messages = Vec::new();
+                element.as_widget_mut().update(
+                    tree,
+                    &event,
+                    Layout::new(node),
+                    mouse::Cursor::Available(at),
+                    &renderer,
+                    &mut clipboard::Null,
+                    &mut Shell::new(&mut messages),
+                    &viewport,
+                );
+                messages
+            };
             send(
                 &mut element,
                 &mut tree,
                 &node,
-                mouse::Event::CursorMoved { position: at },
+                iced::Event::Mouse(mouse::Event::CursorMoved { position: at }),
+            );
+            // Actions revealed by hover take a press once a frame has shown them (#8205).
+            send(
+                &mut element,
+                &mut tree,
+                &node,
+                iced::Event::Window(iced::window::Event::RedrawRequested(
+                    std::time::Instant::now(),
+                )),
             );
             let mut messages = send(
                 &mut element,
                 &mut tree,
                 &node,
-                mouse::Event::ButtonPressed(mouse::Button::Left),
+                iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
             );
             messages.extend(send(
                 &mut element,
                 &mut tree,
                 &node,
-                mouse::Event::ButtonReleased(mouse::Button::Left),
+                iced::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
             ));
             assert!(
                 matches!(messages.as_slice(), [Action::OpenInBrowser(_)]),
