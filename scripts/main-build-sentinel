@@ -24,6 +24,7 @@ import tomllib
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import cargo_warnings
+import lane_manifest
 
 TITLE = "Main Rust build sentinel: compilation failure"
 WATCHER_TITLE = "Main Rust build sentinel: watcher error"
@@ -44,18 +45,7 @@ WATCHER_TITLE = "Main Rust build sentinel: watcher error"
 # without test targets, as they ship. `transcript` likewise lints the chat
 # pane's rendering leaves as the application links them, without the
 # test-support feature its tests enable.
-LANES = {
-    "cli": ["-p", "cagents", "-p", "cagents-os", "-p", "cagents-ids", "-p", "cagents-repository", "-p", "cagents-cli", "-p", "cagents-terminal-client", "-p", "cagents-work-client", "-p", "cagents-mobile-api"],
-    "host": ["-p", "cagents", "-p", "cagents-os", "-p", "cagents-ids", "-p", "cagents-repository", "-p", "cagents-chat-host", "-p", "cagents-terminal-host", "-p", "cagents-git-watch", "-p", "cagents-source-control", "-p", "cagents-conversation-history", "-p", "cagents-fixture-workspace", "-p", "cagents-window-store", "-p", "cagents-host", "-p", "ghostty-vt", "-p", "ghostty-vt-sys", "--features", "cagents/host"],
-    "daemon": ["-p", "cagents", "-p", "cagents-os", "-p", "cagents-ids", "-p", "cagents-repository", "-p", "cagents-chat-host", "-p", "cagents-terminal-host", "-p", "cagents-git-watch", "-p", "cagents-source-control", "-p", "cagents-conversation-history", "-p", "cagents-fixture-workspace", "-p", "cagents-window-store", "-p", "cagents-host", "--features", "cagents/host"],
-    "ui": ["-p", "cagents", "--features", "ui"],
-    "app": ["-p", "cagents-ui", "-p", "cagents-ui-accounts", "-p", "cagents-ui-composer", "-p", "cagents-ui-kit", "-p", "cagents-terminal-client", "-p", "cagents-work-client", "-p", "cagents-ui-terminal", "-p", "cagents-ui-settings", "-p", "cagents-ui-transcript", "-p", "cagents-git-watch", "-p", "cagents-source-control", "-p", "cagents-conversation-history", "-p", "cagents-fixture-workspace", "-p", "cagents-browser-import",
-            "-p", "cagents-iced-contracts", "-p", "cagents-cosmic-text-contracts"],
-    "dictate": ["-p", "cagents-dictate", "--features", "engine"],
-    "cef": ["-p", "cagents-browser", "--features", "engine"],
-    "editor": ["-p", "ceditor"],
-    "transcript": ["-p", "cagents-ui-transcript"],
-}
+LANES = lane_manifest.sentinel_check_lanes(Path(__file__).resolve().parents[1])
 APPLICATION_LANES = {"app"}
 # The targets a lane checks, when not all of them.
 LANE_TARGETS = {"daemon": ["--lib", "--bins"], "transcript": ["--lib"]}
@@ -100,17 +90,7 @@ LANE_MANIFESTS["transcript"] = "crates/cagents-ui-transcript/Cargo.toml"
 # the editor and the dictation helper. A missing standalone package skips its
 # lane. When an older commit owns some targets in the shared library, the lane
 # still tests them there.
-TEST_LANES = {
-    "cli": ["--no-default-features", "-p", "cagents", "-p", "cagents-os", "-p", "cagents-ids", "-p", "cagents-repository", "-p", "cagents-cli", "-p", "cagents-terminal-client", "-p", "cagents-work-client", "-p", "cagents-mobile-api"],
-    "host": ["--no-default-features", "-p", "cagents", "-p", "cagents-os", "-p", "cagents-ids", "-p", "cagents-repository", "-p", "cagents-chat-host", "-p", "cagents-terminal-host", "-p", "cagents-git-watch", "-p", "cagents-source-control", "-p", "cagents-conversation-history", "-p", "cagents-fixture-workspace", "-p", "cagents-window-store", "-p", "cagents-host", "-p", "ghostty-vt", "-p", "ghostty-vt-sys",
-             "--features", "cagents/host"],
-    "ui": ["--no-default-features", "-p", "cagents", "-p", "cagents-os", "-p", "cagents-ids", "-p", "cagents-repository", "-p", "cagents-ui", "-p", "cagents-ui-accounts", "-p", "cagents-ui-composer", "-p", "cagents-ui-kit", "-p", "cagents-terminal-client", "-p", "cagents-work-client", "-p", "cagents-ui-terminal",
-           "-p", "cagents-ui-settings", "-p", "cagents-ui-transcript", "-p", "cagents-git-watch", "-p", "cagents-source-control", "-p", "cagents-conversation-history", "-p", "cagents-fixture-workspace", "-p", "cagents-window-store", "-p", "cagents-browser-import",
-           "-p", "cagents-iced-contracts", "-p", "cagents-cosmic-text-contracts", "--features", "cagents/ui,cagents-ui/browser-protocol-fixture"],
-    "editor": ["-p", "ceditor"],
-    "dictate": ["--no-default-features", "-p", "cagents-dictate", "--features", "engine"],
-    "cef": ["--no-default-features", "-p", "cagents-browser", "--features", "engine"],
-}
+TEST_LANES = lane_manifest.sentinel_test_lanes(Path(__file__).resolve().parents[1])
 TEST_LANE_MANIFESTS = {"ui": "crates/cagents-ui/Cargo.toml",
                        "editor": "crates/ceditor/Cargo.toml",
                        "dictate": "crates/cagents-dictate/Cargo.toml",
