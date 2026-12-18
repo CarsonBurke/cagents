@@ -81,8 +81,8 @@ fn watching_distinguishes_a_missing_registry_from_a_missing_writer() {
 
     let (_directory, partial, _delivery) = fixture();
     {
-        let mut state = partial.lock().unwrap();
-        state.workspace_registry = None;
+        partial.services().set_workspace_registry(None);
+        let state = partial.lock().unwrap();
         assert!(state.model_path().is_some());
     }
     let refusal = process_request(&partial, 1, ClientRequest::WatchWorkspaceModel).unwrap_err();

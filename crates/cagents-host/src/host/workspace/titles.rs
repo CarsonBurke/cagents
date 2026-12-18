@@ -22,6 +22,7 @@ pub(in crate::host) enum Target {
     Channel(ChannelId),
 }
 
+#[derive(Clone)]
 pub(in crate::host) struct Updates {
     pending: Arc<Mutex<BTreeSet<Target>>>,
     /// Set, with `pending`'s lock held, while a step works on what it took.
@@ -48,12 +49,7 @@ impl Updates {
 }
 
 pub(in crate::host) fn install(host: &SharedHost) {
-    let Some(registry) = host
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .workspace_registry
-        .clone()
-    else {
+    let Some(registry) = host.services().workspace_registry() else {
         return;
     };
     // A channel nobody has named takes its conversation's title when that
@@ -72,8 +68,7 @@ pub(in crate::host) fn install(host: &SharedHost) {
             tracing::warn!(%error, "cannot list the channels awaiting a title");
             Vec::new()
         });
-    let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
-    if state.workspace_registry.is_none() {
+    if host.services().workspace_registry().is_none() {
         return;
     }
     let owner = Arc::downgrade(host);
@@ -132,8 +127,7 @@ pub(in crate::host) fn install(host: &SharedHost) {
             }
             if !retry.is_empty() {
                 std::thread::sleep(Duration::from_millis(100));
-                let state = host.lock().unwrap_or_else(|p| p.into_inner());
-                if let Some(updates) = &state.channel_titles {
+                if let Some(updates) = host.services().channel_titles() {
                     for target in retry {
                         updates.offer(target);
                     }
@@ -149,12 +143,12 @@ pub(in crate::host) fn install(host: &SharedHost) {
     if waiting {
         let _ = wake.try_send(());
     }
-    state.channel_titles = Some(Updates {
+    host.services().set_channel_titles(Some(Updates {
         pending,
         #[cfg(test)]
         working,
         wake,
-    });
+    }));
 }
 
 pub(super) fn refresh(host: &SharedHost, target: Target) -> Result<Option<Dormant>, ProtocolError> {

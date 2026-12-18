@@ -82,10 +82,8 @@ fn withdrawn_open() -> ProtocolError {
 }
 
 pub(super) fn writer(host: &SharedHost) -> Result<Arc<Mutex<Registry>>, ProtocolError> {
-    host.lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .workspace_registry
-        .clone()
+    host.services()
+        .workspace_registry()
         .ok_or_else(|| unavailable("The workspace model writer is unavailable"))
 }
 
@@ -98,8 +96,8 @@ pub(super) fn snapshot(
     let writer = {
         let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
         let writer = state
-            .workspace_registry
-            .clone()
+            .services
+            .workspace_registry()
             .ok_or_else(|| unavailable("The workspace model writer is unavailable"))?;
         if let Some(watcher) = watcher {
             state.subscribe_model(watcher);
@@ -122,7 +120,7 @@ pub(super) fn subscriber_snapshot(
         #[cfg(target_os = "linux")]
         if let Some(watcher) = watcher
             && state.workspace_reopening
-            && state.workspace_registry.is_none()
+            && state.services.workspace_registry().is_none()
         {
             if !state.subscribe_reopening_model(watcher) {
                 return Err(unavailable(WORKSPACE_WRITER_UNAVAILABLE));
@@ -143,7 +141,7 @@ pub(super) fn subscriber_snapshot(
             // writer has returned, its next subscription belongs on a fresh connection.
             return Err(unavailable(WORKSPACE_WRITER_UNAVAILABLE));
         }
-        let writer = state.workspace_registry.clone().ok_or_else(|| {
+        let writer = state.services.workspace_registry().ok_or_else(|| {
             // Reopening observers were handled above. A registry can also
             // open without a writer, so a watch only reports permanent
             // absence if the base registry itself is missing.
@@ -201,10 +199,10 @@ pub(super) fn metadata(
                     .map_err(unavailable);
                 }
             }
-            state.workspace_registry.clone()
+            state.services.workspace_registry()
         }
         #[cfg(not(target_os = "linux"))]
-        state.workspace_registry.clone()
+        state.services.workspace_registry()
     }
     .ok_or_else(|| unavailable(WORKSPACE_WRITER_UNAVAILABLE))?;
     let registry = writer.lock().unwrap_or_else(|p| p.into_inner());

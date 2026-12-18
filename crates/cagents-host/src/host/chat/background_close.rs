@@ -66,10 +66,8 @@ struct Receipt {
 }
 
 pub(in crate::host) fn journal(host: &SharedHost) -> Result<Arc<Journal>, ProtocolError> {
-    host.lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .background_chat_closes
-        .clone()
+    host.services()
+        .background_chat_closes()
         .ok_or_else(|| store_error("chat close storage is unavailable"))
 }
 
@@ -491,10 +489,10 @@ mod tests {
             boot_id: BootId::new("boot"),
             host_incarnation: HostIncarnation::new("incarnation"),
         };
-        let mut state = HostState::new(proof.clone());
+        let state = HostState::new(proof.clone());
         let (journal, retry) =
             Journal::start(root.join("receipts"), Arc::clone(&state.control_gate));
-        state.background_chat_closes = Some(journal);
+        state.services.set_background_chat_closes(Some(journal));
         let source = Session {
             id: TerminalId::new(),
             native_continuity: Default::default(),

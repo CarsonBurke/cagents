@@ -1,6 +1,8 @@
-//! Lock-independent handles for daemon background services (`work`,
-//! `candidates`, `schedules`, `automations`, `prompt_answering`, and
-//! `browser_cdp`).
+//! Lock-independent handles for daemon background services and runtime
+//! subsystems (`work`, `candidates`, `schedules`, `automations`,
+//! `prompt_answering`, `browser_cdp`, `mobile_relay`, `prompt_cache`,
+//! `chat_deliveries`, `background_chat_closes`, `delivered_frames`,
+//! `channel_titles`, and `workspace_registry`).
 //!
 //! # Lock order
 //!
@@ -11,12 +13,11 @@
 //! wakes, and disconnects therefore reach these services concurrently without
 //! serializing on `HostMutex<HostState>`.
 
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 #[derive(Clone, Default)]
 pub(in crate::host) struct ServiceHandles(Arc<RwLock<Inner>>);
 
-#[derive(Default)]
 struct Inner {
     work: Option<super::super::work::Handle>,
     candidates: Option<super::super::candidates::Handle>,
@@ -25,6 +26,36 @@ struct Inner {
     automations: Option<super::super::automations::Handle>,
     prompt_answering: Option<super::super::automations::prompts::Handle>,
     browser_cdp: Option<Arc<super::super::browser_cdp::Bridge>>,
+    mobile_relay: Option<super::super::notifications::mobile_relay::Handle>,
+    prompt_cache: Arc<super::super::agent_execution::prompt_cache::Calibration>,
+    chat_deliveries: Option<Arc<crate::chat::runtime::Deliveries>>,
+    background_chat_closes: Option<Arc<super::super::chat::background_close::Journal>>,
+    delivered_frames: Option<Arc<super::super::model::DeliveredFrames>>,
+    channel_titles: Option<super::super::workspace::titles::Updates>,
+    workspace_registry: Option<Arc<Mutex<super::super::model::Registry>>>,
+}
+
+impl Default for Inner {
+    fn default() -> Self {
+        Self {
+            work: None,
+            candidates: None,
+            schedules: None,
+            schedules_failed: None,
+            automations: None,
+            prompt_answering: None,
+            browser_cdp: None,
+            mobile_relay: None,
+            prompt_cache: Arc::new(
+                super::super::agent_execution::prompt_cache::Calibration::in_memory(),
+            ),
+            chat_deliveries: None,
+            background_chat_closes: None,
+            delivered_frames: None,
+            channel_titles: None,
+            workspace_registry: None,
+        }
+    }
 }
 
 impl ServiceHandles {
@@ -165,6 +196,146 @@ impl ServiceHandles {
         inner.browser_cdp = Some(Arc::clone(&bridge));
         bridge
     }
+
+    pub(in crate::host) fn mobile_relay(
+        &self,
+    ) -> Option<super::super::notifications::mobile_relay::Handle> {
+        self.0
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .mobile_relay
+            .clone()
+    }
+
+    pub(in crate::host) fn set_mobile_relay(
+        &self,
+        handle: Option<super::super::notifications::mobile_relay::Handle>,
+    ) {
+        self.0
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .mobile_relay = handle;
+    }
+
+    pub(in crate::host) fn prompt_cache(
+        &self,
+    ) -> Arc<super::super::agent_execution::prompt_cache::Calibration> {
+        Arc::clone(
+            &self
+                .0
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .prompt_cache,
+        )
+    }
+
+    pub(in crate::host) fn set_prompt_cache(
+        &self,
+        calibration: Arc<super::super::agent_execution::prompt_cache::Calibration>,
+    ) {
+        self.0
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .prompt_cache = calibration;
+    }
+
+    pub(in crate::host) fn chat_deliveries(&self) -> Option<Arc<crate::chat::runtime::Deliveries>> {
+        self.0
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .chat_deliveries
+            .clone()
+    }
+
+    pub(in crate::host) fn set_chat_deliveries(
+        &self,
+        deliveries: Option<Arc<crate::chat::runtime::Deliveries>>,
+    ) {
+        self.0
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .chat_deliveries = deliveries;
+    }
+
+    pub(in crate::host) fn background_chat_closes(
+        &self,
+    ) -> Option<Arc<super::super::chat::background_close::Journal>> {
+        self.0
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .background_chat_closes
+            .clone()
+    }
+
+    pub(in crate::host) fn set_background_chat_closes(
+        &self,
+        journal: Option<Arc<super::super::chat::background_close::Journal>>,
+    ) {
+        self.0
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .background_chat_closes = journal;
+    }
+
+    pub(in crate::host) fn delivered_frames(
+        &self,
+    ) -> Option<Arc<super::super::model::DeliveredFrames>> {
+        self.0
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .delivered_frames
+            .clone()
+    }
+
+    pub(in crate::host) fn set_delivered_frames(
+        &self,
+        frames: Option<Arc<super::super::model::DeliveredFrames>>,
+    ) {
+        self.0
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .delivered_frames = frames;
+    }
+
+    pub(in crate::host) fn channel_titles(
+        &self,
+    ) -> Option<super::super::workspace::titles::Updates> {
+        self.0
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .channel_titles
+            .clone()
+    }
+
+    pub(in crate::host) fn set_channel_titles(
+        &self,
+        updates: Option<super::super::workspace::titles::Updates>,
+    ) {
+        self.0
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .channel_titles = updates;
+    }
+
+    pub(in crate::host) fn workspace_registry(
+        &self,
+    ) -> Option<Arc<Mutex<super::super::model::Registry>>> {
+        self.0
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .workspace_registry
+            .clone()
+    }
+
+    pub(in crate::host) fn set_workspace_registry(
+        &self,
+        registry: Option<Arc<Mutex<super::super::model::Registry>>>,
+    ) {
+        self.0
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .workspace_registry = registry;
+    }
 }
 
 #[cfg(test)]
@@ -193,6 +364,14 @@ mod tests {
             assert!(worker_host.services().automations().is_none());
             assert!(worker_host.services().prompt_answering().is_none());
             assert!(worker_host.services().browser_cdp().is_none());
+            assert!(worker_host.services().mobile_relay().is_none());
+            assert!(worker_host.services().chat_deliveries().is_none());
+            assert!(worker_host.services().background_chat_closes().is_none());
+            assert!(worker_host.services().delivered_frames().is_none());
+            assert!(worker_host.services().channel_titles().is_none());
+            assert!(worker_host.services().workspace_registry().is_none());
+            let _ = worker_host.services().prompt_cache();
+            worker_host.tally_updates().notify_one();
             worker_host
                 .services()
                 .set_schedules_failed(Some("db unavailable".into()));

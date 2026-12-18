@@ -176,8 +176,9 @@ fn a_keyed_send_is_refused_when_its_ledger_or_registry_is_unavailable() {
     assert!(host.lock().unwrap().idle_adoptions[&chat].is_idle());
 
     {
+        host.services()
+            .set_chat_deliveries(Some(Arc::new(Deliveries::in_memory().unwrap())));
         let mut state = host.lock().unwrap();
-        state.chat_deliveries = Some(Arc::new(Deliveries::in_memory().unwrap()));
         state.execution_registry = None;
     }
     assert_eq!(send().unwrap_err(), unavailable(DELIVERY_NOT_SENT));

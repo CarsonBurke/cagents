@@ -195,10 +195,7 @@ impl Workspace {
         titles::install(&self.host);
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            let idle = {
-                let state = self.host.lock().unwrap();
-                state.channel_titles.as_ref().unwrap().idle()
-            };
+            let idle = self.host.services().channel_titles().unwrap().idle();
             if idle {
                 break;
             }

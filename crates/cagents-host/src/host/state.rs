@@ -97,6 +97,7 @@ pub(crate) struct HostLock {
     rollouts: Arc<super::agent_execution::Rollouts>,
     phone_watch: Arc<super::notifications::phone_watch::PhoneWatch>,
     mail_posted: Arc<super::model::MailPosted>,
+    tally_updates: Arc<tokio::sync::Notify>,
 }
 
 impl HostLock {
@@ -108,6 +109,7 @@ impl HostLock {
         let rollouts = Arc::clone(&state.rollouts);
         let phone_watch = Arc::clone(&state.phone_watch);
         let mail_posted = Arc::clone(&state.mail_posted);
+        let tally_updates = Arc::clone(&state.tally_updates);
         Self {
             state: Arc::new(super::lock::HostMutex::new(state)),
             proof,
@@ -117,6 +119,7 @@ impl HostLock {
             rollouts,
             phone_watch,
             mail_posted,
+            tally_updates,
         }
     }
 
@@ -157,6 +160,10 @@ impl HostLock {
 
     pub(in crate::host) fn mail_posted(&self) -> &Arc<super::model::MailPosted> {
         &self.mail_posted
+    }
+
+    pub(in crate::host) fn tally_updates(&self) -> &Arc<tokio::sync::Notify> {
+        &self.tally_updates
     }
 }
 
@@ -421,8 +428,6 @@ pub(crate) struct HostState {
     #[cfg(target_os = "linux")]
     pub(super) workspace_deferred_interaction: BTreeMap<TerminalId, uuid::Uuid>,
     /// Layout persistence and hydration never borrow the global terminal lock.
-    pub(super) workspace_registry: Option<Arc<Mutex<super::model::Registry>>>,
-    pub(super) channel_titles: Option<super::workspace::titles::Updates>,
     pub(super) execution_registry: Option<Arc<Mutex<super::model::Registry>>>,
     /// Connections that authenticated as an agent session, and its lineage.
     pub(super) agent_clients: BTreeMap<ClientId, crate::agent_execution::Lineage>,
@@ -441,7 +446,6 @@ pub(crate) struct HostState {
     pub(super) mailbox: Option<super::agent_execution::mailbox::Handle>,
     /// The legacy verifier and recipient-bound records for courier prompts.
     pub(super) mailbox_seal: Option<Arc<crate::agent_execution::mailbox::Seal>>,
-    pub(super) delivered_frames: Option<Arc<super::model::DeliveredFrames>>,
     /// Signalled when mail is left, and when the daemon begins to stop, so a
     /// linked computer's watch for its sessions' mail answers.
     pub(super) mail_posted: Arc<super::model::MailPosted>,
@@ -485,7 +489,6 @@ pub(crate) struct HostState {
     reopening_model_watchers: BTreeMap<ClientId, ReopeningModelWatch>,
     client_peers: BTreeMap<ClientId, ClientPeer>,
     pub(super) notifications: Option<super::notifications::Handle>,
-    pub(super) mobile_relay: Option<super::notifications::mobile_relay::Handle>,
     pub(super) notification_closed: BTreeSet<TerminalId>,
     notification_watchers: BTreeMap<ClientId, crate::notifications::Presence>,
     mobile_watchers: BTreeMap<ClientId, MobileSubscription>,
@@ -519,17 +522,12 @@ pub(crate) struct HostState {
     published_terminal_workers: removal::PublishedWorkers,
     shutdown_capabilities: VecDeque<(ShutdownCapability, Instant)>,
     pub(super) native_chat_capacity: usize,
-    /// How long each provider account's prompt caches last, as observed.
-    pub(super) prompt_cache: Arc<super::agent_execution::prompt_cache::Calibration>,
     /// Accounts chosen for launches whose conversations have yet to start.
     pub(super) account_reservations: super::agent_execution::account_selection::SharedReservations,
-    /// Keyed sends survive replacement of a chat's process or attachment.
-    pub(super) chat_deliveries: Option<Arc<crate::chat::runtime::Deliveries>>,
     pub(super) chats: BTreeMap<TerminalId, super::chat::Record>,
     /// The attached windows holding follow-ups the person wrote for each
     /// conversation's next turn, which the courier lets go first.
     pub(super) held_followups: BTreeMap<TerminalId, BTreeSet<ClientId>>,
-    pub(super) background_chat_closes: Option<Arc<super::chat::background_close::Journal>>,
     pub(super) chat_handoffs: BTreeMap<TerminalId, super::chat::TerminalHandoff>,
     /// The exact source a handoff stopped and the execution that may resume it.
     pub(super) direct_chat_resumes: BTreeMap<TerminalId, super::chat::DirectResume>,
@@ -642,7 +640,7 @@ impl HostState {
         if let (Some(work), Some(record)) = (self.services.work(), self.chats.get(&id)) {
             work.chat_added(id, record.session.launch.provider);
         }
-        if let Some(titles) = &self.channel_titles {
+        if let Some(titles) = self.services.channel_titles() {
             titles.offer(super::workspace::titles::Target::Chat(id));
         }
         if let Some(courier) = &self.mailbox {
@@ -755,8 +753,6 @@ impl HostState {
             workspace_deferred_native: BTreeMap::new(),
             #[cfg(target_os = "linux")]
             workspace_deferred_interaction: BTreeMap::new(),
-            workspace_registry: None,
-            channel_titles: None,
             execution_registry: None,
             agent_clients: BTreeMap::new(),
             agent_client_authorities: BTreeMap::new(),
@@ -766,7 +762,6 @@ impl HostState {
             device_stats: Default::default(),
             mailbox: None,
             mailbox_seal: None,
-            delivered_frames: None,
             mail_posted: Arc::default(),
             execution: execution::ExecutionCoordination::default(),
             idle_adoptions: BTreeMap::new(),
@@ -780,7 +775,6 @@ impl HostState {
             reopening_model_watchers: BTreeMap::new(),
             client_peers: BTreeMap::new(),
             notifications: None,
-            mobile_relay: None,
             notification_closed: BTreeSet::new(),
             notification_watchers: BTreeMap::new(),
             mobile_watchers: BTreeMap::new(),
@@ -804,12 +798,9 @@ impl HostState {
             published_terminal_workers: Default::default(),
             shutdown_capabilities: VecDeque::new(),
             native_chat_capacity: crate::native_chat_capacity::DEFAULT_LIMIT as usize,
-            prompt_cache: Arc::new(super::agent_execution::prompt_cache::Calibration::in_memory()),
             account_reservations: Default::default(),
-            chat_deliveries: None,
             chats: BTreeMap::new(),
             held_followups: BTreeMap::new(),
-            background_chat_closes: None,
             chat_handoffs: BTreeMap::new(),
             direct_chat_resumes: BTreeMap::new(),
             chat_spawning: BTreeMap::new(),
@@ -972,10 +963,11 @@ impl HostState {
         }
         self.mail_posted.notify();
         self.model = Some(workspace.model);
-        self.workspace_registry = workspace.workspace;
+        self.services.set_workspace_registry(workspace.workspace);
         self.execution_registry = workspace.execution;
         self.mailbox_seal = workspace.mailbox_seal;
-        self.delivered_frames = workspace.delivered_frames;
+        self.services
+            .set_delivered_frames(workspace.delivered_frames);
         #[cfg(target_os = "linux")]
         for (&client, &watch) in &self.reopening_model_watchers {
             if watch != ReopeningModelWatch::Offered
@@ -1609,7 +1601,7 @@ impl HostState {
                 effects: effects.clone(),
             }
         });
-        if let Some(titles) = &self.channel_titles {
+        if let Some(titles) = self.services.channel_titles() {
             for view in &effects.views {
                 if let crate::workspace_model::views::Scope::Channel(id) = view.scope
                     && view.after.is_some()

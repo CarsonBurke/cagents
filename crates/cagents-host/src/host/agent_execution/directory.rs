@@ -465,12 +465,7 @@ pub(super) fn list(
     let accounts = standing
         .then(|| super::account_info::Accounts::load(now))
         .flatten();
-    let calibration = standing.then(|| {
-        host.lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .prompt_cache
-            .clone()
-    });
+    let calibration = standing.then(|| host.services().prompt_cache());
     let mut me = None;
     let mut sessions = Vec::new();
     for live in live {

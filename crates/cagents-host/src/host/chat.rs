@@ -876,7 +876,7 @@ fn changed_for_instance(
         if let Some(work) = state.services.work() {
             work.conversation_identity_changed(id);
         }
-        if let Some(titles) = &state.channel_titles {
+        if let Some(titles) = state.services.channel_titles() {
             titles.offer(super::workspace::titles::Target::Chat(id));
         }
         return;
@@ -6239,7 +6239,7 @@ fn chat_command(
             return Err(error(chat::failure::cache_read::HIDDEN));
         }
         let handle = record.handle.clone();
-        let deliveries = delivery.and_then(|_| state.chat_deliveries.clone());
+        let deliveries = delivery.and_then(|_| state.services.chat_deliveries());
         let reopening = input_has_deferred_authority(&state, client, chat_id);
         let registry = delivery.and_then(|_| state.execution_registry.clone());
         let awaits_prompt_receipt = command.awaits_prompt_receipt(record.session.launch.provider);
