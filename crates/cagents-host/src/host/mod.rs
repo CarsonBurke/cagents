@@ -1339,8 +1339,7 @@ fn initialize_serving_host(
     };
     if let Some(broker) = &notification_broker {
         host.services().set_mobile_relay(broker.mobile_relay());
-        let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
-        state.notifications = Some(broker.handle());
+        host.services().set_notifications(Some(broker.handle()));
     }
     collect_transcript_caches(&paths.directory);
     if let Err(error) = daemon::codex_temp::sweep() {
@@ -2565,7 +2564,7 @@ fn finish_chat_shutdown(host: &SharedHost) -> Result<(), String> {
                         .chats
                         .get(&session.id)
                         .is_some_and(|record| record.handle.same_attachment(&chat))
-                        && let Some(notifications) = &state.notifications
+                        && let Some(notifications) = state.services.notifications()
                     {
                         notifications.clear_session_waiting(session.id);
                     }

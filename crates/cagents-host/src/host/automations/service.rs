@@ -246,15 +246,8 @@ fn process_user(
             return super::prompts::process(host, request).map_err(Into::into);
         }
     };
-    if resolves_attention {
-        let broker = host
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .notifications
-            .clone();
-        if let Some(broker) = broker {
-            broker.reconcile_automation_attention();
-        }
+    if resolves_attention && let Some(broker) = host.services().notifications() {
+        broker.reconcile_automation_attention();
     }
     super::wake(host);
     Ok(response)

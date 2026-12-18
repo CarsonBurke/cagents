@@ -228,7 +228,8 @@ fn named_resume_case(name: &str, fail_retirement: bool, finish_with_close: bool)
         crate::notifications::Application::Cagents,
     )
     .unwrap();
-    host.lock().unwrap().notifications = Some(notifications.handle());
+    host.services()
+        .set_notifications(Some(notifications.handle()));
     let _wire = HostClientWire::start(&host, &proof);
     let initial = chat::fresh_session(
         Provider::Claude,
@@ -876,7 +877,8 @@ fn installed_startup_with_uncommitted_attention_adopts_before_cleanup_retry() {
         crate::notifications::Application::Cagents,
     )
     .unwrap();
-    host.lock().unwrap().notifications = Some(notifications.handle());
+    host.services()
+        .set_notifications(Some(notifications.handle()));
     let mut requested = chat::fresh_session(
         Provider::Claude,
         TerminalId::new(),

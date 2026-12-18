@@ -197,7 +197,8 @@ for line in sys.stdin:
         crate::notifications::Application::Cagents,
     )
     .unwrap();
-    host.lock().unwrap().notifications = Some(notifications.handle());
+    host.services()
+        .set_notifications(Some(notifications.handle()));
     let working = root.join("project");
     fn wait(mut condition: impl FnMut() -> bool) {
         let deadline = Instant::now() + Duration::from_secs(10);

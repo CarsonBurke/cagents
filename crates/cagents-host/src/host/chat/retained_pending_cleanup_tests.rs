@@ -117,7 +117,8 @@ fn cleanup_after_publication(installed: bool, unknown_installed: bool) {
             crate::notifications::Application::Cagents,
         )
         .unwrap();
-        host.lock().unwrap().notifications = Some(notifications.handle());
+        host.services()
+            .set_notifications(Some(notifications.handle()));
         (host, notifications)
     }
     let root = std::path::PathBuf::from(std::env::var_os("CAGENTS_HOLDER_ROOT").unwrap());

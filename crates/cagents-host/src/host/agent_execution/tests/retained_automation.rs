@@ -165,7 +165,8 @@ fn completed_retained_automation_retires_only_after_exact_idle_close() {
         crate::notifications::Application::Cagents,
     )
     .unwrap();
-    host.lock().unwrap().notifications = Some(notifications.handle());
+    host.services()
+        .set_notifications(Some(notifications.handle()));
     let automation = automation_fixture(&host, &request);
     let accepted = claim_fixture(&host, &automation);
     assert_eq!(
@@ -370,7 +371,8 @@ fn a_replaced_fresh_automation_releases_its_handle_and_reopens_from_history() {
         crate::notifications::Application::Cagents,
     )
     .unwrap();
-    host.lock().unwrap().notifications = Some(notifications.handle());
+    host.services()
+        .set_notifications(Some(notifications.handle()));
     let store = registry(&host).unwrap();
 
     let automation = automation_fixture(&host, &request);
@@ -687,7 +689,8 @@ fn a_stopped_agent_reopens_only_in_the_directory_it_was_accepted_in() {
         crate::notifications::Application::Cagents,
     )
     .unwrap();
-    host.lock().unwrap().notifications = Some(notifications.handle());
+    host.services()
+        .set_notifications(Some(notifications.handle()));
     let accepted = submit(&host, &Authority::default(), request).unwrap();
     assert_eq!(settled(&host, accepted.run.id).state, State::Succeeded);
     let session = || {

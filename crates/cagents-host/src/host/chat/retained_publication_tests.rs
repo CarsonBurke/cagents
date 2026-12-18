@@ -32,7 +32,8 @@ fn unpaired_fresh_authority_survives_confirmation_and_publication_crash() {
             crate::notifications::Application::Cagents,
         )
         .unwrap();
-        host.lock().unwrap().notifications = Some(notifications.handle());
+        host.services()
+            .set_notifications(Some(notifications.handle()));
         (host, notifications)
     }
     retained_actor_tests::install_provider(&root.join("bin/claude"));

@@ -445,7 +445,7 @@ fn withheld_journal_receipt_never_holds_control_host_or_registry_scope() {
     let (notifications, mut journal) =
         JournalTestBridge::new(&directory.path().join("notices.sqlite3")).unwrap();
     let host = crate::host::service::test_host();
-    host.lock().unwrap().notifications = Some(notifications);
+    host.services().set_notifications(Some(notifications));
     let handle = Handle(Arc::new(Inner {
         host: Arc::downgrade(&host),
         registry: registry.clone(),

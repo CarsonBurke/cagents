@@ -856,7 +856,7 @@ impl AnswerSync {
                 handle: handle.clone(),
                 source: record.session.clone(),
                 identity,
-                notifications: state.notifications.clone(),
+                notifications: state.services.notifications(),
             }
         };
         let registry = super::super::agent_execution::registry(host)?;
@@ -1077,7 +1077,7 @@ fn drain(host: &SharedHost, id: TerminalId) -> Result<bool, String> {
             handle: record.handle.clone(),
             source: record.session.clone(),
             identity,
-            notifications: state.notifications.clone(),
+            notifications: state.services.notifications(),
         }
     };
     let registry = super::super::agent_execution::registry(host)?;
@@ -1232,7 +1232,7 @@ fn reconcile_waiting(
 ) -> Result<bool, String> {
     let state = host.lock().unwrap_or_else(|p| p.into_inner());
     let resolved = waiting_resolution(&state, target, through)? == RetainedWaiting::Resolved;
-    if resolved && let Some(notifications) = &state.notifications {
+    if resolved && let Some(notifications) = state.services.notifications() {
         notifications.clear_session_waiting(target.source.id);
     }
     Ok(resolved)
@@ -1962,7 +1962,8 @@ mod startup_retryability_tests {
                 .unwrap();
             {
                 let mut state = host.lock().unwrap();
-                state.notifications = Some(notifications.clone());
+                host.services()
+                    .set_notifications(Some(notifications.clone()));
                 state.chats.insert(
                     source.id,
                     super::super::Record {
@@ -3944,7 +3945,7 @@ fn remove_closed_resident(
             state.native_actor_startups.remove(&source.id);
         }
         state.native_adoption_failures.clear(source.id);
-        if let Some(notifications) = &state.notifications {
+        if let Some(notifications) = state.services.notifications() {
             match ending {
                 Ending::Closed => notifications.retire(source.id),
                 Ending::Stopped | Ending::ReopeningParked => {
@@ -4178,7 +4179,7 @@ fn close_verified_unattached(
             state.retire_terminal(requested.id);
         }
         state.native_adoption_failures.clear(requested.id);
-        if let Some(notifications) = &state.notifications {
+        if let Some(notifications) = state.services.notifications() {
             match ending {
                 Ending::Closed => notifications.retire(requested.id),
                 Ending::Stopped | Ending::ReopeningParked => {
@@ -4278,7 +4279,7 @@ pub(in crate::host) fn reconcile_startup_losses(host: &SharedHost) -> Result<(),
                         handle: record.handle.clone(),
                         source: record.session.clone(),
                         identity,
-                        notifications: state.notifications.clone(),
+                        notifications: state.services.notifications(),
                     })
             })
             .collect::<Vec<_>>()
@@ -4871,10 +4872,8 @@ fn finish_close_inner(
     let Some(identity) = handle.actor_identity() else {
         return Ok(());
     };
-    let (proof, notifications) = {
-        let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        (state.proof().clone(), state.notifications.clone())
-    };
+    let proof = host.proof().clone();
+    let notifications = host.services().notifications();
     match Handle::inspect_retained_retirement(&identity.record, &proof)? {
         RetirementInspection::Verified(verified) => {
             return publish_verified_retirement(host, handle, requested, verified);

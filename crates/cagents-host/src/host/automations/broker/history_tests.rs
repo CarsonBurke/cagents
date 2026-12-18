@@ -547,7 +547,7 @@ fn history_delete_failure_rolls_back_but_startup_and_tick_keep_both_outboxes_liv
         let registry = agent_execution::registry(&host).unwrap();
         let (notifications, mut journal) =
             JournalTestBridge::new(&directory.path().join("notices.sqlite3")).unwrap();
-        host.lock().unwrap().notifications = Some(notifications);
+        host.services().set_notifications(Some(notifications));
         let before_firing = registry
             .lock()
             .unwrap()

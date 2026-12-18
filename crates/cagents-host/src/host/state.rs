@@ -484,7 +484,6 @@ pub(crate) struct HostState {
     #[cfg(target_os = "linux")]
     reopening_model_watchers: BTreeMap<ClientId, ReopeningModelWatch>,
     client_peers: BTreeMap<ClientId, ClientPeer>,
-    pub(super) notifications: Option<super::notifications::Handle>,
     pub(super) notification_closed: BTreeSet<TerminalId>,
     notification_watchers: BTreeMap<ClientId, crate::notifications::Presence>,
     mobile_watchers: BTreeMap<ClientId, MobileSubscription>,
@@ -768,7 +767,6 @@ impl HostState {
             #[cfg(target_os = "linux")]
             reopening_model_watchers: BTreeMap::new(),
             client_peers: BTreeMap::new(),
-            notifications: None,
             notification_closed: BTreeSet::new(),
             notification_watchers: BTreeMap::new(),
             mobile_watchers: BTreeMap::new(),
@@ -916,7 +914,7 @@ impl HostState {
         self.exited_queue_transfers.remove(client_id);
         self.chat_inventory_transfers.remove(client_id);
         if self.notification_watchers.remove(&client_id).is_some()
-            && let Some(notifications) = &self.notifications
+            && let Some(notifications) = self.services.notifications()
         {
             notifications.presence(client_id, None);
         }
@@ -1012,7 +1010,7 @@ impl HostState {
     }
 
     pub(super) fn notification_snapshot(&self) -> crate::notifications::Snapshot {
-        self.notifications.as_ref().map_or_else(
+        self.services.notifications().as_ref().map_or_else(
             || crate::notifications::Snapshot {
                 diagnostic: Some("The daemon notification service is unavailable".into()),
                 ..Default::default()
@@ -1027,7 +1025,7 @@ impl HostState {
         presence: crate::notifications::Presence,
     ) -> Option<crate::notifications::Target> {
         let activation = self.notification_activation.remove(&presence.destination());
-        if let Some(notifications) = &self.notifications {
+        if let Some(notifications) = self.services.notifications() {
             notifications.presence(client, Some(presence.clone()));
         }
         if let Some(previous) = self.notification_watchers.insert(client, presence) {
@@ -1096,7 +1094,7 @@ impl HostState {
                             .is_some_and(super::chat::Record::unsubscribed_history)
                 });
                 *current = presence.clone();
-                if let Some(notifications) = &self.notifications {
+                if let Some(notifications) = self.services.notifications() {
                     notifications.presence(client, Some(presence.clone()));
                 }
             }
@@ -1660,7 +1658,7 @@ impl HostState {
         self.chat_inventory_transfers.remove(client_id);
         if let Some(presence) = self.notification_watchers.remove(&client_id) {
             self.recheck_dropped_window_history(&presence);
-            if let Some(notifications) = &self.notifications {
+            if let Some(notifications) = self.services.notifications() {
                 notifications.presence(client_id, None);
             }
         }
@@ -2196,7 +2194,7 @@ impl HostState {
         self.published_terminal_workers
             .observe(terminal_id, record.handle.execution_instance());
         self.notification_closed.remove(&terminal_id);
-        if let Some(notifications) = &self.notifications {
+        if let Some(notifications) = self.services.notifications() {
             notifications.retire(terminal_id);
         }
         if let Some(courier) = self.services.mailbox() {
@@ -2230,7 +2228,7 @@ impl HostState {
             Some(_) => return,
             None => {}
         }
-        if let Some(notifications) = &self.notifications {
+        if let Some(notifications) = self.services.notifications() {
             notifications.retire(terminal_id);
         }
     }

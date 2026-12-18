@@ -2178,9 +2178,8 @@ fn notice(
 }
 
 fn announce(host: &SharedHost, event: impl FnOnce(&BootId) -> Option<crate::notifications::Event>) {
-    let state = host.lock().unwrap_or_else(|p| p.into_inner());
-    if let Some(notifications) = &state.notifications
-        && let Some(event) = event(&state.proof().boot_id)
+    if let Some(notifications) = host.services().notifications()
+        && let Some(event) = event(&host.proof().boot_id)
     {
         notifications.record(event);
     }

@@ -2709,18 +2709,13 @@ fn process_admitted_request(
             update.validate().map_err(|message| {
                 ProtocolError::new(ProtocolErrorCode::InvalidRequest, message, false)
             })?;
-            let notifications = host
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .notifications
-                .clone()
-                .ok_or_else(|| {
-                    ProtocolError::new(
-                        ProtocolErrorCode::TerminalUnavailable,
-                        "Notification delivery is unavailable",
-                        true,
-                    )
-                })?;
+            let notifications = host.services().notifications().ok_or_else(|| {
+                ProtocolError::new(
+                    ProtocolErrorCode::TerminalUnavailable,
+                    "Notification delivery is unavailable",
+                    true,
+                )
+            })?;
             notifications
                 .observe_review_monitor(update)
                 .map_err(|reason| ProtocolError::new(ProtocolErrorCode::QueueFull, reason, true))?;
@@ -2730,18 +2725,13 @@ fn process_admitted_request(
             observed.validate().map_err(|message| {
                 ProtocolError::new(ProtocolErrorCode::InvalidRequest, message, false)
             })?;
-            let notifications = host
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .notifications
-                .clone()
-                .ok_or_else(|| {
-                    ProtocolError::new(
-                        ProtocolErrorCode::TerminalUnavailable,
-                        "Notification delivery is unavailable",
-                        true,
-                    )
-                })?;
+            let notifications = host.services().notifications().ok_or_else(|| {
+                ProtocolError::new(
+                    ProtocolErrorCode::TerminalUnavailable,
+                    "Notification delivery is unavailable",
+                    true,
+                )
+            })?;
             notifications
                 .observe_review_requests(observed)
                 .map_err(|reason| ProtocolError::new(ProtocolErrorCode::QueueFull, reason, true))?;
@@ -2833,7 +2823,10 @@ fn process_admitted_request(
                     client_id,
                     crate::terminal_ipc::MobileWatch::Notifications,
                 );
-                (state.notification_snapshot(), state.notifications.is_some())
+                (
+                    state.notification_snapshot(),
+                    host.services().notifications().is_some(),
+                )
             };
             Ok((
                 ServerResponse::Notifications {
@@ -2848,18 +2841,15 @@ fn process_admitted_request(
             ))
         }
         ClientRequest::NotificationPreferencesChanged { preferences } => {
-            if let Some(notifications) =
-                &host.lock().unwrap_or_else(|p| p.into_inner()).notifications
-            {
+            if let Some(notifications) = host.services().notifications() {
                 notifications.reload(preferences);
             }
             Ok((ServerResponse::Accepted, Vec::new(), false))
         }
         ClientRequest::SendTestNotification => {
             let answer = host
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .notifications
+                .services()
+                .notifications()
                 .as_ref()
                 .map(|notifications| notifications.test());
             // Admission covers enqueueing the test. Only this connection
@@ -2916,9 +2906,7 @@ fn process_admitted_request(
             ))
         }
         ClientRequest::AcknowledgeNotification { id } => {
-            if let Some(notifications) =
-                &host.lock().unwrap_or_else(|p| p.into_inner()).notifications
-            {
+            if let Some(notifications) = host.services().notifications() {
                 notifications.acknowledge(id);
             }
             Ok((ServerResponse::Accepted, Vec::new(), false))

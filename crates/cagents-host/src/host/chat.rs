@@ -796,7 +796,7 @@ fn changed_for_instance(
     }
     if matches!(update, Update::TurnStarted { .. }) {
         if state.chats.contains_key(&id)
-            && let Some(notifications) = &state.notifications
+            && let Some(notifications) = state.services.notifications()
         {
             notifications.session_started_turn(id, predecessors);
         }
@@ -830,7 +830,7 @@ fn changed_for_instance(
     // its request. Unknown may mean a lost attachment, so require a
     // completed actor without retained work before clearing on exit.
     if let Some(record) = state.chats.get(&id)
-        && let Some(notifications) = &state.notifications
+        && let Some(notifications) = state.services.notifications()
         && record.handle.actor_identity().is_none()
         && (matches!(
             &update,
@@ -846,7 +846,7 @@ fn changed_for_instance(
     }
     if let Update::Attention(evidence) | Update::AttentionContext { evidence, .. } = &update {
         if let Some(record) = state.chats.get(&id)
-            && let Some(notifications) = &state.notifications
+            && let Some(notifications) = state.services.notifications()
         {
             let mut event = crate::notifications::Event::session(
                 id,
@@ -8324,7 +8324,7 @@ pub(super) fn detach_stopped_automation_chats(
 fn remove_closed_chat(state: &mut HostState, chat_id: TerminalId) -> Option<Record> {
     state.inventory_changed();
     let record = state.remove_chat(chat_id);
-    if let Some(notifications) = &state.notifications {
+    if let Some(notifications) = state.services.notifications() {
         notifications.retire(chat_id);
     }
     record
@@ -9233,7 +9233,7 @@ pub(super) fn stop_failed_upgrade_restore(
         let record = state.remove_chat(id);
         if record.is_some() {
             state.inventory_changed();
-            if !preserve_notices && let Some(notifications) = &state.notifications {
+            if !preserve_notices && let Some(notifications) = state.services.notifications() {
                 notifications.retire(id);
             }
         }

@@ -2859,7 +2859,7 @@ pub(super) fn start_gate(host: &SharedHost, id: AgentId) -> Arc<Mutex<()>> {
 
 fn retire_closed_agent_attention(host: &SharedHost, session: Option<&HostedSession>) {
     if let Some(session) = session
-        && let Some(notifications) = &host.lock().unwrap_or_else(|p| p.into_inner()).notifications
+        && let Some(notifications) = host.services().notifications()
     {
         notifications.retire(session.id());
     }

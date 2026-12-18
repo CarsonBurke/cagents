@@ -3736,7 +3736,8 @@ fn claude_upgrade_relaunch(outcome: ClaudeUpgradeRelaunch) {
         crate::notifications::Application::Cagents,
     )
     .unwrap();
-    host.lock().unwrap().notifications = Some(notifications.handle());
+    host.services()
+        .set_notifications(Some(notifications.handle()));
     // The source child has exited. No unrelated workstation processes belong
     // to this fixture's recovery census.
     let processes = root.join("processes");
@@ -8899,7 +8900,8 @@ fn retained_agent_resumed_turn_between_readiness_and_dispatch_requeues_the_exact
         crate::notifications::Application::Cagents,
     )
     .unwrap();
-    host.lock().unwrap().notifications = Some(notifications.handle());
+    host.services()
+        .set_notifications(Some(notifications.handle()));
     requeue_resumed_turn(&host, request, path.parent().unwrap(), true);
 }
 

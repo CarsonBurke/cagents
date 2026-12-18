@@ -230,7 +230,8 @@ while True:
         crate::notifications::Application::Cagents,
     )
     .unwrap();
-    host.lock().unwrap().notifications = Some(first_notifications.handle());
+    host.services()
+        .set_notifications(Some(first_notifications.handle()));
     let session = chat::fresh_session(
         Provider::Claude,
         TerminalId::new(),
@@ -425,7 +426,8 @@ while True:
             crate::notifications::Application::Cagents,
         )
         .unwrap();
-        host.lock().unwrap().notifications = Some(notifications.handle());
+        host.services()
+            .set_notifications(Some(notifications.handle()));
         (host, notifications)
     };
     let (mut successor, mut notifications) = make_host(current.clone());

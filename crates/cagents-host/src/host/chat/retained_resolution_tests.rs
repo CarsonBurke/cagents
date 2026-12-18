@@ -167,7 +167,7 @@ impl Fixture {
             crate::notifications::Application::Cagents,
         )
         .unwrap();
-        host.lock().unwrap().notifications = Some(broker.handle());
+        host.services().set_notifications(Some(broker.handle()));
         let source = chat::fresh_session(
             Provider::Claude,
             TerminalId::new(),
@@ -257,7 +257,9 @@ impl Fixture {
             crate::notifications::Application::Cagents,
         )
         .unwrap();
-        self.host.lock().unwrap().notifications = Some(broker.handle());
+        self.host
+            .services()
+            .set_notifications(Some(broker.handle()));
         self.broker = Some(broker);
         assert_ne!(self.original.proof.as_ref(), Some(&proof));
         for client in [11, 12] {

@@ -1614,7 +1614,7 @@ impl ClosedRelease {
         if release.handle.is_read_only_history() {
             state.upgrade_chats.remove(&id);
         }
-        if let Some(notifications) = &state.notifications {
+        if let Some(notifications) = state.services.notifications() {
             notifications.retire(id);
         }
         // The caller drops the joined worker and its store outside HostState.

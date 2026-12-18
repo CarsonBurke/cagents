@@ -232,7 +232,8 @@ fn retained_upgrade_tail(fail_final_save: bool) {
         crate::notifications::Application::Cagents,
     )
     .unwrap();
-    host.lock().unwrap().notifications = Some(notifications.handle());
+    host.services()
+        .set_notifications(Some(notifications.handle()));
     let source = chat::fresh_session(
         Provider::Claude,
         TerminalId::new(),
@@ -434,7 +435,9 @@ fn retained_upgrade_tail(fail_final_save: bool) {
         crate::notifications::Application::Cagents,
     )
     .unwrap();
-    successor.lock().unwrap().notifications = Some(notifications.handle());
+    successor
+        .services()
+        .set_notifications(Some(notifications.handle()));
     if fail_final_save {
         // No Ready checkpoint was published; only the exact holder remains.
         super::native_recovery::restore(&successor, 0, &prepared.chats[0].source).unwrap();
@@ -697,7 +700,8 @@ fn retained_turn_final_action(action: &str) {
         crate::notifications::Application::Cagents,
     )
     .unwrap();
-    host.lock().unwrap().notifications = Some(notifications.handle());
+    host.services()
+        .set_notifications(Some(notifications.handle()));
     let source = chat::fresh_session(
         Provider::Claude,
         TerminalId::new(),
@@ -1000,7 +1004,9 @@ fn retained_turn_final_action(action: &str) {
         crate::notifications::Application::Cagents,
     )
     .unwrap();
-    successor.lock().unwrap().notifications = Some(_notifications.handle());
+    successor
+        .services()
+        .set_notifications(Some(_notifications.handle()));
     super::super::state::restore_orphaned_holders(&successor).unwrap();
     let restored_console = {
         let state = successor.lock().unwrap();
@@ -2560,7 +2566,8 @@ fn sigkill_host_fixture(semantic_held: bool) {
         crate::notifications::Application::Cagents,
     )
     .unwrap();
-    host.lock().unwrap().notifications = Some(_notifications.handle());
+    host.services()
+        .set_notifications(Some(_notifications.handle()));
     if let Some(accepted) = accepted {
         let session = chat::fresh_session(
             Provider::Claude,
@@ -3124,7 +3131,9 @@ fn unnamed_actor_adopts_without_forging_pane_writer_authority_before_first_provi
         crate::notifications::Application::Cagents,
     )
     .unwrap();
-    successor.lock().unwrap().notifications = Some(notifications.handle());
+    successor
+        .services()
+        .set_notifications(Some(notifications.handle()));
     handle
         .command(chat::Command::Prompt {
             text: "One explicit prompt after unnamed adoption".into(),
@@ -3937,7 +3946,9 @@ fn unattached_claude_cleanup_authenticates_old_alias_and_closes_original_pair() 
         crate::notifications::Application::Cagents,
     )
     .unwrap();
-    successor.lock().unwrap().notifications = Some(_notifications.handle());
+    successor
+        .services()
+        .set_notifications(Some(_notifications.handle()));
     if paired {
         super::super::state::restore_orphaned_holders(&successor).unwrap();
     }
@@ -4219,7 +4230,8 @@ fn paired_conversation_reopens_after_an_ordinary_or_interrupted_exit() {
         crate::notifications::Application::Cagents,
     )
     .unwrap();
-    host.lock().unwrap().notifications = Some(notifications.handle());
+    host.services()
+        .set_notifications(Some(notifications.handle()));
     let launch = chat::fresh_session(
         Provider::Claude,
         TerminalId::new(),
@@ -4413,7 +4425,9 @@ fn paired_conversation_reopens_after_an_ordinary_or_interrupted_exit() {
         crate::notifications::Application::Cagents,
     )
     .unwrap();
-    successor.lock().unwrap().notifications = Some(notifications.handle());
+    successor
+        .services()
+        .set_notifications(Some(notifications.handle()));
     // The reconciliation a daemon runs before its listener admits a client.
     retained_actor::reconcile_previous_boot_history(&successor).unwrap();
     super::super::state::restore_orphaned_holders(&successor).unwrap();
@@ -5185,7 +5199,8 @@ fn unnamed_claude_card_resumes_only_what_its_ended_actor_confirmed() {
             crate::notifications::Application::Cagents,
         )
         .unwrap();
-        host.lock().unwrap().notifications = Some(notifications.handle());
+        host.services()
+            .set_notifications(Some(notifications.handle()));
         (host, notifications)
     };
     let first = proof("first");
@@ -5552,7 +5567,7 @@ fn resume_exited_claude(case: ExitedClaudeCase) {
             crate::notifications::Application::Cagents,
         )
         .unwrap();
-        host.lock().unwrap().notifications = Some(broker.handle());
+        host.services().set_notifications(Some(broker.handle()));
         broker
     };
     struct Cleanup(crate::daemon::holder_registry::Record);
@@ -6094,7 +6109,8 @@ fn a_full_daemon_stops_a_finished_hidden_chat_to_make_room() {
         crate::notifications::Application::Cagents,
     )
     .unwrap();
-    host.lock().unwrap().notifications = Some(notifications.handle());
+    host.services()
+        .set_notifications(Some(notifications.handle()));
     struct Cleanup(Vec<crate::daemon::holder_registry::Record>);
     impl Drop for Cleanup {
         fn drop(&mut self) {
