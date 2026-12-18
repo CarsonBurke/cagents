@@ -10518,11 +10518,12 @@ fn idle_close_accepted_request_tears_down_without_another_wake() {
         Instant::now() + OWNERSHIP_ACKNOWLEDGEMENT,
     );
     release.send(()).unwrap();
-    assert!(
+    assert_eq!(
         response
             .recv_timeout(Duration::from_secs(5))
             .unwrap()
-            .unwrap()
+            .unwrap(),
+        IdleCloseOutcome::Granted
     );
     // Keep the provider quiet and leave the handle open until teardown finishes.
     let stopped = until(&handle, |snapshot| snapshot.exited && handle.is_completed());
@@ -10567,7 +10568,7 @@ fn queue_idle_close(
     handle: &LocalHandle,
     mode: IdleClose,
     deadline: Instant,
-) -> crossbeam_channel::Receiver<Result<bool, Rejection>> {
+) -> crossbeam_channel::Receiver<Result<IdleCloseOutcome, Rejection>> {
     let (reply, response) = crossbeam_channel::bounded(1);
     handle
         .0
@@ -10688,10 +10689,11 @@ fn idle_resume_retains_cleanup_only_after_the_actor_grants_close() {
             snapshot.generation
         };
         if grant {
-            assert!(
+            assert_eq!(
                 handle
                     .try_close_if_idle_for_resume(generation, DetachedWork::Spare)
-                    .unwrap()
+                    .unwrap(),
+                IdleCloseOutcome::Granted
             );
         } else {
             let stale = generation.wrapping_add(1);
@@ -10702,10 +10704,11 @@ fn idle_resume_retains_cleanup_only_after_the_actor_grants_close() {
                 IDLE_CLOSE_CHANGED
             );
             // A generation change is the retryable refusal, not an error.
-            assert!(
-                !handle
+            assert_eq!(
+                handle
                     .try_close_if_idle_for_resume(stale, DetachedWork::Spare)
-                    .unwrap()
+                    .unwrap(),
+                IdleCloseOutcome::Changed
             );
             assert!(!handle.is_completed());
             handle.close().unwrap();
@@ -10715,4 +10718,70 @@ fn idle_resume_retains_cleanup_only_after_the_actor_grants_close() {
             grant
         );
     }
+}
+
+#[test]
+fn idle_close_reports_unready_when_transient_work_is_in_flight() {
+    struct Compacting;
+    impl Adapter for Compacting {
+        fn initialize(&mut self) -> Result<Step, String> {
+            Ok(Step {
+                events: vec![Event::Ready(true)],
+                ..Step::default()
+            })
+        }
+
+        fn command(&mut self, _: Command) -> Result<Step, String> {
+            Ok(Step::default())
+        }
+
+        fn receive(&mut self, _: Value) -> Result<Step, String> {
+            Ok(Step::default())
+        }
+
+        fn compaction_pending(&self) -> bool {
+            true
+        }
+    }
+
+    let directory = crate::test_fixture::tempdir().unwrap();
+    let spec = ProcessSpec {
+        stdout_noise: None,
+        followed: false,
+        execution: None,
+        messages: None,
+        unset_environment: Default::default(),
+        transport: TransportSpec::JsonLines,
+        program: "/bin/cat".into(),
+        arguments: Vec::new(),
+        working_directory: directory.path().into(),
+        environment: BTreeMap::new(),
+    };
+    let mut initial = Compacting.initialize().unwrap();
+    let store = preflight(&spec, &mut initial).unwrap();
+    let handle =
+        LocalHandle::start(spec, Box::new(Compacting), initial, store, None, |_| {}).unwrap();
+    assert_eq!(
+        handle.check_update_readiness().unwrap(),
+        UpdateReadiness::Unready
+    );
+    let generation = handle.snapshot(None).unwrap().generation;
+    assert_eq!(
+        handle.try_close_if_idle(generation).unwrap(),
+        IdleCloseOutcome::Unready
+    );
+    assert_eq!(
+        handle
+            .try_close_if_idle_for_resume(generation, DetachedWork::Spare)
+            .unwrap(),
+        IdleCloseOutcome::Unready
+    );
+    assert_eq!(
+        handle
+            .close_if_idle_for_resume(generation, DetachedWork::Spare)
+            .unwrap_err(),
+        IDLE_CLOSE_UNREADY
+    );
+    assert!(!handle.is_completed());
+    handle.close().unwrap();
 }

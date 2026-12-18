@@ -1239,8 +1239,9 @@ fn automatic_cleanup_is_exact_run_fenced_and_confirms_provider_retirement() {
         assert!(Instant::now() < deadline, "fixture refresh did not settle");
         std::thread::sleep(Duration::from_millis(10));
     }
-    assert!(
-        !handle.try_close_if_idle(stale).unwrap(),
+    assert_eq!(
+        handle.try_close_if_idle(stale).unwrap(),
+        crate::chat::runtime::IdleCloseOutcome::Changed,
         "idle metadata drift must defer without stopping the actor"
     );
     assert!(!handle.is_completed());

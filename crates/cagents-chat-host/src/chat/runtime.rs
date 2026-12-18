@@ -101,6 +101,20 @@ pub const RUN_NO_LONGER_ACTIVE: &str = "The requested run is no longer the provi
 /// generation. Nothing closed, so the caller may take a new snapshot and
 /// retry. A retained helper reports it as this exact text.
 pub(crate) const IDLE_CLOSE_CHANGED: &str = "Provider state changed before conditional idle close";
+pub(crate) const IDLE_CLOSE_UNREADY: &str = "The conversation's provider still has work in flight, so it was left open. Try again in a moment.";
+
+/// Outcome of an actor's conditional idle-close claim.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdleCloseOutcome {
+    /// The actor was idle at the requested generation and is now closing.
+    Granted,
+    /// The actor was idle, but its generation moved on; nothing closed.
+    Changed,
+    /// The provider still has transient work in flight (such as a partial
+    /// output frame or pending control) rather than an active turn or
+    /// permission request; nothing closed, and the caller may retry.
+    Unready,
+}
 
 fn session_id_if_available<T>(
     state: &Mutex<T>,
@@ -322,7 +336,7 @@ enum CommandRequest {
 struct IdleCloseRequest {
     generation: u64,
     mode: IdleClose,
-    reply: crossbeam_channel::Sender<Result<bool, Rejection>>,
+    reply: crossbeam_channel::Sender<Result<IdleCloseOutcome, Rejection>>,
     deadline: Instant,
     /// Serializes the caller's timeout with publication of the decision.
     acknowledgement: Arc<Mutex<()>>,
@@ -1346,9 +1360,7 @@ fn idle_close_refusal(readiness: UpdateReadiness, state: &Snapshot) -> String {
         UpdateReadiness::Busy => {
             "The conversation is busy or waiting for an answer, so it was left open.".into()
         }
-        UpdateReadiness::Unready | UpdateReadiness::Idle => {
-            "The conversation's provider still has work in flight, so it was left open. Try again in a moment.".into()
-        }
+        UpdateReadiness::Unready | UpdateReadiness::Idle => IDLE_CLOSE_UNREADY.into(),
     }
 }
 

@@ -1,6 +1,7 @@
 //! Authenticated retained Claude helper and bounded attachment transport.
 use super::super::{
-    IDLE_CLOSE_CHANGED, IdleClose, LocalHandle, QueueRefusal, Rejection, RetainedObserver, Update,
+    IDLE_CLOSE_CHANGED, IDLE_CLOSE_UNREADY, IdleClose, IdleCloseOutcome, LocalHandle, QueueRefusal,
+    Rejection, RetainedObserver, Update,
 };
 pub use super::final_snapshot::{RetirementInspection, VerifiedRetirement};
 use super::journal::Journal;
