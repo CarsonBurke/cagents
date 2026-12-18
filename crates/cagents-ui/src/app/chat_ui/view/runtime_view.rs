@@ -779,27 +779,24 @@ impl Runtime {
     /// The settled turn-state row closing an idle transcript (e.g.
     /// `"Finished 10 min ago"`), rendered one row below the final message at
     /// normal transcript font size with its outcome icon in the 14px leading
-    /// slot. Hovering the row reveals its quiet controls without showing them
-    /// at rest: Copy, when the turn ended on an assistant answer, and, while
-    /// the chat runs again by itself, one that opens the inspector's
-    /// Scheduled section, the way to what the caption's "runs again" means.
+    /// slot. While the chat runs again by itself, its `"runs again at …"`
+    /// words stand inline as a quiet control opening the inspector's Scheduled
+    /// section. Hovering the row reveals Copy when the turn ended on an
+    /// assistant answer.
     pub(in crate::app::chat_ui) fn settled_turn_row(
         &self,
         caption: String,
         full: String,
-        scheduled: bool,
+        again: Option<String>,
     ) -> Element<'static, Message> {
         let outcome = self.finished_outcome();
         let base = turn_state_row(
             TurnStateGlyph::Icon(outcome.icon()),
             caption,
             Some(full),
-            None,
+            again.map(|words| self.closing_schedule_control(words)),
         );
-        let mut controls: Vec<_> = scheduled
-            .then(|| self.closing_schedule_control())
-            .into_iter()
-            .collect();
+        let mut controls = Vec::new();
         let mut telling = false;
         if let Some(item) = self.closing_answer().and_then(|answer_id| {
             self.snapshot
@@ -1107,13 +1104,20 @@ impl Runtime {
     /// The caption that closes a settled transcript, as "Finished 5 min
     /// ago" (and "· runs again at 01:30" while work is scheduled), and the
     /// full time for its tooltip.
+    #[cfg(test)]
     pub(in crate::app::chat_ui) fn closing_caption(&self) -> Option<(String, String)> {
-        self.closing().map(|(caption, full, _)| (caption, full))
+        self.closing().map(|(caption, full, again)| {
+            let caption = match again {
+                Some(again) => format!("{caption} · {again}"),
+                None => caption,
+            };
+            (caption, full)
+        })
     }
 
-    /// The closing caption and its full time, as `closing_caption`, and
-    /// whether it says the chat runs again, from one reading of the clock.
-    pub(in crate::app::chat_ui) fn closing(&self) -> Option<(String, String, bool)> {
+    /// The closing caption, its full time, and any `"runs again …"` clause
+    /// for the inline Scheduled link, from one reading of the clock.
+    pub(in crate::app::chat_ui) fn closing(&self) -> Option<(String, String, Option<String>)> {
         let snapshot = &self.snapshot;
         let idle = snapshot.activity() == crate::agent::ActivityState::Idle
             || (self.silently_parked()
@@ -1131,13 +1135,10 @@ impl Runtime {
             return None;
         }
         let stamp = self.finished_stamp.as_ref()?;
-        let mut caption = self.finished_outcome().caption(&stamp.when);
+        let caption = self.finished_outcome().caption(&stamp.when);
         // A chat the provider will run again by itself is not done.
         let again = schedule::again(&snapshot.schedule, chat::now_ms().unwrap_or_default());
-        if let Some(again) = &again {
-            caption = format!("{caption} · {again}");
-        }
-        Some((caption, stamp.full.clone(), again.is_some()))
+        Some((caption, stamp.full.clone(), again))
     }
 
     /// The answer the transcript ends on, when it is the agent's own text
@@ -1183,21 +1184,34 @@ impl Runtime {
         if self.finished_outcome() != TurnOutcome::Unknown {
             return None;
         }
-        let (_, full) = self.closing_caption()?;
+        let (_, full, again) = self.closing()?;
         let when = &self.finished_stamp.as_ref()?.when;
         let severity = crate::app::NoticeSeverity::Warning;
         let own_stop = self.snapshot.unknown_turn_stopped_by_reader;
         let body = widget::tooltip(
-            crate::app::notice_body(self.unknown_outcome_text(when)),
+            crate::app::notice_body(self.unknown_outcome_text_with_again(when, again.as_deref())),
             design::caption(full),
             widget::tooltip::Position::Top,
         );
-        let check = self.composer_is_untouched().then(|| {
+        let mut actions = Vec::new();
+        if again.is_some() {
+            actions.push(crate::app::notice_surface_quiet_action(
+                severity,
+                "Scheduled",
+                "Show what is scheduled",
+                card_control_id(self.target.card, "unknown-outcome-scheduled"),
+                action(Action::ShowInInspector(
+                    self.target,
+                    crate::app::context_sections::Section::Scheduled,
+                )),
+            ));
+        }
+        if self.composer_is_untouched() {
             let id = card_control_id(self.target.card, "check-and-continue");
             let message = action(Action::CheckAndContinue(self.target));
             let name = "Ask the agent to check its work, then carry on";
             // After the reader's own Stop, carrying on is the lesser choice.
-            if own_stop {
+            actions.push(if own_stop {
                 crate::app::notice_surface_quiet_action(
                     severity,
                     CHECK_AND_CONTINUE_LABEL,
@@ -1213,13 +1227,23 @@ impl Runtime {
                     id,
                     message,
                 )
-            }
-        });
+            });
+        }
+        let notice_actions = match actions.len() {
+            0 => None,
+            1 => actions.pop(),
+            _ => Some(
+                widget::row::with_children(actions)
+                    .spacing(space::XS)
+                    .align_y(Alignment::Center)
+                    .into(),
+            ),
+        };
         Some(
             widget::container(crate::app::notice_surface(
                 severity,
                 body.into(),
-                check,
+                notice_actions,
                 false,
             ))
             .max_width(super::super::layout::READING_COLUMN)
@@ -1230,7 +1254,13 @@ impl Runtime {
     /// What the unknown-outcome notice says. After the reader's own Stop it
     /// says so first, and the way on is offered as the lesser choice, so it
     /// doesn't read as a push to resume what they just stopped.
+    #[cfg(test)]
     pub(in crate::app::chat_ui) fn unknown_outcome_text(&self, when: &str) -> String {
+        let again = schedule::again(&self.snapshot.schedule, chat::now_ms().unwrap_or_default());
+        self.unknown_outcome_text_with_again(when, again.as_deref())
+    }
+
+    fn unknown_outcome_text_with_again(&self, when: &str, again: Option<&str>) -> String {
         let mut text = if self.snapshot.unknown_turn_stopped_by_reader {
             format!(
                 "Stopped {when}. Some of its work may have finished first, so check what it did before relying on it."
@@ -1242,9 +1272,7 @@ impl Runtime {
         };
         // A chat the provider will run again by itself is not done, and may
         // find out for itself.
-        if let Some(again) =
-            schedule::again(&self.snapshot.schedule, chat::now_ms().unwrap_or_default())
-        {
+        if let Some(again) = again {
             text = format!("{text} This chat {again}.");
         }
         text

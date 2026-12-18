@@ -102,16 +102,90 @@ const WEEKDAY_NAMES: [&str; 8] = ["sun", "mon", "tue", "wed", "thu", "fri", "sat
 const MONTH_NAMES: [&str; 12] = [
     "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
 ];
+const MONTH_LABELS: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+
+/// Days a month always has, ignoring leap years so Feb 29 is not phrased as
+/// running every year.
+fn days_in_month_common(month: u32) -> u32 {
+    match month {
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
+}
+
+/// Which months it runs, when restricted to some months only.
+enum Months {
+    Every,
+    Single(u32),
+    Range(u32, u32),
+    List(Vec<u32>),
+}
+
+impl Months {
+    fn of(month: Field) -> Option<Self> {
+        if month.every(1, 12) {
+            return Some(Self::Every);
+        }
+        if let Some(only) = month.single() {
+            return Some(Self::Single(only));
+        }
+        if let Some((first, last)) = month.span()
+            && last - first >= 2
+        {
+            return Some(Self::Range(first, last));
+        }
+        let list = month.list();
+        (list.len() <= 4).then_some(Self::List(list))
+    }
+
+    fn max_safe_day(&self) -> u32 {
+        match self {
+            Self::Every => 28,
+            Self::Single(month) => days_in_month_common(*month),
+            Self::Range(first, last) => (*first..=*last)
+                .map(days_in_month_common)
+                .min()
+                .unwrap_or(28),
+            Self::List(months) => months
+                .iter()
+                .copied()
+                .map(days_in_month_common)
+                .min()
+                .unwrap_or(28),
+        }
+    }
+
+    fn phrase(&self) -> Option<String> {
+        match self {
+            Self::Every => None,
+            Self::Single(month) => Some(MONTH_LABELS[*month as usize - 1].to_owned()),
+            Self::Range(first, last) => Some(format!(
+                "{}–{}",
+                MONTH_LABELS[*first as usize - 1],
+                MONTH_LABELS[*last as usize - 1]
+            )),
+            Self::List(months) => Some(join_and(
+                &months
+                    .iter()
+                    .map(|month| MONTH_LABELS[*month as usize - 1].to_owned())
+                    .collect::<Vec<_>>(),
+            )),
+        }
+    }
+}
 
 /// Which days it runs.
 enum Days {
     Every,
     Week(Vec<u32>),
-    Month(u32),
+    Month(Vec<u32>),
 }
 
 impl Days {
-    fn of(day: Field, weekday: Field) -> Option<Self> {
+    fn of(day: Field, weekday: Field, max_safe_day: u32) -> Option<Self> {
         match (day.star, weekday.star) {
             (true, true) => Some(Self::Every),
             (false, true) if day.every(1, 31) => Some(Self::Every),
@@ -133,34 +207,74 @@ impl Days {
             }
             // Either field's matches run when both are restricted.
             (false, false) => None,
-            // Days past the 28th skip the months too short for them.
-            (false, true) => day.single().filter(|day| *day <= 28).map(Self::Month),
+            // Days some matched months lack skip those months silently.
+            (false, true) => {
+                let list = day.list();
+                (!list.is_empty() && list.len() <= 4 && list.iter().all(|day| *day <= max_safe_day))
+                    .then_some(Self::Month(list))
+            }
         }
     }
 
     /// The days as what runs on them begins: "Weekdays", "Every Monday".
-    fn leading(&self) -> String {
-        match self {
-            Self::Every => "Every day".into(),
-            Self::Week(days) => match Self::named(days) {
-                Ok(group) => group.to_owned(),
-                Err(one) if days.len() == 1 => format!("Every {one}"),
-                Err(several) => several,
+    fn leading(&self, months: &Months) -> String {
+        match (self, months) {
+            (Self::Month(days), Months::Single(month)) if days.len() == 1 => {
+                format!("Every {} {}", MONTH_LABELS[*month as usize - 1], days[0])
+            }
+            (Self::Month(days), months) => {
+                let ordinals = join_and(&days.iter().copied().map(ordinal).collect::<Vec<_>>());
+                match months.phrase() {
+                    Some(months) => format!("On the {ordinals} of {months}"),
+                    None => format!("Monthly on the {ordinals}"),
+                }
+            }
+            (Self::Every, months) => match months.phrase() {
+                Some(months) => format!("Every day in {months}"),
+                None => "Every day".into(),
             },
-            Self::Month(day) => format!("Monthly on the {}", ordinal(*day)),
+            (Self::Week(days), months) => {
+                let base = match Self::named(days) {
+                    Ok(group) => group.to_owned(),
+                    Err(one) if days.len() == 1 => format!("Every {one}"),
+                    Err(several) => several,
+                };
+                match months.phrase() {
+                    Some(months) => format!("{base} in {months}"),
+                    None => base,
+                }
+            }
         }
     }
 
     /// The days as they follow how often it runs: " on weekdays".
-    fn trailing(&self) -> String {
-        match self {
-            Self::Every => String::new(),
-            Self::Week(days) => match Self::named(days) {
-                Ok(group) => format!(" on {}", group.to_lowercase()),
-                Err(one) if days.len() == 1 => format!(" on {one}s"),
-                Err(several) => format!(" on {several}"),
+    fn trailing(&self, months: &Months) -> String {
+        match (self, months) {
+            (Self::Month(days), Months::Single(month)) if days.len() == 1 => {
+                format!(" on {} {}", MONTH_LABELS[*month as usize - 1], days[0])
+            }
+            (Self::Month(days), months) => {
+                let ordinals = join_and(&days.iter().copied().map(ordinal).collect::<Vec<_>>());
+                match months.phrase() {
+                    Some(months) => format!(" on the {ordinals} of {months}"),
+                    None => format!(" on the {ordinals} of each month"),
+                }
+            }
+            (Self::Every, months) => match months.phrase() {
+                Some(months) => format!(" in {months}"),
+                None => String::new(),
             },
-            Self::Month(day) => format!(" on the {} of each month", ordinal(*day)),
+            (Self::Week(days), months) => {
+                let base = match Self::named(days) {
+                    Ok(group) => format!(" on {}", group.to_lowercase()),
+                    Err(one) if days.len() == 1 => format!(" on {one}s"),
+                    Err(several) => format!(" on {several}"),
+                };
+                match months.phrase() {
+                    Some(months) => format!("{base} in {months}"),
+                    None => base,
+                }
+            }
         }
     }
 
@@ -204,15 +318,17 @@ fn join_and(items: &[String]) -> String {
 }
 
 /// How often `expression` runs, in words, or `None` when it has no short
-/// wording, as an expression restricted to some months, to some days of
-/// both the month and the week, or to irregular minutes across a span of
-/// hours has not. Times are the expression's own, in 24-hour form.
+/// wording, as an expression restricted to both day fields, to a day some of
+/// its months lack, to many scattered days or months, or to irregular minutes
+/// across a span of hours has not. Times are the expression's own, in 24-hour
+/// form.
 pub fn cadence(expression: &str) -> Option<String> {
     let expression = match expression.trim() {
         "@hourly" => "0 * * * *",
         "@daily" | "@midnight" => "0 0 * * *",
         "@weekly" => "0 0 * * 0",
         "@monthly" => "0 0 1 * *",
+        "@yearly" | "@annually" => "0 0 1 1 *",
         expression => expression,
     };
     // Say nothing for what the scheduler itself would refuse.
@@ -231,10 +347,8 @@ pub fn cadence(expression: &str) -> Option<String> {
     let day = Field::parse(day, 1, 31, &[])?;
     let month = Field::parse(month, 1, 12, &MONTH_NAMES)?;
     let weekday = Field::parse(weekday, 0, 7, &WEEKDAY_NAMES)?;
-    if !month.every(1, 12) {
-        return None;
-    }
-    let days = Days::of(day, weekday)?;
+    let months = Months::of(month)?;
+    let days = Days::of(day, weekday, months.max_safe_day())?;
     let every_hour = hour.every(0, 23);
     // At set times of the day: "Weekdays at 09:00".
     if let Some(at) = minute.single()
@@ -246,7 +360,7 @@ pub fn cadence(expression: &str) -> Option<String> {
             .into_iter()
             .map(|hour| clock(hour, at))
             .collect::<Vec<_>>();
-        return Some(format!("{} at {}", days.leading(), join_and(&times)));
+        return Some(format!("{} at {}", days.leading(&months), join_and(&times)));
     }
     // How often within the hours it runs: "Every 30 min".
     let gap = minute.even(60)?;
@@ -260,7 +374,7 @@ pub fn cadence(expression: &str) -> Option<String> {
         (gap, _) => Some(format!("Every {gap} min")),
     };
     if every_hour {
-        return Some(format!("{}{}", often(false)?, days.trailing()));
+        return Some(format!("{}{}", often(false)?, days.trailing(&months)));
     }
     // Every few hours: "Every 2 h at :15".
     if let Some(gap) = hour.even(24)
@@ -270,7 +384,7 @@ pub fn cadence(expression: &str) -> Option<String> {
             0 => format!("Every {gap} h"),
             at => format!("Every {gap} h at :{at:02}"),
         };
-        return Some(format!("{often}{}", days.trailing()));
+        return Some(format!("{often}{}", days.trailing(&months)));
     }
     // Within a span of hours: "Every 15 min from 09:00 to 17:45".
     let (first, last) = hour.span()?;
@@ -280,7 +394,7 @@ pub fn cadence(expression: &str) -> Option<String> {
         often(true)?,
         clock(first, *minutes.first()?),
         clock(last, *minutes.last()?),
-        days.trailing()
+        days.trailing(&months)
     ))
 }
 
@@ -320,6 +434,32 @@ mod tests {
             ("0 9 1 * *", "Monthly on the 1st at 09:00"),
             ("0 9 22 * *", "Monthly on the 22nd at 09:00"),
             ("0 9 13 * *", "Monthly on the 13th at 09:00"),
+            ("0 9 1,15 * *", "Monthly on the 1st and 15th at 09:00"),
+            (
+                "0 9 1,10,20 * *",
+                "Monthly on the 1st, 10th and 20th at 09:00",
+            ),
+            (
+                "0 * 1,15 * *",
+                "Every hour on the 1st and 15th of each month",
+            ),
+            ("0 9 1 1 *", "Every Jan 1 at 09:00"),
+            ("@yearly", "Every Jan 1 at 00:00"),
+            ("@annually", "Every Jan 1 at 00:00"),
+            ("0 9 31 1 *", "Every Jan 31 at 09:00"),
+            ("0 * 1 1 *", "Every hour on Jan 1"),
+            (
+                "0 9 1 1,4,7,10 *",
+                "On the 1st of Jan, Apr, Jul and Oct at 09:00",
+            ),
+            (
+                "0 9 1,15 jan-mar *",
+                "On the 1st and 15th of Jan–Mar at 09:00",
+            ),
+            ("0 9 * jan-mar *", "Every day in Jan–Mar at 09:00"),
+            ("0 9 * jan-mar 1-5", "Weekdays in Jan–Mar at 09:00"),
+            ("*/15 * * jan-mar *", "Every 15 min in Jan–Mar"),
+            ("0 * * 1,7 1-5", "Every hour on weekdays in Jan and Jul"),
             (
                 "*/15 9-17 * * 1-5",
                 "Every 15 min from 09:00 to 17:45 on weekdays",
@@ -338,17 +478,17 @@ mod tests {
     #[test]
     fn an_expression_with_no_short_wording_has_none() {
         for expression in [
-            // Some months only.
-            "0 9 1 1 *",
-            "0 9 * jan-mar *",
             // Both day fields: either matches.
             "0 9 1 * 1",
             "0 9 1-31 * 1",
-            // A day some months lack.
+            // A day some matched months lack.
             "0 9 31 * *",
             "0 9 29 * *",
-            // Several days of the month.
-            "0 9 1,15 * *",
+            "0 9 29 2 *",
+            "0 9 31 4 *",
+            // Many scattered days of the month or months.
+            "0 9 1,2,3,4,5 * *",
+            "0 9 * 1,3,5,7,9 *",
             // Irregular minutes.
             "1,2 * * * *",
             "0,10,45 * * * *",
