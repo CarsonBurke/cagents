@@ -366,11 +366,7 @@ impl Reservation {
         removing: bool,
         patience: std::time::Duration,
     ) -> Result<Self, ProtocolError> {
-        let gate = host
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .control_gate
-            .clone();
+        let gate = Arc::clone(host.control_gate());
         super::client::ensure_control_open(host)?;
         let map = host
             .lock()
@@ -761,11 +757,7 @@ impl Reservation {
         let Some(host) = self.host.upgrade() else {
             return false;
         };
-        let gate = host
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .control_gate
-            .clone();
+        let gate = Arc::clone(host.control_gate());
         drop(host);
         gate.exclusive_when_free_until(deadline).is_some()
     }
@@ -895,11 +887,7 @@ impl Reservation {
         }
         let mut updated = (**original).clone();
         updated.homes[index] = actual;
-        let gate = host
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .control_gate
-            .clone();
+        let gate = Arc::clone(host.control_gate());
         let writer = gate
             .try_exclusive()
             .ok_or_else(|| crate::account::home::EnrollmentRefused::Busy.into_error())?;

@@ -122,13 +122,7 @@ impl Drop for ReservationGuard {
 /// Ends `run`'s reservation: its conversation now counts for itself, or
 /// it never started.
 pub(in crate::host) fn release_run(host: &SharedHost, run: RunId) {
-    let shared = Arc::clone(
-        &host
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .account_reservations,
-    );
-    shared
+    host.account_reservations()
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .entries

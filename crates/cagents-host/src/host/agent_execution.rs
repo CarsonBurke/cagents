@@ -385,12 +385,7 @@ pub(super) fn spawn<E: From<AcceptanceError>>(
     // Choosing and reserving an account is one step, so launches made
     // together see each other's reservations. Even an explicit account is
     // reserved: its work counts against the account's other launches.
-    let reservations = Arc::clone(
-        &host
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .account_reservations,
-    );
+    let reservations = Arc::clone(host.account_reservations());
     let accounts = account_selection::AccountSelection::installation().map_err(invalid)?;
     let mut routing = account_selection::Routing::lock(&reservations);
     let accounts = accounts.with_load(host, &mut routing);

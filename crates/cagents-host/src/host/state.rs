@@ -98,6 +98,9 @@ pub(crate) struct HostLock {
     phone_watch: Arc<super::notifications::phone_watch::PhoneWatch>,
     mail_posted: Arc<super::model::MailPosted>,
     tally_updates: Arc<tokio::sync::Notify>,
+    control_gate: Arc<super::control_gate::ControlGate>,
+    account_reservations: super::agent_execution::account_selection::SharedReservations,
+    agent_activity_wake: Arc<super::activity::Wake>,
 }
 
 impl HostLock {
@@ -110,6 +113,9 @@ impl HostLock {
         let phone_watch = Arc::clone(&state.phone_watch);
         let mail_posted = Arc::clone(&state.mail_posted);
         let tally_updates = Arc::clone(&state.tally_updates);
+        let control_gate = Arc::clone(&state.control_gate);
+        let account_reservations = Arc::clone(&state.account_reservations);
+        let agent_activity_wake = Arc::clone(&state.agent_activity_wake);
         Self {
             state: Arc::new(super::lock::HostMutex::new(state)),
             proof,
@@ -120,6 +126,9 @@ impl HostLock {
             phone_watch,
             mail_posted,
             tally_updates,
+            control_gate,
+            account_reservations,
+            agent_activity_wake,
         }
     }
 
@@ -164,6 +173,20 @@ impl HostLock {
 
     pub(in crate::host) fn tally_updates(&self) -> &Arc<tokio::sync::Notify> {
         &self.tally_updates
+    }
+
+    pub(in crate::host) fn control_gate(&self) -> &Arc<super::control_gate::ControlGate> {
+        &self.control_gate
+    }
+
+    pub(in crate::host) fn account_reservations(
+        &self,
+    ) -> &super::agent_execution::account_selection::SharedReservations {
+        &self.account_reservations
+    }
+
+    pub(in crate::host) fn agent_activity_wake(&self) -> &Arc<super::activity::Wake> {
+        &self.agent_activity_wake
     }
 }
 
@@ -7618,12 +7641,7 @@ fn start_terminal_view_owned_reserved(
             },
         );
     }
-    let activity_wake = Arc::clone(
-        &shared
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .agent_activity_wake,
-    );
+    let activity_wake = Arc::clone(shared.agent_activity_wake());
     redraw_handle.set_agent_process_observer(move || activity_wake.notify());
     redraw_handle.set_event_observer(move |handle, event| {
         redraw.record_event(handle, event);

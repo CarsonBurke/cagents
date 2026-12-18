@@ -796,7 +796,7 @@ fn serve_connection_inner<R: Into<crate::terminal_ipc::PreparedResponse>>(
 pub(super) fn control_gate(host: &SharedHost) -> Arc<ControlGate> {
     // Never wait for admission while holding HostState: admitted operations
     // need to reacquire it after synchronous provider/PTY work.
-    Arc::clone(&host.lock().unwrap_or_else(|p| p.into_inner()).control_gate)
+    Arc::clone(host.control_gate())
 }
 
 pub(super) fn ensure_control_open(host: &SharedHost) -> Result<(), ProtocolError> {

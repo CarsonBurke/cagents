@@ -249,11 +249,7 @@ impl Handle {
     }
 
     fn tick_under_control(&self, host: &SharedHost) -> Result<Option<Duration>, String> {
-        let control = host
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .control_gate
-            .clone();
+        let control = Arc::clone(host.control_gate());
         let retry = if self.0.watching.load(Ordering::Acquire) {
             Duration::from_millis(250)
         } else {
