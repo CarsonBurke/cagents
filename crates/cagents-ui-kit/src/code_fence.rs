@@ -497,6 +497,40 @@ pub fn parse(source: &str) -> Arc<[markdown::Item]> {
     markdown::parse_with_raw_code(source).collect()
 }
 
+/// Parses Markdown for custom code-fence rendering and records each top-level
+/// item's inclusive 1-based source line range (`start..=end`), for aligning
+/// Markdown Edit and Preview scroll positions (#7819).
+pub fn parse_with_lines(
+    source: &str,
+) -> (Arc<[markdown::Item]>, Arc<[std::ops::RangeInclusive<u32>]>) {
+    let mut line_starts = vec![0usize];
+    for (index, byte) in source.bytes().enumerate() {
+        if byte == b'\n' {
+            line_starts.push(index + 1);
+        }
+    }
+    let line_of = |offset: usize| -> u32 {
+        let one_based = line_starts.partition_point(|&start| start <= offset);
+        u32::try_from(one_based.max(1)).unwrap_or(u32::MAX)
+    };
+    let mut items = Vec::new();
+    let mut lines = Vec::new();
+    for (item, range) in markdown::parse_with_raw_code_and_ranges(source) {
+        let start = line_of(range.start);
+        // Trim trailing newlines so a block ending with `\n` ends on its last
+        // content line rather than the blank line beneath it.
+        let mut end_offset = range.end;
+        let bytes = source.as_bytes();
+        while end_offset > range.start && matches!(bytes.get(end_offset - 1), Some(b'\n' | b'\r')) {
+            end_offset -= 1;
+        }
+        let end = line_of(end_offset.saturating_sub(1).max(range.start)).max(start);
+        items.push(item);
+        lines.push(start..=end);
+    }
+    (Arc::from(items), Arc::from(lines))
+}
+
 /// Draws Markdown whose fences are `fences`, its text selectable and
 /// copyable as one document (see [`text_selection::scope`]).
 pub fn view<'a>(
@@ -1033,5 +1067,13 @@ mod tests {
         assert_eq!(second_bulk.highlighted_blocks(), 1);
         assert!(publications.try_recv().is_err());
         drive.abort();
+    }
+
+    #[test]
+    fn parse_with_lines_maps_top_level_markdown_blocks_to_source_lines() {
+        let source = "# Section 1\n\nIntro line one\nintro line two.\n\n```rust\nlet x = 1;\nlet y = 2;\n```\n\n## Section 2\r\n\r\n- item a\r\n- item b\r\n";
+        let (items, lines) = parse_with_lines(source);
+        assert_eq!(items.len(), lines.len());
+        assert_eq!(lines.as_ref(), &[1..=1, 3..=4, 6..=9, 11..=11, 13..=14]);
     }
 }

@@ -142,6 +142,7 @@ impl RepositoryRuntime {
             diff_viewport_height: Cell::new(0.0),
             preview_scroll_id: widget::Id::new(format!("repository.preview.{identity}")),
             preview_scroll_seen: Cell::new(None),
+            preview_block_bounds: std::cell::RefCell::new(Vec::new()),
             preview_find: preview_find::PreviewFind::default(),
             preview_find_reveal: preview_find::Reveal::Nothing,
             preview_find_target: widget::Id::new(format!("repository.preview.find.{identity}")),

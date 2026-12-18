@@ -52,6 +52,7 @@ impl EditorDocument {
             // Source editing does not consume the preview AST. Parse only
             // when preview is first mounted, alongside its text snapshot.
             markdown_items: Arc::default(),
+            markdown_item_lines: Arc::default(),
             markdown_stale: true,
             fences: crate::code_fence::Fences::default(),
             preview_text: String::new(),
@@ -1137,11 +1138,14 @@ impl EditorDocument {
         self.sync_language();
         if std::mem::take(&mut self.markdown_stale) {
             self.preview_text = self.content.text();
-            self.markdown_items = if self.markdown {
-                crate::code_fence::parse(&self.preview_text)
+            if self.markdown {
+                let (items, lines) = crate::code_fence::parse_with_lines(&self.preview_text);
+                self.markdown_items = items;
+                self.markdown_item_lines = lines;
             } else {
-                Arc::default()
-            };
+                self.markdown_items = Arc::default();
+                self.markdown_item_lines = Arc::default();
+            }
             self.preview_generation = preview_find::next_generation();
         } else if self.fences.theme() == Some(theme) && !self.fences.was_evicted() {
             return;

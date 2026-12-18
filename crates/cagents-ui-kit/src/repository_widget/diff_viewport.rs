@@ -872,6 +872,74 @@ impl RepositoryRuntime {
         }
     }
 
+    /// Maps the top visible editor source line to the corresponding rendered
+    /// Markdown preview block and fraction within it, returning a scroll task
+    /// when a matching block exists (#7819).
+    pub(super) fn align_preview_to_editor(&self, card: CardId) -> Option<Task<RepositoryAction>> {
+        let DocumentState::Editable(document) = &self.document else {
+            return None;
+        };
+        if !document.markdown || document.markdown_item_lines.is_empty() {
+            return None;
+        }
+        let source_line = self.source_for_editor_line(self.viewports.editor.line);
+        let (index, fraction) =
+            preview_block_for_source_line(&document.markdown_item_lines, source_line)?;
+        Some(crate::markdown_links::scroll_to_item_fraction(
+            self.preview_scroll_id.clone(),
+            crate::markdown_links::heading_id(card, index),
+            fraction,
+        ))
+    }
+
+    /// Aligns the editor viewport (and moves an off-screen caret on screen) to
+    /// the top visible rendered Markdown preview block when returning from a
+    /// laid-out, scrolled Preview (#7819). Returns `true` when aligned.
+    pub(super) fn align_editor_to_preview(&mut self) -> bool {
+        let Some(scroll_y) = self.preview_scroll_seen.get() else {
+            return false;
+        };
+        let source_line = {
+            let DocumentState::Editable(document) = &self.document else {
+                return false;
+            };
+            if !document.markdown || document.markdown_item_lines.is_empty() {
+                return false;
+            }
+            let bounds = self.preview_block_bounds.borrow();
+            let Some((index, fraction)) = preview_block_at_offset(&bounds, scroll_y) else {
+                return false;
+            };
+            source_line_for_preview_block(&document.markdown_item_lines, index, fraction)
+        };
+        let Some(source_line) = source_line else {
+            return false;
+        };
+        let editor_line = self.editor_line_for_source(source_line);
+        self.viewports.editor = text_editor::ScrollPosition {
+            line: editor_line,
+            vertical: 0.0,
+            horizontal: 0.0,
+        };
+        self.viewports.editor_moved = false;
+        self.move_cursor_to(LspPosition::new(source_line.saturating_sub(1), 0));
+        true
+    }
+
+    /// Ensures the editor caret is not stranded above the visible viewport
+    /// after switching into Edit mode (#7819).
+    pub(super) fn ensure_caret_on_screen(&mut self) {
+        let top_line = self.viewports.editor.line;
+        let caret_above = match &self.document {
+            DocumentState::Editable(document) => document.content.cursor().position.line < top_line,
+            _ => false,
+        };
+        if caret_above {
+            let source_line = self.source_for_editor_line(top_line);
+            self.move_cursor_to(LspPosition::new(source_line.saturating_sub(1), 0));
+        }
+    }
+
     pub(super) fn set_surface_mode(&mut self, surface: SourceSurface, mode: MarkdownMode) {
         let was_preview = self.source_surface == SourceSurface::Editor
             && self.markdown_mode == MarkdownMode::Preview;
@@ -881,6 +949,9 @@ impl RepositoryRuntime {
         }
         if was_preview != will_be_preview {
             self.preview_scroll_seen.set(None);
+            if !will_be_preview {
+                self.preview_block_bounds.borrow_mut().clear();
+            }
         }
         let was_diff = self.source_surface == SourceSurface::Diff;
         let will_be_diff = surface == SourceSurface::Diff;
@@ -1221,4 +1292,70 @@ impl RepositoryRuntime {
         self.capture_diff_viewport();
         self.restore_visible_scroll()
     }
+}
+
+/// Maps a 1-based source line to `(item_index, fraction_within_item)` in the
+/// parsed top-level Markdown item ranges (#7819).
+pub(super) fn preview_block_for_source_line(
+    item_lines: &[std::ops::RangeInclusive<u32>],
+    source_line: u32,
+) -> Option<(usize, f32)> {
+    if item_lines.is_empty() {
+        return None;
+    }
+    for (index, range) in item_lines.iter().enumerate() {
+        let start = *range.start();
+        let end = *range.end();
+        if source_line < start {
+            // Blank line or gap right above this block: land at the block's top.
+            return Some((index, 0.0));
+        }
+        if source_line <= end {
+            let span = end.saturating_sub(start).saturating_add(1);
+            let fraction = if span <= 1 {
+                0.0
+            } else {
+                (source_line - start) as f32 / span as f32
+            };
+            return Some((index, fraction.clamp(0.0, 1.0)));
+        }
+    }
+    // Past the last block (e.g. trailing blank lines): show the last block.
+    Some((item_lines.len() - 1, 0.0))
+}
+
+/// Finds the top visible preview block and vertical fraction within it for a
+/// scrollable content offset `scroll_y` (#7819).
+pub(super) fn preview_block_at_offset(
+    bounds: &[(f32, f32)],
+    scroll_y: f32,
+) -> Option<(usize, f32)> {
+    if bounds.is_empty() {
+        return None;
+    }
+    let index = bounds
+        .iter()
+        .position(|&(top, height)| top + height > scroll_y)
+        .unwrap_or(bounds.len() - 1);
+    let (top, height) = bounds[index];
+    let fraction = if height > 0.0 {
+        ((scroll_y - top) / height).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    Some((index, fraction))
+}
+
+/// Maps `(block_index, fraction_within_block)` back to a 1-based source line
+/// (#7819).
+pub(super) fn source_line_for_preview_block(
+    item_lines: &[std::ops::RangeInclusive<u32>],
+    block_index: usize,
+    fraction: f32,
+) -> Option<u32> {
+    let range = item_lines.get(block_index)?;
+    let start = *range.start();
+    let span = range.end().saturating_sub(start);
+    let offset = (span as f32 * fraction.clamp(0.0, 1.0)).round() as u32;
+    Some(start.saturating_add(offset))
 }

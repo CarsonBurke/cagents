@@ -1809,34 +1809,37 @@ pub(super) fn editable_document_view<'a>(
                 }))
                 .into()
             } else {
-                widget::column::with_children(
-                    document
-                        .markdown_items
-                        .iter()
-                        .enumerate()
-                        .map(|(index, item)| {
-                            let content = markdown::item(
-                                &preview::Viewer {
-                                    diagrams: &document.diagrams,
-                                    loading: document.diagram_pending.is_some(),
-                                    fences: &document.fences,
-                                    find,
-                                    find_target: &runtime.preview_find_target,
-                                    fence_scroll: &runtime.preview_fence_scroll,
-                                },
-                                settings,
-                                item,
-                                index,
-                            )
-                            .map(move |uri| RepositoryAction::MarkdownLink { card, uri });
-                            widget::container(content)
-                                .id(crate::markdown_links::heading_id(card, index))
-                                .into()
-                        })
-                        .collect::<Vec<_>>(),
+                crate::interaction::track_child_y_bounds(
+                    widget::column::with_children(
+                        document
+                            .markdown_items
+                            .iter()
+                            .enumerate()
+                            .map(|(index, item)| {
+                                let content = markdown::item(
+                                    &preview::Viewer {
+                                        diagrams: &document.diagrams,
+                                        loading: document.diagram_pending.is_some(),
+                                        fences: &document.fences,
+                                        find,
+                                        find_target: &runtime.preview_find_target,
+                                        fence_scroll: &runtime.preview_fence_scroll,
+                                    },
+                                    settings,
+                                    item,
+                                    index,
+                                )
+                                .map(move |uri| RepositoryAction::MarkdownLink { card, uri });
+                                widget::container(content)
+                                    .id(crate::markdown_links::heading_id(card, index))
+                                    .into()
+                            })
+                            .collect::<Vec<_>>(),
+                    )
+                    .spacing(settings.spacing.0),
+                    space::XL,
+                    &runtime.preview_block_bounds,
                 )
-                .spacing(settings.spacing.0)
-                .into()
             })
             .padding(space::XL)
             .width(Length::Fill)

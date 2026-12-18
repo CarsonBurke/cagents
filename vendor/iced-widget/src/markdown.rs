@@ -433,6 +433,23 @@ pub fn parse_with_raw_code(markdown: &str) -> impl Iterator<Item = Item> + '_ {
         .map(|(item, _source, _broken_links)| item)
 }
 
+/// Like [`parse_with_raw_code`], returning each top-level [`Item`] paired with
+/// its byte range in `markdown` so callers can map preview blocks back to
+/// source lines.
+pub fn parse_with_raw_code_and_ranges(
+    markdown: &str,
+) -> impl Iterator<Item = (Item, Range<usize>)> + '_ {
+    let base = markdown.as_ptr() as usize;
+    let total = markdown.len();
+    parse_with(State::default(), markdown, false).map(
+        move |(item, source, _broken_links)| {
+            let start = (source.as_ptr() as usize).saturating_sub(base);
+            let end = start.saturating_add(source.len()).min(total);
+            (item, start..end)
+        },
+    )
+}
+
 #[derive(Debug, Default)]
 struct State {
     leftover: String,
