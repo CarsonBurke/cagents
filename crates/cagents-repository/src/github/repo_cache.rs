@@ -3,7 +3,7 @@
 //! Shared across `cagentsd` (Work board) and every `cagents-ui` window via
 //! `polling::shared_root()` so multiple processes polling the same checkouts
 //! do not repeat identical GraphQL repository-resolution queries.
-use super::GitHubRepoKey;
+use super::{GitHubRepoKey, SidebarListing};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -23,14 +23,32 @@ use std::{
 
 const CACHE_FILE: &str = "repo-resolutions.json";
 const LOCK_FILE: &str = "repo-resolutions.lock";
+const LISTING_CACHE_FILE: &str = "sidebar-listings.json";
+const LISTING_LOCK_FILE: &str = "sidebar-listings.lock";
 const FORMAT_VERSION: u32 = 1;
 const MAX_ENTRIES: usize = 256;
 const MAX_CACHE_BYTES: u64 = 128 * 1024;
+const MAX_LISTING_ENTRIES: usize = 64;
+const MAX_LISTING_CACHE_BYTES: u64 = 2 * 1024 * 1024;
 
 #[derive(Serialize, Deserialize)]
 struct DiskCache {
     version: u32,
     entries: BTreeMap<String, CachedResolution>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct ListingDiskCache {
+    version: u32,
+    entries: BTreeMap<String, CachedSidebarListing>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct CachedSidebarListing {
+    pub(super) listed_at: u64,
+    pub(super) etag: Option<String>,
+    pub(super) settling: bool,
+    pub(super) listed: SidebarListing,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -42,9 +60,9 @@ struct CachedResolution {
 struct CacheLock(File);
 
 impl CacheLock {
-    fn acquire(root: &Path, operation: libc::c_int) -> io::Result<Self> {
+    fn acquire(root: &Path, lock_file: &str, operation: libc::c_int) -> io::Result<Self> {
         crate::github_status::private_directory(root)?;
-        let lock_path = root.join(LOCK_FILE);
+        let lock_path = root.join(lock_file);
         let file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -175,7 +193,7 @@ pub(super) fn lookup(root: &Path, key: &str, now_unix: u64) -> Option<(GitHubRep
     if !path.exists() {
         return None;
     }
-    let _lock = CacheLock::acquire(root, libc::LOCK_SH).ok()?;
+    let _lock = CacheLock::acquire(root, LOCK_FILE, libc::LOCK_SH).ok()?;
     let cache = read_disk_cache(&path)?;
     let entry = cache.entries.get(key)?;
     (entry.expires_at > now_unix).then(|| (entry.key.clone(), entry.expires_at))
@@ -190,7 +208,7 @@ pub(super) fn record(
     now_unix: u64,
     expires_at: u64,
 ) -> io::Result<()> {
-    let _lock = CacheLock::acquire(root, libc::LOCK_EX)?;
+    let _lock = CacheLock::acquire(root, LOCK_FILE, libc::LOCK_EX)?;
     let path = root.join(CACHE_FILE);
     let mut entries = read_disk_cache(&path)
         .map(|cache| cache.entries)
@@ -223,6 +241,133 @@ pub(super) fn record(
     }
     let mut temp = tempfile::Builder::new()
         .prefix(".repo-resolutions.")
+        .tempfile_in(root)?;
+    temp.as_file()
+        .set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    temp.write_all(&payload)?;
+    temp.flush()?;
+    temp.persist(&path).map_err(|error| error.error)?;
+    Ok(())
+}
+
+/// Computes an opaque SHA-256 key over credential fingerprint and repository
+/// identity for sharing sidebar ETag + PR listings across windows.
+pub(super) fn listing_fingerprint(credential: &str, repository: &GitHubRepoKey) -> String {
+    let mut hasher = Sha256::new();
+    update_bytes(&mut hasher, b"cagents-sidebar-listing-v1");
+    update_bytes(&mut hasher, credential.as_bytes());
+    update_bytes(&mut hasher, repository.host.as_bytes());
+    update_opt_str(
+        &mut hasher,
+        repository.port.map(|p| p.to_string()).as_deref(),
+    );
+    update_bytes(&mut hasher, repository.owner.as_bytes());
+    update_bytes(&mut hasher, repository.name.as_bytes());
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
+}
+
+fn read_listing_disk_cache(path: &Path) -> Option<ListingDiskCache> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+        .ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() > MAX_LISTING_CACHE_BYTES {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_LISTING_CACHE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MAX_LISTING_CACHE_BYTES {
+        return None;
+    }
+    let cache = serde_json::from_slice::<ListingDiskCache>(&bytes).ok()?;
+    (cache.version == FORMAT_VERSION).then_some(cache)
+}
+
+/// Looks up a shared sidebar ETag + listing written by another window or
+/// earlier run, if younger than `max_age_secs`.
+pub(super) fn lookup_listing(
+    root: &Path,
+    key: &str,
+    now_unix: u64,
+    max_age_secs: u64,
+) -> Option<CachedSidebarListing> {
+    let path = root.join(LISTING_CACHE_FILE);
+    if !path.exists() {
+        return None;
+    }
+    let _lock = CacheLock::acquire(root, LISTING_LOCK_FILE, libc::LOCK_SH).ok()?;
+    let cache = read_listing_disk_cache(&path)?;
+    let entry = cache.entries.get(key)?;
+    (now_unix.saturating_sub(entry.listed_at) < max_age_secs).then(|| entry.clone())
+}
+
+/// Persists a sidebar ETag + listing into `root`, pruning stale entries and
+/// keeping the shared cache bounded to [`MAX_LISTING_ENTRIES`] and
+/// [`MAX_LISTING_CACHE_BYTES`].
+pub(super) fn record_listing(
+    root: &Path,
+    key: String,
+    entry: CachedSidebarListing,
+    now_unix: u64,
+    max_age_secs: u64,
+) -> io::Result<()> {
+    let _lock = CacheLock::acquire(root, LISTING_LOCK_FILE, libc::LOCK_EX)?;
+    let path = root.join(LISTING_CACHE_FILE);
+    let mut entries = read_listing_disk_cache(&path)
+        .map(|cache| cache.entries)
+        .unwrap_or_default();
+    entries.retain(|_, existing| now_unix.saturating_sub(existing.listed_at) < max_age_secs);
+    // Keep newer concurrent writes intact if another window finished later.
+    let keep_existing = entries
+        .get(&key)
+        .is_some_and(|existing| existing.listed_at > entry.listed_at);
+    if !keep_existing {
+        entries.insert(key, entry);
+    }
+    let evict_oldest = |map: &mut BTreeMap<String, CachedSidebarListing>| -> bool {
+        let Some(oldest) = map
+            .iter()
+            .min_by_key(|(_, item)| item.listed_at)
+            .map(|(k, _)| k.clone())
+        else {
+            return false;
+        };
+        map.remove(&oldest);
+        true
+    };
+    while entries.len() > MAX_LISTING_ENTRIES {
+        if !evict_oldest(&mut entries) {
+            break;
+        }
+    }
+    let payload = loop {
+        let bytes = serde_json::to_vec(&ListingDiskCache {
+            version: FORMAT_VERSION,
+            entries: entries.clone(),
+        })
+        .map_err(io::Error::other)?;
+        if bytes.len() as u64 <= MAX_LISTING_CACHE_BYTES || entries.len() <= 1 {
+            break bytes;
+        }
+        if !evict_oldest(&mut entries) {
+            break bytes;
+        }
+    };
+    if payload.len() as u64 > MAX_LISTING_CACHE_BYTES {
+        return Ok(());
+    }
+    let mut temp = tempfile::Builder::new()
+        .prefix(".sidebar-listings.")
         .tempfile_in(root)?;
     temp.as_file()
         .set_permissions(std::fs::Permissions::from_mode(0o600))?;
@@ -295,5 +440,46 @@ mod tests {
         record(&root, "fp-b".into(), &b, 100, 2_000).unwrap();
         assert_eq!(lookup(&root, "fp-a", 150), Some((a, 1_000)));
         assert_eq!(lookup(&root, "fp-b", 150), Some((b, 2_000)));
+    }
+
+    #[test]
+    fn shared_sidebar_listing_cache_round_trips_expires_and_keeps_newer_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("gh-cache");
+        let repo = GitHubRepoKey::new("github.com", None, "owner", "repo").unwrap();
+        let fp = listing_fingerprint("cred-a", &repo);
+        let newer = CachedSidebarListing {
+            listed_at: 200,
+            etag: Some("W/\"2\"".into()),
+            settling: false,
+            listed: SidebarListing {
+                pull_requests: Vec::new(),
+                read: None,
+            },
+        };
+        let stale = CachedSidebarListing {
+            listed_at: 150,
+            etag: Some("W/\"1\"".into()),
+            settling: false,
+            listed: SidebarListing {
+                pull_requests: Vec::new(),
+                read: None,
+            },
+        };
+        record_listing(&root, fp.clone(), newer, 200, 3_600).unwrap();
+        record_listing(&root, fp.clone(), stale, 210, 3_600).unwrap();
+        assert_eq!(
+            std::fs::metadata(root.join(LISTING_CACHE_FILE))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        let loaded = lookup_listing(&root, &fp, 300, 3_600).unwrap();
+        assert_eq!(loaded.etag.as_deref(), Some("W/\"2\""));
+        assert_eq!(loaded.listed_at, 200);
+        // Expired once max_age_secs elapses.
+        assert!(lookup_listing(&root, &fp, 3_800, 3_600).is_none());
     }
 }

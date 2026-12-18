@@ -30,7 +30,7 @@ struct Listing {
 }
 
 /// A repository's pull requests as the sidebar reads them.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SidebarListing {
     pub pull_requests: Vec<PullRequest>,
     /// When and as whom they were read, unless the account changed meanwhile.
@@ -494,6 +494,33 @@ impl<E: ProcessExecutor> GitHubService<E> {
                 None => (ProbeState::Unknown, None),
             }
         };
+        let (previous_probe, current) = if matches!(previous_probe, ProbeState::Unknown)
+            && !cancellation.is_cancelled()
+            && let (Some(credential), Some(root)) = (key.0.as_deref(), polling::shared_root())
+        {
+            let now_unix = polling::now();
+            let disk_key = repo_cache::listing_fingerprint(credential, repository);
+            if let Some(cached) =
+                repo_cache::lookup_listing(&root, &disk_key, now_unix, REPOSITORY_FOR.as_secs())
+            {
+                let age = Duration::from_secs(now_unix.saturating_sub(cached.listed_at));
+                let at = Instant::now().checked_sub(age).unwrap_or_else(Instant::now);
+                let probe = ProbeState::from_etag(cached.etag.clone());
+                let usable = (reuse && age < RELIST_AFTER && !cached.settling)
+                    .then(|| cached.listed.clone());
+                lock(&LISTINGS).read.entry(key.clone()).or_insert(Listing {
+                    at,
+                    etag: cached.etag,
+                    settling: cached.settling,
+                    listed: cached.listed,
+                });
+                (probe, usable)
+            } else {
+                (previous_probe, current)
+            }
+        } else {
+            (previous_probe, current)
+        };
         let path = issues_probe_path(repository, None, 1);
         let (etag, answered) = match self.probe_conditional(
             repository,
@@ -543,23 +570,54 @@ impl<E: ProcessExecutor> GitHubService<E> {
         let switched = crate::github_status::credential_fingerprint().ok() != validator.key.0;
         let read = (validator.key.0.as_deref().filter(|_| !switched))
             .map(|credential| crate::work::Read::new(credential, at_unix_ms));
-        let mut listings = lock(&LISTINGS);
-        listings
-            .read
-            .retain(|_, listing| listing.at.elapsed() < REPOSITORY_FOR);
-        listings.refused.retain(|_, at| at.elapsed() < REFUSED_FOR);
-        if !switched {
-            listings.read.insert(
-                validator.key,
-                Listing {
-                    at,
-                    etag: validator.etag,
-                    settling,
-                    listed: SidebarListing {
-                        pull_requests: pull_requests.clone(),
-                        read,
+        let shared_write = (!switched)
+            .then(|| {
+                let credential = validator.key.0.as_deref()?;
+                let root = polling::shared_root()?;
+                Some((
+                    root,
+                    repo_cache::listing_fingerprint(credential, &validator.key.1),
+                    repo_cache::CachedSidebarListing {
+                        listed_at: polling::now(),
+                        etag: validator.etag.clone(),
+                        settling,
+                        listed: SidebarListing {
+                            pull_requests: pull_requests.clone(),
+                            read,
+                        },
                     },
-                },
+                ))
+            })
+            .flatten();
+        {
+            let mut listings = lock(&LISTINGS);
+            listings
+                .read
+                .retain(|_, listing| listing.at.elapsed() < REPOSITORY_FOR);
+            listings.refused.retain(|_, at| at.elapsed() < REFUSED_FOR);
+            if !switched {
+                listings.read.insert(
+                    validator.key,
+                    Listing {
+                        at,
+                        etag: validator.etag,
+                        settling,
+                        listed: SidebarListing {
+                            pull_requests: pull_requests.clone(),
+                            read,
+                        },
+                    },
+                );
+            }
+        }
+        if let Some((root, disk_key, cached)) = shared_write {
+            let now_unix = cached.listed_at;
+            let _ = repo_cache::record_listing(
+                &root,
+                disk_key,
+                cached,
+                now_unix,
+                REPOSITORY_FOR.as_secs(),
             );
         }
         Ok(SidebarListing {
@@ -1090,5 +1148,55 @@ mod tests {
             std::mem::take(&mut *forge.calls.lock().unwrap()),
             ["resolve"]
         );
+    }
+
+    #[test]
+    fn cross_process_sidebar_listing_cache_revalidates_with_304_without_graphql() {
+        let dir = tempfile::tempdir().unwrap();
+        let previous = polling::set_test_shared_root(Some(dir.path().join("gh-cache")));
+        struct Restore(Option<PathBuf>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                polling::set_test_shared_root(self.0.take());
+            }
+        }
+        let _restore = Restore(previous);
+
+        let forge = Forge::owned_by("shared-listing");
+        let service = GitHubService::new("gh", forge.clone());
+        let cancellation = CancellationToken::new();
+        let checkout = Path::new("/shared-listing/checkout");
+        let remotes = [crate::git::RemoteRecord {
+            name: "origin".into(),
+            fetch_url: Some("https://github.com/shared-listing/repo.git".into()),
+            push_url: None,
+            gh_resolved: None,
+        }];
+
+        // First window fetches resolution, probe, and GraphQL listing.
+        let first = service.read_repository(checkout, &remotes, false, &cancellation);
+        assert!(matches!(
+            first.availability,
+            GitHubAvailability::Ready { .. }
+        ));
+        assert_eq!(
+            std::mem::take(&mut *forge.calls.lock().unwrap()),
+            ["resolve", "probe", "listing"]
+        );
+
+        // Simulate a cold second window by clearing both in-memory caches.
+        lock(&REPOSITORIES).remove(&(checkout.to_path_buf(), false));
+        let repo_key = first.resolved.unwrap().0;
+        let cred = crate::github_status::credential_fingerprint().ok();
+        lock(&LISTINGS).read.remove(&(cred, repo_key));
+
+        // Second window reuses cached resolution and revalidates via free 304
+        // Not Modified probe — zero GraphQL `resolve` or `listing` calls!
+        let second = service.read_repository(checkout, &remotes, true, &cancellation);
+        assert!(matches!(
+            second.availability,
+            GitHubAvailability::Ready { .. }
+        ));
+        assert_eq!(std::mem::take(&mut *forge.calls.lock().unwrap()), ["probe"]);
     }
 }
