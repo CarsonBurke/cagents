@@ -374,7 +374,7 @@ pub fn poll(
         |validator, lease| {
             GitHubService::new("gh", Arc::new(FlightExecutor(lease))).revalidate(
                 repository,
-                &crate::github::sidebar::repository_probe_path(repository),
+                &crate::github::issues_probe_path(repository, None, 1),
                 validator,
                 cancellation,
             )
