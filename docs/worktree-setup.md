@@ -13,6 +13,8 @@ Inspect, trust, and prepare a worktree's setup from the command line (add
 `--json` for structured output):
 
 ```sh
+cagents work setup init                           # generate starter .cagents/worktree.toml from repo stack
+cagents work setup init --dry-run                 # preview generated .cagents/worktree.toml without writing
 cagents work setup show                           # inspect plan, SHA-256 fingerprint, and trust
 cagents work setup trust --fingerprint SHA256     # approve exact setup commands for this clone
 cagents work setup untrust                        # revoke recorded setup trust for this clone
@@ -21,6 +23,10 @@ cagents work setup run .worktrees/my-feature      # copy approved files and run 
 cagents work setup prepare .worktrees/my-feature --skip
 ```
 
+- `cagents work setup init` inspects the repository's primary checkout (dotenv
+  files, `mise.toml`, Node/pnpm/yarn/bun lockfiles, `uv.lock`) and writes a
+  commented starter `.cagents/worktree.toml`. Pass `--dry-run` to preview or
+  `--force` to overwrite an existing file.
 - `cagents work setup show` reads `.cagents/worktree.toml` from the repository's
   primary checkout (whether run from the primary checkout or a linked worktree).
 - `cagents work setup trust` writes the approved SHA-256 fingerprint to local

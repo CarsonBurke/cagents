@@ -51,7 +51,7 @@ pub enum WorkCommand {
         #[arg(long, value_name = "N", help = super::LIMIT_HELP)]
         limit: Option<usize>,
     },
-    /// Inspect, trust, untrust, prepare, or run a repository's `.cagents/worktree.toml` setup.
+    /// Inspect, initialize, trust, untrust, prepare, or run a repository's `.cagents/worktree.toml` setup.
     Setup {
         #[command(subcommand)]
         command: WorkSetupCommand,
@@ -60,6 +60,18 @@ pub enum WorkCommand {
 
 #[derive(Debug, Subcommand)]
 pub enum WorkSetupCommand {
+    /// Generate a starter `.cagents/worktree.toml` in the repository's primary checkout.
+    Init {
+        /// Repository or worktree path (default: current directory).
+        #[arg(long)]
+        project: Option<PathBuf>,
+        /// Overwrite an existing `.cagents/worktree.toml`.
+        #[arg(long)]
+        force: bool,
+        /// Print the generated `.cagents/worktree.toml` without writing it.
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Show the repository's `.cagents/worktree.toml` plan and whether it is trusted.
     Show {
         /// Repository or worktree path (default: current directory).

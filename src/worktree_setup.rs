@@ -887,6 +887,176 @@ fn prepare_with_checkpoints(
     Ok(result)
 }
 
+/// Generated `.cagents/worktree.toml` starter configuration inferred from a
+/// repository's primary checkout.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetupTemplate {
+    pub toml: String,
+    pub copy: Vec<String>,
+    pub setup: Vec<String>,
+    pub detected: Vec<String>,
+}
+
+fn has_regular_file(root: &Path, name: &str) -> bool {
+    fs::symlink_metadata(root.join(name))
+        .map(|metadata| metadata.file_type().is_file())
+        .unwrap_or(false)
+}
+
+fn has_dotenv_file(root: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(root) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            return false;
+        };
+        (name == ".env" || name.starts_with(".env."))
+            && !name.ends_with(".example")
+            && !name.ends_with(".sample")
+            && !name.ends_with(".template")
+            && entry
+                .file_type()
+                .map(|kind| kind.is_file())
+                .unwrap_or(false)
+    })
+}
+
+fn format_toml_string_array(items: &[String]) -> String {
+    let quoted: Vec<String> = items
+        .iter()
+        .map(|item| serde_json::to_string(item).unwrap_or_else(|_| format!("\"{item}\"")))
+        .collect();
+    format!("[{}]", quoted.join(", "))
+}
+
+/// Inspect `primary` and generate a starter `.cagents/worktree.toml` tailored
+/// to the repository's detected toolchain and local env files.
+pub fn generate_template(primary: &Path) -> SetupTemplate {
+    let mut detected = Vec::new();
+    let mut copy = Vec::new();
+    let mut setup = Vec::new();
+
+    if has_dotenv_file(primary) {
+        detected.push("dotenv".to_owned());
+        copy.push(".env".to_owned());
+        copy.push(".env.*".to_owned());
+    }
+    if has_regular_file(primary, "mise.toml") || has_regular_file(primary, ".mise.toml") {
+        detected.push("mise".to_owned());
+        setup.push("mise trust".to_owned());
+    }
+    if has_regular_file(primary, "pnpm-lock.yaml") {
+        detected.push("pnpm".to_owned());
+        setup.push("pnpm install --frozen-lockfile".to_owned());
+    } else if has_regular_file(primary, "yarn.lock") {
+        detected.push("yarn".to_owned());
+        setup.push("yarn install --frozen-lockfile".to_owned());
+    } else if has_regular_file(primary, "bun.lock") || has_regular_file(primary, "bun.lockb") {
+        detected.push("bun".to_owned());
+        setup.push("bun install --frozen-lockfile".to_owned());
+    } else if has_regular_file(primary, "package-lock.json") {
+        detected.push("npm".to_owned());
+        setup.push("npm ci".to_owned());
+    } else if has_regular_file(primary, "package.json") {
+        detected.push("node".to_owned());
+        setup.push("npm install".to_owned());
+    }
+    if has_regular_file(primary, "uv.lock") {
+        detected.push("uv".to_owned());
+        setup.push("uv sync".to_owned());
+    }
+
+    let mut lines = vec![
+        "# Worktree setup for linked checkouts created by cagents.".to_owned(),
+        "# Review this file, then approve setup commands with `cagents work setup trust`."
+            .to_owned(),
+        String::new(),
+    ];
+    if copy.is_empty() {
+        lines.push(
+            "# Untracked files copied from the primary checkout into new worktrees:".to_owned(),
+        );
+        lines.push("# copy = [\".env\", \".env.*\"]".to_owned());
+        lines.push("copy = []".to_owned());
+    } else {
+        lines.push(
+            "# Untracked files copied from the primary checkout into new worktrees:".to_owned(),
+        );
+        lines.push(format!("copy = {}", format_toml_string_array(&copy)));
+    }
+    lines.push(String::new());
+    if setup.is_empty() {
+        lines.push(
+            "# Shell commands run in order after copying (requires explicit trust):".to_owned(),
+        );
+        lines.push("# setup = [\"pnpm install\", \"mise trust\"]".to_owned());
+        lines.push("setup = []".to_owned());
+    } else {
+        lines.push(
+            "# Shell commands run in order after copying (requires explicit trust):".to_owned(),
+        );
+        lines.push(format!("setup = {}", format_toml_string_array(&setup)));
+    }
+    lines.push(String::new());
+
+    SetupTemplate {
+        toml: lines.join("\n"),
+        copy,
+        setup,
+        detected,
+    }
+}
+
+/// Write a generated `.cagents/worktree.toml` into `primary`, refusing
+/// symlinks and refusing to overwrite an existing config unless `force` is set.
+pub fn write_template(
+    primary: &Path,
+    template: &SetupTemplate,
+    force: bool,
+) -> Result<PathBuf, SetupError> {
+    let dir = primary.join(".cagents");
+    match fs::symlink_metadata(&dir) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() || !metadata.file_type().is_dir() {
+                return Err(error(format!(
+                    "{} must be a real directory, not a symlink or file",
+                    dir.display()
+                )));
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir(&dir).map_err(error)?;
+        }
+        Err(err) => return Err(error(err)),
+    }
+
+    let path = primary.join(CONFIG_PATH);
+    match fs::symlink_metadata(&path) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() {
+                return Err(error(format!(
+                    "{} must be a regular file, not a symlink",
+                    path.display()
+                )));
+            }
+            if !force {
+                return Err(error(format!(
+                    "{} already exists (pass --force to overwrite)",
+                    path.display()
+                )));
+            }
+            fs::write(&path, &template.toml).map_err(error)?;
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            fs::write(&path, &template.toml).map_err(error)?;
+        }
+        Err(err) => return Err(error(err)),
+    }
+    Ok(path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1950,5 +2120,54 @@ mod tests {
         fs::write(&external, "setup = 'false'").unwrap();
         symlink(&external, fixture.primary.join(CONFIG_PATH)).unwrap();
         assert!(load(&fixture.primary).is_err());
+    }
+
+    #[test]
+    fn generate_and_write_template_detects_stack_and_round_trips_through_load() {
+        let fixture = Fixture::new();
+        fs::write(fixture.primary.join(".env"), "SECRET=1\n").unwrap();
+        fs::write(fixture.primary.join("mise.toml"), "[tools]\n").unwrap();
+        fs::write(
+            fixture.primary.join("pnpm-lock.yaml"),
+            "lockfileVersion: '9.0'\n",
+        )
+        .unwrap();
+
+        let template = generate_template(&fixture.primary);
+        assert_eq!(template.detected, vec!["dotenv", "mise", "pnpm"]);
+        assert_eq!(template.copy, vec![".env", ".env.*"]);
+        assert_eq!(
+            template.setup,
+            vec!["mise trust", "pnpm install --frozen-lockfile"]
+        );
+
+        let written = write_template(&fixture.primary, &template, false).unwrap();
+        assert_eq!(written, fixture.primary.join(CONFIG_PATH));
+
+        // Second write without --force must fail; with --force must succeed.
+        assert!(write_template(&fixture.primary, &template, false).is_err());
+        assert!(write_template(&fixture.primary, &template, true).is_ok());
+
+        let loaded = load(&fixture.primary)
+            .unwrap()
+            .expect("generated config must load");
+        assert_eq!(loaded.copy, template.copy);
+        assert_eq!(loaded.commands, template.setup);
+    }
+
+    #[test]
+    fn generate_template_for_plain_repo_round_trips_as_empty_valid_config() {
+        let fixture = Fixture::new();
+        let template = generate_template(&fixture.primary);
+        assert!(template.detected.is_empty());
+        assert!(template.copy.is_empty());
+        assert!(template.setup.is_empty());
+        write_template(&fixture.primary, &template, false).unwrap();
+        let loaded = load(&fixture.primary)
+            .unwrap()
+            .expect("empty template must still parse cleanly");
+        assert!(loaded.copy.is_empty());
+        assert!(loaded.commands.is_empty());
+        assert!(!loaded.requires_trust());
     }
 }

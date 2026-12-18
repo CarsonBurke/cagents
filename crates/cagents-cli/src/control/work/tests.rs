@@ -1112,3 +1112,110 @@ fn work_setup_run_enforces_trust_executes_recipe_and_preserves_worktree_on_failu
     .unwrap();
     assert_eq!(shown.data["trusted"], json!(false));
 }
+
+#[test]
+fn work_setup_init_grammar_and_end_to_end_dry_run_write_and_force() {
+    use clap::Parser;
+    let parsed = Cli::try_parse_from(["cagents", "work", "setup", "init", "--dry-run", "--force"])
+        .expect("parse work setup init");
+    let TopCommand::Work {
+        command:
+            Some(WorkCommand::Setup {
+                command:
+                    WorkSetupCommand::Init {
+                        project,
+                        force,
+                        dry_run,
+                    },
+            }),
+        ..
+    } = parsed.command
+    else {
+        panic!("expected WorkSetupCommand::Init");
+    };
+    assert!(project.is_none());
+    assert!(force);
+    assert!(dry_run);
+
+    let temp = tempfile::tempdir().unwrap();
+    let primary = temp.path().join("repo");
+    std::fs::create_dir(&primary).unwrap();
+    let status = std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&primary)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    std::fs::write(primary.join("mise.toml"), "[tools]\n").unwrap();
+    std::fs::write(primary.join(".env"), "TOKEN=dev\n").unwrap();
+
+    let user = local_user_context();
+    let preview = execute_with_context(
+        WorkCommand::Setup {
+            command: WorkSetupCommand::Init {
+                project: Some(primary.clone()),
+                force: false,
+                dry_run: true,
+            },
+        },
+        &user,
+    )
+    .unwrap();
+    assert_eq!(preview.command, "work.setup.init");
+    assert_eq!(preview.data["dry_run"], json!(true));
+    assert_eq!(preview.data["written"], json!(false));
+    assert_eq!(preview.data["detected"], json!(["dotenv", "mise"]));
+    assert!(!primary.join(".cagents/worktree.toml").exists());
+
+    let created = execute_with_context(
+        WorkCommand::Setup {
+            command: WorkSetupCommand::Init {
+                project: Some(primary.clone()),
+                force: false,
+                dry_run: false,
+            },
+        },
+        &user,
+    )
+    .unwrap();
+    assert_eq!(created.data["written"], json!(true));
+    assert!(primary.join(".cagents/worktree.toml").exists());
+
+    let conflict = execute_with_context(
+        WorkCommand::Setup {
+            command: WorkSetupCommand::Init {
+                project: Some(primary.clone()),
+                force: false,
+                dry_run: false,
+            },
+        },
+        &user,
+    );
+    assert!(conflict.is_err());
+
+    let overwritten = execute_with_context(
+        WorkCommand::Setup {
+            command: WorkSetupCommand::Init {
+                project: Some(primary.clone()),
+                force: true,
+                dry_run: false,
+            },
+        },
+        &user,
+    )
+    .unwrap();
+    assert_eq!(overwritten.data["written"], json!(true));
+
+    let shown = execute_with_context(
+        WorkCommand::Setup {
+            command: WorkSetupCommand::Show {
+                project: Some(primary),
+            },
+        },
+        &user,
+    )
+    .unwrap();
+    assert_eq!(shown.data["configured"], json!(true));
+    assert_eq!(shown.data["requires_trust"], json!(true));
+    assert_eq!(shown.data["trusted"], json!(false));
+}
