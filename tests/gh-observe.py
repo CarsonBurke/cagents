@@ -1,16 +1,15 @@
 #!/usr/bin/python3
 """No-network coverage for the gh shim's transparency and safe telemetry."""
 import contextlib
-import importlib.machinery
 import io
 import fcntl
-import importlib.util
 import json
 import os
 import pty
 from pathlib import Path
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -18,13 +17,13 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+import script_loader
+
 SCRIPT = ROOT / "scripts/gh-observe"
 # Bounds only a hang; a passing wait returns as soon as its event arrives.
 HANG_GUARD = 60
-loader = importlib.machinery.SourceFileLoader("gh_observe", str(SCRIPT))
-spec = importlib.util.spec_from_loader(loader.name, loader)
-observe = importlib.util.module_from_spec(spec)
-loader.exec_module(observe)
+observe = script_loader.load_script("gh_observe", SCRIPT)
 
 
 class ParserTests(unittest.TestCase):

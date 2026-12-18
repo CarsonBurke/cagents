@@ -1,8 +1,6 @@
 #!/usr/bin/python3
 """HOST helper preparation contracts using fake Cargo; no compiler is launched."""
 import json
-import importlib.machinery
-import importlib.util
 import fcntl
 import os
 from pathlib import Path
@@ -15,6 +13,8 @@ import unittest
 
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+import script_loader
 HELPER = "CAGENTS_TEST_RETAINED_ACTOR_HELPER"
 # Bounds only a hang: every wait it guards returns as soon as what it waits for happens.
 HANG_GUARD = 60
@@ -475,10 +475,7 @@ elif arguments[0] in ("test", "t"):
                     pass
 
     def test_actual_offload_agent_prepares_helper_inside_its_slot(self):
-        loader = importlib.machinery.SourceFileLoader("offload", str(ROOT / "scripts/cargo-offload"))
-        spec = importlib.util.spec_from_loader(loader.name, loader)
-        offload = importlib.util.module_from_spec(spec)
-        loader.exec_module(offload)
+        offload = script_loader.load_repo_script(ROOT, "scripts/cargo-offload", name="offload", register=False)
         slot = self.root / "slot-0"
         slot.mkdir()
         (slot / "src").symlink_to(self.root, target_is_directory=True)

@@ -6,7 +6,6 @@ the build slots, the copied sources and the copied-back executables are all
 in a temporary directory. Cargo builds only a tiny private crate.
 """
 
-import importlib.machinery
 import importlib.util
 import ast
 import base64
@@ -37,6 +36,8 @@ from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+import script_loader
 # Bounds only a hang: every wait it guards returns as soon as its event happens.
 HANG_GUARD = 60
 # The probes live outside the repository, beyond its rust-toolchain.toml.
@@ -55,11 +56,7 @@ _cargo_spec.loader.exec_module(cargo_fixture)
 
 
 def load_offload():
-    loader = importlib.machinery.SourceFileLoader("cargo_offload", str(ROOT / "scripts/cargo-offload"))
-    spec = importlib.util.spec_from_loader(loader.name, loader)
-    module = importlib.util.module_from_spec(spec)
-    loader.exec_module(module)
-    return module
+    return script_loader.load_repo_script(ROOT, "scripts/cargo-offload", name="cargo_offload", register=False)
 
 
 offload = load_offload()
