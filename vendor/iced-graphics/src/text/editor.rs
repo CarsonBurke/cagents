@@ -33,18 +33,26 @@ struct Internal {
     /// Whether any line may hold a box, which tokens that no longer apply
     /// must clear.
     inline_applied: bool,
+    /// cagents: per-line text last attributed for `inline_tokens`, indexed by
+    /// buffer line index. `None` means the line has not been attributed yet
+    /// for the current token set or was edited/shifted since.
+    inline_line_cache: Vec<Option<String>>,
+    /// cagents: how many lines `apply_inline_boxes` searched for tokens.
+    #[cfg(test)]
+    inline_searches: u64,
 }
 
 impl Internal {
     /// cagents: gives the lines about to be shaped their boxes: every line
-    /// once the tokens change, else every line in and around the viewport,
-    /// whatever shaped it since. A line whose boxes already match keeps its
-    /// shaping, so this costs a search of the window's text; a line out of
-    /// view keeps what it had until it is scrolled to. Returns whether any
-    /// line took new attributes.
+    /// once the tokens change, else only changed or newly visible lines in
+    /// and around the viewport. Unchanged lines keep their cached attributes
+    /// without searching their text again; a line out of view keeps what it
+    /// had until it is scrolled to. Returns whether any line took new
+    /// attributes.
     fn apply_inline_boxes(&mut self) -> bool {
         if self.inline_tokens.is_empty() && !self.inline_applied {
             self.inline_stale = false;
+            self.inline_line_cache.clear();
             return false;
         }
         let all = std::mem::take(&mut self.inline_stale);
@@ -74,13 +82,24 @@ impl Internal {
             list
         };
         let buffer = buffer_mut_from_editor(&mut self.editor);
+        let line_count = buffer.lines.len();
         let mut changed = false;
         if all {
-            for line in buffer.lines.iter_mut() {
+            self.inline_line_cache.clear();
+            self.inline_line_cache.resize(line_count, None);
+            for (index, line) in buffer.lines.iter_mut().enumerate() {
+                #[cfg(test)]
+                {
+                    self.inline_searches += 1;
+                }
                 let list = list_for(line.text());
                 changed |= line.set_attrs_list(list);
+                if !self.inline_tokens.is_empty() {
+                    self.inline_line_cache[index] = Some(line.text().to_owned());
+                }
             }
         } else {
+            self.inline_line_cache.resize(line_count, None);
             let metrics = buffer.metrics();
             let line_height = metrics.line_height;
             let (above, below) = buffer.overscan();
@@ -92,12 +111,19 @@ impl Internal {
                 .line
                 .saturating_sub((above / line_height).ceil() as usize + 1);
             let mut reach = -scroll.vertical - (scroll.line - first) as f32 * line_height;
-            for line in buffer.lines.iter_mut().skip(first) {
+            for (index, line) in buffer.lines.iter_mut().enumerate().skip(first) {
                 if reach > height + below + line_height {
                     break;
                 }
-                let list = list_for(line.text());
-                changed |= line.set_attrs_list(list);
+                if self.inline_line_cache[index].as_deref() != Some(line.text()) {
+                    #[cfg(test)]
+                    {
+                        self.inline_searches += 1;
+                    }
+                    let list = list_for(line.text());
+                    changed |= line.set_attrs_list(list);
+                    self.inline_line_cache[index] = Some(line.text().to_owned());
+                }
                 reach += line.layout_opt().map_or(line_height, |layout| {
                     layout
                         .iter()
@@ -107,6 +133,9 @@ impl Internal {
             }
         }
         self.inline_applied = !self.inline_tokens.is_empty();
+        if !self.inline_applied {
+            self.inline_line_cache.clear();
+        }
         changed
     }
 
@@ -117,8 +146,11 @@ impl Internal {
         record: bool,
     ) -> Vec<editor::EditChange> {
         let editor = &mut self.editor;
-        let topmost_line_before_edit = editor
-            .selection_bounds()
+        let lines_before = buffer_from_editor(editor).lines.len();
+        let selection_before = editor.selection_bounds();
+        let single_line_before = selection_before
+            .is_none_or(|(start, end)| start.line == end.line);
+        let topmost_line_before_edit = selection_before
             .map(|(start, _)| start)
             .unwrap_or_else(|| editor.cursor())
             .line;
@@ -155,6 +187,17 @@ impl Internal {
         self.topmost_line_changed = Some(
             changed_line.min(self.topmost_line_changed.unwrap_or(changed_line)),
         );
+        let lines_after = buffer_from_editor(editor).lines.len();
+        if single_line_before
+            && lines_before == lines_after
+            && changed_line == cursor.line
+        {
+            if let Some(slot) = self.inline_line_cache.get_mut(changed_line) {
+                *slot = None;
+            }
+        } else {
+            self.inline_line_cache.truncate(changed_line);
+        }
 
         if !record {
             return Vec::new();
@@ -897,9 +940,14 @@ impl editor::Editor for Editor {
 
         let attributes = text::to_attributes(font);
 
-        for line in &mut buffer_mut_from_editor(&mut internal.editor).lines
+        for (offset, line) in buffer_mut_from_editor(&mut internal.editor).lines
             [current_line..=last_visible_line]
+            .iter_mut()
+            .enumerate()
         {
+            if let Some(slot) = internal.inline_line_cache.get_mut(current_line + offset) {
+                *slot = None;
+            }
             let mut list = cosmic_text::AttrsList::new(&attributes);
 
             for (range, highlight) in highlighter.highlight_line(line.text()) {
@@ -961,6 +1009,9 @@ impl Default for Internal {
             inline_tokens: Arc::from([]),
             inline_stale: false,
             inline_applied: false,
+            inline_line_cache: Vec::new(),
+            #[cfg(test)]
+            inline_searches: 0,
         }
     }
 }
@@ -1061,5 +1112,103 @@ where
         cosmic_text::BufferRef::Owned(buffer) => buffer,
         cosmic_text::BufferRef::Borrowed(buffer) => buffer,
         cosmic_text::BufferRef::Arc(_buffer) => unreachable!(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::text::Editor as _;
+    use crate::core::text::highlighter::PlainText;
+
+    #[test]
+    fn unchanged_visible_lines_are_not_searched_again_for_inline_boxes() {
+        let mut editor = Editor::with_text("alpha [Image 1]\nbeta [Image 2]\ngamma [Image 1]");
+        let tokens: editor::InlineTokens = Arc::from([
+            ("[Image 1]".to_owned(), 4.0),
+            ("[Image 2]".to_owned(), 4.0),
+        ]);
+        editor.set_inline_boxes(&tokens);
+        let mut highlighter = PlainText::new(&());
+        let update = |editor: &mut Editor, highlighter: &mut PlainText| {
+            editor.update(
+                Size::new(400.0, 200.0),
+                Font::DEFAULT,
+                Pixels(14.0),
+                LineHeight::Relative(1.3),
+                Wrapping::Word,
+                highlighter,
+            );
+        };
+
+        // First update attributes every line once.
+        update(&mut editor, &mut highlighter);
+        assert_eq!(editor.internal().inline_searches, 3);
+        assert_eq!(editor.inline_boxes().len(), 3);
+
+        // A second update with no edits performs zero token searches.
+        update(&mut editor, &mut highlighter);
+        assert_eq!(editor.internal().inline_searches, 3);
+
+        // Editing only line 1 re-searches only line 1; unchanged lines 0 and 2
+        // are skipped.
+        editor.perform(Action::Move(Motion::Down));
+        editor.perform(Action::Move(Motion::End));
+        editor.perform(Action::Edit(Edit::Insert('!')));
+        update(&mut editor, &mut highlighter);
+        assert_eq!(editor.internal().inline_searches, 4);
+        assert_eq!(editor.inline_boxes().len(), 3);
+
+        // Changing the token set re-attributes every line once.
+        let updated_tokens: editor::InlineTokens = Arc::from([
+            ("[Image 1]".to_owned(), 5.0),
+            ("[Image 2]".to_owned(), 4.0),
+        ]);
+        editor.set_inline_boxes(&updated_tokens);
+        update(&mut editor, &mut highlighter);
+        assert_eq!(editor.internal().inline_searches, 7);
+        assert_eq!(editor.inline_boxes().len(), 3);
+    }
+
+    #[test]
+    fn newly_scrolled_lines_after_multiline_paste_receive_inline_boxes() {
+        let mut editor = Editor::with_text("top [Image 1]");
+        let tokens: editor::InlineTokens = Arc::from([("[Image 1]".to_owned(), 4.0)]);
+        editor.set_inline_boxes(&tokens);
+        let mut highlighter = PlainText::new(&());
+        let update = |editor: &mut Editor, highlighter: &mut PlainText| {
+            editor.update(
+                Size::new(400.0, 60.0),
+                Font::DEFAULT,
+                Pixels(14.0),
+                LineHeight::Relative(1.3),
+                Wrapping::Word,
+                highlighter,
+            );
+        };
+        update(&mut editor, &mut highlighter);
+        assert_eq!(editor.inline_boxes().len(), 1);
+
+        // Paste 25 lines ending in a token so shaping scrolls down to the caret;
+        // the newly visible lines must receive boxes without repeating searches
+        // on a subsequent idle update.
+        editor.perform(Action::Move(Motion::End));
+        let mut paste = String::new();
+        for i in 0..25 {
+            paste.push_str(&format!("\nline {i} [Image 1]"));
+        }
+        editor.perform(Action::Edit(Edit::Paste(Arc::new(paste))));
+        update(&mut editor, &mut highlighter);
+        assert!(
+            !editor.inline_boxes().is_empty(),
+            "visible lines after paste-scroll must have inline boxes"
+        );
+        let after_paste = editor.internal().inline_searches;
+        update(&mut editor, &mut highlighter);
+        assert_eq!(
+            editor.internal().inline_searches,
+            after_paste,
+            "idle update after paste-scroll must not re-search already-attributed lines"
+        );
     }
 }
