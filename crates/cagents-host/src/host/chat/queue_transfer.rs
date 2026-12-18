@@ -151,6 +151,23 @@ pub(in crate::host) struct Archive {
     state: Mutex<ArchiveState>,
 }
 
+/// Leaf-locked handle to the host's [`Archive`], shared between `HostLock` and
+/// `HostState` so callers reach the archive without acquiring `HostMutex<HostState>`.
+#[derive(Clone, Default)]
+pub(in crate::host) struct SharedArchive(
+    std::sync::Arc<std::sync::RwLock<std::sync::Arc<Archive>>>,
+);
+
+impl SharedArchive {
+    pub(in crate::host) fn get(&self) -> std::sync::Arc<Archive> {
+        self.0.read().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    pub(in crate::host) fn replace(&self, archive: std::sync::Arc<Archive>) {
+        *self.0.write().unwrap_or_else(|p| p.into_inner()) = archive;
+    }
+}
+
 struct Storage {
     directory: PathBuf,
     boot: BootId,

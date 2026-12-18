@@ -153,13 +153,10 @@ fn reconnect_recovers_the_prior_exact_queue_while_its_replacement_runs() {
     let (handle, launch) = direct_completion_actor("exec /bin/cat", root.path(), |_| {});
     let original = completion_wake_record(&host, id, replacement, handle.clone(), launch);
     let (source, archive) = {
-        let mut state = host.lock().unwrap();
-        state.exited_queue_archive =
-            Arc::new(Archive::new(root.path(), state.proof().boot_id.clone()));
-        (
-            state.chats[&id].current_session(),
-            Arc::clone(&state.exited_queue_archive),
-        )
+        let state = host.lock().unwrap();
+        let archive = Arc::new(Archive::new(root.path(), state.proof().boot_id.clone()));
+        state.exited_queue_archive.replace(Arc::clone(&archive));
+        (state.chats[&id].current_session(), archive)
     };
     let execution = Uuid::new_v4();
     let message = QueuedMessage {
@@ -354,9 +351,9 @@ fn a_lost_close_reply_does_not_make_the_exact_receipt_unreadable() {
         confirmed_session: source.launch.session_id.clone(),
     };
     let root = tempfile::tempdir_in("/var/tmp").unwrap();
-    let mut state = HostState::new(proof.clone());
+    let state = HostState::new(proof.clone());
     let archive = Arc::new(Archive::new(root.path(), proof.boot_id.clone()));
-    state.exited_queue_archive = Arc::clone(&archive);
+    state.exited_queue_archive.replace(Arc::clone(&archive));
     let host = Arc::new(HostLock::new(state));
     archive
         .retain(
@@ -795,8 +792,8 @@ fn graceful_shutdown_preserves_unlinked_queues_without_another_publication() {
         } else {
             fs::remove_file(&path).unwrap();
         }
-        let mut state = HostState::new(proof.clone());
-        state.exited_queue_archive = Arc::clone(&archive);
+        let state = HostState::new(proof.clone());
+        state.exited_queue_archive.replace(Arc::clone(&archive));
         let host = Arc::new(HostLock::new(state));
 
         if !remove_directory {
@@ -897,8 +894,8 @@ fn upgrade_refuses_until_every_archived_queue_remains_addressable() {
         hook.replace(Some(Box::new(move || fs::remove_file(first_path).unwrap())));
     });
 
-    let mut state = HostState::new(proof.clone());
-    state.exited_queue_archive = Arc::clone(&archive);
+    let state = HostState::new(proof.clone());
+    state.exited_queue_archive.replace(Arc::clone(&archive));
     let host = Arc::new(HostLock::new(state));
     let checkpoint = root.path().join("checkpoint");
     let attempt = || {
@@ -1164,4 +1161,68 @@ fn a_reconnected_resume_gets_a_new_transfer_after_disconnect_or_timeout() {
             .read(2, source, third.receipt, next, expired)
             .is_ok()
     );
+}
+
+#[test]
+fn exited_queue_archive_and_predecessor_commit_do_not_block_on_host_mutex() {
+    use crate::host::state::{HostLock, HostState, SharedHost};
+    use crate::model::{HostIncarnation, HostSessionId, HostSessionProof};
+    use std::sync::Arc;
+
+    let root = tempfile::tempdir_in("/var/tmp").unwrap();
+    let proof = HostSessionProof {
+        host_session_id: HostSessionId::new("archive-nonblocking"),
+        boot_id: "boot-current".into(),
+        host_incarnation: HostIncarnation::new("inc-current"),
+    };
+    let state = HostState::new(proof.clone());
+    let archive = Arc::new(Archive::new(root.path(), proof.boot_id.clone()));
+    state.exited_queue_archive.replace(Arc::clone(&archive));
+    let host: SharedHost = Arc::new(HostLock::new(state));
+
+    let mut predecessor = archived_source();
+    predecessor.proof = Some(HostSessionProof {
+        host_session_id: HostSessionId::new("archive-predecessor"),
+        boot_id: proof.boot_id,
+        host_incarnation: HostIncarnation::new("inc-old"),
+    });
+    let queue_ids = vec!["msg-1".to_string()];
+    let identity = crate::chat::exited_queue_fingerprint(queue_ids.iter().map(String::as_str));
+    let execution = Uuid::new_v4();
+    archive
+        .retain(
+            predecessor.clone(),
+            predecessor.clone(),
+            execution,
+            identity,
+            b"payload",
+        )
+        .unwrap();
+
+    // Hold HostMutex<HostState> on this thread while verifying that accessing
+    // the lifted archive and committing a predecessor's receipt never acquire it.
+    let _guard = host.lock().unwrap();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let host_clone = Arc::clone(&host);
+    let predecessor_clone = predecessor.clone();
+    std::thread::spawn(move || {
+        assert!(!host_clone.exited_queue_archive().returned(execution));
+        crate::host::chat::commands::commit_completed_queue(
+            &host_clone,
+            &predecessor_clone,
+            queue_ids,
+        )
+        .unwrap();
+        assert_eq!(
+            host_clone
+                .exited_queue_archive()
+                .read(&predecessor_clone, Some(execution))
+                .unwrap(),
+            ReceiptLookup::MissingSource
+        );
+        let _ = done_tx.send(());
+    });
+    done_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("exited_queue_archive and predecessor commit must not block on HostMutex");
 }

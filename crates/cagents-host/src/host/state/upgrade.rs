@@ -528,12 +528,7 @@ pub(super) fn prepare_upgrade_with_carry_policy(
     // Previously exited chats are absent from the checkpoint. Make their
     // already-returnable receipts durable while a refusal can still keep
     // this daemon and its open archive files in control.
-    let archive = Arc::clone(
-        &host
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .exited_queue_archive,
-    );
+    let archive = host.exited_queue_archive();
     archive.preserve_on_exit().map_err(|error| {
         upgrade_error(format!(
             "Could not preserve queued chat input: {error}; update was not committed"

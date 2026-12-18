@@ -281,11 +281,13 @@ fn close_archives_an_acp_queue_published_during_teardown_and_retries_storage_fai
     // isolated child's own runtime directory, never the user's running daemon.
     let runtime = crate::daemon::RuntimePaths::discover().unwrap().directory;
     {
-        let mut state = host.lock().unwrap();
-        state.exited_queue_archive = Arc::new(queue_transfer::Archive::new(
-            &runtime,
-            state.proof().boot_id.clone(),
-        ));
+        let state = host.lock().unwrap();
+        state
+            .exited_queue_archive
+            .replace(Arc::new(queue_transfer::Archive::new(
+                &runtime,
+                state.proof().boot_id.clone(),
+            )));
     }
     let saved = runtime.with_extension("archive-test-saved");
     let had_runtime = runtime.exists();
