@@ -2839,6 +2839,7 @@ fn paint(
                 Vec::new(),
             ));
         }
+        let mut buffers = Vec::with_capacity(targets.len());
         for (index, target) in targets.iter().enumerate() {
             let fds: Result<Vec<OwnedFd>, _> = target
                 .planes
@@ -2846,6 +2847,9 @@ fn paint(
                 .map(|_| target.fd.try_clone())
                 .collect();
             let Ok(fds) = fds else {
+                for target in targets {
+                    blitter.destroy_target(target);
+                }
                 give_up(
                     pane,
                     state,
@@ -2854,7 +2858,7 @@ fn paint(
                 );
                 return;
             };
-            outgoing.push((
+            buffers.push((
                 Event::Buffer {
                     pane,
                     pool,
@@ -2869,6 +2873,7 @@ fn paint(
                 fds,
             ));
         }
+        outgoing.extend(buffers);
         state.targets = targets;
     }
 
