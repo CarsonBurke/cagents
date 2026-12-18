@@ -650,6 +650,21 @@ impl Cagents {
         (self.window_width - self.window_edge_inset()).max(0.0)
     }
 
+    /// Reads the main window's OS display scale factor from the windowing
+    /// backend once before any `Rescaled` event arrives. macOS and X11 do not
+    /// emit `Rescaled` when a window first opens on a HiDPI display (#7945).
+    pub(super) fn query_window_scale_factor(&self) -> Task<Message> {
+        if self.window_scale_factor_observed {
+            return Task::none();
+        }
+        let Some(window) = self.core.main_window_id() else {
+            return Task::none();
+        };
+        iced::window::scale_factor(window).map(move |scale_factor| {
+            cosmic::Action::App(Message::WindowScaleFactorChanged(window, scale_factor))
+        })
+    }
+
     /// Reads whether the main window is maximized or fullscreen from the
     /// windowing backend, which is what the shell's resize border consults.
     /// Wayland reports this through window states, which make the query
