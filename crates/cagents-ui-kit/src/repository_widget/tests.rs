@@ -10766,6 +10766,122 @@ fn directory_search_is_on_demand_and_capped_to_visible_rows() {
 }
 
 #[test]
+fn plain_folder_walk_and_search_honor_gitignore_ignore_and_global_excludes() {
+    let root = tempfile::tempdir().unwrap();
+    // Plain folder (no .git directory): .gitignore, .ignore and global excludes
+    // still prune ignored trees and files, while hidden files stay visible like
+    // the folder tree.
+    std::fs::create_dir_all(root.path().join("node_modules/pkg")).unwrap();
+    std::fs::create_dir_all(root.path().join("src")).unwrap();
+    std::fs::create_dir_all(root.path().join("sub")).unwrap();
+    std::fs::create_dir_all(root.path().join(".agents")).unwrap();
+    std::fs::write(root.path().join(".gitignore"), "node_modules/\n*.log\n").unwrap();
+    std::fs::write(root.path().join(".ignore"), "!important.log\n*.tmp\n").unwrap();
+    std::fs::write(root.path().join("sub/.gitignore"), "local-skip.txt\n").unwrap();
+    std::fs::write(root.path().join("node_modules/pkg/note.js"), "ignored").unwrap();
+    std::fs::write(root.path().join("debug.log"), "ignored").unwrap();
+    std::fs::write(root.path().join("important.log"), "kept by .ignore").unwrap();
+    std::fs::write(root.path().join("scratch.tmp"), "ignored by .ignore").unwrap();
+    std::fs::write(root.path().join("global.swp"), "ignored by global").unwrap();
+    std::fs::write(root.path().join("src/note.md"), "kept").unwrap();
+    std::fs::write(root.path().join("sub/local-skip.txt"), "ignored").unwrap();
+    std::fs::write(root.path().join("sub/keep.txt"), "kept").unwrap();
+    std::fs::write(root.path().join(".agents/note.md"), "hidden kept").unwrap();
+
+    let mut global_builder = ignore::gitignore::GitignoreBuilder::new("");
+    global_builder.add_line(None, "*.swp").unwrap();
+    let global = global_builder.build().unwrap();
+
+    let walked = walk_directory_files_with_global(
+        root.path(),
+        &CancellationToken::new(),
+        &global,
+        MAX_FILE_SEARCH_VISITS,
+    )
+    .unwrap();
+    let mut paths: Vec<_> = walked
+        .files
+        .iter()
+        .map(|file| file.path.to_string_lossy().into_owned())
+        .collect();
+    paths.sort();
+    assert_eq!(
+        paths,
+        vec![
+            ".agents/note.md",
+            ".gitignore",
+            ".ignore",
+            "important.log",
+            "src/note.md",
+            "sub/.gitignore",
+            "sub/keep.txt",
+        ]
+    );
+    assert_eq!(walked.coverage, SearchCoverage::default());
+
+    let searched = search_directory_files_with_global(
+        root.path(),
+        "note",
+        &CancellationToken::new(),
+        &global,
+        MAX_FILE_SEARCH_VISITS,
+    )
+    .unwrap();
+    let searched_paths: Vec<_> = searched
+        .files
+        .iter()
+        .map(|file| file.path.to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(searched_paths, vec![".agents/note.md", "src/note.md"]);
+}
+
+#[test]
+fn plain_folder_visit_limit_counts_only_kept_entries() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(root.path().join("node_modules/nested")).unwrap();
+    std::fs::write(root.path().join(".gitignore"), "node_modules/\n").unwrap();
+    for index in 0..25 {
+        std::fs::write(
+            root.path()
+                .join(format!("node_modules/nested/dep-{index}.js")),
+            "x",
+        )
+        .unwrap();
+    }
+    std::fs::write(root.path().join("a.md"), "a").unwrap();
+    std::fs::write(root.path().join("b.md"), "b").unwrap();
+
+    // Limit is 5 kept entries (here: .gitignore, a.md, b.md = 3 kept entries).
+    // The 25 files inside ignored node_modules must not spend the visit budget.
+    let walked = walk_directory_files_with_global(
+        root.path(),
+        &CancellationToken::new(),
+        &ignore::gitignore::Gitignore::empty(),
+        5,
+    )
+    .unwrap();
+    let mut paths: Vec<_> = walked
+        .files
+        .iter()
+        .map(|file| file.path.to_string_lossy().into_owned())
+        .collect();
+    paths.sort();
+    assert_eq!(paths, vec![".gitignore", "a.md", "b.md"]);
+    assert_eq!(walked.coverage.stopped, None);
+
+    // Tightening the limit below the kept count still reports the stop cleanly.
+    let capped = walk_directory_files_with_global(
+        root.path(),
+        &CancellationToken::new(),
+        &ignore::gitignore::Gitignore::empty(),
+        2,
+    )
+    .unwrap();
+    assert_eq!(capped.coverage.stopped, Some(SearchStop::Entries(2)));
+    assert_eq!(capped.files.len(), 2);
+}
+
+#[test]
 fn a_listed_search_skips_an_unreadable_folder_but_fails_when_the_listing_does() {
     let entry = |path: &str, directory: bool| RepositoryFile {
         path: PathBuf::from(path),
