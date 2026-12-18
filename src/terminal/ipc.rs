@@ -571,7 +571,9 @@ pub const WORKSPACE_SEQUENCE_PROTOCOL: u16 = 279;
 /// polling.
 /// Version 307 appends `commands::RoutingReason::Capacity`, which records
 /// capacity-outlook account routing decisions on started command runs.
-pub const PROTOCOL_VERSION: u16 = 307;
+/// Version 308 appends `automations::LifecycleCause::Moved`, recorded when an
+/// every-project automation moves between projects.
+pub const PROTOCOL_VERSION: u16 = 308;
 const TERMINAL_COPY_ERRORS: u16 = 297;
 pub const FILE_DOWNLOAD_PROTOCOL: u16 = 281;
 /// Version 284 appends the `ListPage` device operation and its

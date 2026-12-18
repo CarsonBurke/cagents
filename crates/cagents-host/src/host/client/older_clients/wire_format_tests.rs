@@ -77,6 +77,8 @@ fn every_older_client_is_proven_against_its_recorded_format() {
                 .chain([
                     (client.protocol < FIRING_WITH_SKIPPED_OCCURRENCES)
                         .then_some((AUTOMATION_RESPONSE, FIRING_REPLIES)),
+                    (client.protocol < AUDIT_WITH_MOVED_CAUSE)
+                        .then_some((AUTOMATION_RESPONSE, AUDIT_REPLIES)),
                     (client.protocol < MODEL_EDGES_WITH_EFFECTS)
                         .then_some((SERVER_MESSAGE, MODEL_EDGES)),
                     (client.protocol < WORK_CHECK_COUNTS)

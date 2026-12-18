@@ -587,13 +587,6 @@ pub fn handle(request: Option<Request>) {
                 );
                 return;
             }
-            // Pasting or entering a direct download URL in the address bar is
-            // an explicit user request (#8120).
-            with_host(|host| {
-                if let Some(state) = host.panes.get_mut(&pane) {
-                    state.download_asked = Some(Instant::now());
-                }
-            });
             match frame {
                 Some(frame) if fresh => {
                     let leaving = page_origin(&CefString::from(&frame.url()).to_string());

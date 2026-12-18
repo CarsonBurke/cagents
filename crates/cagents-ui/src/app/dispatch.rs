@@ -1141,6 +1141,7 @@ impl Cagents {
                     self.begin_startup_gate(),
                     self.resume_stopping_chats(),
                     self.release_owed_terminals(),
+                    self.query_window_scale_factor(),
                 ]);
                 // window::run silently drops callbacks for windows that have not
                 // opened yet. Initialize only after iced acknowledges this one.
@@ -1958,13 +1959,8 @@ impl Cagents {
                     self.window_width = size.width;
                 }
                 // Full screen hides the traffic lights, and AppKit may move
-                // them as the titlebar changes. Also query the display scale
-                // factor once when the window first opens (macOS/X11 emit no
-                // initial Rescaled event, #7945).
-                let filled = Task::batch([
-                    self.query_window_filled(),
-                    self.query_window_scale_factor(),
-                ]);
+                // them as the titlebar changes.
+                let filled = self.query_window_filled();
                 #[cfg(target_os = "macos")]
                 let filled = Task::batch([
                     filled,
