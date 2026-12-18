@@ -441,9 +441,11 @@ impl Recovery {
                 };
                 // The owner may have accepted a new base before releasing the lock.
                 let Some(record) = read_record(&folder) else {
+                    let _ = hold.unlock();
                     continue;
                 };
                 if record.device != self.device {
+                    let _ = hold.unlock();
                     self.checked.insert(
                         folder,
                         CheckedCopy {
@@ -455,11 +457,13 @@ impl Recovery {
                 }
                 let copy = copy_in(&folder, &record);
                 let Some(file) = fingerprint(&copy) else {
+                    let _ = hold.unlock();
                     continue;
                 };
                 match unsent(&copy, &record.base.text) {
                     Some(true) => left.push(Left { copy, record, hold }),
                     Some(false) => {
+                        let _ = hold.unlock();
                         self.checked.insert(
                             folder,
                             CheckedCopy {
@@ -468,7 +472,9 @@ impl Recovery {
                             },
                         );
                     }
-                    None => {}
+                    None => {
+                        let _ = hold.unlock();
+                    }
                 }
             }
         }
@@ -743,7 +749,10 @@ mod tests {
             (!recovery.checked.is_empty()).then_some(())
         });
         replace(&copy, b"new text").unwrap();
-        let claimed = recovery.scan(directory.path());
+        let claimed = settled(|| {
+            let claimed = recovery.scan(directory.path());
+            (!claimed.is_empty()).then_some(claimed)
+        });
         assert_eq!(claimed.len(), 1);
         assert_eq!(claimed[0].copy, copy);
     }

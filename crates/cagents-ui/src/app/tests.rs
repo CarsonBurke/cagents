@@ -4777,17 +4777,46 @@ fn active_save_fences_direct_adjacent_pan_and_wheel_navigation() {
 /// The application messages `task` has ready at once, as the runtime
 /// delivers them on its next turn.
 pub(super) fn ready_app_messages(task: Task<Message>) -> Vec<Message> {
-    use cosmic::iced::futures::FutureExt;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::task::{Context, Poll, Wake, Waker};
+
+    struct SelfWake(AtomicBool);
+    impl Wake for SelfWake {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::Release);
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
 
     let Some(mut stream) = iced::runtime::task::into_stream(task) else {
         return Vec::new();
     };
-    std::iter::from_fn(|| stream.next().now_or_never().flatten())
-        .filter_map(|action| match action {
-            iced::runtime::Action::Output(cosmic::Action::App(message)) => Some(message),
-            _ => None,
-        })
-        .collect()
+    let woken = Arc::new(SelfWake(AtomicBool::new(false)));
+    let waker = Waker::from(Arc::clone(&woken));
+    let mut cx = Context::from_waker(&waker);
+    let mut messages = Vec::new();
+    // Nested `Task::batch` (`SelectAll` / `FuturesUnordered`) cooperatively
+    // yields after polling 32 empty sub-batches while self-waking; continue
+    // draining those self-woken yields so genuinely ready outputs are seen.
+    let mut yields = 0usize;
+    loop {
+        woken.0.store(false, Ordering::Release);
+        match stream.as_mut().poll_next(&mut cx) {
+            Poll::Ready(Some(iced::runtime::Action::Output(cosmic::Action::App(message)))) => {
+                messages.push(message);
+            }
+            Poll::Ready(Some(_)) => {}
+            Poll::Ready(None) => break,
+            Poll::Pending if woken.0.load(Ordering::Acquire) && yields < 1024 => {
+                yields += 1;
+            }
+            Poll::Pending => break,
+        }
+    }
+    messages
 }
 
 /// A local open that completes while a dialog is open or the focused pane

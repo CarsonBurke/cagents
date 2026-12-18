@@ -206,7 +206,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
         if candidates.is_empty() {
             return Ok(None);
         }
-        let ssh_hosts = self.ssh_hosts(checkout, remotes, true, cancellation);
+        let ssh_hosts = self.ssh_hosts(checkout, remotes, false, cancellation);
         let matching = preferred_remote(candidates.into_iter().filter_map(|(remote, url)| {
             let host = url.host_str()?;
             let user = (!url.username().is_empty()).then_some(url.username());
@@ -214,7 +214,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
             // gh translates just the host. Git uses the URL's user and port,
             // which can select a different destination in the SSH config.
             let hostname = if user.is_some() || port.is_some() {
-                self.ssh_hostname(checkout, host, user, port, true, cancellation)?
+                self.ssh_hostname(checkout, host, user, port, false, cancellation)?
             } else {
                 ssh_hosts.get(&host.to_ascii_lowercase())?.clone()
             };
@@ -322,7 +322,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
         } else {
             None
         };
-        if !cancellation.is_cancelled() {
+        if reuse && !cancellation.is_cancelled() {
             let mut cache = lock(&SSH_HOSTS);
             if cache.len() >= SSH_HOST_CACHE_CAPACITY && !cache.contains_key(&cache_key) {
                 cache.retain(|_, entry| entry.recorded_at.elapsed() < SSH_HOST_CACHE_TTL);

@@ -6688,30 +6688,6 @@
         ]
       ]
     },
-    "cagents::chat::FileChange": {
-      "Struct": [
-        [
-          "path",
-          "Str"
-        ],
-        [
-          "kind",
-          {
-            "Container": "cagents::chat::ChangeKind"
-          }
-        ],
-        [
-          "diff",
-          "Str"
-        ],
-        [
-          "lines",
-          {
-            "Container": "cagents::chat::LineOrigin"
-          }
-        ]
-      ]
-    },
     "cagents::chat::FileChangeKey": {
       "Struct": [
         [
@@ -6746,7 +6722,7 @@
           "patches",
           {
             "Seq": {
-              "Container": "cagents::chat::FileChangePatch"
+              "Container": "cagents::chat::file_change::FileChangePatch"
             }
           }
         ],
@@ -6762,52 +6738,6 @@
           "error",
           {
             "Option": "Str"
-          }
-        ]
-      ]
-    },
-    "cagents::chat::FileChangePatch": {
-      "Struct": [
-        [
-          "ownership_unverified",
-          "Bool"
-        ],
-        [
-          "item_id",
-          "Str"
-        ],
-        [
-          "kind",
-          {
-            "Container": "cagents::chat::ChangeKind"
-          }
-        ],
-        [
-          "status",
-          {
-            "Container": "cagents::chat::ToolStatus"
-          }
-        ],
-        [
-          "imported",
-          "Bool"
-        ],
-        [
-          "offset",
-          "U64"
-        ],
-        [
-          "total_bytes",
-          "U64"
-        ],
-        [
-          "diff",
-          "Str"
-        ],
-        [
-          "lines",
-          {
-            "Container": "cagents::chat::LineOrigin"
           }
         ]
       ]
@@ -7119,7 +7049,7 @@
                 "changes",
                 {
                   "Seq": {
-                    "Container": "cagents::chat::FileChange"
+                    "Container": "cagents::chat::file_change::FileChange"
                   }
                 }
               ],
@@ -7226,36 +7156,6 @@
                 "Str"
               ]
             ]
-          }
-        ]
-      ]
-    },
-    "cagents::chat::Launch": {
-      "Struct": [
-        [
-          "provider",
-          {
-            "Container": "cagents::agent::Provider"
-          }
-        ],
-        [
-          "recipe",
-          {
-            "Container": "cagents::model::LaunchRecipe"
-          }
-        ],
-        [
-          "session_id",
-          {
-            "Option": "Str"
-          }
-        ],
-        [
-          "draft_model",
-          {
-            "Option": {
-              "Container": "cagents::model::ChatDraftModel"
-            }
           }
         ]
       ]
@@ -7749,7 +7649,7 @@
         [
           "launch",
           {
-            "Container": "cagents::chat::Launch"
+            "Container": "cagents::chat::launch::Launch"
           }
         ],
         [
@@ -8418,6 +8318,106 @@
           "compact_limit",
           {
             "Option": "U64"
+          }
+        ]
+      ]
+    },
+    "cagents::chat::file_change::FileChange": {
+      "Struct": [
+        [
+          "path",
+          "Str"
+        ],
+        [
+          "kind",
+          {
+            "Container": "cagents::chat::ChangeKind"
+          }
+        ],
+        [
+          "diff",
+          "Str"
+        ],
+        [
+          "lines",
+          {
+            "Container": "cagents::chat::LineOrigin"
+          }
+        ]
+      ]
+    },
+    "cagents::chat::file_change::FileChangePatch": {
+      "Struct": [
+        [
+          "ownership_unverified",
+          "Bool"
+        ],
+        [
+          "item_id",
+          "Str"
+        ],
+        [
+          "kind",
+          {
+            "Container": "cagents::chat::ChangeKind"
+          }
+        ],
+        [
+          "status",
+          {
+            "Container": "cagents::chat::ToolStatus"
+          }
+        ],
+        [
+          "imported",
+          "Bool"
+        ],
+        [
+          "offset",
+          "U64"
+        ],
+        [
+          "total_bytes",
+          "U64"
+        ],
+        [
+          "diff",
+          "Str"
+        ],
+        [
+          "lines",
+          {
+            "Container": "cagents::chat::LineOrigin"
+          }
+        ]
+      ]
+    },
+    "cagents::chat::launch::Launch": {
+      "Struct": [
+        [
+          "provider",
+          {
+            "Container": "cagents::agent::Provider"
+          }
+        ],
+        [
+          "recipe",
+          {
+            "Container": "cagents::model::LaunchRecipe"
+          }
+        ],
+        [
+          "session_id",
+          {
+            "Option": "Str"
+          }
+        ],
+        [
+          "draft_model",
+          {
+            "Option": {
+              "Container": "cagents::model::ChatDraftModel"
+            }
           }
         ]
       ]
@@ -10434,7 +10434,7 @@
               [
                 "launch",
                 {
-                  "Container": "cagents::chat::Launch"
+                  "Container": "cagents::chat::launch::Launch"
                 }
               ]
             ]
