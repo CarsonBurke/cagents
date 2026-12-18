@@ -45,7 +45,7 @@ pub use reachability::{
 #[cfg(test)]
 use ssh_diagnostics::ssh_reason;
 use ssh_diagnostics::{network_failure, ssh_exit_diagnostics};
-#[cfg(all(feature = "test-support", feature = "ui", target_os = "linux"))]
+#[cfg(all(feature = "test-support", feature = "ui"))]
 #[doc(hidden)]
 pub mod test_support;
 pub mod window_retirement;
@@ -140,10 +140,7 @@ struct ConnectionContext {
     closed: std::sync::atomic::AtomicBool,
 }
 impl ConnectionContext {
-    #[cfg(any(
-        test,
-        all(feature = "test-support", feature = "ui", target_os = "linux")
-    ))]
+    #[cfg(any(test, all(feature = "test-support", feature = "ui")))]
     fn new(device: Device) -> Self {
         Self::with_binding(device, None)
     }
