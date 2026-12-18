@@ -1,22 +1,20 @@
 #!/usr/bin/python3
 """Reading main's test sentinel issue: its format, discovery and remembered number; no network."""
-import importlib.machinery
-import importlib.util
 import json
 import os
 from pathlib import Path
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+import script_loader
 
 
 def script(name, file):
-    loader = importlib.machinery.SourceFileLoader(name, str(ROOT / "scripts" / file))
-    loaded = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
-    loader.exec_module(loaded)
-    return loaded
+    return script_loader.load_repo_script(ROOT, f"scripts/{file}", name=name)
 
 
 reader = script("gh_test_sentinel", "gh-test-sentinel")

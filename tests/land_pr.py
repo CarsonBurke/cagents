@@ -1,24 +1,23 @@
 #!/usr/bin/python3
 """Land pull requests against disposable Git history with fake GitHub reads; no network or Rust."""
 import contextlib
-import importlib.machinery
-import importlib.util
 import io
 import json
 import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
-loader = importlib.machinery.SourceFileLoader("land_pr", str(ROOT / "scripts/land-pr"))
-spec = importlib.util.spec_from_loader(loader.name, loader)
-land = importlib.util.module_from_spec(spec)
-loader.exec_module(land)
+sys.path.insert(0, str(ROOT / "scripts"))
+import script_loader
+
+land = script_loader.load_repo_script(ROOT, "scripts/land-pr", name="land_pr")
 
 # Answers `gh api` from the fixture's bare origin and records every call.
 FAKE_GH = r'''#!/usr/bin/python3

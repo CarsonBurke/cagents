@@ -6,8 +6,6 @@ user manager is never asked."""
 
 import contextlib
 import fcntl
-import importlib.machinery
-import importlib.util
 import io
 import json
 import os
@@ -22,9 +20,10 @@ import unittest
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
-_loader = importlib.machinery.SourceFileLoader("prebuild_release", str(ROOT / "scripts/prebuild-release"))
-prebuild = importlib.util.module_from_spec(importlib.util.spec_from_loader("prebuild_release", _loader))
-_loader.exec_module(prebuild)
+sys.path.insert(0, str(ROOT / "scripts"))
+import script_loader
+
+prebuild = script_loader.load_repo_script(ROOT, "scripts/prebuild-release", name="prebuild_release")
 
 # Bounds only a hang.
 HANG_GUARD = 60
