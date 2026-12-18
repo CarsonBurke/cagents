@@ -96,6 +96,33 @@ fn basis_points(value: f64) -> u16 {
 }
 
 #[test]
+fn an_untouched_account_is_safe_for_a_long_autonomous_run() {
+    // One autonomous run may outlast a whole session allowance, but so it
+    // would on any account: that alone must not make a full one risky, nor
+    // put an unmeasured login ahead of it.
+    let variants = [variant(Provider::Omp), variant(Provider::Claude)];
+    let claude = Account::system(Provider::Claude).id();
+    let omp = Account::system(Provider::Omp).id();
+    let full = reading([
+        window(WindowKind::Session, 0.0, Some(5 * HOUR)),
+        window(WindowKind::Weekly, 0.0, Some(WEEK)),
+    ]);
+    let accounts = [
+        account(&omp, Provider::Omp, None),
+        account(&claude, Provider::Claude, Some(&full)),
+    ];
+    let decision = route(&variants, &accounts, None, NOW);
+    assert_eq!(decision.chosen().unwrap().account, claude);
+    let score = capacity(&decision);
+    assert!(score.safe(), "{score:?}");
+    assert!(score.avoidable_risk_basis_points < 100, "{score:?}");
+    assert!(
+        !decision.to_string().contains("likely to run out"),
+        "{decision}"
+    );
+}
+
+#[test]
 fn perishable_allowance_wins_among_safe_accounts_across_providers() {
     let variants = [
         variant(Provider::Claude),
@@ -138,8 +165,8 @@ fn perishable_allowance_wins_among_safe_accounts_across_providers() {
         assert_eq!(reason, expected);
     }
 
-    // A measured account, even a risky one, beats none at all only when it
-    // is safe: an unmeasured login comes before a likely exhaustion.
+    // A safe measured account beats an unmeasured login, but an unmeasured
+    // login comes before a measured account likely to run out.
     let nearly_spent = reading([window(WindowKind::Session, 0.99, Some(4 * HOUR))]);
     let crowded = busy(6);
     let accounts = [
@@ -203,7 +230,7 @@ fn work_in_progress_claims_spare_allowance_and_moves_new_work_elsewhere() {
         "{alone}"
     );
     assert!(
-        alone.contains("% of it for work in progress, resets in 1d 23h"),
+        alone.contains("% expected for work in progress, resets in 1d 23h"),
         "{alone}"
     );
 }

@@ -255,3 +255,35 @@ fn the_prior_rate_matches_its_anchors() {
     let day = Rate::prior(24 * HOUR).per_hour;
     assert!(day < 0.25 && day > 0.025);
 }
+
+#[test]
+fn only_the_risk_an_account_adds_counts_against_it() {
+    let windows = [
+        window(1.0, SESSION_SPAN, SESSION_SPAN),
+        window(1.0, WEEK_SPAN, WEEK_SPAN),
+    ];
+    let fresh = Outlook::new(
+        &windows,
+        &[],
+        Session::proposed(NOW, true),
+        &Behavior::default(),
+        NOW,
+    );
+    // A long autonomous run can outlast even a full session allowance...
+    assert!(fresh.risk() > 0.0);
+    // ...but that is the conversation's, not the account's.
+    assert!(fresh.avoidable_risk() < 1e-9, "{fresh:?}");
+    assert!(fresh.safe());
+    // Spending and load still make it risky.
+    let mut spent = windows;
+    spent[0].remaining = 0.3;
+    let spent = Outlook::new(
+        &spent,
+        &[working(); 2],
+        Session::proposed(NOW, true),
+        &Behavior::default(),
+        NOW,
+    );
+    assert!(!spent.safe(), "{spent:?}");
+    assert_eq!(spent.binding().unwrap().remaining, 0.3);
+}

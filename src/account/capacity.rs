@@ -18,11 +18,15 @@
 //!   the reset. It is reserved the moment the account is chosen.
 //!
 //! From these, an account's **exhaustion risk** is the probability that the
-//! total exceeds what is left before the reset. There is no fixed reserve:
-//! the margin an account needs grows with its load, the uncertainty in the
-//! rates and the time to its reset, and shrinks as the reset approaches. An
-//! account with little left minutes before its reset can be the safest
-//! choice; one with most of its allowance left and six agents on it may not.
+//! total exceeds what is left before the reset. Part of it no choice can
+//! avoid: one long conversation may outlast even an untouched allowance.
+//! An account is judged by the rest, its **avoidable risk**, which comes
+//! from what it has already spent and the work already on it. There is no
+//! fixed reserve: the margin an account needs grows with its load, the
+//! uncertainty in the rates and the time to its reset, and shrinks as the
+//! reset approaches. An account with little left minutes before its reset
+//! can be the safest choice; one with most of its allowance left and six
+//! agents on it may not.
 //!
 //! Among accounts whose risk is acceptable, the conversation goes where it
 //! prevents the most allowance from expiring unused: the reduction in the
@@ -43,8 +47,8 @@ const HOUR_MS: f64 = 3_600_000.0;
 /// Points sampled across a horizon when integrating time spent exhausted.
 const BLOCKED_SAMPLES: usize = 16;
 
-/// The highest probability of exhausting an allowance before its reset at
-/// which an account still counts as safe for new work.
+/// The highest avoidable probability of exhausting an allowance before its
+/// reset at which an account still counts as safe for new work.
 pub const RISK_TOLERANCE: f64 = 0.10;
 /// How much allowance saved from expiring in a window that only paces the
 /// budget counts, relative to the budget's own.
@@ -377,6 +381,10 @@ pub struct WindowOutlook {
     pub with_proposed: Demand,
     pub risk_before: f64,
     pub risk_after: f64,
+    /// The risk the proposed conversation would run alone on a full,
+    /// freshly read allowance with the same time to its reset: the part no
+    /// account could avoid.
+    pub risk_inherent: f64,
     /// The allowance expected to expire unused, without and with it.
     pub leftover_before: f64,
     pub leftover_after: f64,
@@ -389,6 +397,11 @@ pub struct WindowOutlook {
 }
 
 impl WindowOutlook {
+    /// The exhaustion risk this account adds beyond the inherent.
+    pub fn avoidable_risk(&self) -> f64 {
+        (self.risk_after - self.risk_inherent).max(0.0)
+    }
+
     /// How much allowance the proposed conversation saves from expiring
     /// unused, weighted by how perishable the leftover is: leftover that
     /// must be spent faster than one conversation spends to avoid expiring
@@ -433,6 +446,13 @@ impl Outlook {
                 let horizon_ms = window.horizon_ms(now);
                 let committed = window.demand(sessions, behavior, now, horizon_ms);
                 let after = window.demand(&with_proposed, behavior, now, horizon_ms);
+                let untouched = Window {
+                    remaining: 1.0,
+                    observed_at: now,
+                    background_per_hour: 0.0,
+                    ..*window
+                };
+                let alone = untouched.demand(&[proposed], behavior, now, horizon_ms);
                 WindowOutlook {
                     remaining: window.remaining,
                     horizon_ms,
@@ -440,6 +460,7 @@ impl Outlook {
                     with_proposed: after,
                     risk_before: committed.exceeds(window.remaining),
                     risk_after: after.exceeds(window.remaining),
+                    risk_inherent: alone.exceeds(untouched.remaining),
                     leftover_before: committed.expected_leftover(window.remaining),
                     leftover_after: after.expected_leftover(window.remaining),
                     disruption_before: active * window.blocked_hours(sessions, behavior, now),
@@ -460,6 +481,15 @@ impl Outlook {
         self.windows
             .iter()
             .map(|window| window.risk_after)
+            .fold(0.0, f64::max)
+    }
+
+    /// The largest risk any window adds beyond what the conversation would
+    /// run on an untouched account, which decides whether this one is safe.
+    pub fn avoidable_risk(&self) -> f64 {
+        self.windows
+            .iter()
+            .map(WindowOutlook::avoidable_risk)
             .fold(0.0, f64::max)
     }
 
@@ -491,15 +521,18 @@ impl Outlook {
             .max_by(|left, right| left.weight.total_cmp(&right.weight))
     }
 
-    /// The window most likely to run out, which explains a risky account.
+    /// The window whose state puts the conversation most at risk, which
+    /// explains a risky account.
     pub fn binding(&self) -> Option<&WindowOutlook> {
-        self.windows
-            .iter()
-            .max_by(|left, right| left.risk_after.total_cmp(&right.risk_after))
+        self.windows.iter().max_by(|left, right| {
+            left.avoidable_risk()
+                .total_cmp(&right.avoidable_risk())
+                .then_with(|| left.risk_after.total_cmp(&right.risk_after))
+        })
     }
 
     pub fn safe(&self) -> bool {
-        self.risk() <= RISK_TOLERANCE
+        self.avoidable_risk() <= RISK_TOLERANCE
     }
 }
 

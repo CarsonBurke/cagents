@@ -94,6 +94,10 @@ pub struct CapacityScore {
     /// The probability that some window runs out before its reset with the
     /// proposed conversation.
     pub risk_basis_points: u16,
+    /// The part of that risk the account's state adds beyond what the
+    /// conversation would run on an untouched account, which decides
+    /// whether the account is safe.
+    pub avoidable_risk_basis_points: u16,
     /// The window most likely to run out.
     pub risk_window: ScoredWindow,
     /// Allowance saved from expiring unused, weighted by how perishable it
@@ -124,6 +128,7 @@ impl CapacityScore {
             reset_ms: windows[budget].reset_ms,
             span_ms: windows[budget].span_ms,
             risk_basis_points: fraction(outlook.risk()),
+            avoidable_risk_basis_points: fraction(outlook.avoidable_risk()),
             risk_window: windows[binding].kind,
             utilization_ppm: (outlook.utilization() * 1e6)
                 .round()
@@ -137,7 +142,8 @@ impl CapacityScore {
     /// Whether the account is likely to sustain the conversation until its
     /// windows reset.
     pub fn safe(&self) -> bool {
-        f64::from(self.risk_basis_points) <= capacity::RISK_TOLERANCE * f64::from(FULL_ALLOWANCE)
+        f64::from(self.avoidable_risk_basis_points)
+            <= capacity::RISK_TOLERANCE * f64::from(FULL_ALLOWANCE)
     }
 
     /// How much of the budget window's period is still to run at `now`, in
@@ -230,7 +236,7 @@ pub enum RoutingRefusal {
     LowAllowance {
         window: ScoredWindow,
         label: String,
-        /// Allowance left after subtracting the in-flight debit.
+        /// Allowance the provider reported left: none.
         remaining_basis_points: u16,
         /// Unix milliseconds when all known low allowances have reset.
         reset_ms: Option<u64>,
@@ -698,7 +704,7 @@ impl fmt::Display for RoutingAlternative<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Refused(refusal) => write!(f, "{refusal}"),
-            Self::LessToSpare => f.write_str("Less of its allowance would go unused"),
+            Self::LessToSpare => f.write_str("Less of its allowance is at risk of going unused"),
             Self::Risky { risk_basis_points } => write!(
                 f,
                 "{}% likely to run out before its reset",
@@ -732,7 +738,7 @@ impl fmt::Display for RoutingEvaluation {
                 if score.committed_basis_points >= 50 {
                     write!(
                         f,
-                        ", about {}% of it for work in progress",
+                        ", about {}% expected for work in progress",
                         percent(score.committed_basis_points)
                     )?;
                 }
@@ -743,7 +749,7 @@ impl fmt::Display for RoutingEvaluation {
                         duration(reset.saturating_sub(self.evaluated_ms))
                     )?;
                 }
-                if score.risk_basis_points >= 100 {
+                if !score.safe() {
                     write!(
                         f,
                         "; {}% likely to run out before {} resets",

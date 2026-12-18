@@ -1006,7 +1006,7 @@ pub fn routing_reason(reason: &RoutingReason) -> String {
             let percent = |basis_points: &u16| (basis_points + 50) / 100;
             let mut reason = if *safe {
                 format!(
-                    "most allowance to spare: {}% left",
+                    "most allowance likely to go unused: {}% left",
                     percent(remaining_basis_points)
                 )
             } else {
@@ -1017,11 +1017,11 @@ pub fn routing_reason(reason: &RoutingReason) -> String {
             };
             if *committed_basis_points >= 50 {
                 reason.push_str(&format!(
-                    ", about {}% of it for work in progress",
+                    ", about {}% expected for work in progress",
                     percent(committed_basis_points)
                 ));
             }
-            if *risk_basis_points >= 100 {
+            if !*safe {
                 reason.push_str(&format!(
                     ", {}% likely to run out before its reset",
                     percent(risk_basis_points)
