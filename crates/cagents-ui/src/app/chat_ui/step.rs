@@ -1328,8 +1328,10 @@ impl Runtime {
             }
             ItemContent::Command {
                 working_directory,
+                label,
                 command,
                 output,
+                status,
                 ..
             } => {
                 // The provider's own account of what the command is for: the
@@ -1355,7 +1357,13 @@ impl Runtime {
                         Some(Self::OUTPUT_HEIGHT),
                     ));
                 }
-                if output.is_empty() {
+                // Nothing has run while the model is still writing the call.
+                let unwritten = *status == ToolStatus::Running
+                    && command.trim().is_empty()
+                    && label.trim().is_empty();
+                if unwritten && output.is_empty() {
+                    rows.push(design::caption("Waiting for the command.").into());
+                } else if output.is_empty() {
                     rows.push(design::caption("No output.").into());
                 } else {
                     rows.push(self.tool_code_surface(

@@ -3303,13 +3303,13 @@ mod tests {
     }
 
     /// A group whose one command is not yet known, as while the model
-    /// writes it, names it as a command, or by its description, rather
-    /// than reading "Running" with nothing after it.
+    /// writes it, names it as a command, or by the description it has,
+    /// rather than reading "Running" with nothing after it.
     #[test]
     fn a_group_of_a_command_not_yet_known_names_it_as_one() {
         for (label, summary) in [
             ("", "Running a command"),
-            ("Run the tests", "Run the tests"),
+            ("npm run dev", "Running npm run dev"),
         ] {
             let items = [Item {
                 id: "step".into(),

@@ -1345,6 +1345,67 @@ fn a_command_that_stops_without_input_leaves_until_carried() {
     assert_eq!(stopped, []);
 }
 
+fn removed(events: &[Event]) -> Vec<&str> {
+    events
+        .iter()
+        .flat_map(|event| match event {
+            Event::ItemsRemoved { ids } | Event::SubagentItemsRemoved { ids, .. } => ids.as_slice(),
+            _ => &[],
+        })
+        .map(String::as_str)
+        .collect()
+}
+
+/// Whether a call ran is the stream's to say, not the tool cache's: a call
+/// its assistant frame carried stays when its message ends, even after the
+/// cache, which a history page can fill, has let it go.
+#[test]
+fn a_carried_call_stays_after_the_tool_cache_lets_it_go() {
+    let mut adapter = Claude::default();
+    receive_all(&mut adapter, cut_off_call(None, "msg-1", "tool-1"));
+    receive_all(
+        &mut adapter,
+        [
+            json!({"type":"assistant","uuid":"a1","message":{"id":"msg-1","content":[
+            {"type":"tool_use","id":"tool-1","name":"Bash","input":{"command":"ls"}}]}}),
+        ],
+    );
+    adapter.tools.clear();
+    adapter.tool_order.clear();
+    adapter.evicted_launches.clear();
+    let ended = receive_all(&mut adapter, [stream(json!({"type":"message_stop"}))]);
+    assert_eq!(removed(&ended), Vec::<&str>::new());
+}
+
+/// Of a message's calls, only the one its stream left unfinished leaves:
+/// one whose block stopped stays without an assistant frame, and so does a
+/// tool that takes no input and streamed none.
+#[test]
+fn only_the_unfinished_call_of_a_message_leaves() {
+    let mut adapter = Claude::default();
+    let mut frames = cut_off_call(None, "msg-1", "cut");
+    frames.splice(
+        1..1,
+        [
+            stream(json!({"type":"content_block_start","index":1,
+                "content_block":{"type":"tool_use","id":"stopped","name":"Bash","input":{}}})),
+            stream(json!({"type":"content_block_delta","index":1,
+                "delta":{"type":"input_json_delta","partial_json":"{\"command\":\"ls\"}"}})),
+            stream(json!({"type":"content_block_stop","index":1})),
+            stream(json!({"type":"content_block_start","index":2,
+                "content_block":{"type":"tool_use","id":"no-input","name":"EnterPlanMode","input":{}}})),
+            stream(json!({"type":"content_block_stop","index":2})),
+        ],
+    );
+    let streamed = receive_all(&mut adapter, frames);
+    assert_eq!(removed(&streamed), Vec::<&str>::new());
+    assert!(streamed.iter().any(|event| matches!(event,
+        Event::Item(Item { id, content: ItemContent::Command { command, .. }, .. })
+            if id == "stopped" && command == "ls")));
+    let ended = receive_all(&mut adapter, [stream(json!({"type":"message_stop"}))]);
+    assert_eq!(removed(&ended), ["cut"]);
+}
+
 /// A subagent's cut-off call leaves that subagent's transcript.
 #[test]
 fn a_subagents_unclosed_call_leaves_its_transcript() {

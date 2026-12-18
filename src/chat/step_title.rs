@@ -385,19 +385,16 @@ pub fn step_verb(content: &ItemContent) -> &'static str {
         ItemContent::Text { .. } => "",
         // A step says what it is doing while it runs, and what it tried
         // when it did not happen; its status says why.
-        // A command known only by its description is told by that, which
-        // carries a verb of its own ("Run the tests").
+        // A command never known at all, cut off or stopped while the model
+        // wrote it, is not known to have run.
         ItemContent::Command {
             action: CommandAction::Run,
             label,
             command,
             status,
             ..
-        } if *status != ToolStatus::Denied
-            && command.trim().is_empty()
-            && !label.trim().is_empty() =>
-        {
-            ""
+        } if command.trim().is_empty() && label.trim().is_empty() => {
+            verb("Running", "Ran", "Tried to run").said(*status)
         }
         ItemContent::Command { action, status, .. } => match action {
             CommandAction::Read => verb("Reading", "Read", "Tried to read"),
@@ -874,17 +871,27 @@ mod tests {
             assert_eq!(row(&unknown(action, "", ToolStatus::Running)), line);
         }
         assert_eq!(
-            row(&unknown(CommandAction::Run, "", ToolStatus::Stopped)),
+            row(&unknown(CommandAction::Run, "", ToolStatus::Succeeded)),
             "Ran a command"
         );
-        assert_eq!(
-            row(&unknown(
-                CommandAction::Run,
-                "Run the tests",
-                ToolStatus::Running
-            )),
-            "Run the tests"
-        );
+        for status in [ToolStatus::Stopped, ToolStatus::Ended, ToolStatus::Failed] {
+            assert_eq!(
+                row(&unknown(CommandAction::Run, "", status)),
+                "Tried to run a command"
+            );
+        }
+        // A command Claude Code knows by its description alone, as its
+        // background tasks are, keeps the verb that says how it stands.
+        for (status, line) in [
+            (ToolStatus::Running, "Running npm run dev"),
+            (ToolStatus::Succeeded, "Ran npm run dev"),
+            (ToolStatus::Stopped, "Ran npm run dev"),
+        ] {
+            assert_eq!(
+                row(&unknown(CommandAction::Run, "npm run dev", status)),
+                line
+            );
+        }
         // Once the command arrives, it is what the row names.
         assert_eq!(
             step_row(

@@ -49,6 +49,11 @@ impl StreamEventIds {
 struct Block {
     item: Item,
     input: StreamedInput,
+    /// Whether an assistant frame carried the call whole.
+    carried: bool,
+    /// Whether the call's block stopped. A call neither carried nor stopped
+    /// when its message ended was cut off.
+    stopped: bool,
 }
 
 /// One API message per parent scope. A future block owns its index without
@@ -70,12 +75,17 @@ impl ActiveMessage {
         }
     }
 
-    /// The tool calls this message began streaming, by item ID.
-    fn calls(self) -> impl Iterator<Item = String> {
+    /// The tool calls this message began streaming and nothing settled,
+    /// by item ID.
+    fn unsettled_calls(self) -> impl Iterator<Item = String> {
         self.blocks
             .into_values()
             .flatten()
-            .filter(|block| matches!(block.item.content, ItemContent::Tool { .. }))
+            .filter(|block| {
+                !block.carried
+                    && !block.stopped
+                    && matches!(block.item.content, ItemContent::Tool { .. })
+            })
             .map(|block| block.item.id)
     }
 
@@ -98,8 +108,8 @@ pub(super) struct ActiveMessages {
 }
 
 impl ActiveMessages {
-    /// Starts `parent`'s message `id`, returning the tool calls of the
-    /// message it displaces, if any.
+    /// Starts `parent`'s message `id`, returning the unsettled tool calls
+    /// of the message it displaces, if any.
     fn start<'a>(
         &mut self,
         parent: &str,
@@ -114,7 +124,8 @@ impl ActiveMessages {
             // A duplicate start leaves its existing indices intact.
             if message.id != id {
                 self.block_count -= message.blocks.len();
-                displaced.extend(std::mem::replace(message, ActiveMessage::new(id)).calls());
+                displaced
+                    .extend(std::mem::replace(message, ActiveMessage::new(id)).unsettled_calls());
             }
         } else {
             self.by_parent.insert(parent.into(), ActiveMessage::new(id));
@@ -169,17 +180,34 @@ impl ActiveMessages {
             message.shrink_sparse_blocks();
             return Ok(None);
         }
-        Ok(message.blocks.get(&index).and_then(Option::as_ref))
+        let block = message.blocks.get_mut(&index).and_then(Option::as_mut);
+        Ok(block.map(|block| {
+            // What the stop says of the call settles it, or removes it.
+            block.stopped = true;
+            &*block
+        }))
     }
 
-    /// Ends `parent`'s message, returning the tool calls it began.
+    /// Ends `parent`'s message, returning the tool calls it began that
+    /// nothing settled.
     #[must_use]
     fn stop(&mut self, parent: &str) -> Vec<String> {
         let Some(message) = self.by_parent.remove(parent) else {
             return Vec::new();
         };
         self.block_count -= message.blocks.len();
-        message.calls().collect()
+        message.unsettled_calls().collect()
+    }
+
+    /// Records that an assistant frame carried `parent`'s call `id` whole.
+    pub(super) fn carried(&mut self, parent: &str, id: &str) {
+        if let Some(message) = self.by_parent.get_mut(parent) {
+            for block in message.blocks.values_mut().flatten() {
+                if block.item.id == id {
+                    block.carried = true;
+                }
+            }
+        }
     }
 
     pub(super) fn remove_items(&mut self, parent: &str, ids: &[String]) {
@@ -292,14 +320,7 @@ impl Claude {
     /// was cut off while the model wrote it. It never ran, and its row
     /// would otherwise stay "running" with as much of its input as had
     /// arrived, often none, for as long as the conversation stays open.
-    fn discard_unfinished_calls(&mut self, parent: &str, calls: Vec<String>, step: &mut Step) {
-        let ids: Vec<String> = calls
-            .into_iter()
-            .filter(|id| {
-                let key = ScopedId::new(Some(parent), id);
-                !self.tools.contains_key(&key) && !self.evicted_launches.contains_key(&key)
-            })
-            .collect();
+    fn discard_unfinished_calls(&mut self, parent: &str, ids: Vec<String>, step: &mut Step) {
         if ids.is_empty() {
             return;
         }
@@ -396,6 +417,8 @@ impl Claude {
                     Some(Block {
                         item,
                         input: StreamedInput::default(),
+                        carried: false,
+                        stopped: false,
                     })
                 })? {
                     BlockStart::Truncated { warn } => {
@@ -467,6 +490,7 @@ impl Claude {
                 let Some(Some(Block {
                     item,
                     input: streamed_input,
+                    ..
                 })) = block
                 else {
                     if stream.truncated {
@@ -540,17 +564,19 @@ impl Claude {
                     let key = ScopedId::new(Some(parent), &item.id);
                     // A command, a search or an edit always has input; a call
                     // of one that stops with none was cut off before any of
-                    // it arrived, unless an assistant frame already carried
-                    // the call whole.
+                    // it arrived.
                     let needs_input = !matches!(ToolProjection::of(name), ToolProjection::Raw);
-                    let parsed = if input.is_empty() && needs_input && self.tools.contains_key(&key)
-                    {
-                        return Ok(());
-                    } else if input.is_empty() && !needs_input {
-                        Value::Null
-                    } else if let Ok(parsed) = serde_json::from_str::<Value>(input) {
-                        parsed
+                    let parsed = if input.is_empty() {
+                        (!needs_input).then_some(Value::Null)
                     } else {
+                        serde_json::from_str::<Value>(input).ok()
+                    };
+                    let Some(parsed) = parsed else {
+                        // An assistant frame that carried the call whole
+                        // already settled its row.
+                        if block.carried {
+                            return Ok(());
+                        }
                         // Claude Code closes a block cut off by a retried
                         // request with a synthetic stop. Its call was
                         // discarded, never run, so it leaves the transcript.

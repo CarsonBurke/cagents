@@ -4205,6 +4205,8 @@ impl Claude {
                             input,
                             cache_input,
                         } = call;
+                        // The call is whole now, however its stream ends.
+                        self.streams.carried(child.unwrap_or(""), &tool_id);
                         let item = Item {
                             id: tool_id.clone(),
                             role: Role::Assistant,
