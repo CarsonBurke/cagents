@@ -1328,7 +1328,11 @@ impl Runtime {
             }
             ItemContent::Command {
                 working_directory,
+                label,
+                command,
                 output,
+                status,
+                action,
                 ..
             } => {
                 // The provider's own account of what the command is for: the
@@ -1340,17 +1344,36 @@ impl Runtime {
                             .into(),
                     );
                 }
-                rows.push(self.tool_code_surface(
-                    item,
-                    cached,
-                    CopyPart::Input,
-                    &turn::command_caption(
-                        working_directory,
-                        &self.session.launch.recipe.working_directory,
-                    ),
-                    Some(Self::OUTPUT_HEIGHT),
-                ));
-                if output.is_empty() {
+                // A command not yet known, as while the model writes it, has
+                // nothing to show in its box.
+                if !command.trim().is_empty() {
+                    rows.push(self.tool_code_surface(
+                        item,
+                        cached,
+                        CopyPart::Input,
+                        &turn::command_caption(
+                            working_directory,
+                            &self.session.launch.recipe.working_directory,
+                        ),
+                        Some(Self::OUTPUT_HEIGHT),
+                    ));
+                }
+                // Nothing has run while the model is still writing the call.
+                let unwritten = *status == ToolStatus::Running
+                    && command.trim().is_empty()
+                    && label.trim().is_empty();
+                if unwritten && output.is_empty() {
+                    rows.push(
+                        design::caption(match action {
+                            chat::CommandAction::Run => "Waiting for the command.",
+                            chat::CommandAction::Read => "Waiting for the file to read.",
+                            chat::CommandAction::Search | chat::CommandAction::List => {
+                                "Waiting for the pattern."
+                            }
+                        })
+                        .into(),
+                    );
+                } else if output.is_empty() {
                     rows.push(design::caption("No output.").into());
                 } else {
                     rows.push(self.tool_code_surface(

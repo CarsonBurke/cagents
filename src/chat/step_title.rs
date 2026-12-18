@@ -35,11 +35,20 @@ pub fn step_label(content: &ItemContent) -> Cow<'_, str> {
                 // ("Run tests for module 295") reads as a second verb after
                 // "Ran", and it is not what a reader scanning for the command
                 // that failed is looking for; the open step shows it.
-                first_line(if command.trim().is_empty() {
-                    label
-                } else {
-                    command
-                })
+                //
+                // Until either arrives, as while the model writes the call,
+                // it is a command all the same.
+                match (command.trim().is_empty(), label.trim().is_empty()) {
+                    (false, _) => first_line(command),
+                    (true, false) => first_line(label),
+                    (true, true) => "a command",
+                }
+            } else if label.is_empty() && command.trim().is_empty() {
+                // What a read, search or listing acts on has not arrived.
+                match action {
+                    CommandAction::Read => "a file",
+                    _ => "files",
+                }
             } else if label.is_empty() {
                 first_line(command)
             } else if label == command {
@@ -126,6 +135,9 @@ pub struct Said {
 
 impl Said {
     pub fn line(&self) -> String {
+        if self.verb.is_empty() {
+            return self.label.clone();
+        }
         format!("{} {}", self.verb, self.label)
     }
 }
@@ -373,6 +385,17 @@ pub fn step_verb(content: &ItemContent) -> &'static str {
         ItemContent::Text { .. } => "",
         // A step says what it is doing while it runs, and what it tried
         // when it did not happen; its status says why.
+        // A command never known at all, cut off or stopped while the model
+        // wrote it, is not known to have run.
+        ItemContent::Command {
+            action: CommandAction::Run,
+            label,
+            command,
+            status,
+            ..
+        } if command.trim().is_empty() && label.trim().is_empty() => {
+            verb("Running", "Ran", "Tried to run").said(*status)
+        }
         ItemContent::Command { action, status, .. } => match action {
             CommandAction::Read => verb("Reading", "Read", "Tried to read"),
             CommandAction::Search => verb("Searching", "Searched", "Tried to search"),
@@ -473,11 +496,22 @@ pub fn said_command(
     let ItemContent::Command {
         working_directory,
         status,
+        command,
         ..
     } = content
     else {
         return command_said(reading, ToolStatus::Succeeded, &str::to_owned, None);
     };
+    // A command not yet known reads as nothing; its description, or that
+    // it is a command, says more.
+    if command.trim().is_empty() {
+        let (verb, label) = step_title(content, None);
+        return Said {
+            verb,
+            label: label.into_owned(),
+            path: false,
+        };
+    }
     let ran_in = if working_directory.is_empty() {
         conversation.to_path_buf()
     } else {
@@ -801,6 +835,75 @@ mod tests {
                 }
             );
         }
+    }
+
+    /// A command whose call is still being written, or whose provider never
+    /// said it, is still a command: its row says so, or what its
+    /// description says, rather than a bare "Running".
+    #[test]
+    fn a_command_not_yet_known_is_named_as_one() {
+        let unknown = |action, label: &str, status| ItemContent::Command {
+            label: label.into(),
+            command: String::new(),
+            working_directory: String::new(),
+            action,
+            status,
+            exit_code: None,
+            duration_ms: None,
+            output: String::new(),
+        };
+        let row = |content: &ItemContent| {
+            step_row(
+                content,
+                None,
+                Some(&command_reading::read("")),
+                Path::new("/work"),
+                None,
+            )
+            .line()
+        };
+        for (action, line) in [
+            (CommandAction::Run, "Running a command"),
+            (CommandAction::Read, "Reading a file"),
+            (CommandAction::Search, "Searching files"),
+            (CommandAction::List, "Listing files"),
+        ] {
+            assert_eq!(row(&unknown(action, "", ToolStatus::Running)), line);
+        }
+        assert_eq!(
+            row(&unknown(CommandAction::Run, "", ToolStatus::Succeeded)),
+            "Ran a command"
+        );
+        for status in [ToolStatus::Stopped, ToolStatus::Ended, ToolStatus::Failed] {
+            assert_eq!(
+                row(&unknown(CommandAction::Run, "", status)),
+                "Tried to run a command"
+            );
+        }
+        // A command Claude Code knows by its description alone, as its
+        // background tasks are, keeps the verb that says how it stands.
+        for (status, line) in [
+            (ToolStatus::Running, "Running npm run dev"),
+            (ToolStatus::Succeeded, "Ran npm run dev"),
+            (ToolStatus::Stopped, "Ran npm run dev"),
+        ] {
+            assert_eq!(
+                row(&unknown(CommandAction::Run, "npm run dev", status)),
+                line
+            );
+        }
+        // Once the command arrives, it is what the row names.
+        assert_eq!(
+            step_row(
+                &command(ToolStatus::Running),
+                None,
+                Some(&command_reading::read("cargo check")),
+                Path::new("/work"),
+                None,
+            )
+            .line(),
+            "Running cargo check"
+        );
     }
 
     /// A step's verb says how it stands: under way, done, or tried and not
