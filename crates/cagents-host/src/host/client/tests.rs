@@ -2980,6 +2980,10 @@ fn explicit_close_retains_registered_original_until_actual_holder_receipt() {
     assert!(!exact_receipt.is_empty());
     let saved_receipt = receipt.with_extension("closed.saved");
     std::fs::rename(&receipt, &saved_receipt).unwrap();
+    // An absent receipt for an already-exited pinned holder with absent
+    // discovery settles (#8135), whereas a present unauthenticated/corrupted
+    // receipt must still refuse and retain the retry surface.
+    std::fs::write(&receipt, b"unauthenticated-receipt").unwrap();
     let error = process_request(
         &host,
         1,
@@ -2998,7 +3002,7 @@ fn explicit_close_retains_registered_original_until_actual_holder_receipt() {
     assert_eq!(
         retention_pin_generation(&host, source.id),
         pin,
-        "kernel exit without the exact receipt must retain the retry surface"
+        "an unauthenticated receipt must retain the retry surface"
     );
     std::fs::rename(&saved_receipt, &receipt).unwrap();
     assert_eq!(std::fs::read(&receipt).unwrap(), exact_receipt);
