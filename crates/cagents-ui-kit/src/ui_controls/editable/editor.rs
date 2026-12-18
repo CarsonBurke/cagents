@@ -28,6 +28,10 @@ pub struct TextEditor<'a, Message> {
 pub struct InlineChip<'a, Message> {
     /// The text the chip stands for.
     pub token: String,
+    /// Optional label announced in the editor's accessible line text in place
+    /// of `token`, so assistive tools read the chip's label rather than the
+    /// raw underlying token.
+    pub label: Option<String>,
     /// How wide the chip is, which its box takes in the line.
     pub width: f32,
     /// The chip, laid out within `width` and the line's height, and centred
@@ -666,12 +670,17 @@ impl<Message: Clone + 'static> Widget<Message, Theme, Renderer> for TextEditor<'
         if self.on_action.is_some() && self.on_cursor.is_some() {
             node.add_action(Action::SetTextSelection);
         }
+        let replacements = self.accessible_chip_replacements();
         let cursor = self.content.cursor();
         let convert = |position: text_editor::Position| -> Option<TextPosition> {
             let line = self.content.line(position.line)?;
             Some(TextPosition {
                 node: A11yId::from(ids.get(position.line)?.clone()).into(),
-                character_index: byte_to_character(&line.text, position.column),
+                character_index: raw_byte_to_accessible_char(
+                    &line.text,
+                    position.column,
+                    &replacements,
+                ),
             })
         };
         if let (Some(anchor), Some(focus)) = (
@@ -686,7 +695,8 @@ impl<Message: Clone + 'static> Widget<Message, Theme, Renderer> for TextEditor<'
             .enumerate()
             .map(|(index, line)| {
                 let mut run = Node::new(Role::TextRun);
-                let text = format!("{}{}", line.text, line.ending.as_str());
+                let (accessible, _) = accessible_line(&line.text, &replacements);
+                let text = format!("{}{}", accessible, line.ending.as_str());
                 run.set_character_lengths(character_lengths(&text));
                 run.set_value(text);
                 run.set_bounds(bounds(layout.bounds() - layout.virtual_offset()));
@@ -742,15 +752,19 @@ impl<Message: Clone + 'static> Widget<Message, Theme, Renderer> for TextEditor<'
                             Some(ActionData::SetTextSelection(selection)),
                         ) => {
                             if let Some(callback) = &self.on_cursor {
+                                let replacements = self.accessible_chip_replacements();
                                 let convert =
                                     |position: TextPosition| -> Option<text_editor::Position> {
                                         let row = ids.iter().position(|id| {
                                             NodeId::from(A11yId::from(id.clone())) == position.node
                                         })?;
                                         let line = self.content.line(row)?;
-                                        let text = format!("{}{}", line.text, line.ending.as_str());
-                                        let column =
-                                            position_to_byte(&text, position.character_index)?;
+                                        let column = accessible_char_to_raw_byte(
+                                            &line.text,
+                                            line.ending.as_str(),
+                                            position.character_index,
+                                            &replacements,
+                                        )?;
                                         if column <= line.text.len() {
                                             Some(text_editor::Position { line: row, column })
                                         } else if row + 1 < ids.len() {
@@ -884,6 +898,106 @@ fn editor_layout(layout: Layout<'_>) -> Layout<'_> {
 fn placed(layout: &Layout<'_>) -> bool {
     let size = layout.bounds().size();
     size.width > 0.0 && size.height > 0.0
+}
+
+impl<Message> TextEditor<'_, Message> {
+    fn accessible_chip_replacements(&self) -> Vec<(&str, &str)> {
+        let mut replacements: Vec<(&str, &str)> = Vec::new();
+        for chip in &self.chips {
+            let Some(label) = chip.label.as_deref() else {
+                continue;
+            };
+            if !chip.token.is_empty() && !replacements.iter().any(|(token, _)| *token == chip.token)
+            {
+                replacements.push((chip.token.as_str(), label));
+            }
+        }
+        replacements
+    }
+}
+
+/// Replaces inline chip tokens in `raw` with their accessible labels and
+/// records the starting byte offset in `raw` for each accessible character
+/// (plus a trailing `raw.len()` sentinel).
+fn accessible_line(raw: &str, replacements: &[(&str, &str)]) -> (String, Vec<usize>) {
+    if replacements.is_empty() || !replacements.iter().any(|(token, _)| raw.contains(token)) {
+        return (raw.to_owned(), Vec::new());
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut char_to_byte = Vec::with_capacity(raw.len() + 1);
+    let mut byte = 0;
+    while byte < raw.len() {
+        let rest = &raw[byte..];
+        if let Some((token, label)) = replacements
+            .iter()
+            .find(|(token, _)| rest.starts_with(*token))
+        {
+            for ch in label.chars() {
+                out.push(ch);
+                char_to_byte.push(byte);
+            }
+            byte += token.len();
+        } else if let Some(ch) = rest.chars().next() {
+            out.push(ch);
+            char_to_byte.push(byte);
+            byte += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    char_to_byte.push(raw.len());
+    (out, char_to_byte)
+}
+
+fn raw_byte_to_accessible_char(
+    raw: &str,
+    byte_column: usize,
+    replacements: &[(&str, &str)],
+) -> usize {
+    if replacements.is_empty() || !replacements.iter().any(|(token, _)| raw.contains(token)) {
+        return byte_to_character(raw, byte_column);
+    }
+    let clamped = byte_column.min(raw.len());
+    let mut byte = 0;
+    let mut chars = 0;
+    while byte < clamped {
+        let rest = &raw[byte..];
+        if let Some((token, label)) = replacements
+            .iter()
+            .find(|(token, _)| rest.starts_with(*token))
+        {
+            if clamped < byte + token.len() {
+                return chars;
+            }
+            chars += label.chars().count();
+            byte += token.len();
+        } else if let Some(ch) = rest.chars().next() {
+            chars += 1;
+            byte += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    chars
+}
+
+fn accessible_char_to_raw_byte(
+    raw: &str,
+    ending: &str,
+    character_index: usize,
+    replacements: &[(&str, &str)],
+) -> Option<usize> {
+    if replacements.is_empty() || !replacements.iter().any(|(token, _)| raw.contains(token)) {
+        let text = format!("{raw}{ending}");
+        return position_to_byte(&text, character_index);
+    }
+    let (_, char_to_byte) = accessible_line(raw, replacements);
+    let body_chars = char_to_byte.len().saturating_sub(1);
+    if character_index <= body_chars {
+        return char_to_byte.get(character_index).copied();
+    }
+    let extra = character_index - body_chars;
+    position_to_byte(ending, extra).map(|offset| raw.len() + offset)
 }
 
 impl<Message> TextEditor<'_, Message> {

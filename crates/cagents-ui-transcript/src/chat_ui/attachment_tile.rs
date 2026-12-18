@@ -309,8 +309,8 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for Tile<'_, Message> {
                 };
                 if let Some(message) = message {
                     shell.publish(message);
+                    shell.capture_event();
                 }
-                shell.capture_event();
             }
             _ => {}
         }
@@ -646,5 +646,93 @@ mod tests {
             assert_eq!(captured, !expected.is_empty());
             assert_eq!(messages, expected);
         }
+    }
+
+    #[test]
+    fn space_on_a_read_only_tile_opens_when_allowed_and_passes_through_when_not() {
+        use keyboard::key::{Code, Named, Physical};
+        let openable_id = widget::Id::unique();
+        let inert_id = widget::Id::unique();
+        let mut renderer = crate::tests::headless_renderer();
+        let make = |id: widget::Id, on_open: Option<usize>| -> Element<'static, usize> {
+            tile(
+                id,
+                cosmic::widget::Space::new().width(56).height(24),
+                cosmic::widget::Space::new().width(0).height(0),
+                "Image 1".into(),
+                None,
+            )
+            .inline()
+            .on_open(on_open)
+            .into()
+        };
+        let space_key = Event::Keyboard(keyboard::Event::KeyPressed {
+            key: keyboard::Key::Character(" ".into()),
+            modified_key: keyboard::Key::Character(" ".into()),
+            physical_key: Physical::Code(Code::Space),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::empty(),
+            text: Some(" ".into()),
+            repeat: false,
+        });
+        let delete = Event::Keyboard(keyboard::Event::KeyPressed {
+            key: keyboard::Key::Named(Named::Delete),
+            modified_key: keyboard::Key::Named(Named::Delete),
+            physical_key: Physical::Code(Code::Delete),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::empty(),
+            text: None,
+            repeat: false,
+        });
+
+        // Read-only tile with on_open: Space opens preview, Delete passes through.
+        let mut ui = UserInterface::build(
+            make(openable_id.clone(), Some(7)),
+            Size::new(200.0, 60.0),
+            Cache::new(),
+            &mut renderer,
+        );
+        let mut focus = operation::focusable::focus(openable_id);
+        ui.operate(&renderer, &mut focus);
+        let mut messages = Vec::new();
+        let (_, statuses) = ui.update(
+            &[space_key.clone()],
+            mouse::Cursor::Unavailable,
+            &mut renderer,
+            &mut clipboard::Null,
+            &mut messages,
+        );
+        assert_eq!(messages, [7]);
+        assert_eq!(statuses[0], cosmic::iced::event::Status::Captured);
+        let mut messages = Vec::new();
+        let (_, statuses) = ui.update(
+            &[delete],
+            mouse::Cursor::Unavailable,
+            &mut renderer,
+            &mut clipboard::Null,
+            &mut messages,
+        );
+        assert!(messages.is_empty());
+        assert_eq!(statuses[0], cosmic::iced::event::Status::Ignored);
+
+        // Read-only tile with no on_open (e.g. transitioning): Space is not swallowed.
+        let mut ui = UserInterface::build(
+            make(inert_id.clone(), None),
+            Size::new(200.0, 60.0),
+            Cache::new(),
+            &mut renderer,
+        );
+        let mut focus = operation::focusable::focus(inert_id);
+        ui.operate(&renderer, &mut focus);
+        let mut messages = Vec::new();
+        let (_, statuses) = ui.update(
+            &[space_key],
+            mouse::Cursor::Unavailable,
+            &mut renderer,
+            &mut clipboard::Null,
+            &mut messages,
+        );
+        assert!(messages.is_empty());
+        assert_eq!(statuses[0], cosmic::iced::event::Status::Ignored);
     }
 }

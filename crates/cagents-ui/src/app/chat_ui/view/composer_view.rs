@@ -294,6 +294,7 @@ impl Runtime {
                 };
                 chips.push(crate::ui_controls::field::InlineChip {
                     token: token.clone(),
+                    label: Some(format!("Image {number}")),
                     width,
                     element,
                 });

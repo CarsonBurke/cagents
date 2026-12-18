@@ -1712,3 +1712,117 @@ impl KeptChat {
         messages
     }
 }
+
+/// Delete on a chip when the next image's chip is scrolled out of view lands
+/// focus on the nearest placed chip (or back on the composer text when none
+/// are placed) instead of sending focus to an invisible chip (#8219).
+#[test]
+fn delete_focuses_nearest_placed_chip_or_composer_when_next_is_unplaced() {
+    let _admission = attachment_draft::test_admission();
+    chat::attachment_assets::with_test_image(|first| {
+        let second = chat::attachment_assets::test_image("second.png");
+        let third = chat::attachment_assets::test_image("third.png");
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let target = draft_with_images(&mut app, "Look ", &[first, second, third]);
+        let composer = card_control_id(target.card, "chat-composer");
+        let second_chip = chip_id(&app, target, 1, 0);
+        let third_chip = chip_id(&app, target, 2, 0);
+
+        // Remove the first attachment by keyboard; pretend only the third chip
+        // is placed in view (the immediate next chip, second_chip, is scrolled
+        // out of view). Focus must skip the unplaced second chip and land on
+        // the nearest placed chip (third_chip).
+        let task = app.handle_chat_ui(Action::RemoveAttachment(target, 0, Removal::Key));
+        assert_eq!(
+            crate::app::tests::task_focuses_from(task, &third_chip, &composer),
+            (true, false),
+            "nearest placed chip receives focus when immediate next is absent"
+        );
+
+        // Remove again when no remaining chip is placed in view: focus must
+        // fall back to the composer text editor rather than staying nowhere.
+        let task = app.handle_chat_ui(Action::RemoveAttachment(target, 0, Removal::Key));
+        let _ = second_chip;
+        assert_eq!(
+            task_focuses(task, &composer),
+            (true, false),
+            "composer receives focus when no chip is placed"
+        );
+    });
+}
+
+/// The editor's accessible line text presents an inline image token using the
+/// chip's per-message label ("Image 1") rather than the raw device-wide token
+/// ("[Image N]") so screen readers do not hear two different numbers (#8219).
+#[test]
+fn editor_a11y_line_presents_per_message_chip_label_instead_of_device_token() {
+    use iced_accessibility::accesskit::Role;
+    let _admission = attachment_draft::test_admission();
+    chat::attachment_assets::with_test_image(|first| {
+        let second = chat::attachment_assets::test_image("second.png");
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let target = draft_with_images(&mut app, "Check ", &[first, second.clone()]);
+        let card = target.card;
+        // Remove the first image so the surviving image has a device-wide token
+        // > 1 while its per-message chip number is 1.
+        drop(app.handle_chat_ui(Action::RemoveAttachment(target, 0, Removal::Pointer)));
+        let raw_token = token(&second);
+        assert_ne!(raw_token, "[Image 1]", "device token must exceed 1");
+        let mut element = app.chat_view(card);
+        let renderer = crate::app::tests::headless_renderer();
+        let (tree, node) = laid_out(&mut element, &renderer, VIEWPORT);
+        let a11y = element.as_widget().a11y_nodes(
+            iced::advanced::Layout::new(&node),
+            &tree,
+            iced::mouse::Cursor::Unavailable,
+        );
+        let text_runs: Vec<String> = a11y_nodes(&a11y)
+            .filter(|node| node.node().role() == Role::TextRun)
+            .filter_map(|node| node.node().value().map(str::to_owned))
+            .collect();
+        assert!(
+            text_runs.iter().any(|text| text.contains("Image 1")),
+            "accessible text run should present per-message Image 1: {text_runs:?}"
+        );
+        assert!(
+            !text_runs.iter().any(|text| text.contains(&raw_token)),
+            "accessible text run must not repeat raw device token {raw_token}: {text_runs:?}"
+        );
+    });
+}
+
+/// Space on a focused chip in a read-only refused saved conversation opens its
+/// preview just like Enter does (#8219).
+#[test]
+fn space_on_a_read_only_inline_chip_opens_its_preview() {
+    use iced::keyboard::{self, key::Code, key::Physical};
+    let _admission = attachment_draft::test_admission();
+    chat::attachment_assets::with_test_image(|image| {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let card = live_chat(&mut app, Some("read-only-space"));
+        let target = chat_runtime(&app, card).target;
+        write(&mut app, card, "Look ");
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        let ticket = runtime.begin_attachment_insert();
+        assert!(runtime.finish_attachment_insert(&ticket, "", vec![image]));
+        runtime.start_blocked = Some(blocked_recovery::Reopen::UpdateStopped);
+        let space = keyboard::Event::KeyPressed {
+            key: keyboard::Key::Character(" ".into()),
+            modified_key: keyboard::Key::Character(" ".into()),
+            physical_key: Physical::Code(Code::Space),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::empty(),
+            text: Some(" ".into()),
+            repeat: false,
+        };
+        let (sent, _) = tile_keys(&app, card, chip_id(&app, target, 0, 0), &[space]);
+        assert!(
+            sent[0].iter().any(|message| matches!(
+                message,
+                Message::ChatUi(Action::OpenAttachment(found, 0)) if *found == target
+            )),
+            "Space on a read-only chip should open its preview: {:?}",
+            sent[0]
+        );
+    });
+}
