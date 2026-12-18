@@ -1099,7 +1099,7 @@ fn mobile_watches_are_scoped_coalesced_and_do_not_register_window_presence() {
     let other = host.register_client(3);
     host.watch_mobile(1, MobileWatch::Sessions).unwrap();
     host.watch_mobile(2, MobileWatch::Notifications).unwrap();
-    assert!(host.notification_watchers.is_empty());
+    assert!(host.watchers_state.notification_watchers_empty());
     assert_eq!(
         host.watch_mobile(3, MobileWatch::Conversation(TerminalId::new()))
             .unwrap_err()
@@ -1108,16 +1108,16 @@ fn mobile_watches_are_scoped_coalesced_and_do_not_register_window_presence() {
     );
     host.inventory_changed();
     host.inventory_changed();
-    assert!(host.mobile_watchers[&1].pending.get());
+    assert!(host.watchers_state.mobile_pending(1));
     host.mobile_snapshot_started(1, MobileWatch::Notifications);
-    assert!(host.mobile_watchers[&1].pending.get());
+    assert!(host.watchers_state.mobile_pending(1));
     host.mobile_snapshot_started(1, MobileWatch::Sessions);
-    assert!(!host.mobile_watchers[&1].pending.get());
+    assert!(!host.watchers_state.mobile_pending(1));
     host.inventory_changed();
     host.notifications_changed();
     host.unregister_client(2);
     host.notifications_changed();
-    assert!(!host.mobile_watchers.contains_key(&2));
+    assert!(!host.watchers_state.has_mobile_watcher(2));
     for (delivery, topic) in [
         (&sessions, MobileWatch::Sessions),
         (&notifications, MobileWatch::Notifications),
@@ -1153,29 +1153,29 @@ fn phone_presence_belongs_only_to_the_registered_control_connection() {
     };
 
     assert_eq!(host.mobile_bridges(observer, false), (0, vec![]));
-    assert!(!host.mobile_watchers[&observer].pending.get());
+    assert!(!host.watchers_state.mobile_pending(observer));
     host.register_mobile_bridge(bridge, endpoints);
-    assert!(host.mobile_watchers[&observer].pending.get());
+    assert!(host.watchers_state.mobile_pending(observer));
     assert_eq!(host.mobile_bridges(observer, false), (1, vec![]));
     assert_eq!(host.mobile_bridges(observer, true), (1, vec![endpoints]));
 
     host.register_mobile_bridge(bridge, endpoints);
     host.unregister_client(auxiliary_watch);
-    assert!(!host.mobile_watchers[&observer].pending.get());
+    assert!(!host.watchers_state.mobile_pending(observer));
     assert_eq!(host.mobile_bridges(observer, false).0, 1);
 
     host.unregister_client(bridge);
-    assert!(host.mobile_watchers[&observer].pending.get());
+    assert!(host.watchers_state.mobile_pending(observer));
     assert_eq!(host.mobile_bridges(observer, false).0, 0);
     host.register_client(replacement);
     host.register_mobile_bridge(replacement, endpoints);
-    assert!(host.mobile_watchers[&observer].pending.get());
+    assert!(host.watchers_state.mobile_pending(observer));
     assert_eq!(host.mobile_bridges(observer, false).0, 1);
     host.forget_client_delivery(replacement);
-    assert!(host.mobile_watchers[&observer].pending.get());
+    assert!(host.watchers_state.mobile_pending(observer));
     assert_eq!(host.mobile_bridges(observer, false).0, 0);
     host.unregister_client(replacement);
-    assert!(!host.mobile_watchers[&observer].pending.get());
+    assert!(!host.watchers_state.mobile_pending(observer));
     assert_eq!(test_host().mobile_bridges(observer, false).0, 0);
 
     // Edges still in the delivery slot coalesce until the observer reads it.
@@ -3501,9 +3501,10 @@ fn the_phone_hears_a_terminal_agent_renamed_by_its_title_but_not_each_spinner_fr
     let weak = Arc::downgrade(&shared);
     // Whether the phone was told the session list changed since last asked.
     let told = || {
-        let state = shared.lock().unwrap();
-        let told = state.mobile_watchers[&2].pending.get();
-        state.mobile_snapshot_started(2, MobileWatch::Sessions);
+        let told = shared.watchers().mobile_pending(2);
+        shared
+            .watchers()
+            .mobile_snapshot_started(2, MobileWatch::Sessions);
         told
     };
     let title = |title: &str| {
@@ -4825,4 +4826,103 @@ fn held_followups_queries_do_not_block_on_host_state_mutex() {
     assert!(!host.held_followups().is_held(other_chat));
     assert!(!host.held_followups().has_client(11));
     assert!(host.held_followups().held_chats().is_empty());
+}
+
+#[test]
+fn shared_watchers_do_not_block_on_host_mutex() {
+    use crate::notifications::{Application, Presence, Target};
+    use crate::terminal_ipc::MobileWatch;
+
+    let host = Arc::new(crate::host::state::HostLock::new(test_host()));
+    let (window_delivery, mobile_delivery) = {
+        let mut state = host.lock().unwrap();
+        let w = state.register_client(1);
+        let m = state.register_client(2);
+        state.register_client(3);
+        (w, m)
+    };
+    let session = TerminalId::new();
+    let presence = Presence {
+        application: Application::Cagents,
+        window: crate::instance::PRIMARY_WINDOW.into(),
+        sessions: vec![session],
+        focused: Some(session),
+        focused_target: None,
+    };
+    let endpoints = MobileBridgeEndpoints {
+        from: "100.64.0.1".parse().unwrap(),
+        to: "100.64.0.2".parse().unwrap(),
+    };
+
+    // Hold HostMutex<HostState> on this thread while another thread exercises
+    // notification watchers, broadcasts, activation routing, and mobile bridge
+    // operations on HostLock without acquiring HostMutex<HostState>.
+    let guard = host.lock().unwrap();
+    let worker_host = Arc::clone(&host);
+    let presence_for_worker = presence.clone();
+    let handle = std::thread::spawn(move || {
+        let (prev, activation) =
+            worker_host
+                .watchers()
+                .watch_notifications(1, presence_for_worker.clone(), None);
+        assert!(prev.is_none());
+        assert!(activation.is_none());
+        assert!(worker_host.watchers().command_window_open());
+        assert!(worker_host.watchers().window_claims_session(session));
+
+        let dropped = worker_host
+            .watchers()
+            .update_notification_presence(presence_for_worker, None);
+        assert!(dropped.is_empty());
+
+        worker_host
+            .watch_mobile(2, MobileWatch::Notifications)
+            .unwrap();
+        worker_host
+            .watch_mobile(3, MobileWatch::BridgePresence)
+            .unwrap();
+        worker_host.watchers().register_mobile_bridge(3, endpoints);
+        assert_eq!(
+            worker_host.watchers().mobile_bridges(3, true),
+            (1, vec![endpoints])
+        );
+
+        worker_host.watchers().notifications_changed();
+        worker_host
+            .watchers()
+            .notify_window_watchers(ServerMessage::AutomationsChanged);
+        let dest = worker_host.watchers().activate_notification_destination(
+            Target::Session(session),
+            Some(session),
+            None,
+            None,
+        );
+        assert_eq!(dest.window, crate::instance::PRIMARY_WINDOW);
+        let _ = worker_host.notification_snapshot();
+    });
+    handle.join().unwrap();
+    drop(guard);
+
+    window_delivery.close_after_drain();
+    assert!(matches!(
+        window_delivery.pop().unwrap().into_message(),
+        ServerMessage::NotificationsChanged
+    ));
+    assert!(matches!(
+        window_delivery.pop().unwrap().into_message(),
+        ServerMessage::AutomationsChanged
+    ));
+    assert!(matches!(
+        window_delivery.pop().unwrap().into_message(),
+        ServerMessage::NotificationActivated {
+            target: Target::Session(actual),
+        } if actual == session
+    ));
+    mobile_delivery.close_after_drain();
+    assert!(matches!(
+        mobile_delivery.pop().unwrap().into_message(),
+        ServerMessage::MobileChanged {
+            topic: MobileWatch::Notifications,
+        }
+    ));
 }

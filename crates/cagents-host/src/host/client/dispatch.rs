@@ -450,8 +450,7 @@ pub(super) fn process_admitted_request(
                     standing: false,
                 }
             ) {
-                host.lock()
-                    .unwrap_or_else(|p| p.into_inner())
+                host.watchers()
                     .mobile_snapshot_started(client_id, crate::terminal_ipc::MobileWatch::Sessions);
             }
             let peer = matches!(operation, crate::agent_execution::Operation::Hook(_))
@@ -554,14 +553,25 @@ pub(super) fn process_admitted_request(
                 // Missing Registry keeps the old UI delivery behavior. The
                 // automatic census separately refuses unknown ownership.
             }
-            let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
             // Watch and subsequent focus reports share the same live window
             // identity, even though short control requests use another stream.
+            let notifications = host.services().notifications();
             if notification_watch {
-                let activation = state.watch_notifications(client_id, presence);
+                let (previous, activation) = host.watchers().watch_notifications(
+                    client_id,
+                    presence,
+                    notifications.as_ref(),
+                );
+                if let Some(previous) = previous
+                    && !previous.sessions.is_empty()
+                {
+                    host.lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .recheck_dropped_window_history(&previous);
+                }
                 Ok((
                     ServerResponse::Notifications {
-                        snapshot: state.notification_snapshot(),
+                        snapshot: host.notification_snapshot(),
                     },
                     activation
                         .into_iter()
@@ -570,22 +580,24 @@ pub(super) fn process_admitted_request(
                     false,
                 ))
             } else {
-                state.notification_presence(presence);
+                let dropped = host
+                    .watchers()
+                    .update_notification_presence(presence, notifications.as_ref());
+                if !dropped.is_empty() {
+                    host.lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .recheck_dropped_session_ids(&dropped);
+                }
                 Ok((ServerResponse::Accepted, Vec::new(), false))
             }
         }
         ClientRequest::ReadNotifications => {
-            let (published, service_available) = {
-                let state = host.lock().unwrap_or_else(|p| p.into_inner());
-                state.mobile_snapshot_started(
-                    client_id,
-                    crate::terminal_ipc::MobileWatch::Notifications,
-                );
-                (
-                    state.notification_snapshot(),
-                    host.services().notifications().is_some(),
-                )
-            };
+            host.watchers().mobile_snapshot_started(
+                client_id,
+                crate::terminal_ipc::MobileWatch::Notifications,
+            );
+            let published = host.notification_snapshot();
+            let service_available = host.services().notifications().is_some();
             Ok((
                 ServerResponse::Notifications {
                     snapshot: if service_available {
@@ -940,22 +952,15 @@ pub(super) fn process_admitted_request(
             ))
         }
         ClientRequest::WatchMobile { topic } => {
-            host.lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .watch_mobile(client_id, topic)?;
+            host.watch_mobile(client_id, topic)?;
             Ok((ServerResponse::Accepted, Vec::new(), false))
         }
         ClientRequest::RegisterMobileBridge(endpoints) => {
-            host.lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .register_mobile_bridge(client_id, endpoints);
+            host.watchers().register_mobile_bridge(client_id, endpoints);
             Ok((ServerResponse::Accepted, Vec::new(), false))
         }
         ClientRequest::ReadMobileBridges { include_endpoints } => {
-            let (count, endpoints) = host
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .mobile_bridges(client_id, include_endpoints);
+            let (count, endpoints) = host.watchers().mobile_bridges(client_id, include_endpoints);
             Ok((
                 ServerResponse::MobileBridges { count, endpoints },
                 Vec::new(),

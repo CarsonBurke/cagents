@@ -97,8 +97,7 @@ impl Notices {
                 return service::Next::Stop;
             };
             if !stop.load(Ordering::Acquire) {
-                host.lock()
-                    .unwrap_or_else(|p| p.into_inner())
+                host.watchers()
                     .notify_window_watchers(ServerMessage::AutomationsChanged);
                 told = Some(std::time::Instant::now());
             }
