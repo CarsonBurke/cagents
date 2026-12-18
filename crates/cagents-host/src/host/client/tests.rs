@@ -6511,8 +6511,8 @@ fn a_pending_answer_is_admitted_as_the_persons_request_on_one_conversation() {
     daemon.join().unwrap();
 
     // An agent's connection may not answer for the person.
-    host.lock()
-        .unwrap()
+    host.client_standing()
+        .lock()
         .agent_clients
         .insert(2, crate::agent_execution::Lineage(TerminalId::new()));
     let (mut client, daemon) = connect(2);
@@ -6731,8 +6731,8 @@ fn a_phones_watch_lasts_as_long_as_the_bridge_connection_that_reported_it() {
     daemon.join().unwrap();
 
     // An agent's connection may not keep the person's phone from waking.
-    host.lock()
-        .unwrap()
+    host.client_standing()
+        .lock()
         .agent_clients
         .insert(3, crate::agent_execution::Lineage(TerminalId::new()));
     let (mut client, daemon) = connect(3);

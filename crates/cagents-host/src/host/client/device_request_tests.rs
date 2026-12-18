@@ -29,6 +29,8 @@ fn fixture() -> SharedHost {
     // fake wire token, nor a claim that this test exercised a live provider's
     // authentication.
     state
+        .client_standing
+        .lock()
         .agent_clients
         .insert(AGENT, Lineage(TerminalId::new()));
     Arc::new(HostLock::new(state))
@@ -103,8 +105,8 @@ fn accounts_history_reads_the_daemon_cache_with_accounts_read_admission() {
         (now / 1_000, now / 1_000, 2_500)
     );
 
-    host.lock()
-        .unwrap()
+    host.client_standing()
+        .lock()
         .agent_clients
         .insert(USER, Lineage(TerminalId::new()));
     assert!(matches!(

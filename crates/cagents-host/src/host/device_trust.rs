@@ -88,10 +88,6 @@ impl SharedPeers {
         self.lock().relayed_peers()
     }
 
-    pub(in crate::host) fn has_connection(&self, client: ClientId) -> bool {
-        self.lock().connections.contains_key(&client)
-    }
-
     pub(crate) fn lineage(&self, token: &str) -> Option<Lineage> {
         self.lock().lineage(token)
     }
@@ -801,21 +797,21 @@ pub(in crate::host) fn authenticate_at(
     // The connection acts for the peer session from here on, whether or not
     // it also authenticates with the capability, so it is admitted only to
     // what a session may do.
-    let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
+    let mut standing = host.client_standing().lock();
     let mut peers = host.peers().lock();
     // A connection whose capability ended while this proof was on its way is
     // closing; a proof must not revive it.
     if peers.ended(client) {
         return Err(denied(ended()));
     }
-    match state.agent_clients.get(&client) {
+    match standing.agent_clients.get(&client) {
         Some(bound) if *bound != lineage => {
             return Err(denied(
                 "This connection already acts for another agent session",
             ));
         }
         _ => {
-            state.agent_clients.insert(client, lineage);
+            standing.agent_clients.insert(client, lineage);
         }
     }
     let token = peers.issue(client, peer, lineage, ceiling);
@@ -824,10 +820,10 @@ pub(in crate::host) fn authenticate_at(
     let authority = Authority::session(token);
     // What the connection types into a terminal is held to the session's
     // ceiling, as on a local session's own connection.
-    state
+    standing
         .agent_client_authorities
         .insert(client, authority.clone());
-    drop(state);
+    drop(standing);
     // Mail left here for the session goes to its computer.
     if let Ok(registry) = super::agent_execution::registry(host)
         && let Err(error) = registry
@@ -856,20 +852,19 @@ pub(in crate::host) fn authenticate_relay_at(
     proof: &[u8; SECRET_BYTES],
 ) -> Result<(), ProtocolError> {
     let nonce = {
-        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        let standing = host.client_standing().lock();
+        let mut peers = host.peers().lock();
         // Only a daemon relays, over a connection of the person's own: never
         // one that acts for a session, here or on a linked computer.
-        if state.agent_clients.contains_key(&client)
-            || state.peers.has_connection(client)
-            || state.client_requires_session_authority(client)
+        if standing.agent_clients.contains_key(&client)
+            || peers.connections.contains_key(&client)
+            || standing.requires_session_authority(client)
         {
             return Err(denied(
                 "Only a linked computer's daemon relays mail, on a connection of its own",
             ));
         }
-        state
-            .peers
-            .lock()
+        peers
             .take_challenge(client)
             .ok_or_else(|| denied("Ask for a challenge before presenting a device proof"))?
     };

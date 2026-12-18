@@ -270,7 +270,7 @@ fn the_persons_shell_acts_for_them_and_an_agents_terminal_inherits_its_standing(
         },
     )
     .unwrap();
-    assert!(!host.lock().unwrap().agent_clients.contains_key(&PERSON));
+    assert!(!host.client_standing().is_agent(PERSON));
     let channel = ChannelId::new();
     request_as(
         USER,

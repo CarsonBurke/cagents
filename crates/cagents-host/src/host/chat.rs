@@ -3054,7 +3054,7 @@ fn input_has_deferred_authority(state: &HostState, client: ClientId, chat: Termi
     #[cfg(target_os = "linux")]
     {
         client != super::agent_execution::EXECUTION_CLIENT
-            && !state.agent_clients.contains_key(&client)
+            && !state.client_standing.is_agent(client)
             && state.chats.get(&chat).is_some_and(|record| {
                 state.workspace_deferred_native.get(&chat) == Some(&record.execution_instance)
                     && record.subscribers.contains_key(&client)
