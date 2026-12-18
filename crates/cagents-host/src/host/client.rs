@@ -4195,10 +4195,7 @@ fn attach_terminal_for_replay(
 }
 
 fn current_proof(host: &SharedHost) -> HostSessionProof {
-    host.lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .proof()
-        .clone()
+    host.proof().clone()
 }
 
 fn push_response(

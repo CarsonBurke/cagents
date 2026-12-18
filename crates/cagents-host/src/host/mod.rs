@@ -2011,12 +2011,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     // The settlement thread authenticates the serving socket. Start it only
     // when synchronous startup work is done and the accept loop can answer.
     #[cfg(not(target_os = "macos"))]
-    crate::update::settle_as_successor(
-        host.lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .proof()
-            .clone(),
-    );
+    crate::update::settle_as_successor(host.proof().clone());
     loop {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         publish_restored_selection(&host, &mut pending_publication);

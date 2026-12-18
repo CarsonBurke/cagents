@@ -1198,12 +1198,7 @@ pub(super) fn restore_automation_history(
         return Ok(None);
     }
     let mut session = source.clone();
-    session.proof = Some(
-        host.lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .proof()
-            .clone(),
-    );
+    session.proof = Some(host.proof().clone());
     session.native_continuity = chat::NativeContinuity::ReconnectOnly;
     install_saved_history(host, client, session, Some((registry, source))).map(Some)
 }
@@ -1357,12 +1352,7 @@ pub(super) fn recover_saved_history(
         ));
     }
     let mut session = source.clone();
-    session.proof = Some(
-        host.lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .proof()
-            .clone(),
-    );
+    session.proof = Some(host.proof().clone());
     restore_saved_history(host, 0, session.clone())?;
     register_saved_history_alias(host, source)
 }

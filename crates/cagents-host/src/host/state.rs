@@ -176,7 +176,6 @@ impl HostLock {
         self.state.watch(limit)
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn proof(&self) -> &HostSessionProof {
         &self.proof
     }
