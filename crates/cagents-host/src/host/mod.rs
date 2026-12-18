@@ -1878,9 +1878,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     };
     if !recovery_only {
         match candidates::Handle::open() {
-            Ok(candidates) => {
-                host.lock().unwrap_or_else(|p| p.into_inner()).candidates = Some(candidates)
-            }
+            Ok(candidates) => host.services().set_candidates(Some(candidates)),
             Err(error) => tracing::warn!(%error, "candidates are unavailable"),
         }
     }
@@ -1910,7 +1908,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     } else {
         match work::Service::start(&host) {
             Ok(service) => {
-                host.lock().unwrap_or_else(|p| p.into_inner()).work = Some(service.handle());
+                host.services().set_work(Some(service.handle()));
                 Some(service)
             }
             Err(error) => {
@@ -2183,7 +2181,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
                     drop(automation_broker.take());
                     drop(schedule_service.take());
                     drop(courier.take());
-                    host.lock().unwrap_or_else(|p| p.into_inner()).work = None;
+                    host.services().set_work(None);
                     drop(work_board.take());
                     tracing::info!(pending = %ordinary_exit_drain.as_ref().unwrap().pending_description(),
                         "ordinary daemon exit retains its listener and lease until exact child absence is sealed");
@@ -2302,7 +2300,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
         drop(automation_broker);
         drop(schedule_service);
         drop(courier);
-        host.lock().unwrap_or_else(|p| p.into_inner()).work = None;
+        host.services().set_work(None);
         drop(work_board);
         finish_shutdown_owners(&host, &mut runtime_error, true);
     }

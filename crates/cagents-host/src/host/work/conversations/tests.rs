@@ -2673,7 +2673,7 @@ fn conversation_watch_can_retry_a_reserved_chat_until_it_is_hosted() {
     // Keep the fixture's record off the host until the start settles.
     let record = {
         let mut state = host.lock().unwrap();
-        state.work = Some(work.clone());
+        state.services.set_work(Some(work.clone()));
         state.register_client(1);
         let record = state.chats.remove(&id).unwrap();
         state.chat_spawning.insert(id, record.session.clone());
@@ -2724,7 +2724,7 @@ fn a_recorded_chat_added_while_the_loop_waits_is_read_without_anything_showing_i
         }),
     ));
     let work = Handle::idle(Arc::downgrade(&host));
-    host.lock().unwrap().work = Some(work.clone());
+    host.services().set_work(Some(work.clone()));
     let signal = &work.0.conversations.signal;
 
     let mut files = files::Watches::new(|| {});
@@ -2804,7 +2804,7 @@ fn an_inspected_claude_chat_finds_its_first_transcript_when_a_turn_starts() {
         }),
     ));
     let work = Handle::idle(Arc::downgrade(&host));
-    host.lock().unwrap().work = Some(work.clone());
+    host.services().set_work(Some(work.clone()));
     let signal = &work.0.conversations.signal;
     let home = tempfile::Builder::new()
         .prefix("cagents-conversations-claude-")

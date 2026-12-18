@@ -5,6 +5,7 @@ mod paired_upgrade_tests;
 mod presentation;
 mod removal;
 mod retention;
+pub(super) mod services;
 pub(super) use retention::Retirement;
 mod setup_restore;
 mod subscriptions;
@@ -91,6 +92,7 @@ pub(crate) struct HostLock {
     state: Arc<super::lock::HostMutex<HostState>>,
     proof: Arc<HostSessionProof>,
     execution: execution::ExecutionCoordination,
+    services: services::ServiceHandles,
     device_stats: super::device_stats::Watch,
     rollouts: Arc<super::agent_execution::Rollouts>,
     phone_watch: Arc<super::notifications::phone_watch::PhoneWatch>,
@@ -101,6 +103,7 @@ impl HostLock {
     pub(crate) fn new(state: HostState) -> Self {
         let proof = Arc::clone(&state.proof);
         let execution = state.execution.clone();
+        let services = state.services.clone();
         let device_stats = state.device_stats.clone();
         let rollouts = Arc::clone(&state.rollouts);
         let phone_watch = Arc::clone(&state.phone_watch);
@@ -109,6 +112,7 @@ impl HostLock {
             state: Arc::new(super::lock::HostMutex::new(state)),
             proof,
             execution,
+            services,
             device_stats,
             rollouts,
             phone_watch,
@@ -131,6 +135,10 @@ impl HostLock {
 
     pub(in crate::host) fn execution(&self) -> &execution::ExecutionCoordination {
         &self.execution
+    }
+
+    pub(in crate::host) fn services(&self) -> &services::ServiceHandles {
+        &self.services
     }
 
     pub(in crate::host) fn device_stats(&self) -> &super::device_stats::Watch {
@@ -423,19 +431,8 @@ pub(crate) struct HostState {
     pub(super) agent_client_authorities: BTreeMap<ClientId, crate::agent_execution::Authority>,
     /// What linked computers' sessions hold on their connections.
     pub(super) peers: super::device_trust::Peers,
-    /// The CDP endpoint agents drive their browser panes through, once one
-    /// asked for it.
-    pub(super) browser_cdp: Option<Arc<super::browser_cdp::Bridge>>,
-    pub(super) automations: Option<super::automations::Handle>,
-    /// Answers prompts with the automations that answer them.
-    pub(super) prompt_answering: Option<super::automations::prompts::Handle>,
-    /// Keeps and runs the schedules native chats set through cagents.
-    pub(super) schedules: Option<super::schedules::Handle>,
-    /// Why the schedules service could not start, if it could not.
-    pub(super) schedules_failed: Option<String>,
-    /// Answers Work board reads; absent before startup and after shutdown.
-    pub(super) work: Option<super::work::Handle>,
-    pub(super) candidates: Option<super::candidates::Handle>,
+    /// Lock-independent background service handles shared with [`HostLock`].
+    pub(super) services: services::ServiceHandles,
     /// Recent parsed Codex transcripts shared by the daemon's request workers.
     pub(super) rollouts: Arc<super::agent_execution::Rollouts>,
     /// The connections watching the device's load, and its sampler.
@@ -640,7 +637,7 @@ impl HostState {
     /// Publishes metadata from the chat `id`, just put in `chats`.
     pub(super) fn chat_added(&mut self, id: TerminalId) {
         self.stopped_automation_chats.remove(&id);
-        if let (Some(work), Some(record)) = (&self.work, self.chats.get(&id)) {
+        if let (Some(work), Some(record)) = (self.services.work(), self.chats.get(&id)) {
             work.chat_added(id, record.session.launch.provider);
         }
         if let Some(titles) = &self.channel_titles {
@@ -761,14 +758,8 @@ impl HostState {
             execution_registry: None,
             agent_clients: BTreeMap::new(),
             agent_client_authorities: BTreeMap::new(),
-            browser_cdp: None,
             peers: Default::default(),
-            automations: None,
-            prompt_answering: None,
-            schedules: None,
-            schedules_failed: None,
-            work: None,
-            candidates: None,
+            services: services::ServiceHandles::default(),
             rollouts: Arc::default(),
             device_stats: Default::default(),
             mailbox: None,
@@ -1589,7 +1580,7 @@ impl HostState {
         }
         // A pane opened, closed or handed over, or a session ended: who may
         // drive which browser pane is read again, off this lock.
-        if let Some(bridge) = &self.browser_cdp
+        if let Some(bridge) = self.services.browser_cdp()
             && (effects.browser_agents.is_some()
                 || !effects.views.is_empty()
                 || !effects.agents.is_empty()
@@ -1597,7 +1588,7 @@ impl HostState {
         {
             bridge.owners_changed();
         }
-        if let Some(work) = &self.work
+        if let Some(work) = self.services.work()
             && !(effects.projects.is_empty() && effects.removed_projects.is_empty())
         {
             work.projects_changed();

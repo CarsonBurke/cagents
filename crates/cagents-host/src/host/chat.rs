@@ -789,7 +789,7 @@ fn changed_for_instance(
         return;
     }
     if matches!(update, Update::RecordChanged) {
-        if let Some(work) = &state.work {
+        if let Some(work) = state.services.work() {
             work.input_changed(id);
         }
         return;
@@ -804,7 +804,7 @@ fn changed_for_instance(
     }
     if matches!(update, Update::Activity { .. }) {
         state.tally_updates.notify_one();
-        if let Some(work) = &state.work {
+        if let Some(work) = state.services.work() {
             work.activity_changed(id);
         }
     }
@@ -822,7 +822,7 @@ fn changed_for_instance(
     // agent back from exiting can, may run what came due, and a new actor is
     // shown its schedule.
     if matches!(&update, Update::PromptAvailable | Update::Activity { .. })
-        && let Some(schedules) = &state.schedules
+        && let Some(schedules) = state.services.schedules()
     {
         schedules.wake();
     }
@@ -873,7 +873,7 @@ fn changed_for_instance(
         state.mobile_sessions_changed();
     }
     if matches!(update, Update::ConversationNameChanged) {
-        if let Some(work) = &state.work {
+        if let Some(work) = state.services.work() {
             work.conversation_identity_changed(id);
         }
         if let Some(titles) = &state.channel_titles {

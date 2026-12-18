@@ -547,15 +547,10 @@ fn set_control(
     if before.agent.control != control {
         // The agents driving a pane the person took over are detached before
         // the person is told it is theirs.
-        if control == BrowserControl::Person {
-            let bridge = host
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .browser_cdp
-                .clone();
-            if let Some(bridge) = bridge {
-                bridge.taken_over(browser);
-            }
+        if control == BrowserControl::Person
+            && let Some(bridge) = host.services().browser_cdp()
+        {
+            bridge.taken_over(browser);
         }
         // Publishes the new control.
         execution::announce(host, &registry);

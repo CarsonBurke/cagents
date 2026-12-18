@@ -2743,7 +2743,7 @@ mod tests {
         let handle = Handle::idle(Arc::downgrade(&host));
         {
             let mut state = host.lock().unwrap();
-            state.work = Some(handle.clone());
+            state.services.set_work(Some(handle.clone()));
             state.execution_registry = Some(registry.clone());
         }
         let mut scanner = Scanner {

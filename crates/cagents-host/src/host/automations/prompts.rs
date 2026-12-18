@@ -65,9 +65,7 @@ pub(in crate::host) fn start(host: &SharedHost) -> Result<Answering, String> {
         .name("prompt-answering".into())
         .spawn(move || owner.run())
         .map_err(|error| error.to_string())?;
-    host.lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .prompt_answering = Some(handle.clone());
+    host.services().set_prompt_answering(Some(handle.clone()));
     Ok(Answering {
         handle,
         thread: Some(thread),
@@ -90,10 +88,7 @@ pub(in crate::host) fn automations_changed(host: &SharedHost) {
 }
 
 fn handle(host: &SharedHost) -> Option<Handle> {
-    host.lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .prompt_answering
-        .clone()
+    host.services().prompt_answering()
 }
 
 /// Owns the thread; dropping it stops the thread.
@@ -105,14 +100,8 @@ pub(in crate::host) struct Answering {
 impl Drop for Answering {
     fn drop(&mut self) {
         if let Some(host) = self.handle.0.host.upgrade() {
-            let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
-            if state
-                .prompt_answering
-                .as_ref()
-                .is_some_and(|handle| Arc::ptr_eq(&handle.0, &self.handle.0))
-            {
-                state.prompt_answering = None;
-            }
+            host.services()
+                .clear_prompt_answering_if(|handle| Arc::ptr_eq(&handle.0, &self.handle.0));
         }
         self.handle.0.wake.stop();
         if let Some(thread) = self.thread.take() {
@@ -319,11 +308,7 @@ impl Handle {
             let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
             (registry.prompt_answerers()?, registry.prompt_opt_outs()?)
         };
-        let broker = host
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .automations
-            .clone();
+        let broker = host.services().automations();
         let mut work = self.work();
         // One turned off, edited or removed since the last look stops; what
         // it was deciding is the person's.
