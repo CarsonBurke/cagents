@@ -50,9 +50,13 @@ const OMITTED_FIELDS: &[(&str, &[&str], u16)] = &[
         &["resets", "plan_display_name", "rate_limit_tier"],
         PLAN_AND_RESET_READINGS,
     ),
-    ("cagents::chat::FileChange", &["lines"], PATCH_LINE_ORIGIN),
     (
-        "cagents::chat::FileChangePatch",
+        "cagents::chat::file_change::FileChange",
+        &["lines"],
+        PATCH_LINE_ORIGIN,
+    ),
+    (
+        "cagents::chat::file_change::FileChangePatch",
         &["lines"],
         PATCH_LINE_ORIGIN,
     ),
@@ -72,7 +76,7 @@ const OMITTED_FIELDS: &[(&str, &[&str], u16)] = &[
         USAGE_COMPACT_LIMIT,
     ),
     (
-        "cagents::chat::Launch",
+        "cagents::chat::launch::Launch",
         &["draft_model"],
         DRAFT_MODEL_IN_LAUNCH,
     ),
@@ -233,9 +237,13 @@ const DECODED_WITHOUT: &[(&str, &[&str], u16)] = &[
         &["lineage"],
         TERMINAL_LINEAGE_PROTOCOL,
     ),
-    ("cagents::chat::FileChange", &["lines"], PATCH_LINE_ORIGIN),
     (
-        "cagents::chat::FileChangePatch",
+        "cagents::chat::file_change::FileChange",
+        &["lines"],
+        PATCH_LINE_ORIGIN,
+    ),
+    (
+        "cagents::chat::file_change::FileChangePatch",
         &["lines"],
         PATCH_LINE_ORIGIN,
     ),
@@ -245,7 +253,7 @@ const DECODED_WITHOUT: &[(&str, &[&str], u16)] = &[
         USAGE_COMPACT_LIMIT,
     ),
     (
-        "cagents::chat::Launch",
+        "cagents::chat::launch::Launch",
         &["draft_model"],
         DRAFT_MODEL_IN_LAUNCH,
     ),
