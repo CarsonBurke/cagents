@@ -517,10 +517,15 @@ where
 
             match elem {
                 OptionElement::Option((option, item)) => {
-                    let (color, font) = if self.selected_option.as_ref() == Some(&item) {
-                        let item_x = bounds.x + appearance.border_width;
-                        let item_width = appearance.border_width.mul_add(-2.0, bounds.width);
+                    // The fill marks the highlighted row, where Enter or a click
+                    // lands; the check and accent text mark the current choice, so a
+                    // keyboard highlight is never mistaken for the selection (#8008).
+                    let selected = self.selected_option.as_ref() == Some(&item);
+                    let highlighted = self.hovered_option.as_ref() == Some(item);
+                    let item_x = bounds.x + appearance.border_width;
+                    let item_width = appearance.border_width.mul_add(-2.0, bounds.width);
 
+                    if highlighted {
                         bounds = Rectangle {
                             x: item_x,
                             width: item_width,
@@ -537,9 +542,15 @@ where
                                 shadow: Shadow::default(),
                                 snap: true,
                             },
-                            appearance.selected_background,
+                            if selected {
+                                appearance.selected_background
+                            } else {
+                                appearance.hovered_background
+                            },
                         );
+                    }
 
+                    let (color, font) = if selected {
                         let svg_bounds = Rectangle {
                             x: item_x + item_width - 16.0 - 8.0,
                             y: bounds.y + (bounds.height / 2.0 - 8.0),
@@ -554,29 +565,7 @@ where
                         svg::Renderer::draw_svg(renderer, svg_handle, svg_bounds, svg_bounds);
 
                         (appearance.selected_text_color, crate::font::semibold())
-                    } else if self.hovered_option.as_ref() == Some(item) {
-                        let item_x = bounds.x + appearance.border_width;
-                        let item_width = appearance.border_width.mul_add(-2.0, bounds.width);
-
-                        bounds = Rectangle {
-                            x: item_x,
-                            width: item_width,
-                            ..bounds
-                        };
-
-                        renderer.fill_quad(
-                            renderer::Quad {
-                                bounds,
-                                border: Border {
-                                    radius: appearance.border_radius,
-                                    ..Default::default()
-                                },
-                                shadow: Shadow::default(),
-                                snap: true,
-                            },
-                            appearance.hovered_background,
-                        );
-
+                    } else if highlighted {
                         (appearance.hovered_text_color, crate::font::default())
                     } else {
                         (appearance.text_color, crate::font::default())
