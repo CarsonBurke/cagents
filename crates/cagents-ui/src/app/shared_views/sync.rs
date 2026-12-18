@@ -2003,7 +2003,7 @@ impl Cagents {
         }
         if self.pane_move_lifecycle_pending(card)
             || self.focused_repository_is_saving()
-            || matches!(self.cards.get(&card), Some(CardRuntime::Repository(runtime)) if runtime.is_saving())
+            || self.cards.get(&card).is_some_and(CardRuntime::is_saving)
         {
             return None;
         }

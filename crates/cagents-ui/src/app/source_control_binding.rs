@@ -194,7 +194,10 @@ impl Cagents {
     ) -> Option<CardId> {
         let navigable = |card: CardId| {
             self.workspace.card(card).is_some()
-                && !matches!(self.cards.get(&card), Some(CardRuntime::Repository(runtime)) if runtime.blocks_navigation())
+                && !self
+                    .cards
+                    .get(&card)
+                    .is_some_and(CardRuntime::blocks_navigation)
         };
         let shows_path = |card: CardId| {
             matches!(self.cards.get(&card), Some(CardRuntime::Repository(runtime))

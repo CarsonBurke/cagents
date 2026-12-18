@@ -1606,9 +1606,7 @@ impl Cagents {
         self.window_close_transient_blocker().or_else(|| {
             self.cards
                 .values()
-                .any(|runtime| {
-                    matches!(runtime, CardRuntime::Repository(editor) if editor.blocks_navigation())
-                })
+                .any(CardRuntime::blocks_navigation)
                 .then_some("Finish saving or resolve your editor changes.")
         })
     }

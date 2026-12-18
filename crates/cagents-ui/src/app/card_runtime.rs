@@ -160,6 +160,198 @@ impl CardRuntime {
             _ => unreachable!("only utility panes have a utility runtime"),
         }
     }
+
+    /// Applies surface visibility to this pane runtime.
+    ///
+    /// Exhaustive across all [`CardRuntime`] variants so any new surface-backed
+    /// pane kind must declare its visibility hook at compile time.
+    pub(super) fn set_visible(&mut self, visible: bool) -> Result<(), String> {
+        match self {
+            // A terminal whose daemon connection has ended for good already
+            // says so in its pane, and the next attachment applies visibility
+            // as it starts; that matches a disconnected chat.
+            Self::Terminal(surface) => match if visible {
+                surface.reveal()
+            } else {
+                surface.hide()
+            } {
+                Ok(()) | Err(crate::terminal::TerminalSendError::Closed) => Ok(()),
+                Err(error) => Err(error.to_string()),
+            },
+            Self::Chat(runtime) => runtime.set_visible(visible),
+            #[cfg(target_os = "linux")]
+            Self::Browser(browser) => browser
+                .handle
+                .set_visible(visible)
+                .map_err(|error| error.to_string()),
+            Self::Loading
+            | Self::Failed(_)
+            | Self::Completed
+            | Self::Repository(_)
+            | Self::PullRequests(_)
+            | Self::Settings
+            | Self::Accounts
+            | Self::Automations
+            | Self::Work => Ok(()),
+        }
+    }
+
+    /// Hides and blurs a pane surface that is leaving the strip while its
+    /// backing session continues elsewhere.
+    pub(super) fn hide_departing(&mut self) {
+        match self {
+            Self::Terminal(surface) => {
+                let _ = surface.focus(false);
+                let _ = surface.hide();
+            }
+            Self::Chat(runtime) => {
+                let _ = runtime.set_visible(false);
+            }
+            #[cfg(target_os = "linux")]
+            Self::Browser(browser) => {
+                let _ = browser.handle.set_visible(false);
+            }
+            Self::Loading
+            | Self::Failed(_)
+            | Self::Completed
+            | Self::Repository(_)
+            | Self::PullRequests(_)
+            | Self::Settings
+            | Self::Accounts
+            | Self::Automations
+            | Self::Work => {}
+        }
+    }
+
+    /// Restores a hibernated pane runtime into hot residency. Returns `None`
+    /// when hydration settles asynchronously (loading cards and CEF browsers).
+    pub(super) fn hydrate(&self, visible: bool) -> Option<Result<(), String>> {
+        match self {
+            Self::Terminal(handle) => {
+                Some(handle.restore(visible).map_err(|error| error.to_string()))
+            }
+            #[cfg(target_os = "linux")]
+            Self::Browser(browser) => match browser
+                .handle
+                .restore()
+                .and_then(|()| browser.handle.set_visible(visible))
+            {
+                Ok(()) => None,
+                Err(error) => Some(Err(error.to_string())),
+            },
+            Self::Loading => None,
+            Self::Failed(_)
+            | Self::Completed
+            | Self::Chat(_)
+            | Self::Repository(_)
+            | Self::PullRequests(_)
+            | Self::Settings
+            | Self::Accounts
+            | Self::Automations
+            | Self::Work => Some(Ok(())),
+        }
+    }
+
+    /// Hibernates a hot pane runtime when it has been offscreen past its grace
+    /// window.
+    pub(super) fn hibernate(&self) -> Result<(), String> {
+        match self {
+            Self::Terminal(handle) => handle.hibernate().map_err(|error| error.to_string()),
+            #[cfg(target_os = "linux")]
+            Self::Browser(browser) => browser
+                .handle
+                .hibernate()
+                .map_err(|error| error.to_string()),
+            Self::Loading
+            | Self::Failed(_)
+            | Self::Completed
+            | Self::Chat(_)
+            | Self::Repository(_)
+            | Self::PullRequests(_)
+            | Self::Settings
+            | Self::Accounts
+            | Self::Automations
+            | Self::Work => Ok(()),
+        }
+    }
+
+    /// Whether this pane holds work that must finish before an in-place app
+    /// restart or upgrade.
+    pub(super) fn restart_blocker(&self) -> Option<&'static str> {
+        match self {
+            Self::Chat(runtime) => runtime.restart_blocker(),
+            Self::PullRequests(runtime) => runtime.review.restart_blocker(),
+            Self::Loading
+            | Self::Failed(_)
+            | Self::Completed
+            | Self::Terminal(_)
+            | Self::Repository(_)
+            | Self::Settings
+            | Self::Accounts
+            | Self::Automations
+            | Self::Work => None,
+            #[cfg(target_os = "linux")]
+            Self::Browser(_) => None,
+        }
+    }
+
+    /// Whether unsaved edits or an active save block closing or navigating away
+    /// from this pane.
+    pub(super) fn blocks_navigation(&self) -> bool {
+        match self {
+            Self::Repository(runtime) => runtime.blocks_navigation(),
+            Self::Loading
+            | Self::Failed(_)
+            | Self::Completed
+            | Self::Terminal(_)
+            | Self::Chat(_)
+            | Self::PullRequests(_)
+            | Self::Settings
+            | Self::Accounts
+            | Self::Automations
+            | Self::Work => false,
+            #[cfg(target_os = "linux")]
+            Self::Browser(_) => false,
+        }
+    }
+
+    /// Whether this pane has an asynchronous save in flight.
+    pub(super) fn is_saving(&self) -> bool {
+        match self {
+            Self::Repository(runtime) => runtime.is_saving(),
+            Self::Loading
+            | Self::Failed(_)
+            | Self::Completed
+            | Self::Terminal(_)
+            | Self::Chat(_)
+            | Self::PullRequests(_)
+            | Self::Settings
+            | Self::Accounts
+            | Self::Automations
+            | Self::Work => false,
+            #[cfg(target_os = "linux")]
+            Self::Browser(_) => false,
+        }
+    }
+
+    /// Whether the user may discard unsaved changes on this pane to close it.
+    pub(super) fn can_abandon_unsaved_changes(&self) -> bool {
+        match self {
+            Self::Repository(runtime) => runtime.can_abandon_unsaved_changes(),
+            Self::Loading
+            | Self::Failed(_)
+            | Self::Completed
+            | Self::Terminal(_)
+            | Self::Chat(_)
+            | Self::PullRequests(_)
+            | Self::Settings
+            | Self::Accounts
+            | Self::Automations
+            | Self::Work => false,
+            #[cfg(target_os = "linux")]
+            Self::Browser(_) => false,
+        }
+    }
 }
 
 /// The pull request card: a review beside a standalone repository runtime
@@ -449,4 +641,38 @@ pub(super) struct HoverFocus {
     /// The pane to come back to while the pointer only passes over this one:
     /// the last one chosen or rested on.
     pub(super) remembered: Option<CardId>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn passive_card_runtimes_share_consistent_lifecycle_defaults() {
+        let mut runtimes = [
+            CardRuntime::Loading,
+            CardRuntime::Completed,
+            CardRuntime::Settings,
+            CardRuntime::Accounts,
+            CardRuntime::Automations,
+            CardRuntime::Work,
+        ];
+
+        for runtime in &mut runtimes {
+            let is_loading = matches!(runtime, CardRuntime::Loading);
+            assert_eq!(runtime.set_visible(true), Ok(()));
+            assert_eq!(runtime.set_visible(false), Ok(()));
+            runtime.hide_departing();
+            assert_eq!(runtime.hibernate(), Ok(()));
+            if is_loading {
+                assert!(runtime.hydrate(true).is_none());
+            } else {
+                assert_eq!(runtime.hydrate(true), Some(Ok(())));
+            }
+            assert_eq!(runtime.restart_blocker(), None);
+            assert!(!runtime.blocks_navigation());
+            assert!(!runtime.is_saving());
+            assert!(!runtime.can_abandon_unsaved_changes());
+        }
+    }
 }

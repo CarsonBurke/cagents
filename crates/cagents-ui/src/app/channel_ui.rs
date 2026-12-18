@@ -2384,7 +2384,9 @@ impl Cagents {
     /// Whether this editor holds work that closing it would lose: unsaved
     /// changes, a save still in flight, or a save whose outcome is unresolved.
     pub(super) fn editor_holds_unsaved_work(&self, card: CardId) -> bool {
-        matches!(self.cards.get(&card), Some(CardRuntime::Repository(runtime)) if runtime.blocks_navigation())
+        self.cards
+            .get(&card)
+            .is_some_and(CardRuntime::blocks_navigation)
     }
 
     /// The editors among `cards` that deleting them would lose work in. Every

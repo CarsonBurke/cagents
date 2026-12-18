@@ -112,36 +112,7 @@ impl Cagents {
         let mut failures = Vec::new();
         for (id, runtime) in &mut self.cards {
             let visible = workspace_visible && visible_cards.contains(id);
-            let result = match runtime {
-                // A terminal whose daemon connection has ended for good
-                // already says so in its pane, and the next attachment
-                // applies visibility as it starts, so there is nothing for
-                // this pass to report; that matches a disconnected chat.
-                CardRuntime::Terminal(surface) => match if visible {
-                    surface.reveal()
-                } else {
-                    surface.hide()
-                } {
-                    Ok(()) | Err(crate::terminal::TerminalSendError::Closed) => Ok(()),
-                    Err(error) => Err(error.to_string()),
-                },
-                CardRuntime::Chat(runtime) => runtime.set_visible(visible),
-                #[cfg(target_os = "linux")]
-                CardRuntime::Browser(browser) => browser
-                    .handle
-                    .set_visible(visible)
-                    .map_err(|error| error.to_string()),
-                CardRuntime::Loading
-                | CardRuntime::Failed(_)
-                | CardRuntime::Completed
-                | CardRuntime::Repository(_)
-                | CardRuntime::PullRequests(_)
-                | CardRuntime::Settings
-                | CardRuntime::Accounts
-                | CardRuntime::Automations
-                | CardRuntime::Work => Ok(()),
-            };
-            if let Err(error) = result {
+            if let Err(error) = runtime.set_visible(visible) {
                 failures.push((*id, visible, error));
             }
         }
@@ -413,10 +384,9 @@ impl Cagents {
     }
 
     pub(super) fn focused_repository_is_saving(&self) -> bool {
-        focused_save_in_flight(
-            self.workspace.focused(),
-            |card| matches!(self.cards.get(&card), Some(CardRuntime::Repository(runtime)) if runtime.is_saving()),
-        )
+        focused_save_in_flight(self.workspace.focused(), |card| {
+            self.cards.get(&card).is_some_and(CardRuntime::is_saving)
+        })
     }
 
     /// Whether a completion that moves the window, such as a repository open,
@@ -486,7 +456,9 @@ impl Cagents {
             .filter(|card| card.existence.is_open())
             .map(|card| card.id)
             .filter(|card| {
-                matches!(self.cards.get(card), Some(CardRuntime::Repository(runtime)) if runtime.blocks_navigation())
+                self.cards
+                    .get(card)
+                    .is_some_and(CardRuntime::blocks_navigation)
             })
     }
 
@@ -837,11 +809,7 @@ impl Cagents {
         }
         self.cards
             .values()
-            .find_map(|runtime| match runtime {
-                CardRuntime::Chat(runtime) => runtime.restart_blocker(),
-                CardRuntime::PullRequests(runtime) => runtime.review.restart_blocker(),
-                _ => None,
-            })
+            .find_map(CardRuntime::restart_blocker)
             .or_else(|| self.parked_chat_restart_blocker())
     }
 
@@ -999,7 +967,10 @@ impl Cagents {
         // particular, discarding an editor buffer cannot clear an unresolved
         // post-persist durability warning, and no stale control message may
         // skip the current repository and reach card teardown or app exit.
-        if matches!(self.cards.get(&close.card), Some(CardRuntime::Repository(runtime)) if runtime.blocks_navigation())
+        if self
+            .cards
+            .get(&close.card)
+            .is_some_and(CardRuntime::blocks_navigation)
         {
             let card = close.card;
             let focused = DirtyCloseControl::Cancel;
@@ -1009,16 +980,15 @@ impl Cagents {
                 .map(cosmic::Action::App);
         }
         if let Some(card) = close.next_unresolved(|card| {
-            matches!(self.cards.get(&card), Some(CardRuntime::Repository(runtime)) if runtime.blocks_navigation())
+            self.cards
+                .get(&card)
+                .is_some_and(CardRuntime::blocks_navigation)
         }) {
             let focused = DirtyCloseControl::Cancel;
             close.focused = focused;
             self.dirty_repository_close = Some(close);
-            return iced::widget::operation::focus(dirty_close_control_id(
-                card,
-                focused,
-            ))
-            .map(cosmic::Action::App);
+            return iced::widget::operation::focus(dirty_close_control_id(card, focused))
+                .map(cosmic::Action::App);
         }
         match close.intent {
             DirtyCloseIntent::PaneGroup => self.close_pane_group(),
@@ -1032,7 +1002,9 @@ impl Cagents {
 
     pub(super) fn cancel_dirty_close(&mut self) -> Task<Message> {
         if self.dirty_repository_close.as_ref().is_some_and(|close| {
-            matches!(self.cards.get(&close.card), Some(CardRuntime::Repository(runtime)) if runtime.is_saving())
+            self.cards
+                .get(&close.card)
+                .is_some_and(CardRuntime::is_saving)
         }) {
             return Task::none();
         }
@@ -1095,17 +1067,17 @@ impl Cagents {
         let Some(close) = self.dirty_repository_close.as_mut() else {
             return Task::none();
         };
-        let saving = matches!(
-            self.cards.get(&close.card),
-            Some(CardRuntime::Repository(runtime)) if runtime.is_saving()
-        );
+        let saving = self
+            .cards
+            .get(&close.card)
+            .is_some_and(CardRuntime::is_saving);
         if saving {
             return Task::none();
         }
-        let discardable = matches!(
-            self.cards.get(&close.card),
-            Some(CardRuntime::Repository(runtime)) if runtime.can_abandon_unsaved_changes()
-        );
+        let discardable = self
+            .cards
+            .get(&close.card)
+            .is_some_and(CardRuntime::can_abandon_unsaved_changes);
         close.focused = next_dirty_close_control(close.focused, backwards, saving, discardable);
         iced::widget::operation::focus(dirty_close_control_id(close.card, close.focused))
             .map(cosmic::Action::App)

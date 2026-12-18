@@ -152,10 +152,7 @@ impl Cagents {
         let editors: HashSet<_> = self
             .cards
             .iter()
-            .filter_map(|(card, runtime)| match runtime {
-                CardRuntime::Repository(editor) if editor.blocks_navigation() => Some(*card),
-                _ => None,
-            })
+            .filter_map(|(card, runtime)| runtime.blocks_navigation().then_some(*card))
             .collect();
         let mut held = HashSet::new();
         if !editors.is_empty() {
@@ -1669,19 +1666,8 @@ impl Cagents {
     /// goes on elsewhere: the strip reports no visibility for a pane it no
     /// longer holds, so nothing else would.
     pub(in crate::app) fn hide_departing_surface(&mut self, id: CardId) {
-        match self.cards.get_mut(&id) {
-            Some(CardRuntime::Terminal(surface)) => {
-                let _ = surface.focus(false);
-                let _ = surface.hide();
-            }
-            Some(CardRuntime::Chat(runtime)) => {
-                let _ = runtime.set_visible(false);
-            }
-            #[cfg(target_os = "linux")]
-            Some(CardRuntime::Browser(browser)) => {
-                let _ = browser.handle.set_visible(false);
-            }
-            _ => {}
+        if let Some(runtime) = self.cards.get_mut(&id) {
+            runtime.hide_departing();
         }
         self.set_exposure(id, Exposure::Offscreen);
     }
