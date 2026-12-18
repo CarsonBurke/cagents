@@ -139,6 +139,7 @@ pub(crate) struct HostLock {
     agent_probes: Arc<super::activity::Probes>,
     account_lifecycle: super::account_lifecycle::Reservations,
     worktree_removals: super::worktree_removal::Reservations,
+    native_execution_observations: super::agent_execution::observations::Pending,
 }
 
 impl HostLock {
@@ -158,6 +159,7 @@ impl HostLock {
         let agent_probes = Arc::clone(&state.agent_probes);
         let account_lifecycle = Arc::clone(&state.account_lifecycle);
         let worktree_removals = Arc::clone(&state.worktree_removals);
+        let native_execution_observations = state.native_execution_observations.clone();
         Self {
             state: Arc::new(super::lock::HostMutex::new(state)),
             proof,
@@ -175,6 +177,7 @@ impl HostLock {
             agent_probes,
             account_lifecycle,
             worktree_removals,
+            native_execution_observations,
         }
     }
 
@@ -248,6 +251,12 @@ impl HostLock {
 
     pub(in crate::host) fn worktree_removals(&self) -> &super::worktree_removal::Reservations {
         &self.worktree_removals
+    }
+
+    pub(in crate::host) fn native_execution_observations(
+        &self,
+    ) -> &super::agent_execution::observations::Pending {
+        &self.native_execution_observations
     }
 }
 
