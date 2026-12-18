@@ -45,9 +45,9 @@ mkdir -p "$config"
 cp "$here/stranded-agent-scene/turn.jsonl" "$config/fixture-frames.jsonl"
 : >"$config/fixture-reply.md"
 "$ne" cli project open "$fixture/home/project" >/dev/null || log "project open failed"
-"$ne" cli --json agent spawn --provider claude --model haiku --surface chat \
-    --repository "$fixture/home/project" --prompt 'Review the translation PRs.' >/dev/null ||
-    log "spawn failed"
+spawned=$("$ne" cli --json agent spawn --provider claude --model haiku --surface chat \
+    --repository "$fixture/home/project" --prompt 'Review the translation PRs.' 2>&1) ||
+    log "spawn failed: $spawned"
 started=$(date +%s)
 # Open the conversation from its channel's row once its turn has said the
 # reviewer is waiting. A busy build host can take a minute to show it.
@@ -69,7 +69,9 @@ for _ in $(seq 15); do
     fi
 done
 if [ -z "$opened" ]; then
-    log "the conversation did not open; the screen read:"
+    log "the conversation did not open; spawn said: $spawned"
+    "$ne" cli sessions --all 2>&1 | sed 's/^/   /'
+    log "the screen read:"
     "$ne" drive observe 2>&1 | sed 's/^/   /'
     exit 1
 fi
