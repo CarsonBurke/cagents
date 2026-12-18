@@ -109,6 +109,10 @@ pub(super) fn remember_slots(
     )
 }
 
+pub(super) fn forget_slots(state: &Path, job: &UpdateJob) {
+    let _ = fs::remove_file(state.join(artifact(&job.id)));
+}
+
 fn probe(
     state: &Path,
     executable: impl FnOnce() -> Result<File, UpdateError>,

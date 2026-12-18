@@ -192,7 +192,7 @@ fn submit(
     decide_at_from(&state, job, nonce, choice, source)
 }
 
-#[cfg(all(test, not(any(feature = "host", feature = "ui"))))]
+#[cfg(test)]
 pub(super) fn decide_at(
     state: &Path,
     job: &str,
@@ -539,6 +539,7 @@ pub(super) fn wait(
         job,
         terminal,
         Opening::Review(impact::Policy::WhenIdle),
+        None,
         CONFIRMATION_LIFETIME,
         DRAIN_LIMIT,
         || None,
@@ -549,11 +550,13 @@ pub(super) fn wait(
 
 /// [`wait`], holding new turns from the moment the person confirms until
 /// the caller drops the returned [`Drain`]: hold it until the launch fence
-/// holds them instead.
-pub(super) fn wait_draining(
+/// holds them instead. Optionally carries a reason why a previously confirmed
+/// review was reopened so both the status message and the user see what changed.
+pub(super) fn wait_draining_with_notice(
     state: &Path,
     job: &mut UpdateJob,
     terminal: bool,
+    review_notice: Option<String>,
     observe: impl FnMut(impact::Policy) -> Result<impact::Preview, UpdateError>,
 ) -> Result<(impact::Preview, Drain), UpdateError> {
     wait_for(
@@ -561,6 +564,7 @@ pub(super) fn wait_draining(
         job,
         terminal,
         Opening::Review(DEFAULT_POLICY),
+        review_notice,
         CONFIRMATION_LIFETIME,
         DRAIN_LIMIT,
         start_drain,
@@ -582,6 +586,7 @@ pub(super) fn wait_approved(
         job,
         terminal,
         Opening::Approved(Box::new(reviewed)),
+        None,
         CONFIRMATION_LIFETIME,
         // Prepared windows are frozen; never keep them so for longer.
         CONFIRMATION_LIFETIME,
@@ -618,6 +623,7 @@ pub(super) fn wait_input_settled(
         job,
         terminal,
         Opening::Settling(Box::new(reviewed)),
+        None,
         input_settling_limit(),
         input_settling_limit(),
         || None,
@@ -885,6 +891,7 @@ fn wait_for(
     job: &mut UpdateJob,
     terminal: bool,
     opening: Opening,
+    mut review_notice: Option<String>,
     lifetime: Duration,
     drain_limit: Duration,
     mut start_drain: impl FnMut() -> Option<crate::instance::UpdateDrain>,
@@ -1036,10 +1043,12 @@ fn wait_for(
                 preview: review.preview.clone(),
                 expires_at_unix_ms: expiry.expires_at_unix_ms,
             };
-            let (phase, message) = review.approval.publication();
+            let (phase, default_message) = review.approval.publication();
             let message = match review.approval {
                 Approval::Granted => finishing_message(&review.preview),
-                Approval::Required => message.to_owned(),
+                Approval::Required => review_notice
+                    .clone()
+                    .unwrap_or_else(|| default_message.to_owned()),
             };
             publish_review(state, job, confirmation, phase, |_| Ok(message))?;
             release_answer(&mut answered)?;
@@ -1078,12 +1087,14 @@ fn wait_for(
                         if !terminal && let Some(refused) = refused(&review.preview, false) {
                             return Err(refused);
                         }
+                        review_notice = None;
                         review.approval = Approval::Granted;
                         // Hold new turns from now, not after the next look.
                         continue;
                     }
                     Choice::StopListed { .. } => {
                         if let Some(approved) = park_idle_match {
+                            review_notice = None;
                             park_idle_approved = Some(approved);
                             review.approval = Approval::Granted;
                             // Hold new turns from now, not after the next look.

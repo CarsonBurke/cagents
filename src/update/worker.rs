@@ -357,93 +357,111 @@ pub(super) fn perform_update(
         Installation::detect()?;
         turns.apply(observe_impact(&staged.identity, policy)?)
     };
-    let (confirmed, drain) = confirmation::wait_draining(state, job, terminal, |policy| {
-        Ok(context.apply(observe(policy)?.with_inspection(&inspection)))
-    })?;
-    if confirmed.replaces_daemon {
-        // Recovery may need to carry high-numbered descriptors through the
-        // release installer. Establish its shell support before the source
-        // receives any shutdown request.
-        preflight_recovery_shell(Path::new("/bin/bash"))?;
-        if !supports_prepared {
-            preflight_candidate_preparation(&installer)?;
-        }
-    }
-    let mut recovery = recovery::Context::default();
-    recovery.capture(state, job)?;
-    let mut guard = crate::instance::UiUpdateGuard::acquire_waiting(UPDATE_GUARD_WAIT)?;
-    // The launch fence now holds new work, as the drain did until here.
-    drop(drain);
-    confirmation::check_cancelled(state, job)?;
-    #[cfg(target_os = "linux")]
-    guard.capture_window_displays()?;
-    let native_startup_verified = windows::verify_candidate(
+    let mut verified_native_startup: Option<bool> = None;
+    let (confirmed, inspection, (mut recovery, mut guard)) = confirm_and_inspect_panes(
         state,
         job,
-        guard.has_running_windows()?,
-        &cancellation,
-        || {
-            if let Some(expected_ui_digest) = prepared_ui_digest.as_deref() {
-                candidate::open_prepared_binary(
-                    &target_root.join("bin/cagents-ui"),
-                    Some(expected_ui_digest),
-                )
-                .map(|(file, _)| file)
-            } else {
-                candidate::archive_binary(&release, &archive, "cagents-ui", &cancellation)
-            }
+        terminal,
+        &mut observe,
+        inspection,
+        |observe, policy, inspection| {
+            Ok(context.apply(observe(policy)?.with_inspection(inspection)))
         },
-        #[cfg(target_os = "linux")]
-        guard.window_displays(),
-    )?;
-    set_phase(
-        state,
-        job,
-        UpdatePhase::ClosingWindows,
-        "Saving and closing all application windows",
-    )?;
-    confirmation::check_before_window_preparation(state, job, || {
-        confirmation::check_window_checkpoint(terminal, &confirmed)
-    })?;
-    let prepared_slots = guard.prepare_windows(Duration::from_secs(45))?;
-    if native_startup_verified {
-        windows::remember_slots(
-            state,
-            job,
-            prepared_slots,
-            recovery.retained_source(confirmed.replaces_daemon),
+        |observe, job, confirmed, drain| {
+            if confirmed.replaces_daemon {
+                // Recovery may need to carry high-numbered descriptors through the
+                // release installer. Establish its shell support before the source
+                // receives any shutdown request.
+                preflight_recovery_shell(Path::new("/bin/bash"))?;
+                if !supports_prepared {
+                    preflight_candidate_preparation(&installer)?;
+                }
+            }
+            let mut recovery = recovery::Context::default();
+            recovery.capture(state, job)?;
+            let mut guard = crate::instance::UiUpdateGuard::acquire_waiting(UPDATE_GUARD_WAIT)?;
+            // The launch fence now holds new work, as the drain did until here.
+            drop(drain);
+            confirmation::check_cancelled(state, job)?;
             #[cfg(target_os = "linux")]
-            guard.window_displays().cloned(),
-        )?;
-    }
+            guard.capture_window_displays()?;
+            let native_startup_verified = match verified_native_startup {
+                Some(verified) => verified,
+                None => {
+                    let verified = windows::verify_candidate(
+                        state,
+                        job,
+                        guard.has_running_windows()?,
+                        &cancellation,
+                        || {
+                            if let Some(expected_ui_digest) = prepared_ui_digest.as_deref() {
+                                candidate::open_prepared_binary(
+                                    &target_root.join("bin/cagents-ui"),
+                                    Some(expected_ui_digest),
+                                )
+                                .map(|(file, _)| file)
+                            } else {
+                                candidate::archive_binary(
+                                    &release,
+                                    &archive,
+                                    "cagents-ui",
+                                    &cancellation,
+                                )
+                            }
+                        },
+                        #[cfg(target_os = "linux")]
+                        guard.window_displays(),
+                    )?;
+                    verified_native_startup = Some(verified);
+                    verified
+                }
+            };
+            set_phase(
+                state,
+                job,
+                UpdatePhase::ClosingWindows,
+                "Saving and closing all application windows",
+            )?;
+            confirmation::check_before_window_preparation(state, job, || {
+                confirmation::check_window_checkpoint(terminal, confirmed)
+            })?;
+            let prepared_slots = guard.prepare_windows(Duration::from_secs(45))?;
+            if native_startup_verified {
+                windows::remember_slots(
+                    state,
+                    job,
+                    prepared_slots,
+                    recovery.retained_source(confirmed.replaces_daemon),
+                    #[cfg(target_os = "linux")]
+                    guard.window_displays().cloned(),
+                )?;
+            }
+            let inspected = crate::install_guard::preflight_source_panes(
+                &guard,
+                confirmed
+                    .daemon
+                    .as_ref()
+                    .map(|daemon| daemon.capability.proof.clone()),
+                confirmed.replaces_daemon,
+            )?;
+            let latest = context.apply(
+                observe(
+                    confirmed
+                        .daemon
+                        .as_ref()
+                        .map_or(impact::Policy::WhenIdle, |daemon| daemon.policy),
+                )
+                .map_err(io::Error::other)?
+                .with_inspection(&inspected),
+            );
+            Ok((latest, inspected, (recovery, guard)))
+        },
+    )?;
     // The build these windows run, to return to if the new one cannot open.
     let previous = installation.prefix.join("current").canonicalize()?;
     // The daemon serving these windows; one still serving after the install
     // is one they already spoke to, whichever version directory it runs from.
     let daemon_before = crate::daemon::running_executable().ok().flatten();
-    {
-        let inspected = crate::install_guard::preflight_source_panes(
-            &guard,
-            confirmed
-                .daemon
-                .as_ref()
-                .map(|daemon| daemon.capability.proof.clone()),
-            confirmed.replaces_daemon,
-        )?;
-        let latest = observe(
-            confirmed
-                .daemon
-                .as_ref()
-                .map_or(impact::Policy::WhenIdle, |daemon| daemon.policy),
-        )
-        .map_err(io::Error::other)?
-        .with_inspection(&inspected);
-        if !pane_inspection_remains_covered(&confirmed, &context.apply(latest)) {
-            return Err(invalid(
-                "Session ownership changed during pane inspection; existing windows were kept open",
-            ));
-        }
-    }
     #[cfg(target_os = "linux")]
     let mut candidate_launch_dispatched = false;
     let mut install_result = (|| {
@@ -831,23 +849,103 @@ pub(crate) fn inspect_source_panes(
     inspect_source_panes_mode(guard, proof, require_resumable, false)
 }
 
+pub(super) fn write_job_log(job: &UpdateJob, line: &str) {
+    if let Ok(mut file) = OpenOptions::new().append(true).open(&job.log_path) {
+        let _ = writeln!(file, "{line}");
+    } else {
+        eprintln!("{line}");
+    }
+}
+
+/// Confirm the update impact, prepare windows, and re-inspect source panes.
+/// Shrinking or settling churn proceeds without interruption; widening impact
+/// records the exact uncovered delta in the job log, releases prepared windows,
+/// and returns to `AwaitingConfirmation` with the delta shown instead of
+/// failing the job.
+pub(super) fn confirm_and_inspect_panes<O, I, T>(
+    state: &Path,
+    job: &mut UpdateJob,
+    terminal: bool,
+    observer: &mut O,
+    mut inspection: I,
+    mut observe_review: impl FnMut(&mut O, impact::Policy, &I) -> Result<impact::Preview, UpdateError>,
+    mut prepare_and_inspect: impl FnMut(
+        &mut O,
+        &mut UpdateJob,
+        &impact::Preview,
+        confirmation::Drain,
+    ) -> Result<(impact::Preview, I, T), UpdateError>,
+) -> Result<(impact::Preview, I, T), UpdateError> {
+    let mut review_notice: Option<String> = None;
+    loop {
+        let (confirmed, drain) = confirmation::wait_draining_with_notice(
+            state,
+            job,
+            terminal,
+            review_notice.take(),
+            |policy| observe_review(observer, policy, &inspection),
+        )?;
+        let (latest, next_inspection, prepared) =
+            prepare_and_inspect(observer, job, &confirmed, drain)?;
+        if let Some(gap) = pane_inspection_gap(&confirmed, &latest) {
+            write_job_log(
+                job,
+                &format!(
+                    "Session ownership changed during pane inspection ({gap}); existing windows were kept open and returning to review"
+                ),
+            );
+            drop(prepared);
+            windows::forget_slots(state, job);
+            inspection = next_inspection;
+            review_notice = Some(format!(
+                "Session ownership changed during pane inspection; review the update again: {gap}"
+            ));
+            continue;
+        }
+        return Ok((confirmed, next_inspection, prepared));
+    }
+}
+
 /// Check whether post-window-preparation pane inspection still remains covered
 /// by `confirmed` consent. Benign background churn (finished turns, idle actor
 /// retirement, closed tabs, cleared blockers, or new non-blocking sessions that
 /// continue/resume cleanly) does not abort the update; any newly blocking,
-/// newly disrupted, or owner-changed session still requires re-confirmation.
-pub(super) fn pane_inspection_remains_covered(
+/// newly disrupted, or owner-changed session returns the specific gap so callers
+/// can log it and return to review.
+pub(super) fn pane_inspection_gap(
     confirmed: &impact::Preview,
     observed: &impact::Preview,
-) -> bool {
+) -> Option<String> {
     if confirmed.covers(observed) {
-        return true;
+        return None;
     }
-    if confirmed.candidate != observed.candidate
-        || confirmed.replaces_daemon != observed.replaces_daemon
-    {
-        return false;
+    if confirmed.candidate != observed.candidate {
+        return Some(
+            if confirmed.candidate.version != observed.candidate.version {
+                format!(
+                    "the target update build changed from {} to {}",
+                    confirmed.candidate.version, observed.candidate.version
+                )
+            } else {
+                format!(
+                    "the target update build {} changed",
+                    confirmed.candidate.version
+                )
+            },
+        );
     }
+    if confirmed.replaces_daemon != observed.replaces_daemon {
+        return Some("whether the update replaces the terminal service changed".into());
+    }
+    let label_for = |id: &crate::model::TerminalId| {
+        observed
+            .labels
+            .names
+            .get(id)
+            .or_else(|| confirmed.labels.names.get(id))
+            .cloned()
+            .unwrap_or_else(|| id.to_string())
+    };
     // Reject any newly blocked console capability.
     for (id, review) in &observed.labels.details.console_capabilities {
         if review.capability == source_inspection::ConsoleCapability::Blocked
@@ -860,7 +958,10 @@ pub(super) fn pane_inspection_remains_covered(
                     prev.capability == source_inspection::ConsoleCapability::Blocked
                 })
         {
-            return false;
+            return Some(format!(
+                "console {} became blocked for update",
+                label_for(id)
+            ));
         }
     }
     // Reject any newly stopped panes or windows beyond those already reviewed.
@@ -871,7 +972,10 @@ pub(super) fn pane_inspection_remains_covered(
                 && prev.reason == pane.reason
                 && prev.recovery == pane.recovery
         }) {
-            return false;
+            return Some(format!(
+                "pane \"{}\" would now be stopped: {}",
+                pane.label, pane.reason
+            ));
         }
     }
     for window in &observed.stopped_windows {
@@ -880,32 +984,37 @@ pub(super) fn pane_inspection_remains_covered(
                 && prev.reason == window.reason
                 && prev.recovery == window.recovery
         }) {
-            return false;
+            return Some(format!(
+                "window {} would now be stopped: {}",
+                window.window, window.reason
+            ));
         }
     }
     match (&confirmed.daemon, &observed.daemon) {
-        (None, None) => true,
+        (None, None) => None,
+        (None, Some(_)) => Some("the terminal service became active since review".into()),
+        (Some(_), None) => Some("the terminal service stopped since review".into()),
         (Some(prev), Some(cur)) => {
             if prev.policy != cur.policy || prev.capability.proof != cur.capability.proof {
-                return false;
+                return prev.uncovered(cur);
             }
             // Blockers disappearing is benign; a newly introduced blocker requires review.
-            if cur
+            if let Some(blocker) = cur
                 .blockers
                 .iter()
-                .any(|blocker| !prev.blockers.contains(blocker))
+                .find(|blocker| !prev.blockers.contains(blocker))
             {
-                return false;
+                return Some(format!("new update blocker: {blocker}"));
             }
             // Reject duplicate (id, kind) entries in observed sessions.
             let mut seen = std::collections::BTreeSet::new();
             for session in &cur.sessions {
                 if !seen.insert((session.id, session.kind)) {
-                    return false;
+                    return Some(format!("{} was reported more than once", session.title));
                 }
             }
             // Partition observed sessions into those already reviewed (validated
-            // through DaemonImpact::covers so every consent invariant—identity,
+            // through DaemonImpact::uncovered so every consent invariant—identity,
             // input_only_consent, agent-run warnings, subagents—stays intact)
             // and newly appeared sessions (only benign Continues/Resumes with
             // no unconfirmed agent-run warning and no interrupted subagents).
@@ -924,7 +1033,12 @@ pub(super) fn pane_inspection_remains_covered(
                 ) || session.reason.unconfirmed_agent_run()
                     || !session.interrupted_subagents.is_empty()
                 {
-                    return false;
+                    return Some(format!(
+                        "new session {} requires review ({}: {})",
+                        session.title,
+                        session.disposition.label(),
+                        session.reason
+                    ));
                 }
             }
             let cur_existing_keys: std::collections::BTreeSet<_> = cur_existing_sessions
@@ -938,10 +1052,17 @@ pub(super) fn pane_inspection_remains_covered(
             prev_subset.blockers.clone_from(&cur.blockers);
             let mut cur_existing = cur.clone();
             cur_existing.sessions = cur_existing_sessions;
-            prev_subset.covers(&cur_existing)
+            prev_subset.uncovered(&cur_existing)
         }
-        _ => false,
     }
+}
+
+#[cfg(test)]
+pub(super) fn pane_inspection_remains_covered(
+    confirmed: &impact::Preview,
+    observed: &impact::Preview,
+) -> bool {
+    pane_inspection_gap(confirmed, observed).is_none()
 }
 
 // Recover only already-owned providers before publishing the inventory the
