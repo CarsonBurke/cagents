@@ -15,7 +15,8 @@ use serde::{Deserialize, Serialize};
 use super::scan::ForgeHints;
 use crate::{
     github::{
-        GitHubError, GitHubRepoKey, GitHubService, PullRequest, Revalidation, remote_repository_key,
+        GitHubError, GitHubRepoKey, GitHubService, ProbeOutcome, ProbeState as Probe, PullRequest,
+        issues_probe_path, remote_repository_key,
     },
     repository::{CancellationToken, RemoteRecord, RepositoryService},
     work::Read,
@@ -453,23 +454,10 @@ enum Answer {
     Current(Probe),
     /// It may not be: read it again, and keep this validator.
     Unknown(Probe),
-    /// Something changed: read it again, and keep `etag` only if that read
+    /// Something changed: read it again, and keep `probe` only if that read
     /// shows what the probe saw, so search lag can't hide behind a new
     /// validator.
-    Changed {
-        etag: Option<String>,
-        recent: Recent,
-    },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Probe {
-    /// No validator yet: the next probe establishes one.
-    Unknown,
-    Validator(String),
-    /// The repository can't be probed, such as one with issues disabled;
-    /// its listing is read every poll until then.
-    Unavailable(Instant),
+    Changed { probe: Probe, recent: Recent },
 }
 
 #[derive(Debug)]
@@ -784,9 +772,7 @@ fn listing<E: crate::repository::ProcessExecutor>(
             previous.probe = probe.clone();
             (probe, None)
         }
-        Answer::Changed { etag, recent } => {
-            (etag.map_or(Probe::Unknown, Probe::Validator), Some(recent))
-        }
+        Answer::Changed { probe, recent } => (probe, Some(recent)),
     };
     match read_listing(gh, repository, probe, cancellation) {
         // Read as another account than it would be kept for.
@@ -827,40 +813,35 @@ fn ask<E: crate::repository::ProcessExecutor>(
     listing: &Listing,
     cancellation: &CancellationToken,
 ) -> Answer {
-    let validator = match &listing.probe {
-        Probe::Unavailable(at) if at.elapsed() < PROBE_UNAVAILABLE_FOR => {
-            return Answer::Unknown(listing.probe.clone());
-        }
-        Probe::Validator(etag) => Some(etag.as_str()),
-        Probe::Unknown | Probe::Unavailable(_) => None,
-    };
+    let path = issues_probe_path(repository, Some(&listing.viewer), PROBE_PAGE);
     let asked = jiff::Timestamp::now();
-    match gh.revalidate(
+    match gh.probe_conditional(
         repository,
-        &probe_path(repository, &listing.viewer),
-        validator,
+        &path,
+        &listing.probe,
+        PROBE_UNAVAILABLE_FOR,
         cancellation,
     ) {
-        Ok(Revalidation::NotModified) => Answer::Current(listing.probe.clone()),
-        Ok(Revalidation::Modified {
-            etag, body, date, ..
-        }) => match Recent::of(
+        ProbeOutcome::NotModified(probe) => Answer::Current(probe),
+        ProbeOutcome::Modified {
+            state: probe,
+            body,
+            date,
+            ..
+        } => match Recent::of(
             &body,
             date.map_or(jiff::SignedDuration::ZERO, |date| {
                 date.duration_since(asked)
             }),
         ) {
             // Unchanged in effect, such as the first validator after a read.
-            Some(recent) if listing.reflects(&recent) => {
-                Answer::Current(etag.map_or(Probe::Unknown, Probe::Validator))
-            }
-            Some(recent) => Answer::Changed { etag, recent },
+            Some(recent) if listing.reflects(&recent) => Answer::Current(probe),
+            Some(recent) => Answer::Changed { probe, recent },
             None => Answer::Unknown(Probe::Unknown),
         },
-        Ok(Revalidation::Refused) => Answer::Unknown(Probe::Unavailable(Instant::now())),
-        // Out of quota, deferred or unreachable: the validator still matches
-        // the listing it came with.
-        Err(_) => Answer::Unknown(listing.probe.clone()),
+        ProbeOutcome::Unavailable { state: probe, .. } | ProbeOutcome::Failed(probe) => {
+            Answer::Unknown(probe)
+        }
     }
 }
 
@@ -893,13 +874,6 @@ fn read_listing<E: crate::repository::ProcessExecutor>(
 /// repository. Unlike a pull request listing, whose rows embed the
 /// repository and change with any push to it, an issue row changes only
 /// with the issue or pull request itself.
-fn probe_path(repository: &GitHubRepoKey, viewer: &str) -> String {
-    format!(
-        "repos/{}/{}/issues?creator={viewer}&state=all&sort=updated&direction=desc&per_page={PROBE_PAGE}",
-        repository.owner, repository.name
-    )
-}
-
 fn relist_after(freshness: Freshness) -> Duration {
     match freshness {
         Freshness::Unwatched => RELIST_UNWATCHED,

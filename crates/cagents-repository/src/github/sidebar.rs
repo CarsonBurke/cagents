@@ -375,12 +375,10 @@ impl<E: ProcessExecutor> GitHubService<E> {
             crate::github_status::credential_fingerprint().ok(),
             repository.clone(),
         );
-        let (validator, current) = {
+        let (previous_probe, current) = {
             let listings = lock(&LISTINGS);
-            if listings
-                .refused
-                .get(&key)
-                .is_some_and(|at| at.elapsed() < REFUSED_FOR)
+            if let Some(&at) = listings.refused.get(&key)
+                && at.elapsed() < REFUSED_FOR
             {
                 return SidebarProbe::Read(SidebarValidator {
                     key,
@@ -390,31 +388,38 @@ impl<E: ProcessExecutor> GitHubService<E> {
             }
             match listings.read.get(&key) {
                 Some(listing) => (
-                    listing.etag.clone(),
+                    ProbeState::from_etag(listing.etag.clone()),
                     (reuse && listing.at.elapsed() < RELIST_AFTER && !listing.settling)
                         .then(|| listing.listed.clone()),
                 ),
-                None => (None, None),
+                None => (ProbeState::Unknown, None),
             }
         };
-        let path = repository_probe_path(repository);
-        let (etag, answered) =
-            match self.revalidate(repository, &path, validator.as_deref(), cancellation) {
-                Ok(Revalidation::NotModified) => match current {
-                    Some(listed) => return SidebarProbe::Unchanged(listed),
-                    None => (validator, true),
-                },
-                Ok(Revalidation::Modified {
-                    etag, signed_in, ..
-                }) => (etag, signed_in),
-                Ok(Revalidation::Refused) => {
+        let path = issues_probe_path(repository, None, 1);
+        let (etag, answered) = match self.probe_conditional(
+            repository,
+            &path,
+            &previous_probe,
+            REFUSED_FOR,
+            cancellation,
+        ) {
+            ProbeOutcome::NotModified(state) => match current {
+                Some(listed) => return SidebarProbe::Unchanged(listed),
+                None => (state.into_etag(), true),
+            },
+            ProbeOutcome::Modified {
+                state, signed_in, ..
+            } => (state.into_etag(), signed_in),
+            ProbeOutcome::Unavailable { refused_now, .. } => {
+                if refused_now {
                     lock(&LISTINGS).refused.insert(key.clone(), Instant::now());
-                    (None, false)
                 }
-                // Out of quota, deferred or unreachable: the validator is older
-                // than the listing about to be read, so it still serves.
-                Err(_) => (validator, false),
-            };
+                (None, false)
+            }
+            // Out of quota, deferred or unreachable: the validator is older
+            // than the listing about to be read, so it still serves.
+            ProbeOutcome::Failed(state) => (state.into_etag(), false),
+        };
         SidebarProbe::Read(SidebarValidator {
             key,
             etag,
@@ -508,13 +513,6 @@ impl<E: ProcessExecutor> GitHubService<E> {
 
 /// The repository's most recently updated issue or pull request, whose
 /// validator moves with a change to any of them.
-pub(super) fn repository_probe_path(repository: &GitHubRepoKey) -> String {
-    format!(
-        "repos/{}/{}/issues?state=all&sort=updated&direction=desc&per_page=1",
-        repository.owner, repository.name
-    )
-}
-
 pub(super) fn unix_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

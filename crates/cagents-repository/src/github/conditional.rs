@@ -4,6 +4,84 @@
 //! reading what did.
 use super::*;
 
+/// Shared conditional-probe validator state for GitHub REST revalidation
+/// across the desktop sidebar, review requests, and the daemon Work board.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum ProbeState {
+    /// No validator yet: the next probe establishes one.
+    #[default]
+    Unknown,
+    /// Last ETag returned by GitHub for this probe resource.
+    Validator(String),
+    /// The repository refused this probe resource (for example, issues
+    /// disabled); do not ask again until the caller's cooldown elapses.
+    Unavailable(Instant),
+}
+
+impl ProbeState {
+    pub fn from_etag(etag: Option<String>) -> Self {
+        etag.map_or(Self::Unknown, Self::Validator)
+    }
+
+    pub fn etag(&self) -> Option<&str> {
+        match self {
+            Self::Validator(etag) => Some(etag.as_str()),
+            Self::Unknown | Self::Unavailable(_) => None,
+        }
+    }
+
+    pub fn into_etag(self) -> Option<String> {
+        match self {
+            Self::Validator(etag) => Some(etag),
+            Self::Unknown | Self::Unavailable(_) => None,
+        }
+    }
+
+    pub fn is_unavailable_within(&self, cooldown: Duration) -> bool {
+        matches!(self, Self::Unavailable(at) if at.elapsed() < cooldown)
+    }
+}
+
+/// Outcome of one conditional REST probe against a prior [`ProbeState`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProbeOutcome {
+    /// Skipped while a prior refusal is still within cooldown, or refused now.
+    Unavailable {
+        state: ProbeState,
+        refused_now: bool,
+    },
+    /// HTTP 304 Not Modified: unchanged, keeping the prior validator.
+    NotModified(ProbeState),
+    /// HTTP 200: changed or initial probe.
+    Modified {
+        state: ProbeState,
+        body: Vec<u8>,
+        date: Option<jiff::Timestamp>,
+        signed_in: bool,
+    },
+    /// Transient transport, cancellation, or rate-limit failure: keep prior validator.
+    Failed(ProbeState),
+}
+
+/// Canonical GitHub REST probe path for recent issue/PR activity in a
+/// repository, optionally filtered to a single creator (`viewer`).
+pub fn issues_probe_path(
+    repository: &GitHubRepoKey,
+    creator: Option<&str>,
+    per_page: usize,
+) -> String {
+    match creator {
+        Some(creator) => format!(
+            "repos/{}/{}/issues?creator={creator}&state=all&sort=updated&direction=desc&per_page={per_page}",
+            repository.owner, repository.name
+        ),
+        None => format!(
+            "repos/{}/{}/issues?state=all&sort=updated&direction=desc&per_page={per_page}",
+            repository.owner, repository.name
+        ),
+    }
+}
+
 /// What a conditional read learned about a resource.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Revalidation {
@@ -69,6 +147,44 @@ impl PullRequest {
 }
 
 impl<E: ProcessExecutor> GitHubService<E> {
+    /// Runs a conditional REST probe using [`ProbeState`] and a refusal
+    /// cooldown, normalizing 304, 200, refusal, and transient failure into one
+    /// shared state transition for all GitHub pollers.
+    pub fn probe_conditional(
+        &self,
+        repository: &GitHubRepoKey,
+        path: &str,
+        previous: &ProbeState,
+        refused_for: Duration,
+        cancellation: &CancellationToken,
+    ) -> ProbeOutcome {
+        if previous.is_unavailable_within(refused_for) {
+            return ProbeOutcome::Unavailable {
+                state: previous.clone(),
+                refused_now: false,
+            };
+        }
+        match self.revalidate(repository, path, previous.etag(), cancellation) {
+            Ok(Revalidation::NotModified) => ProbeOutcome::NotModified(previous.clone()),
+            Ok(Revalidation::Modified {
+                etag,
+                body,
+                date,
+                signed_in,
+            }) => ProbeOutcome::Modified {
+                state: ProbeState::from_etag(etag),
+                body,
+                date,
+                signed_in,
+            },
+            Ok(Revalidation::Refused) => ProbeOutcome::Unavailable {
+                state: ProbeState::Unavailable(Instant::now()),
+                refused_now: true,
+            },
+            Err(_) => ProbeOutcome::Failed(previous.clone()),
+        }
+    }
+
     /// Asks whether the REST resource at `path` changed since `etag`.
     ///
     /// Only a rate limit charges the host's budget: a probe answers whether
@@ -406,5 +522,98 @@ mod tests {
                 host, false
             )));
         });
+    }
+
+    #[test]
+    fn issues_probe_path_formats_repository_and_creator_queries() {
+        let repo = repository("github.com");
+        assert_eq!(
+            issues_probe_path(&repo, None, 1),
+            "repos/owner/repo/issues?state=all&sort=updated&direction=desc&per_page=1"
+        );
+        assert_eq!(
+            issues_probe_path(&repo, Some("octocat"), 30),
+            "repos/owner/repo/issues?creator=octocat&state=all&sort=updated&direction=desc&per_page=30"
+        );
+    }
+
+    #[test]
+    fn probe_conditional_transitions_validators_and_refusal_cooldowns() {
+        let repo = repository("probe-conditional.invalid");
+        let path = issues_probe_path(&repo, None, 1);
+        let cancel = CancellationToken::new();
+
+        // Modified installs a validator.
+        let modified = GitHubService::new(
+            "gh",
+            answer(
+                true,
+                "HTTP/2.0 200 OK\r\nETag: W/\"v1\"\r\nX-Ratelimit-Limit: 5000\r\n\r\n[]",
+                "",
+            ),
+        );
+        let state = match modified.probe_conditional(
+            &repo,
+            &path,
+            &ProbeState::Unknown,
+            Duration::from_secs(60),
+            &cancel,
+        ) {
+            ProbeOutcome::Modified {
+                state, signed_in, ..
+            } => {
+                assert!(signed_in);
+                assert_eq!(state, ProbeState::Validator("W/\"v1\"".into()));
+                state
+            }
+            other => panic!("expected Modified, got {other:?}"),
+        };
+
+        // 304 preserves validator.
+        let not_modified =
+            GitHubService::new("gh", answer(false, "HTTP/2.0 304 Not Modified\r\n\r\n", ""));
+        assert_eq!(
+            not_modified.probe_conditional(&repo, &path, &state, Duration::from_secs(60), &cancel),
+            ProbeOutcome::NotModified(state.clone())
+        );
+
+        // Transient error preserves prior validator.
+        let failed = GitHubService::new(
+            "gh",
+            answer(false, "HTTP/2.0 502 Bad Gateway\r\n\r\n", "gh: HTTP 502\n"),
+        );
+        assert_eq!(
+            failed.probe_conditional(&repo, &path, &state, Duration::from_secs(60), &cancel),
+            ProbeOutcome::Failed(state.clone())
+        );
+
+        // Refusal transitions to Unavailable and skips subsequent probes within cooldown.
+        let refused = GitHubService::new(
+            "gh",
+            answer(false, "HTTP/2.0 410 Gone\r\n\r\n", "gh: HTTP 410\n"),
+        );
+        let unavailable =
+            match refused.probe_conditional(&repo, &path, &state, Duration::from_secs(60), &cancel)
+            {
+                ProbeOutcome::Unavailable {
+                    state,
+                    refused_now: true,
+                } => state,
+                other => panic!("expected Unavailable(refused_now=true), got {other:?}"),
+            };
+        assert!(unavailable.is_unavailable_within(Duration::from_secs(60)));
+        assert!(matches!(
+            modified.probe_conditional(
+                &repo,
+                &path,
+                &unavailable,
+                Duration::from_secs(60),
+                &cancel,
+            ),
+            ProbeOutcome::Unavailable {
+                refused_now: false,
+                ..
+            }
+        ));
     }
 }
