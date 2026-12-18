@@ -384,10 +384,24 @@ pub(super) fn spawn<E: From<AcceptanceError>>(
     let (mut selected, directory) =
         spawn_spec(host, &execution_registry, authority, spec).map_err(invalid)?;
     let recorded = working_directory::identity(&directory).map_err(invalid)?;
+    // Choosing and reserving an account is one step, so launches made
+    // together see each other's reservations. Even an explicit account is
+    // reserved: its work counts against the account's other launches.
+    let reservations = Arc::clone(
+        &host
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .account_reservations,
+    );
     let accounts = account_selection::AccountSelection::installation().map_err(invalid)?;
+    let mut routing = account_selection::Routing::lock(&reservations);
+    let accounts = accounts.with_load(host, &mut routing);
     let account = accounts.select(&selected).map_err(invalid)?;
-    let account = if let Some(refresh) = accounts.prepare_routing_refresh(host, &selected, &account)
+    let (account, routing) = if let Some(refresh) =
+        accounts.prepare_routing_refresh(host, &selected, &account)
     {
+        // Other launches may route while the provider is read.
+        drop(routing);
         refresh_usage(refresh)?;
         // The same key may have been accepted during the read. Use its receipt
         // before recomputing launch settings, and keep the original directory.
@@ -414,10 +428,17 @@ pub(super) fn spawn<E: From<AcceptanceError>>(
         if current.permission_mode != selected.permission_mode {
             return Err(invalid("The issuing agent's permission mode changed during the usage check. Try starting the agent again.".into()));
         }
-        selected_account(&selected).map_err(invalid)?
+        let installation = account_selection::AccountSelection::installation().map_err(invalid)?;
+        let mut routing = account_selection::Routing::lock(&reservations);
+        let account = installation
+            .with_load(host, &mut routing)
+            .select(&selected)
+            .map_err(invalid)?;
+        (account, routing)
     } else {
-        account
+        (account, routing)
     };
+    let reservation = routing.reserve(&account, accounts.proposal().autonomous, accounts.now());
     selected.account = Some(account.id());
     let accepted = execution_registry
         .lock()
@@ -431,6 +452,7 @@ pub(super) fn spawn<E: From<AcceptanceError>>(
             now(),
         )?;
     if accepted.created {
+        reservation.bind(accepted.run.id);
         announce(host, &execution_registry);
         dispatch_accepted_in_directory(host, accepted.clone(), directory).map_err(invalid)?;
     }
@@ -1217,12 +1239,14 @@ fn dispatch_accepted_with_directory(
     accepted: Accepted,
     directory: Option<Arc<std::fs::File>>,
 ) -> Result<(), String> {
-    let registry = registry(host)?;
-    if !registry
+    let registry =
+        registry(host).inspect_err(|_| account_selection::release_run(host, accepted.run.id))?;
+    let claimed = registry
         .lock()
         .unwrap_or_else(|p| p.into_inner())
-        .claim_agent_dispatch(&accepted, now())?
-    {
+        .claim_agent_dispatch(&accepted, now());
+    if !claimed.inspect_err(|_| account_selection::release_run(host, accepted.run.id))? {
+        account_selection::release_run(host, accepted.run.id);
         return Ok(());
     }
     if matches!(accepted.agent.origin, Origin::Automation { .. }) {
@@ -1235,11 +1259,16 @@ fn dispatch_accepted_with_directory(
     std::thread::Builder::new()
         .name("agent-dispatch".into())
         .spawn(move || {
-            if let Err((state, diagnostic)) = dispatch(&worker, &accepted, directory) {
+            let dispatched = dispatch(&worker, &accepted, directory);
+            // The conversation is hosted and counts for itself now, or it
+            // never started.
+            account_selection::release_run(&worker, run);
+            if let Err((state, diagnostic)) = dispatched {
                 finish_failure(&worker, run, state, diagnostic);
             }
         })
         .map_err(|error| {
+            account_selection::release_run(host, run);
             // No worker exists, so no provider could have received this run.
             let message = format!("Cannot create the agent dispatch worker: {error}");
             if finish_failure_registry(&registry, run, State::Failed, message.clone()) {

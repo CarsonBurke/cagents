@@ -996,6 +996,41 @@ pub fn routing_reason(reason: &RoutingReason) -> String {
         ),
         RoutingReason::MissingUsage { .. } => "no usage reported yet to compare".into(),
         RoutingReason::UserOverride => "chosen for this run".into(),
+        RoutingReason::Capacity {
+            remaining_basis_points,
+            committed_basis_points,
+            risk_basis_points,
+            risk_window,
+            safe,
+            ..
+        } => {
+            let percent = |basis_points: &u16| (basis_points + 50) / 100;
+            let mut reason = if *safe {
+                format!(
+                    "most allowance likely to go unused: {}% left",
+                    percent(remaining_basis_points)
+                )
+            } else {
+                format!(
+                    "every account may run out; this one stalls the least work: {}% left",
+                    percent(remaining_basis_points)
+                )
+            };
+            if *committed_basis_points >= 50 {
+                reason.push_str(&format!(
+                    ", about {}% expected for work in progress",
+                    percent(committed_basis_points)
+                ));
+            }
+            if !*safe {
+                reason.push_str(&format!(
+                    ", {}% likely to run out before {} resets",
+                    percent(risk_basis_points),
+                    risk_window.allowance()
+                ));
+            }
+            reason
+        }
     }
 }
 

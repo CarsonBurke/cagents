@@ -26,6 +26,7 @@ use crate::chat::local_time;
 
 #[cfg(any(feature = "ui", feature = "host"))]
 pub mod cache;
+pub mod capacity;
 pub mod claude;
 pub mod codex;
 #[cfg(feature = "host")]

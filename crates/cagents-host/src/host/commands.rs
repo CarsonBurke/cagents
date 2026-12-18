@@ -374,6 +374,7 @@ pub(super) fn accept(
     let ceiling =
         agent_execution::caller_ceiling(host, authority).map_err(RunError::PermissionDenied)?;
     let mut existing_ceilings = Vec::new();
+    let mut reservation = None;
     let (destination, routing) = if let Some(id) = request.agent {
         let agent = existing(
             &registry
@@ -388,7 +389,8 @@ pub(super) fn accept(
         (Destination::Existing(id), route)
     } else {
         let directory = crate::workspace_model::primary_checkout(project).to_path_buf();
-        let (spec, route) = accounts::select(
+        let (spec, route, reserved) = accounts::select(
+            host,
             &definition,
             &execution::Target {
                 repository: project.clone(),
@@ -398,6 +400,7 @@ pub(super) fn accept(
             ceiling.as_ref(),
             request.account.as_ref(),
         )?;
+        reservation = Some(reserved);
         (Destination::New(spec), Some(route))
     };
     let foreground = host
@@ -425,6 +428,7 @@ pub(super) fn accept(
             idempotency_key: request.idempotency_key.to_string(),
         },
         &run,
+        reservation,
     )?;
     if matches!(
         outcome,

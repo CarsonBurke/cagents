@@ -15,6 +15,7 @@ pub(in crate::host) fn submit_command(
     origin: &Origin,
     request: Submit,
     command: &Prepared<'_>,
+    reservation: Option<account_selection::ReservationGuard>,
 ) -> Result<RunOutcome, RunError> {
     request
         .validate_client()
@@ -87,6 +88,14 @@ pub(in crate::host) fn submit_command(
             Ok(accepted) => break accepted,
         }
     };
+    if let (Some(reservation), RunOutcome::Started(run) | RunOutcome::ContinuedInBackground(run)) =
+        (reservation, &accepted.outcome)
+    {
+        // Bound before dispatch, which releases it once the conversation
+        // works or fails to start. A run awaiting confirmation may never
+        // start, so it holds none; any other outcome releases it here.
+        reservation.bind(run.id);
+    }
     if let Some(receipt) = accepted.accepted {
         // Existing prompts keep their place in the courier queue. A new agent
         // retains the exact directory from admission through its first start.

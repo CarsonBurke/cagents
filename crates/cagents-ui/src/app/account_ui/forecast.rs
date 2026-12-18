@@ -57,9 +57,8 @@ impl ChartRange {
     }
 }
 
-/// The account with the most to spare: the most of its allowance left
-/// beyond the share of its window's time still to run, as automation
-/// routing scores accounts.
+/// The account with the most to spare: the one capacity routing would
+/// choose for a new conversation, ahead of its window's pace.
 #[derive(Debug, Clone, PartialEq)]
 pub struct NextUp {
     pub account: AccountId,
@@ -183,14 +182,13 @@ fn window_of(snapshot: &UsageSnapshot, kind: WindowKind) -> Option<&account::Usa
 
 /// The account with the most to spare among the listed accounts of
 /// `provider` in `inputs`, as of `now`, Unix milliseconds: the one
-/// [`routing::route_command`] picks by pace surplus, where it has at least
-/// two to choose between, chose by pace rather than for want of a figure,
-/// and the winner is ahead of its window's pace.
+/// [`routing::route_command`] picks by capacity, where it has at least two to
+/// choose between, chose on figures rather than for want of them, judged it
+/// safe, and the winner is ahead of its window's pace.
 ///
-/// This is advice. New conversations do not launch through
-/// `route_command` (automatic accounts switch only once one runs out; see
-/// issue #7137), so the pane must not claim routing starts the next one
-/// here.
+/// This is advice. The pane knows nothing of the conversations each account
+/// is running, which the daemon's own choice counts, so it must not claim
+/// the next conversation starts here.
 fn next_up(inputs: &[Input], provider: Provider, now: u64) -> Option<NextUp> {
     let accounts: Vec<CommandAccount> = inputs
         .iter()
@@ -205,10 +203,7 @@ fn next_up(inputs: &[Input], provider: Provider, now: u64) -> Option<NextUp> {
             signed_in: input.signed_in,
             usage: input.snapshot.as_ref(),
             antigravity_models: None,
-            // The pane knows of no launch since the reading beyond what the
-            // live reports already moved; routing's in-flight estimate is
-            // for a batch of launches it is about to make.
-            runs_since_reading: 0,
+            sessions: &[],
         })
         .collect();
     if accounts.len() < 2 {
@@ -219,13 +214,20 @@ fn next_up(inputs: &[Input], provider: Provider, now: u64) -> Option<NextUp> {
         model: None,
         effort: None,
     };
-    let evaluation = routing::route_command(&[variant], &accounts, None, now);
+    let evaluation = routing::route_command(
+        &[variant],
+        &accounts,
+        None,
+        routing::Proposal { autonomous: false },
+        now,
+    );
     let chosen = evaluation.chosen()?;
-    let Ok(RoutingBasis::Pace(score)) = &chosen.outcome else {
+    let Ok(RoutingBasis::Capacity(score)) = &chosen.outcome else {
         return None;
     };
+    let window_remaining_basis_points = score.time_left_basis_points(now);
     // Behind its window's pace, the best is still not worth recommending.
-    if score.surplus_basis_points() <= 0 {
+    if !score.safe() || score.spare_basis_points() <= window_remaining_basis_points {
         return None;
     }
     evaluation
@@ -233,8 +235,8 @@ fn next_up(inputs: &[Input], provider: Provider, now: u64) -> Option<NextUp> {
         .any(|(candidate, _)| candidate.outcome.is_ok())
         .then(|| NextUp {
             account: chosen.account.clone(),
-            remaining_basis_points: score.effective_remaining_basis_points(),
-            window_remaining_basis_points: score.window_remaining_basis_points,
+            remaining_basis_points: score.spare_basis_points(),
+            window_remaining_basis_points,
             window: score.window,
         })
 }

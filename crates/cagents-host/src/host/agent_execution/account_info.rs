@@ -455,7 +455,7 @@ impl Candidates {
         canonical
     }
 
-    fn select_running(
+    pub(super) fn select_running(
         &self,
         provider: crate::agent::Provider,
         handle: &crate::chat::runtime::Handle,

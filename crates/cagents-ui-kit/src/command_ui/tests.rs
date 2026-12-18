@@ -333,6 +333,26 @@ fn routing_names_the_account_and_why_it_was_chosen() {
         routing_line(&decision, "Work"),
         "Codex · Work · gpt-5 — most usage to spare: 60% left with 25% of its window to go"
     );
+    let capacity = |safe, risk_basis_points| RoutingDecision {
+        reason: RoutingReason::Capacity {
+            remaining_basis_points: 3_500,
+            committed_basis_points: 1_200,
+            risk_basis_points,
+            risk_window: crate::account::routing::ScoredWindow::Session,
+            safe,
+            reset_ms: Some(0),
+        },
+        ..decision.clone()
+    };
+    // A safe account's own small chance of running out is not news.
+    assert_eq!(
+        routing_line(&capacity(true, 1_400), "Work"),
+        "Codex · Work · gpt-5 — most allowance likely to go unused: 35% left, about 12% expected for work in progress"
+    );
+    assert_eq!(
+        routing_line(&capacity(false, 4_000), "Work"),
+        "Codex · Work · gpt-5 — every account may run out; this one stalls the least work: 35% left, about 12% expected for work in progress, 40% likely to run out before the session allowance resets"
+    );
     // An account the window does not list is never named by its ID.
     let other: AccountId = format!("claude/{}", Uuid::from_u128(9)).parse().unwrap();
     let label = account_label(&[], &other);

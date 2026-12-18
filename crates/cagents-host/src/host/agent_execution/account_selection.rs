@@ -1,20 +1,207 @@
 use std::{
     cell::OnceCell,
     collections::{BTreeMap, BTreeSet},
+    sync::{Arc, Mutex, MutexGuard},
 };
 
 use crate::{
     account::{
-        Account,
+        Account, AccountId,
         cache::{Cache, RoutingEntry},
+        capacity,
         home::Homes,
         probe,
         registry::{Registry, Store},
-        routing::{self, AdmissionBlock},
+        routing::{self, AdmissionBlock, Proposal},
     },
     agent_execution::Spec,
     host::state::SharedHost,
+    model::RunId,
 };
+
+/// How long a reservation outlives a launch that never reported back, in
+/// milliseconds: longer than any provider takes to start.
+const RESERVATION_TTL_MS: u64 = 10 * 60_000;
+
+/// Accounts chosen for launches whose conversations have yet to start, so
+/// that launches made together don't all choose the account that looked
+/// emptiest. Choosing an account and reserving it happen under this lock.
+pub(in crate::host) type SharedReservations = Arc<Mutex<Reservations>>;
+
+#[derive(Debug, Default)]
+pub(in crate::host) struct Reservations {
+    next: u64,
+    entries: Vec<Reservation>,
+}
+
+#[derive(Debug)]
+struct Reservation {
+    token: u64,
+    account: AccountId,
+    autonomous: bool,
+    at: u64,
+    run: Option<RunId>,
+}
+
+impl Reservations {
+    fn retain_current(&mut self, now: u64) {
+        self.entries
+            .retain(|entry| now.saturating_sub(entry.at) < RESERVATION_TTL_MS);
+    }
+}
+
+/// The routing lock held while an automatic launch chooses its account.
+pub(in crate::host) struct Routing<'a> {
+    shared: &'a SharedReservations,
+    held: MutexGuard<'a, Reservations>,
+}
+
+impl<'a> Routing<'a> {
+    pub(in crate::host) fn lock(shared: &'a SharedReservations) -> Self {
+        Self {
+            shared,
+            held: shared.lock().unwrap_or_else(|p| p.into_inner()),
+        }
+    }
+
+    /// Reserves `account` for a launch until it starts or is abandoned.
+    pub(in crate::host) fn reserve(
+        mut self,
+        account: &Account,
+        autonomous: bool,
+        now: u64,
+    ) -> ReservationGuard {
+        self.held.next += 1;
+        let token = self.held.next;
+        self.held.entries.push(Reservation {
+            token,
+            account: account.id(),
+            autonomous,
+            at: now,
+            run: None,
+        });
+        ReservationGuard {
+            shared: Arc::clone(self.shared),
+            token: Some(token),
+        }
+    }
+}
+
+/// Releases its reservation when dropped, unless it was handed to the run
+/// whose dispatch releases it once the conversation is working.
+pub(in crate::host) struct ReservationGuard {
+    shared: SharedReservations,
+    token: Option<u64>,
+}
+
+impl ReservationGuard {
+    /// Hands the reservation to `run`; [`release_run`] ends it.
+    pub(in crate::host) fn bind(mut self, run: RunId) {
+        let Some(token) = self.token.take() else {
+            return;
+        };
+        let mut held = self.shared.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(entry) = held.entries.iter_mut().find(|entry| entry.token == token) {
+            entry.run = Some(run);
+        }
+    }
+}
+
+impl Drop for ReservationGuard {
+    fn drop(&mut self) {
+        if let Some(token) = self.token {
+            self.shared
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .entries
+                .retain(|entry| entry.token != token);
+        }
+    }
+}
+
+/// Ends `run`'s reservation: its conversation now counts for itself, or
+/// it never started.
+pub(in crate::host) fn release_run(host: &SharedHost, run: RunId) {
+    let shared = Arc::clone(
+        &host
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .account_reservations,
+    );
+    shared
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .entries
+        .retain(|entry| entry.run != Some(run));
+}
+
+/// What each account's hosted conversations are doing, for the capacity
+/// model, plus the launches reserved on it.
+#[derive(Debug, Default)]
+pub(in crate::host) struct Load(BTreeMap<AccountId, Vec<capacity::Session>>);
+
+impl Load {
+    /// Reads the hosted conversations without holding the host while
+    /// resolving their accounts' homes.
+    pub(in crate::host) fn observe(
+        host: &SharedHost,
+        accounts: Vec<Account>,
+        reservations: &mut Reservations,
+        now: u64,
+    ) -> Self {
+        let chats: Vec<_> = host
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .chats
+            .iter()
+            .filter(|(_, record)| record.provider_running())
+            .map(|(id, record)| (*id, record.session.launch.provider, record.handle.clone()))
+            .collect();
+        // An agent's conversation works through its prompts without anyone
+        // replying in between; any other is someone's interactive chat.
+        let autonomous: BTreeSet<_> = super::registry(host)
+            .and_then(|registry| {
+                registry
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .agents_hosting(chats.iter().map(|(id, ..)| *id))
+            })
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|agent| agent.session.as_ref().map(|session| session.id()))
+            .collect();
+        let candidates = super::account_info::Candidates::new(accounts);
+        let mut load = Self::default();
+        for (id, provider, handle) in chats {
+            let Some(account) = candidates.select_running(provider, &handle) else {
+                continue;
+            };
+            load.0
+                .entry(account.id())
+                .or_default()
+                .push(capacity::Session {
+                    working: handle.activity() == crate::agent::ActivityState::Working,
+                    began_at: None,
+                    finished_at: handle.finished_at(),
+                    autonomous: autonomous.contains(&id),
+                    subagents: u32::try_from(handle.background_subagents().len())
+                        .unwrap_or(u32::MAX),
+                });
+        }
+        reservations.retain_current(now);
+        for entry in &reservations.entries {
+            load.0
+                .entry(entry.account.clone())
+                .or_default()
+                .push(capacity::Session::proposed(entry.at, entry.autonomous));
+        }
+        load
+    }
+
+    pub(in crate::host) fn sessions(&self, account: &AccountId) -> Vec<capacity::Session> {
+        self.0.get(account).cloned().unwrap_or_default()
+    }
+}
 
 /// One registry and usage snapshot for a request that tries several variants
 /// or pinned accounts. Single-account callers still read usage only when
@@ -25,6 +212,8 @@ pub(in crate::host) struct AccountSelection {
     cache: Option<Cache>,
     now: u64,
     readings: OnceCell<BTreeMap<String, RoutingEntry>>,
+    load: Load,
+    proposal: Proposal,
 }
 
 pub(in crate::host) fn selected_account(spec: &Spec) -> Result<Account, String> {
@@ -57,7 +246,35 @@ impl AccountSelection {
             cache,
             now,
             readings: OnceCell::new(),
+            load: Load::default(),
+            // Launches the daemon routes run agents and commands, which
+            // work without someone replying between turns.
+            proposal: Proposal { autonomous: true },
         })
+    }
+
+    /// Counts the conversations each account hosts and the launches reserved
+    /// on it. Hold `routing` until the chosen account is reserved.
+    pub(in crate::host) fn with_load(
+        mut self,
+        host: &SharedHost,
+        routing: &mut Routing<'_>,
+    ) -> Self {
+        self.load = Load::observe(
+            host,
+            self.registry.all_accounts(self.homes.as_ref()),
+            &mut routing.held,
+            self.now,
+        );
+        self
+    }
+
+    pub(in crate::host) fn proposal(&self) -> Proposal {
+        self.proposal
+    }
+
+    pub(in crate::host) fn now(&self) -> u64 {
+        self.now
     }
 
     fn readings(&self) -> &BTreeMap<String, RoutingEntry> {
@@ -70,19 +287,30 @@ impl AccountSelection {
     }
 
     pub(in crate::host) fn select(&self, spec: &Spec) -> Result<Account, String> {
+        self.select_scored(spec).map(|selected| selected.account)
+    }
+
+    /// [`Self::select`], with the capacity the account was chosen by where
+    /// it was routed among several.
+    pub(in crate::host) fn select_scored(&self, spec: &Spec) -> Result<routing::Selected, String> {
+        let unrouted = |account| routing::Selected {
+            account,
+            score: None,
+        };
         let homes = self.homes.as_ref();
         match &spec.account {
             // OMP manages its own logins and therefore has no system row in the
             // Accounts UI. Its normal launch is still a concrete system selection,
             // including after acceptance has frozen that choice into the spec.
             Some(id) if *id == Account::system(spec.provider).id() => {
-                Ok(Account::system(spec.provider))
+                Ok(unrouted(Account::system(spec.provider)))
             }
             Some(id) => self
                 .registry
                 .accounts(homes)
                 .into_iter()
                 .find(|account| account.provider == spec.provider && account.id() == *id)
+                .map(unrouted)
                 .ok_or_else(|| {
                     // A home a lost account list no longer names is not removed:
                     // the daemon restores it if its provider confirms the login.
@@ -105,7 +333,7 @@ impl AccountSelection {
                     self.registry
                         .fixed_account(&spec.target.repository, spec.provider, homes)
                 {
-                    return Ok(fixed);
+                    return Ok(unrouted(fixed));
                 }
                 let preferred = self.registry.project_default_account(
                     &spec.target.repository,
@@ -117,6 +345,8 @@ impl AccountSelection {
                     homes,
                     preferred,
                     self.readings(),
+                    &|account| self.load.sessions(account),
+                    self.proposal,
                     self.now,
                     spec.model.as_deref(),
                     spec.reasoning_effort.as_deref(),
