@@ -1050,7 +1050,36 @@ fn changed_for_instance(
     } else if completed {
         state.mobile_sessions_changed();
     }
+    let withdraw_deliberate_close = if let Some(&(recorded_instance, recorded_gen)) =
+        state.unconfirmed_deliberate_closes.get(&id)
+        && state
+            .chats
+            .get(&id)
+            .is_some_and(|record| record.execution_instance == recorded_instance)
+    {
+        let listed = state
+            .chats
+            .get(&id)
+            .is_some_and(|record| lists_chat_record(&state, record));
+        if !listed {
+            state.unconfirmed_deliberate_closes.remove(&id);
+            false
+        } else if matches!(update, Update::TurnStarted { .. })
+            || matches!(update, Update::Observed { generation } if generation > recorded_gen)
+            || matches!(update, Update::Activity { generation, .. } if generation > recorded_gen)
+        {
+            state.unconfirmed_deliberate_closes.remove(&id);
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
     drop(state);
+    if withdraw_deliberate_close {
+        super::state::forget_deliberate_close(&host, id);
+    }
     if completed {
         // A completed conversation leaves the live mailbox directory even
         // when its failed owner still holds work for recovery.

@@ -458,7 +458,11 @@ fn stop_spare(host: &SharedHost, candidate: Spare) -> bool {
         }
     };
     let stopped = candidate.handle.try_stop_if_idle(generation, detached);
-    drop(stopping);
+    if stopped.is_err() {
+        stopping.defer_until_settled();
+    } else {
+        drop(stopping);
+    }
     match stopped {
         Ok(true) => {
             if candidate.outdated

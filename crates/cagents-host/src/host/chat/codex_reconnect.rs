@@ -348,6 +348,10 @@ pub(super) struct Reconnect {
 }
 
 impl Reconnect {
+    pub(super) fn previous_id(&self) -> TerminalId {
+        self.previous.id
+    }
+
     pub(super) fn parked_previous(&self) -> Option<&Session> {
         self.parked.as_ref().map(|_| &self.previous)
     }
