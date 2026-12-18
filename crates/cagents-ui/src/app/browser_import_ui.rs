@@ -859,13 +859,7 @@ impl Cagents {
     // Match the owners drawn above this surface in App::dialog. Captured
     // Escape from its focused filter still belongs to this visible dialog.
     pub(super) fn browser_import_on_top(&self) -> bool {
-        self.browser_import.open()
-            && !self.automation_approval_open()
-            && self.transient_work_close.is_none()
-            && !self.automation_ui.draft_dialog_open()
-            && !self.device_ui.open
-            && self.chat_ui.image_dialog.is_none()
-            && self.terminal_paste.is_none()
+        self.top_modal() == Some(super::overlay_stack::ModalLayer::BrowserImport)
     }
 
     fn notify_browser_import_offered(&self) {

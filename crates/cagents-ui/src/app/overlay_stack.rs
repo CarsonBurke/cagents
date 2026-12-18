@@ -193,44 +193,212 @@ impl Cagents {
         self.any_modal_matching(ModalLayer::is_form_dialog)
     }
 
-    /// Closes the topmost form or dismissible dialog, stopping whatever it was
-    /// waiting on.
+    /// Closes the topmost cancellable dialog in [`ModalLayer::ALL`] mount
+    /// precedence, stopping whatever it was waiting on.
     pub(super) fn cancel_form_dialog(&mut self) -> Task<Message> {
-        if self.automation_approval_open() {
-            return self.cancel_automation_approval();
-        }
-        if self.session_recovery.open() {
-            return self.update_session_recovery(session_recovery::Action::Cancel);
-        }
-        if self.daemon_health_ui.confirmation {
-            return self.update_daemon_health_ui(daemon_health_ui::Action::Cancel);
-        }
-        if self.transient_work_close.is_some() {
-            return self.dispatch(Message::CancelTransientWorkClose);
-        }
-        if let Some(action) = self.automation_ui.keep_draft_action() {
-            return self.update_automation_ui(action);
+        for &layer in ModalLayer::ALL {
+            if !self.is_modal_layer_open(layer) {
+                continue;
+            }
+            match layer {
+                ModalLayer::AutomationApproval => return self.cancel_automation_approval(),
+                ModalLayer::TransientWorkClose => {
+                    return self.dispatch(Message::CancelTransientWorkClose);
+                }
+                ModalLayer::AutomationDraft => {
+                    if let Some(action) = self.automation_ui.keep_draft_action() {
+                        return self.update_automation_ui(action);
+                    }
+                }
+                ModalLayer::Device => {
+                    if self.device_copy_comparison_shown() {
+                        return self.close_device_copy_comparison();
+                    }
+                    return self.update_device(device_ui::Action::Close);
+                }
+                ModalLayer::SessionRecovery => {
+                    return self.update_session_recovery(session_recovery::Action::Cancel);
+                }
+                ModalLayer::DaemonHealth => {
+                    return self.update_daemon_health_ui(daemon_health_ui::Action::Cancel);
+                }
+                ModalLayer::Worktree => {
+                    if let Some(dialog) = self.worktree_dialog.take() {
+                        dialog.cancel();
+                    }
+                    if let Some(target) = self.nested_modal_focus_target() {
+                        return iced::widget::operation::focus(target).map(cosmic::Action::App);
+                    }
+                    return Task::none();
+                }
+                ModalLayer::Resume => return self.update_resume(resume_ui::Action::Close),
+                ModalLayer::PullRequest => {
+                    if self.pull_request_dialog.take().is_some() {
+                        self.pull_request_dictation_forget();
+                        self.pull_request_dialog_generation =
+                            self.pull_request_dialog_generation.wrapping_add(1);
+                    }
+                    if let Some(target) = self.nested_modal_focus_target() {
+                        return iced::widget::operation::focus(target).map(cosmic::Action::App);
+                    }
+                    return Task::none();
+                }
+                ModalLayer::ChatImageGallery
+                | ModalLayer::TerminalPaste
+                | ModalLayer::UpdateConfirmation
+                | ModalLayer::ChatClose
+                | ModalLayer::TerminalClose
+                | ModalLayer::SettingsResetConfirm
+                | ModalLayer::SidebarDiscard
+                | ModalLayer::SidebarGitConfirmation
+                | ModalLayer::DirtyRepositoryClose
+                | ModalLayer::SidebarSelection
+                | ModalLayer::CandidatesSelection
+                | ModalLayer::Project
+                | ModalLayer::Channel => {}
+                #[cfg(target_os = "linux")]
+                ModalLayer::BrowserImport => {}
+            }
         }
         if self.device_copy_comparison_shown() {
             return self.close_device_copy_comparison();
-        }
-        if self.device_ui.open {
-            return self.update_device(device_ui::Action::Close);
-        }
-        if self.resume_ui.open {
-            return self.update_resume(resume_ui::Action::Close);
-        }
-        if let Some(dialog) = self.worktree_dialog.take() {
-            dialog.cancel();
-        } else if self.pull_request_dialog.take().is_some() {
-            self.pull_request_dictation_forget();
-            self.pull_request_dialog_generation =
-                self.pull_request_dialog_generation.wrapping_add(1);
         }
         if let Some(target) = self.nested_modal_focus_target() {
             return iced::widget::operation::focus(target).map(cosmic::Action::App);
         }
         Task::none()
+    }
+
+    /// Answers Escape for the single topmost modal in [`ModalLayer::ALL`] mount
+    /// precedence. Exhaustive over all [`ModalLayer`] variants so render
+    /// z-order and Escape dismissal can never disagree.
+    pub(super) fn dismiss_top_modal_on_escape(
+        &mut self,
+        captured: bool,
+    ) -> Option<(Task<Message>, Projection)> {
+        let layer = self.top_modal()?;
+        match layer {
+            ModalLayer::AutomationApproval => {
+                (!captured).then(|| (self.cancel_automation_approval(), Projection::Full))
+            }
+            ModalLayer::TransientWorkClose => (!captured).then(|| {
+                (
+                    self.dispatch(Message::CancelTransientWorkClose),
+                    Projection::Full,
+                )
+            }),
+            ModalLayer::AutomationDraft => (!captured)
+                .then(|| {
+                    self.automation_ui
+                        .keep_draft_action()
+                        .map(|action| (self.update_automation_ui(action), Projection::Full))
+                })
+                .flatten(),
+            // Form dialogs answer Escape even when their focused field captured
+            // the key to blur itself, so closing never takes a second press.
+            ModalLayer::Device
+            | ModalLayer::Worktree
+            | ModalLayer::Resume
+            | ModalLayer::PullRequest => Some((self.cancel_form_dialog(), Projection::Full)),
+            ModalLayer::ChatImageGallery => None,
+            ModalLayer::TerminalPaste => (!captured)
+                .then(|| {
+                    self.terminal_paste
+                        .as_ref()
+                        .map(|(card, _)| *card)
+                        .map(|card| {
+                            (
+                                self.handle_terminal_find(terminal_ui::Action::ConfirmPaste(
+                                    card, false,
+                                )),
+                                Projection::Full,
+                            )
+                        })
+                })
+                .flatten(),
+            #[cfg(target_os = "linux")]
+            ModalLayer::BrowserImport => Some((
+                self.update_browser_import(self.browser_import.escape_action()),
+                Projection::Full,
+            )),
+            ModalLayer::SessionRecovery => (!captured).then(|| {
+                (
+                    self.update_session_recovery(session_recovery::Action::Cancel),
+                    Projection::Full,
+                )
+            }),
+            ModalLayer::DaemonHealth => (!captured).then(|| {
+                (
+                    self.update_daemon_health_ui(daemon_health_ui::Action::Cancel),
+                    Projection::Full,
+                )
+            }),
+            ModalLayer::UpdateConfirmation => (!captured).then(|| {
+                (
+                    self.update_update_ui(update_ui::Action::CancelApply),
+                    Projection::Full,
+                )
+            }),
+            // Close questions open over a composer or terminal that keeps focus
+            // and captures Escape beneath the dialog; answer it all the same.
+            ModalLayer::ChatClose => {
+                Some((self.dispatch(Message::CancelChatClose), Projection::Full))
+            }
+            ModalLayer::TerminalClose => Some((self.cancel_terminal_close(), Projection::Full)),
+            ModalLayer::SettingsResetConfirm => {
+                Some((self.close_settings_reset(), Projection::Full))
+            }
+            ModalLayer::SidebarDiscard => (!captured).then(|| {
+                (
+                    self.dispatch(Message::Sidebar(SidebarAction::CancelDiscard)),
+                    Projection::Full,
+                )
+            }),
+            ModalLayer::SidebarGitConfirmation => (!captured).then(|| {
+                (
+                    self.dispatch(Message::Sidebar(SidebarAction::CancelGitConfirmation)),
+                    Projection::Full,
+                )
+            }),
+            ModalLayer::DirtyRepositoryClose => (!captured).then(|| {
+                if self.dirty_repository_close.as_ref().is_some_and(|close| {
+                    self.cards
+                        .get(&close.card)
+                        .is_some_and(CardRuntime::is_saving)
+                }) {
+                    (Task::none(), Projection::Unchanged)
+                } else {
+                    (
+                        self.dispatch(Message::CancelRepositoryClose),
+                        Projection::Full,
+                    )
+                }
+            }),
+            ModalLayer::SidebarSelection => (!captured).then(|| {
+                (
+                    self.update_sidebar_selection(sidebar_selection_ui::Action::Dismiss),
+                    Projection::Full,
+                )
+            }),
+            ModalLayer::CandidatesSelection => (!captured).then(|| {
+                (
+                    self.update_candidates_selection(candidates_selection_ui::Action::Dismiss),
+                    Projection::Full,
+                )
+            }),
+            ModalLayer::Project => (!captured).then(|| {
+                (
+                    self.handle_project_action(project_ui::Action::Dismiss),
+                    Projection::Full,
+                )
+            }),
+            ModalLayer::Channel => (!captured).then(|| {
+                (
+                    self.handle_channel_ui(channel_ui::Action::Dismiss),
+                    Projection::Full,
+                )
+            }),
+        }
     }
 
     /// Whether a form dialog is the dialog on screen, not one under another.
@@ -784,5 +952,55 @@ mod tests {
         app.settings_reset_confirm = false;
         assert_eq!(app.top_modal(), Some(ModalLayer::Resume));
         assert!(app.form_dialog_on_top());
+    }
+
+    #[test]
+    fn escape_and_cancel_follow_modal_layer_mount_precedence() {
+        let mut app = crate::app::tests::context_inspector_test_app(true);
+
+        // TransientWorkClose sits above DaemonHealth in ModalLayer::ALL, so
+        // cancel_form_dialog dismisses TransientWorkClose first.
+        app.daemon_health_ui.confirmation = true;
+        app.transient_work_close = Some(window::Id::unique());
+        assert_eq!(app.top_modal(), Some(ModalLayer::TransientWorkClose));
+        drop(app.cancel_form_dialog());
+        assert!(app.transient_work_close.is_none());
+        assert!(app.daemon_health_ui.confirmation);
+        assert_eq!(app.top_modal(), Some(ModalLayer::DaemonHealth));
+        drop(app.cancel_form_dialog());
+        assert!(!app.daemon_health_ui.confirmation);
+        assert_eq!(app.top_modal(), None);
+
+        // SettingsResetConfirm sits above Resume and answers Escape even when
+        // captured, leaving Resume intact until a second Escape.
+        app.resume_ui.open = true;
+        app.settings_reset_confirm = true;
+        assert_eq!(app.top_modal(), Some(ModalLayer::SettingsResetConfirm));
+        assert!(app.dismiss_top_modal_on_escape(true).is_some());
+        assert!(!app.settings_reset_confirm);
+        assert!(app.resume_ui.open);
+        assert_eq!(app.top_modal(), Some(ModalLayer::Resume));
+        assert!(app.dismiss_top_modal_on_escape(true).is_some());
+        assert!(!app.resume_ui.open);
+        assert_eq!(app.top_modal(), None);
+
+        // DirtyRepositoryClose sits above Resume in ModalLayer::ALL; Escape
+        // dismisses DirtyRepositoryClose first, not Resume beneath it.
+        app.resume_ui.open = true;
+        app.dirty_repository_close = Some(DirtyRepositoryClose {
+            card: CardId::new(),
+            remaining: VecDeque::new(),
+            intent: DirtyCloseIntent::PaneGroup,
+            restore_card: None,
+            focused: DirtyCloseControl::Cancel,
+        });
+        assert_eq!(app.top_modal(), Some(ModalLayer::DirtyRepositoryClose));
+        assert!(app.dismiss_top_modal_on_escape(false).is_some());
+        assert!(app.dirty_repository_close.is_none());
+        assert!(app.resume_ui.open);
+        assert_eq!(app.top_modal(), Some(ModalLayer::Resume));
+        assert!(app.dismiss_top_modal_on_escape(false).is_some());
+        assert!(!app.resume_ui.open);
+        assert_eq!(app.top_modal(), None);
     }
 }
