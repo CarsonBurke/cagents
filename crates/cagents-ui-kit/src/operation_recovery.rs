@@ -21,6 +21,7 @@ pub struct State {
     unknown_scope: bool,
     pending: Option<RetryReceipt>,
     message: String,
+    close_blocked: bool,
 }
 
 struct PendingOperation {
@@ -93,6 +94,16 @@ pub fn is_pending_shared(shared: &Shared) -> bool {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .is_pending()
+}
+
+/// Checks whether file operations or recovery still block closing the window,
+/// and if so marks that a close was attempted so the recovery strip explains
+/// why the window is waiting instead of flashing on routine saves.
+pub fn note_close_blocked_shared(shared: &Shared) -> bool {
+    shared
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .note_close_blocked()
 }
 
 pub fn retain_repository_action(
@@ -177,6 +188,9 @@ impl OperationTicket {
         {
             state.retain(Some(operation.scope), authority);
         }
+        if !state.is_pending() {
+            state.close_blocked = false;
+        }
     }
 }
 impl Drop for OperationTicket {
@@ -194,6 +208,9 @@ impl Drop for OperationTicket {
             } else {
                 state.operations.remove(&id);
             }
+        }
+        if !state.is_pending() {
+            state.close_blocked = false;
         }
     }
 }
@@ -258,6 +275,17 @@ impl State {
     pub fn is_pending(&self) -> bool {
         self.authority_pending() || !self.operations.is_empty()
     }
+    /// Marks that closing was blocked while operations or recovery are still
+    /// pending, returning whether closing is blocked.
+    pub fn note_close_blocked(&mut self) -> bool {
+        if self.is_pending() {
+            self.close_blocked = true;
+            true
+        } else {
+            self.close_blocked = false;
+            false
+        }
+    }
     pub fn blocks(&self, scope: &Path) -> bool {
         (self.authority_pending() && (self.unknown_scope || self.scopes.contains(scope)))
             || self
@@ -306,6 +334,9 @@ impl State {
                     self.scopes.clear();
                     self.unknown_scope = false;
                     self.message.clear();
+                    if self.operations.is_empty() {
+                        self.close_blocked = false;
+                    }
                 } else {
                     self.message = match result {
                         Ok(()) => "Another retained operation still needs recovery.".into(),
@@ -321,9 +352,22 @@ impl State {
             }
         }
     }
+    /// Whether the recovery strip has anything actionable to show the user:
+    /// pending recovery authority, an interrupted operation whose disk state is
+    /// unknown, or an in-flight operation after a close was attempted. Routine
+    /// saves that finish normally stay invisible so they never reflow the body.
+    pub fn strip_visible(&self) -> bool {
+        self.authority_pending()
+            || self
+                .operations
+                .values()
+                .any(|operation| operation.interrupted)
+            || (!self.operations.is_empty() && self.close_blocked)
+    }
+
     pub fn view(&self) -> Element<'static, Action> {
         let authority = self.authority.as_ref().filter(|_| self.authority_pending());
-        if authority.is_none() && self.operations.is_empty() {
+        if !self.strip_visible() {
             return widget::Space::new()
                 .height(cosmic::iced::Length::Shrink)
                 .into();
@@ -488,5 +532,38 @@ mod tests {
         let ready = Arc::new(AtomicBool::new(false));
         retain_shared(&shared, Some(PathBuf::from("/repo/a")), leaf(ready));
         assert!(is_pending_shared(&shared));
+    }
+
+    #[test]
+    fn routine_in_flight_saves_do_not_flash_strip_until_close_or_interruption() {
+        let shared = Shared::default();
+        let directory = tempfile::tempdir().unwrap();
+        let root = Arc::new(crate::fs_safety::Root::open(directory.path()).unwrap());
+
+        // Routine save in flight: blocks close, but renders no layout-shifting strip.
+        let ticket = begin_operation(&shared, "/repo/a".into(), root.clone()).unwrap();
+        ticket.start();
+        assert!(is_pending_shared(&shared));
+        assert!(
+            !shared.lock().unwrap().strip_visible(),
+            "routine in-flight save must not flash the recovery strip"
+        );
+
+        // Attempting to close while a save is running reveals the strip.
+        assert!(note_close_blocked_shared(&shared));
+        assert!(shared.lock().unwrap().strip_visible());
+
+        // Finishing cleanly hides the strip and clears close_blocked so a later
+        // routine save stays quiet again.
+        ticket.finish(None);
+        assert!(!shared.lock().unwrap().strip_visible());
+        let next = begin_operation(&shared, "/repo/a".into(), root.clone()).unwrap();
+        next.start();
+        assert!(!shared.lock().unwrap().strip_visible());
+
+        // Dropping a started operation without finishing shows the interrupted strip
+        // immediately, without requiring a close attempt.
+        drop(next);
+        assert!(shared.lock().unwrap().strip_visible());
     }
 }

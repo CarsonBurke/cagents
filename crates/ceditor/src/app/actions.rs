@@ -1579,7 +1579,7 @@ impl Editor {
     }
 
     pub(super) fn continue_exit(&mut self) -> Task<Message> {
-        if self.operation_recovery_pending() {
+        if self.note_operation_recovery_close_blocked() {
             self.exiting = false;
             self.notice = Some(
                 "Finish or resolve retained file operations before closing this window.".into(),

@@ -455,7 +455,7 @@ impl Cagents {
     }
 
     pub(super) fn exit_after_language_servers(&mut self) -> Task<Message> {
-        if self.operation_recovery_pending() {
+        if crate::operation_recovery::note_close_blocked_shared(&self.operation_recovery) {
             self.status = Some(TransientNotice::error(
                 "Finish or resolve retained file operations before closing this window.",
             ));
@@ -465,6 +465,7 @@ impl Cagents {
     }
 
     pub(super) fn request_window_close(&mut self, window: window::Id) -> Task<Message> {
+        let _ = crate::operation_recovery::note_close_blocked_shared(&self.operation_recovery);
         if self.window_close_transient_blocker().is_some() {
             self.automation_close_generation = self.automation_close_generation.wrapping_add(1);
             self.transient_work_close = Some(window);

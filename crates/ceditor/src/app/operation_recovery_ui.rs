@@ -2,8 +2,8 @@ use super::*;
 use cagents_ui_kit::operation_recovery;
 
 impl Editor {
-    pub(super) fn operation_recovery_pending(&self) -> bool {
-        operation_recovery::is_pending_shared(&self.operation_recovery)
+    pub(super) fn note_operation_recovery_close_blocked(&self) -> bool {
+        operation_recovery::note_close_blocked_shared(&self.operation_recovery)
     }
 
     fn recovery_checkout_census(&self) -> Result<Vec<PathBuf>, String> {
