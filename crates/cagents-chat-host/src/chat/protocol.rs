@@ -19,6 +19,7 @@ mod image_references;
 pub mod omp;
 mod protobuf;
 mod saved;
+mod spill;
 mod terminal_output;
 
 pub use acp::AntigravityTranscriptHome;
