@@ -3,6 +3,7 @@
 mod discovery;
 mod lifecycle;
 mod projection_view_facts;
+mod reconcile;
 pub(super) mod seed_refusal;
 mod settled_publication;
 mod settlement;

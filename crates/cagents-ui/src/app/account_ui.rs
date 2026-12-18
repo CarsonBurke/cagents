@@ -67,6 +67,7 @@ mod address_display;
 mod forecast;
 pub(super) mod resets;
 mod table;
+mod views;
 use address_display::AddressDisplay;
 #[cfg(test)]
 pub(super) use table::tests as table_tests;
