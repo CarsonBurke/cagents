@@ -2888,11 +2888,7 @@ fn process_admitted_request(
             ))
         }
         ClientRequest::SendTestMobileNotification => {
-            let relay = host
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .mobile_relay
-                .clone();
+            let relay = host.services().mobile_relay();
             let answer = relay
                 .ok_or("The mobile notification worker is unavailable")
                 .and_then(|relay| relay.test());

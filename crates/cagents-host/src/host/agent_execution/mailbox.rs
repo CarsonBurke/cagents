@@ -134,7 +134,7 @@ pub(in crate::host) fn recognizer(
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         (
             state.mailbox_seal.clone()?,
-            state.delivered_frames.clone(),
+            state.services.delivered_frames(),
             state.execution_registry.clone(),
         )
     };
@@ -166,7 +166,10 @@ pub(super) fn deliver_run(
 ) -> Result<(), Rejection> {
     let (seal, frames) = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        (state.mailbox_seal.clone(), state.delivered_frames.clone())
+        (
+            state.mailbox_seal.clone(),
+            state.services.delivered_frames(),
+        )
     };
     if let (Some(seal), Some(frames)) = (seal, frames)
         && handle.accepts_mailbox_evidence()
@@ -904,11 +907,12 @@ pub(super) fn owner_run_prompt(
     lineage: Option<Lineage>,
     body: &str,
 ) -> Option<String> {
-    let seal = {
-        let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        state.delivered_frames.as_ref()?;
-        state.mailbox_seal.clone()?
-    };
+    host.services().delivered_frames()?;
+    let seal = host
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .mailbox_seal
+        .clone()?;
     let live = directory::live_sessions(host);
     let title = registry(host).ok().and_then(|registry| {
         let model = registry
@@ -1640,7 +1644,7 @@ impl Courier {
                     .mailbox_seal
                     .clone()
                     .ok_or("The mailbox key is unavailable")?,
-                state.delivered_frames.clone(),
+                state.services.delivered_frames(),
             )
         };
         let handle = Handle(Arc::new(Inner {
@@ -4820,7 +4824,9 @@ mod tests {
             let mut state = fixture.host.lock().unwrap();
             state.execution_registry = Some(fixture.registry.clone());
             state.mailbox_seal = Some(fixture.courier.0.seal.clone());
-            state.delivered_frames = fixture.courier.0.frames.clone();
+            state
+                .services
+                .set_delivered_frames(fixture.courier.0.frames.clone());
         }
         let restarted = Courier::start(&fixture.host).unwrap();
         restarted.wait_for_scan(0);

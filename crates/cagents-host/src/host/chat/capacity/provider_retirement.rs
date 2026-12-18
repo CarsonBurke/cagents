@@ -141,7 +141,8 @@ impl Candidate {
         let cache_expires_at = if matches!(self.provider, Provider::Claude | Provider::Codex) {
             let (activity, context_tokens) = self.handle.prompt_cache();
             state
-                .prompt_cache
+                .services
+                .prompt_cache()
                 .estimate(self.provider, None, activity, context_tokens)
                 .map(|cache| cache.expires_at())
         } else {
@@ -585,7 +586,9 @@ mod tests {
         {
             let mut state = host.lock().unwrap();
             state.register_client(client);
-            state.chat_deliveries = Some(Arc::new(chat::runtime::Deliveries::in_memory().unwrap()));
+            state.services.set_chat_deliveries(Some(Arc::new(
+                chat::runtime::Deliveries::in_memory().unwrap(),
+            )));
         }
         let Destination::New(spec) = request.destination else {
             unreachable!();
@@ -1242,8 +1245,9 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
         let (host, request, path) = fixture();
         let _lease = lease(&host);
         let _notifications = notifications(&host);
-        host.lock().unwrap().chat_deliveries =
-            Some(Arc::new(chat::runtime::Deliveries::in_memory().unwrap()));
+        host.services().set_chat_deliveries(Some(Arc::new(
+            chat::runtime::Deliveries::in_memory().unwrap(),
+        )));
         let accepted = agent_execution::submit(&host, &Authority::default(), request).unwrap();
         assert_eq!(settled(&host, accepted.run.id).state, State::Succeeded);
         let (source, _) = confirmed_conversation(&host, &path, &accepted);

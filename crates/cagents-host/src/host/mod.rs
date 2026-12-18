@@ -701,7 +701,7 @@ fn start_runtime_collection(
     let mut model = None;
     runtime_collector(host, RUNTIME_COLLECT_INTERVAL, move |host, first| {
         if model.is_none() {
-            let writer = host.lock().unwrap_or_else(|p| p.into_inner()).workspace_registry.clone();
+            let writer = host.services().workspace_registry();
             if let Some(writer) = writer {
                 model = writer
                     .lock()
@@ -1296,12 +1296,12 @@ fn initialize_serving_host(
     let native_chat_capacity = crate::native_chat_capacity::load()? as usize;
     let (chat_deliveries, durable_deliveries) = open_chat_deliveries(require_durable_workspace)?;
     let prompt_cache = Arc::new(agent_execution::prompt_cache::Calibration::installation());
+    host.services().set_chat_deliveries(chat_deliveries);
+    host.services().set_prompt_cache(prompt_cache);
     {
         let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
         state.codex_listeners = codex_listeners;
         state.native_chat_capacity = native_chat_capacity;
-        state.chat_deliveries = chat_deliveries;
-        state.prompt_cache = prompt_cache;
         state.enable_holder_recovery();
         state.recovery_socket = Some(paths.socket.clone());
     }
@@ -1338,9 +1338,9 @@ fn initialize_serving_host(
         }
     };
     if let Some(broker) = &notification_broker {
+        host.services().set_mobile_relay(broker.mobile_relay());
         let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
         state.notifications = Some(broker.handle());
-        state.mobile_relay = broker.mobile_relay();
     }
     collect_transcript_caches(&paths.directory);
     if let Err(error) = daemon::codex_temp::sweep() {
@@ -1512,7 +1512,9 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
         receipt_root.join("chat-close-receipts"),
         Arc::clone(&state.control_gate),
     );
-    state.background_chat_closes = Some(close_journal);
+    state
+        .services
+        .set_background_chat_closes(Some(close_journal));
     let host: SharedHost = Arc::new(crate::host::state::HostLock::new(state));
     #[cfg(target_os = "macos")]
     let mut local_publication = standby
@@ -1814,7 +1816,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
         tracing::warn!(%error, "Codex listeners in the temporary directory will not be kept fresh");
     }
     let tally_host = Arc::downgrade(&host);
-    let tally_updates = Arc::clone(&host.lock().unwrap_or_else(|p| p.into_inner()).tally_updates);
+    let tally_updates = Arc::clone(host.tally_updates());
     let _tray = crate::tray::start(tally_updates, move || {
         let host = tally_host.upgrade()?;
         let state = host.lock().unwrap_or_else(|p| p.into_inner());

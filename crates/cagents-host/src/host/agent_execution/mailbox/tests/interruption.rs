@@ -89,7 +89,7 @@ fn mail_follows_the_owners_continuation(post: fn(Outgoing) -> Operation) {
         let state = host.lock().unwrap();
         (
             state.mailbox_seal.clone().unwrap(),
-            state.delivered_frames.clone(),
+            state.services.delivered_frames(),
         )
     };
     let courier = Handle(Arc::new(Inner {

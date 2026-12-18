@@ -2088,7 +2088,9 @@ fn assert_close_after_work_before_adoption(accepted: bool, keyed: bool) {
     running.subscribers.insert(client, false);
     let mut state = HostState::new(proof);
     state.install_model(registry);
-    state.chat_deliveries = Some(Arc::new(chat::runtime::Deliveries::in_memory().unwrap()));
+    state.services.set_chat_deliveries(Some(Arc::new(
+        chat::runtime::Deliveries::in_memory().unwrap(),
+    )));
     state.chats.insert(successor.id, running);
     let host = Arc::new(state::HostLock::new(state));
     let request = |request| super::chat::process(&host, client, request);
