@@ -3052,7 +3052,7 @@ pub(super) fn activity_label(snapshot: &chat::Snapshot) -> &'static str {
 }
 
 /// What the newest of `items` says an agent is doing.
-fn items_activity(items: &[Arc<chat::Item>]) -> &'static str {
+pub(super) fn items_activity(items: &[Arc<chat::Item>]) -> &'static str {
     match items
         .last()
         .filter(|item| item.role == chat::Role::Assistant)
@@ -4141,7 +4141,9 @@ fn answers_view<'a>(
                     RequestSurface::Permissions => control
                         .id(answer_control_id(target, request, choice))
                         .into(),
-                    RequestSurface::Transcript => control.into(),
+                    RequestSurface::Transcript | RequestSurface::TranscriptOverSubagent => {
+                        control.into()
+                    }
                 };
                 if choice.description.is_empty() {
                     control

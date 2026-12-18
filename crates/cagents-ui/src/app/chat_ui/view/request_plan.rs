@@ -15,9 +15,12 @@ use super::*;
 /// blob of JSON, a stray text field and the decisions themselves all had
 /// the same weight, so the one thing the reader had to do was the hardest
 /// thing on it to find.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(in crate::app::chat_ui) enum RequestSurface {
     Transcript,
+    /// Shown above the subagent bar while a subagent's transcript is open, so
+    /// the card makes clear that the request belongs to the main conversation.
+    TranscriptOverSubagent,
     Permissions,
 }
 
@@ -39,10 +42,18 @@ pub(in crate::app::chat_ui) fn request_view<'a>(
     // Announce pending requests where they arrive, even if the controls are
     // temporarily disabled. Opening the permissions view shows them again.
     let live = match surface {
-        RequestSurface::Transcript => Live::Polite,
+        RequestSurface::Transcript | RequestSurface::TranscriptOverSubagent => Live::Polite,
         RequestSurface::Permissions => Live::Off,
     };
-    let mut rows: Vec<Element<'a, Message>> = vec![
+    let mut rows: Vec<Element<'a, Message>> = Vec::new();
+    if surface == RequestSurface::TranscriptOverSubagent {
+        rows.push(
+            design::caption("Main conversation")
+                .class(cosmic::theme::Text::Custom(design::muted_text))
+                .into(),
+        );
+    }
+    rows.push(
         widget::row::with_children(vec![
             // The same mark the status line and the sidebar show while the
             // agent waits on this request, so they agree about what is
@@ -60,7 +71,7 @@ pub(in crate::app::chat_ui) fn request_view<'a>(
         .spacing(step::GAP_S)
         .align_y(Alignment::Center)
         .into(),
-    ];
+    );
     if request.kind == chat::RequestKind::Plan {
         rows.push(plan_view(target, request, plan.as_ref()));
     }

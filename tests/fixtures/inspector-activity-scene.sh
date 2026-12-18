@@ -51,7 +51,7 @@ log() { printf '== %s %s\n' "$(date +%T)" "$*"; }
 locate() {
     "$ne" drive observe 2>/dev/null |
         sed -nE 's/^ *\[[at][0-9]+\] +([0-9]+), +([0-9]+) +([0-9]+)x([0-9]+) +(.*)$/\1 \2 \3 \4 \5/p' |
-        grep -E -- "$1" | tail -1 |
+        grep -E -- "$1" | sort -k1,1n | tail -1 |
         awk '{printf "%d,%d", $1 + $3 / 2, $2 + $4 / 2}'
 }
 shot() {
@@ -141,14 +141,9 @@ shot activity-narrow
 sleep 2
 
 # Back in the conversation, the inspector, still open, lists what is
-# scheduled. Before the inspector listed subagents, the way back was the strip's Main
-# tab.
-if [ "${SIDE:-}" = before ]; then
-    press 'Main conversation'
-else
-    "$ne" drive key Escape >/dev/null 2>&1
-    sleep 1
-fi
+# scheduled.
+"$ne" drive key Escape >/dev/null 2>&1
+sleep 1
 if ! "$ne" drive observe 2>/dev/null | grep -q 'Source control'; then
     "$ne" drive key alt+i >/dev/null 2>&1
     sleep 2
