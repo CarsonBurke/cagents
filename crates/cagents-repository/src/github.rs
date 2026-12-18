@@ -2418,6 +2418,34 @@ impl<E: ProcessExecutor> GitHubService<E> {
                 return Ok(entry.checks.clone());
             }
         }
+        let shared_checks_key = (!cancellation.is_cancelled())
+            .then(|| {
+                let root = polling::shared_root()?;
+                let credential = crate::github_status::credential_fingerprint().ok()?;
+                let fp = repo_cache::checks_fingerprint(
+                    &credential,
+                    &key.pull_request,
+                    &key.updated_at,
+                    &key.head_oid,
+                );
+                Some((root, fp))
+            })
+            .flatten();
+        if let Some((root, disk_key)) = &shared_checks_key {
+            let now_unix = polling::now();
+            if let Some(cached) = repo_cache::lookup_checks(root, disk_key, now_unix) {
+                let remaining = Duration::from_secs(cached.expires_at.saturating_sub(now_unix));
+                lock_checks_cache().insert(
+                    key,
+                    CachedChecks {
+                        fetched_at: Instant::now(),
+                        ttl: remaining.min(CHECKS_CACHE_TTL),
+                        checks: cached.checks.clone(),
+                    },
+                );
+                return Ok(cached.checks);
+            }
+        }
         let (checks, ttl) = match self.checks(&key.pull_request, cancellation) {
             Ok(checks) => (checks, CHECKS_CACHE_TTL),
             Err(GitHubError::ChecksPending { checks, .. }) => (checks, Duration::from_secs(2)),
@@ -2432,6 +2460,19 @@ impl<E: ProcessExecutor> GitHubService<E> {
                     checks: checks.clone(),
                 },
             );
+            if let Some((root, disk_key)) = shared_checks_key {
+                let now_unix = polling::now();
+                let _ = repo_cache::record_checks(
+                    &root,
+                    disk_key,
+                    repo_cache::CachedPrChecks {
+                        recorded_at: now_unix,
+                        expires_at: now_unix.saturating_add(ttl.as_secs().max(1)),
+                        checks: checks.clone(),
+                    },
+                    now_unix,
+                );
+            }
         }
         Ok(checks)
     }
