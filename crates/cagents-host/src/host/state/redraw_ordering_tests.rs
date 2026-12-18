@@ -795,6 +795,7 @@ fn publishing_a_spawn_reveals_a_worker_hidden_while_it_started() {
                     false,
                     None,
                     None,
+                    None,
                 )
                 .unwrap();
             state.publication_pending.insert(

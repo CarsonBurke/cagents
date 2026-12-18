@@ -196,11 +196,26 @@ fn session_ceiling(
             )
         }
         HostedSession::Terminal(source) => {
-            // An Antigravity terminal's review policy, sandbox and settings
-            // cap its launched mode, never above the mode its settings first
-            // gave this terminal.
+            // An Antigravity or Claude terminal's settings-derived mode and
+            // restrictions are snapshotted at launch, and each request takes
+            // the stricter of that snapshot and the current read (#7875).
             let session = source.id.to_string();
-            let launched = Ceiling::terminal(&source.launch, &session);
+            let current = Ceiling::terminal(&source.launch, &session);
+            let snapshot = {
+                let state = host.lock().unwrap_or_else(|p| p.into_inner());
+                state
+                    .terminals
+                    .get(&source.id)
+                    .filter(|record| {
+                        record.session.launch == source.launch
+                            && source.continuity.live_proof().as_ref() == Some(state.proof())
+                    })
+                    .and_then(|record| record.launched_ceiling.clone())
+            };
+            let launched = match snapshot {
+                Some(snapshot) => snapshot.within(current),
+                None => current,
+            };
             // Without the kernel's word on which agent CLIs the caller runs
             // under, a terminal keeps the mode it launched in: a process that
             // left the terminal's process tree may have left a stricter
@@ -216,11 +231,14 @@ fn session_ceiling(
             } else {
                 terminal_starter_ceiling(host, source.id, depth)?
             };
-            Ok(presenter
-                .agents
-                .iter()
-                .map(|launch| Ceiling::terminal(launch, &session))
-                .chain(standing)
+            Ok(standing
+                .into_iter()
+                .chain(
+                    presenter
+                        .agents
+                        .iter()
+                        .map(|launch| Ceiling::terminal(launch, &session)),
+                )
                 .reduce(Ceiling::within)
                 .unwrap_or_else(Ceiling::unknown))
         }

@@ -954,6 +954,9 @@ pub(super) fn start_terminal_view_owned_reserved(
     };
     let wake_redraw = Arc::clone(&redraw);
     let adopting = config.adoption.is_some();
+    let launched_ceiling =
+        crate::agent_execution::permission::Ceiling::terminal_launch_snapshot(&session.launch);
+    let install_ceiling = launched_ceiling.clone();
     let install_options = options.clone();
     let install_environment = retained_environment.clone();
     let install_execution = execution_recipe.clone();
@@ -974,6 +977,7 @@ pub(super) fn start_terminal_view_owned_reserved(
                 false,
                 install_execution,
                 install_environment,
+                install_ceiling,
             )
             .map_err(|error| error.message)?;
         state
@@ -1090,6 +1094,7 @@ pub(super) fn start_terminal_view_owned_reserved(
                 false,
                 execution_recipe.clone(),
                 retained_environment,
+                launched_ceiling,
             )
         {
             drop(state);

@@ -485,6 +485,21 @@ impl Ceiling {
         Self::launched_reading(recipe, Settings::Session(session))
     }
 
+    /// The settings-derived ceiling a terminal starts with, captured at launch
+    /// for providers whose settings are read from local files (Claude and
+    /// Antigravity) so later settings edits cannot raise it (#7875). Returns
+    /// `None` for non-provider terminals and for providers whose settings are
+    /// read lazily on first request (Oh My Pi latches its own per-session
+    /// reading).
+    #[cfg(feature = "host")]
+    pub fn terminal_launch_snapshot(recipe: &crate::model::LaunchRecipe) -> Option<Self> {
+        let (provider, _) = Provider::launched(recipe)?;
+        if provider == Provider::Omp {
+            return None;
+        }
+        Some(Self::launched_reading(recipe, Settings::Unread))
+    }
+
     #[cfg(feature = "host")]
     fn launched_reading(recipe: &crate::model::LaunchRecipe, settings: Settings<'_>) -> Self {
         let Some((provider, arguments)) = Provider::launched(recipe) else {
@@ -587,7 +602,22 @@ impl Ceiling {
     /// without asking, or `self` when both let as much happen.
     /// A sandbox either one confines it in still confines it.
     pub fn within(self, other: Self) -> Self {
-        let (mut stricter, looser) = if other.tier() < self.tier() {
+        let other_stricter = other.tier() < self.tier()
+            || (other.tier() == self.tier()
+                && self.provider.is_some()
+                && other.provider == self.provider
+                && match (self.mode, other.mode) {
+                    (Some(own), Some(other_mode)) => {
+                        other_mode.within(own) && !own.within(other_mode)
+                    }
+                    // An unranked `Tier::Ask` ceiling admits `default`, whereas
+                    // `dontAsk` denies what `default` would ask about.
+                    (None, Some(Mode::Claude(Claude::DontAsk) | Mode::Acp(Claude::DontAsk, _))) => {
+                        true
+                    }
+                    _ => false,
+                });
+        let (mut stricter, looser) = if other_stricter {
             (other, self)
         } else {
             (self, other)
