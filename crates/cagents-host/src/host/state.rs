@@ -484,6 +484,9 @@ pub(crate) struct TerminalRecord {
     /// The provider last reported running here, which decides whether the
     /// courier can alert this terminal. Its working state does not matter.
     agent_provider: Option<crate::agent::Provider>,
+    /// The terminal's settings-derived permission ceiling captured at launch,
+    /// so later edits to provider settings files cannot raise it (#7875).
+    pub(super) launched_ceiling: Option<crate::agent_execution::permission::Ceiling>,
 }
 
 impl TerminalRecord {
@@ -2932,6 +2935,8 @@ impl HostState {
     ) -> Result<TerminalDescriptor, ProtocolError> {
         let id = session.id;
         let instance = handle.execution_instance();
+        let launched_ceiling =
+            crate::agent_execution::permission::Ceiling::terminal_launch_snapshot(&session.launch);
         self.install_startup_parent(
             Some(client_id),
             session,
@@ -2939,6 +2944,7 @@ impl HostState {
             initially_visible,
             execution_recipe,
             execution_environment,
+            launched_ceiling,
         )?;
         let descriptor = self.descriptor(client_id, id)?;
         self.published_terminal_workers.observe(id, instance);
@@ -2957,6 +2963,7 @@ impl HostState {
         initially_visible: bool,
         execution_recipe: Option<crate::model::LaunchRecipe>,
         execution_environment: Option<crate::terminal_ipc::ChatExecutionEnvironment>,
+        launched_ceiling: Option<crate::agent_execution::permission::Ceiling>,
     ) -> Result<(), ProtocolError> {
         let terminal_id = session.id;
         self.cancel_spawn(terminal_id);
@@ -2995,6 +3002,7 @@ impl HostState {
                 display_title: None,
                 working_directory: None,
                 agent_provider: None,
+                launched_ceiling,
             },
         );
         // This is the live terminal even if saving its pane fails later.

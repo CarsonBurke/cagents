@@ -1846,3 +1846,54 @@ fn omp_write_gives_edits_and_takes_a_lead_where_nothing_asks() {
             .is_ok()
     );
 }
+
+#[test]
+fn within_picks_stricter_mode_within_the_same_tier() {
+    let default = Ceiling::confirmed(Provider::Claude, Some("default"));
+    let dont_ask = Ceiling::confirmed(Provider::Claude, Some("dontAsk"));
+    assert_eq!(default.clone().within(dont_ask.clone()), dont_ask);
+    assert_eq!(dont_ask.clone().within(default), dont_ask);
+    let unranked = Ceiling::confirmed(Provider::Claude, None);
+    assert_eq!(unranked.clone().within(dont_ask.clone()), dont_ask);
+    assert_eq!(dont_ask.clone().within(unranked), dont_ask);
+}
+
+#[cfg(feature = "host")]
+#[test]
+fn terminal_launch_snapshot_captures_file_settings_and_skips_lazy_providers() {
+    let home = tempfile::tempdir().unwrap();
+    let agy_dir = home.path().join(".gemini/antigravity-cli");
+    std::fs::create_dir_all(&agy_dir).unwrap();
+    let agy_settings = agy_dir.join("settings.json");
+    std::fs::write(&agy_settings, r#"{"permissions":{"deny":["command(rm)"]}}"#).unwrap();
+    let agy = crate::model::LaunchRecipe {
+        program: "agy".into(),
+        arguments: vec!["--dangerously-skip-permissions".into()],
+        working_directory: "/".into(),
+        environment: [("HOME".into(), home.path().display().to_string())].into(),
+        unset_environment: Default::default(),
+    };
+    let snapshot = Ceiling::terminal_launch_snapshot(&agy).expect("agy snapshot");
+    assert_eq!(snapshot.tier(), Tier::Ask);
+
+    // Removing the deny rule changes a live read, but the snapshot stays capped.
+    std::fs::write(&agy_settings, r#"{}"#).unwrap();
+    let current = Ceiling::launched(&agy);
+    assert_eq!(current.tier(), Tier::Full);
+    assert_eq!(snapshot.within(current).tier(), Tier::Ask);
+
+    // Non-provider terminals and Oh My Pi (which reads lazily) return None.
+    let shell = crate::model::LaunchRecipe {
+        program: "/bin/sh".into(),
+        arguments: Vec::new(),
+        working_directory: "/".into(),
+        environment: Default::default(),
+        unset_environment: Default::default(),
+    };
+    assert_eq!(Ceiling::terminal_launch_snapshot(&shell), None);
+    let omp = crate::model::LaunchRecipe {
+        program: "omp".into(),
+        ..shell
+    };
+    assert_eq!(Ceiling::terminal_launch_snapshot(&omp), None);
+}

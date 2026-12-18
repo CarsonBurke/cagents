@@ -364,7 +364,15 @@ mod tests {
             let handle =
                 TerminalHandle::spawn(session.clone(), TerminalConfig::default(), |_| {}).unwrap();
             state
-                .install_startup_parent(None, session.clone(), handle.clone(), false, None, None)
+                .install_startup_parent(
+                    None,
+                    session.clone(),
+                    handle.clone(),
+                    false,
+                    None,
+                    None,
+                    None,
+                )
                 .unwrap();
             handle
         };

@@ -589,3 +589,183 @@ fn what_the_person_messages_from_their_shell_is_from_the_person() {
     assert_eq!(follow_up.message.from.session, None);
     assert_eq!(follow_up.message.from.title, None);
 }
+
+/// A terminal's settings-derived ceiling is snapshotted at launch, and each
+/// request takes the stricter of that snapshot and the current settings file
+/// (#7875).
+#[test]
+fn terminal_permission_ceiling_keeps_the_stricter_of_launch_snapshot_and_live_settings() {
+    if isolated("host::agent_execution::tests::person_shell::terminal_permission_ceiling_keeps_the_stricter_of_launch_snapshot_and_live_settings").is_some() {
+        return;
+    }
+    let (host, _, path) = fixture();
+    let root = path.parent().unwrap().to_owned();
+    let project = root.join("project");
+    let home = root.join("terminal-home");
+    let agy_dir = home.join(".gemini/antigravity-cli");
+    let claude_dir = root.join("terminal-claude");
+    std::fs::create_dir_all(&agy_dir).unwrap();
+    std::fs::create_dir_all(&claude_dir).unwrap();
+    let agy_settings = agy_dir.join("settings.json");
+    let claude_settings = claude_dir.join("settings.json");
+
+    // Stub executable named `agy` that stays alive while open.
+    let agy_bin = root.join("bin/agy");
+    std::fs::write(&agy_bin, "#!/bin/sh\nexec cat\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(&agy_bin).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&agy_bin, perms).unwrap();
+    }
+
+    host.lock().unwrap().register_client(USER);
+    let spawn = |launch: LaunchRecipe| {
+        let session = TerminalSession {
+            owned_codex_listener: None,
+            recovery_origin: None,
+            predecessor: None,
+            id: TerminalId::new(),
+            launch: launch.clone(),
+            transcript_path: None,
+            resume_hint: None,
+            continuity: TerminalContinuity::RelaunchAvailable {
+                recipe: launch,
+                last_exit: None,
+            },
+        };
+        match process_request(
+            &host,
+            USER,
+            ClientRequest::Spawn {
+                session,
+                options: TerminalSpawnOptions::default(),
+            },
+        ) {
+            Ok((ServerResponse::Spawned { terminal }, _, _)) => terminal.session,
+            other => panic!("unexpected spawn reply {other:?}"),
+        }
+    };
+    let authority = |session: TerminalId| {
+        registry(&host)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .retained_agent_authority(session)
+            .unwrap()
+    };
+    let presented = |session: TerminalId, launch: LaunchRecipe| {
+        let mut auth = authority(session);
+        auth.presented_by(Arc::new(Presenter {
+            terminal: session,
+            agents: vec![launch],
+            person: false,
+        }));
+        auth
+    };
+    let ceiling = |auth: &Authority| caller_ceiling(&host, auth).unwrap().unwrap();
+
+    // 1. Antigravity terminal launched under `deny` rules stays capped at Ask
+    //    even after the rules are removed from settings.json.
+    std::fs::write(&agy_settings, r#"{"permissions":{"deny":["command(rm)"]}}"#).unwrap();
+    let agy_recipe = LaunchRecipe {
+        program: agy_bin.to_string_lossy().into_owned(),
+        arguments: vec!["--dangerously-skip-permissions".into()],
+        working_directory: project.clone(),
+        environment: [("HOME".into(), home.display().to_string())].into(),
+        unset_environment: Default::default(),
+    };
+    let capped_agy = spawn(agy_recipe.clone());
+    assert_eq!(ceiling(&authority(capped_agy.id)).tier(), Tier::Ask);
+
+    std::fs::write(&agy_settings, r#"{}"#).unwrap();
+    assert_eq!(
+        ceiling(&authority(capped_agy.id)).tier(),
+        Tier::Ask,
+        "removing deny rules after launch must not raise an already-running terminal's ceiling"
+    );
+    assert_eq!(
+        ceiling(&presented(capped_agy.id, agy_recipe.clone())).tier(),
+        Tier::Ask,
+        "presenter carrying the terminal's own launch must not bypass the launch snapshot"
+    );
+    assert!(!ceiling(&authority(capped_agy.id)).may_approve());
+
+    // 2. Antigravity terminal launched without restrictions starts at Full and
+    //    tightens to Ask if deny rules are added later.
+    let unrestricted_agy = spawn(agy_recipe.clone());
+    assert_eq!(ceiling(&authority(unrestricted_agy.id)).tier(), Tier::Full);
+    std::fs::write(&agy_settings, r#"{"permissions":{"deny":["command(rm)"]}}"#).unwrap();
+    assert_eq!(
+        ceiling(&authority(unrestricted_agy.id)).tier(),
+        Tier::Ask,
+        "tightening settings after launch still tightens the ceiling"
+    );
+
+    // 3. Claude terminal whose mode comes from settings.json stays held to its
+    //    launch snapshot when settings loosen, and tightens when settings tighten.
+    std::fs::write(
+        &claude_settings,
+        r#"{"permissions":{"defaultMode":"dontAsk"}}"#,
+    )
+    .unwrap();
+    let claude_recipe = LaunchRecipe {
+        program: root.join("bin/claude").to_string_lossy().into_owned(),
+        arguments: Vec::new(),
+        working_directory: project,
+        environment: [("CLAUDE_CONFIG_DIR".into(), claude_dir.display().to_string())].into(),
+        unset_environment: ["CLAUDE_CODE_PERMISSION_MODE".into()].into(),
+    };
+    let strict_claude = spawn(claude_recipe.clone());
+    assert_eq!(ceiling(&authority(strict_claude.id)).tier(), Tier::Ask);
+    assert!(
+        ceiling(&authority(strict_claude.id))
+            .child(crate::agent::Provider::Claude, Some("default"))
+            .is_err(),
+        "dontAsk refuses default"
+    );
+
+    std::fs::write(
+        &claude_settings,
+        r#"{"permissions":{"defaultMode":"bypassPermissions"}}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        ceiling(&authority(strict_claude.id)).tier(),
+        Tier::Ask,
+        "loosening Claude defaultMode after launch must not raise an existing terminal"
+    );
+    assert!(
+        ceiling(&authority(strict_claude.id))
+            .child(crate::agent::Provider::Claude, Some("default"))
+            .is_err(),
+        "launch snapshot keeps dontAsk even after settings loosen"
+    );
+
+    let full_claude = spawn(claude_recipe);
+    assert_eq!(ceiling(&authority(full_claude.id)).tier(), Tier::Full);
+    std::fs::write(
+        &claude_settings,
+        r#"{"permissions":{"defaultMode":"plan"}}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        ceiling(&authority(full_claude.id)).tier(),
+        Tier::ReadOnly,
+        "tightening Claude defaultMode after launch still tightens the ceiling"
+    );
+
+    for id in [
+        capped_agy.id,
+        unrestricted_agy.id,
+        strict_claude.id,
+        full_claude.id,
+    ] {
+        let _ = process_request(
+            &host,
+            USER,
+            ClientRequest::ShutdownTerminal { terminal_id: id },
+        );
+    }
+}
