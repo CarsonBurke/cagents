@@ -19,7 +19,7 @@ use std::{
 
 use cagents_browser::{
     protocol::{self as wire, DownloadDecision, DownloadState, Event, PaneId, Request, Size},
-    transport::Channel,
+    transport::{self, Channel},
 };
 
 const ZIP: &[u8] = b"PK\x03\x04 a zip archive, or its start";
@@ -144,7 +144,7 @@ impl Host {
         ));
         let _ = std::fs::remove_dir_all(&profile);
         let (ours, theirs) = Channel::pair().unwrap();
-        let theirs: std::os::fd::OwnedFd = theirs.into();
+        let theirs = transport::above_stdio(theirs.into()).unwrap();
         let number = theirs.as_raw_fd();
         let mut command = Command::new(env!("CARGO_BIN_EXE_cagents-browser"));
         command

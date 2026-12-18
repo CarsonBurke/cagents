@@ -295,7 +295,7 @@ impl Host {
                 .map_err(|error| format!("Couldn't protect {}: {error}", profile.display()))?;
         }
         let (ours, theirs) = Channel::pair().map_err(|error| error.to_string())?;
-        let theirs: OwnedFd = theirs.into();
+        let theirs = transport::above_stdio(theirs.into()).map_err(|error| error.to_string())?;
         let inherited = theirs.as_raw_fd();
         let mut command = Command::new(&program);
         command

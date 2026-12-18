@@ -22,7 +22,7 @@ use std::{
 use cagents_browser::{
     cookies::{self, Cookie, SameSite},
     protocol::{self as wire, Event, ImportOffer, ImportOutcome, PaneId, Request, Size},
-    transport::Channel,
+    transport::{self, Channel},
 };
 use zeroize::Zeroizing;
 
@@ -35,7 +35,7 @@ struct Host {
 impl Host {
     fn start(profile: &Path) -> Self {
         let (ours, theirs) = Channel::pair().unwrap();
-        let theirs: std::os::fd::OwnedFd = theirs.into();
+        let theirs = transport::above_stdio(theirs.into()).unwrap();
         let number = theirs.as_raw_fd();
         let output = profile.with_extension("stderr");
         let mut command = Command::new(env!("CARGO_BIN_EXE_cagents-browser"));

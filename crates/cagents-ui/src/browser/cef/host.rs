@@ -16,7 +16,7 @@ use std::{
 use cagents::companion::Product;
 use cagents_browser::{
     protocol::{self as wire, Event, Request},
-    transport::{Channel, Received},
+    transport::{Channel, Received, above_stdio},
 };
 
 /// How long the host may take to close its browsers once asked to stop,
@@ -72,18 +72,6 @@ fn devtools_pipe() -> io::Result<(DevtoolsPipe, HostEnds)> {
             writes: above_stdio(browser_writes)?,
         },
     ))
-}
-
-/// `fd`, moved to a number of 10 or more, still close-on-exec.
-fn above_stdio(fd: OwnedFd) -> io::Result<OwnedFd> {
-    // SAFETY: duplicating a descriptor this owns; the original closes when
-    // `fd` drops.
-    let moved = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 10) };
-    if moved == -1 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: fcntl just returned a new descriptor nothing else owns.
-    Ok(unsafe { OwnedFd::from_raw_fd(moved) })
 }
 
 impl Host {

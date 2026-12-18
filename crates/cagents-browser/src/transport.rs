@@ -208,6 +208,12 @@ impl From<Channel> for OwnedFd {
     }
 }
 
+/// `fd`, moved to a descriptor number of 10 or more, still close-on-exec, so
+/// it stays clear of the standard streams and the DevTools pipe (3 and 4).
+pub fn above_stdio(fd: OwnedFd) -> io::Result<OwnedFd> {
+    Ok(rustix::io::fcntl_dupfd_cloexec(&fd, 10)?)
+}
+
 /// Text too long for a message, in a memfd sealed against change, to attach
 /// to one.
 pub fn sealed_text(text: &str) -> io::Result<OwnedFd> {
@@ -363,6 +369,31 @@ mod tests {
         // SAFETY: a number above any descriptor limit is never open, so it
         // is refused before anything is owned.
         assert!(unsafe { Channel::inherited(i32::MAX) }.is_err());
+    }
+
+    #[test]
+    fn above_stdio_moves_descriptor_past_stdio_and_keeps_cloexec() {
+        use std::os::fd::AsRawFd;
+
+        let (ui, host) = Channel::pair().unwrap();
+        let moved = above_stdio(host.into()).unwrap();
+        assert!(
+            moved.as_raw_fd() >= 10,
+            "moved descriptor {} must be >= 10",
+            moved.as_raw_fd()
+        );
+        assert!(
+            rustix::io::fcntl_getfd(&moved)
+                .unwrap()
+                .contains(rustix::io::FdFlags::CLOEXEC),
+            "moved descriptor must remain close-on-exec"
+        );
+        let host = Channel::from_fd(moved);
+        ui.send(&Request::Ping { serial: 7 }, &[]).unwrap();
+        assert_eq!(
+            host.recv::<Request>().unwrap().unwrap().message,
+            Request::Ping { serial: 7 }
+        );
     }
 
     #[test]
