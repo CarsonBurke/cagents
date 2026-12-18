@@ -457,6 +457,7 @@ impl Codex {
                     if fresh {
                         self.cursor = None;
                         self.history_initialized = false;
+                        self.received_live_plan = false;
                     }
                     self.thread = Some(id.into());
                     self.attached = true;
@@ -2034,9 +2035,12 @@ impl Codex {
                 self.turn_diff(turn).diff = string(params, "diff")?.into();
                 self.show_turn_diff(turn, &mut step);
             }
-            "turn/plan/updated" => step.events.push(Event::Plan {
-                steps: plan_steps(&params["plan"]),
-            }),
+            "turn/plan/updated" => {
+                self.received_live_plan = true;
+                step.events.push(Event::Plan {
+                    steps: plan_steps(&params["plan"]),
+                });
+            }
             "thread/queue/changed" => self.read_queue(&mut step)?,
             // The catalog is a cache the server watches for itself, so a
             // change notification is an invalidation and nothing more.

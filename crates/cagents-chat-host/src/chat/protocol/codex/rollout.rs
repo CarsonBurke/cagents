@@ -759,6 +759,138 @@ pub(super) fn opening_title(home: &Path, id: &str) -> Option<crate::chat::Openin
     }
 }
 
+/// Tail window scanned for the latest `update_plan` call when a rollout is large.
+const PLAN_TAIL_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Recovers the last plan published in a Codex rollout for `id`, if one was
+/// recorded. Used when reopening or resuming a conversation so the pinned
+/// plan card matches what Codex last published before the session closed.
+pub(super) fn latest_plan(home: &Path, id: &str) -> Option<Vec<crate::chat::PlanStep>> {
+    let path = crate::agent::codex_rollout(home, id)
+        .or_else(|_| crate::agent::codex_archived_rollout(home, id))
+        .ok()?;
+    latest_plan_at(&path, Some(id))
+}
+
+pub(super) fn latest_plan_at(
+    path: &Path,
+    expected_id: Option<&str>,
+) -> Option<Vec<crate::chat::PlanStep>> {
+    use std::io::Seek;
+
+    let (mut file, metadata) = open(path).ok()?;
+    let len = metadata.len();
+    // Verify `session_meta` at the start of the file before jumping into the tail.
+    let mut reader = BufReader::new(file.try_clone().ok()?.take(len.min(OPENING_BYTES)));
+    let mut line = Vec::new();
+    let mut exact = expected_id.is_none();
+    if let Some(expected) = expected_id {
+        loop {
+            line.clear();
+            let read = (&mut reader)
+                .take(OPENING_RECORD_BYTES)
+                .read_until(b'\n', &mut line)
+                .ok()?;
+            if read == 0 {
+                return None;
+            }
+            if !line.ends_with(b"\n") {
+                reader.skip_until(b'\n').ok()?;
+                continue;
+            }
+            if !line
+                .windows(b"\"session_meta\"".len())
+                .any(|w| w == b"\"session_meta\"")
+            {
+                continue;
+            }
+            let Ok(record) = serde_json::from_slice::<Value>(&line) else {
+                continue;
+            };
+            if record["type"] == "session_meta" {
+                if record["payload"]["id"].as_str() != Some(expected) {
+                    return None;
+                }
+                exact = true;
+                break;
+            }
+        }
+    }
+    if !exact {
+        return None;
+    }
+
+    let start = len.saturating_sub(PLAN_TAIL_BYTES);
+    file.seek(std::io::SeekFrom::Start(start)).ok()?;
+    let mut scan = BufReader::new(file.take(len - start));
+    if start > 0 {
+        // Skip the partial first line when seeking into the middle of a large file.
+        scan.skip_until(b'\n').ok()?;
+    }
+
+    let mut latest = None;
+    loop {
+        line.clear();
+        let read = (&mut scan)
+            .take(OPENING_RECORD_BYTES)
+            .read_until(b'\n', &mut line)
+            .ok()?;
+        if read == 0 {
+            return latest;
+        }
+        if !line.ends_with(b"\n") && read as u64 >= OPENING_RECORD_BYTES {
+            scan.skip_until(b'\n').ok()?;
+            continue;
+        }
+        if ![b"\"update_plan\"".as_slice(), b"\"plan_update\"".as_slice()]
+            .iter()
+            .any(|needle| line.windows(needle.len()).any(|w| w == *needle))
+        {
+            continue;
+        }
+        let Ok(record) = serde_json::from_slice::<Value>(&line) else {
+            continue;
+        };
+        if let Some(steps) = plan_from_record(&record) {
+            latest = Some(steps);
+        }
+    }
+}
+
+fn plan_from_record(record: &Value) -> Option<Vec<crate::chat::PlanStep>> {
+    let payload = &record["payload"];
+    match (record["type"].as_str(), payload["type"].as_str()) {
+        (Some("response_item"), Some("function_call"))
+            if payload["name"].as_str() == Some("update_plan") =>
+        {
+            let parsed = match &payload["arguments"] {
+                Value::String(raw) => serde_json::from_str::<Value>(raw).ok()?,
+                other => other.clone(),
+            };
+            extract_explicit_plan(&parsed)
+        }
+        (Some("response_item"), Some("custom_tool_call"))
+            if payload["name"].as_str() == Some("update_plan") =>
+        {
+            let parsed = match &payload["input"] {
+                Value::String(raw) => serde_json::from_str::<Value>(raw).ok()?,
+                other => other.clone(),
+            };
+            extract_explicit_plan(&parsed)
+        }
+        (Some("event_msg"), Some("plan_update")) => extract_explicit_plan(payload),
+        _ => None,
+    }
+}
+
+fn extract_explicit_plan(value: &Value) -> Option<Vec<crate::chat::PlanStep>> {
+    if value.is_array() || value["plan"].is_array() || value["steps"].is_array() {
+        Some(super::plan_steps(value))
+    } else {
+        None
+    }
+}
+
 /// Parses rollout lines in one pass. A line Codex is still writing, or one
 /// this version does not understand, is skipped rather than failing the
 /// conversation.
@@ -2371,5 +2503,72 @@ mod tests {
         );
         assert!(matches!(&items[3].content, ItemContent::Tool { output, .. }
             if output == "plan result"));
+    }
+
+    #[test]
+    fn latest_plan_recovers_last_update_plan_call_and_respects_clearing() {
+        use crate::chat::{PlanState, PlanStep};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rollout-plan.jsonl");
+        let content = lines(&[
+            json!({"type":"session_meta","payload":{"id":"thread-plan"}}),
+            json!({"type":"response_item","payload":{
+                "type":"function_call",
+                "call_id":"p1",
+                "name":"update_plan",
+                "arguments":serde_json::to_string(&json!({
+                    "plan":[
+                        {"step":"Inspect parser","status":"in_progress"},
+                        {"step":"Write test","status":"pending"}
+                    ]
+                })).unwrap()
+            }}),
+            json!({"type":"response_item","payload":{
+                "type":"custom_tool_call",
+                "call_id":"p2",
+                "name":"update_plan",
+                "input":serde_json::to_string(&json!({
+                    "plan":[
+                        {"step":"Inspect parser","status":"completed"},
+                        {"step":"Write test","status":"in_progress"}
+                    ]
+                })).unwrap()
+            }}),
+        ]);
+        std::fs::write(&path, content).unwrap();
+
+        assert_eq!(latest_plan_at(&path, Some("wrong-thread")), None);
+        assert_eq!(
+            latest_plan_at(&path, Some("thread-plan")),
+            Some(vec![
+                PlanStep {
+                    text: "Inspect parser".into(),
+                    status: PlanState::Done,
+                },
+                PlanStep {
+                    text: "Write test".into(),
+                    status: PlanState::Active,
+                },
+            ])
+        );
+
+        let cleared = lines(&[
+            json!({"type":"session_meta","payload":{"id":"thread-plan"}}),
+            json!({"type":"response_item","payload":{
+                "type":"function_call",
+                "call_id":"p1",
+                "name":"update_plan",
+                "arguments":"{\"plan\":[{\"step\":\"Old\",\"status\":\"in_progress\"}]}"
+            }}),
+            json!({"type":"response_item","payload":{
+                "type":"function_call",
+                "call_id":"p2",
+                "name":"update_plan",
+                "arguments":"{\"plan\":[]}"
+            }}),
+        ]);
+        std::fs::write(&path, cleared).unwrap();
+        assert_eq!(latest_plan_at(&path, Some("thread-plan")), Some(Vec::new()));
     }
 }

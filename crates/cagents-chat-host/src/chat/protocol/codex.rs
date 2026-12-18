@@ -360,18 +360,22 @@ pub(super) fn create_history_for_start(
         .or_else(|error| crate::agent::codex_archived_rollout(&home, id).map_err(|_| error))
         .map_err(super::SetupError::Unavailable)?;
     let items = rollout::read(&path).map_err(super::SetupError::Unavailable)?;
+    let mut events = vec![Event::History {
+        items,
+        has_earlier: false,
+        unfetched: None,
+    }];
+    if let Some(steps) = rollout::latest_plan_at(&path, Some(id))
+        && !steps.is_empty()
+    {
+        events.push(Event::Plan { steps });
+    }
+    events.push(Event::ReadOnlyHistory {
+        reason: "This automation run has finished.".into(),
+    });
+    events.push(Event::Exited { code: None });
     let initial = Step {
-        events: vec![
-            Event::History {
-                items,
-                has_earlier: false,
-                unfetched: None,
-            },
-            Event::ReadOnlyHistory {
-                reason: "This automation run has finished.".into(),
-            },
-            Event::Exited { code: None },
-        ],
+        events,
         ..Step::default()
     };
     let mut spec = ProcessSpec::from(&launch.recipe);
@@ -693,6 +697,7 @@ fn create_inner(
             courier_refused_turn: None,
             cursor: None,
             history_initialized: false,
+            received_live_plan: false,
             history_loading: false,
             history_refresh: false,
             queue_available: true,
@@ -1216,6 +1221,7 @@ struct Codex {
     courier_refused_turn: Option<String>,
     cursor: Option<String>,
     history_initialized: bool,
+    received_live_plan: bool,
     history_loading: bool,
     history_refresh: bool,
     queue_available: bool,
