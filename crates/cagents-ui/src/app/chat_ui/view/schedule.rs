@@ -17,6 +17,9 @@ use chat::{Schedule, ScheduledJob, Wakeup};
 
 /// The footer control that opens the inspector on what is scheduled.
 pub(in crate::app::chat_ui) const SCHEDULE_CONTROL: &str = "chat-schedule";
+/// The closing line's inline control ("runs again at …") that opens the
+/// inspector's Scheduled section.
+pub(in crate::app::chat_ui) const CLOSING_SCHEDULE_CONTROL: &str = "chat-closing-schedule";
 
 /// The most of a scheduled prompt a row shows.
 const PROMPT_CHARS: usize = 160;
@@ -333,10 +336,18 @@ pub(in crate::app::chat_ui) fn stop_prompt(
     now: u64,
 ) -> Option<String> {
     let job = |job: &ScheduledJob| {
-        let runs = if job.recurring && !job.description.is_empty() {
-            format!("that runs {}", lower_first(&job.description))
-        } else if job.recurring {
-            format!("that runs on `{}`", job.cron)
+        let runs = if job.recurring {
+            if let Some(words) = crate::automations::schedule::cadence(&job.cron) {
+                format!("that runs {}", lower_cadence(&words))
+            } else {
+                let described = job.description.trim();
+                let bare = described.split_whitespace().eq(job.cron.split_whitespace());
+                if !described.is_empty() && !bare {
+                    format!("that runs {}", lower_cadence(described))
+                } else {
+                    format!("that runs on `{}`", job.cron)
+                }
+            }
         } else {
             match job.next_at {
                 Some(at) => format!("set to run once at {}", when(at, now)),
@@ -374,6 +385,18 @@ fn lower_first(text: &str) -> String {
         .next()
         .map(|first| first.to_lowercase().chain(chars).collect())
         .unwrap_or_default()
+}
+
+/// Lowercases sentence-leading cadence words (`Every …`, `Weekdays …`,
+/// `Weekends …`, `Monthly …`, `On …`) while keeping proper nouns such as
+/// weekday abbreviations (`Mon, Wed and Fri …`) capitalized.
+fn lower_cadence(text: &str) -> String {
+    const LEADING: [&str; 5] = ["Every ", "Weekdays ", "Weekends ", "Monthly ", "On "];
+    if LEADING.iter().any(|prefix| text.starts_with(prefix)) {
+        lower_first(text)
+    } else {
+        text.to_owned()
+    }
 }
 
 /// When something set for `at` runs, from `now`, as a row says it: "in 8
@@ -681,18 +704,23 @@ impl Runtime {
         Some(crate::interaction::tooltip_above(anchor, tip))
     }
 
-    /// The closing line's way to what its "runs again" means: a quiet
-    /// control, shown on hover beside Copy, that opens the inspector's
-    /// Scheduled section. The line offers it only while it says so.
-    pub(super) fn closing_schedule_control(&self) -> Element<'static, Message> {
-        small_icon(
-            Icon::Repeat,
-            "Show what is scheduled",
-            Action::ShowInInspector(
+    /// The closing line's way to what its "runs again" means: the words
+    /// themselves act as a quiet inline control that opens the inspector's
+    /// Scheduled section, reachable by pointer, keyboard and screen reader.
+    pub(super) fn closing_schedule_control(&self, again: String) -> Element<'static, Message> {
+        let label = design::transcript(again.replace(['\n', '\r'], " "))
+            .class(cosmic::theme::Text::Custom(design::timeline_text))
+            .wrapping(iced::widget::text::Wrapping::None);
+        let button = widget::button::custom(label)
+            .name(format!("{again}, show what is scheduled"))
+            .id(card_control_id(self.target.card, CLOSING_SCHEDULE_CONTROL))
+            .class(crate::ui_controls::control_style(false, None))
+            .padding(Padding::from([0.0, 4.0]))
+            .on_press(action(Action::ShowInInspector(
                 self.target,
                 crate::app::context_sections::Section::Scheduled,
-            ),
-        )
+            )));
+        crate::interaction::tooltip_above(button, "Show what is scheduled")
     }
 
     /// A missed run's Run now and Discard, on its row. Both act at once,
@@ -957,6 +985,12 @@ impl Runtime {
                 ),
                 (None, _) => title,
             };
+            let accessible_description = match (row.details.first(), &row.cron) {
+                (Some(cadence), Some(cron)) => Some(format!("{cadence} · {cron}")),
+                (None, Some(cron)) => Some(cron.clone()),
+                (Some(cadence), None) => Some(cadence.clone()),
+                (None, None) => None,
+            };
             let mut list_row = crate::ui_controls::list_row(None, "")
                 .label(label)
                 .icon_element(crate::ui_controls::passive_icon(
@@ -968,6 +1002,7 @@ impl Runtime {
                     design::ROW_ICON_SIZE,
                 ))
                 .name(name)
+                .description_maybe(accessible_description)
                 .id(card_control_id(
                     target.card,
                     &schedule_row_control(&row.stop),
@@ -1447,6 +1482,11 @@ mod tests {
                     description: String::new(),
                     ..job("x", true, None)
                 },
+                ScheduledJob {
+                    cron: "0 9 31 * *".into(),
+                    description: String::new(),
+                    ..job("custom", true, None)
+                },
             ],
             wakeup: Some(Wakeup {
                 at: now + MINUTE,
@@ -1457,7 +1497,19 @@ mod tests {
         let one = stop_prompt(&schedule, &ScheduleStop::Job("4cdd16d5".into()), now).unwrap();
         assert_eq!(
             one,
-            "Stop the job that runs every 10 minutes (CronDelete 4cdd16d5), and don't schedule \
+            "Stop the job that runs every 10 min (CronDelete 4cdd16d5), and don't schedule \
+             it again."
+        );
+        // Even when the provider gave no wording, a common cron reads in words
+        // while still naming the exact CronDelete ID for the agent.
+        assert_eq!(
+            stop_prompt(&schedule, &ScheduleStop::Job("x".into()), now).unwrap(),
+            "Stop the job that runs every 10 min (CronDelete x), and don't schedule it again."
+        );
+        // A custom cron with no short wording still names the raw expression.
+        assert_eq!(
+            stop_prompt(&schedule, &ScheduleStop::Job("custom".into()), now).unwrap(),
+            "Stop the job that runs on `0 9 31 * *` (CronDelete custom), and don't schedule \
              it again."
         );
         assert_eq!(
@@ -1468,8 +1520,9 @@ mod tests {
         assert_eq!(
             stop_prompt(&schedule, &ScheduleStop::All, now).unwrap(),
             "Stop everything you scheduled, and don't schedule it again: the job that runs \
-             every 10 minutes (CronDelete 4cdd16d5), the job that runs on `*/10 * * * *` \
-             (CronDelete x) and the loop's next wakeup (ScheduleWakeup with stop: true)."
+             every 10 min (CronDelete 4cdd16d5), the job that runs every 10 min (CronDelete x), \
+             the job that runs on `0 9 31 * *` (CronDelete custom) and the loop's next wakeup \
+             (ScheduleWakeup with stop: true)."
         );
         assert_eq!(
             stop_prompt(&schedule, &ScheduleStop::Job("gone".into()), now),
@@ -1949,26 +2002,30 @@ mod tests {
         assert_eq!(cadence(&loop_job, now), "Every 30 min");
         assert_eq!(cron_note(&loop_job).as_deref(), Some("Cron 17,47 * * * *"));
         assert_eq!(cadence(&with("0 9 * * 1-5", ""), now), "Weekdays at 09:00");
+        assert_eq!(
+            cadence(&with("0 9 1,15 * *", ""), now),
+            "Monthly on the 1st and 15th at 09:00"
+        );
         // Too irregular to word: the provider's own words, if it gave any
         // other than the expression, else a custom schedule.
         assert_eq!(
-            cadence(&with("0 9 1,15 * *", "Twice a month"), now),
-            "Twice a month"
+            cadence(&with("0 9 31 * *", "End of long months"), now),
+            "End of long months"
         );
         assert_eq!(
-            cadence(&with("0 9 1,15 * *", " 0 9  1,15 * * "), now),
+            cadence(&with("0 9 31 * *", " 0 9  31 * * "), now),
             CUSTOM_CADENCE
         );
-        assert_eq!(cadence(&with("0 9 1,15 * *", ""), now), CUSTOM_CADENCE);
+        assert_eq!(cadence(&with("0 9 31 * *", ""), now), CUSTOM_CADENCE);
         let rows = rows(
             &Schedule {
-                jobs: vec![with("0 9 1,15 * *", "")],
+                jobs: vec![with("0 9 31 * *", "")],
                 ..Default::default()
             },
             now,
         );
         assert_eq!(rows[0].details[0], CUSTOM_CADENCE);
-        assert_eq!(rows[0].cron.as_deref(), Some("Cron 0 9 1,15 * *"));
+        assert_eq!(rows[0].cron.as_deref(), Some("Cron 0 9 31 * *"));
         // A one-time job says when, and has no cadence to explain.
         let once = ScheduledJob {
             recurring: false,
@@ -1976,6 +2033,42 @@ mod tests {
         };
         assert!(cadence(&once, now).starts_with("Once at "));
         assert_eq!(cron_note(&once), None);
+    }
+
+    #[test]
+    fn scheduled_row_exposes_raw_cron_in_accessible_description() {
+        use super::super::test_support::{a11y_nodes, laid_out};
+        use cosmic::iced::{Size, advanced::Layout, mouse};
+
+        let now = chat::now_ms().unwrap();
+        let (mut runtime, _handle) = super::super::prepared_runtime_for_test(&[]);
+        Arc::make_mut(&mut runtime.snapshot).schedule = Schedule {
+            jobs: vec![ScheduledJob {
+                cron: "17,47 * * * *".into(),
+                description: "17,47 * * * *".into(),
+                ..job("loop", true, Some(now + 10 * MINUTE))
+            }],
+            kept: true,
+            ..Default::default()
+        };
+        let mut view = runtime.scheduled_view(now);
+        let renderer = crate::app::tests::headless_renderer();
+        let (tree, layout) = laid_out(&mut view, &renderer, Size::new(320.0, 240.0));
+        let nodes =
+            view.as_widget()
+                .a11y_nodes(Layout::new(&layout), &tree, mouse::Cursor::Unavailable);
+        let row_description = a11y_nodes(&nodes)
+            .find_map(|node| {
+                node.node()
+                    .description()
+                    .filter(|desc| desc.contains("Cron 17,47 * * * *"))
+                    .map(str::to_owned)
+            })
+            .expect("scheduled row accessible description with raw cron");
+        assert!(
+            row_description.contains("Every 30 min"),
+            "{row_description}"
+        );
     }
 
     /// A one-time job that could not run on time says since when it is due,

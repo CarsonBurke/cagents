@@ -2273,12 +2273,9 @@ fn a_turn_without_an_outcome_reads_as_unknown_not_finished() {
         Some("Finished 5 min ago".into())
     );
     assert!(runtime.unknown_outcome_notice().is_none());
-    assert_eq!(
-        runtime.closing().map(|(.., scheduled)| scheduled),
-        Some(false)
-    );
+    assert_eq!(runtime.closing().map(|(.., again)| again), Some(None));
     // A chat that runs again by itself says so, and the same reading offers
-    // its row's way to the Scheduled section.
+    // its inline `"runs again at …"` words as a direct control to Scheduled.
     Arc::make_mut(&mut runtime.snapshot).schedule = chat::Schedule {
         jobs: vec![chat::ScheduledJob {
             id: "loop".into(),
@@ -2290,12 +2287,35 @@ fn a_turn_without_an_outcome_reads_as_unknown_not_finished() {
         kept: true,
         ..Default::default()
     };
-    let (caption, _, scheduled) = runtime.closing().unwrap();
-    assert!(
-        caption.starts_with("Finished 5 min ago · runs again at "),
-        "{caption}"
+    let (caption, full, again) = runtime.closing().unwrap();
+    assert_eq!(caption, "Finished 5 min ago");
+    let again_text = again.clone().expect("inline runs-again clause");
+    assert!(again_text.starts_with("runs again at "), "{again_text}");
+    assert_eq!(
+        runtime.closing_caption().map(|(caption, _)| caption),
+        Some(format!("Finished 5 min ago · {again_text}"))
     );
-    assert!(scheduled);
+    // The closing line exposes the `"runs again at …"` control directly in its
+    // accessibility tree without requiring pointer hover.
+    {
+        use super::super::test_support::{a11y_nodes, laid_out};
+        use cosmic::iced::{Size, advanced::Layout, mouse};
+
+        let mut row = runtime.settled_turn_row(caption, full, again);
+        let renderer = crate::app::tests::headless_renderer();
+        let (tree, layout) = laid_out(&mut row, &renderer, Size::new(640.0, 80.0));
+        let nodes =
+            row.as_widget()
+                .a11y_nodes(Layout::new(&layout), &tree, mouse::Cursor::Unavailable);
+        let expected_name = format!("{again_text}, show what is scheduled");
+        assert!(
+            a11y_nodes(&nodes).any(|node| {
+                node.node().role() == iced_accessibility::accesskit::Role::Button
+                    && node.node().label() == Some(expected_name.as_str())
+            }),
+            "closing line must expose inline schedule button without hover"
+        );
+    }
 }
 
 fn unknown_turn_snapshot(stopped_by_reader: bool) -> chat::Snapshot {
@@ -2403,6 +2423,46 @@ fn a_reopened_stop_notice_exposes_its_wording_and_button_separately() {
             && node.node().label() == Some(wording.as_str())
     }));
     assert!(button_bounds(&nodes, CHECK_AND_CONTINUE_LABEL).is_some());
+    assert!(button_bounds(&nodes, "Scheduled").is_none());
+
+    // When the chat has scheduled work, the unknown-outcome notice also gives
+    // a direct route to the Scheduled section alongside Check and continue,
+    // and keeps that route even when a draft hides Check and continue.
+    Arc::make_mut(&mut runtime.snapshot).schedule = chat::Schedule {
+        jobs: vec![chat::ScheduledJob {
+            id: "loop".into(),
+            cron: "*/10 * * * *".into(),
+            recurring: true,
+            next_at: Some(chat::now_ms().unwrap() + 10 * 60_000),
+            ..Default::default()
+        }],
+        kept: true,
+        ..Default::default()
+    };
+    let mut scheduled_notice = runtime
+        .unknown_outcome_notice()
+        .expect("unknown outcome notice with schedule");
+    let (tree, layout) = laid_out(&mut scheduled_notice, &renderer, Size::new(640.0, 400.0));
+    let nodes = scheduled_notice.as_widget().a11y_nodes(
+        Layout::new(&layout),
+        &tree,
+        mouse::Cursor::Unavailable,
+    );
+    assert!(button_bounds(&nodes, CHECK_AND_CONTINUE_LABEL).is_some());
+    assert!(button_bounds(&nodes, "Scheduled").is_some());
+
+    runtime.composer = widget::text_editor::Content::with_text("Draft");
+    let mut draft_notice = runtime
+        .unknown_outcome_notice()
+        .expect("unknown outcome notice with draft and schedule");
+    let (tree, layout) = laid_out(&mut draft_notice, &renderer, Size::new(640.0, 400.0));
+    let nodes = draft_notice.as_widget().a11y_nodes(
+        Layout::new(&layout),
+        &tree,
+        mouse::Cursor::Unavailable,
+    );
+    assert!(button_bounds(&nodes, CHECK_AND_CONTINUE_LABEL).is_none());
+    assert!(button_bounds(&nodes, "Scheduled").is_some());
 }
 
 #[test]

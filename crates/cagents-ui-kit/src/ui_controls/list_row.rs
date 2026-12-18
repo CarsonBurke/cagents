@@ -30,6 +30,7 @@ pub struct ListRow<'a, Message> {
         fn(&cosmic::Theme) -> cosmic::iced::Color,
     )>,
     name: Option<Cow<'a, str>>,
+    description: Option<Cow<'a, str>>,
     id: Option<widget::Id>,
     selected: bool,
     menu: bool,
@@ -47,6 +48,7 @@ pub fn list_row<'a, Message: Clone + 'a>(
     ListRow {
         icon: icon.map(|icon| icon.handle().icon().size(design::ROW_ICON_SIZE).into()),
         name: Some(label.clone()),
+        description: None,
         label: row_label(label),
         caption: None,
         trailing: Vec::new(),
@@ -147,6 +149,19 @@ impl<'a, Message: Clone + 'a> ListRow<'a, Message> {
         self
     }
 
+    /// The row's accessible description, for secondary detail such as a raw
+    /// schedule expression that hover reveals to pointer users.
+    pub fn description(mut self, description: impl Into<Cow<'a, str>>) -> Self {
+        self.description = Some(description.into());
+        self
+    }
+
+    /// Sets the row's accessible description when `description` is `Some`.
+    pub fn description_maybe(mut self, description: Option<impl Into<Cow<'a, str>>>) -> Self {
+        self.description = description.map(Into::into);
+        self
+    }
+
     /// The row's widget ID, for moving focus to it.
     pub fn id(mut self, id: widget::Id) -> Self {
         self.id = Some(id);
@@ -191,6 +206,7 @@ impl<'a, Message: Clone + 'a> ListRow<'a, Message> {
         self,
     ) -> (
         Element<'a, Message>,
+        Option<Cow<'a, str>>,
         Option<Cow<'a, str>>,
         Option<widget::Id>,
         bool,
@@ -255,6 +271,7 @@ impl<'a, Message: Clone + 'a> ListRow<'a, Message> {
         (
             row.into(),
             self.name,
+            self.description,
             self.id,
             self.selected,
             self.on_press,
@@ -266,7 +283,7 @@ impl<'a, Message: Clone + 'a> ListRow<'a, Message> {
 impl<'a, Message: Clone + 'a> From<ListRow<'a, Message>> for Element<'a, Message> {
     fn from(row: ListRow<'a, Message>) -> Self {
         let (height, menu) = (row.height, row.menu);
-        let (content, name, id, selected, on_press, flush_actions) = row.content();
+        let (content, name, description, id, selected, on_press, flush_actions) = row.content();
         let padding = if flush_actions {
             Padding {
                 top: 0.0,
@@ -290,6 +307,9 @@ impl<'a, Message: Clone + 'a> From<ListRow<'a, Message>> for Element<'a, Message
             .on_press_maybe(on_press);
         if let Some(name) = name {
             button = button.name(name);
+        }
+        if let Some(description) = description {
+            button = button.description(description);
         }
         if let Some(id) = id {
             button = button.id(id);
