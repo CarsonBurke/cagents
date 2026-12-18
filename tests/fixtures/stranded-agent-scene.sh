@@ -48,11 +48,10 @@ cp "$here/stranded-agent-scene/turn.jsonl" "$config/fixture-frames.jsonl"
 spawned=$("$ne" cli --json agent spawn --provider claude --model haiku --surface chat \
     --repository "$fixture/home/project" --prompt 'Review the translation PRs.' 2>&1) ||
     log "spawn failed: $spawned"
-started=$(date +%s)
 # Open the conversation from its channel's row once its turn has said the
-# reviewer is waiting. A busy build host can take a minute to show it.
+# reviewer is waiting. A busy build host can take a few minutes to start it.
 opened=
-for _ in $(seq 15); do
+for _ in $(seq 50); do
     sleep 4
     "$ne" drive hover 1,1 >/dev/null 2>&1
     sleep 1
@@ -75,9 +74,10 @@ if [ -z "$opened" ]; then
     "$ne" drive observe 2>&1 | sed 's/^/   /'
     exit 1
 fi
+started=$(date +%s)
 shot stranded-waiting
-# The level empties about three seconds into the turn. Wait out two minutes'
-# grace from then, with room to spare.
+# The level empties three seconds after the turn ends, which was just seen.
+# Wait out two minutes' grace from then, with room to spare.
 remaining=$((started + 140 - $(date +%s)))
 [ "$remaining" -le 0 ] || sleep "$remaining"
 shot stranded-settled
