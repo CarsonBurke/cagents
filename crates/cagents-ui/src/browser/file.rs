@@ -40,7 +40,7 @@ pub struct ReceivedFile {
 /// Holds the cache lock through removal or expiry renewal.
 #[derive(Debug)]
 struct CacheDirectory {
-    tempdir: tempfile::TempDir,
+    tempdir: Option<tempfile::TempDir>,
     lock: File,
     handed_out: AtomicBool,
 }
@@ -62,14 +62,17 @@ impl CacheDirectory {
         let lock = File::open(tempdir.path())?;
         lock.lock_shared()?;
         Ok(Self {
-            tempdir,
+            tempdir: Some(tempdir),
             lock,
             handed_out: AtomicBool::new(false),
         })
     }
 
     fn path(&self) -> &Path {
-        self.tempdir.path()
+        self.tempdir
+            .as_ref()
+            .expect("cache directory path is only read before drop")
+            .path()
     }
 }
 
@@ -78,9 +81,19 @@ impl Drop for CacheDirectory {
         // The desktop may outlive us. Renew before releasing the lock even
         // when runtime shutdown cancels the queued cleanup.
         if *self.handed_out.get_mut() {
-            self.tempdir.disable_cleanup(true);
+            if let Some(tempdir) = self.tempdir.as_mut() {
+                tempdir.disable_cleanup(true);
+            }
             let _ = self.lock.set_modified(SystemTime::now());
+        } else {
+            // Remove the directory while still holding the shared lock.
+            drop(self.tempdir.take());
         }
+        // Release the flock explicitly rather than waiting for the last fd
+        // close: a concurrent fork() in this process duplicates the open file
+        // description until execve() closes O_CLOEXEC fds, which would keep
+        // the shared lock held after `self.lock` drops.
+        let _ = self.lock.unlock();
     }
 }
 
@@ -556,5 +569,29 @@ mod tests {
         drop(preview.begin_external_open());
         drop(runtime);
         assert_eq!(fs::read(path).unwrap(), b"%PDF-");
+    }
+
+    #[test]
+    fn releasing_a_handed_out_cache_unlocks_even_with_a_duplicated_lock_fd() {
+        use crate::browser_cache::{CACHE_LIFETIME, prune};
+
+        let root = tempfile::tempdir().unwrap();
+        let cache = root.path().join("cache");
+        let directory = CacheDirectory::create(&cache).unwrap();
+        let cache_dir = directory.path().to_path_buf();
+        let path = cache_dir.join("paper.pdf");
+        fs::write(&path, b"%PDF-").unwrap();
+        // Duplicating the lock fd shares the open file description, matching
+        // what a concurrent fork() holds until execve() closes O_CLOEXEC fds.
+        let inherited_fd = directory.lock.try_clone().unwrap();
+        directory.handed_out.store(true, Ordering::Relaxed);
+        let now = SystemTime::now();
+        drop(directory);
+
+        // Even while `inherited_fd` stays open, explicit `unlock()` released
+        // the shared flock so pruning can reclaim the expired cache entry.
+        prune(&cache, now + CACHE_LIFETIME * 2);
+        assert!(!cache_dir.exists());
+        drop(inherited_fd);
     }
 }
