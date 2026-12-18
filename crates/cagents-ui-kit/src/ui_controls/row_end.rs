@@ -358,11 +358,24 @@ impl<Message> Widget<Message, Theme, Renderer> for RowEndWidget<'_, Message> {
                 };
             }
             let revealed = self.revealed(tree);
+            let actions_live = self
+                .reveal
+                .as_ref()
+                .is_some_and(|(region, _)| region.actions_live())
+                || tree.state.downcast_ref::<State>().focused;
             tree.state.downcast_mut::<State>().revealed = revealed;
             // Hidden, the actions answer the keyboard, which reaches them only
             // through focus, but not the pointer, which presses the row.
+            // Revealed by hover, they do not take a pointer press until they
+            // have been shown for at least a frame, so a first touch tap on an
+            // unhovered row only reveals them (#8205).
             let pointer = matches!(event, Event::Mouse(_) | Event::Touch(_));
-            let to_actions = if revealed || !pointer {
+            let press = matches!(
+                event,
+                Event::Mouse(mouse::Event::ButtonPressed(_))
+                    | Event::Touch(touch::Event::FingerPressed { .. })
+            );
+            let to_actions = if !pointer || (revealed && (!press || actions_live)) {
                 cursor
             } else {
                 mouse::Cursor::Unavailable
@@ -956,6 +969,113 @@ mod tests {
         assert_eq!(
             row_fill, action_cover,
             "row fill and action cover must match while a press is held"
+        );
+    }
+
+    /// A first tap on an unhovered row arrives as a cursor move followed by a
+    /// press at the same point before any frame has drawn the revealed actions:
+    /// it must only reveal the actions without firing an action button, while a
+    /// later press after a frame draws does fire the action (#8205).
+    #[test]
+    fn first_tap_on_unhovered_row_reveals_actions_without_pressing_them() {
+        use cosmic::iced::advanced::{Renderer as _, clipboard};
+
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        enum Msg {
+            Remove,
+        }
+
+        let theme = Theme::dark();
+        let fill = RowFill {
+            ground: |_| Color::BLACK,
+            selected: false,
+        };
+        let region = Region::new();
+        let remove =
+            widget::button::custom(widget::Space::new().width(48).height(28)).on_press(Msg::Remove);
+        let mut element: Element<'_, Msg> = super::super::hover_reveal::filled_region(
+            row_end(widget::Space::new().width(40).height(12), None)
+                .height(Length::Fill)
+                .actions(remove, &region, fill),
+            &region,
+            fill,
+            0.0,
+        );
+        let mut renderer = super::super::accessibility_probe::headless_renderer();
+        let mut tree = Tree::new(element.as_widget());
+        let extent = Rectangle::with_size(Size::new(WIDTH, 40.0));
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(extent.size(), extent.size()),
+        );
+        let layout = Layout::new(&node);
+        let over_remove = Point::new(WIDTH - 16.0, 20.0);
+        let cursor = mouse::Cursor::Available(over_remove);
+        let mut clipboard = clipboard::Null;
+
+        // First tap: move + press + release at the action point on an unhovered
+        // row (no frame drawn yet) must reveal actions without firing Remove.
+        let mut messages = Vec::new();
+        for event in [
+            Event::Mouse(mouse::Event::CursorMoved {
+                position: over_remove,
+            }),
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+        ] {
+            let mut shell = Shell::new(&mut messages);
+            element.as_widget_mut().update(
+                &mut tree,
+                &event,
+                layout,
+                cursor,
+                &renderer,
+                &mut clipboard,
+                &mut shell,
+                &extent,
+            );
+        }
+        assert!(
+            messages.is_empty(),
+            "first tap on an unhovered row must not fire a hidden action: {messages:?}"
+        );
+        assert!(region.hovered(), "first tap reveals the row's actions");
+
+        // Paint one frame showing the revealed actions.
+        renderer.reset(extent);
+        element.as_widget().draw(
+            &tree,
+            &mut renderer,
+            &theme,
+            &renderer::Style::default(),
+            layout,
+            cursor,
+            &extent,
+        );
+
+        // Second tap after the actions have been shown fires Remove cleanly.
+        let mut messages = Vec::new();
+        for event in [
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+        ] {
+            let mut shell = Shell::new(&mut messages);
+            element.as_widget_mut().update(
+                &mut tree,
+                &event,
+                layout,
+                cursor,
+                &renderer,
+                &mut clipboard,
+                &mut shell,
+                &extent,
+            );
+        }
+        assert_eq!(
+            messages,
+            vec![Msg::Remove],
+            "second tap after a shown frame presses the revealed action"
         );
     }
 }
