@@ -2166,8 +2166,10 @@ impl Cagents {
                     .pane_worktree_key(target.card, &scope)
                     .map_or_else(|| self.active_folder_scope(), |key| self.folder_scope(&key));
                 if !folder {
-                    self.context_sections.workspace_view =
-                        context_sections::WorkspaceView::SourceControl;
+                    self.pane_inspectors.set_workspace_view(
+                        target.card,
+                        context_sections::WorkspaceView::SourceControl,
+                    );
                 }
                 self.context_sections.changes_shown = true;
                 return self

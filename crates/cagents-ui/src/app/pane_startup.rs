@@ -737,13 +737,17 @@ impl Cagents {
         let (card, open) = self.add_repository_card(
             key.project_id,
             key.canonical_path.clone(),
-            key.canonical_path,
+            key.canonical_path.clone(),
             None,
         );
         let inspector = self.set_pane_inspector_open(card, true);
-        let files = self.handle_context_section(context_sections::Action::Show(
-            context_sections::WorkspaceView::Files,
-        ));
+        self.pane_inspectors
+            .set_workspace_view(card, context_sections::WorkspaceView::Files);
+        let files = if self.sidebar_state.active_worktree() == Some(&key) {
+            self.reload_source_control(&key)
+        } else {
+            self.sync_inspector_sources()
+        };
         Task::batch([scope, open, inspector, files])
     }
 

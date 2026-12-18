@@ -525,13 +525,14 @@ impl Cagents {
                     // The panel still shows the plain folder it was bound to,
                     // which has no source control; the end of this update
                     // binds it to the chosen worktree and reads that.
-                    self.context_sections.workspace_view =
-                        context_sections::WorkspaceView::SourceControl;
-                    return Task::batch([show, self.save_settings_task(false)]);
+                    self.pane_inspectors
+                        .set_workspace_view(card, context_sections::WorkspaceView::SourceControl);
+                    return show;
                 }
-                let changes = self.handle_context_section(context_sections::Action::Show(
-                    context_sections::WorkspaceView::SourceControl,
-                ));
+                let changes = self.handle_context_section(context_sections::Action::ShowIn {
+                    card,
+                    view: context_sections::WorkspaceView::SourceControl,
+                });
                 Task::batch([show, changes])
             }
             Action::Copy { text, notice } => {

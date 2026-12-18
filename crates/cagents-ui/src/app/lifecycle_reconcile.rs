@@ -128,9 +128,12 @@ impl Cagents {
         synchronize_scroll: bool,
         durable_change: DurableChange,
     ) -> Task<Message> {
+        let previous_source_control = self.pane_inspectors.source_control();
         // A pane resized too narrow for its inspector closes it before it is
         // drawn squeezed.
         self.sync_pane_inspectors();
+        let inspector_source_changed =
+            self.pane_inspectors.source_control() != previous_source_control;
         let focused = self.workspace.focused();
         let offscreen_keyboard = &mut self.shared_views.automation_interaction.offscreen_keyboard;
         if *offscreen_keyboard != focused {
@@ -155,6 +158,11 @@ impl Cagents {
             Arc::make_mut(&mut self.durable).focused = focused;
         }
         let mut tasks = Vec::new();
+        if inspector_source_changed {
+            self.sync_pull_request_inspector();
+            tasks.push(self.rebind_source_control());
+            tasks.push(self.refresh_git_interest());
+        }
         // A pane the pointer only passed over is not read.
         if focus_changed {
             tasks.push(self.acknowledge_active_pane());

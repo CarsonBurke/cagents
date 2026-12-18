@@ -463,13 +463,11 @@ impl Cagents {
         }
         let worktree = key.canonical_path.clone();
         let untracked_changes = self.sidebar_state.section_expanded(PanelSection::Untracked);
+        let browse_files = self.worktree_shows_files(&key);
         let options = crate::repository::SnapshotOptions {
             untracked_changes,
-            untracked_files: untracked_changes
-                || self.workspace_view_shown() == Some(context_sections::WorkspaceView::Files),
+            untracked_files: untracked_changes || browse_files,
         };
-        let browse_files =
-            self.workspace_view_shown() == Some(context_sections::WorkspaceView::Files);
         let bound = self
             .sidebar_model
             .source_control
@@ -606,8 +604,7 @@ impl Cagents {
         }
         let worktree = key.canonical_path.clone();
         let untracked_changes = self.sidebar_state.section_expanded(PanelSection::Untracked);
-        let browse_files =
-            self.context_sections.workspace_view == context_sections::WorkspaceView::Files;
+        let browse_files = self.worktree_shows_files(&key);
         let options = crate::repository::SnapshotOptions {
             untracked_changes,
             untracked_files: untracked_changes || browse_files,
