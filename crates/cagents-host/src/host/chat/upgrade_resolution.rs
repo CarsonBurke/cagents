@@ -459,6 +459,7 @@ pub(in crate::host) fn attach(
             "Native recovery attachment changed while its snapshot was loading",
         ));
     }
+    state.sync_claude_settings_watch(grant.record.id);
     subscription.rollback = false;
     Ok(Some(response))
 }

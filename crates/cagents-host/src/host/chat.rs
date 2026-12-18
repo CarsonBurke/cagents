@@ -87,6 +87,7 @@ mod retained_receipt_collection_tests;
 #[cfg(test)]
 mod retained_resolution_tests;
 mod retained_resume;
+pub(super) mod settings_watch;
 #[cfg(test)]
 mod start_retryability_tests;
 #[cfg(test)]
@@ -919,7 +920,12 @@ fn changed_for_instance(
         state.recheck_history_readers();
     }
     let proof = state.proof_handle();
-    let HostState { chats, clients, .. } = &mut *state;
+    let HostState {
+        chats,
+        clients,
+        claude_settings,
+        ..
+    } = &mut *state;
     let Some(record) = chats.get_mut(&id) else {
         return;
     };
@@ -928,6 +934,9 @@ fn changed_for_instance(
     // must not masquerade as released work. Remote proxies publish Resident
     // metadata before this callback, so this reads no helper or transcript.
     let completed = matches!(update, Update::Observed { .. }) && record.handle.is_completed();
+    if completed && !record.handle.provider_running() {
+        claude_settings.unwatch(id);
+    }
     let released = completed && !record.handle.owns_work();
     let mobile_ended = released && !record.returning_terminal;
     let queue_ended =

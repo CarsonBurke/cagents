@@ -490,6 +490,7 @@ pub(in crate::host) fn resume_direct(
         if matches!(execution, ResumeExecution::Reopened(_)) {
             let record = state.chats.get_mut(&source.id).expect("checked exact chat");
             let (session, handle, instance) = record.subscribe(client);
+            state.sync_claude_settings_watch(source.id);
             drop(state);
             return current_session_snapshot(host, session, handle, instance);
         }
