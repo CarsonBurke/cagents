@@ -609,6 +609,9 @@ struct Client {
     /// Why the host's pages run outside Chromium's sandbox, until an open
     /// card takes it to the application.
     unsandboxed: Option<wire::Unsandboxed>,
+    /// Whether the host asked to tell the person once that cookies are stored
+    /// without the system keyring, until one of the person's cards delivers it.
+    cookies_without_keyring: bool,
 }
 
 impl Client {
@@ -630,6 +633,7 @@ impl Client {
             imports: 0,
             offer: None,
             unsandboxed: None,
+            cookies_without_keyring: false,
         };
         loop {
             client.wake.clear();
@@ -640,6 +644,7 @@ impl Client {
             client.watch_import();
             client.pass_on_offer();
             client.pass_on_unsandboxed();
+            client.pass_on_cookies_without_keyring();
             client.read_compositor();
             client.reap();
             if client.registrations.is_none() && client.cards.is_empty() {
@@ -1397,6 +1402,22 @@ impl Client {
         }
     }
 
+    /// Takes the host's one-time no-keyring notice to the first of the
+    /// person's cards with a browser (never an agent's in-memory profile).
+    fn pass_on_cookies_without_keyring(&mut self) {
+        if !self.cookies_without_keyring {
+            return;
+        }
+        if let Some(card) = self
+            .cards
+            .iter()
+            .find(|card| card.profile.is_none() && card.pane.is_some() && !card.closed)
+            && card.events.semantic(BrowserEvent::CookiesWithoutKeyring)
+        {
+            self.cookies_without_keyring = false;
+        }
+    }
+
     fn card_for(&self, pane: PaneId) -> Option<usize> {
         self.cards.iter().position(|card| card.pane == Some(pane))
     }
@@ -1535,6 +1556,10 @@ impl Client {
             }
             Event::OfferImport { reason } => {
                 self.offer = Some(*reason);
+                return;
+            }
+            Event::CookiesWithoutKeyring => {
+                self.cookies_without_keyring = true;
                 return;
             }
             Event::FrameCheck {
@@ -1894,7 +1919,8 @@ impl Client {
             | Event::Pong { .. }
             | Event::Snapshot { .. }
             | Event::CookiesImported { .. }
-            | Event::OfferImport { .. } => {}
+            | Event::OfferImport { .. }
+            | Event::CookiesWithoutKeyring => {}
         }
         for (pool, buffer) in released {
             self.send(index, |pane| Request::Released {
@@ -2440,6 +2466,7 @@ mod tests {
             imports: 7,
             offer: None,
             unsandboxed: None,
+            cookies_without_keyring: false,
         };
         let (import, answer) = pending_import();
         client.import = Some(import);

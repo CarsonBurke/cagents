@@ -381,6 +381,19 @@ pub(super) fn unsandboxed_notice(
         .with_key(NoticeKey::BrowserSandbox)
 }
 
+/// The one-time notice that the browser profile stores cookies without a
+/// system keyring (`basic`), telling the person how to enable one.
+#[cfg(target_os = "linux")]
+pub(super) fn cookies_without_keyring_notice() -> TransientNotice {
+    TransientNotice::warning("Cookies are stored without the system keyring")
+        .with_details(
+            "Set up a Secret Service keyring (with a default collection) or KWallet, then \
+             restart cagents. Your profile will move to the keyring automatically without \
+             losing your sign-ins.",
+        )
+        .with_key(NoticeKey::BrowserKeyring)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -898,5 +911,21 @@ mod tests {
             details.contains("kernel.unprivileged_userns_clone"),
             "{details}"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_no_keyring_notice_explains_how_to_enable_one() {
+        let notice = cookies_without_keyring_notice();
+        assert_eq!(notice.severity, NoticeSeverity::Warning);
+        assert_eq!(notice.key, Some(NoticeKey::BrowserKeyring));
+        assert_eq!(
+            notice.message,
+            "Cookies are stored without the system keyring"
+        );
+        let details = notice.details.as_deref().expect("actionable details");
+        assert!(details.contains("Secret Service"), "{details}");
+        assert!(details.contains("KWallet"), "{details}");
+        assert!(details.contains("restart cagents"), "{details}");
     }
 }

@@ -517,6 +517,10 @@ pub enum BrowserEvent {
     /// The browser runs its pages outside Chromium's sandbox, for this
     /// reason, and the person hasn't been told. Only CEF says so.
     Unsandboxed(cagents_browser::protocol::Unsandboxed),
+    /// The browser's profile stores cookies without the system keyring
+    /// (`basic`) and the person hasn't been told yet. Only CEF says so, and
+    /// never for agents' in-memory profiles.
+    CookiesWithoutKeyring,
     /// A download of the person's page. Only CEF has them.
     Download {
         id: DownloadId,

@@ -126,9 +126,9 @@ fn run(args: &Args, app: &mut App, channel: &Arc<Channel>) -> Result<(), String>
     };
     // The snapshot host keeps nothing on disk, so the built-in key does.
     if !snapshots {
-        let (store, offer) = password_store(&profile);
+        let (store, offer, basic_notice) = password_store(&profile);
         client::set_password_store(store);
-        import::set_profile(profile.clone(), store, offer);
+        import::set_profile(profile.clone(), store, offer, basic_notice);
     }
     if let Some(why) = unsandboxed {
         eprintln!(
@@ -199,9 +199,10 @@ fn run(args: &Args, app: &mut App, channel: &Arc<Channel>) -> Result<(), String>
 }
 
 /// The store the person's profile keeps its cookie key in this launch, as
-/// [`keyring::choose`] decides, and whether the person should be offered an
-/// import of their sign-ins.
-fn password_store(profile: &Path) -> (PasswordStore, Option<wire::ImportOffer>) {
+/// [`keyring::choose`] decides, whether the person should be offered an
+/// import of their sign-ins, and whether to tell them once that cookies are
+/// stored without the system keyring.
+fn password_store(profile: &Path) -> (PasswordStore, Option<wire::ImportOffer>, bool) {
     let mut state = ProfileState::load(profile);
     let before = state.clone();
     let kde = keyring::kde_desktop();
@@ -214,12 +215,13 @@ fn password_store(profile: &Path) -> (PasswordStore, Option<wire::ImportOffer>) 
         );
     }
     let offer = state.choose(choice);
+    let basic_notice = state.basic_keyring(choice.store);
     if state != before
         && let Err(error) = state.save(profile)
     {
         eprintln!("cagents-browser: could not save the profile's state: {error}");
     }
-    (choice.store, offer)
+    (choice.store, offer, basic_notice)
 }
 
 /// Records in the profile whether its pages run sandboxed this launch,

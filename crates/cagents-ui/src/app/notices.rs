@@ -101,6 +101,9 @@ pub(super) enum NoticeKey {
     /// Browser pages running outside Chromium's sandbox, said once.
     #[cfg(target_os = "linux")]
     BrowserSandbox,
+    /// Browser profile storing cookies without a system keyring, said once.
+    #[cfg(target_os = "linux")]
+    BrowserKeyring,
     /// Saving the reservation for this already running terminal.
     TerminalSave(CardId, TerminalId),
     /// Starting or restoring the terminal in this card.
