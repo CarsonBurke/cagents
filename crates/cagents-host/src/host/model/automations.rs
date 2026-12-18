@@ -1743,12 +1743,10 @@ impl Registry {
         automation.updated_ms = now_ms;
         write_revision(&tx, &automation, &target_identity)?;
         write_automation(&tx, &automation)?;
-        // Its project closing is what moved it, at this revision, and it
-        // is still on. One that is off was turned off by the close of the
-        // last open project, which already said so.
-        if automation.enabled {
-            automation_audit::record(&tx, &automation, LifecycleCause::ProjectClosed, None)?;
-        }
+        // Every move advances the revision and records a receipt at that
+        // revision whether the automation is on or off, without implying it
+        // was paused.
+        automation_audit::record(&tx, &automation, LifecycleCause::Moved, None)?;
         tx.commit().map_err(|error| error.to_string())?;
         Ok(automation)
     }

@@ -197,6 +197,7 @@ pub enum LifecycleCause {
     ReleaseBlocked,
     RunInterrupted,
     ReleaseRecovered,
+    Moved,
 }
 
 impl LifecycleCause {
@@ -213,7 +214,8 @@ impl LifecycleCause {
             | Self::ProjectUnavailable
             | Self::ReleaseBlocked
             | Self::RunInterrupted
-            | Self::ReleaseRecovered => LifecycleActor::System,
+            | Self::ReleaseRecovered
+            | Self::Moved => LifecycleActor::System,
         }
     }
 
@@ -237,7 +239,8 @@ impl LifecycleCause {
             | Self::Disabled
             | Self::Removed
             | Self::PrecheckRecovered
-            | Self::ReleaseRecovered => None,
+            | Self::ReleaseRecovered
+            | Self::Moved => None,
         }
     }
 
@@ -257,6 +260,7 @@ impl LifecycleCause {
             Self::ReleaseBlocked => "Session cleanup blocked",
             Self::RunInterrupted => "Run interrupted",
             Self::ReleaseRecovered => "Session cleanup recovered",
+            Self::Moved => "Moved to another project",
         }
     }
 }
