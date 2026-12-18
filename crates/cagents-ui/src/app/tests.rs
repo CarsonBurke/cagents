@@ -5299,10 +5299,11 @@ fn new_editor_in_a_narrow_pane_lists_its_files_over_it_until_one_is_picked() {
 }
 
 /// Where New terminal's directory is in no listed worktree, the editor
-/// opens on the worktree the sidebar shows, and the palette offers New
-/// editor, unbound, only while there is one to open on.
+/// opens on the worktree the sidebar shows, or, with no worktree shown and
+/// one project open, on that project's main checkout. The palette offers
+/// New editor, unbound, only while there is one to open on.
 #[test]
-fn new_editor_falls_back_to_the_sidebar_worktree_and_is_offered_only_with_one() {
+fn new_editor_falls_back_to_the_sidebar_worktree_or_the_only_project() {
     let mut app = context_inspector_test_app(true);
     let opener = app.workspace.focused().unwrap();
     assert!(app.settings.keyboard_shortcuts.new_editor.is_empty());
@@ -5321,13 +5322,37 @@ fn new_editor_falls_back_to_the_sidebar_worktree_and_is_offered_only_with_one() 
     };
     assert!(!offered(&mut app), "nothing to open on, so not offered");
 
-    let (_, main, _) = editor_scope_project(&mut app);
-    assert_eq!(
-        app.editor_unavailable_reason(),
-        "Select a worktree in the sidebar to browse its files"
-    );
     app.terminal_working_directories
         .insert(opener, "/elsewhere".into());
+    let (_, main, _) = editor_scope_project(&mut app);
+    assert_eq!(
+        app.editor_worktree().map(|key| key.canonical_path),
+        Some(main.clone()),
+        "a lone project with no channel open still has files to browse"
+    );
+    assert!(offered(&mut app));
+
+    // With two projects and none shown, which one is the person's to say.
+    let other = ProjectId::new();
+    app.sidebar_model.projects.push(SidebarProject::new(
+        other,
+        RepositoryId::new(),
+        "other".into(),
+        PathBuf::from("/other"),
+        vec![SidebarWorktree::from_durable(
+            WorktreeId::new(),
+            PathBuf::from("/other"),
+            Some("main".into()),
+        )],
+        Vec::new(),
+    ));
+    assert_eq!(app.editor_worktree(), None);
+    assert_eq!(
+        app.editor_unavailable_reason(),
+        "Open a channel in the project you want to browse"
+    );
+    assert!(!offered(&mut app));
+
     assert!(app.sidebar_state.sync_active_worktree(
         &app.sidebar_model,
         &SidebarFocus::Repository {

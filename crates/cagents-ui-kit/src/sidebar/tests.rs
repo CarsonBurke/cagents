@@ -18123,4 +18123,13 @@ fn worktree_holding_names_the_deepest_listed_worktree_or_folder() {
         "a prefix of a name is not a parent"
     );
     assert!(held("/elsewhere").is_none());
+
+    // The main checkout stands for a Git project, the folder for a folder.
+    let main = model.project(repo).unwrap().main_key().unwrap();
+    assert_eq!(main.canonical_path, PathBuf::from("/repo"));
+    assert_ne!(main.worktree_id, feature);
+    assert_eq!(
+        model.project(folder).unwrap().main_key(),
+        model.project(folder).unwrap().folder_key()
+    );
 }

@@ -1248,6 +1248,22 @@ impl SidebarProject {
         })
     }
 
+    /// The worktree that stands for the whole project: a folder itself, or
+    /// the main checkout's row once the rows are read.
+    pub fn main_key(&self) -> Option<ActiveWorktreeKey> {
+        self.folder_key().or_else(|| {
+            let folder = self.folder();
+            self.worktrees
+                .iter()
+                .find(|worktree| worktree.path == folder)
+                .map(|worktree| ActiveWorktreeKey {
+                    project_id: self.id,
+                    worktree_id: worktree.id,
+                    canonical_path: worktree.path.clone(),
+                })
+        })
+    }
+
     /// Whether one of this project's worktrees has a pull request still
     /// open, whose checks and review can change without anything here
     /// noticing.

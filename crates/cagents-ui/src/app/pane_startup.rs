@@ -692,12 +692,18 @@ impl Cagents {
     }
 
     /// The worktree a new editor opens on: where New terminal would start,
-    /// when that is in a listed worktree or folder, and otherwise the one the
-    /// sidebar shows.
+    /// when that is in a listed worktree or folder, otherwise the one the
+    /// sidebar shows, and otherwise, while only one project is open, its
+    /// main checkout. The sidebar shows a worktree only while a pane in one
+    /// is focused, so a project with no channel open yet still has one.
     pub(super) fn editor_worktree(&self) -> Option<ActiveWorktreeKey> {
         self.scoped_directory()
             .and_then(|directory| self.sidebar_model.worktree_holding(&directory))
             .or_else(|| self.sidebar_state.active_worktree().cloned())
+            .or_else(|| match self.sidebar_model.projects.as_slice() {
+                [project] => project.main_key(),
+                _ => None,
+            })
     }
 
     /// What to do first when [`Self::editor_worktree`] finds none.
@@ -705,7 +711,7 @@ impl Cagents {
         if self.sidebar_model.projects.is_empty() {
             "Open a project to browse its files"
         } else {
-            "Select a worktree in the sidebar to browse its files"
+            "Open a channel in the project you want to browse"
         }
     }
 

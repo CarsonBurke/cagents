@@ -37,8 +37,9 @@ Launch **cagents** from the application menu, or run `cagents ui`.
   to the right of the focused pane. The **New tab** menu offers **New
   thread**, **Resume conversation**, **Terminal**, **Editor**, and **Browser**
   with keyboard navigation; New thread opens the model selector, and Editor
-  opens an editor pane on the worktree a new terminal would start in, with
-  its inspector showing **Files** to pick one from. **New editor** is also in
+  opens an editor pane on the worktree a new terminal would start in (with a
+  single project and no channel open, its main checkout), with its inspector
+  showing **Files** to pick one from. **New editor** is also in
   the command palette, and on the empty workspace of a worktree.
 - **Clone focused pane** (`Ctrl+Shift+D`) opens another pane of the same kind:
   terminals launch a separate process, native chats start a separate
