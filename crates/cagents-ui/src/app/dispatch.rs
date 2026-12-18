@@ -1901,6 +1901,7 @@ impl Cagents {
                     && scale_factor > 0.0
                 {
                     self.window_scale_factor = scale_factor;
+                    self.window_scale_factor_observed = true;
                     #[cfg(target_os = "linux")]
                     {
                         let surface = effective_surface_scale(scale_factor, self.settings.ui_scale);
@@ -1957,8 +1958,13 @@ impl Cagents {
                     self.window_width = size.width;
                 }
                 // Full screen hides the traffic lights, and AppKit may move
-                // them as the titlebar changes.
-                let filled = self.query_window_filled();
+                // them as the titlebar changes. Also query the display scale
+                // factor once when the window first opens (macOS/X11 emit no
+                // initial Rescaled event, #7945).
+                let filled = Task::batch([
+                    self.query_window_filled(),
+                    self.query_window_scale_factor(),
+                ]);
                 #[cfg(target_os = "macos")]
                 let filled = Task::batch([
                     filled,

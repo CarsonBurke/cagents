@@ -589,8 +589,15 @@ pub struct Cagents {
     /// Images the app stores itself being copied for another app, by
     /// digest, with the progress notice of one read from the device.
     stored_image_opens: HashMap<String, Option<TransientNotice>>,
-    /// Compositor scale, before the user's interface scale multiplier.
+    /// Display (OS/compositor) scale factor, before the user's interface scale
+    /// multiplier. Starts at `1.0` until `query_window_scale_factor` or a
+    /// native `Rescaled` event reports the window's actual display density.
     window_scale_factor: f32,
+    /// Whether the main window's display scale factor has been reported by the
+    /// windowing backend. Platforms such as macOS and X11 do not emit
+    /// `Rescaled` when a window opens on a HiDPI display, so startup and
+    /// initial open query `iced::window::scale_factor` until observed (#7945).
+    window_scale_factor_observed: bool,
     /// Starts at an estimate, because the pane density and the strip's viewport
     /// are both derived from it and the surface does not report a width until
     /// it has been mapped. The native Opened and Resized events replace it.
@@ -1651,7 +1658,6 @@ impl Application for Cagents {
             );
         }
         let activation_rx = activation_rx.unwrap_or_else(|| async_channel::unbounded().1);
-        let window_scale_factor = core.scale_factor().max(0.01);
         let settings_draft = SettingsDraft::from_settings(&settings);
         let shared_views = shared_views::State::for_workspace(&durable);
         let project_ui = project_ui::State::for_workspace(&durable, &projects);
@@ -1771,7 +1777,8 @@ impl Application for Cagents {
             device_file_opens: HashMap::new(),
             device_copies: HashMap::new(),
             stored_image_opens: HashMap::new(),
-            window_scale_factor,
+            window_scale_factor: 1.0,
+            window_scale_factor_observed: false,
             window_width: 1_600.0,
             window_height: 900.0,
             window_filled: false,
@@ -2059,6 +2066,7 @@ impl Application for Cagents {
             app.initialize_runtimes(),
             app.refill_terminal_ids(crate::device::DeviceKey::Primary),
             app.synchronize_appearance(1.0),
+            app.query_window_scale_factor(),
             app.update_update_ui(update_ui::Action::Check),
             app.update_update_ui(update_ui::Action::Poll),
             app.update_update_ui(update_ui::Action::InspectInstallation),

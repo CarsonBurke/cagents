@@ -14018,6 +14018,7 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         device_copies: Default::default(),
         stored_image_opens: Default::default(),
         window_scale_factor: 1.0,
+        window_scale_factor_observed: false,
         window_width: 1_600.0,
         window_height: 900.0,
         window_filled: false,

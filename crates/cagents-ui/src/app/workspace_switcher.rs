@@ -1514,6 +1514,19 @@ mod tests {
             (size.width, size.height)
         );
         assert_eq!(app.window_scale_factor, 1.0);
+        assert!(!app.window_scale_factor_observed);
+
+        // Once the main window's display scale factor is reported (either from
+        // the startup/Opened query or a native Rescaled event), the effective
+        // surface scale combines display scale and interface scale (#7945).
+        app.settings.ui_scale = 1.25;
+        drop(app.update(Message::WindowScaleFactorChanged(main, 2.0)));
+        assert_eq!(app.window_scale_factor, 2.0);
+        assert!(app.window_scale_factor_observed);
+        assert_eq!(
+            effective_surface_scale(app.window_scale_factor, app.settings.ui_scale),
+            2.5
+        );
 
         drop(app.cycle_workspace(
             crate::workspace::FocusDirection::Right,
