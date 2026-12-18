@@ -507,6 +507,7 @@ impl Cagents {
         let Some(dialog) = self.pull_request_dialog.take() else {
             return Task::none();
         };
+        self.pull_request_dictation_forget();
         // The draft is fenced on identity, not on liveness: a refresh
         // that completes while the dialog is open and confirms the same
         // repository has changed nothing the user authored against, so

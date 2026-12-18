@@ -223,6 +223,7 @@ impl Cagents {
         if let Some(dialog) = self.worktree_dialog.take() {
             dialog.cancel();
         } else if self.pull_request_dialog.take().is_some() {
+            self.pull_request_dictation_forget();
             self.pull_request_dialog_generation =
                 self.pull_request_dialog_generation.wrapping_add(1);
         }
@@ -659,17 +660,35 @@ impl Cagents {
             ])
             .spacing(space::XS)
             .into(),
-            widget::column::with_children(vec![
-                design::caption("Description").into(),
-                crate::ui_controls::field::editor("Pull request description", &dialog.body.0)
-                    .placeholder("Describe the change (Markdown supported)")
-                    .height(160)
-                    .on_action(Message::PullRequestBodyChanged)
-                    .on_cursor(Message::PullRequestBodyCursor)
-                    .into(),
-            ])
-            .spacing(space::XS)
-            .into(),
+            {
+                let mut description_header: Vec<Element<'_, Message>> = vec![
+                    design::caption("Description").into(),
+                    iced::widget::Space::new().width(Length::Fill).into(),
+                ];
+                if let Some(control) = self.pull_request_dictation_control() {
+                    description_header.push(control);
+                }
+                let mut description_rows: Vec<Element<'_, Message>> = vec![
+                    widget::row::with_children(description_header)
+                        .spacing(space::XS)
+                        .align_y(Alignment::Center)
+                        .into(),
+                ];
+                if let Some(strip) = self.pull_request_dictation_view() {
+                    description_rows.push(strip);
+                }
+                description_rows.push(
+                    crate::ui_controls::field::editor("Pull request description", &dialog.body.0)
+                        .placeholder("Describe the change (Markdown supported)")
+                        .height(160)
+                        .on_action(Message::PullRequestBodyChanged)
+                        .on_cursor(Message::PullRequestBodyCursor)
+                        .into(),
+                );
+                widget::column::with_children(description_rows)
+                    .spacing(space::XS)
+                    .into()
+            },
             crate::ui_controls::field::checkbox(dialog.draft)
                 .label("Create as draft")
                 .on_toggle(Message::PullRequestDraftChanged)

@@ -2412,7 +2412,11 @@ impl Cagents {
             }
             Message::PullRequestBodyChanged(action) => {
                 if let Some(dialog) = &mut self.pull_request_dialog {
+                    let is_edit = action.is_edit();
                     dialog.body.0.perform(action);
+                    if is_edit {
+                        self.pull_request_dictation_edited();
+                    }
                 }
                 Task::none()
             }
@@ -2428,6 +2432,14 @@ impl Cagents {
                 {
                     dialog.retry_confirmation = Some(confirmed);
                 }
+                Task::none()
+            }
+            Message::PullRequestDictate => self.pull_request_dictation_toggle(None),
+            Message::PullRequestDictationStop => self.pull_request_dictation_stop_active(),
+            Message::PullRequestDictationDiscard => self.pull_request_dictation_discard(),
+            Message::PullRequestDictationDownload => self.pull_request_dictation_download(),
+            Message::PullRequestDictationDismiss => {
+                self.pull_request_dictation_dismiss();
                 Task::none()
             }
             Message::SubmitPullRequest => self.submit_pull_request(crate::device::is_remote()),

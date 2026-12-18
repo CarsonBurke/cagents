@@ -453,6 +453,11 @@ pub(super) fn user_message_blocked_during_update(message: &Message) -> bool {
                 | Message::PullRequestBodyCursor(_)
                 | Message::PullRequestDraftChanged(_)
                 | Message::PullRequestRetryConfirmed(_)
+                | Message::PullRequestDictate
+                | Message::PullRequestDictationStop
+                | Message::PullRequestDictationDiscard
+                | Message::PullRequestDictationDownload
+                | Message::PullRequestDictationDismiss
                 | Message::SubmitPullRequest
                 | Message::CancelDialog
                 | Message::SelectSettingsCategory(_)

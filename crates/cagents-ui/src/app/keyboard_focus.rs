@@ -810,7 +810,9 @@ impl Cagents {
                     keyboard::Event::KeyPressed { physical_key, .. } => Some(physical_key),
                     _ => None,
                 };
-                let task = if self.workspace_inputs_blocked() {
+                let task = if self.pull_request_dialog.is_some() {
+                    self.pull_request_dictation_toggle(held)
+                } else if self.workspace_inputs_blocked() {
                     Task::none()
                 } else {
                     self.dictate_focused(held)
