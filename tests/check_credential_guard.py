@@ -105,7 +105,7 @@ class Exceptions(unittest.TestCase):
                 self.assertIn(SIGN_IN, guard.without_muse_sign_in_record(file, source))
 
     def test_native_refresh_exception_allows_only_the_boolean_request_expression(self):
-        adapter = Path("src/chat/protocol/codex.rs")
+        adapter = Path("src/chat/protocol/codex/adapter.rs")
         probe = Path("src/account/probe.rs")
         fixture = Path("crates/cagents-host/src/host/agent_execution/account_selection.rs")
         replacement = guard.without_native_refresh_request
