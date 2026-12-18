@@ -415,10 +415,7 @@ pub enum WireTerminalEvent {
 }
 
 impl WireTerminalEvent {
-    fn serialize_for_peer<S: serde::Serializer>(
-        &self,
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
+    fn serialize_for_peer<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         if let Self::ClipboardError { message, .. } = self
             && encoding_before(TERMINAL_COPY_ERRORS)
         {
