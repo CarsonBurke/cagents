@@ -1,0 +1,1637 @@
+use super::*;
+use cagents::agent::ActivityState;
+use cagents::agent_execution::{
+    Lineage, Placement, State,
+    directory::{Delegation, Owner, Surface},
+};
+
+/// What a row adds beyond its ID, provider, state and account, most
+/// pressing first, with its title cut to [`TITLE_WIDTH`].
+fn context(
+    row: &Row<'_>,
+    length: usize,
+    projects: bool,
+    channel: Option<cagents::model::ChannelId>,
+    now: u64,
+) -> String {
+    joined(
+        &context_parts(row, length, projects, channel, now),
+        TITLE_WIDTH,
+    )
+}
+
+/// Bounds that cut nothing, for tests of what a row says.
+const WIDE: Bounds = Bounds {
+    rows: usize::MAX,
+    width: usize::MAX,
+};
+
+/// [`list_human`]'s text for `rows`, uncut.
+fn list_wide<'a>(rows: impl IntoIterator<Item = Row<'a>>, now: u64) -> String {
+    list_human(rows, None, None, None, WIDE, now).text
+}
+
+/// [`sessions_human`], uncut, as `program ls` prints it.
+fn sessions_wide(
+    directory: &Sessions,
+    placement: &BTreeMap<TerminalId, PanePlacement>,
+    program: &str,
+    now: u64,
+) -> String {
+    let listing = Listing {
+        program,
+        again: &format!("{program} ls"),
+        widened: false,
+        answerers_left_out: 0,
+    };
+    sessions_human(directory, placement, &listing, WIDE, now)
+}
+
+pub(in crate::control) fn entry() -> Entry {
+    let id = "00000000-0000-4000-8000-000000000001".parse().unwrap();
+    Entry {
+        id,
+        surface: Surface::Chat,
+        provider: Some(cagents::agent::Provider::Claude),
+        title: Some("review\n\u{1b}title".into()),
+        channel: None,
+        view_scope: Some(Placement::Worktree {
+            repository: "/fixture/.git".into(),
+            path: "/fixture/linked".into(),
+        }),
+        channel_repository: None,
+        lineage_channel: None,
+        state: ActivityState::Waiting,
+        directory: Some("/fixture/linked".into()),
+        worktree: Some("/fixture/linked".into()),
+        project: Some("/fixture/.git".into()),
+        project_name: Some("Fixture".into()),
+        delegation: Some(Delegation {
+            agent: "00000000-0000-4000-8000-000000000002".parse().unwrap(),
+            owner: Owner::User,
+            run: Some("00000000-0000-4000-8000-000000000004".parse().unwrap()),
+            run_state: Some(State::Interrupted),
+        }),
+        relation: Relation::Child,
+        lineage: Lineage("00000000-0000-4000-8000-000000000003".parse().unwrap()),
+    }
+}
+
+/// What a busy machine's daemon reports outside every open project: 150
+/// sessions across six projects, most of them idle chats whose prompt
+/// caches went cold, each titled by a long first prompt; a few working,
+/// waiting, limited, failed or exited; on eight accounts whose readings
+/// are mostly stale, one of them limited. The caller is a plain shell.
+/// `now` is an hour past the newest activity.
+pub(in crate::control) fn large_directory(now: u64) -> Sessions {
+    use cagents::agent_execution::directory::{PromptCache, TtlBasis};
+    const HOUR: u64 = 3600 * 1000;
+    let projects = [
+        "repositories",
+        "trading_bot_0",
+        "bitlearn",
+        "redact",
+        "dotfiles",
+        "notes",
+    ];
+    let accounts: Vec<SessionAccount> = (0..8)
+        .map(|index| {
+            let mut account = SessionAccount {
+                id: format!("claude/a84362d7-c93d-4130-af49-34e6fd23b5{index:02}")
+                    .parse()
+                    .unwrap(),
+                label: Some(format!("person{index}@example.com")),
+                status: Some(if index == 0 {
+                    cagents::account::UsageStatus::Limited
+                } else {
+                    cagents::account::UsageStatus::Warning
+                }),
+                ..account(if index == 0 { 0.0 } else { 0.5 }, index != 0)
+            };
+            account.remaining[0].window.resets_at = Some((now / 1000 + 3 * 86_400) as i64);
+            account
+        })
+        .collect();
+    let caller = live(Entry {
+        directory: Some("/home/person".into()),
+        ..shell("ffffffff-0000-4000-8000-000000000000", Relation::Myself)
+    });
+    let sessions = (0..150u64)
+        .map(|index| {
+            let project = projects[index as usize % projects.len()];
+            let mut session = entry();
+            session.id = format!("{index:08x}-0000-4000-8000-000000000001")
+                .parse()
+                .unwrap();
+            session.lineage = Lineage(session.id);
+            session.relation = Relation::Peer;
+            session.delegation = None;
+            session.view_scope = None;
+            session.provider = Some(if index % 3 == 0 {
+                cagents::agent::Provider::Antigravity
+            } else {
+                cagents::agent::Provider::Claude
+            });
+            session.project = Some(format!("/home/person/{project}/.git").into());
+            session.project_name = Some(project.into());
+            session.directory =
+                Some(format!("/home/person/{project}/.worktrees/task-{index}").into());
+            session.worktree = session.directory.clone();
+            session.title = Some(format!(
+                "first prompt {index}: please look into why the nightly job keeps                      failing on the integration lane and fix whatever is wrong with it"
+            ));
+            session.state = match index {
+                0..4 => ActivityState::Working,
+                4..6 => ActivityState::Question,
+                _ => ActivityState::Idle,
+            };
+            let mut member = live(session);
+            member.active_at = Some(now - HOUR - index * 7 * 60 * 1000);
+            member.account = Some(accounts[index as usize % accounts.len()].clone());
+            member.cache = Some(PromptCache {
+                requested_at: now - 2 * HOUR - index * 60 * 1000,
+                ttl_ms: HOUR,
+                basis: TtlBasis::Assumed,
+                context_tokens: 553_000,
+            });
+            match index {
+                6 => {
+                    member.limit = Some(UsageLimit {
+                        summary: "Claude weekly limit reached".into(),
+                        reset: None,
+                        resets_at: Some((now / 1000 + 5 * 3600) as i64),
+                    });
+                    member.account = Some(accounts[0].clone());
+                }
+                7 => member.failure = Some("provider exited with status 1".into()),
+                8 | 9 => member.exited = true,
+                // Long gone, however it ended, it needs no attention.
+                149 => {
+                    member.exited = true;
+                    member.failure = Some("provider exited with status 1".into());
+                }
+                _ => {}
+            }
+            member
+        })
+        .collect();
+    Sessions {
+        caller: Some(caller),
+        scope: Scope::All,
+        sessions,
+    }
+}
+
+/// The size of `text`: its lines and bytes.
+pub(in crate::control) fn size(text: &str) -> (usize, usize) {
+    (text.lines().count(), text.len())
+}
+
+/// The default listing of a busy machine fits a page: the sessions
+/// that need attention, then the most recently active, each on one line,
+/// and a line saying what it left out and how to list it.
+#[test]
+fn a_large_state_lists_in_a_bounded_page() {
+    let now = 1_800_000_000_000;
+    let directory = large_directory(now);
+    let bounds = Bounds {
+        rows: super::super::budget::DEFAULT_ROWS,
+        width: super::super::budget::LINE_WIDTH,
+    };
+    let listing = Listing {
+        program: "cagents",
+        again: "cagents ls",
+        widened: true,
+        answerers_left_out: 0,
+    };
+    let human = sessions_human(&directory, &BTreeMap::new(), &listing, bounds, now);
+    let (lines, bytes) = size(&human);
+    assert!(
+        lines <= 30 && bytes <= 3_200,
+        "{lines} lines, {bytes} bytes:\n{human}"
+    );
+    // Every line keeps to the width, the hint's too.
+    for line in human.lines() {
+        assert!(
+            unicode_width::UnicodeWidthStr::width(line) <= bounds.width,
+            "{line}"
+        );
+    }
+    let rows: Vec<&str> = human.lines().skip(1).take(bounds.rows).collect();
+    assert!(rows[0].ends_with("; me"), "{human}");
+    // Working, waiting, limited and failed sessions come first.
+    for (row, state) in rows[1..].iter().zip([
+        "waiting", "waiting", "limited", "idle", "working", "working", "working", "working",
+    ]) {
+        assert!(row.contains(&format!(" {state} ")), "{row}\n{human}");
+    }
+    // Each says what it is about, but for one whose limit takes its room.
+    assert!(
+        rows[1..]
+            .iter()
+            .all(|row| row.contains("\"first prompt") || row.contains("stopped, ")),
+        "{human}"
+    );
+    // A limited row cut short still says when it can work again.
+    assert!(
+        rows.iter()
+            .any(|row| row.contains(" limited ") && row.contains("stopped, resets in 5 hr")),
+        "{human}"
+    );
+    assert!(!human.contains("00000095"), "{human}");
+    assert!(
+        human.contains(
+            "\n+131 more sessions (idle 130, exited 1; bitlearn 22, dotfiles 22, notes 22, \
+             redact 22 and 2 more projects)\n\
+             (not run in an open project, so listing all of them)\n\n\
+             ACCOUNT              LEFT          RESETS\n\
+             person0@example.com  0% of Weekly  in 3 days\n"
+        ),
+        "{human}"
+    );
+    assert!(!human.contains("(stale)"), "{human}");
+    assert!(
+        human.ends_with(
+            "\nhint: `cagents ls --limit 0` lists them all; \
+             `cagents ls --project NAME` lists one project's;\n      \
+             `cagents transcript SESSION` reads one; \
+             `cagents send SESSION MESSAGE` messages one;\n      \
+             `cagents account list` shows what is left of every account"
+        ),
+        "{human}"
+    );
+
+    // Asked for all of them, every row is listed, each still on one line.
+    let all = sessions_human(
+        &directory,
+        &BTreeMap::new(),
+        &listing,
+        Bounds {
+            rows: usize::MAX,
+            ..bounds
+        },
+        now,
+    );
+    let listed = all
+        .lines()
+        .skip(1)
+        .take_while(|line| !line.starts_with('('))
+        .count();
+    assert_eq!(listed, 151, "{all}");
+    assert!(!all.contains(" more session"), "{all}");
+    assert!(
+        all.lines()
+            .all(|line| unicode_width::UnicodeWidthStr::width(line) <= bounds.width),
+        "{all}"
+    );
+}
+
+/// #7395: a plain shell's whole ID and long account labels leave a row's
+/// context too little room, so the labels are cut and the row still fits.
+#[test]
+fn long_account_labels_give_way_beside_a_shells_whole_id() {
+    let now = 1_800_000_000_000;
+    let mut directory = large_directory(now);
+    for member in directory.caller.iter_mut().chain(&mut directory.sessions) {
+        if let Some(account) = &mut member.account {
+            account.label = Some(format!(
+                "{}-on-a-long-label",
+                account.label.as_deref().unwrap_or("someone")
+            ));
+        }
+    }
+    let bounds = Bounds {
+        rows: usize::MAX,
+        width: super::super::budget::LINE_WIDTH,
+    };
+    let listing = Listing {
+        program: "cagents",
+        again: "cagents ls",
+        widened: true,
+        answerers_left_out: 0,
+    };
+    let human = sessions_human(&directory, &BTreeMap::new(), &listing, bounds, now);
+    assert!(
+        human.contains("ffffffff-0000-4000-8000-000000000000"),
+        "{human}"
+    );
+    for line in human.lines() {
+        assert!(
+            unicode_width::UnicodeWidthStr::width(line) <= bounds.width,
+            "{line}\n{human}"
+        );
+    }
+    // The rows and the account table name the account alike.
+    assert!(
+        human.contains("  person0@example.com-…  stopped, resets in 5 hr"),
+        "{human}"
+    );
+    assert!(
+        human.contains("\nperson0@example.com-…  0% of Weekly"),
+        "{human}"
+    );
+    // Accounts whose cut labels would read alike keep their keys, which
+    // differ early, as random ones do.
+    for member in directory.caller.iter_mut().chain(&mut directory.sessions) {
+        if let Some(account) = &mut member.account {
+            let id = account.id.as_str().to_owned();
+            account.id = format!(
+                "claude/{}0fba49-c93d-4130-af49-34e6fd23b500",
+                &id[id.len() - 2..]
+            )
+            .parse()
+            .unwrap();
+            account.label = Some("someone-with-a-long-label@example.com".into());
+        }
+    }
+    let alike = sessions_human(&directory, &BTreeMap::new(), &listing, bounds, now);
+    // Past the caller, the first sixteen rows use all eight accounts.
+    let rows: Vec<&str> = alike.lines().skip(2).take(16).collect();
+    let accounts: std::collections::BTreeSet<&str> = rows
+        .iter()
+        .map(|row| {
+            row.split("  ")
+                .map(str::trim)
+                .filter(|cell| !cell.is_empty())
+                .nth(3)
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(accounts.len(), 8, "{alike}");
+    for line in alike.lines() {
+        assert!(
+            unicode_width::UnicodeWidthStr::width(line) <= bounds.width,
+            "{line}\n{alike}"
+        );
+    }
+}
+
+/// `whoami` outside cagents and a channel's members are cut to the same
+/// page.
+#[test]
+fn whoami_and_a_channel_list_in_a_bounded_page() {
+    let now = 1_800_000_000_000;
+    let mut directory = large_directory(now);
+    let bounds = Bounds {
+        rows: super::super::budget::DEFAULT_ROWS,
+        width: super::super::budget::LINE_WIDTH,
+    };
+    directory.caller = None;
+    let peers = related(&directory);
+    let who = whoami_human(&directory, &peers, "cagents", bounds, now);
+    let (lines, bytes) = size(&who);
+    assert!(
+        lines <= 30 && bytes <= 3_200,
+        "{lines} lines, {bytes} bytes:\n{who}"
+    );
+    assert!(
+        who.contains("\n+130 more sessions (idle 129, exited 1; "),
+        "{who}"
+    );
+    assert!(
+        who.contains("hint: `cagents ls --limit 0` lists every session here; "),
+        "{who}"
+    );
+
+    let channel = "00000000-0000-4000-8000-0000000000c1".parse().unwrap();
+    let members = Members {
+        channel,
+        caller: None,
+        sessions: directory.sessions,
+    };
+    let human = members_human(&members, 0, "cagents", "cagents ls --channel", bounds, now);
+    let (lines, bytes) = size(&human);
+    assert!(
+        lines <= 30 && bytes <= 3_200,
+        "{lines} lines, {bytes} bytes:\n{human}"
+    );
+    assert!(
+        human.contains("hint: `cagents ls --channel --limit 0` lists them all; "),
+        "{human}"
+    );
+}
+
+/// A row with more to say than its line has room for keeps what matters
+/// most: its title is cut while it still reads, then its directory,
+/// activity and cache give way, in that order, then the title is cut
+/// further, and only then its project.
+#[test]
+fn a_crowded_row_gives_way_by_what_matters_least() {
+    let parts = || {
+        vec![
+            Part::Kept("stopped: limit".into()),
+            Part::Optional(Rank::Cache, "cache cold (553k tokens)".into()),
+            Part::Optional(Rank::Project, "[notes]".into()),
+            Part::Optional(Rank::Directory, "/a/long/directory".into()),
+            Part::Title("a title that goes on and on and on".into()),
+            Part::Optional(Rank::Active, "active 1 hr ago".into()),
+        ]
+    };
+    let full = joined(&parts(), TITLE_WIDTH);
+    assert_eq!(fitted(parts(), 200), full);
+    assert_eq!(
+        fitted(parts(), full.len() - 1),
+        "stopped: limit; cache cold (553k tokens); [notes]; /a/long/directory; \
+         \"a title that goes on and on and…\"; active 1 hr ago"
+    );
+    assert_eq!(
+        fitted(parts(), full.len() - 4),
+        "stopped: limit; cache cold (553k tokens); [notes]; \
+         \"a title that goes on and on and on\"; active 1 hr ago"
+    );
+    let crowded = fitted(parts(), 86);
+    assert!(
+        crowded.contains("cache cold") && !crowded.contains("active"),
+        "{crowded}"
+    );
+    assert_eq!(
+        fitted(parts(), 46),
+        "stopped: limit; [notes]; \"a title that goes…\""
+    );
+    assert_eq!(
+        fitted(parts(), 70),
+        "stopped: limit; [notes]; \"a title that goes on and on and on\""
+    );
+    assert_eq!(
+        fitted(parts(), 40),
+        "stopped: limit; \"a title that goes on…\""
+    );
+    assert!(unicode_width::UnicodeWidthStr::width(fitted(parts(), 10).as_str()) <= 10);
+}
+
+/// A session that has exited waits on nothing, however it ended; a peer
+/// in the caller's checkout comes before others idle elsewhere.
+#[test]
+fn only_live_sessions_are_held_up_and_neighbours_come_first() {
+    let mut peer = live(Entry {
+        relation: Relation::Peer,
+        delegation: None,
+        state: ActivityState::Idle,
+        ..entry()
+    });
+    assert_eq!(urgency(&peer, &|_| false), 5);
+    assert_eq!(urgency(&peer, &|_| true), 4);
+    peer.failure = Some("provider exited with status 1".into());
+    assert_eq!(urgency(&peer, &|_| false), 2);
+    peer.exited = true;
+    assert_eq!(urgency(&peer, &|_| false), 5);
+}
+
+/// #2073: a conversation no pane shows says so in both listings.
+#[test]
+fn a_session_no_pane_shows_says_so_and_how_to_show_it() {
+    let mut entry = entry();
+    entry.delegation = None;
+    entry.view_scope = None;
+    entry.relation = Relation::Peer;
+    let id = entry.id;
+    let directory = Sessions {
+        caller: None,
+        scope: Scope::All,
+        sessions: vec![live(entry)],
+    };
+    let unshown = BTreeMap::from([(id, PanePlacement::Unshown)]);
+    let listed = sessions_wide(&directory, &unshown, "cagents", 0);
+    assert!(listed.contains("no pane"), "{listed}");
+    assert!(
+        listed.contains(
+            "`cagents channel move SESSION --to CHANNEL` shows one with no pane in a channel"
+        ),
+        "{listed}"
+    );
+    assert!(!sessions_wide(&directory, &BTreeMap::new(), "cagents", 0).contains("no pane"));
+
+    let mut data = listing_json(json!({}), &directory.sessions, None, &[], 0);
+    annotate_placement(&mut data, &unshown);
+    assert_eq!(data["sessions"][0]["no_pane"], json!(true));
+    let mut data = listing_json(json!({}), &directory.sessions, None, &[], 0);
+    annotate_placement(&mut data, &BTreeMap::new());
+    assert!(data["sessions"][0].get("no_pane").is_none());
+
+    let ambiguous = BTreeMap::from([(id, PanePlacement::Ambiguous)]);
+    let listed = sessions_wide(&directory, &ambiguous, "cagents", 0);
+    assert!(listed.contains("multiple panes"), "{listed}");
+    assert!(!listed.contains("no pane"), "{listed}");
+    assert!(
+        listed.contains("channel move PANE --to CHANNEL"),
+        "{listed}"
+    );
+    annotate_placement(&mut data, &ambiguous);
+    assert_eq!(data["sessions"][0]["pane_ambiguous"], json!(true));
+    assert!(data["sessions"][0].get("no_pane").is_none());
+}
+
+#[test]
+fn a_session_with_a_cold_cache_says_so_only_where_it_matters() {
+    use cagents::agent_execution::directory::{PromptCache, TtlBasis};
+    const HOUR: u64 = 3600 * 1000;
+    let mut member = live(entry());
+    member.cache = Some(PromptCache {
+        requested_at: 0,
+        ttl_ms: HOUR,
+        basis: TtlBasis::Assumed,
+        context_tokens: 120_000,
+    });
+    let row = |member: &Member, now| context(&Row::from(member), 8, false, None, now);
+    assert!(row(&member, 2 * HOUR).starts_with("cache cold (120k tokens); "));
+    assert_eq!(
+        session_row(&member, None, Detail::Sparse, 2 * HOUR)["cache"],
+        json!({
+            "cold": true,
+            "expires_at": 3600,
+            "context_tokens": 120_000,
+            "basis": "assumed",
+        })
+    );
+    assert_eq!(session_json(&member, 2 * HOUR)["cache"]["cold"], true);
+
+    // Still warm, too little context to matter, the caller itself, or
+    // working: nothing to say.
+    let quiet = |member: &Member, now| {
+        assert!(!row(member, now).contains("cache"), "{}", row(member, now));
+        assert!(
+            session_row(member, None, Detail::Sparse, now)
+                .get("cache")
+                .is_none()
+        );
+        assert!(session_json(member, now).get("cache").is_none());
+    };
+    quiet(&member, HOUR / 2);
+    let mut small = member.clone();
+    small.cache.as_mut().unwrap().context_tokens = 4_000;
+    quiet(&small, 2 * HOUR);
+    let mut me = member.clone();
+    me.session.relation = Relation::Myself;
+    quiet(&me, 2 * HOUR);
+    let mut working = member.clone();
+    working.session.state = ActivityState::Working;
+    quiet(&working, 2 * HOUR);
+    // Selected, it is reported whatever it says.
+    assert_eq!(
+        session_row(&member, None, Detail::Complete, HOUR / 2)["cache"]["cold"],
+        false
+    );
+}
+
+pub(in crate::control) fn live(session: Entry) -> Member {
+    Member {
+        session,
+        exited: false,
+        failure: None,
+        active_at: None,
+        limit: None,
+        account: None,
+        cache: None,
+        context: None,
+        request: None,
+    }
+}
+
+#[test]
+fn a_prompt_cache_is_warm_until_it_likely_expires() {
+    use cagents::agent_execution::directory::{PromptCache, TtlBasis, Warmth};
+    let mut member = live(entry());
+    assert_eq!(member.warmth(0), Warmth::Unknown);
+    member.cache = Some(PromptCache {
+        requested_at: 1_000,
+        ttl_ms: 60_000,
+        basis: TtlBasis::Reported,
+        context_tokens: 50_000,
+    });
+    assert_eq!(member.warmth(60_999), Warmth::Warm);
+    assert_eq!(member.warmth(61_000), Warmth::Cold);
+    // Working keeps it warm; an exited session is reopened cold.
+    member.session.state = ActivityState::Working;
+    assert_eq!(member.warmth(120_000), Warmth::Warm);
+    member.exited = true;
+    assert_eq!(member.warmth(2_000), Warmth::Cold);
+}
+
+#[test]
+fn lineage_context_keeps_the_frozen_entry_wire_layout_and_reports_cli_json() {
+    use cagents::agent_execution::directory::{ChannelHome, Context};
+    let mut caller = entry();
+    let frozen = postcard::to_allocvec(&caller).unwrap();
+    let home = ChannelHome {
+        id: ChannelId::new(),
+        repository: "/fixture/.git".into(),
+    };
+    caller.lineage_channel = Some(home.clone());
+    assert_eq!(postcard::to_allocvec(&caller).unwrap(), frozen);
+    let context = Context {
+        sessions: Sessions {
+            caller: Some(live(caller)),
+            scope: Scope::All,
+            sessions: vec![],
+        },
+        lineage_channel: Some(home.clone()),
+    };
+    let bytes = postcard::to_allocvec(&context).unwrap();
+    let decoded: Context = postcard::from_bytes(&bytes).unwrap();
+    assert!(
+        decoded
+            .sessions
+            .caller
+            .as_ref()
+            .unwrap()
+            .session
+            .lineage_channel
+            .is_none()
+    );
+    let sessions = decoded.into_sessions();
+    // Its repository is the session's project, so it is not repeated.
+    assert_eq!(
+        session_row(sessions.caller.as_ref().unwrap(), None, Detail::Sparse, 0)["lineage_channel"],
+        json!({ "id": home.id })
+    );
+}
+
+#[test]
+fn listing_json_states_each_fact_once() {
+    let mut first = live(entry());
+    first.account = Some(account(0.74, false));
+    first.limit = Some(UsageLimit {
+        summary: "Claude weekly limit reached".into(),
+        reset: None,
+        resets_at: Some(3 * 3600),
+    });
+    let mut second = live(Entry {
+        id: "00000000-0000-4000-8000-000000000005".parse().unwrap(),
+        lineage: Lineage("00000000-0000-4000-8000-000000000005".parse().unwrap()),
+        relation: Relation::Peer,
+        directory: Some("/fixture/linked/src".into()),
+        view_scope: None,
+        channel: Some(ChannelId::new()),
+        channel_repository: Some("/fixture/.git".into()),
+        title: None,
+        ..entry()
+    });
+    second.account = first.account.clone();
+    second.exited = true;
+    second.active_at = Some(60_000);
+    let data = listing_json(json!({ "scope": "All" }), [&first, &second], None, &[], 0);
+    assert_eq!(
+        data,
+        json!({
+            "scope": "All",
+            "sessions": [
+                {
+                    "id": "00000000-0000-4000-8000-000000000001",
+                    "relation": "child",
+                    "provider": "claude",
+                    "state": "limited",
+                    "title": "review\n\u{1b}title",
+                    "project": "Fixture",
+                    "directory": "/fixture/linked",
+                    "worktree_view": "/fixture/linked",
+                    "lineage": "00000000-0000-4000-8000-000000000003",
+                    "agent": "00000000-0000-4000-8000-000000000002",
+                    "run": "00000000-0000-4000-8000-000000000004",
+                    "run_state": "interrupted",
+                    "account": "claude/system",
+                    "limit": {"summary": "Claude weekly limit reached", "resets_at": 3 * 3600},
+                },
+                {
+                    "id": "00000000-0000-4000-8000-000000000005",
+                    "provider": "claude",
+                    "state": "exited",
+                    "project": "Fixture",
+                    "directory": "/fixture/linked/src",
+                    "worktree": "/fixture/linked",
+                    "channel": second.session.channel,
+                    "agent": "00000000-0000-4000-8000-000000000002",
+                    "owner": "user",
+                    "run": "00000000-0000-4000-8000-000000000004",
+                    "run_state": "interrupted",
+                    "account": "claude/system",
+                    "active_at": 60,
+                },
+            ],
+            // The account both run on, once, as whole percentages.
+            "accounts": {"claude/system": {
+                "label": "work",
+                "status": "warning",
+                "windows": [{
+                    "window": "Weekly",
+                    "left_percent": 74,
+                    "resets_at": 3 * 3600,
+                    "binding": true,
+                }],
+            }},
+        })
+    );
+    // Selected fields alone, from every row, each stated in full: a
+    // listing of a channel still names it, and a peer and a chat say so.
+    let channel = second.session.channel;
+    assert_eq!(
+        listing_json(
+            json!({}),
+            [&first, &second],
+            channel,
+            &[
+                "state".into(),
+                "channel".into(),
+                "relation".into(),
+                "surface".into(),
+                "failure".into(),
+            ],
+            0,
+        ),
+        json!({"sessions": [
+            {
+                "state": "limited",
+                "channel": first.session.channel,
+                "relation": "child",
+                "surface": "chat",
+                "failure": null,
+            },
+            {
+                "state": "exited",
+                "channel": channel,
+                "relation": "peer",
+                "surface": "chat",
+                "failure": null,
+            },
+        ]})
+    );
+}
+
+fn account(remaining: f32, stale: bool) -> SessionAccount {
+    use cagents::account::{UsageStatus, UsageWindow, WindowKind, info::RemainingWindow};
+    SessionAccount {
+        id: "claude/system".parse().unwrap(),
+        label: Some("work".into()),
+        status: Some(UsageStatus::Warning),
+        remaining: vec![RemainingWindow {
+            window: UsageWindow {
+                key: "weekly".into(),
+                kind: WindowKind::Weekly,
+                label: "Weekly".into(),
+                used: 1.0 - remaining,
+                resets_at: Some(3 * 3600),
+                span_secs: None,
+                binding: true,
+            },
+            remaining_fraction: remaining,
+            reset_elapsed: false,
+        }],
+        stale,
+        observed_at: None,
+        ordinary_usage_allowed: None,
+    }
+}
+
+#[test]
+fn a_limited_session_reads_limited_with_its_reset_and_account() {
+    let mut member = live(entry());
+    member.failure = Some("Claude weekly limit reached · resets 3pm".into());
+    member.limit = Some(UsageLimit {
+        summary: "Claude weekly limit reached".into(),
+        reset: Some("3pm".into()),
+        resets_at: Some(3 * 3600),
+    });
+    member.account = Some(account(0.0, false));
+    let human = list_wide(std::iter::once(Row::from(&member)), 3600 * 1000);
+    let lines: Vec<&str> = human.lines().collect();
+    assert_eq!(
+        lines[0].split_whitespace().collect::<Vec<_>>(),
+        ["SESSION", "PROVIDER", "STATE", "ACCOUNT", "CONTEXT"]
+    );
+    let row = lines[1];
+    assert!(row.contains(" limited  work "), "{row}");
+    assert!(
+        row.contains("stopped, resets in 2 hr: Claude weekly limit reached"),
+        "{row}"
+    );
+    assert!(
+        !row.contains("failed:"),
+        "the limit already says what failed: {row}"
+    );
+    assert_eq!(
+        lines[2..],
+        [
+            "(project Fixture at /fixture)",
+            "",
+            "ACCOUNT  LEFT          RESETS",
+            "work     0% of Weekly  in 2 hr",
+        ]
+    );
+
+    let value = session_json(&member, 0);
+    assert_eq!(value["state"], "Limited");
+    assert_eq!(value["limit"]["summary"], "Claude weekly limit reached");
+    assert_eq!(value["limit"]["resets_at"], 3 * 3600);
+    assert_eq!(value["account"]["id"], "claude/system");
+    assert_eq!(value["account"]["remaining"][0]["remaining_fraction"], 0.0);
+    assert_eq!(value["id"], json!(member.session.id));
+
+    // Without a dated reading, the provider's own words date the reset.
+    member.limit.as_mut().unwrap().resets_at = None;
+    assert_eq!(
+        limit_phrase(member.limit.as_ref().unwrap(), 0),
+        "Claude weekly limit reached, resets 3pm"
+    );
+    member.limit = None;
+    let value = session_json(&member, 0);
+    assert_eq!(value["state"], "Waiting");
+    assert!(value["limit"].is_null());
+}
+
+#[test]
+fn an_account_phrase_says_when_its_reading_is_stale_or_missing() {
+    assert_eq!(
+        account_phrase(&account(0.42, true), 3600 * 1000),
+        "claude work: 42% of Weekly left, resets in 2 hr (as last read; may be out of date)"
+    );
+    let mut unknown = account(0.42, false);
+    unknown.remaining.clear();
+    unknown.label = None;
+    assert_eq!(
+        account_phrase(&unknown, 0),
+        "claude/system: allowance unknown"
+    );
+    unknown.status = Some(cagents::account::UsageStatus::NeedsLogin);
+    assert_eq!(account_phrase(&unknown, 0), "claude/system: needs sign-in");
+}
+
+/// A phrase shows a label as a listing does, after its provider: a
+/// newline or direction override in it neither ends the line nor turns
+/// what follows around, and a long one is cut.
+#[test]
+fn an_account_phrase_shows_its_label_as_a_listing_does() {
+    let mut labelled = account(0.42, false);
+    labelled.remaining.clear();
+    labelled.label = Some("team\n\u{202E}plan\u{200B}".into());
+    assert_eq!(
+        account_phrase(&labelled, 0),
+        "claude team plan: allowance unknown"
+    );
+    labelled.label = Some("Team plan shared with the design group".into());
+    assert_eq!(
+        account_phrase(&labelled, 0),
+        "claude Team plan shared with t…: allowance unknown"
+    );
+    labelled.label = Some("\u{200B} \t".into());
+    assert_eq!(
+        account_phrase(&labelled, 0),
+        "claude/system: allowance unknown"
+    );
+}
+
+/// The account table names only accounts that need attention, and
+/// none on a stale reading alone; `cagents account list` has the rest.
+#[test]
+fn only_accounts_that_need_attention_are_tabled() {
+    use cagents::account::UsageStatus;
+    let listed = |account: SessionAccount, limited: bool| {
+        let mut member = live(entry());
+        member.account = Some(account);
+        if limited {
+            member.limit = Some(UsageLimit {
+                summary: "Claude usage limit reached".into(),
+                reset: None,
+                resets_at: None,
+            });
+        }
+        let listed = list_human(
+            std::iter::once(Row::from(&member)),
+            None,
+            None,
+            None,
+            WIDE,
+            0,
+        );
+        (listed.text.contains("\nACCOUNT "), listed.accounts_left_out)
+    };
+    let with = |status, stale| SessionAccount {
+        status: Some(status),
+        ..account(0.5, stale)
+    };
+    assert_eq!(
+        listed(with(UsageStatus::Warning, false), false),
+        (true, false)
+    );
+    assert_eq!(
+        listed(with(UsageStatus::Warning, true), false),
+        (false, true)
+    );
+    assert_eq!(listed(with(UsageStatus::Ok, false), false), (false, true));
+    assert_eq!(
+        listed(with(UsageStatus::NeedsLogin, true), false),
+        (true, false)
+    );
+    assert_eq!(listed(with(UsageStatus::Ok, true), true), (true, false));
+}
+
+#[test]
+fn each_account_is_listed_once_after_the_rows_that_run_on_it() {
+    let opaque = "claude/a84362d7-c93d-4130-af49-34e6fd23b531";
+    let mut shared = account(0.06, false);
+    shared.id = opaque.parse().unwrap();
+    shared.label = None;
+    let rows: Vec<Member> = (1..=3)
+        .map(|index| {
+            let mut session = entry();
+            session.id = format!("{index}0000000-0000-4000-8000-000000000001")
+                .parse()
+                .unwrap();
+            session.delegation = None;
+            session.title = None;
+            let mut member = live(session);
+            member.account = Some(if index == 2 {
+                account(0.73, false)
+            } else {
+                shared.clone()
+            });
+            member
+        })
+        .collect();
+    let human = list_wide(rows.iter().map(Row::from), 3600 * 1000);
+    let lines: Vec<&str> = human.lines().collect();
+    assert!(
+        lines[1].starts_with("10000000  claude    waiting  a84362d7  "),
+        "{human}"
+    );
+    assert!(
+        lines[2].starts_with("20000000  claude    waiting  work      "),
+        "{human}"
+    );
+    // The table names each account as its rows do.
+    assert_eq!(
+        lines[4..],
+        [
+            "(project Fixture at /fixture)",
+            "",
+            "ACCOUNT   LEFT           RESETS",
+            "a84362d7  6% of Weekly   in 2 hr",
+            "work      73% of Weekly  in 2 hr",
+        ],
+        "{human}"
+    );
+}
+
+/// Two providers' accounts with the same key are told apart by provider
+/// wherever either is named.
+#[test]
+fn accounts_that_would_read_alike_are_named_with_their_provider() {
+    let mut claude = account(0.5, false);
+    claude.label = None;
+    let mut codex = claude.clone();
+    codex.id = "codex/system".parse().unwrap();
+    let mut other = claude.clone();
+    other.id = "codex/a84362d7-c93d-4130-af49-34e6fd23b531"
+        .parse()
+        .unwrap();
+    let names = AccountNames::of(&[&claude, &codex, &other]);
+    assert_eq!(names.name(&claude.id), "claude/system");
+    assert_eq!(names.name(&codex.id), "codex/system");
+    assert_eq!(names.name(&other.id), "a84362d7");
+}
+
+/// A label names its account, cut to a few columns; labels that would
+/// read alike keep their keys beside them, and a blank one is no label.
+#[test]
+fn a_label_names_its_account_unless_it_would_read_as_another() {
+    let with = |id: &str, label: Option<&str>| {
+        let mut account = account(0.5, false);
+        account.id = id.parse().unwrap();
+        account.label = label.map(str::to_owned);
+        account
+    };
+    let work = with("claude/a84362d7-c93d-4130-af49-34e6fd23b531", Some("work"));
+    let also = with("claude/b31315e3-0d3c-4b5e-9d6f-2f0c3f0e9a11", Some("work"));
+    let long = with(
+        "claude/c9d2a4f1-1b2c-4d3e-8f4a-5b6c7d8e9f00",
+        Some("Personal Max plan, shared with the team"),
+    );
+    let longer = with(
+        "claude/d0e1f2a3-1b2c-4d3e-8f4a-5b6c7d8e9f00",
+        Some("Personal Max plan, shared with family"),
+    );
+    let blank = with("claude/e1f2a3b4-1b2c-4d3e-8f4a-5b6c7d8e9f00", Some(" \t"));
+    let key = with(
+        "claude/f2a3b4c5-1b2c-4d3e-8f4a-5b6c7d8e9f00",
+        Some("e1f2a3b4"),
+    );
+    let system = with("claude/system", Some("work (a84362d7)"));
+    let names = AccountNames::of(&[&work, &also, &long, &longer, &blank, &key, &system]);
+    assert_eq!(names.name(&work.id), "work (a84362d7)");
+    assert_eq!(names.name(&also.id), "work (b31315e3)");
+    // Cut to fit beside the key in as many columns as a label alone.
+    assert_eq!(names.name(&long.id), "Personal Max… (c9d2a4f1)");
+    assert_eq!(names.name(&longer.id), "Personal Max… (d0e1f2a3)");
+    assert_eq!(names.name(&blank.id), "e1f2a3b4");
+    assert_eq!(names.name(&key.id), "e1f2a3b4 (f2a3b4c5)");
+    // A label that reads as another account's whole name gives way to
+    // its key.
+    assert_eq!(names.name(&system.id), "system");
+
+    let names = AccountNames::of(&[&work, &long]);
+    assert_eq!(names.name(&work.id), "work");
+    assert_eq!(names.name(&long.id), "Personal Max plan, shar…");
+
+    // Wide characters are cut by the columns they take.
+    let wide = with(
+        "claude/a84362d7-c93d-4130-af49-34e6fd23b531",
+        Some("研究チーム共有プランの長い名前"),
+    );
+    let names = AccountNames::of(&[&wide]);
+    assert_eq!(names.name(&wide.id), "研究チーム共有プランの…");
+}
+
+/// Another provider's account of the same name is told apart by its
+/// provider, not a key: `--account PROVIDER/NAME` names it.
+#[test]
+fn a_name_two_providers_share_is_told_apart_by_provider() {
+    let with = |id: &str| {
+        let mut account = account(0.5, false);
+        account.id = id.parse().unwrap();
+        account.label = Some("me@example.org".into());
+        account
+    };
+    let codex = with("codex/system");
+    let claude = with("claude/d67d88ca-dded-45f9-882c-fd5d96064159");
+    let names = AccountNames::of(&[&codex, &claude]);
+    assert_eq!(names.name(&codex.id), "me@example.org (codex)");
+    assert_eq!(names.name(&claude.id), "me@example.org (claude)");
+    let names = AccountNames::of(&[&claude]);
+    assert_eq!(names.name(&claude.id), "me@example.org");
+}
+
+/// Characters that show nothing are left out, so two labels that look
+/// alike are told apart, and whitespace reads as one space, not a gap
+/// between columns.
+#[test]
+fn a_label_is_shown_as_it_reads() {
+    let with = |id: &str, label: &str| {
+        let mut account = account(0.5, false);
+        account.id = id.parse().unwrap();
+        account.label = Some(label.to_owned());
+        account
+    };
+    let plain = with("claude/a84362d7-c93d-4130-af49-34e6fd23b531", "work");
+    let hidden = with(
+        "claude/b31315e3-0d3c-4b5e-9d6f-2f0c3f0e9a11",
+        "work\u{200B}",
+    );
+    let names = AccountNames::of(&[&plain, &hidden]);
+    assert_eq!(names.name(&plain.id), "work (a84362d7)");
+    assert_eq!(names.name(&hidden.id), "work (b31315e3)");
+    let blank = with("claude/c9d2a4f1-1b2c-4d3e-8f4a-5b6c7d8e9f00", "\u{200B}");
+    assert_eq!(AccountNames::of(&[&blank]).name(&blank.id), "c9d2a4f1");
+}
+
+#[test]
+fn a_channel_lists_how_each_member_ended_and_when_it_last_worked() {
+    let mut session = entry();
+    session.relation = Relation::Peer;
+    session.delegation = None;
+    session.view_scope = None;
+    session.title = None;
+    let channel = "00000000-0000-4000-8000-0000000000c1".parse().unwrap();
+    let exited = Member {
+        session,
+        exited: true,
+        failure: Some("Claude usage limit reached · resets 3pm".into()),
+        active_at: Some(0),
+        limit: None,
+        account: None,
+        cache: None,
+        context: None,
+        request: None,
+    };
+    let mut members = Members {
+        channel,
+        caller: None,
+        sessions: vec![exited],
+    };
+    let human = members_human(
+        &members,
+        0,
+        "cagents",
+        "cagents ls --channel",
+        WIDE,
+        12 * 60_000,
+    );
+    let row = human.lines().nth(1).unwrap();
+    assert!(row.contains(" exited "), "{row}");
+    assert!(row.contains("; active 12 min ago"), "{row}");
+    assert!(
+        row.ends_with("; failed: Claude usage limit reached · resets 3pm"),
+        "{row}"
+    );
+    assert!(!row.contains("my channel"), "{row}");
+    assert!(
+        human.ends_with(&format!(
+            "\n(project Fixture at /fixture; channel {channel})\n\
+             hint: `cagents transcript SESSION` reads one"
+        )),
+        "{human}"
+    );
+
+    let mut me = members.sessions[0].clone();
+    me.session.relation = Relation::Myself;
+    members.caller = Some(me);
+    assert!(
+        members_human(&members, 0, "cagents", "cagents ls --channel", WIDE, 0)
+            .contains(&format!("; your channel {channel})\n"))
+    );
+
+    members.caller = None;
+    members.sessions.clear();
+    assert_eq!(
+        members_human(&members, 0, "cagents", "cagents ls --channel", WIDE, 0),
+        format!("No sessions in channel {channel}")
+    );
+}
+
+/// A listing that left out sessions of automations that answer permission
+/// prompts says how many, and that `--all` lists them.
+#[test]
+fn a_listing_says_how_many_prompt_answering_sessions_it_left_out() {
+    let channel: ChannelId = "00000000-0000-4000-8000-0000000000c1".parse().unwrap();
+    let members = Members {
+        channel,
+        caller: None,
+        sessions: Vec::new(),
+    };
+    assert_eq!(
+        members_human(&members, 2, "cagents", "cagents ls --channel", WIDE, 0),
+        format!(
+            "No sessions in channel {channel}\n\
+             hint: `cagents ls --channel --all` also lists 2 permission-answering sessions"
+        )
+    );
+    let directory = |scope| Sessions {
+        caller: None,
+        scope,
+        sessions: vec![live(entry())],
+    };
+    let human = |program: &str, scope, left_out, bounds| {
+        let listing = Listing {
+            program,
+            again: &format!("{program} ls"),
+            widened: false,
+            answerers_left_out: left_out,
+        };
+        sessions_human(&directory(scope), &BTreeMap::new(), &listing, bounds, 0)
+    };
+    let hint = |human: String| human[human.find("hint:").unwrap()..].to_owned();
+    assert_eq!(
+        hint(human("cagents", Scope::All, 1, WIDE)),
+        "hint: `cagents transcript SESSION` reads one; `cagents send SESSION MESSAGE` \
+         messages one; `cagents ls --all` also lists 1 permission-answering session"
+    );
+    // The daemon serves a directory's listing as its project's, and the
+    // count is that project's, not every project's.
+    assert!(
+        hint(human("cagents", Scope::Project("/fixture".into()), 3, WIDE)).contains(
+            "`cagents ls --all` lists every project, and this project's 3 \
+             permission-answering sessions"
+        )
+    );
+    assert!(
+        !hint(human("cagents", Scope::Project("/fixture".into()), 0, WIDE))
+            .contains("permission-answering")
+    );
+
+    // At the default width every line fits, also with a device named.
+    // A hint breaks only between its steps, so a step can't: a channel's
+    // fits named in full, but not also behind a device's name.
+    let narrow = Bounds {
+        rows: usize::MAX,
+        width: 120,
+    };
+    let mut lines = vec![members_human(
+        &members,
+        12,
+        "cagents",
+        &format!("cagents ls --channel {channel}"),
+        narrow,
+        0,
+    )];
+    for program in ["cagents", "cagents --device fw16"] {
+        lines.push(human(
+            program,
+            Scope::Project("/fixture".into()),
+            12,
+            narrow,
+        ));
+        lines.push(human(program, Scope::All, 12, narrow));
+    }
+    for text in lines {
+        assert!(text.contains("12 permission-answering"), "{text}");
+        for line in text.lines() {
+            assert!(
+                unicode_width::UnicodeWidthStr::width(line) <= 120,
+                "{line:?} in\n{text}"
+            );
+        }
+    }
+}
+
+/// A daemon from before the count is read without it, and refuses only
+/// what it can't do: list a channel's prompt-answering sessions.
+#[test]
+fn an_older_daemon_is_read_without_the_count() {
+    let Err(refusal) = baseline_operation(Selection::Channel(None), true) else {
+        panic!("an older daemon can't list a channel's prompt-answering sessions");
+    };
+    assert_eq!(refusal.kind, "unsupported");
+    assert!(
+        refusal.message.ends_with("Restart cagents to update it."),
+        "{}",
+        refusal.message
+    );
+    assert!(matches!(
+        baseline_operation(Selection::Channel(None), false),
+        Ok(Operation::Members(None))
+    ));
+    assert!(matches!(
+        baseline_operation(Selection::Scope(Scope::All), true),
+        Ok(Operation::SessionsWithPlacement(Scope::All))
+    ));
+}
+
+#[test]
+fn readable_session_rows_keep_identity_and_delegation_context_without_repeating_scope() {
+    let entry = entry();
+    let before = serde_json::to_value(&entry).unwrap();
+    let member = live(entry.clone());
+    let human = list_wide(std::iter::once(Row::from(&member)), 0);
+    let lines: Vec<&str> = human.lines().collect();
+    assert_eq!(
+        lines[0].split_whitespace().collect::<Vec<_>>(),
+        ["SESSION", "PROVIDER", "STATE", "CONTEXT"]
+    );
+    // The session and its agent share eight digits, so both are shown
+    // until they differ.
+    assert_eq!(
+        lines[1],
+        "00000000-0000-4000-8000-000000000001  claude    waiting  \
+         linked; \"review  title\"; \
+         user agent 00000000-0000-4000-8000-000000000002, run outcome uncertain"
+    );
+    // The project is named once, with the checkout its directories are
+    // relative to; the view is the session's own directory.
+    assert_eq!(lines[2..], ["(project Fixture at /fixture)"]);
+    for debug in ["Some(", "None", "Interrupted", "{ ", "_ms", "lineage"] {
+        assert!(!human.contains(debug), "{human}");
+    }
+    assert!(!human.contains('\u{1b}'));
+    assert_eq!(serde_json::to_value(&entry).unwrap(), before);
+}
+
+#[test]
+fn rows_across_projects_name_their_own_and_place_directories_in_them() {
+    let mut primary = entry();
+    primary.directory = Some("/fixture".into());
+    primary.view_scope = None;
+    primary.delegation = None;
+    primary.relation = Relation::Peer;
+    primary.title = Some("x".repeat(80));
+    let mut other = primary.clone();
+    other.id = "10000000-0000-4000-8000-000000000001".parse().unwrap();
+    other.project = Some("/other/.git".into());
+    other.project_name = Some("Other".into());
+    other.directory = Some("/other/.worktrees/fix".into());
+    other.title = None;
+    other.view_scope = Some(Placement::Worktree {
+        repository: "/other/.git".into(),
+        path: "/other/.worktrees/view".into(),
+    });
+    let rows = [live(primary), live(other)];
+    let human = list_wide(rows.iter().map(Row::from), 0);
+    let lines: Vec<&str> = human.lines().collect();
+    assert_eq!(
+        lines[1],
+        format!(
+            "00000000  claude    waiting  [Fixture]; \"{}…\"",
+            "x".repeat(TITLE_WIDTH - 1)
+        )
+    );
+    // With no one root to be relative to, directories are whole.
+    assert_eq!(
+        lines[2],
+        "10000000  claude    waiting  [Other]; /other/.worktrees/fix; view /other/.worktrees/view"
+    );
+    assert_eq!(lines.len(), 3, "rows span projects, so none is named after");
+}
+
+#[test]
+fn listings_end_with_the_commands_that_follow_from_them() {
+    let mut me = live(entry());
+    me.session.relation = Relation::Myself;
+    me.session.channel = Some("00000000-0000-4000-8000-0000000000c1".parse().unwrap());
+    me.session.delegation = None;
+    let mut peer = live(entry());
+    peer.session.id = "10000000-0000-4000-8000-000000000001".parse().unwrap();
+    peer.session.relation = Relation::Peer;
+    let directory = Sessions {
+        caller: Some(me),
+        scope: Scope::Project("/fixture/.git".into()),
+        sessions: vec![peer],
+    };
+    let listed = sessions_wide(&directory, &BTreeMap::new(), "cagents", 0);
+    assert!(
+        listed.ends_with(
+            "\nhint: `cagents transcript SESSION` reads one; \
+             `cagents send SESSION MESSAGE` messages one; \
+             `cagents ls --all` lists every project"
+        ),
+        "{listed}"
+    );
+
+    let peers: Vec<&Member> = directory.sessions.iter().collect();
+    let who = whoami_human(&directory, &peers, "cagents --device fw16", WIDE, 0);
+    let rows: Vec<&str> = who.lines().skip(1).take(2).collect();
+    assert!(rows[0].contains("; me"), "{who}");
+    assert!(rows[1].starts_with("10000000"), "{who}");
+    assert!(
+        who.ends_with(
+            "\nhint: `cagents --device fw16 transcript SESSION` reads one; \
+             `cagents --device fw16 send SESSION MESSAGE` messages one; \
+             `cagents --device fw16 ls --channel` lists your channel, including ended sessions"
+        ),
+        "{who}"
+    );
+
+    // A plain shell has no conversation to read or message.
+    let mut shell = directory.sessions[0].clone();
+    shell.session.provider = None;
+    let shells = Sessions {
+        sessions: vec![shell],
+        caller: None,
+        scope: Scope::All,
+    };
+    assert!(!sessions_wide(&shells, &BTreeMap::new(), "cagents", 0).contains("hint:"));
+
+    let outside = Sessions {
+        caller: None,
+        scope: Scope::All,
+        sessions: Vec::new(),
+    };
+    // With no one else listed, nothing follows but a wider listing.
+    assert_eq!(
+        whoami_human(&outside, &[], "cagents", WIDE, 0),
+        "Not running inside a cagents session"
+    );
+    assert_eq!(
+        sessions_wide(&outside, &BTreeMap::new(), "cagents", 0),
+        "No live sessions"
+    );
+    let alone = Sessions {
+        scope: Scope::Project("/fixture/.git".into()),
+        ..outside
+    };
+    assert_eq!(
+        sessions_wide(&alone, &BTreeMap::new(), "cagents", 0),
+        "No live sessions\nhint: `cagents ls --all` lists every project"
+    );
+}
+
+/// A plain shell, as the caller or the owner of an agent. Every field
+/// but its ID, relation and surface is cleared.
+fn shell(id: &str, relation: Relation) -> Entry {
+    let id = id.parse().unwrap();
+    Entry {
+        id,
+        provider: None,
+        surface: Surface::Terminal,
+        state: ActivityState::Unknown,
+        relation,
+        delegation: None,
+        title: None,
+        directory: None,
+        worktree: None,
+        project: None,
+        project_name: None,
+        view_scope: None,
+        lineage: Lineage(id),
+        ..entry()
+    }
+}
+
+#[test]
+fn readable_sessions_empty_and_plain_shell_rows_are_explicit() {
+    assert_eq!(list_wide(std::iter::empty(), 0), "No live sessions");
+    // #5706: a terminal with no observed agent has no state, so a
+    // listing of only the calling shell has no STATE column.
+    let caller = live(shell(
+        "00000000-0000-4000-8000-000000000001",
+        Relation::Myself,
+    ));
+    assert_eq!(
+        list_wide(std::iter::once(Row::from(&caller)), 0),
+        "SESSION                               PROVIDER  CONTEXT\n\
+         00000000-0000-4000-8000-000000000001  shell     me"
+    );
+}
+
+/// The calling shell, the shell that owns an agent, and an agent of
+/// that shell whose provider has not said what it is doing.
+fn shell_and_agent() -> [Member; 3] {
+    let caller = live(shell(
+        "00000000-0000-4000-8000-000000000011",
+        Relation::Myself,
+    ));
+    let parent = live(shell(
+        "00000000-0000-4000-8000-000000000012",
+        Relation::Parent,
+    ));
+    let agent = live(Entry {
+        id: "7c0fba49-0000-4000-8000-000000000001".parse().unwrap(),
+        state: ActivityState::Unknown,
+        relation: Relation::Peer,
+        delegation: None,
+        title: None,
+        view_scope: None,
+        directory: None,
+        project: None,
+        project_name: None,
+        ..entry()
+    });
+    [caller, parent, agent]
+}
+
+/// #5706: beside agents, a live shell's STATE is `-` rather than
+/// "unknown", which is kept for an agent whose provider has not said
+/// what it is doing. An exited shell still says so.
+#[test]
+fn a_shells_state_is_blank_beside_agents() {
+    let [caller, mut parent, agent] = shell_and_agent();
+    let rows = |parent: &Member| list_wide([&caller, parent, &agent].into_iter().map(Row::from), 0);
+    assert_eq!(
+        rows(&parent),
+        "SESSION                               PROVIDER  STATE    CONTEXT\n\
+         00000000-0000-4000-8000-000000000011  shell     -        me\n\
+         00000000-0000-4000-8000-000000000012  shell     -        my parent\n\
+         7c0fba49                              claude    unknown"
+    );
+    parent.exited = true;
+    assert_eq!(
+        rows(&parent).lines().nth(2).unwrap(),
+        "00000000-0000-4000-8000-000000000012  shell     exited   my parent"
+    );
+}
+
+/// #5706: `--json` leaves out a state a shell does not have, and
+/// `--fields` states it as null, as with any other field a row lacks.
+#[test]
+fn a_shells_json_row_has_no_state() {
+    let [caller, mut parent, agent] = shell_and_agent();
+    parent.exited = true;
+    assert_eq!(
+        session_row(&caller, None, Detail::Sparse, 0),
+        json!({
+            "id": "00000000-0000-4000-8000-000000000011",
+            "relation": "me",
+            "surface": "terminal",
+        })
+    );
+    assert_eq!(
+        listing_json(
+            json!({}),
+            [&caller, &parent, &agent],
+            None,
+            &["state".into()],
+            0
+        ),
+        json!({"sessions": [
+            {"state": null},
+            {"state": "exited"},
+            {"state": "unknown"},
+        ]})
+    );
+}
+
+/// The caller's row says `me` whether or not an agent was observed in
+/// it: a terminal with none may still run one.
+#[test]
+fn the_callers_row_is_me() {
+    let [caller, ..] = shell_and_agent();
+    let agent = live(Entry {
+        relation: Relation::Myself,
+        delegation: None,
+        title: None,
+        view_scope: None,
+        directory: None,
+        ..entry()
+    });
+    for me in [&caller, &agent] {
+        assert_eq!(context(&Row::from(me), 8, false, None, 0), "me");
+    }
+}
+
+/// Of a run that is not the caller's, only one that needs attention is
+/// worth a word; the caller's own agents say which run state is whose.
+#[test]
+fn rows_say_whose_agent_runs_need_attention() {
+    let row = |relation, state| {
+        let mut entry = entry();
+        entry.relation = relation;
+        entry.title = None;
+        entry.view_scope = None;
+        entry.directory = None;
+        entry.delegation.as_mut().unwrap().owner = Owner::Session(entry.lineage);
+        entry.delegation.as_mut().unwrap().run_state = Some(state);
+        let member = live(entry);
+        context(&Row::from(&member), 8, false, None, 0)
+    };
+    assert_eq!(row(Relation::Peer, State::Succeeded), "");
+    assert_eq!(row(Relation::Peer, State::Failed), "agent run failed");
+    assert_eq!(
+        row(Relation::Parent, State::Waiting),
+        "my parent, run waiting for input"
+    );
+    assert_eq!(row(Relation::Parent, State::Running), "my parent");
+    assert_eq!(
+        row(Relation::Child, State::Succeeded),
+        "my agent 00000000, run succeeded"
+    );
+}
+
+#[test]
+fn topology_and_rollup_human_format_nested_sessions_and_usage() {
+    let mut lead = entry();
+    lead.title = Some("Lead".into());
+    lead.delegation = None;
+    lead.state = ActivityState::Working;
+    lead.project = Some(PathBuf::from("/repos/cagents"));
+    lead.project_name = Some("cagents".into());
+    lead.worktree = Some(PathBuf::from("/repos/cagents"));
+    let mut lead_member = live(lead.clone());
+    lead_member.context = Some(cagents::agent_execution::directory::ContextUsage {
+        tokens: 40_000,
+        budget: Some(200_000),
+    });
+
+    let mut worker = entry();
+    worker.id = TerminalId::new();
+    worker.title = Some("Worker".into());
+    worker.state = ActivityState::Approval;
+    worker.project = Some(PathBuf::from("/repos/cagents"));
+    worker.project_name = Some("cagents".into());
+    worker.worktree = Some(PathBuf::from("/repos/cagents/.worktrees/feat"));
+    worker.delegation.as_mut().unwrap().owner = Owner::Session(lead.lineage);
+    let mut worker_member = live(worker);
+    worker_member.context = Some(cagents::agent_execution::directory::ContextUsage {
+        tokens: 50_000,
+        budget: Some(100_000),
+    });
+
+    let sessions = Sessions {
+        caller: Some(lead_member),
+        scope: Scope::All,
+        sessions: vec![worker_member],
+    };
+    let tree = topology_human(&cagents::agent_execution::topology::build_topology(
+        &sessions,
+    ));
+    assert!(
+        tree.contains("Sessions: 2 total (1 working, 1 waiting, 0 idle, 0 exited; 1 delegated)")
+    );
+    assert!(tree.contains("Lead"));
+    assert!(tree.contains("└─ ") && tree.contains("Worker") && tree.contains("ctx 50.0k (50%)"));
+
+    let rollup = rollup_human(&cagents::agent_execution::topology::build_rollup(&sessions));
+    assert!(rollup.contains("Total: 2 sessions"));
+    assert!(rollup.contains("ctx 90.0k (max 50%)"));
+    assert!(rollup.contains("cagents"));
+    assert!(rollup.contains("feat"));
+}
+
+#[test]
+fn ls_grammar_accepts_provider_and_attention_filters_across_views() {
+    use clap::Parser;
+    let cli = cagents::control::grammar::Cli::try_parse_from([
+        "cagents",
+        "ls",
+        "--provider",
+        "claude",
+        "--attention",
+        "--tree",
+    ])
+    .expect("parse ls --provider claude --attention --tree");
+    let cagents::control::grammar::TopCommand::Sessions(args) = cli.command else {
+        panic!("expected Sessions command");
+    };
+    assert_eq!(args.provider, Some(cagents::agent::Provider::Claude));
+    assert!(args.attention);
+    assert!(args.tree);
+
+    let cli = cagents::control::grammar::Cli::try_parse_from([
+        "cagents",
+        "ls",
+        "--provider",
+        "codex",
+        "--rollup",
+    ])
+    .expect("parse ls --provider codex --rollup");
+    let cagents::control::grammar::TopCommand::Sessions(args) = cli.command else {
+        panic!("expected Sessions command");
+    };
+    assert_eq!(args.provider, Some(cagents::agent::Provider::Codex));
+    assert!(!args.attention);
+    assert!(args.rollup);
+}
