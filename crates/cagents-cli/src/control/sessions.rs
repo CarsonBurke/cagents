@@ -218,7 +218,7 @@ pub(super) fn list(arguments: SessionsArgs) -> Result<CommandOutput, AppError> {
         ));
     }
     if arguments.rollup {
-        let report = cagents::agent_execution::topology::build_rollup(&directory);
+        let report = cagents::agent_execution::topology::build_rollup_at(&directory, now_ms());
         let scope_word = fields::word(&directory.scope);
         return Ok(listing_output(
             "sessions",
@@ -392,14 +392,21 @@ fn topology_human(topology: &cagents::agent_execution::topology::Topology) -> St
     if topology.roots.is_empty() {
         return "No sessions".to_owned();
     }
+    let mut flags = vec![format!("{} delegated", topology.delegated_agents)];
+    if topology.pending_requests > 0 {
+        flags.push(format!("{} pending", topology.pending_requests));
+    }
+    if topology.rate_limited_sessions > 0 {
+        flags.push(format!("{} limited", topology.rate_limited_sessions));
+    }
     let mut lines = vec![format!(
-        "Sessions: {} total ({} working, {} waiting, {} idle, {} exited; {} delegated)",
+        "Sessions: {} total ({} working, {} waiting, {} idle, {} exited; {})",
         topology.total_sessions,
         topology.active_sessions,
         topology.waiting_sessions,
         topology.idle_sessions,
         topology.exited_sessions,
-        topology.delegated_agents,
+        flags.join(", "),
     )];
     for root in &topology.roots {
         push_topology_node(root, "", None, &mut lines);
@@ -455,7 +462,24 @@ fn format_scope_summary(rollup: &cagents::agent_execution::topology::ScopeRollup
         }
         parts.push(ctx);
     }
+    if rollup.cold_cache_sessions > 0 {
+        parts.push(format!(
+            "{} cold cache ({})",
+            rollup.cold_cache_sessions,
+            format_tokens(rollup.cold_cache_tokens)
+        ));
+    }
     parts.join("  ")
+}
+
+fn format_counted_breakdown(counts: &BTreeMap<String, usize>) -> String {
+    let mut entries: Vec<(&str, usize)> = counts.iter().map(|(k, &v)| (k.as_str(), v)).collect();
+    entries.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+    entries
+        .into_iter()
+        .map(|(name, count)| format!("{name} {count}"))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn rollup_human(report: &cagents::agent_execution::topology::RollupReport) -> String {
@@ -463,6 +487,18 @@ fn rollup_human(report: &cagents::agent_execution::topology::RollupReport) -> St
         return "No sessions".to_owned();
     }
     let mut lines = vec![format!("Total: {}", format_scope_summary(&report.totals))];
+    if !report.totals.providers.is_empty() {
+        lines.push(format!(
+            "Providers: {}",
+            format_counted_breakdown(&report.totals.providers)
+        ));
+    }
+    if !report.totals.accounts.is_empty() {
+        lines.push(format!(
+            "Accounts: {}",
+            format_counted_breakdown(&report.totals.accounts)
+        ));
+    }
     for project in &report.projects {
         lines.push(format!(
             "{}  {}",

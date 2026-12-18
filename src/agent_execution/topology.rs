@@ -135,6 +135,10 @@ pub struct ScopeRollup {
     pub rate_limited_sessions: usize,
     pub total_context_tokens: u64,
     pub max_context_fraction: Option<f64>,
+    #[serde(default)]
+    pub cold_cache_sessions: usize,
+    #[serde(default)]
+    pub cold_cache_tokens: u64,
     pub providers: BTreeMap<String, usize>,
     #[serde(default)]
     pub accounts: BTreeMap<String, usize>,
@@ -142,6 +146,10 @@ pub struct ScopeRollup {
 
 impl ScopeRollup {
     fn observe(&mut self, member: &Member) {
+        self.observe_at(member, None);
+    }
+
+    fn observe_at(&mut self, member: &Member, now_ms: Option<u64>) {
         self.total_sessions += 1;
         if member.session.delegation.is_some() {
             self.delegated_agents += 1;
@@ -169,6 +177,12 @@ impl ScopeRollup {
                     None => fraction,
                 });
             }
+        }
+        if let Some(now) = now_ms
+            && let Some(cold_tokens) = member.cold_context(now)
+        {
+            self.cold_cache_sessions += 1;
+            self.cold_cache_tokens = self.cold_cache_tokens.saturating_add(cold_tokens);
         }
         if let Some(provider) = member.session.provider {
             *self
@@ -346,8 +360,19 @@ pub fn build_topology(sessions: &Sessions) -> Topology {
 }
 
 /// Computes per-project and per-worktree session activity and context-usage
-/// rollups from a directory listing.
+/// rollups from a directory listing without evaluating time-dependent prompt
+/// cache expiry.
 pub fn build_rollup(sessions: &Sessions) -> RollupReport {
+    build_rollup_inner(sessions, None)
+}
+
+/// Computes per-project, per-worktree, and per-channel rollups at `now_ms`
+/// (Unix milliseconds), including cold prompt-cache counts and tokens.
+pub fn build_rollup_at(sessions: &Sessions, now_ms: u64) -> RollupReport {
+    build_rollup_inner(sessions, Some(now_ms))
+}
+
+fn build_rollup_inner(sessions: &Sessions, now_ms: Option<u64>) -> RollupReport {
     let members = unique_members(sessions);
     let mut totals = ScopeRollup::default();
 
@@ -362,7 +387,7 @@ pub fn build_rollup(sessions: &Sessions) -> RollupReport {
     let mut channel_buckets: BTreeMap<crate::model::ChannelId, (Option<PathBuf>, ScopeRollup)> =
         BTreeMap::new();
     for member in &members {
-        totals.observe(member);
+        totals.observe_at(member, now_ms);
         if let Some(channel) = member.session.channel {
             let entry = channel_buckets.entry(channel).or_insert_with(|| {
                 (
@@ -373,7 +398,7 @@ pub fn build_rollup(sessions: &Sessions) -> RollupReport {
             if entry.0.is_none() {
                 entry.0 = member.session.channel_repository.clone();
             }
-            entry.1.observe(member);
+            entry.1.observe_at(member, now_ms);
         }
         let project_key = member
             .session
@@ -399,7 +424,7 @@ pub fn build_rollup(sessions: &Sessions) -> RollupReport {
                 worktrees: BTreeMap::new(),
             }
         });
-        bucket.rollup.observe(member);
+        bucket.rollup.observe_at(member, now_ms);
         if let Some(worktree) = member
             .session
             .worktree
@@ -410,7 +435,7 @@ pub fn build_rollup(sessions: &Sessions) -> RollupReport {
                 .worktrees
                 .entry(worktree)
                 .or_default()
-                .observe(member);
+                .observe_at(member, now_ms);
         }
     }
 
@@ -878,5 +903,86 @@ mod tests {
             .filter_map(|m| m.session.title.as_deref())
             .collect();
         assert_eq!(titles, vec!["limited-codex"]);
+    }
+
+    #[test]
+    fn build_rollup_at_aggregates_cold_prompt_caches_per_scope() {
+        const HOUR_MS: u64 = 3_600_000;
+        let now = 20 * HOUR_MS;
+        let mut cold_idle = member(
+            "cold-idle",
+            Provider::Claude,
+            ActivityState::Idle,
+            Lineage(TerminalId::new()),
+            None,
+            Some("/repos/cagents"),
+            Some("/repos/cagents/wt-a"),
+            Some((150_000, None)),
+        );
+        cold_idle.cache = Some(crate::agent_execution::directory::PromptCache {
+            requested_at: now - 2 * HOUR_MS,
+            ttl_ms: HOUR_MS,
+            basis: crate::agent_execution::directory::TtlBasis::Assumed,
+            context_tokens: 150_000,
+        });
+
+        let mut warm_idle = member(
+            "warm-idle",
+            Provider::Codex,
+            ActivityState::Idle,
+            Lineage(TerminalId::new()),
+            None,
+            Some("/repos/cagents"),
+            Some("/repos/cagents/wt-b"),
+            Some((120_000, None)),
+        );
+        warm_idle.cache = Some(crate::agent_execution::directory::PromptCache {
+            requested_at: now - 1_000,
+            ttl_ms: HOUR_MS,
+            basis: crate::agent_execution::directory::TtlBasis::Assumed,
+            context_tokens: 120_000,
+        });
+
+        let mut exited_cold = member(
+            "exited-cold",
+            Provider::Claude,
+            ActivityState::Idle,
+            Lineage(TerminalId::new()),
+            None,
+            Some("/repos/cagents"),
+            Some("/repos/cagents/wt-a"),
+            Some((200_000, None)),
+        );
+        exited_cold.exited = true;
+        exited_cold.cache = Some(crate::agent_execution::directory::PromptCache {
+            requested_at: now - 2 * HOUR_MS,
+            ttl_ms: HOUR_MS,
+            basis: crate::agent_execution::directory::TtlBasis::Assumed,
+            context_tokens: 200_000,
+        });
+
+        let directory = Sessions {
+            caller: None,
+            scope: Scope::All,
+            sessions: vec![cold_idle, warm_idle, exited_cold],
+        };
+
+        let timeless = build_rollup(&directory);
+        assert_eq!(timeless.totals.cold_cache_sessions, 0);
+        assert_eq!(timeless.totals.cold_cache_tokens, 0);
+
+        let report = build_rollup_at(&directory, now);
+        assert_eq!(report.totals.cold_cache_sessions, 1);
+        assert_eq!(report.totals.cold_cache_tokens, 150_000);
+        assert_eq!(report.projects.len(), 1);
+        assert_eq!(report.projects[0].rollup.cold_cache_sessions, 1);
+        assert_eq!(report.projects[0].rollup.cold_cache_tokens, 150_000);
+        let wt_a = report.projects[0]
+            .worktrees
+            .iter()
+            .find(|wt| wt.path == std::path::Path::new("/repos/cagents/wt-a"))
+            .expect("wt-a rollup");
+        assert_eq!(wt_a.rollup.cold_cache_sessions, 1);
+        assert_eq!(wt_a.rollup.cold_cache_tokens, 150_000);
     }
 }
