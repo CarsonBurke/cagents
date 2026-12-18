@@ -52,7 +52,344 @@ fn allocate_viewport_epoch(last: &mut u64) -> u64 {
     *last
 }
 
-impl HostState {
+/// Live terminal presentation handle and retained watermark tracked inside
+/// [`SharedPresentation`].
+pub(super) struct PresentationWorker {
+    pub(super) handle: TerminalHandle,
+    /// Finite presentation revisions outlive disconnected viewports. Hidden
+    /// reconnects suppress replay instead of sending their retained revision.
+    pub(super) watermark: u64,
+}
+
+#[derive(Default)]
+pub(super) struct PresentationState {
+    pub(super) subscriptions: Subscriptions,
+    pub(super) last_viewport_epoch: u64,
+    pub(super) workers: BTreeMap<TerminalId, PresentationWorker>,
+}
+
+/// Leaf-locked terminal subscription, viewport, visibility, and worker-handle
+/// state shared between [`HostLock`] and [`HostState`].
+///
+/// Interactive terminal input, resize, scroll, focus, visibility changes,
+/// snapshots, redraw broadcasts, redraw acknowledgements, and hidden-output
+/// notifications run on this lock without serializing on `HostMutex<HostState>`.
+///
+/// # Lock order
+///
+/// `HostMutex<HostState>` -> `SharedPresentation` -> `SharedWatchers`. Never
+/// acquire `HostMutex<HostState>` while holding this lock.
+#[derive(Clone)]
+pub(in crate::host) struct SharedPresentation {
+    proof: Arc<HostSessionProof>,
+    watchers: watchers::SharedWatchers,
+    inner: Arc<Mutex<PresentationState>>,
+}
+
+impl SharedPresentation {
+    pub(in crate::host) fn new(
+        proof: Arc<HostSessionProof>,
+        watchers: watchers::SharedWatchers,
+    ) -> Self {
+        Self {
+            proof,
+            watchers,
+            inner: Arc::new(Mutex::new(PresentationState::default())),
+        }
+    }
+
+    pub(super) fn lock(&self) -> std::sync::MutexGuard<'_, PresentationState> {
+        self.inner.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    pub(super) fn proof(&self) -> &Arc<HostSessionProof> {
+        &self.proof
+    }
+
+    pub(super) fn watchers(&self) -> &watchers::SharedWatchers {
+        &self.watchers
+    }
+
+    pub(super) fn register_worker(&self, id: TerminalId, handle: TerminalHandle) {
+        self.lock().workers.insert(
+            id,
+            PresentationWorker {
+                handle,
+                watermark: 0,
+            },
+        );
+    }
+
+    pub(super) fn remove_worker(&self, id: TerminalId) {
+        self.lock().workers.remove(&id);
+    }
+
+    pub(super) fn retire_worker(&self, id: TerminalId) {
+        let mut inner = self.lock();
+        inner.workers.remove(&id);
+        let clients: Vec<_> = inner
+            .subscriptions
+            .by_terminal
+            .get(&id)
+            .map(|clients| clients.keys().copied().collect())
+            .unwrap_or_default();
+        for client in clients {
+            inner.subscriptions.detach(client, id);
+        }
+    }
+
+    pub(super) fn clear_subscriptions(&self) {
+        self.lock().subscriptions = Subscriptions::default();
+    }
+
+    pub(super) fn attach_on_spawn(
+        &self,
+        client_id: ClientId,
+        terminal_id: TerminalId,
+        visibility: TerminalVisibility,
+    ) {
+        self.lock()
+            .subscriptions
+            .attach(client_id, terminal_id, visibility);
+    }
+
+    pub(super) fn attach_published(
+        &self,
+        client_id: ClientId,
+        terminal_id: TerminalId,
+        handle: &TerminalHandle,
+        visibility: TerminalVisibility,
+    ) {
+        let mut inner = self.lock();
+        let old_visibility = inner.subscriptions.visibility(terminal_id);
+        inner
+            .subscriptions
+            .attach(client_id, terminal_id, visibility);
+        let new_visibility = inner.subscriptions.visibility(terminal_id);
+        if old_visibility != new_visibility {
+            handle.set_host_visibility(new_visibility);
+        }
+        inner.rearm_output(client_id, terminal_id);
+    }
+
+    pub(super) fn attach_existing(
+        &self,
+        client_id: ClientId,
+        terminal_id: TerminalId,
+        handle: &TerminalHandle,
+    ) {
+        let mut inner = self.lock();
+        if inner.subscriptions.attached(client_id, terminal_id) {
+            return;
+        }
+        let old_visibility = inner.subscriptions.visibility(terminal_id);
+        inner
+            .subscriptions
+            .attach(client_id, terminal_id, TerminalVisibility::Hidden);
+        let new_visibility = inner.subscriptions.visibility(terminal_id);
+        if old_visibility != new_visibility {
+            handle.set_host_visibility(new_visibility);
+        }
+        inner.rearm_output(client_id, terminal_id);
+    }
+
+    pub(super) fn disconnect_client(&self, client_id: ClientId) -> Vec<TerminalHandle> {
+        self.lock().disconnect_client(client_id)
+    }
+
+    pub(in crate::host) fn detach(
+        &self,
+        client_id: ClientId,
+        terminal_id: TerminalId,
+    ) -> Result<(), ProtocolError> {
+        self.lock().detach(client_id, terminal_id)
+    }
+
+    pub(in crate::host) fn set_visibility(
+        &self,
+        client_id: ClientId,
+        terminal_id: TerminalId,
+        requested: TerminalVisibility,
+    ) -> Result<(), ProtocolError> {
+        self.lock().set_visibility(
+            &self.proof,
+            &self.watchers,
+            client_id,
+            terminal_id,
+            requested,
+        )
+    }
+
+    pub(in crate::host) fn acknowledge_output(
+        &self,
+        client_id: ClientId,
+        terminal_id: TerminalId,
+        epoch: u64,
+    ) -> Result<(), ProtocolError> {
+        self.lock()
+            .acknowledge_output(client_id, terminal_id, epoch)
+    }
+
+    pub(in crate::host) fn scroll_client(
+        &self,
+        client: ClientId,
+        id: TerminalId,
+        scroll: crate::terminal::ipc::TerminalScroll,
+    ) -> Result<(), ProtocolError> {
+        self.lock()
+            .scroll_client(&self.proof, &self.watchers, client, id, scroll)
+    }
+
+    pub(in crate::host) fn resize_client(
+        &self,
+        client: ClientId,
+        id: TerminalId,
+        size: crate::terminal::TerminalSize,
+    ) -> Result<(), ProtocolError> {
+        self.lock()
+            .resize_client(&self.proof, &self.watchers, client, id, size)
+    }
+
+    pub(in crate::host) fn focus_client(
+        &self,
+        client: ClientId,
+        id: TerminalId,
+        focused: bool,
+    ) -> Result<(), ProtocolError> {
+        self.lock().focus_client(client, id, focused)
+    }
+
+    pub(in crate::host) fn surface_handle(
+        &self,
+        client_id: ClientId,
+        terminal_id: TerminalId,
+    ) -> Result<TerminalHandle, ProtocolError> {
+        self.lock().surface_handle(client_id, terminal_id)
+    }
+
+    pub(in crate::host) fn history_handle(
+        &self,
+        client_id: ClientId,
+        terminal_id: TerminalId,
+    ) -> Result<TerminalHandle, ProtocolError> {
+        self.lock().history_handle(client_id, terminal_id)
+    }
+
+    #[cfg(test)]
+    pub(in crate::host) fn redraw_ack_handle(
+        &self,
+        client_id: ClientId,
+        terminal_id: TerminalId,
+        generation: u64,
+    ) -> Result<TerminalHandle, ProtocolError> {
+        self.lock()
+            .redraw_ack_handle(client_id, terminal_id, generation)
+    }
+
+    pub(in crate::host) fn acknowledge_redraw(
+        &self,
+        client: ClientId,
+        id: TerminalId,
+        generation: u64,
+    ) -> Result<RedrawAcknowledgement, ProtocolError> {
+        self.lock().acknowledge_redraw(client, id, generation)
+    }
+
+    #[cfg(test)]
+    pub(in crate::host) fn presentation_revision(&self, client: ClientId, id: TerminalId) -> u64 {
+        self.lock().presentation_revision(client, id)
+    }
+
+    pub(in crate::host) fn resume_presentation(
+        &self,
+        client: ClientId,
+        id: TerminalId,
+        after: u64,
+    ) {
+        self.lock().resume_presentation(client, id, after);
+    }
+
+    pub(super) fn attached(&self, client_id: ClientId, terminal_id: TerminalId) -> bool {
+        self.lock().subscriptions.attached(client_id, terminal_id)
+    }
+
+    pub(super) fn has_subscribers(&self, terminal_id: TerminalId) -> bool {
+        self.lock()
+            .subscriptions
+            .by_terminal
+            .contains_key(&terminal_id)
+    }
+
+    pub(super) fn clients(&self, terminal_id: TerminalId) -> Vec<ClientId> {
+        self.lock().subscriptions.clients(terminal_id)
+    }
+
+    pub(super) fn attached_terminal_exists(&self, client: ClientId, id: TerminalId) -> bool {
+        self.lock().attached_worker(client, id).is_ok()
+    }
+}
+
+impl PresentationState {
+    fn attached_worker(
+        &self,
+        client_id: ClientId,
+        terminal_id: TerminalId,
+    ) -> Result<&PresentationWorker, ProtocolError> {
+        if !self.subscriptions.attached(client_id, terminal_id) {
+            return Err(ProtocolError::new(
+                ProtocolErrorCode::PermissionDenied,
+                format!("client is not attached to terminal {terminal_id}"),
+                false,
+            ));
+        }
+        self.workers
+            .get(&terminal_id)
+            .ok_or_else(|| not_found(terminal_id))
+    }
+
+    pub(super) fn surface_handle(
+        &self,
+        client_id: ClientId,
+        terminal_id: TerminalId,
+    ) -> Result<TerminalHandle, ProtocolError> {
+        let worker = self.attached_worker(client_id, terminal_id)?;
+        if worker.handle.is_completed() {
+            return Err(ProtocolError::terminal_output_completed());
+        }
+        Ok(worker.handle.clone())
+    }
+
+    pub(super) fn history_handle(
+        &self,
+        client_id: ClientId,
+        terminal_id: TerminalId,
+    ) -> Result<TerminalHandle, ProtocolError> {
+        Ok(self.attached_worker(client_id, terminal_id)?.handle.clone())
+    }
+
+    pub(super) fn redraw_ack_handle(
+        &self,
+        client_id: ClientId,
+        terminal_id: TerminalId,
+        generation: u64,
+    ) -> Result<TerminalHandle, ProtocolError> {
+        let worker = self.attached_worker(client_id, terminal_id)?;
+        if generation
+            > self
+                .subscriptions
+                .viewports
+                .get(&(client_id, terminal_id))
+                .map_or(worker.handle.generation(), |view| view.revision)
+        {
+            return Err(ProtocolError::new(
+                ProtocolErrorCode::InvalidRequest,
+                "cannot acknowledge a terminal generation that was not published",
+                false,
+            ));
+        }
+        Ok(worker.handle.clone())
+    }
+
     fn viewport_mut(&mut self, client: ClientId, id: TerminalId) -> &mut Viewport {
         self.subscriptions
             .viewports
@@ -73,18 +410,15 @@ impl HostState {
         view.advance(source);
     }
 
-    pub(in crate::host) fn presentation_revision(
-        &mut self,
-        client: ClientId,
-        id: TerminalId,
-    ) -> u64 {
+    pub(super) fn presentation_revision(&mut self, client: ClientId, id: TerminalId) -> u64 {
         let source = self
-            .terminals
+            .workers
             .get(&id)
-            .map_or(0, |record| record.handle.generation());
+            .map_or(0, |worker| worker.handle.generation());
         self.presentation_observed(client, id, source)
     }
-    pub(in crate::host) fn presentation_observed(
+
+    pub(super) fn presentation_observed(
         &mut self,
         client: ClientId,
         id: TerminalId,
@@ -92,28 +426,11 @@ impl HostState {
     ) -> u64 {
         self.viewport_mut(client, id).observe(source)
     }
-    pub(in crate::host) fn resume_presentation(
-        &mut self,
-        client: ClientId,
-        id: TerminalId,
-        after: u64,
-    ) {
-        // Replay suppression carries no finite client cursor, and a client
-        // with no grid (cursor 0) may still carry the acknowledgement
-        // watermark of an earlier attachment. Rebase above both departed
-        // views and still-connected views: the replacement connection can
-        // attach before the old socket unregisters. Numbered below that
-        // watermark, the client would acknowledge none of its frames, and a
-        // redraw sends nothing more to a subscriber that has not. A daemon
-        // that restarted retained no watermark; the client's first
-        // acknowledgement sets the floor instead (see
-        // `adopt_acknowledgement_floor`).
+
+    pub(super) fn resume_presentation(&mut self, client: ClientId, id: TerminalId, after: u64) {
         let fresh = after == 0 || after == crate::terminal_ipc::SUPPRESS_GRID_REPLAY;
         let after = if fresh {
-            let retained = self
-                .terminals
-                .get(&id)
-                .map_or(0, |record| record.presentation_watermark);
+            let retained = self.workers.get(&id).map_or(0, |worker| worker.watermark);
             self.subscriptions
                 .viewports
                 .iter()
@@ -127,20 +444,221 @@ impl HostState {
         view.revision = view.revision.max(after.saturating_add(1));
         view.fresh = fresh;
     }
-    pub(super) fn retain_presentation_watermark(&mut self, client: ClientId, id: TerminalId) {
+
+    fn retain_presentation_watermark(&mut self, client: ClientId, id: TerminalId) {
         if let Some(view) = self.subscriptions.viewports.get(&(client, id))
-            && let Some(record) = self.terminals.get_mut(&id)
+            && let Some(worker) = self.workers.get_mut(&id)
         {
-            record.presentation_watermark = record.presentation_watermark.max(view.revision);
+            worker.watermark = worker.watermark.max(view.revision);
         }
     }
-    pub(in crate::host) fn scroll_client(
+
+    fn disconnect_client(&mut self, client_id: ClientId) -> Vec<TerminalHandle> {
+        let terminals = self
+            .subscriptions
+            .by_client
+            .get(&client_id)
+            .map(|terminals| {
+                terminals
+                    .keys()
+                    .map(|&terminal_id| {
+                        (
+                            terminal_id,
+                            self.subscriptions.visibility(terminal_id),
+                            self.subscriptions
+                                .drives_presentation(client_id, terminal_id),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let handles = terminals
+            .iter()
+            .filter_map(|(terminal_id, _, _)| {
+                self.workers
+                    .get(terminal_id)
+                    .map(|worker| worker.handle.clone())
+            })
+            .collect::<Vec<_>>();
+        for (terminal_id, _, _) in &terminals {
+            self.retain_presentation_watermark(client_id, *terminal_id);
+        }
+        self.subscriptions.disconnect(client_id);
+        for (terminal_id, old_visibility, drove_presentation) in terminals {
+            if drove_presentation {
+                self.refresh_presentation_owner(terminal_id);
+            }
+            let new_visibility = self.subscriptions.visibility(terminal_id);
+            if old_visibility != new_visibility
+                && let Some(worker) = self.workers.get(&terminal_id)
+            {
+                worker.handle.set_host_visibility(new_visibility);
+            }
+            self.disarm_output_if_observed(terminal_id);
+        }
+        handles
+    }
+
+    fn detach(
         &mut self,
+        client_id: ClientId,
+        terminal_id: TerminalId,
+    ) -> Result<(), ProtocolError> {
+        if !self.workers.contains_key(&terminal_id) {
+            return Err(not_found(terminal_id));
+        }
+        if !self.subscriptions.attached(client_id, terminal_id) {
+            return Ok(());
+        }
+        self.retain_presentation_watermark(client_id, terminal_id);
+        let drove_presentation = self
+            .subscriptions
+            .drives_presentation(client_id, terminal_id);
+        let old_visibility = self.subscriptions.visibility(terminal_id);
+        self.subscriptions.detach(client_id, terminal_id);
+        let new_visibility = self.subscriptions.visibility(terminal_id);
+        if old_visibility != new_visibility {
+            self.workers[&terminal_id]
+                .handle
+                .set_host_visibility(new_visibility);
+        }
+        if drove_presentation {
+            self.refresh_presentation_owner(terminal_id);
+        }
+        self.disarm_output_if_observed(terminal_id);
+        Ok(())
+    }
+
+    fn set_visibility(
+        &mut self,
+        proof: &Arc<HostSessionProof>,
+        watchers: &watchers::SharedWatchers,
+        client_id: ClientId,
+        terminal_id: TerminalId,
+        requested: TerminalVisibility,
+    ) -> Result<(), ProtocolError> {
+        let handle = self
+            .workers
+            .get(&terminal_id)
+            .ok_or_else(|| not_found(terminal_id))?
+            .handle
+            .clone();
+        let Some(old_requested) = self
+            .subscriptions
+            .by_client
+            .get(&client_id)
+            .and_then(|terminals| terminals.get(&terminal_id))
+            .copied()
+        else {
+            return Err(ProtocolError::new(
+                ProtocolErrorCode::PermissionDenied,
+                format!("client is not attached to terminal {terminal_id}"),
+                false,
+            ));
+        };
+        let drove_presentation = self
+            .subscriptions
+            .drives_presentation(client_id, terminal_id);
+        let old_visibility = self.subscriptions.visibility(terminal_id);
+        self.subscriptions
+            .set_visibility(client_id, terminal_id, requested);
+        let new_visibility = self.subscriptions.visibility(terminal_id);
+        if old_visibility != new_visibility {
+            handle.set_host_visibility(new_visibility);
+        }
+        if drove_presentation
+            || self
+                .subscriptions
+                .drives_presentation(client_id, terminal_id)
+        {
+            self.refresh_presentation_owner(terminal_id);
+        }
+        if requested == TerminalVisibility::Visible {
+            let generation = self.presentation_revision(client_id, terminal_id);
+            if let Some(delivery) = watchers.delivery(client_id) {
+                let _ = delivery.push(Outbound::broadcast(
+                    proof,
+                    ServerMessage::Redraw {
+                        terminal_id,
+                        generation,
+                    },
+                ));
+            }
+        }
+        if (old_requested == TerminalVisibility::Visible)
+            != (requested == TerminalVisibility::Visible)
+        {
+            self.rearm_output(client_id, terminal_id);
+        }
+        Ok(())
+    }
+
+    pub(super) fn rearm_output(&mut self, client_id: ClientId, terminal_id: TerminalId) {
+        let Some(observation) = self.subscriptions.output.get_mut(&(client_id, terminal_id)) else {
+            return;
+        };
+        observation.notified = false;
+        if self
+            .subscriptions
+            .by_client
+            .get(&client_id)
+            .and_then(|terminals| terminals.get(&terminal_id))
+            .is_some_and(|visibility| *visibility != TerminalVisibility::Visible)
+            && let Some(worker) = self.workers.get(&terminal_id)
+        {
+            observation.after_sequence = worker.handle.observe_next_output();
+        }
+        self.disarm_output_if_observed(terminal_id);
+    }
+
+    fn disarm_output_if_observed(&self, terminal_id: TerminalId) {
+        let needs_output = self
+            .subscriptions
+            .by_terminal
+            .get(&terminal_id)
+            .is_some_and(|clients| {
+                clients.iter().any(|(client, visibility)| {
+                    *visibility != TerminalVisibility::Visible
+                        && self
+                            .subscriptions
+                            .output
+                            .get(&(*client, terminal_id))
+                            .is_some_and(|observation| !observation.notified)
+                })
+            });
+        if !needs_output && let Some(worker) = self.workers.get(&terminal_id) {
+            worker.handle.stop_observing_output();
+        }
+    }
+
+    fn acknowledge_output(
+        &mut self,
+        client_id: ClientId,
+        terminal_id: TerminalId,
+        epoch: u64,
+    ) -> Result<(), ProtocolError> {
+        self.attached_worker(client_id, terminal_id)?;
+        let observation = self
+            .subscriptions
+            .output
+            .get_mut(&(client_id, terminal_id))
+            .expect("attached terminal observation");
+        if epoch > observation.epoch {
+            observation.epoch = epoch;
+            self.rearm_output(client_id, terminal_id);
+        }
+        Ok(())
+    }
+
+    fn scroll_client(
+        &mut self,
+        proof: &Arc<HostSessionProof>,
+        watchers: &watchers::SharedWatchers,
         client: ClientId,
         id: TerminalId,
         scroll: crate::terminal::ipc::TerminalScroll,
     ) -> Result<(), ProtocolError> {
-        let handle = self.attached_terminal(client, id)?.handle.clone();
+        let handle = self.attached_worker(client, id)?.handle.clone();
         let view = self.viewport_mut(client, id);
         let (anchor, generation) = handle.scroll_viewport_anchor(
             view.scrolled().map(Arc::as_ref),
@@ -149,42 +667,46 @@ impl HostState {
         );
         view.anchor = anchor.map(Arc::new);
         self.viewport_changed(client, id, generation);
-        self.notify_viewport(client, id);
+        self.notify_viewport(proof, watchers, client, id);
         Ok(())
     }
-    pub(in crate::host) fn resize_client(
+
+    fn resize_client(
         &mut self,
+        proof: &Arc<HostSessionProof>,
+        watchers: &watchers::SharedWatchers,
         client: ClientId,
         id: TerminalId,
         size: crate::terminal::TerminalSize,
     ) -> Result<(), ProtocolError> {
-        self.attached_terminal(client, id)?;
-        let source = self.terminals[&id].handle.generation();
+        let source = self.attached_worker(client, id)?.handle.generation();
         let view = self.viewport_mut(client, id);
         if view.size != Some(size) {
             view.size = Some(size);
             self.viewport_changed(client, id, source);
         }
         self.refresh_presentation_owner(id);
-        self.notify_viewport(client, id);
+        self.notify_viewport(proof, watchers, client, id);
         Ok(())
     }
-    pub(in crate::host) fn focus_client(
+
+    fn focus_client(
         &mut self,
         client: ClientId,
         id: TerminalId,
         focused: bool,
     ) -> Result<(), ProtocolError> {
-        self.attached_terminal(client, id)?;
+        self.attached_worker(client, id)?;
         self.viewport_mut(client, id).focused = focused;
         self.refresh_presentation_owner(id);
         Ok(())
     }
-    pub(in crate::host) fn refresh_presentation_owner(&mut self, id: TerminalId) {
-        let Some(record) = self.terminals.get(&id) else {
+
+    fn refresh_presentation_owner(&mut self, id: TerminalId) {
+        let Some(worker) = self.workers.get(&id) else {
             return;
         };
-        let handle = record.handle.clone();
+        let handle = worker.handle.clone();
         let focused = self
             .subscriptions
             .by_terminal
@@ -250,12 +772,8 @@ impl HostState {
             self.subscriptions.size_owners.remove(&id);
         }
     }
-    pub(in crate::host) fn redraw_source(
-        &self,
-        client: ClientId,
-        id: TerminalId,
-        generation: u64,
-    ) -> u64 {
+
+    pub(super) fn redraw_source(&self, client: ClientId, id: TerminalId, generation: u64) -> u64 {
         if self
             .subscriptions
             .last_sent(client, id)
@@ -269,20 +787,15 @@ impl HostState {
             0
         }
     }
-    /// Records that `client` drew `generation`, in one hold: the worker
-    /// generation whose capture credit it returns, and whether the subscriber
-    /// is owed the screen a redraw withheld from it meanwhile.
-    pub(in crate::host) fn acknowledge_redraw(
+
+    fn acknowledge_redraw(
         &mut self,
         client: ClientId,
         id: TerminalId,
         generation: u64,
     ) -> Result<RedrawAcknowledgement, ProtocolError> {
-        self.attached_terminal(client, id)?;
+        self.attached_worker(client, id)?;
         if let Some(in_flight) = self.adopt_acknowledgement_floor(client, id, generation) {
-            // The frame in flight returns its credit, and the subscriber is
-            // owed the current screen, numbered above its floor and full:
-            // what it holds is unknown here.
             let handle = self.redraw_ack_handle(client, id, in_flight)?;
             let source = self.redraw_source(client, id, in_flight);
             if let Some(view) = self.subscriptions.viewports.get_mut(&(client, id)) {
@@ -298,12 +811,6 @@ impl HostState {
         let handle = self.redraw_ack_handle(client, id, generation)?;
         let source = self.redraw_source(client, id, generation);
         let sent = self.subscriptions.sent.get_mut(&(client, id)).map(|sent| {
-            // The subscriber drew this frame, so it holds it: a delta
-            // against it is safe even if it was a snapshot reply its
-            // connection queued after the lock. Only an acknowledgement
-            // that follows the recording says so; one of an equal number
-            // from before, such as of the screen a hibernated view gave
-            // up, does not.
             if generation >= sent.snapshot.generation {
                 sent.queued = true;
             }
@@ -315,8 +822,6 @@ impl HostState {
             .get_mut(&(client, id))
             .is_some_and(|view| {
                 view.acknowledged = view.acknowledged.max(generation);
-                // An acknowledgement of an older frame still leaves the last
-                // one in flight; the subscriber stays owed until it draws it.
                 sent.is_none_or(|sent| sent <= view.acknowledged) && std::mem::take(&mut view.owed)
             });
         Ok(RedrawAcknowledgement {
@@ -325,24 +830,7 @@ impl HostState {
             owed,
         })
     }
-    /// A subscriber that attached with no grid starts with fresh
-    /// acknowledgement state here, but its client keeps the highest
-    /// generation it ever acknowledged, and acknowledges again only once it
-    /// draws a higher one. A daemon that restarted since, and so retained no
-    /// watermark for the terminal, numbers its frames from the bottom again:
-    /// the client's first acknowledgement then names a generation this
-    /// daemon never published, and it would acknowledge nothing more until
-    /// the frames passed its old mark, receiving none meanwhile.
-    ///
-    /// So an acknowledgement above anything published here is taken as the
-    /// client's floor: frames after it are numbered above it. The view stays
-    /// fresh until an acknowledgement of what it was sent is accepted, since
-    /// a client whose UI had not drawn its newest frame when the daemon went
-    /// away holds a generation above its mark, and acknowledges it later.
-    ///
-    /// Returns the generation of the frame in flight, which the client drops
-    /// as below its own and never acknowledges, when the floor was adopted.
-    /// What the subscriber holds is unknown, so the next frame is full.
+
     fn adopt_acknowledgement_floor(
         &mut self,
         client: ClientId,
@@ -357,9 +845,6 @@ impl HostState {
             return None;
         }
         if generation <= view.revision {
-            // Only an acknowledgement of what this daemon sent the client
-            // ends the floor. A view numbered above the other subscribers'
-            // can also cover the client's old mark, below a frame it holds.
             if sent
                 .get(&(client, id))
                 .is_some_and(|sent| generation >= sent.snapshot.generation)
@@ -368,7 +853,6 @@ impl HostState {
             }
             return None;
         }
-        // Numbering stays clear of the replay-suppression cursor.
         if generation >= crate::terminal_ipc::SUPPRESS_GRID_REPLAY - 1 {
             return None;
         }
@@ -378,11 +862,18 @@ impl HostState {
             sent.snapshot.generation
         }))
     }
-    fn notify_viewport(&mut self, client: ClientId, id: TerminalId) {
+
+    fn notify_viewport(
+        &mut self,
+        proof: &Arc<HostSessionProof>,
+        watchers: &watchers::SharedWatchers,
+        client: ClientId,
+        id: TerminalId,
+    ) {
         let generation = self.presentation_revision(client, id);
-        if let Some(delivery) = self.clients.get(&client) {
+        if let Some(delivery) = watchers.delivery(client) {
             let _ = delivery.push(Outbound::broadcast(
-                &self.proof_handle(),
+                proof,
                 ServerMessage::Redraw {
                     terminal_id: id,
                     generation,
@@ -390,10 +881,115 @@ impl HostState {
             ));
         }
     }
+
+    pub(super) fn accept_pulled_capture(
+        &mut self,
+        client: ClientId,
+        id: TerminalId,
+        handle: &TerminalHandle,
+        epoch: u64,
+        source: u64,
+    ) -> Result<Option<u64>, ProtocolError> {
+        if !self.subscriptions.attached(client, id) {
+            return Err(ProtocolError::new(
+                ProtocolErrorCode::PermissionDenied,
+                "client detached during capture",
+                false,
+            ));
+        }
+        if !self
+            .workers
+            .get(&id)
+            .is_some_and(|worker| worker.handle.same_worker(handle))
+        {
+            return Ok(None);
+        }
+        let Some(view) = self.subscriptions.viewports.get_mut(&(client, id)) else {
+            return Ok(None);
+        };
+        if view.epoch != epoch || view.source_generation > source {
+            return Ok(None);
+        }
+        Ok(Some(view.observe(source)))
+    }
 }
 
-/// What one `AcknowledgeRedraw` settled under the host lock, to act on after
-/// releasing it.
+impl HostState {
+    #[cfg(test)]
+    pub(in crate::host) fn presentation_revision(
+        &mut self,
+        client: ClientId,
+        id: TerminalId,
+    ) -> u64 {
+        self.presentation.presentation_revision(client, id)
+    }
+
+    #[cfg(test)]
+    pub(in crate::host) fn presentation_observed(
+        &mut self,
+        client: ClientId,
+        id: TerminalId,
+        source: u64,
+    ) -> u64 {
+        self.presentation
+            .lock()
+            .presentation_observed(client, id, source)
+    }
+
+    pub(in crate::host) fn resume_presentation(
+        &mut self,
+        client: ClientId,
+        id: TerminalId,
+        after: u64,
+    ) {
+        self.presentation.resume_presentation(client, id, after);
+    }
+
+    #[cfg(test)]
+    pub(in crate::host) fn scroll_client(
+        &mut self,
+        client: ClientId,
+        id: TerminalId,
+        scroll: crate::terminal::ipc::TerminalScroll,
+    ) -> Result<(), ProtocolError> {
+        self.presentation.scroll_client(client, id, scroll)
+    }
+
+    #[cfg(test)]
+    pub(in crate::host) fn resize_client(
+        &mut self,
+        client: ClientId,
+        id: TerminalId,
+        size: crate::terminal::TerminalSize,
+    ) -> Result<(), ProtocolError> {
+        self.presentation.resize_client(client, id, size)
+    }
+
+    #[cfg(test)]
+    pub(in crate::host) fn focus_client(
+        &mut self,
+        client: ClientId,
+        id: TerminalId,
+        focused: bool,
+    ) -> Result<(), ProtocolError> {
+        self.presentation.focus_client(client, id, focused)
+    }
+
+    #[cfg(test)]
+    pub(in crate::host) fn redraw_source(
+        &self,
+        client: ClientId,
+        id: TerminalId,
+        generation: u64,
+    ) -> u64 {
+        self.presentation
+            .lock()
+            .redraw_source(client, id, generation)
+    }
+}
+
+/// What one `AcknowledgeRedraw` settled under the presentation lock, to act on
+/// after releasing it.
 pub(in crate::host) struct RedrawAcknowledgement {
     pub handle: TerminalHandle,
     /// The worker generation whose capture credit this returns, or 0.
@@ -405,6 +1001,7 @@ pub(in crate::host) struct RedrawAcknowledgement {
 /// Validates a capture taken outside the lock, once the lock is held again.
 /// `Ok(None)` asks the caller to capture again. Check worker and viewport
 /// identity before updating the viewport's presentation state.
+#[cfg(test)]
 pub(super) fn accept_pulled_capture(
     state: &mut HostState,
     client: ClientId,
@@ -413,47 +1010,32 @@ pub(super) fn accept_pulled_capture(
     epoch: u64,
     source: u64,
 ) -> Result<Option<u64>, ProtocolError> {
-    if !state.subscriptions.attached(client, id) {
-        return Err(ProtocolError::new(
-            ProtocolErrorCode::PermissionDenied,
-            "client detached during capture",
-            false,
-        ));
-    }
-    if !state
-        .terminals
-        .get(&id)
-        .is_some_and(|record| record.handle.same_worker(handle))
-    {
-        return Ok(None);
-    }
-    let Some(view) = state.subscriptions.viewports.get_mut(&(client, id)) else {
-        return Ok(None);
-    };
-    if view.epoch != epoch || view.source_generation > source {
-        return Ok(None);
-    }
-    Ok(Some(view.observe(source)))
+    state
+        .presentation
+        .lock()
+        .accept_pulled_capture(client, id, handle, epoch, source)
 }
 
-/// Worker queries wait outside the host mutex: a worker's publication callback
-/// may itself acquire that mutex. This also keeps unrelated sessions responsive.
+/// Worker queries wait outside the host mutex and presentation lock: a worker's
+/// publication callback may itself acquire the presentation lock. This also
+/// keeps unrelated sessions responsive.
 pub(in crate::host) fn snapshot(
     host: &SharedHost,
     client: ClientId,
     id: TerminalId,
     after: u64,
 ) -> Result<Option<TerminalSnapshot>, ProtocolError> {
+    let gate = Arc::clone(host.control_gate());
     for _ in 0..4 {
-        let (handle, anchor, rows, epoch, shown, share_rows, gate, requested_base) = {
-            let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
-            let handle = state.history_handle(client, id)?;
-            let revision = state.presentation_revision(client, id);
+        let (handle, anchor, rows, epoch, shown, share_rows, requested_base) = {
+            let mut inner = host.presentation().lock();
+            let handle = inner.history_handle(client, id)?;
+            let revision = inner.presentation_revision(client, id);
             if after >= revision && after != 0 {
                 return Ok(None);
             }
-            let view = &state.subscriptions.viewports[&(client, id)];
-            let mut visible = state
+            let view = &inner.subscriptions.viewports[&(client, id)];
+            let mut visible = inner
                 .subscriptions
                 .by_terminal
                 .get(&id)
@@ -463,14 +1045,13 @@ pub(in crate::host) fn snapshot(
             let shown = visible.next().is_some();
             let share_rows = visible.next().is_some();
             (
-                handle.clone(),
+                handle,
                 view.scrolled().cloned(),
                 view.size.map(|size| size.rows),
                 view.epoch,
                 shown,
                 share_rows,
-                Arc::clone(&state.control_gate),
-                state
+                inner
                     .subscriptions
                     .last_sent(client, id)
                     .filter(|base| base.generation == after && after != 0)
@@ -485,32 +1066,31 @@ pub(in crate::host) fn snapshot(
                 ProtocolError::new(ProtocolErrorCode::TerminalUnavailable, message, true)
             })?;
         let mut capture = (*captured).clone();
-        // Compare cell contents outside HostState. Equal rows can safely be
+        // Compare cell contents outside locks. Equal rows can safely be
         // shared even if another reply has since replaced the requested base.
         if let Some(base) = &requested_base {
             capture.share_unchanged_rows(base);
         }
         let (capture, previous) = {
-            let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
+            let mut inner = host.presentation().lock();
             let source = capture.generation;
-            let Some(revision) =
-                accept_pulled_capture(&mut state, client, id, &handle, epoch, source)?
+            let Some(revision) = inner.accept_pulled_capture(client, id, &handle, epoch, source)?
             else {
                 continue;
             };
             capture.generation = revision;
-            // Keep the previous grid alive until after releasing the host lock,
+            // Keep the previous grid alive until after releasing the lock,
             // including when a full reply replaces it.
-            let previous = state.subscriptions.last_sent(client, id).cloned();
+            let previous = inner.subscriptions.last_sent(client, id).cloned();
             let capture = Arc::new(capture);
-            state
+            inner
                 .subscriptions
                 .viewports
                 .get_mut(&(client, id))
                 .expect("attached viewport")
                 .acknowledged_source = source;
             // The connection queues this reply after the lock is released.
-            state
+            inner
                 .subscriptions
                 .record_sent(client, id, Arc::clone(&capture), false);
             (capture, previous)
@@ -812,7 +1392,7 @@ mod tests {
         };
         let read = || snapshot(&host, 1, id, 0).unwrap().unwrap();
         let scrolled = || {
-            host.lock().unwrap().subscriptions.viewports[&(1, id)]
+            host.presentation().lock().subscriptions.viewports[&(1, id)]
                 .scrolled()
                 .is_some()
         };
@@ -824,7 +1404,7 @@ mod tests {
         scroll(-3);
         scroll(3);
         assert!(
-            host.lock().unwrap().subscriptions.viewports[&(1, id)]
+            host.presentation().lock().subscriptions.viewports[&(1, id)]
                 .anchor
                 .is_none()
         );
@@ -989,7 +1569,7 @@ mod tests {
             state.focus_client(1, id, true).unwrap();
             state.resize_client(1, id, first).unwrap();
             state.resize_client(2, id, second).unwrap();
-            assert_eq!(state.subscriptions.size_owners[&id], 1);
+            assert_eq!(state.presentation.lock().subscriptions.size_owners[&id], 1);
         }
         let deadline = Instant::now() + Duration::from_secs(3);
         while handle.snapshot().rows != 20 && Instant::now() < deadline {
@@ -1002,7 +1582,7 @@ mod tests {
             let mut state = host.lock().unwrap();
             state.focus_client(1, id, false).unwrap();
             state.focus_client(2, id, true).unwrap();
-            assert_eq!(state.subscriptions.size_owners[&id], 2);
+            assert_eq!(state.presentation.lock().subscriptions.size_owners[&id], 2);
         }
         let deadline = Instant::now() + Duration::from_secs(3);
         while handle.snapshot().rows != 10 && Instant::now() < deadline {

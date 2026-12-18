@@ -669,10 +669,7 @@ impl HostState {
             || self.terminals.values().any(|record| {
                 continues(&record.session)
                     && ((record.session.predecessor == Some(source.id)
-                        && self
-                            .subscriptions
-                            .by_terminal
-                            .contains_key(&record.session.id))
+                        && self.presentation.has_subscribers(record.session.id))
                         || self.is_live(&record.session.id)
                         || self.removal_in_transition(record.session.id))
             })

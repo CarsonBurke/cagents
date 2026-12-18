@@ -447,6 +447,7 @@ pub(crate) struct HostLock {
     chat_inventory_transfers: super::chat::inventory::SharedTransfers,
     held_followups: SharedHeldFollowups,
     watchers_state: watchers::SharedWatchers,
+    presentation: presentation::SharedPresentation,
     history_retirement: SharedHistoryRetirement,
     lifecycle: SharedLifecycle,
     device_id: SharedDeviceId,
@@ -480,6 +481,7 @@ impl HostLock {
         let chat_inventory_transfers = state.chat_inventory_transfers.clone();
         let held_followups = state.held_followups.clone();
         let watchers_state = state.watchers_state.clone();
+        let presentation = state.presentation.clone();
         let history_retirement = state.history_retirement.clone();
         let lifecycle = state.lifecycle.clone();
         let device_id = state.device_id.clone();
@@ -511,6 +513,7 @@ impl HostLock {
             chat_inventory_transfers,
             held_followups,
             watchers_state,
+            presentation,
             history_retirement,
             lifecycle,
             device_id,
@@ -675,6 +678,10 @@ impl HostLock {
         &self.watchers_state
     }
 
+    pub(in crate::host) fn presentation(&self) -> &presentation::SharedPresentation {
+        &self.presentation
+    }
+
     pub(in crate::host) fn history_retirement(&self) -> &SharedHistoryRetirement {
         &self.history_retirement
     }
@@ -751,9 +758,6 @@ thread_local! {
 
 pub(crate) struct TerminalRecord {
     screen_lost_after_crash: bool,
-    /// Finite presentation revisions outlive disconnected viewports. Hidden
-    /// reconnects suppress replay instead of sending their retained revision.
-    presentation_watermark: u64,
     pub(super) session: TerminalSession,
     /// The exact pane and source that handed this worker its conversation.
     /// Kept with the replacement so one window's durable ACK cannot hide the
@@ -1175,8 +1179,9 @@ pub(crate) struct HostState {
     /// Which paired phones the mobile bridges' connections watch for; push
     /// wake reads it on its own thread.
     pub(super) phone_watch: Arc<super::notifications::phone_watch::PhoneWatch>,
-    subscriptions: Subscriptions,
-    last_viewport_epoch: u64,
+    /// Leaf-locked terminal subscriptions, viewports, visibility, and active
+    /// worker presentation handles shared with [`HostLock`].
+    pub(super) presentation: presentation::SharedPresentation,
     pub(super) lifecycle: SharedLifecycle,
     shutdown_signal: tokio::sync::watch::Sender<()>,
     ordinary_exit_cleanup_failure: Option<u8>,
@@ -1400,6 +1405,8 @@ impl HostState {
     pub(crate) fn new(proof: HostSessionProof) -> Self {
         let proof = Arc::new(proof);
         let watchers_state = watchers::SharedWatchers::new(Arc::clone(&proof));
+        let presentation =
+            presentation::SharedPresentation::new(Arc::clone(&proof), watchers_state.clone());
         Self {
             recover_holders: false,
             recovery_socket: None,
@@ -1463,8 +1470,7 @@ impl HostState {
             notification_closed: BTreeSet::new(),
             watchers_state,
             phone_watch: Arc::default(),
-            subscriptions: Subscriptions::default(),
-            last_viewport_epoch: 0,
+            presentation,
             lifecycle: SharedLifecycle::default(),
             shutdown_signal: tokio::sync::watch::Sender::new(()),
             ordinary_exit_cleanup_failure: None,
@@ -2130,51 +2136,7 @@ impl HostState {
             self.recheck_history_readers();
         }
         self.held_followups.release_client(client_id);
-        // With each terminal's visibility before the disconnect: only a change
-        // is sent, as every other writer does. Re-sending Visible while
-        // another client still shows the terminal would force a full capture.
-        let terminals = self
-            .subscriptions
-            .by_client
-            .get(&client_id)
-            .map(|terminals| {
-                terminals
-                    .keys()
-                    .map(|&terminal_id| {
-                        (
-                            terminal_id,
-                            self.subscriptions.visibility(terminal_id),
-                            self.subscriptions
-                                .drives_presentation(client_id, terminal_id),
-                        )
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
-        let handles = terminals
-            .iter()
-            .filter_map(|(terminal_id, _, _)| {
-                self.terminals
-                    .get(terminal_id)
-                    .map(|record| record.handle.clone())
-            })
-            .collect::<Vec<_>>();
-        for (terminal_id, _, _) in &terminals {
-            self.retain_presentation_watermark(client_id, *terminal_id);
-        }
-        self.subscriptions.disconnect(client_id);
-        for (terminal_id, old_visibility, drove_presentation) in terminals {
-            if drove_presentation {
-                self.refresh_presentation_owner(terminal_id);
-            }
-            let new_visibility = self.subscriptions.visibility(terminal_id);
-            if old_visibility != new_visibility
-                && let Some(record) = self.terminals.get(&terminal_id)
-            {
-                record.handle.set_host_visibility(new_visibility);
-            }
-            self.disarm_output_if_observed(terminal_id);
-        }
+        let handles = self.presentation.disconnect_client(client_id);
         if let Some(delivery) = self.clients.remove(&client_id) {
             delivery.close_after_drain();
         }
@@ -2191,21 +2153,14 @@ impl HostState {
         terminal_id: TerminalId,
     ) -> Result<TerminalDescriptor, ProtocolError> {
         self.ensure_retention_available(&[terminal_id])?;
-        let record = self
+        let handle = self
             .terminals
             .get(&terminal_id)
-            .ok_or_else(|| not_found(terminal_id))?;
-        if self.subscriptions.attached(client_id, terminal_id) {
-            return self.descriptor(client_id, terminal_id);
-        }
-        let old_visibility = self.subscriptions.visibility(terminal_id);
-        self.subscriptions
-            .attach(client_id, terminal_id, TerminalVisibility::Hidden);
-        let new_visibility = self.subscriptions.visibility(terminal_id);
-        if old_visibility != new_visibility {
-            record.handle.set_host_visibility(new_visibility);
-        }
-        self.rearm_output(client_id, terminal_id);
+            .ok_or_else(|| not_found(terminal_id))?
+            .handle
+            .clone();
+        self.presentation
+            .attach_existing(client_id, terminal_id, &handle);
         self.descriptor(client_id, terminal_id)
     }
 
@@ -2214,150 +2169,33 @@ impl HostState {
         client_id: ClientId,
         terminal_id: TerminalId,
     ) -> Result<(), ProtocolError> {
-        if !self.terminals.contains_key(&terminal_id) {
-            return Err(not_found(terminal_id));
-        }
-        if !self.subscriptions.attached(client_id, terminal_id) {
-            return Ok(());
-        }
-        self.retain_presentation_watermark(client_id, terminal_id);
-        let drove_presentation = self
-            .subscriptions
-            .drives_presentation(client_id, terminal_id);
-        let old_visibility = self.subscriptions.visibility(terminal_id);
-        self.subscriptions.detach(client_id, terminal_id);
-        let new_visibility = self.subscriptions.visibility(terminal_id);
-        if old_visibility != new_visibility {
-            self.terminals[&terminal_id]
-                .handle
-                .set_host_visibility(new_visibility);
-        }
-        if drove_presentation {
-            self.refresh_presentation_owner(terminal_id);
-        }
-        self.disarm_output_if_observed(terminal_id);
-        Ok(())
+        self.presentation.detach(client_id, terminal_id)
     }
 
+    #[cfg(test)]
     pub(crate) fn set_visibility(
         &mut self,
         client_id: ClientId,
         terminal_id: TerminalId,
         requested: TerminalVisibility,
     ) -> Result<(), ProtocolError> {
-        let record = self
-            .terminals
-            .get(&terminal_id)
-            .ok_or_else(|| not_found(terminal_id))?;
-        let Some(old_requested) = self
-            .subscriptions
-            .by_client
-            .get(&client_id)
-            .and_then(|terminals| terminals.get(&terminal_id))
-            .copied()
-        else {
-            return Err(ProtocolError::new(
-                ProtocolErrorCode::PermissionDenied,
-                format!("client is not attached to terminal {terminal_id}"),
-                false,
-            ));
-        };
-        let drove_presentation = self
-            .subscriptions
-            .drives_presentation(client_id, terminal_id);
-        let old_visibility = self.subscriptions.visibility(terminal_id);
-        self.subscriptions
-            .set_visibility(client_id, terminal_id, requested);
-        let new_visibility = self.subscriptions.visibility(terminal_id);
-        if old_visibility != new_visibility {
-            record.handle.set_host_visibility(new_visibility);
-        }
-        if drove_presentation
-            || self
-                .subscriptions
-                .drives_presentation(client_id, terminal_id)
-        {
-            self.refresh_presentation_owner(terminal_id);
-        }
-        if requested == TerminalVisibility::Visible {
-            let generation = self.presentation_revision(client_id, terminal_id);
-            if let Some(delivery) = self.clients.get(&client_id) {
-                let _ = delivery.push(Outbound::broadcast(
-                    &self.proof,
-                    ServerMessage::Redraw {
-                        terminal_id,
-                        generation,
-                    },
-                ));
-            }
-        }
-        if (old_requested == TerminalVisibility::Visible)
-            != (requested == TerminalVisibility::Visible)
-        {
-            self.rearm_output(client_id, terminal_id);
-        }
-        Ok(())
+        self.presentation
+            .set_visibility(client_id, terminal_id, requested)
     }
 
-    fn rearm_output(&mut self, client_id: ClientId, terminal_id: TerminalId) {
-        let Some(observation) = self.subscriptions.output.get_mut(&(client_id, terminal_id)) else {
-            return;
-        };
-        observation.notified = false;
-        if self
-            .subscriptions
-            .by_client
-            .get(&client_id)
-            .and_then(|terminals| terminals.get(&terminal_id))
-            .is_some_and(|visibility| *visibility != TerminalVisibility::Visible)
-            && let Some(record) = self.terminals.get(&terminal_id)
-        {
-            observation.after_sequence = record.handle.observe_next_output();
-        }
-        self.disarm_output_if_observed(terminal_id);
-    }
-
-    fn disarm_output_if_observed(&self, terminal_id: TerminalId) {
-        let needs_output = self
-            .subscriptions
-            .by_terminal
-            .get(&terminal_id)
-            .is_some_and(|clients| {
-                clients.iter().any(|(client, visibility)| {
-                    *visibility != TerminalVisibility::Visible
-                        && self
-                            .subscriptions
-                            .output
-                            .get(&(*client, terminal_id))
-                            .is_some_and(|observation| !observation.notified)
-                })
-            });
-        if !needs_output && let Some(record) = self.terminals.get(&terminal_id) {
-            record.handle.stop_observing_output();
-        }
-    }
-
+    #[cfg(test)]
     pub(crate) fn acknowledge_output(
         &mut self,
         client_id: ClientId,
         terminal_id: TerminalId,
         epoch: u64,
     ) -> Result<(), ProtocolError> {
-        self.attached_terminal(client_id, terminal_id)?;
-        let observation = self
-            .subscriptions
-            .output
-            .get_mut(&(client_id, terminal_id))
-            .expect("attached terminal observation");
-        if epoch > observation.epoch {
-            observation.epoch = epoch;
-            self.rearm_output(client_id, terminal_id);
-        }
-        Ok(())
+        self.presentation
+            .acknowledge_output(client_id, terminal_id, epoch)
     }
 
     pub(super) fn attached_terminal_conversation(&self, client: ClientId, id: TerminalId) -> bool {
-        self.attached_terminal(client, id).is_ok()
+        self.presentation.attached_terminal_exists(client, id)
     }
 
     pub(crate) fn list(&self, client_id: ClientId) -> Vec<TerminalDescriptor> {
@@ -2464,7 +2302,7 @@ impl HostState {
         terminal_id: TerminalId,
     ) -> Result<TerminalDescriptor, ProtocolError> {
         self.descriptor_as(
-            self.subscriptions.attached(client_id, terminal_id),
+            self.presentation.attached(client_id, terminal_id),
             terminal_id,
         )
     }
@@ -2651,15 +2489,7 @@ impl HostState {
         if let Some(courier) = self.services.mailbox() {
             courier.wake();
         }
-        let clients: Vec<_> = self
-            .subscriptions
-            .by_terminal
-            .get(&terminal_id)
-            .map(|clients| clients.keys().copied().collect())
-            .unwrap_or_default();
-        for client in clients {
-            self.subscriptions.detach(client, terminal_id);
-        }
+        self.presentation.retire_worker(terminal_id);
         Some(record)
     }
 
@@ -3009,7 +2839,7 @@ impl HostState {
         )?;
         let descriptor = self.descriptor(client_id, id)?;
         self.published_terminal_workers.observe(id, instance);
-        self.rearm_output(client_id, id);
+        self.presentation.lock().rearm_output(client_id, id);
         self.publish_worker(client_id, id);
         Ok(descriptor)
     }
@@ -3040,11 +2870,12 @@ impl HostState {
         self.inventory_changed();
         self.notification_closed.remove(&terminal_id);
         self.terminal_completions.watch(terminal_id, &handle);
+        self.presentation
+            .register_worker(terminal_id, handle.clone());
         self.terminals.insert(
             terminal_id,
             TerminalRecord {
                 screen_lost_after_crash: false,
-                presentation_watermark: 0,
                 session,
                 chat_handoff: None,
                 handle,
@@ -3078,17 +2909,18 @@ impl HostState {
         } else {
             TerminalVisibility::Hidden
         };
-        self.subscriptions
-            .attach(client_id, terminal_id, visibility);
+        self.presentation
+            .attach_on_spawn(client_id, terminal_id, visibility);
         Ok(())
     }
 
+    #[cfg(test)]
     fn attached_terminal(
         &self,
         client_id: ClientId,
         terminal_id: TerminalId,
     ) -> Result<&TerminalRecord, ProtocolError> {
-        if !self.subscriptions.attached(client_id, terminal_id) {
+        if !self.presentation.attached(client_id, terminal_id) {
             return Err(ProtocolError::new(
                 ProtocolErrorCode::PermissionDenied,
                 format!("client is not attached to terminal {terminal_id}"),
@@ -3120,28 +2952,23 @@ impl HostState {
     /// A retained final grid can gain or lose UI focus after its process exits.
     /// Presentation and input still belong to a PTY held by descendants, even
     /// after its original process no longer grants process-control authority.
+    #[cfg(test)]
     pub(crate) fn surface_handle(
         &self,
         client_id: ClientId,
         terminal_id: TerminalId,
     ) -> Result<TerminalHandle, ProtocolError> {
-        let record = self.attached_terminal(client_id, terminal_id)?;
-        if record.handle.is_completed() {
-            return Err(ProtocolError::terminal_output_completed());
-        }
-        Ok(record.handle.clone())
+        self.presentation.surface_handle(client_id, terminal_id)
     }
 
     /// Read-only history and presentation remain available after PTY teardown.
+    #[cfg(test)]
     pub(crate) fn history_handle(
         &self,
         client_id: ClientId,
         terminal_id: TerminalId,
     ) -> Result<TerminalHandle, ProtocolError> {
-        Ok(self
-            .attached_terminal(client_id, terminal_id)?
-            .handle
-            .clone())
+        self.presentation.history_handle(client_id, terminal_id)
     }
 
     #[cfg(test)]
@@ -3158,27 +2985,15 @@ impl HostState {
     /// does not imply PTY EOF: descendants may still be producing output.
     /// Return the handle; acknowledgment may synchronously wake the host and
     /// must be performed by the caller after releasing the host lock.
+    #[cfg(test)]
     pub(crate) fn redraw_ack_handle(
         &self,
         client_id: ClientId,
         terminal_id: TerminalId,
         generation: u64,
     ) -> Result<TerminalHandle, ProtocolError> {
-        let record = self.attached_terminal(client_id, terminal_id)?;
-        if generation
-            > self
-                .subscriptions
-                .viewports
-                .get(&(client_id, terminal_id))
-                .map_or(record.handle.generation(), |view| view.revision)
-        {
-            return Err(ProtocolError::new(
-                ProtocolErrorCode::InvalidRequest,
-                "cannot acknowledge a terminal generation that was not published",
-                false,
-            ));
-        }
-        Ok(record.handle.clone())
+        self.presentation
+            .redraw_ack_handle(client_id, terminal_id, generation)
     }
 
     pub(crate) fn replay_events(
@@ -3879,7 +3694,7 @@ impl HostState {
             .map(|record| record.handle.clone())
             .collect();
         let deliveries = self.clients.values().cloned().collect();
-        self.subscriptions = Subscriptions::default();
+        self.presentation.clear_subscriptions();
         (handles, deliveries)
     }
 }

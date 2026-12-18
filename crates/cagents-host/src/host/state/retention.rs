@@ -156,6 +156,7 @@ impl HostState {
         self.terminal_completions.observed.remove(&id);
         let removed = self.terminals.remove(&id);
         if removed.is_some() {
+            self.presentation.remove_worker(id);
             self.inventory_changed();
         }
         removed
@@ -188,7 +189,7 @@ impl HostState {
             && !self.startup_custody.contains(&id)
             && !self.publication_pending.contains_key(&id)
             && !self.terminal_retirements.contains_key(&id)
-            && self.subscriptions.clients(id).is_empty()
+            && !self.presentation.has_subscribers(id)
             && !self.chats.contains_key(&id)
             && !self.chat_handoffs.contains_key(&id)
             // Return-to-terminal receipts are keyed by the original chat,
@@ -552,10 +553,12 @@ mod tests {
         assert!(observed_candidates(&state, &empty).is_empty());
         state.startup_custody.remove(&only);
         state
+            .presentation
+            .lock()
             .subscriptions
             .attach(2, only, TerminalVisibility::Hidden);
         assert!(observed_candidates(&state, &empty).is_empty());
-        state.subscriptions.detach(2, only);
+        state.presentation.lock().subscriptions.detach(2, only);
         state
             .terminal_retirements
             .insert(only, Retirement::submitting(handles[0].clone()));
