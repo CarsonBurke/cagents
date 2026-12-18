@@ -1543,11 +1543,19 @@ impl RepositoryRuntime {
                 if !self.can_apply_markdown_mode(preview) {
                     return Task::none();
                 }
+                let was_edit = self.source_surface == SourceSurface::Editor
+                    && self.markdown_mode == MarkdownMode::Edit;
+                let was_preview = self.source_surface == SourceSurface::Editor
+                    && self.markdown_mode == MarkdownMode::Preview;
                 self.capture_native_viewport();
-                // Preview has its own retained viewport. Only an explicit
-                // return to Edit follows the source line currently in Diff.
+                // Returning to Edit follows whichever surface was on screen:
+                // Diff aligns to the diff line, and a scrolled Preview aligns
+                // to its top visible block (#7819).
                 if !preview {
                     self.align_editor_to_diff();
+                    if was_preview && !self.align_editor_to_preview() {
+                        self.ensure_caret_on_screen();
+                    }
                 }
                 let next_mode = if preview {
                     MarkdownMode::Preview
@@ -1574,16 +1582,27 @@ impl RepositoryRuntime {
                     }
                 }
                 self.restore_native_viewport();
-                // The toolbar button that chose Preview keeps the keyboard
-                // otherwise, and Page Down would scroll nothing.
-                let focus = if preview {
+                // Switching Edit -> Preview aligns the preview to the editor's
+                // top visible source line (#7819); entering Preview from Diff
+                // keeps Preview's own retained viewport.
+                let scroll = if preview && was_edit {
+                    self.align_preview_to_editor(card)
+                        .unwrap_or_else(|| self.restore_visible_scroll())
+                } else {
+                    self.restore_visible_scroll()
+                };
+                // The toolbar button that switched modes keeps the keyboard
+                // otherwise: Preview needs it for Page Down, and Edit needs it
+                // so typing goes straight into the note (#7819). When Find is
+                // open in Edit, keep focus in Find.
+                let focus = if preview || !self.find_open {
                     self.focus_content(card)
                 } else {
                     Task::none()
                 };
                 Task::batch([
                     self.ensure_current_diff(card),
-                    self.restore_visible_scroll(),
+                    scroll,
                     self.diagram_task(card),
                     focus,
                 ])

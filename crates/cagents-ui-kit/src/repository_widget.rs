@@ -1247,6 +1247,9 @@ struct EditorDocument {
     #[cfg(any(test, feature = "test-support"))]
     inferences: usize,
     markdown_items: Arc<[markdown::Item]>,
+    /// Inclusive 1-based source line range for each top-level entry in
+    /// [`EditorDocument::markdown_items`], kept 1-to-1 for Edit/Preview sync (#7819).
+    markdown_item_lines: Arc<[std::ops::RangeInclusive<u32>]>,
     /// Whether [`EditorDocument::markdown_items`] still describes the buffer.
     ///
     /// Parsing is the whole document's work and only the preview surface
@@ -2850,6 +2853,11 @@ pub struct RepositoryRuntime {
     /// Where the rendered preview was last seen scrolled, written directly by
     /// the scroll tracker without emitting a message on every scroll step.
     preview_scroll_seen: Cell<Option<f32>>,
+    /// Laid-out `(top, height)` in scrollable-content coordinates for each
+    /// top-level block in the rendered Markdown preview, updated during layout
+    /// so Preview -> Edit switches can align synchronously to the top visible
+    /// block's source line (#7819).
+    preview_block_bounds: std::cell::RefCell<Vec<(f32, f32)>>,
     /// Find over the rendered preview, while the preview is what Find
     /// searches: the text on screen, not the Markdown behind it.
     preview_find: preview_find::PreviewFind,

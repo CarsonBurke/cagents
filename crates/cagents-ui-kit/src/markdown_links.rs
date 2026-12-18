@@ -56,20 +56,22 @@ pub fn heading_id(card: crate::model::CardId, index: usize) -> Id {
 }
 
 pub fn scroll_to_heading<T: Send + 'static>(scroll: Id, target: Id) -> iced::Task<T> {
-    scroll_to_heading_anchored(scroll, target, false)
+    scroll_to_item_fraction(scroll, target, 0.0)
 }
 
-pub(crate) fn scroll_to_heading_anchored<T: Send + 'static>(
+/// Scrolls `scroll` so `target` sits at the top of the viewport, advanced by
+/// `fraction` (in `0.0..=1.0`) of `target`'s laid-out height (#7819).
+pub fn scroll_to_item_fraction<T: Send + 'static>(
     scroll: Id,
     target: Id,
-    bottom: bool,
+    fraction: f32,
 ) -> iced::Task<T> {
     struct Find {
         scroll: Id,
         target: Id,
         top: Option<f32>,
         offset: Option<f32>,
-        bottom: bool,
+        fraction: f32,
         travel: f32,
     }
     impl<T: 'static> Operation<T> for Find {
@@ -92,12 +94,7 @@ pub(crate) fn scroll_to_heading_anchored<T: Send + 'static>(
         fn container(&mut self, id: Option<&Id>, bounds: Rectangle) {
             if id == Some(&self.target) {
                 self.offset = self.top.map(|top| {
-                    let from_top = (bounds.y - top).clamp(0.0, self.travel);
-                    if self.bottom {
-                        self.travel - from_top
-                    } else {
-                        from_top
-                    }
+                    (bounds.y - top + bounds.height * self.fraction).clamp(0.0, self.travel)
                 });
             }
         }
@@ -118,7 +115,7 @@ pub(crate) fn scroll_to_heading_anchored<T: Send + 'static>(
         target,
         top: None,
         offset: None,
-        bottom,
+        fraction: fraction.clamp(0.0, 1.0),
         travel: 0.0,
     })
 }

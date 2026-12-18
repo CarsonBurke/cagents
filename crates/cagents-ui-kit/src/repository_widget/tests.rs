@@ -15998,3 +15998,106 @@ fn an_image_offers_copy_image_and_no_empty_more() {
         "{labels:?}"
     );
 }
+
+#[test]
+fn markdown_edit_and_preview_align_by_source_line_and_keep_caret_on_screen() {
+    use super::diff_viewport::{
+        preview_block_at_offset, preview_block_for_source_line, source_line_for_preview_block,
+    };
+
+    // Pure mapping checks: headings, blank-line gaps, multi-line blocks, trailing lines.
+    let ranges = [1..=1, 3..=6, 8..=8, 10..=15];
+    assert_eq!(preview_block_for_source_line(&ranges, 1), Some((0, 0.0)));
+    assert_eq!(preview_block_for_source_line(&ranges, 2), Some((1, 0.0)));
+    assert_eq!(preview_block_for_source_line(&ranges, 3), Some((1, 0.0)));
+    assert_eq!(preview_block_for_source_line(&ranges, 5), Some((1, 0.5)));
+    assert_eq!(preview_block_for_source_line(&ranges, 8), Some((2, 0.0)));
+    assert_eq!(preview_block_for_source_line(&ranges, 99), Some((3, 0.0)));
+    assert_eq!(source_line_for_preview_block(&ranges, 1, 0.0), Some(3));
+    assert_eq!(source_line_for_preview_block(&ranges, 1, 1.0), Some(6));
+    assert_eq!(source_line_for_preview_block(&ranges, 2, 0.0), Some(8));
+    assert_eq!(
+        preview_block_at_offset(&[(24.0, 40.0), (80.0, 120.0), (220.0, 40.0)], 140.0),
+        Some((1, 0.5))
+    );
+
+    // End-to-end RepositoryRuntime Edit -> Preview -> scroll -> Edit sync (#7819).
+    let card = CardId::new();
+    let mut text = String::new();
+    for section in 1..=10 {
+        text.push_str(&format!(
+            "## Section {section}\n\nParagraph {section} line one.\nParagraph {section} line two.\n\n"
+        ));
+    }
+    let (mut runtime, _) = RepositoryRuntime::open_fixture(card, "notes.md", &text);
+    // Scroll editor down to Section 4 (each section is 5 lines: starts at line 16, 0-based 15).
+    let section_4_line = 15usize;
+    if let DocumentState::Editable(document) = &mut runtime.document {
+        document.markdown = true;
+        document
+            .content
+            .restore_scroll_position(text_editor::ScrollPosition {
+                line: section_4_line,
+                vertical: 0.0,
+                horizontal: 0.0,
+            });
+    }
+
+    // Switch Edit -> Preview: parses item lines and aligns preview to Section 4's heading block.
+    drop(runtime.update(RepositoryAction::ApplyMarkdownMode {
+        card,
+        preview: true,
+    }));
+    assert_eq!(runtime.markdown_mode, MarkdownMode::Preview);
+    let section_4_block = {
+        let DocumentState::Editable(document) = &runtime.document else {
+            panic!("editable document");
+        };
+        assert_eq!(
+            document.markdown_items.len(),
+            document.markdown_item_lines.len()
+        );
+        preview_block_for_source_line(&document.markdown_item_lines, (section_4_line + 1) as u32)
+            .expect("Section 4 block")
+            .0
+    };
+    assert_eq!(section_4_block, 6, "Section 4 heading is block index 6");
+
+    // Lay out Preview so `track_child_y_bounds` populates `preview_block_bounds`.
+    let renderer = headless_renderer();
+    let mut tree = Tree::new(editor_surface(card, &runtime).as_widget());
+    {
+        let mut element = editor_surface(card, &runtime);
+        element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(iced::Size::ZERO, iced::Size::new(600.0, 240.0)),
+        );
+    }
+    let section_7_top = {
+        let bounds = runtime.preview_block_bounds.borrow();
+        assert_eq!(bounds.len(), 20, "10 headings + 10 paragraphs");
+        bounds[12].0 // Section 7 heading is block index 12 (line 31, 0-based 30)
+    };
+    runtime.preview_scroll_seen.set(Some(section_7_top + 1.0));
+
+    // Switch Preview -> Edit: aligns editor viewport and caret to Section 7.
+    drop(runtime.update(RepositoryAction::ApplyMarkdownMode {
+        card,
+        preview: false,
+    }));
+    assert_eq!(runtime.markdown_mode, MarkdownMode::Edit);
+    let DocumentState::Editable(document) = &runtime.document else {
+        panic!("editable document");
+    };
+    assert_eq!(
+        document.content.scroll_position().line,
+        30,
+        "editor should scroll to Section 7's source line"
+    );
+    assert_eq!(
+        runtime.cursor_position(),
+        Some(LspPosition::new(30, 0)),
+        "caret should land on screen at Section 7"
+    );
+}
