@@ -85,13 +85,10 @@ fn mail_follows_the_owners_continuation(post: fn(Outgoing) -> Operation) {
 
     // Use the live courier handle, but drive its scans explicitly so a
     // background scan cannot mask the immediate request's behavior.
-    let (seal, frames) = {
-        let state = host.lock().unwrap();
-        (
-            state.mailbox_seal.clone().unwrap(),
-            state.services.delivered_frames(),
-        )
-    };
+    let (seal, frames) = (
+        host.services().mailbox_seal().unwrap(),
+        host.services().delivered_frames(),
+    );
     let courier = Handle(Arc::new(Inner {
         claim_epoch: uuid::Uuid::new_v4(),
         update_runtime: None,
@@ -108,7 +105,7 @@ fn mail_follows_the_owners_continuation(post: fn(Outgoing) -> Operation) {
         scanned: Condvar::new(),
         answering: Default::default(),
     }));
-    host.lock().unwrap().mailbox = Some(courier.clone());
+    host.services().set_mailbox(Some(courier.clone()));
 
     let call = |operation| {
         crate::host::client::process_request(

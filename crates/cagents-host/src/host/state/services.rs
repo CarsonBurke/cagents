@@ -2,7 +2,7 @@
 //! subsystems (`work`, `candidates`, `schedules`, `automations`,
 //! `prompt_answering`, `browser_cdp`, `mobile_relay`, `prompt_cache`,
 //! `chat_deliveries`, `background_chat_closes`, `delivered_frames`,
-//! `channel_titles`, and `workspace_registry`).
+//! `channel_titles`, `workspace_registry`, `mailbox`, and `mailbox_seal`).
 //!
 //! # Lock order
 //!
@@ -33,6 +33,8 @@ struct Inner {
     delivered_frames: Option<Arc<super::super::model::DeliveredFrames>>,
     channel_titles: Option<super::super::workspace::titles::Updates>,
     workspace_registry: Option<Arc<Mutex<super::super::model::Registry>>>,
+    mailbox: Option<super::super::agent_execution::mailbox::Handle>,
+    mailbox_seal: Option<Arc<crate::agent_execution::mailbox::Seal>>,
 }
 
 impl Default for Inner {
@@ -54,6 +56,8 @@ impl Default for Inner {
             delivered_frames: None,
             channel_titles: None,
             workspace_registry: None,
+            mailbox: None,
+            mailbox_seal: None,
         }
     }
 }
@@ -336,6 +340,46 @@ impl ServiceHandles {
             .unwrap_or_else(PoisonError::into_inner)
             .workspace_registry = registry;
     }
+
+    pub(in crate::host) fn mailbox(
+        &self,
+    ) -> Option<super::super::agent_execution::mailbox::Handle> {
+        self.0
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .mailbox
+            .clone()
+    }
+
+    pub(in crate::host) fn set_mailbox(
+        &self,
+        handle: Option<super::super::agent_execution::mailbox::Handle>,
+    ) {
+        self.0
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .mailbox = handle;
+    }
+
+    pub(in crate::host) fn mailbox_seal(
+        &self,
+    ) -> Option<Arc<crate::agent_execution::mailbox::Seal>> {
+        self.0
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .mailbox_seal
+            .clone()
+    }
+
+    pub(in crate::host) fn set_mailbox_seal(
+        &self,
+        seal: Option<Arc<crate::agent_execution::mailbox::Seal>>,
+    ) {
+        self.0
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .mailbox_seal = seal;
+    }
 }
 
 #[cfg(test)]
@@ -370,6 +414,8 @@ mod tests {
             assert!(worker_host.services().delivered_frames().is_none());
             assert!(worker_host.services().channel_titles().is_none());
             assert!(worker_host.services().workspace_registry().is_none());
+            assert!(worker_host.services().mailbox().is_none());
+            assert!(worker_host.services().mailbox_seal().is_none());
             let _ = worker_host.services().prompt_cache();
             worker_host.tally_updates().notify_one();
             worker_host
