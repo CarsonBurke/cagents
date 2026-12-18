@@ -997,6 +997,21 @@ where
         emit_error(cli.global.json, &device_app_error(error));
         return ExitCode::FAILURE;
     }
+    if let TopCommand::Sessions(arguments) = &cli.command
+        && let Some(interval_secs) = arguments.watch
+    {
+        return match sessions::watch(
+            arguments,
+            Duration::from_secs(interval_secs),
+            cli.global.json,
+        ) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                emit_error(cli.global.json, &error);
+                ExitCode::from(if error.kind == "timeout" { 3 } else { 1 })
+            }
+        };
+    }
     match execute_with_model_context(cli.command, project_channel_context, service_context) {
         Ok(output) => {
             let code = output.exit_code();

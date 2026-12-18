@@ -1729,3 +1729,191 @@ fn rollup_and_topology_human_surface_cold_caches_providers_accounts_and_blocks()
         "expected account breakdown in rollup:\n{rollup}"
     );
 }
+
+#[test]
+fn ls_watch_flag_parses_default_custom_and_rejects_zero() {
+    let default_watch = Cli::try_parse_from(["cagents", "ls", "--watch"]).unwrap();
+    let TopCommand::Sessions(args) = default_watch.command else {
+        panic!("expected sessions command");
+    };
+    assert_eq!(args.watch, Some(2));
+
+    let custom = Cli::try_parse_from([
+        "cagents",
+        "ls",
+        "--rollup",
+        "--watch",
+        "5",
+        "--all",
+        "--attention",
+    ])
+    .unwrap();
+    let TopCommand::Sessions(args) = custom.command else {
+        panic!("expected sessions command");
+    };
+    assert_eq!(args.watch, Some(5));
+    assert!(args.rollup);
+    assert!(args.all);
+    assert!(args.attention);
+
+    let flag_followed_by_flag =
+        Cli::try_parse_from(["cagents", "ls", "--tree", "--watch", "--all"]).unwrap();
+    let TopCommand::Sessions(args) = flag_followed_by_flag.command else {
+        panic!("expected sessions command");
+    };
+    assert_eq!(args.watch, Some(2));
+    assert!(args.tree);
+    assert!(args.all);
+
+    assert!(Cli::try_parse_from(["cagents", "ls", "--watch", "0"]).is_err());
+}
+
+#[test]
+fn watch_loop_deduplicates_frames_in_tty_and_non_tty_human_modes() {
+    let snapshots = [
+        CommandOutput {
+            command: "sessions",
+            data: Value::Null,
+            human: "frame one".to_owned(),
+        },
+        CommandOutput {
+            command: "sessions",
+            data: Value::Null,
+            human: "frame one".to_owned(),
+        },
+        CommandOutput {
+            command: "sessions",
+            data: Value::Null,
+            human: "frame two".to_owned(),
+        },
+    ];
+
+    // TTY clears screen and renders header on each change, skipping duplicates.
+    let mut tty_buf = Vec::new();
+    let index = std::cell::Cell::new(0usize);
+    let mut sleeps = Vec::new();
+    watch_loop(
+        || {
+            let i = index.get();
+            let out = CommandOutput {
+                command: snapshots[i].command,
+                data: snapshots[i].data.clone(),
+                human: snapshots[i].human.clone(),
+            };
+            index.set(i + 1);
+            Ok(out)
+        },
+        &mut tty_buf,
+        WatchOptions {
+            interval: Duration::from_secs(3),
+            json_output: false,
+            is_terminal: true,
+        },
+        |duration| {
+            sleeps.push(duration);
+            index.get() < snapshots.len()
+        },
+    )
+    .unwrap();
+    let tty_out = String::from_utf8(tty_buf).unwrap();
+    assert_eq!(sleeps.len(), 3);
+    assert_eq!(tty_out.matches("\x1b[2J\x1b[H").count(), 2, "{tty_out:?}");
+    assert!(tty_out.contains("Watching sessions every 3s (Ctrl-C to stop)"));
+    assert!(tty_out.contains("frame one"));
+    assert!(tty_out.contains("frame two"));
+
+    // Non-TTY emits clean separator only when snapshot changes.
+    let mut pipe_buf = Vec::new();
+    let index = std::cell::Cell::new(0usize);
+    watch_loop(
+        || {
+            let i = index.get();
+            let out = CommandOutput {
+                command: snapshots[i].command,
+                data: snapshots[i].data.clone(),
+                human: snapshots[i].human.clone(),
+            };
+            index.set(i + 1);
+            Ok(out)
+        },
+        &mut pipe_buf,
+        WatchOptions {
+            interval: Duration::from_secs(2),
+            json_output: false,
+            is_terminal: false,
+        },
+        |_| index.get() < snapshots.len(),
+    )
+    .unwrap();
+    let pipe_out = String::from_utf8(pipe_buf).unwrap();
+    assert_eq!(pipe_out, "frame one\n---\nframe two\n");
+}
+
+#[test]
+fn watch_loop_emits_deduplicated_ndjson_and_handles_broken_pipe() {
+    let frames = [
+        json!({"scope": "all", "sessions": [{"id": "a"}]}),
+        json!({"scope": "all", "sessions": [{"id": "a"}]}),
+        json!({"scope": "all", "sessions": [{"id": "a"}, {"id": "b"}]}),
+    ];
+    let mut buf = Vec::new();
+    let index = std::cell::Cell::new(0usize);
+    watch_loop(
+        || {
+            let i = index.get();
+            let data = frames[i].clone();
+            index.set(i + 1);
+            Ok(CommandOutput {
+                command: "sessions",
+                data,
+                human: String::new(),
+            })
+        },
+        &mut buf,
+        WatchOptions {
+            interval: Duration::from_secs(1),
+            json_output: true,
+            is_terminal: false,
+        },
+        |_| index.get() < frames.len(),
+    )
+    .unwrap();
+    let text = String::from_utf8(buf).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 2, "{text}");
+    let first: Value = serde_json::from_str(lines[0]).unwrap();
+    let second: Value = serde_json::from_str(lines[1]).unwrap();
+    assert_eq!(first["ok"], true);
+    assert_eq!(first["command"], "sessions");
+    assert_eq!(first["data"]["sessions"].as_array().unwrap().len(), 1);
+    assert_eq!(second["data"]["sessions"].as_array().unwrap().len(), 2);
+
+    struct BrokenPipeWriter;
+    impl Write for BrokenPipeWriter {
+        fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+            Err(io::Error::new(io::ErrorKind::BrokenPipe, "closed"))
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut broken = BrokenPipeWriter;
+    watch_loop(
+        || {
+            Ok(CommandOutput {
+                command: "sessions",
+                data: json!({"scope": "all"}),
+                human: "hi".to_owned(),
+            })
+        },
+        &mut broken,
+        WatchOptions {
+            interval: Duration::from_secs(1),
+            json_output: true,
+            is_terminal: false,
+        },
+        |_| true,
+    )
+    .unwrap();
+}

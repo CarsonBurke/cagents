@@ -1,6 +1,6 @@
 use super::{FIELDS_HELP, PathBuf};
 
-#[derive(Debug, clap::Args)]
+#[derive(Debug, Clone, clap::Args)]
 pub struct SessionsArgs {
     /// List sessions in every open project, including those of automations
     /// that answer permission prompts, which other listings leave out. With
@@ -32,6 +32,16 @@ pub struct SessionsArgs {
     /// failed, rate-limited, or running an agent that is waiting or failed).
     #[arg(long)]
     pub attention: bool,
+    /// Re-run the listing every N seconds and refresh when it changes
+    /// (defaults to 2 seconds when no interval is given).
+    #[arg(
+        long,
+        value_name = "SECONDS",
+        num_args = 0..=1,
+        default_missing_value = "2",
+        value_parser = clap::value_parser!(u64).range(1..)
+    )]
+    pub watch: Option<u64>,
     #[command(flatten)]
     pub fields: FieldsArgs,
 }
