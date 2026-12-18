@@ -3,12 +3,11 @@
 over file:// so nothing is downloaded."""
 import contextlib
 import hashlib
-import importlib.machinery
-import importlib.util
 import io
 import json
 import os
 from pathlib import Path
+import sys
 import tarfile
 import tempfile
 import unittest
@@ -16,6 +15,8 @@ import unittest.mock
 
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+import script_loader
 NAME = "cef_binary_fixture_linux64_minimal"
 RUNTIME = {
     "Release/libcef.so": b"libcef",
@@ -32,10 +33,7 @@ RUNTIME = {
 
 
 def load():
-    loader = importlib.machinery.SourceFileLoader("cef_dist", str(ROOT / "scripts/cef-dist"))
-    module = importlib.util.module_from_spec(importlib.util.spec_from_loader("cef_dist", loader))
-    loader.exec_module(module)
-    return module
+    return script_loader.load_repo_script(ROOT, "scripts/cef-dist", name="cef_dist", register=False)
 
 
 class CefDist(unittest.TestCase):

@@ -1,8 +1,6 @@
 #!/usr/bin/env python3
 """Contract for scripts/lock-holders, using private locks and owned processes."""
 import contextlib
-import importlib.machinery
-import importlib.util
 import os
 import signal
 import subprocess
@@ -15,6 +13,9 @@ import unittest.mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+import script_loader
+
 TOOL = ROOT / "scripts" / "lock-holders"
 # Bounds only a hang: every wait it guards returns as soon as what it waits for happens.
 HANG_GUARD = 60
@@ -75,10 +76,7 @@ class LockHolders(unittest.TestCase):
     def test_a_slots_cost_record_is_not_listed_as_a_lock(self):
         Path(f"{self.lock}.1").touch()
         Path(f"{self.lock}.cost").touch()
-        loader = importlib.machinery.SourceFileLoader("lock_holders_tool", str(TOOL))
-        spec = importlib.util.spec_from_loader(loader.name, loader)
-        tool = importlib.util.module_from_spec(spec)
-        loader.exec_module(tool)
+        tool = script_loader.load_script("lock_holders_tool", TOOL, register=False)
         with unittest.mock.patch.dict(os.environ, {"CAGENTS_BUILD_LOCK": str(self.lock)}):
             locks = tool.default_locks()
         self.assertIn(str(self.lock), locks)
@@ -310,10 +308,7 @@ class LockHolders(unittest.TestCase):
         self.assertNotIn(f"waiting for {other}", report)
 
     def test_a_queued_request_is_not_taken_for_a_hidden_holder(self):
-        loader = importlib.machinery.SourceFileLoader("lock_holders_tool", str(TOOL))
-        spec = importlib.util.spec_from_loader(loader.name, loader)
-        tool = importlib.util.module_from_spec(spec)
-        loader.exec_module(tool)
+        tool = script_loader.load_script("lock_holders_tool", TOOL, register=False)
         with unittest.mock.patch.object(tool, "lock_records", return_value=[(os.getpid(), 7, True)]), \
                 unittest.mock.patch.object(tool.os, "listdir", side_effect=PermissionError):
             self.assertEqual(tool.hidden_lockers(), {})
@@ -395,10 +390,7 @@ class LockHolders(unittest.TestCase):
 
     def test_a_locker_with_readable_descriptors_is_not_reported_for_another_file(self):
         # Same inode number, other file: what a btrfs subvolume can produce.
-        loader = importlib.machinery.SourceFileLoader("lock_holders_tool", str(TOOL))
-        spec = importlib.util.spec_from_loader(loader.name, loader)
-        tool = importlib.util.module_from_spec(spec)
-        loader.exec_module(tool)
+        tool = script_loader.load_script("lock_holders_tool", TOOL, register=False)
         with unittest.mock.patch.object(tool, "lock_records", return_value=[(os.getpid(), 7, False)]):
             self.assertEqual(tool.hidden_lockers(), {})
         with unittest.mock.patch.object(tool, "lock_records", return_value=[(os.getpid(), 7, False)]), \

@@ -1,8 +1,6 @@
 #!/usr/bin/python3
 """Exercise the watcher against real disposable Git history, with no Rust builds or API writes."""
 import fcntl
-import importlib.machinery
-import importlib.util
 import json
 import os
 from pathlib import Path
@@ -16,11 +14,11 @@ import unittest
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+import script_loader
+
 SOURCE = ROOT / "scripts/main-build-sentinel"
-loader = importlib.machinery.SourceFileLoader("sentinel", str(SOURCE))
-spec = importlib.util.spec_from_loader(loader.name, loader)
-sentinel = importlib.util.module_from_spec(spec)
-loader.exec_module(sentinel)
+sentinel = script_loader.load_script("sentinel", SOURCE)
 
 
 class SentinelTests(unittest.TestCase):
