@@ -63,43 +63,83 @@ fn generated(app: AppTheme) -> Option<&'static Theme> {
 }
 
 /// Calls `style` with the scopes the token `text` is styled by: those its
-/// grammar put it in, `scopes`, and `keyword.operator.word` for a word the
-/// grammar scopes as an operator.
+/// grammar put it in, `scopes`, plus:
+/// - `keyword.operator.word` for a word the grammar scopes as an operator;
+/// - `support.type.primitive.rust` for a Rust primitive type that the bundled
+///   Rust grammar scopes as plain `storage.type.rust` (the same scope as `let`).
 ///
 /// Grammars scope a word that works as an operator (Rust's `as` and `in`,
 /// JavaScript's `typeof`, Python's `not`, SQL's `like`) as `keyword.operator`,
 /// as they do `+` and `=`, and often under the same name: Rust's `as` and `?`
-/// are both `keyword.operator.rust`. No selector can tell them apart, so the
-/// word is told by its text and given the scope the conventions name such
-/// words with, which a palette reads as a keyword. Every surface that colours
-/// code styles its tokens through here, so they agree.
+/// are both `keyword.operator.rust`. Similarly, the bundled Rust grammar scopes
+/// primitive types (`u32`, `usize`, `str`, `bool`, …) as `storage.type.rust`
+/// everywhere, including `let x: u32`, `v as u32`, `impl Trait for u8`,
+/// `const N: usize`, `static S: &str`, `type A = u64`, and closure annotations.
+/// No selector can tell them apart from keywords, so both are told by their
+/// text here. Every surface that colours code styles its tokens through here,
+/// so they agree.
 pub(crate) fn style_token<T>(
     scopes: &mut Vec<Scope>,
     text: &str,
     style: impl FnOnce(&[Scope]) -> T,
 ) -> T {
-    static OPERATOR: LazyLock<[Scope; 2]> = LazyLock::new(|| {
-        ["keyword.operator", "keyword.operator.word"]
-            .map(|name| Scope::new(name).expect("the operator scopes parse"))
+    static TOKENS: LazyLock<[Scope; 4]> = LazyLock::new(|| {
+        [
+            "keyword.operator",
+            "keyword.operator.word",
+            "storage.type.rust",
+            "support.type.primitive.rust",
+        ]
+        .map(|name| Scope::new(name).expect("the token scopes parse"))
     });
-    let [operator, word] = *OPERATOR;
+    let [operator, word, rust_storage_type, rust_primitive] = *TOKENS;
     let text = text.trim();
     // Words, or several as one operator, such as `not in`.
     let is_word = text.starts_with(|c: char| c.is_alphabetic())
         && text
             .chars()
             .all(|c| c.is_alphanumeric() || c == '_' || c.is_whitespace());
-    let word_operator = is_word
-        && scopes.last().is_some_and(|innermost| {
-            operator.is_prefix_of(*innermost) && !word.is_prefix_of(*innermost)
-        });
-    if !word_operator {
+    let extra = scopes.last().and_then(|innermost| {
+        if is_word && operator.is_prefix_of(*innermost) && !word.is_prefix_of(*innermost) {
+            Some(word)
+        } else if rust_storage_type.is_prefix_of(*innermost) && is_rust_primitive_type(text) {
+            Some(rust_primitive)
+        } else {
+            None
+        }
+    });
+    let Some(extra) = extra else {
         return style(scopes);
-    }
-    scopes.push(word);
+    };
+    scopes.push(extra);
     let styled = style(scopes);
     scopes.pop();
     styled
+}
+
+fn is_rust_primitive_type(text: &str) -> bool {
+    matches!(
+        text,
+        "bool"
+            | "char"
+            | "str"
+            | "u8"
+            | "u16"
+            | "u32"
+            | "u64"
+            | "u128"
+            | "usize"
+            | "i8"
+            | "i16"
+            | "i32"
+            | "i64"
+            | "i128"
+            | "isize"
+            | "f16"
+            | "f32"
+            | "f64"
+            | "f128"
+    )
 }
 
 /// The font a token in a palette's `style` is drawn in; see [`emphasized`].
@@ -175,17 +215,14 @@ const RULES: &[(Role, &str)] = &[
         Role::Function,
         "entity.name.function, support.function, variable.function, support.macro",
     ),
-    // Rust scopes a primitive type as plain `storage.type`, as it does `let`,
-    // so a primitive is told by where it stands: in a signature, a generic
-    // argument or a type definition.
+    // Rust primitive types are elevated to `support.type.primitive.rust` in
+    // `style_token`, so `support.type` catches them in every position without
+    // colouring keywords like `let`, `const`, or `type`.
     (
         Role::Type,
         "entity.name.type, entity.name.class, entity.name.struct, entity.name.enum, \
-         entity.name.union, entity.name.trait, entity.name.interface, \
-         entity.other.inherited-class, support.type, support.class, support.function.builtin, \
-         meta.function.parameters.rust storage.type.rust, \
-         meta.function.return-type.rust storage.type.rust, meta.generic.rust storage.type.rust, \
-         meta.struct.rust storage.type.rust, meta.enum.rust storage.type.rust",
+         entity.name.union, entity.name.trait, entity.name.impl, entity.name.interface, \
+         entity.other.inherited-class, support.type, support.class, support.function.builtin",
     ),
     (
         Role::Constant,
@@ -635,6 +672,50 @@ mod tests {
                 ],
             ),
         ];
+        assert_tokens(&theme, samples);
+    }
+
+    #[test]
+    fn rust_primitive_types_take_the_type_colour_in_every_position() {
+        let palette = TerminalTheme::Dracula.palette();
+        let theme = from_palette(&palette);
+        let keyword = Some(role_color(&palette, Role::Keyword));
+        let kind = Some(role_color(&palette, Role::Type));
+        let samples: &[(&str, &str, &[(&str, Option<Color>)])] = &[(
+            "rs",
+            "const N: usize = 1;\n\
+             static S: &str = \"ok\";\n\
+             type A = u64;\n\
+             impl Trait for u8 {}\n\
+             impl MyStruct {}\n\
+             fn demo(v: &[u16], ok: bool) -> isize {\n\
+                 let x: u32 = 0;\n\
+                 let f = |n: i32| n as f64;\n\
+                 let _ = (v.len() as u32, f(x as i32), ok);\n\
+                 0\n\
+             }\n",
+            &[
+                ("const", keyword),
+                ("usize", kind),
+                ("static", keyword),
+                ("str", kind),
+                ("type", keyword),
+                ("u64", kind),
+                ("impl", keyword),
+                ("for", keyword),
+                ("u8", kind),
+                ("MyStruct", kind),
+                ("fn", keyword),
+                ("u16", kind),
+                ("bool", kind),
+                ("isize", kind),
+                ("let", keyword),
+                ("u32", kind),
+                ("i32", kind),
+                ("as", keyword),
+                ("f64", kind),
+            ],
+        )];
         assert_tokens(&theme, samples);
     }
 
