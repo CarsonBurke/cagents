@@ -41,7 +41,7 @@ const OMITTED_FIELDS: &[(&str, &[&str], u16)] = &[
         AGENT_NAMES,
     ),
     (
-        "cagents::terminal::ipc::TerminalDescriptor",
+        "cagents::terminal::ipc::types::TerminalDescriptor",
         &["lineage"],
         TERMINAL_LINEAGE_PROTOCOL,
     ),
@@ -229,7 +229,7 @@ const DECODED_WITHOUT: &[(&str, &[&str], u16)] = &[
         AGENT_NAMES,
     ),
     (
-        "cagents::terminal::ipc::TerminalDescriptor",
+        "cagents::terminal::ipc::types::TerminalDescriptor",
         &["lineage"],
         TERMINAL_LINEAGE_PROTOCOL,
     ),

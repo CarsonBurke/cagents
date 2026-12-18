@@ -569,7 +569,9 @@ pub const WORKSPACE_SEQUENCE_PROTOCOL: u16 = 279;
 /// window watching notifications that automations, their runs or their
 /// receipts changed, so the Automations pane reads them then rather than
 /// polling.
-pub const PROTOCOL_VERSION: u16 = 306;
+/// Version 307 appends `commands::RoutingReason::Capacity`, which records
+/// capacity-outlook account routing decisions on started command runs.
+pub const PROTOCOL_VERSION: u16 = 307;
 const TERMINAL_COPY_ERRORS: u16 = 297;
 pub const FILE_DOWNLOAD_PROTOCOL: u16 = 281;
 /// Version 284 appends the `ListPage` device operation and its
