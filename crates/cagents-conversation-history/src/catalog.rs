@@ -7,6 +7,8 @@
 //! describes, in memory and on disk between runs, and a transcript that only
 //! grew is read from where its last summary stopped, so a history is read in
 //! full once and then only as it changes.
+mod sqlite_store;
+
 use crate::agent::Provider;
 use crate::chat;
 use crate::model::TerminalId;
@@ -16,9 +18,13 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
-use std::io::{self, BufRead, BufWriter, Read, Write};
+use std::io::{self, BufRead, Read};
+#[cfg(test)]
+use std::io::{BufWriter, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{DirBuilderExt as _, MetadataExt, OpenOptionsExt as _, PermissionsExt};
+#[cfg(test)]
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{DirBuilderExt as _, MetadataExt, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -108,20 +114,6 @@ impl FileVersion {
 struct Entry {
     version: FileVersion,
     scan: Arc<Scan>,
-}
-
-impl Entry {
-    /// Whether `self` describes a newer state of the same transcript path than
-    /// `other`, so a concurrent writer with an older snapshot does not roll
-    /// back a newer scan already persisted on disk.
-    fn is_newer_than(&self, other: &Self) -> bool {
-        self.version.modified > other.version.modified
-            || (self.version.modified == other.version.modified
-                && (self.version.changed > other.version.changed
-                    || (self.version.changed == other.version.changed
-                        && self.version.same_file(&other.version)
-                        && self.version.len > other.version.len)))
-    }
 }
 
 /// Advisory `flock` guard on `<catalog>.lock`, explicitly unlocked on drop so a
@@ -220,6 +212,7 @@ struct Stored {
     entries: Vec<(PathBuf, Entry)>,
 }
 
+#[cfg(test)]
 impl Stored {
     fn save(mut self, path: &Path, limit: u64) -> io::Result<()> {
         self.entries
@@ -281,10 +274,34 @@ impl Stored {
 #[derive(Default)]
 pub struct Cache {
     entries: Mutex<HashMap<PathBuf, Entry>>,
+    /// Paths added or updated since the last save, so [`Cache::save`] writes
+    /// only changed rows incrementally into SQLite.
+    dirty: Mutex<HashSet<PathBuf>>,
     /// Whether the saved catalog was read, which happens once per run.
     restored: AtomicBool,
-    /// Whether anything changed since the catalog was last saved.
-    changed: AtomicBool,
+    /// Whether the on-disk catalog needs a one-time reset or legacy postcard
+    /// migration even when no individual entry changed.
+    needs_rewrite: AtomicBool,
+}
+
+/// Evicts the oldest `count` entries by file modification time when the
+/// in-memory cache reaches [`CACHE_LIMIT`], preserving recent summaries instead
+/// of wiping the entire cache.
+fn evict_oldest(entries: &mut HashMap<PathBuf, Entry>, count: usize) {
+    if count == 0 || entries.is_empty() {
+        return;
+    }
+    let mut ranked: Vec<(PathBuf, (i64, i64))> = entries
+        .iter()
+        .map(|(path, entry)| (path.clone(), entry.version.modified))
+        .collect();
+    let drop_count = count.min(ranked.len());
+    ranked.select_nth_unstable_by(drop_count.saturating_sub(1), |left, right| {
+        left.1.cmp(&right.1).then_with(|| left.0.cmp(&right.0))
+    });
+    for (path, _) in ranked.into_iter().take(drop_count) {
+        entries.remove(&path);
+    }
 }
 
 /// Every transcript in the seeds' session stores, newest first, or as many
@@ -408,8 +425,8 @@ impl Cache {
                     cancel,
                 )?);
                 let mut entries = self.entries.lock().ok()?;
-                if entries.len() >= CACHE_LIMIT {
-                    entries.clear();
+                if entries.len() >= CACHE_LIMIT && !entries.contains_key(&candidate.path) {
+                    evict_oldest(&mut entries, (CACHE_LIMIT / 10).max(1));
                 }
                 entries.insert(
                     candidate.path.clone(),
@@ -418,7 +435,9 @@ impl Cache {
                         scan: scan.clone(),
                     },
                 );
-                self.changed.store(true, Ordering::Relaxed);
+                if let Ok(mut dirty) = self.dirty.lock() {
+                    dirty.insert(candidate.path.clone());
+                }
                 scan
             }
         };
@@ -451,110 +470,87 @@ impl Cache {
             return;
         }
         let _lock = CatalogLock::acquire(path, libc::LOCK_SH).ok();
-        let stored = match read_stored(path) {
-            ReadOutcome::Loaded(stored) => stored,
-            ReadOutcome::Oversized => {
+        let loaded = match sqlite_store::load(path) {
+            sqlite_store::LoadOutcome::Sqlite(entries) => entries,
+            sqlite_store::LoadOutcome::LegacyPostcard(entries) => {
+                // Migrate a legacy postcard catalog to incremental SQLite on
+                // the next save.
+                self.needs_rewrite.store(true, Ordering::Relaxed);
+                entries
+            }
+            sqlite_store::LoadOutcome::Oversized => {
                 // Replace an oversized legacy catalog even when the scan finds
                 // nothing to save. The original transcripts need no changes.
-                self.changed.store(true, Ordering::Relaxed);
+                self.needs_rewrite.store(true, Ordering::Relaxed);
                 return;
             }
-            ReadOutcome::MissingOrInvalid => return,
+            sqlite_store::LoadOutcome::MissingOrInvalid => return,
         };
         let Ok(mut entries) = self.entries.lock() else {
             return;
         };
-        for (path, entry) in stored.entries.into_iter().take(CACHE_LIMIT) {
+        for (path, entry) in loaded.into_iter().take(CACHE_LIMIT) {
             entries.entry(path).or_insert(entry);
         }
     }
 
-    /// Saves the catalog for the next run when it changed, keeping only the
-    /// transcripts in `live` when every one was looked at. Serializes against
-    /// concurrent windows via an advisory lock and merges any newer or
-    /// still-existing entries saved on disk by another window.
+    /// Persists changed and pruned entries incrementally to the WAL SQLite
+    /// catalog at `path`. Serializes writers via [`CatalogLock`] and uses
+    /// row-level conditional upserts so concurrent windows preserve each
+    /// other's entries and a stale snapshot never rolls back a newer scan.
     pub fn save(&self, path: &Path, live: Option<&HashSet<&Path>>) -> io::Result<()> {
-        let (mut merged, pruned) = {
+        let (upserts, pruned, needs_rewrite) = {
             let Ok(mut entries) = self.entries.lock() else {
                 return Ok(());
             };
-            let mut pruned = HashSet::new();
+            let Ok(mut dirty) = self.dirty.lock() else {
+                return Ok(());
+            };
+            let mut pruned = Vec::new();
             if let Some(live) = live {
                 entries.retain(|entry_path, _| {
                     if live.contains(entry_path.as_path()) {
                         true
                     } else {
-                        pruned.insert(entry_path.clone());
+                        pruned.push(entry_path.clone());
                         false
                     }
                 });
-                if !pruned.is_empty() {
-                    self.changed.store(true, Ordering::Relaxed);
+                for entry_path in &pruned {
+                    dirty.remove(entry_path);
                 }
             }
-            if !self.changed.swap(false, Ordering::Relaxed) {
+            let needs_rewrite = self.needs_rewrite.swap(false, Ordering::Relaxed);
+            if dirty.is_empty() && pruned.is_empty() && !needs_rewrite {
                 return Ok(());
             }
-            (entries.clone(), pruned)
+            let upserts = dirty
+                .drain()
+                .filter_map(|entry_path| {
+                    entries
+                        .get(&entry_path)
+                        .cloned()
+                        .map(|entry| (entry_path, entry))
+                })
+                .collect::<Vec<_>>();
+            (upserts, pruned, needs_rewrite)
         };
-        let result = (|| -> io::Result<Vec<(PathBuf, Entry)>> {
+        let result = (|| -> io::Result<()> {
             let _lock = CatalogLock::acquire(path, libc::LOCK_EX)?;
-            let mut backfilled = Vec::new();
-            if let ReadOutcome::Loaded(disk) = read_stored(path) {
-                for (disk_path, disk_entry) in disk.entries {
-                    if pruned.contains(&disk_path) {
-                        continue;
-                    }
-                    match merged.get_mut(&disk_path) {
-                        Some(local_entry) => {
-                            if disk_entry.is_newer_than(local_entry) {
-                                *local_entry = disk_entry.clone();
-                                backfilled.push((disk_path, disk_entry));
-                            }
-                        }
-                        None => {
-                            if merged.len() < CACHE_LIMIT
-                                && (live.is_none() || std::fs::symlink_metadata(&disk_path).is_ok())
-                            {
-                                merged.insert(disk_path.clone(), disk_entry.clone());
-                                backfilled.push((disk_path, disk_entry));
-                            }
-                        }
-                    }
-                }
-            }
-            let stored = Stored {
-                format: STORE_FORMAT,
-                entries: merged.into_iter().collect(),
-            };
-            stored.save(path, STORE_LIMIT)?;
-            Ok(backfilled)
+            sqlite_store::save_incremental(path, &upserts, &pruned, CACHE_LIMIT, STORE_LIMIT)
         })();
-        match result {
-            Ok(backfilled) => {
-                if !backfilled.is_empty()
-                    && let Ok(mut entries) = self.entries.lock()
-                {
-                    for (entry_path, entry) in backfilled {
-                        if entries.len() >= CACHE_LIMIT && !entries.contains_key(&entry_path) {
-                            break;
-                        }
-                        match entries.get_mut(&entry_path) {
-                            Some(existing) if entry.is_newer_than(existing) => *existing = entry,
-                            Some(_) => {}
-                            None => {
-                                entries.insert(entry_path, entry);
-                            }
-                        }
-                    }
+        if let Err(error) = result {
+            if needs_rewrite {
+                self.needs_rewrite.store(true, Ordering::Relaxed);
+            }
+            if let Ok(mut dirty) = self.dirty.lock() {
+                for (entry_path, _) in upserts {
+                    dirty.insert(entry_path);
                 }
-                Ok(())
             }
-            Err(error) => {
-                self.changed.store(true, Ordering::Relaxed);
-                Err(error)
-            }
+            return Err(error);
         }
+        Ok(())
     }
 }
 
@@ -1432,10 +1428,11 @@ mod tests {
         cache.restore(&path);
         cache.save(&path, None).unwrap();
 
-        let bytes = std::fs::read(&path).unwrap();
-        let stored = postcard::from_bytes::<Stored>(&bytes).unwrap();
-        assert_eq!(stored.format, STORE_FORMAT);
-        assert!(stored.entries.is_empty());
+        let metadata = std::fs::metadata(&path).unwrap();
+        assert!(metadata.len() < STORE_LIMIT);
+        let reloaded = Cache::default();
+        reloaded.restore(&path);
+        assert!(reloaded.entries.lock().unwrap().is_empty());
     }
 
     #[test]
@@ -1628,5 +1625,147 @@ mod tests {
         let reloaded = Cache::default();
         reloaded.restore(&store);
         assert!(reloaded.entries.lock().unwrap().contains_key(&path));
+    }
+
+    #[test]
+    fn legacy_postcard_catalog_migrates_seamlessly_to_sqlite_on_save() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = directory.path().join("cache/resume-catalog");
+        let legacy_path = directory.path().join("legacy.jsonl");
+        let new_path = directory.path().join("new.jsonl");
+        let write = |path: &Path, id: &str, text: &str| {
+            std::fs::write(
+                path,
+                format!(
+                    "{}\n",
+                    json!({"type":"user","sessionId":id,"cwd":directory.path(),"message":{"content":text}})
+                ),
+            )
+            .unwrap();
+        };
+        write(
+            &legacy_path,
+            "00000000-0000-4000-8000-0000000000f1",
+            "Legacy conversation",
+        );
+        write(
+            &new_path,
+            "00000000-0000-4000-8000-0000000000f2",
+            "New SQLite conversation",
+        );
+
+        let seed = Cache::default();
+        assert!(
+            seed.find(Provider::Claude, &candidate(0, &legacy_path))
+                .is_some()
+        );
+        let legacy_entries: Vec<_> = seed
+            .entries
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(path, entry)| (path.clone(), entry.clone()))
+            .collect();
+        Stored {
+            format: STORE_FORMAT,
+            entries: legacy_entries,
+        }
+        .save(&store, STORE_LIMIT)
+        .unwrap();
+
+        let upgraded = Cache::default();
+        upgraded.restore(&store);
+        assert_eq!(upgraded.entries.lock().unwrap().len(), 1);
+        assert!(
+            upgraded
+                .find(Provider::Claude, &candidate(0, &new_path))
+                .is_some()
+        );
+        upgraded.save(&store, None).unwrap();
+
+        let header = &std::fs::read(&store).unwrap()[..16];
+        assert_eq!(header, b"SQLite format 3\0");
+        assert_eq!(
+            std::fs::metadata(&store).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        let reloaded = Cache::default();
+        reloaded.restore(&store);
+        let entries = reloaded.entries.lock().unwrap();
+        assert_eq!(entries.len(), 2);
+        assert!(entries.contains_key(&legacy_path));
+        assert!(entries.contains_key(&new_path));
+    }
+
+    #[test]
+    fn sqlite_catalog_budget_keeps_newest_entries_under_row_and_byte_limits() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("resume-catalog");
+        let entry = |name: &str, modified: i64| {
+            (
+                PathBuf::from(name),
+                Entry {
+                    version: FileVersion {
+                        device: 0,
+                        inode: 0,
+                        len: 0,
+                        modified: (modified, 0),
+                        changed: (modified, 0),
+                    },
+                    scan: Arc::new(Scan::default()),
+                },
+            )
+        };
+        let rows = vec![entry("oldest", 1), entry("middle", 2), entry("newest", 3)];
+        sqlite_store::save_incremental(&path, &rows, &[], 2, STORE_LIMIT).unwrap();
+        let reloaded = Cache::default();
+        reloaded.restore(&path);
+        let entries = reloaded.entries.lock().unwrap();
+        assert_eq!(entries.len(), 2);
+        assert!(entries.contains_key(Path::new("newest")));
+        assert!(entries.contains_key(Path::new("middle")));
+        assert!(!entries.contains_key(Path::new("oldest")));
+
+        // Enforce a tight payload byte budget that fits only the single newest row.
+        let one_row_bytes =
+            "newest".len() as u64 + postcard::to_stdvec(&Scan::default()).unwrap().len() as u64;
+        sqlite_store::save_incremental(&path, &[], &[], CACHE_LIMIT, one_row_bytes).unwrap();
+        let trimmed = Cache::default();
+        trimmed.restore(&path);
+        let entries = trimmed.entries.lock().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert!(entries.contains_key(Path::new("newest")));
+    }
+
+    #[test]
+    fn incremental_save_is_noop_when_clean_and_evict_oldest_preserves_newest() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = directory.path().join("cache/resume-catalog");
+        let cache = Cache::default();
+        // Clean save creates no catalog file.
+        cache.save(&store, None).unwrap();
+        assert!(!store.exists());
+
+        let mut map = HashMap::new();
+        for (name, modified) in [("a", 10), ("b", 20), ("c", 30), ("d", 40)] {
+            map.insert(
+                PathBuf::from(name),
+                Entry {
+                    version: FileVersion {
+                        device: 0,
+                        inode: 0,
+                        len: 0,
+                        modified: (modified, 0),
+                        changed: (modified, 0),
+                    },
+                    scan: Arc::new(Scan::default()),
+                },
+            );
+        }
+        evict_oldest(&mut map, 2);
+        assert_eq!(map.len(), 2);
+        assert!(map.contains_key(Path::new("c")));
+        assert!(map.contains_key(Path::new("d")));
     }
 }
