@@ -579,8 +579,10 @@ pub enum RoutingReason {
         /// Expected to be spent by work already on the account before its
         /// reset.
         committed_basis_points: u16,
-        /// Probability of running out of some allowance before its reset.
+        /// Probability of running out of `risk_window` before its reset.
         risk_basis_points: u16,
+        /// The allowance most at risk.
+        risk_window: ScoredWindow,
         /// Whether that risk was acceptable; if not, every account was
         /// risky and this one stalls the least work.
         safe: bool,
@@ -595,6 +597,7 @@ impl RoutingReason {
             remaining_basis_points: score.remaining_basis_points,
             committed_basis_points: score.committed_basis_points,
             risk_basis_points: score.risk_basis_points,
+            risk_window: score.risk_window,
             safe: score.safe(),
             reset_ms: score.reset_ms,
         }

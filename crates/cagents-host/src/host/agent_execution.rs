@@ -1247,7 +1247,8 @@ fn dispatch_accepted_with_directory(
     accepted: Accepted,
     directory: Option<Arc<std::fs::File>>,
 ) -> Result<(), String> {
-    let registry = registry(host)?;
+    let registry =
+        registry(host).inspect_err(|_| account_selection::release_run(host, accepted.run.id))?;
     let claimed = registry
         .lock()
         .unwrap_or_else(|p| p.into_inner())

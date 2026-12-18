@@ -1000,6 +1000,7 @@ pub fn routing_reason(reason: &RoutingReason) -> String {
             remaining_basis_points,
             committed_basis_points,
             risk_basis_points,
+            risk_window,
             safe,
             ..
         } => {
@@ -1023,8 +1024,9 @@ pub fn routing_reason(reason: &RoutingReason) -> String {
             }
             if !*safe {
                 reason.push_str(&format!(
-                    ", {}% likely to run out before its reset",
-                    percent(risk_basis_points)
+                    ", {}% likely to run out before {} resets",
+                    percent(risk_basis_points),
+                    risk_window.allowance()
                 ));
             }
             reason

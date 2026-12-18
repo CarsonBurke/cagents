@@ -338,6 +338,7 @@ fn routing_names_the_account_and_why_it_was_chosen() {
             remaining_basis_points: 3_500,
             committed_basis_points: 1_200,
             risk_basis_points,
+            risk_window: crate::account::routing::ScoredWindow::Session,
             safe,
             reset_ms: Some(0),
         },
@@ -350,7 +351,7 @@ fn routing_names_the_account_and_why_it_was_chosen() {
     );
     assert_eq!(
         routing_line(&capacity(false, 4_000), "Work"),
-        "Codex · Work · gpt-5 — every account may run out; this one stalls the least work: 35% left, about 12% expected for work in progress, 40% likely to run out before its reset"
+        "Codex · Work · gpt-5 — every account may run out; this one stalls the least work: 35% left, about 12% expected for work in progress, 40% likely to run out before the session allowance resets"
     );
     // An account the window does not list is never named by its ID.
     let other: AccountId = format!("claude/{}", Uuid::from_u128(9)).parse().unwrap();

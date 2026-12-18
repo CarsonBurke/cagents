@@ -88,15 +88,12 @@ pub(in crate::host) fn submit_command(
             Ok(accepted) => break accepted,
         }
     };
-    if let (
-        Some(reservation),
-        RunOutcome::Started(run)
-        | RunOutcome::ContinuedInBackground(run)
-        | RunOutcome::AwaitingConfirmation(run),
-    ) = (reservation, &accepted.outcome)
+    if let (Some(reservation), RunOutcome::Started(run) | RunOutcome::ContinuedInBackground(run)) =
+        (reservation, &accepted.outcome)
     {
         // Bound before dispatch, which releases it once the conversation
-        // works or fails to start; any other outcome releases it here.
+        // works or fails to start. A run awaiting confirmation may never
+        // start, so it holds none; any other outcome releases it here.
         reservation.bind(run.id);
     }
     if let Some(receipt) = accepted.accepted {

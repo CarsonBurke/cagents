@@ -91,14 +91,14 @@ pub struct CapacityScore {
     pub reset_ms: Option<u64>,
     /// How long one period of it lasts.
     pub span_ms: u64,
-    /// The probability that some window runs out before its reset with the
-    /// proposed conversation.
+    /// The probability that [`Self::risk_window`] runs out before its reset
+    /// with the proposed conversation.
     pub risk_basis_points: u16,
     /// The part of that risk the account's state adds beyond what the
     /// conversation would run on an untouched account, which decides
     /// whether the account is safe.
     pub avoidable_risk_basis_points: u16,
-    /// The window most likely to run out.
+    /// The window whose state puts the conversation most at risk.
     pub risk_window: ScoredWindow,
     /// Allowance saved from expiring unused, weighted by how perishable it
     /// is, in millionths of a window.
@@ -127,7 +127,7 @@ impl CapacityScore {
             committed_basis_points: fraction(budget_outlook.committed.mean),
             reset_ms: windows[budget].reset_ms,
             span_ms: windows[budget].span_ms,
-            risk_basis_points: fraction(outlook.risk()),
+            risk_basis_points: fraction(outlook.windows[binding].risk_after),
             avoidable_risk_basis_points: fraction(outlook.avoidable_risk()),
             risk_window: windows[binding].kind,
             utilization_ppm: (outlook.utilization() * 1e6)
@@ -798,7 +798,8 @@ impl ScoredWindow {
         }
     }
 
-    fn allowance(self) -> &'static str {
+    /// The allowance as a noun phrase: "the session allowance".
+    pub fn allowance(self) -> &'static str {
         match self {
             Self::Weekly => "the weekly allowance",
             Self::Session => "the session allowance",
