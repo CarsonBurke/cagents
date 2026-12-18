@@ -117,7 +117,7 @@ impl HandedOver {
                 aliases: vec![],
             }])
             .unwrap();
-        host.lock().unwrap().upgrade_evidence = Some(store.clone());
+        host.set_upgrade_evidence(Some(store.clone()));
         Self {
             _directory: directory,
             store,

@@ -3269,8 +3269,9 @@ fn fixture_with_codex_listener() -> (tempfile::TempDir, SharedHost, Submit, std:
         .tempdir_in("/var/tmp")
         .unwrap();
     let (host, request, path) = fixture();
-    host.lock().unwrap().codex_listeners =
-        crate::host::chat::CodexListenerRoots::at(socket_root.path().to_owned());
+    host.set_codex_listeners(crate::host::chat::CodexListenerRoots::at(
+        socket_root.path().to_owned(),
+    ));
     (socket_root, host, request, path)
 }
 

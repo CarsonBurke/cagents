@@ -731,11 +731,7 @@ fn start_runtime_collection(
                 .map(|gate| gate.lock().unwrap_or_else(|p| p.into_inner()))
                 && *allowed
             {
-                let store = host
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .upgrade_evidence
-                    .clone();
+                let store = host.upgrade_evidence();
                 if let Some(store) = store
                     && let Err(error) = service::attempt("recovered conversation archive collection", || {
                         store.collect_recovered_archives()
@@ -1298,9 +1294,9 @@ fn initialize_serving_host(
     let prompt_cache = Arc::new(agent_execution::prompt_cache::Calibration::installation());
     host.services().set_chat_deliveries(chat_deliveries);
     host.services().set_prompt_cache(prompt_cache);
+    host.set_codex_listeners(codex_listeners);
     {
         let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
-        state.codex_listeners = codex_listeners;
         state.native_chat_capacity = native_chat_capacity;
         state.enable_holder_recovery();
         state.recovery_socket = Some(paths.socket.clone());

@@ -1625,10 +1625,8 @@ fn dispatch(
         super::chat::record_agent_search_path(&mut session.launch);
         #[cfg(target_os = "macos")]
         super::chat::record_agent_login_path(&mut session.launch).map_err(|e| before(e.message))?;
-        let (proof, listeners) = {
-            let state = host.lock().unwrap_or_else(|p| p.into_inner());
-            (state.proof().clone(), state.codex_listeners.clone())
-        };
+        let proof = host.proof().clone();
+        let listeners = host.codex_listeners();
         listeners.claim(&mut session, &proof);
         session.proof = Some(proof);
         registry

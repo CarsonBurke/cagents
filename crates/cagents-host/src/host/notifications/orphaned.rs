@@ -24,11 +24,11 @@ pub(in crate::host) fn collect(
             return Ok(0);
         }
         let (Some(notifications), Some(evidence)) =
-            (state.services.notifications(), &state.upgrade_evidence)
+            (state.services.notifications(), state.upgrade_evidence.get())
         else {
             return Ok(0);
         };
-        (notifications, state.inventory_generation, evidence.clone())
+        (notifications, state.inventory_generation, evidence)
     };
     // Choose exact IDs before the slower inventory reads. A replacement
     // notice that arrives during the pass has separate acknowledgement.

@@ -702,8 +702,10 @@ fi";
         ..original
     };
     let _lease = crate::daemon::HostLease::acquire(&paths, &successor).unwrap();
-    let mut state = HostState::new(successor.clone());
-    state.codex_listeners = super::super::chat::CodexListenerRoots::at(root.clone());
+    let state = HostState::new(successor.clone());
+    state
+        .codex_listeners
+        .replace(super::super::chat::CodexListenerRoots::at(root.clone()));
     let host = Arc::new(HostLock::new(state));
     host.lock().unwrap().register_client(0);
     let lock = crate::chat::protocol::codex::thread_writer_lock(&saved.launch, THREAD).unwrap();
@@ -2286,7 +2288,9 @@ fn upgrade_restore_stops_only_the_conversations_whose_restart_fails() {
     let mut state = HostState::new(proof);
     // The fixture allocated each listener under `root`, as this daemon would
     // under its runtime directory; reopening a stopped thread keeps its own.
-    state.codex_listeners = super::super::chat::CodexListenerRoots::at(root.clone());
+    state
+        .codex_listeners
+        .replace(super::super::chat::CodexListenerRoots::at(root.clone()));
     state.install_model(crate::host::model::Registry::at(&root.join("model.sqlite3")).unwrap());
     let updated = Arc::new(crate::host::state::HostLock::new(state));
     updated.lock().unwrap().register_client(0);

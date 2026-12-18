@@ -205,7 +205,7 @@ fn close_retained_inner(
             {
                 let store = state
                     .upgrade_evidence
-                    .clone()
+                    .get()
                     .ok_or("The completed native actor does not match this exact descriptor")?;
                 archived_source = Some((store, observed));
             }

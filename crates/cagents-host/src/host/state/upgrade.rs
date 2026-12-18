@@ -1856,7 +1856,7 @@ pub(in crate::host) fn stage_installed_carried_terminals(
             promotions: BTreeMap::new(),
         });
         state.retained_startup_checkpoint = Some(checkpoint.clone());
-        state.upgrade_evidence = Some(store.clone());
+        state.upgrade_evidence.replace(Some(store.clone()));
     }
     for terminal in &checkpoint.carried {
         if crate::daemon::termination_requested() {
@@ -2003,17 +2003,13 @@ pub(super) fn restore_upgrade_checkpoint(
         handoff::{Phase, UnattachedChat},
     };
     let store = Arc::new(store);
-    host.lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .upgrade_evidence = None;
+    host.set_upgrade_evidence(None);
     forget_departed_unattached(&store);
     // Reattachment and close retire unattached evidence only once published
     // here. A chat reattached mid-restore is retired with the restore's own
     // record instead, so a failed restore never loses an earlier entry.
     let publish = || {
-        host.lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .upgrade_evidence = Some(store.clone());
+        host.set_upgrade_evidence(Some(store.clone()));
     };
     let Some((mut checkpoint, saved_digest)) = checkpoint else {
         publish();
@@ -2390,7 +2386,7 @@ pub(super) fn restore_upgrade_checkpoint(
                 "Upgrade restore retained original ownership: {error}; checkpoint retained at {}",
                 store.path.display()
             );
-            state.upgrade_evidence = Some(store.clone());
+            state.upgrade_evidence.replace(Some(store.clone()));
             state.retain_startup_recovery(message.clone());
             return Err(message);
         }
@@ -2511,12 +2507,7 @@ pub(super) fn forget_departed_unattached(store: &crate::upgrade::handoff::Store)
 pub(super) fn deliberate_close_evidence(
     host: &SharedHost,
 ) -> Result<Option<Arc<crate::upgrade::handoff::Store>>, String> {
-    let store = host
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .upgrade_evidence
-        .clone();
-    match store {
+    match host.upgrade_evidence() {
         Some(store) => Ok(Some(store)),
         None => Ok(crate::upgrade::handoff::Store::existing()?.map(Arc::new)),
     }
@@ -2557,14 +2548,7 @@ impl<'a> DeliberateClose<'a> {
             }
         };
         let recorded = match store {
-            Some(store) => {
-                let serving = host
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .proof()
-                    .clone();
-                store.record_retired(id, &serving, reason)?
-            }
+            Some(store) => store.record_retired(id, host.proof(), reason)?,
             None => false,
         };
         Ok(Self { host, id, recorded })
@@ -2598,12 +2582,7 @@ impl Drop for DeliberateClose<'_> {
 
 /// Explicit conversation closure ends the need to retain its issued pane aliases.
 pub(in crate::host) fn retire_recovered_upgrade_chat(host: &SharedHost, id: TerminalId) {
-    let store = host
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .upgrade_evidence
-        .clone();
-    if let Some(store) = store
+    if let Some(store) = host.upgrade_evidence()
         && let Err(error) = store.retire_recovered(id)
     {
         tracing::warn!(session = %id, %error, "could not retire closed conversation recovery evidence");
@@ -2612,12 +2591,7 @@ pub(in crate::host) fn retire_recovered_upgrade_chat(host: &SharedHost, id: Term
 
 /// Retires the stopped-restart evidence of a conversation started again.
 pub(in crate::host) fn retire_stopped_upgrade_chat(host: &SharedHost, id: TerminalId) {
-    let Some(store) = host
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .upgrade_evidence
-        .clone()
-    else {
+    let Some(store) = host.upgrade_evidence() else {
         return;
     };
     if let Err(error) = store.retire_stopped_unattached(id) {
@@ -2631,22 +2605,13 @@ pub(in crate::host) fn stopped_upgrade_reason(
     host: &SharedHost,
     source: &crate::chat::Session,
 ) -> Option<String> {
-    host.lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .upgrade_evidence
-        .clone()?
-        .stopped_reason(source)
+    host.upgrade_evidence()?.stopped_reason(source)
 }
 
 /// Forgets that a retained native conversation was left unattached by an
 /// upgrade, once it has been reattached or explicitly closed.
 pub(in crate::host) fn retire_unattached_upgrade_chat(host: &SharedHost, id: TerminalId) {
-    let Some(store) = host
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .upgrade_evidence
-        .clone()
-    else {
+    let Some(store) = host.upgrade_evidence() else {
         return;
     };
     if let Err(error) = store.retire_unattached(id) {

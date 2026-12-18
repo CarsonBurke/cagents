@@ -3409,8 +3409,8 @@ fn terminal_close_retires_only_the_exact_closed_actors_recovered_pane_aliases() 
         }])
         .unwrap();
     let handle = {
-        let mut state = host.lock().unwrap();
-        state.upgrade_evidence = Some(evidence.clone());
+        let state = host.lock().unwrap();
+        state.upgrade_evidence.replace(Some(evidence.clone()));
         state.chats[&saved.source.id].handle.clone()
     };
     assert!(
@@ -3479,7 +3479,7 @@ fn upgrade_resolution_checks_durable_older_aliases_when_ram_has_only_newer_sourc
         .unwrap();
     {
         let mut state = host.lock().unwrap();
-        state.upgrade_evidence = Some(evidence);
+        state.upgrade_evidence.replace(Some(evidence));
         state.upgrade_chats.insert(
             saved.source.id,
             vec![crate::upgrade::handoff::ChatSource {
@@ -4338,7 +4338,7 @@ fn client_listener_evidence_cannot_claim_an_unrelated_root() {
         panic!("chat inventory")
     };
     assert_eq!(sessions, vec![session.clone()]);
-    host.lock().unwrap().codex_listeners = CodexListenerRoots::at(root.into());
+    host.set_codex_listeners(CodexListenerRoots::at(root.into()));
     let validated = client_session(&host, session.clone());
     assert_eq!(validated.owned_codex_listener, session.owned_codex_listener);
     assert_eq!(
@@ -4346,7 +4346,7 @@ fn client_listener_evidence_cannot_claim_an_unrelated_root() {
         allocator
     );
 
-    host.lock().unwrap().codex_listeners = CodexListenerRoots::at("/another-daemon-root".into());
+    host.set_codex_listeners(CodexListenerRoots::at("/another-daemon-root".into()));
     let untrusted = client_session(&host, session.clone());
     assert!(untrusted.owned_codex_listener.is_none());
     assert_eq!(untrusted.launch.recipe, session.launch.recipe);
@@ -4440,7 +4440,7 @@ fn managed_cli_keeps_the_active_actor_and_close_retires_both_views() {
         );
         delivery
     };
-    host.lock().unwrap().codex_listeners = CodexListenerRoots::at("/another-root".into());
+    host.set_codex_listeners(CodexListenerRoots::at("/another-root".into()));
     assert_eq!(
         client_session(&host, session.clone()).owned_codex_listener,
         session.owned_codex_listener

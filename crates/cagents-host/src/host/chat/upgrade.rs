@@ -20,7 +20,7 @@ pub(in crate::host) fn resolve_upgrade(
         let session = record.current_session();
         (
             state.upgrade_chats.get(&source.id).cloned(),
-            state.upgrade_evidence.clone(),
+            state.upgrade_evidence.get(),
             session,
             record.handle.is_read_only_history(),
         )

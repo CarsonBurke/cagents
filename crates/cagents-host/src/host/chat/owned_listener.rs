@@ -35,6 +35,33 @@ pub(crate) struct Roots {
     temporary: Vec<PathBuf>,
 }
 
+/// Leaf-locked handle to the daemon's Codex listener roots, shared between
+/// `HostLock` and `HostState` so callers and the background listener refresher
+/// reach the roots without acquiring `HostMutex<HostState>`.
+#[derive(Clone)]
+pub(crate) struct SharedRoots(std::sync::Arc<std::sync::RwLock<Roots>>);
+
+impl SharedRoots {
+    pub(crate) fn new(roots: Roots) -> Self {
+        Self(std::sync::Arc::new(std::sync::RwLock::new(roots)))
+    }
+
+    pub(crate) fn get(&self) -> Roots {
+        self.0.read().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    pub(crate) fn replace(&self, roots: Roots) {
+        *self.0.write().unwrap_or_else(|p| p.into_inner()) = roots;
+    }
+
+    pub(crate) fn allocates(&self, id: crate::model::TerminalId, socket: &Path) -> bool {
+        self.0
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .allocates(id, socket)
+    }
+}
+
 #[cfg(target_os = "macos")]
 const DARWIN_SHORT_TEMP: &str = "/private/var/tmp";
 #[cfg(target_os = "macos")]
@@ -184,12 +211,7 @@ pub(crate) fn keep_legacy_listeners_fresh(host: &crate::host::state::SharedHost)
         let Some(host) = host.upgrade() else {
             return Next::Stop;
         };
-        let temporary = host
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .codex_listeners
-            .temporary
-            .clone();
+        let temporary = host.codex_listeners().temporary;
         drop(host);
         #[cfg(target_os = "macos")]
         let mut refreshed = std::collections::HashSet::new();
@@ -752,5 +774,41 @@ mod tests {
         std::fs::write(&socket, b"").unwrap();
         assert!(served(&socket).unwrap());
         assert!(socket.is_file());
+    }
+
+    #[test]
+    fn codex_listeners_and_upgrade_evidence_do_not_block_on_host_mutex() {
+        use crate::host::state::{
+            HostLock, HostState, SharedHost, retire_recovered_upgrade_chat,
+            retire_stopped_upgrade_chat, retire_unattached_upgrade_chat,
+        };
+        use crate::model::{HostIncarnation, HostSessionId, HostSessionProof, TerminalId};
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let proof = HostSessionProof {
+            host_session_id: HostSessionId::new("listeners-evidence-nonblocking"),
+            boot_id: "boot-test".into(),
+            host_incarnation: HostIncarnation::new("inc-test"),
+        };
+        let host: SharedHost = Arc::new(HostLock::new(HostState::new(proof)));
+        let custom = Roots::at(PathBuf::from("/tmp/cagents-codex-nonblocking"));
+        host.set_codex_listeners(custom.clone());
+
+        let _guard = host.lock().unwrap();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let host_clone = Arc::clone(&host);
+        let expected = custom.clone();
+        std::thread::spawn(move || {
+            assert_eq!(host_clone.codex_listeners(), expected);
+            assert!(host_clone.upgrade_evidence().is_none());
+            retire_recovered_upgrade_chat(&host_clone, TerminalId::new());
+            retire_stopped_upgrade_chat(&host_clone, TerminalId::new());
+            retire_unattached_upgrade_chat(&host_clone, TerminalId::new());
+            let _ = done_tx.send(());
+        });
+        done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("codex_listeners and upgrade_evidence must not block on HostMutex");
     }
 }

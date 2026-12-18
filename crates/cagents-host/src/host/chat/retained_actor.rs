@@ -4526,7 +4526,7 @@ pub(in crate::host) fn collect_ended_actors(
         {
             return Ok(0);
         }
-        let Some(evidence) = state.upgrade_evidence.clone() else {
+        let Some(evidence) = state.upgrade_evidence.get() else {
             return Ok(0);
         };
         (state.proof().clone(), evidence)

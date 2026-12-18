@@ -408,7 +408,7 @@ fn a_reviewer_conversation_an_update_handed_over_is_recorded_as_closed_on_purpos
             aliases: vec![],
         }])
         .unwrap();
-    host.lock().unwrap().upgrade_evidence = Some(store.clone());
+    host.set_upgrade_evidence(Some(store.clone()));
 
     use crate::host::state::DeliberateClose;
     let proven = || {

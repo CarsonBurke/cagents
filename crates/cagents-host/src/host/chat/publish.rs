@@ -441,10 +441,8 @@ pub(super) fn start_publishing(
     if session.launch.provider != Provider::Codex && !saved_history_only {
         check_launch_account(&session.launch)?;
     }
-    let (allocator, listeners) = {
-        let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        (state.proof().clone(), state.codex_listeners.clone())
-    };
+    let allocator = host.proof().clone();
+    let listeners = host.codex_listeners();
     let lost_daemon_reopen = source.is_none()
         && direct_resume.is_none()
         && restart_launch.is_none()

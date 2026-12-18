@@ -116,6 +116,24 @@ enum ReopeningModelWatch {
     Accepted,
     Observing,
 }
+/// Leaf-locked handle to the host's upgrade handoff store, shared between
+/// `HostLock` and `HostState` so recovery/evidence lookups and retirement never
+/// serialize on `HostMutex<HostState>`.
+#[derive(Clone, Default)]
+pub(in crate::host) struct SharedUpgradeEvidence(
+    Arc<std::sync::RwLock<Option<Arc<crate::upgrade::handoff::Store>>>>,
+);
+
+impl SharedUpgradeEvidence {
+    pub(in crate::host) fn get(&self) -> Option<Arc<crate::upgrade::handoff::Store>> {
+        self.0.read().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    pub(in crate::host) fn replace(&self, store: Option<Arc<crate::upgrade::handoff::Store>>) {
+        *self.0.write().unwrap_or_else(|p| p.into_inner()) = store;
+    }
+}
+
 /// The host handle shared across client workers, chat actors, and services.
 ///
 /// [`Self::state`] carries the global [`HostMutex`](super::lock::HostMutex) for
@@ -142,6 +160,8 @@ pub(crate) struct HostLock {
     native_execution_observations: super::agent_execution::observations::Pending,
     native_actor_outcomes: super::chat::retained_actor::OutcomesBroker,
     exited_queue_archive: super::chat::queue_transfer::SharedArchive,
+    codex_listeners: super::chat::SharedCodexListenerRoots,
+    upgrade_evidence: SharedUpgradeEvidence,
 }
 
 impl HostLock {
@@ -164,6 +184,8 @@ impl HostLock {
         let native_execution_observations = state.native_execution_observations.clone();
         let native_actor_outcomes = state.native_actor_outcomes.clone();
         let exited_queue_archive = state.exited_queue_archive.clone();
+        let codex_listeners = state.codex_listeners.clone();
+        let upgrade_evidence = state.upgrade_evidence.clone();
         Self {
             state: Arc::new(super::lock::HostMutex::new(state)),
             proof,
@@ -184,6 +206,8 @@ impl HostLock {
             native_execution_observations,
             native_actor_outcomes,
             exited_queue_archive,
+            codex_listeners,
+            upgrade_evidence,
         }
     }
 
@@ -275,6 +299,25 @@ impl HostLock {
         &self,
     ) -> Arc<super::chat::queue_transfer::Archive> {
         self.exited_queue_archive.get()
+    }
+
+    pub(in crate::host) fn codex_listeners(&self) -> super::chat::CodexListenerRoots {
+        self.codex_listeners.get()
+    }
+
+    pub(in crate::host) fn set_codex_listeners(&self, roots: super::chat::CodexListenerRoots) {
+        self.codex_listeners.replace(roots);
+    }
+
+    pub(in crate::host) fn upgrade_evidence(&self) -> Option<Arc<crate::upgrade::handoff::Store>> {
+        self.upgrade_evidence.get()
+    }
+
+    pub(in crate::host) fn set_upgrade_evidence(
+        &self,
+        store: Option<Arc<crate::upgrade::handoff::Store>>,
+    ) {
+        self.upgrade_evidence.replace(store);
     }
 }
 
@@ -474,7 +517,7 @@ pub(crate) struct HostState {
     proof: Arc<HostSessionProof>,
     pub(super) device_id: Option<crate::device::DeviceId>,
     /// Where this daemon allocates each Codex conversation's own listener.
-    pub(super) codex_listeners: super::chat::CodexListenerRoots,
+    pub(super) codex_listeners: super::chat::SharedCodexListenerRoots,
     pub(super) terminals: BTreeMap<TerminalId, TerminalRecord>,
     terminal_completions: retention::Completions,
     pub(super) terminal_retirements: BTreeMap<TerminalId, Retirement>,
@@ -668,7 +711,7 @@ pub(crate) struct HostState {
     pub(super) exited_queue_archive: super::chat::queue_transfer::SharedArchive,
     /// Where this daemon's upgrade handoff keeps durable evidence, including
     /// retained conversations a restore could not reattach.
-    pub(super) upgrade_evidence: Option<Arc<crate::upgrade::handoff::Store>>,
+    pub(super) upgrade_evidence: SharedUpgradeEvidence,
 }
 
 /// A checkpoint saved and awaiting this daemon's exit.
@@ -822,7 +865,9 @@ impl HostState {
             worktree_removals: Default::default(),
             proof: Arc::new(proof),
             device_id: None,
-            codex_listeners: super::chat::CodexListenerRoots::at(std::env::temp_dir()),
+            codex_listeners: super::chat::SharedCodexListenerRoots::new(
+                super::chat::CodexListenerRoots::at(std::env::temp_dir()),
+            ),
             terminals: BTreeMap::new(),
             terminal_completions: retention::Completions::default(),
             terminal_retirements: BTreeMap::new(),
@@ -926,7 +971,7 @@ impl HostState {
             exited_queue_transfers: Default::default(),
             chat_inventory_transfers: Default::default(),
             exited_queue_archive: Default::default(),
-            upgrade_evidence: None,
+            upgrade_evidence: Default::default(),
         }
     }
 
@@ -2938,7 +2983,7 @@ impl HostState {
         {
             return Err("Accepted or uncertain background work has not settled".into());
         }
-        if let Some(store) = &self.upgrade_evidence
+        if let Some(store) = self.upgrade_evidence.get()
             && store.load()?.is_some_and(|checkpoint| {
                 !checkpoint.terminals.is_empty()
                     || !checkpoint.carried.is_empty()
