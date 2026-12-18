@@ -457,6 +457,8 @@ pub(crate) struct HostState {
     pub(super) native_chat_capacity: usize,
     /// How long each provider account's prompt caches last, as observed.
     pub(super) prompt_cache: Arc<super::agent_execution::prompt_cache::Calibration>,
+    /// Accounts chosen for launches whose conversations have yet to start.
+    pub(super) account_reservations: super::agent_execution::account_selection::SharedReservations,
     /// Keyed sends survive replacement of a chat's process or attachment.
     pub(super) chat_deliveries: Option<Arc<crate::chat::runtime::Deliveries>>,
     pub(super) chats: BTreeMap<TerminalId, super::chat::Record>,
@@ -748,6 +750,7 @@ impl HostState {
             shutdown_capabilities: VecDeque::new(),
             native_chat_capacity: crate::native_chat_capacity::DEFAULT_LIMIT as usize,
             prompt_cache: Arc::new(super::agent_execution::prompt_cache::Calibration::in_memory()),
+            account_reservations: Default::default(),
             chat_deliveries: None,
             chats: BTreeMap::new(),
             held_followups: BTreeMap::new(),

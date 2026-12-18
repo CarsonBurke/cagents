@@ -467,15 +467,7 @@ impl RoutingDecision {
     pub fn from_evaluation(evaluation: &RoutingEvaluation) -> Option<Self> {
         let chosen = evaluation.chosen()?;
         let (window, reason) = match chosen.outcome.as_ref().ok()? {
-            RoutingBasis::Pace(score) => (
-                Some(score.window),
-                RoutingReason::PaceSurplus {
-                    remaining_basis_points: score.remaining_basis_points,
-                    window_remaining_basis_points: score.window_remaining_basis_points,
-                    in_flight_debit_basis_points: score.in_flight_debit_basis_points,
-                    reset_ms: score.reset_ms,
-                },
-            ),
+            RoutingBasis::Capacity(score) => (Some(score.window), RoutingReason::capacity(score)),
             RoutingBasis::Unmeasured(gap) => (None, RoutingReason::MissingUsage { gap: *gap }),
         };
         let refused = evaluation
@@ -578,6 +570,35 @@ pub enum RoutingReason {
         gap: UsageGap,
     },
     UserOverride,
+    /// Placed by capacity: whether the account can sustain its work and
+    /// this run until its reset, and how much allowance the run uses that
+    /// would otherwise go unused.
+    Capacity {
+        /// Provider-reported allowance in the budget window.
+        remaining_basis_points: u16,
+        /// Expected to be spent by work already on the account before its
+        /// reset.
+        committed_basis_points: u16,
+        /// Probability of running out of some allowance before its reset.
+        risk_basis_points: u16,
+        /// Whether that risk was acceptable; if not, every account was
+        /// risky and this one stalls the least work.
+        safe: bool,
+        /// Absolute reset time in Unix milliseconds.
+        reset_ms: Option<u64>,
+    },
+}
+
+impl RoutingReason {
+    pub fn capacity(score: &crate::account::routing::CapacityScore) -> Self {
+        Self::Capacity {
+            remaining_basis_points: score.remaining_basis_points,
+            committed_basis_points: score.committed_basis_points,
+            risk_basis_points: score.risk_basis_points,
+            safe: score.safe(),
+            reset_ms: score.reset_ms,
+        }
+    }
 }
 
 #[cfg(test)]
