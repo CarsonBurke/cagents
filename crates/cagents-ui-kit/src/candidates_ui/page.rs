@@ -212,6 +212,8 @@ pub enum Action {
     Send,
     SendReview,
     Retry,
+    /// Retries a failed page or tab read.
+    RetryRead,
     /// Sends the failed feedback to a new session instead of its stopped
     /// author.
     SendElsewhere,
@@ -704,6 +706,14 @@ impl Page {
                     Vec::new()
                 }
             },
+            Action::RetryRead => {
+                if self.candidate.is_none() {
+                    self.error = None;
+                    self.refresh()
+                } else {
+                    self.load_tab(local)
+                }
+            }
             Action::SendElsewhere => match self.failed.take() {
                 Some((outgoing, _)) if self.sending.is_none() => {
                     self.destination = Some(Destination::New(None));
@@ -1109,7 +1119,7 @@ impl Page {
         match self.tab {
             PageTab::Conversation => Vec::new(),
             PageTab::Commits => {
-                if matches!(self.commits, Load::Idle) || self.commits_stale {
+                if matches!(self.commits, Load::Idle | Load::Failed(_)) || self.commits_stale {
                     self.commits_stale = false;
                     if !matches!(self.commits, Load::Ready(_)) {
                         self.commits = Load::Loading;
@@ -1120,7 +1130,8 @@ impl Page {
                 }
             }
             PageTab::Files => {
-                if matches!(self.comparison, Load::Idle) || self.comparison_stale {
+                if matches!(self.comparison, Load::Idle | Load::Failed(_)) || self.comparison_stale
+                {
                     self.comparison_stale = false;
                     if !matches!(self.comparison, Load::Ready(_)) {
                         self.comparison = Load::Loading;

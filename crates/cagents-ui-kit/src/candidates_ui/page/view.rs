@@ -89,6 +89,10 @@ impl Page {
                 Some(error) => placeholder("This candidate couldn’t be read")
                     .icon(Icon::Warning.handle())
                     .detail(error.as_str())
+                    .action(
+                        crate::ui_controls::button::secondary("Try again")
+                            .on_press_maybe(self.gated(context, Action::RetryRead)),
+                    )
                     .into(),
                 None => widget::container(crate::ui_controls::activity_spinner(
                     20.0,
@@ -1060,6 +1064,10 @@ impl Page {
                 return placeholder("The commits couldn’t be read")
                     .icon(Icon::Warning.handle())
                     .detail(error.as_str())
+                    .action(
+                        crate::ui_controls::button::secondary("Try again")
+                            .on_press_maybe(self.gated(context, Action::RetryRead)),
+                    )
                     .into();
             }
             Load::Ready(commits) => commits,
@@ -1153,6 +1161,10 @@ impl Page {
                 return placeholder("The changes couldn’t be read")
                     .icon(Icon::Warning.handle())
                     .detail(error.as_str())
+                    .action(
+                        crate::ui_controls::button::secondary("Try again")
+                            .on_press_maybe(self.gated(context, Action::RetryRead)),
+                    )
                     .into();
             }
             Load::Ready(comparison) => comparison,

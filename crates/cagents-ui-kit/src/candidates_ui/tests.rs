@@ -1004,3 +1004,184 @@ fn every_header_control_stays_whole_inside_a_narrow_pane() {
         );
     }
 }
+
+#[test]
+fn failed_candidate_page_and_tabs_offer_try_again_and_recover_on_reopen_or_poll() {
+    let shortcuts = crate::settings::KeyboardShortcuts::default();
+    let page_controls = |state: &State| {
+        crate::ui_controls::accessibility_probe::control_bounds(
+            state.view(false, &shortcuts),
+            900.0,
+        )
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect::<Vec<_>>()
+    };
+
+    // 1. Page-level candidate read failure offers Try again and rereads.
+    let mut missing = State::default();
+    let open_effects = missing.update(Action::Open(id(1)));
+    let initial_ticket = open_effects
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::Page(page::Effect::Show { ticket, .. }) => Some(*ticket),
+            _ => None,
+        })
+        .expect("opening a candidate requests Show");
+    missing.update(Action::Page(page::Action::Shown(
+        initial_ticket,
+        Err("The daemon is restarting.".into()),
+    )));
+    let shown = page_controls(&missing);
+    assert!(
+        shown.iter().any(|name| name == "Try again"),
+        "failed candidate page offers Try again: {shown:?}"
+    );
+    let retried = missing.update(Action::Page(page::Action::RetryRead));
+    assert!(
+        retried
+            .iter()
+            .any(|effect| matches!(effect, Effect::Page(page::Effect::Show { .. }))),
+        "Try again rereads the candidate: {retried:?}"
+    );
+
+    // 2. Failed Commits tab offers Try again and auto-recovers on tab switch and poll.
+    let mut state = listed(vec![candidate(1, "Fix the login redirect", 1)]);
+    state.set_local(true);
+    let open_effects = state.update(Action::Open(id(1)));
+    let ticket = open_effects
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::Page(page::Effect::Show { ticket, .. }) => Some(*ticket),
+            _ => None,
+        })
+        .unwrap();
+    let shown_reply = || {
+        Box::new(page::Shown {
+            candidate: candidate(1, "Fix the login redirect", 1),
+            timeline: TimelinePage {
+                events: Vec::new(),
+                earlier: None,
+                through_ms: None,
+            },
+            sessions: Vec::new(),
+        })
+    };
+    state.update(Action::Page(page::Action::Shown(ticket, Ok(shown_reply()))));
+
+    let effects = state.update(Action::Page(page::Action::Tab(PageTab::Commits)));
+    assert!(
+        effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Page(page::Effect::Commits(_)))),
+        "opening Commits starts a read: {effects:?}"
+    );
+    state.update(Action::Page(page::Action::Commits(
+        "topic-1".into(),
+        Err("git rev-list failed".into()),
+    )));
+    let shown = page_controls(&state);
+    assert!(
+        shown.iter().any(|name| name == "Try again"),
+        "failed Commits tab offers Try again: {shown:?}"
+    );
+    let retried = state.update(Action::Page(page::Action::RetryRead));
+    assert!(
+        retried
+            .iter()
+            .any(|effect| matches!(effect, Effect::Page(page::Effect::Commits(_)))),
+        "Try again rereads Commits: {retried:?}"
+    );
+    // Fail again, then switch away and back: showing the tab retries automatically.
+    state.update(Action::Page(page::Action::Commits(
+        "topic-1".into(),
+        Err("git rev-list failed again".into()),
+    )));
+    state.update(Action::Page(page::Action::Tab(PageTab::Conversation)));
+    let switched = state.update(Action::Page(page::Action::Tab(PageTab::Commits)));
+    assert!(
+        switched
+            .iter()
+            .any(|effect| matches!(effect, Effect::Page(page::Effect::Commits(_)))),
+        "switching back to a failed Commits tab retries automatically: {switched:?}"
+    );
+    // Fail again, then simulate the 5-second page poll: poll retries automatically.
+    state.update(Action::Page(page::Action::Commits(
+        "topic-1".into(),
+        Err("still unavailable".into()),
+    )));
+    let poll_effects = state.freshen_page(std::time::Duration::ZERO);
+    let poll_ticket = poll_effects
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::Page(page::Effect::Show { ticket, .. }) => Some(*ticket),
+            _ => None,
+        })
+        .expect("poll refreshes the candidate");
+    let recovered = state.update(Action::Page(page::Action::Shown(
+        poll_ticket,
+        Ok(shown_reply()),
+    )));
+    assert!(
+        recovered
+            .iter()
+            .any(|effect| matches!(effect, Effect::Page(page::Effect::Commits(_)))),
+        "page poll retries a failed Commits tab automatically: {recovered:?}"
+    );
+
+    // 3. Failed Files tab offers Try again and auto-recovers on tab switch and poll.
+    let effects = state.update(Action::Page(page::Action::Tab(PageTab::Files)));
+    assert!(
+        effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Page(page::Effect::Compare(_)))),
+        "opening Files starts a comparison: {effects:?}"
+    );
+    state.update(Action::Page(page::Action::Compared(Err(
+        "git diff failed".into()
+    ))));
+    let shown = page_controls(&state);
+    assert!(
+        shown.iter().any(|name| name == "Try again"),
+        "failed Files tab offers Try again: {shown:?}"
+    );
+    let retried = state.update(Action::Page(page::Action::RetryRead));
+    assert!(
+        retried
+            .iter()
+            .any(|effect| matches!(effect, Effect::Page(page::Effect::Compare(_)))),
+        "Try again rereads Files: {retried:?}"
+    );
+    state.update(Action::Page(page::Action::Compared(Err(
+        "git diff failed again".into(),
+    ))));
+    state.update(Action::Page(page::Action::Tab(PageTab::Conversation)));
+    let switched = state.update(Action::Page(page::Action::Tab(PageTab::Files)));
+    assert!(
+        switched
+            .iter()
+            .any(|effect| matches!(effect, Effect::Page(page::Effect::Compare(_)))),
+        "switching back to a failed Files tab retries automatically: {switched:?}"
+    );
+    state.update(Action::Page(page::Action::Compared(Err(
+        "still unavailable".into(),
+    ))));
+    let poll_effects = state.freshen_page(std::time::Duration::ZERO);
+    let poll_ticket = poll_effects
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::Page(page::Effect::Show { ticket, .. }) => Some(*ticket),
+            _ => None,
+        })
+        .unwrap();
+    let recovered = state.update(Action::Page(page::Action::Shown(
+        poll_ticket,
+        Ok(shown_reply()),
+    )));
+    assert!(
+        recovered
+            .iter()
+            .any(|effect| matches!(effect, Effect::Page(page::Effect::Compare(_)))),
+        "page poll retries a failed Files tab automatically: {recovered:?}"
+    );
+}
