@@ -107,12 +107,11 @@ whose states are made for a different fill: too strong on a light menu and
 barely visible on a dark one. Both now come from the background container's
 component fill, as the menu bar's and context menus' rows do. The row the
 pointer or keyboard highlights takes that container's hover state under the
-accent (see "Menu rows tint their current row with the accent" below). The
-current choice takes the `selected` state, a step past hover, under the same
-accent, so the multiple-choice menu's chosen rows, which are always filled,
-never read as the highlighted one; the single menu fills the current choice
-only while it is highlighted, where its check and accent text mark it too.
-cagents sets `selected` a step past `hover` in every theme
+accent (see "Menu rows tint their current row with the accent" below). Both the
+single and multiple-choice menus fill only the highlighted row, taking the
+`selected` state (a step past hover, under the same accent) when the highlighted
+row is also the current choice, while chosen rows are marked by their check and
+accent text. cagents sets `selected` a step past `hover` in every theme
 (`component_states_toward_ink` in `src/settings.rs`).
 
 # Menu rows tint their current row with the accent
