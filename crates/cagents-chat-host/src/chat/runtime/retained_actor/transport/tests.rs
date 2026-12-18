@@ -186,7 +186,7 @@ printf '{"type":"result","subtype":"success","is_error":false,"session_id":"%s"}
                 session_id,
                 marker.to_string_lossy().into_owned(),
             ],
-            prepared_identity: prepared,
+            prepared_identity: Some(prepared),
             environment: source.launch.recipe.environment.clone(),
             working_directory: cwd.clone(),
             directory_fd: None,
@@ -401,7 +401,7 @@ while IFS= read -r frame; do :; done
             session_id,
             orphaned.to_string_lossy().into_owned(),
         ],
-        prepared_identity: adapter.provider_metadata().prepared_claude_identity().unwrap(),
+        prepared_identity: adapter.provider_metadata().prepared_claude_identity(),
         environment: source.launch.recipe.environment.clone(),
         working_directory: cwd.clone(),
         directory_fd: None,
@@ -868,7 +868,14 @@ fn removed_or_replaced_home_can_only_adopt_the_exact_helper_for_close() {
         let mut spec = ProcessSpec::from(&source.launch.recipe);
         spec.execution = Some(Arc::new(ExecutionContext::capture(&cwd).unwrap()));
         let original = Owner(
-            RemoteActor::spawn(spec, source.clone(), prepared, BTreeMap::new(), |_| {}).unwrap(),
+            RemoteActor::spawn(
+                spec,
+                source.clone(),
+                Some(prepared),
+                BTreeMap::new(),
+                |_| {},
+            )
+            .unwrap(),
         );
         original.0.commit_installation().unwrap();
         let identity = original.0.identity();
@@ -1098,8 +1105,16 @@ exec /bin/sleep 60
             let _ = self.0.finish_close();
         }
     }
-    let original =
-        Owner(RemoteActor::spawn(spec, source.clone(), prepared, BTreeMap::new(), |_| {}).unwrap());
+    let original = Owner(
+        RemoteActor::spawn(
+            spec,
+            source.clone(),
+            Some(prepared),
+            BTreeMap::new(),
+            |_| {},
+        )
+        .unwrap(),
+    );
     original.0.commit_installation().unwrap();
     let record = original.0.identity().record;
     let deadline = Instant::now() + TIMEOUT;
@@ -1268,7 +1283,7 @@ fn helper_restores_descriptor_seal_before_any_provider_exec() {
     let limit = crate::descriptor_limit::test_support::raise_with_fixture_limit();
     // This execs the real retained-helper entry and its real provider
     // spawning path. Omitting the entry seal leaks both inherited FDs.
-    let actor = RemoteActor::spawn(spec, source, prepared, BTreeMap::new(), |_| {}).unwrap();
+    let actor = RemoteActor::spawn(spec, source, Some(prepared), BTreeMap::new(), |_| {}).unwrap();
     struct Owner(RemoteActor);
     impl Drop for Owner {
         fn drop(&mut self) {
@@ -4203,8 +4218,14 @@ done"#;
         .unwrap();
     let mut spec = ProcessSpec::from(&source.launch.recipe);
     spec.arguments = vec!["-c".into(), script.into()];
-    let actor =
-        RemoteActor::spawn(spec, source.clone(), prepared, BTreeMap::new(), |_| {}).unwrap();
+    let actor = RemoteActor::spawn(
+        spec,
+        source.clone(),
+        Some(prepared),
+        BTreeMap::new(),
+        |_| {},
+    )
+    .unwrap();
     struct Owner(RemoteActor);
     impl Drop for Owner {
         fn drop(&mut self) {
@@ -4684,4 +4705,84 @@ fn an_exited_conversation_shows_the_schedule_the_daemon_keeps() {
     assert_eq!(snapshot.generation, 1);
     assert_eq!(actor.state().schedule, schedule.outline());
     assert!(actor.show_settled_schedule(schedule));
+}
+
+#[test]
+fn retained_actor_adapter_factory_supports_all_json_lines_providers_and_rejects_codex() {
+    use crate::agent::Provider;
+
+    let make_launch = |provider: Provider, program: &str| chat::Launch {
+        provider,
+        recipe: crate::model::LaunchRecipe {
+            program: program.into(),
+            arguments: Vec::new(),
+            working_directory: "/var/tmp".into(),
+            environment: BTreeMap::new(),
+            unset_environment: Default::default(),
+        },
+        session_id: None,
+        draft_model: None,
+    };
+
+    // Claude requires PreparedIdentity; omitting it fails cleanly.
+    let claude = make_launch(Provider::Claude, "claude");
+    assert!(server::create_retained_adapter(&claude, None).is_err());
+    let prepared = chat::protocol::create(&claude)
+        .unwrap()
+        .1
+        .provider_metadata()
+        .prepared_claude_identity()
+        .unwrap();
+    let (claude_spec, _) =
+        server::create_retained_adapter(&claude, Some(prepared.clone())).unwrap();
+    assert!(matches!(claude_spec.transport, TransportSpec::JsonLines));
+
+    // OMP, Antigravity, and Muse all construct JsonLines adapters without Claude PreparedIdentity.
+    for (provider, program) in [
+        (Provider::Omp, "omp"),
+        (Provider::Antigravity, "agy"),
+        (Provider::Muse, "muse"),
+    ] {
+        assert!(supports_retained_json_lines(provider));
+        let launch = make_launch(provider, program);
+        let (spec, _) = server::create_retained_adapter(&launch, None).unwrap();
+        assert!(
+            matches!(spec.transport, TransportSpec::JsonLines),
+            "expected JsonLines transport for {provider:?}"
+        );
+    }
+
+    // Codex uses the Unix WebSocket native holder and is rejected here.
+    assert!(!supports_retained_json_lines(Provider::Codex));
+    let codex = make_launch(Provider::Codex, "codex");
+    assert!(server::create_retained_adapter(&codex, None).is_err());
+
+    // Startup::prepared_identity preserves legacy non-Option JSON shape for Some(..)
+    // and round-trips None cleanly for non-Claude JsonLines providers.
+    let mut claude_startup = Startup {
+        protocol: PROTOCOL,
+        source: fixture_source(),
+        program: "/bin/cat".into(),
+        arguments: Vec::new(),
+        prepared_identity: Some(prepared),
+        environment: BTreeMap::new(),
+        working_directory: "/var/tmp".into(),
+        directory_fd: None,
+        directory_identity: None,
+        mailbox_recognition: None,
+        mailbox_batches: 0,
+        provider_directory_observed: false,
+        recovery_environment: BTreeMap::new(),
+    };
+    let encoded_some = serde_json::to_value(&claude_startup).unwrap();
+    assert!(encoded_some["prepared_identity"].is_object());
+    let decoded_some: Startup = serde_json::from_value(encoded_some).unwrap();
+    assert!(decoded_some.prepared_identity.is_some());
+
+    claude_startup.source.launch.provider = Provider::Omp;
+    claude_startup.prepared_identity = None;
+    let encoded_none = serde_json::to_value(&claude_startup).unwrap();
+    assert!(encoded_none["prepared_identity"].is_null());
+    let decoded_none: Startup = serde_json::from_value(encoded_none).unwrap();
+    assert!(decoded_none.prepared_identity.is_none());
 }

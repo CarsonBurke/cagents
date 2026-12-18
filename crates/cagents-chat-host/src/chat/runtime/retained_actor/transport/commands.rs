@@ -968,7 +968,7 @@ impl RemoteActor {
     }
 
     pub fn commit_installation(&self) -> Result<(), String> {
-        let continuity = chat::NativeContinuity::RetainedClaudeActor { protocol: PROTOCOL };
+        let continuity = retained_continuity(self.0.source.launch.provider);
         let starting = {
             let mut startup = self.0.startup.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(startup) = startup.as_mut() {

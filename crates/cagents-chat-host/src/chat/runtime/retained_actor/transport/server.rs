@@ -44,7 +44,38 @@ pub(super) struct Server {
     /// as quitting the provider's own CLI does. Decided by a close.
     pub(super) detached: DetachedWork,
 }
+pub(super) fn create_retained_adapter(
+    operational: &chat::Launch,
+    prepared_identity: Option<chat::protocol::claude::PreparedIdentity>,
+) -> Result<(ProcessSpec, Box<dyn chat::protocol::Adapter>), String> {
+    use crate::agent::Provider;
+    match operational.provider {
+        Provider::Claude => {
+            let identity =
+                prepared_identity.ok_or("Retained Claude actor launch lacks prepared identity")?;
+            chat::protocol::claude::create_prepared(operational, identity)
+        }
+        Provider::Omp => chat::protocol::omp::create(operational),
+        Provider::Antigravity => {
+            chat::protocol::acp::create(&chat::protocol::acp::antigravity::PROFILE, operational)
+        }
+        Provider::Muse => chat::protocol::acp::muse::create(operational, true),
+        Provider::Codex => Err(
+            "Codex uses the Unix WebSocket native holder rather than the JsonLines retained actor"
+                .into(),
+        ),
+    }
+}
+
 impl Server {
+    fn installed_continuity(&self) -> chat::NativeContinuity {
+        if self.installed {
+            retained_continuity(self.source.launch.provider)
+        } else {
+            chat::NativeContinuity::ReconnectOnly
+        }
+    }
+
     pub(super) fn start(
         startup: Startup,
         control: &UnixStream,
@@ -52,9 +83,9 @@ impl Server {
         on_launch: impl FnOnce(),
     ) -> Result<Self, String> {
         if startup.protocol != PROTOCOL
-            || startup.source.launch.provider != crate::agent::Provider::Claude
+            || !supports_retained_json_lines(startup.source.launch.provider)
         {
-            return Err("Incompatible retained Claude actor launch".into());
+            return Err("Incompatible retained actor launch".into());
         }
         let proof = startup
             .source
@@ -70,9 +101,9 @@ impl Server {
         operational.recipe.environment = startup.environment.clone();
         operational.recipe.unset_environment.clear();
         let mut spec_and_adapter =
-            chat::protocol::claude::create_prepared(&operational, startup.prepared_identity)?;
+            create_retained_adapter(&operational, startup.prepared_identity)?;
         if !matches!(spec_and_adapter.0.transport, TransportSpec::JsonLines) {
-            return Err("Retained actor requires stream-json transport".into());
+            return Err("Retained actor requires JsonLines transport".into());
         }
         let directory = startup
             .directory_fd
@@ -421,11 +452,7 @@ impl Server {
         // Metadata can become a public descriptor through ChatList without
         // hydrating a snapshot. Retain the exact sampled IDs before sending
         // them, even if the reducer concurrently advances to another thread.
-        let continuity = if self.installed {
-            chat::NativeContinuity::RetainedClaudeActor { protocol: PROTOCOL }
-        } else {
-            chat::NativeContinuity::ReconnectOnly
-        };
+        let continuity = self.installed_continuity();
         self.remember_publication(session_id.as_deref(), &continuity)?;
         self.remember_publication(confirmed_session.as_deref(), &continuity)?;
         let journal = self.journal.lock().unwrap_or_else(|p| p.into_inner());
@@ -450,11 +477,7 @@ impl Server {
             request_readings,
             notification_content,
             prompt_revision,
-            native_continuity: if self.installed {
-                chat::NativeContinuity::RetainedClaudeActor { protocol: PROTOCOL }
-            } else {
-                chat::NativeContinuity::ReconnectOnly
-            },
+            native_continuity: continuity,
             close,
             attention_turn: journal.attention_turn(),
             installed: self.installed,
@@ -496,11 +519,7 @@ impl Server {
 
     pub(super) fn published_sources(&self) -> Vec<chat::Session> {
         let confirmed = self.actor.confirmed_session_id();
-        let continuity = if self.installed {
-            chat::NativeContinuity::RetainedClaudeActor { protocol: PROTOCOL }
-        } else {
-            chat::NativeContinuity::ReconnectOnly
-        };
+        let continuity = self.installed_continuity();
         let mut sources = self.lineage.clone();
         for source in self
             .journal
@@ -523,7 +542,7 @@ impl Server {
     /// Whether `source` projects an issued alias onto one of the `followed`
     /// conversations, as [`Self::published_sources`] projects the current one.
     pub(super) fn follows(&self, source: &chat::Session, followed: &[String]) -> bool {
-        let continuity = chat::NativeContinuity::RetainedClaudeActor { protocol: PROTOCOL };
+        let continuity = retained_continuity(self.source.launch.provider);
         source.launch.session_id.as_ref().is_some_and(|session| {
             followed.contains(session)
                 && self
@@ -823,7 +842,7 @@ impl Server {
                 }
                 value!(self.remember_publication(
                     self.actor.confirmed_session_id().as_deref(),
-                    &chat::NativeContinuity::RetainedClaudeActor { protocol: PROTOCOL }
+                    &retained_continuity(self.source.launch.provider)
                 )?)
             }
             "execution_environment" => value!(self.environment.clone()),
@@ -1168,11 +1187,8 @@ impl Server {
                 // Seal that pre-ID alias before confirmation can replace its
                 // current projection. This survives HOST loss in this helper;
                 // it is not a disk-resume claim after the helper itself dies.
-                let published = published_source(
-                    &self.source,
-                    None,
-                    &chat::NativeContinuity::RetainedClaudeActor { protocol: PROTOCOL },
-                );
+                let continuity = retained_continuity(self.source.launch.provider);
+                let published = published_source(&self.source, None, &continuity);
                 let mut lineage = self.lineage.clone();
                 if published != self.source && !lineage.contains(&published) {
                     lineage.push(published);
@@ -1183,8 +1199,9 @@ impl Server {
                 }
                 self.lineage = lineage;
                 self.installed = true;
-                confirm_installed_snapshot(
+                confirm_installed_snapshot_with(
                     &mut self.actor.0.state.lock().unwrap_or_else(|p| p.into_inner()),
+                    continuity,
                 );
                 self.publish_read_fence();
                 self.changed.fetch_add(1, Ordering::Release);
@@ -1362,13 +1379,10 @@ impl Server {
                 // Keep the journal locked/sealed across the exact retirement
                 // receipt and cache disposition. A failed publication retains
                 // both helper ownership and the non-disposable evidence.
+                let continuity = self.installed_continuity();
                 self.remember_publication(
                     self.actor.confirmed_session_id().as_deref(),
-                    &if self.installed {
-                        chat::NativeContinuity::RetainedClaudeActor { protocol: PROTOCOL }
-                    } else {
-                        chat::NativeContinuity::ReconnectOnly
-                    },
+                    &continuity,
                 )?;
                 self.session_stopping = true;
                 // Publication is single-threaded in this helper and the actor
@@ -1382,15 +1396,7 @@ impl Server {
                 let confirmed = self.actor.confirmed_session_id();
                 let mut journal = self.journal.lock().unwrap_or_else(|p| p.into_inner());
                 journal.seal_for_retirement()?;
-                let source = published_source(
-                    &self.source,
-                    confirmed.as_deref(),
-                    &if self.installed {
-                        chat::NativeContinuity::RetainedClaudeActor { protocol: PROTOCOL }
-                    } else {
-                        chat::NativeContinuity::ReconnectOnly
-                    },
-                );
+                let source = published_source(&self.source, confirmed.as_deref(), &continuity);
                 final_snapshot::publish_retirement(RetirementReceipt {
                     installed: self.installed,
                     identity: self.identity.clone(),

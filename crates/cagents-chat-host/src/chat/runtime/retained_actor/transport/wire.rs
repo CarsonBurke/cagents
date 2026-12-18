@@ -652,8 +652,18 @@ pub(super) fn test_helper_executable() -> Result<Option<PathBuf>, String> {
     Ok(None)
 }
 
+#[cfg(test)]
 pub(super) fn confirm_installed_snapshot(state: &mut Snapshot) {
-    let durable = chat::NativeContinuity::RetainedClaudeActor { protocol: PROTOCOL };
+    confirm_installed_snapshot_with(
+        state,
+        chat::NativeContinuity::RetainedClaudeActor { protocol: PROTOCOL },
+    );
+}
+
+pub(super) fn confirm_installed_snapshot_with(
+    state: &mut Snapshot,
+    durable: chat::NativeContinuity,
+) {
     if state.native_continuity != durable {
         state.native_continuity = durable;
         state.generation = state.generation.saturating_add(1);

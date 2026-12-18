@@ -224,7 +224,7 @@ impl Handle {
         RemoteActor::spawn(
             spec,
             source,
-            prepared_identity,
+            Some(prepared_identity),
             recovery_environment,
             notify,
         )
