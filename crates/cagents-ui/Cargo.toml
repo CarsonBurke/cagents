@@ -76,6 +76,9 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 iced_accessibility = { git = "https://github.com/pop-os/libcosmic.git", rev = "caec74c2559924443f12fc6faf97a5bcefe6271d" }
 # Exact same package/source as libcosmic's iced; only its hot feature is added.
 iced_hot = { package = "iced", git = "https://github.com/pop-os/libcosmic.git", rev = "caec74c2559924443f12fc6faf97a5bcefe6271d", default-features = false, optional = true }
+# Streams a file pane's tiled image into PNG a row at a time for Copy image,
+# rather than first joining its tiles; already in the resolved graph through image.
+png = "0.18"
 libcosmic = { git = "https://github.com/pop-os/libcosmic.git", rev = "caec74c2559924443f12fc6faf97a5bcefe6271d", default-features = false, features = ["a11y", "markdown", "multi-window", "surface-message", "tokio", "wgpu", "winit", "xdg-portal"] }
 indexmap = "2.14"
 libc = "0.2.189"

@@ -15815,3 +15815,61 @@ fn the_empty_file_hint_names_where_this_window_lists_files() {
         "Choose a file from the sidebar."
     );
 }
+
+/// An image in a folder without Git has no comparison, staging or editor to
+/// list behind More, which used to open onto an empty popover. Copy image is
+/// there now, the way to an image on another device's clipboard; and a file
+/// with nothing behind More has no More.
+#[test]
+fn an_image_offers_copy_image_behind_more() {
+    use crate::editor::{ImageTile, ReadOnlyReason};
+    let card = CardId::new();
+    let (mut runtime, identity) = RepositoryRuntime::selection_fixture(card, "chart.png");
+    runtime.directory_only = true;
+    drop(runtime.update(RepositoryAction::FileLoaded {
+        identity,
+        result: Ok(LoadedFile {
+            source: "chart.png".into(),
+            content: FileContent::Image {
+                width: 2,
+                height: 1,
+                file_bytes: 70,
+                has_transparency: false,
+                tiles: vec![ImageTile {
+                    x: 0,
+                    y: 0,
+                    width: 2,
+                    height: 1,
+                    rgba: vec![255u8; 8].into(),
+                }],
+            },
+        }),
+    }));
+    assert!(runtime.shown_image().is_some());
+    // Copy image is all there is behind More here.
+    let labels = toolbar_labels(card, &runtime);
+    assert!(
+        labels.iter().any(|label| label == "More file actions"),
+        "{labels:?}"
+    );
+    drop(runtime.update(RepositoryAction::ToggleToolbarOverflow { card }));
+    // The application copies it; the pane only closes its menu.
+    drop(runtime.update(RepositoryAction::CopyImage { card }));
+    assert!(!runtime.toolbar_overflow_open);
+
+    let (mut binary, identity) = RepositoryRuntime::selection_fixture(card, "blob.bin");
+    binary.directory_only = true;
+    drop(binary.update(RepositoryAction::FileLoaded {
+        identity,
+        result: Ok(LoadedFile {
+            source: "blob.bin".into(),
+            content: FileContent::ReadOnly(ReadOnlyReason::Binary),
+        }),
+    }));
+    assert!(binary.shown_image().is_none());
+    let labels = toolbar_labels(card, &binary);
+    assert!(
+        !labels.iter().any(|label| label == "More file actions"),
+        "{labels:?}"
+    );
+}

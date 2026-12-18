@@ -875,6 +875,11 @@ pub enum RepositoryAction {
         card: CardId,
         editor_id: String,
     },
+    /// Puts the whole of the image the pane shows on the clipboard. The
+    /// application answers it, from the pixels already decoded for display.
+    CopyImage {
+        card: CardId,
+    },
     StageSelected {
         card: CardId,
         stage: bool,
@@ -1108,6 +1113,7 @@ impl RepositoryAction {
             | Self::Redo { card }
             | Self::BackToFiles { card }
             | Self::OpenExternal { card, .. }
+            | Self::CopyImage { card }
             | Self::StageSelected { card, .. }
             | Self::StageHunk { card, .. }
             | Self::RevertHunk { card, .. }

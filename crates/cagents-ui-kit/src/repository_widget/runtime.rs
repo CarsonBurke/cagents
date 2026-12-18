@@ -3057,6 +3057,15 @@ impl RepositoryRuntime {
         (*source != selected.path).then_some(source.as_path())
     }
 
+    /// The image the pane shows, every pixel of it as decoded for display.
+    #[must_use]
+    pub fn shown_image(&self) -> Option<&crate::image_surface::TiledImage> {
+        match &self.document {
+            DocumentState::Image { image, .. } => Some(image),
+            _ => None,
+        }
+    }
+
     /// The file the open buffer's bytes belong to, when that is not the row.
     ///
     /// A refused link stays on the row: its source names the link that failed,
